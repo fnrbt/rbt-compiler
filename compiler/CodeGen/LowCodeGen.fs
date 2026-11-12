@@ -11009,8 +11009,11 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
     result
 
 
-let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * AddrPatch list * Map<string, int> =
-    let swTotal = System.Diagnostics.Stopwatch.StartNew()
+// The normalized/lowered LowIR, per-function allocation contexts (including
+// expression-keyed caches), and the mutable CFG builder are needed only until
+// the final CFunc is built. Keep them out of the frame that emits its bytes.
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : CFunc =
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
@@ -11323,7 +11326,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         if cfg.Blocks.[blockIdx].Insns.Count > 1 then
             compactBlockInstructions cfg.Blocks.[blockIdx]
 
-    // Build CFunc and emit. Placement roots stay limited to <main> and real
+    // Build CFunc for emission. Placement roots stay limited to <main> and real
     // function entries; LabelMap is diagnostic and may include scoped local
     // labels/helper blocks so tests can inspect generated code shape without
     // making those labels executable roots.
@@ -11331,16 +11334,19 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         cfg.RootLabels
         |> Seq.map (fun name -> cfg.Labels.[name])
         |> Set.ofSeq
-    let cfunc =
-        { Blocks = cfg.Blocks.ToArray()
-          Entry = mainEntryBlock
-          LabelMap = cfg.Labels
-          PlacementRoots = placementRoots }
+    { Blocks = cfg.Blocks.ToArray()
+      Entry = mainEntryBlock
+      LabelMap = cfg.Labels
+      PlacementRoots = placementRoots }
+
+let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * AddrPatch list * Map<string, int> =
+    let swTotal = System.Diagnostics.Stopwatch.StartNew()
+    let cfunc = compileProgramToCfg builtins prog jsCallConvention
     let tBuild = swTotal.ElapsedMilliseconds
     let (code, addrPatches, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfunc
     let tTotal = swTotal.ElapsedMilliseconds
     if tTotal > 200L then
-        eprintfn "[jit-codegen] total=%dms (compile=%dms emit=%dms) blocks=%d codeSize=%d" tTotal tBuild (tTotal-tBuild) cfg.Blocks.Count code.Length
+        eprintfn "[jit-codegen] total=%dms (compile=%dms emit=%dms) blocks=%d codeSize=%d" tTotal tBuild (tTotal-tBuild) cfunc.Blocks.Length code.Length
     // Diagnostic: dump addresses for key Vue functions
     for name in ["wa"; "Ta"; "ma"; "va"; "ga"] do
         match Map.tryFind name labelOffsets with

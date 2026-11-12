@@ -612,17 +612,6 @@ let private jumpRelaxation (backend: IBackend) (retSize: int) (func: CFunc) (ord
 // Emitter - CFG → bytes using X64 encoder
 // ============================================================================
 
-type private JumpPatch = {
-    Pos: int      // Position in code buffer
-    Target: int   // Target block index
-    IsRel32: bool // true = rel32, false = rel8
-}
-
-type private CallPatch = {
-    Pos: int          // Position in code buffer (after E8 opcode)
-    TargetBlock: int  // Target block index (resolved during lowering)
-}
-
 type private AddrCallPatch = {
     Pos: int          // Position in code buffer (after E8 opcode)
     TargetAddr: int64 // Absolute target address
@@ -651,8 +640,6 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
     let t1 = sw.ElapsedMilliseconds
     let jumpSizes = jumpRelaxation backend retBytes.Length func ordering
     let blockOffsets, estimatedCodeSize = computeBlockOffsets backend retBytes.Length func ordering jumpSizes
-    let jumpPatches = ResizeArray<JumpPatch>()
-    let callPatches = ResizeArray<CallPatch>()
     let addrPatches = ResizeArray<AddrCallPatch>()
 
     let code = Array.zeroCreate<byte> estimatedCodeSize
@@ -674,6 +661,28 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
             failwithf "Structured assembly encoding length %d differs from sized length %d" bytes.Length size
         appendBytes bytes
 
+    // Internal targets already have their final offsets. Patch each operand
+    // immediately after emitting its placeholder instead of retaining fixups.
+    let patchRel32 pos targetOffset =
+        let offset = targetOffset - (pos + 4)
+        code.[pos] <- byte offset
+        code.[pos + 1] <- byte (offset >>> 8)
+        code.[pos + 2] <- byte (offset >>> 16)
+        code.[pos + 3] <- byte (offset >>> 24)
+    let patchCall pos target =
+        let targetOffset = blockOffsets.[target]
+        if targetOffset < 0 then failwithf "Call/LEA to unreachable block %d" target
+        patchRel32 pos targetOffset
+    let patchJump pos target isRel32 =
+        let targetOffset = blockOffsets.[target]
+        if targetOffset < 0 then failwithf "Jump to unreachable block %d" target
+        if isRel32 then
+            patchRel32 pos targetOffset
+        else
+            let offset = targetOffset - (pos + 1)
+            if not (rel8Fits offset) then failwith "Jump too far for rel8"
+            code.[pos] <- byte offset
+
     // Emit blocks in optimized order
     for i = 0 to ordering.Order.Length - 1 do
         let idx = ordering.Order.[i]
@@ -690,11 +699,9 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 // For now, just emit nop
                 appendByte 0x90uy
             | CCallLabel blockIdx ->
-                // Emit call rel32 with placeholder - will patch later
                 appendByte 0xE8uy  // call opcode
-                let patchPos = cursor
-                callPatches.Add({ Pos = patchPos; TargetBlock = blockIdx })
-                reserveBytes 4 |> ignore  // Zero-filled placeholder offset
+                let patchPos = reserveBytes 4
+                patchCall patchPos blockIdx
             | CCallAddr addr ->
                 // Fixed-size call slot. The writer rewrites this to
                 // LEA RAX,[RIP+disp32]; CALL RAX; NOP*3 when the target is
@@ -736,10 +743,8 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 appendByte rex
                 appendByte 0x8Duy  // LEA opcode
                 appendByte modRM
-                // disp32 placeholder - add to call patches (same mechanism)
-                let patchPos = cursor
-                callPatches.Add({ Pos = patchPos; TargetBlock = blockIdx })
-                reserveBytes 4 |> ignore  // Zero-filled placeholder offset
+                let patchPos = reserveBytes 4
+                patchCall patchPos blockIdx
 
         // Emit terminator
         let canFallThrough = i < ordering.Order.Length - 1
@@ -754,16 +759,15 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
             if ordering.FallsThrough.[i] && Some tgt = nextBlock then
                 () // Fall through, no jump needed
             else
-                // Emit jump - will be patched later
                 match (getJumpSizes jumpSizes idx).Primary with
                 | Short ->
                     let patchPos = checkedCodeSize cursor 1  // After EB opcode
-                    jumpPatches.Add({ Pos = patchPos; Target = tgt; IsRel32 = false })
                     appendSizedBytes backend.JmpRel8Size (backend.EncodeJmpRel8 0y)
+                    patchJump patchPos tgt false
                 | Near ->
                     let patchPos = checkedCodeSize cursor 1  // After E9 opcode
-                    jumpPatches.Add({ Pos = patchPos; Target = tgt; IsRel32 = true })
                     appendSizedBytes backend.JmpRel32Size (backend.EncodeJmpRel32 0)
+                    patchJump patchPos tgt true
 
         | Some (CJcc(cond, t, f)) ->
             // Check if we can use fall-through for false branch
@@ -773,28 +777,28 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
             // Emit condition test
             appendBytes (backend.EncodeCondTest cond)
 
-            // Emit conditional jump to true branch - will be patched later
+            // Emit conditional jump to true branch
             match sizes.Primary with
             | Short ->
                 let condPatchPos = checkedCodeSize cursor 1  // After 7x opcode
-                jumpPatches.Add({ Pos = condPatchPos; Target = t; IsRel32 = false })
                 appendSizedBytes backend.JccRel8Size (backend.EncodeJccRel8 cond 0y)
+                patchJump condPatchPos t false
             | Near ->
                 let condPatchPos = checkedCodeSize cursor 2  // After 0F 8x opcodes
-                jumpPatches.Add({ Pos = condPatchPos; Target = t; IsRel32 = true })
                 appendSizedBytes backend.JccRel32Size (backend.EncodeJccRel32 cond 0)
+                patchJump condPatchPos t true
 
             // Emit unconditional jump to false branch (unless falling through)
             if not useFallThrough then
                 match sizes.Secondary with
                 | Short ->
                     let uncondPatchPos = checkedCodeSize cursor 1
-                    jumpPatches.Add({ Pos = uncondPatchPos; Target = f; IsRel32 = false })
                     appendSizedBytes backend.JmpRel8Size (backend.EncodeJmpRel8 0y)
+                    patchJump uncondPatchPos f false
                 | Near ->
                     let uncondPatchPos = checkedCodeSize cursor 1
-                    jumpPatches.Add({ Pos = uncondPatchPos; Target = f; IsRel32 = true })
                     appendSizedBytes backend.JmpRel32Size (backend.EncodeJmpRel32 0)
+                    patchJump uncondPatchPos f true
 
         | None ->
             eprintfn "[structured-asm] block %d reached without terminator; emitting implicit ret" idx
@@ -802,36 +806,6 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
 
     if cursor <> code.Length then
         failwithf "Structured assembly emitted %d bytes, expected %d" cursor code.Length
-
-    // Patch all jumps
-    for patch in jumpPatches do
-        let targetOffset = blockOffsets.[patch.Target]
-        if targetOffset < 0 then
-            failwithf "Jump to unreachable block %d" patch.Target
-
-        if patch.IsRel32 then
-            // rel32: offset from end of instruction (patch.Pos + 4)
-            let offset = targetOffset - (patch.Pos + 4)
-            code.[patch.Pos] <- byte offset
-            code.[patch.Pos + 1] <- byte (offset >>> 8)
-            code.[patch.Pos + 2] <- byte (offset >>> 16)
-            code.[patch.Pos + 3] <- byte (offset >>> 24)
-        else
-            // rel8: offset from end of instruction (patch.Pos + 1)
-            let offset = targetOffset - (patch.Pos + 1)
-            if offset < -128 || offset > 127 then
-                failwith "Jump too far for rel8"
-            code.[patch.Pos] <- byte offset
-
-    // Patch calls and LEA labels (block indices resolved during lowering)
-    for patch in callPatches do
-        let targetOffset = blockOffsets.[patch.TargetBlock]
-        if targetOffset < 0 then failwithf "Call/LEA to unreachable block %d" patch.TargetBlock
-        let offset = targetOffset - (patch.Pos + 4)
-        code.[patch.Pos] <- byte offset
-        code.[patch.Pos + 1] <- byte (offset >>> 8)
-        code.[patch.Pos + 2] <- byte (offset >>> 16)
-        code.[patch.Pos + 3] <- byte (offset >>> 24)
 
     // Return code and address patches
     let t2 = sw.ElapsedMilliseconds
