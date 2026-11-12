@@ -9592,7 +9592,7 @@ type JitCfg = {
 
 let private jitNewBlock (cfg: JitCfg) : int =
     let idx = cfg.Blocks.Count
-    cfg.Blocks.Add({ Insns = ResizeArray(); BlockRefs = ResizeArray(); Term = None })
+    cfg.Blocks.Add({ Insns = ResizeArray(); BlockRefs = []; Term = None })
     idx
 
 let private jitScopedLabelKey (name: string) =
@@ -9604,7 +9604,7 @@ let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
     match instr with
     | CCallLabel target
     | CLeaLabel(_, target) ->
-        b.BlockRefs.Add(target)
+        b.BlockRefs <- target :: b.BlockRefs
     | _ -> ()
     b.Insns.Add(instr)
 
@@ -11167,6 +11167,15 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         let afterParams = jitLowerS cfg afterPrologue loadParams
         if cfg.Blocks.[afterParams].Term.IsNone then
             jitTerm cfg afterParams (CJmp bodyStartBlock)
+        // Discard the per-instruction byte arrays as each function finishes,
+        // rather than retaining them for the entire program until emission.
+        // Entry blocks were preallocated; the other blocks belong to this
+        // function (including any helper first created while compiling it).
+        if cfg.Blocks.[funcEntryBlock].Insns.Count > 1 then
+            compactBlockInstructions cfg.Blocks.[funcEntryBlock]
+        for blockIdx = bodyStartBlock to cfg.Blocks.Count - 1 do
+            if cfg.Blocks.[blockIdx].Insns.Count > 1 then
+                compactBlockInstructions cfg.Blocks.[blockIdx]
         let tTotalFunc = markFunc ()
         if codegenPhaseTrace && tTotalFunc >= codegenPhaseTraceThresholdMs then
             eprintfn
@@ -11266,6 +11275,11 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let afterMainPrologue = jitFlattenS cfg mainEntryBlock mainPrologue
     if cfg.Blocks.[afterMainPrologue].Term.IsNone then
         jitTerm cfg afterMainPrologue (CJmp mainBodyStartBlock)
+    if cfg.Blocks.[mainEntryBlock].Insns.Count > 1 then
+        compactBlockInstructions cfg.Blocks.[mainEntryBlock]
+    for blockIdx = mainBodyStartBlock to cfg.Blocks.Count - 1 do
+        if cfg.Blocks.[blockIdx].Insns.Count > 1 then
+            compactBlockInstructions cfg.Blocks.[blockIdx]
 
     // Build CFunc and emit. Placement roots stay limited to <main> and real
     // function entries; LabelMap is diagnostic and may include scoped local

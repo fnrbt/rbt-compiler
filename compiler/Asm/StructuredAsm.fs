@@ -58,7 +58,7 @@ type CTerm =
 
 type CBlock = {
     Insns: ResizeArray<CInstr>
-    BlockRefs: ResizeArray<int>
+    mutable BlockRefs: int list // Reverse insertion order
     mutable Term: CTerm option
 }
 
@@ -68,6 +68,48 @@ type CFunc = {
     LabelMap: IReadOnlyDictionary<string, int>  // Owned label name -> block index; read-only during emission
     PlacementRoots: Set<int>    // Additional blocks to force into placement
 }
+
+/// Combine adjacent raw encodings once a block has been generated. Calls and
+/// address slots remain separate so their relocation and placement semantics
+/// are unchanged. Compacting in place also releases excess list capacity.
+let compactBlockInstructions (block: CBlock) =
+    let insns = block.Insns
+    let mutable i = 0
+    let mutable written = 0
+    while i < insns.Count do
+        match insns.[i] with
+        | CRaw first ->
+            let start = i
+            let mutable length = first.Length
+            i <- i + 1
+            let mutable scanning = true
+            while scanning && i < insns.Count do
+                match insns.[i] with
+                | CRaw bytes ->
+                    if length > System.Int32.MaxValue - bytes.Length then
+                        failwith "Structured assembly code size overflow"
+                    length <- length + bytes.Length
+                    i <- i + 1
+                | _ -> scanning <- false
+            if i = start + 1 then
+                insns.[written] <- insns.[start]
+            else
+                let bytes = Array.zeroCreate<byte> length
+                let mutable pos = 0
+                for j = start to i - 1 do
+                    match insns.[j] with
+                    | CRaw part ->
+                        System.Array.Copy(part, 0, bytes, pos, part.Length)
+                        pos <- pos + part.Length
+                    | _ -> failwith "Invalid raw instruction run"
+                insns.[written] <- CRaw bytes
+        | instr ->
+            insns.[written] <- instr
+            i <- i + 1
+        written <- written + 1
+    if written < insns.Count then
+        insns.RemoveRange(written, insns.Count - written)
+    insns.TrimExcess()
 
 // ============================================================================
 // Lowering - AST → CFG
@@ -84,7 +126,7 @@ type private LowerCtx = {
 
 let private newBlock (ctx: LowerCtx) =
     let idx = ctx.Blocks.Count
-    ctx.Blocks.Add({ Insns = ResizeArray(); BlockRefs = ResizeArray(); Term = None })
+    ctx.Blocks.Add({ Insns = ResizeArray(); BlockRefs = []; Term = None })
     idx
 
 let private newDeadBlock (ctx: LowerCtx) = newBlock ctx
@@ -96,7 +138,7 @@ let private appendInstr (ctx: LowerCtx) (blockIdx: int) (instr: CInstr) =
     match instr with
     | CCallLabel target
     | CLeaLabel(_, target) ->
-        block.BlockRefs.Add(target)
+        block.BlockRefs <- target :: block.BlockRefs
     | _ -> ()
     block.Insns.Add(instr)
 
@@ -377,7 +419,7 @@ type private BlockOrder = {
 let private blockPlacement (func: CFunc) : BlockOrder =
     // Iterative DFS ordering from entry
     let n = func.Blocks.Length
-    let visited = HashSet<int>(n)
+    let visited = Array.zeroCreate<bool> n
     let order = ResizeArray<int>(n)
     let stack = Stack<int>(256)
     // Reusable successor buffer to avoid per-iteration allocation
@@ -386,13 +428,14 @@ let private blockPlacement (func: CFunc) : BlockOrder =
     let inline processBlock () =
         while stack.Count > 0 do
             let idx = stack.Pop()
-            if idx < n && not (visited.Contains(idx)) then
-                visited.Add(idx) |> ignore
+            if idx < n && not visited.[idx] then
+                visited.[idx] <- true
                 order.Add(idx)
 
                 succs.Clear()
                 for tgt in func.Blocks.[idx].BlockRefs do
                     succs.Add(tgt)
+                succs.Reverse()
 
                 match func.Blocks.[idx].Term with
                 | Some (CJmp tgt) -> succs.Add(tgt)
@@ -413,7 +456,7 @@ let private blockPlacement (func: CFunc) : BlockOrder =
     // Also visit placement roots such as top-level functions that might only be
     // called, not jumped to. Diagnostic labels are intentionally not roots.
     for blockIdx in func.PlacementRoots do
-        if not (visited.Contains(blockIdx)) then
+        if blockIdx >= n || not visited.[blockIdx] then
             stack.Push(blockIdx)
             processBlock()
 
@@ -437,8 +480,10 @@ let private blockPlacement (func: CFunc) : BlockOrder =
     { Order = orderArr; FallsThrough = fallsThrough }
 
 /// P3: Jump relaxation (rel8 vs rel32)
+[<Struct>]
 type private JumpSize = Short | Near
 
+[<Struct>]
 type private BranchJumpSizes = {
     Primary: JumpSize
     Secondary: JumpSize
@@ -474,14 +519,11 @@ let private blockInsnSize (block: CBlock) =
         size <- checkedCodeSize size (instrSize instr)
     size
 
-let private getJumpSizes (sizes: Dictionary<int, BranchJumpSizes>) blockIdx =
-    match sizes.TryGetValue blockIdx with
-    | true, s -> s
-    | false, _ -> { Primary = Near; Secondary = Near }
+let private getJumpSizes (sizes: BranchJumpSizes[]) blockIdx =
+    sizes.[blockIdx]
 
-let private setJumpSizes (sizes: Dictionary<int, BranchJumpSizes>) blockIdx next =
-    let old = getJumpSizes sizes blockIdx
-    if old <> next then
+let private setJumpSizes (sizes: BranchJumpSizes[]) blockIdx next =
+    if sizes.[blockIdx] <> next then
         sizes.[blockIdx] <- next
         true
     else
@@ -495,7 +537,7 @@ let private computeBlockOffsets
     (retSize: int)
     (func: CFunc)
     (ordering: BlockOrder)
-    (sizes: Dictionary<int, BranchJumpSizes>)
+    (sizes: BranchJumpSizes[])
     =
     let blockOffsets = Array.create func.Blocks.Length -1
     let mutable pos = 0
@@ -523,13 +565,7 @@ let private computeBlockOffsets
     blockOffsets, pos
 
 let private jumpRelaxation (backend: IBackend) (retSize: int) (func: CFunc) (ordering: BlockOrder) =
-    let sizes = Dictionary<int, BranchJumpSizes>()
-    for i = 0 to ordering.Order.Length - 1 do
-        let idx = ordering.Order.[i]
-        match func.Blocks.[idx].Term with
-        | Some (CJmp _) | Some (CJcc _) ->
-            sizes.[idx] <- { Primary = Near; Secondary = Near }
-        | _ -> ()
+    let sizes = Array.create func.Blocks.Length { Primary = Near; Secondary = Near }
 
     let mutable changed = true
     let mutable pass = 0
