@@ -30,7 +30,7 @@ let undefined () : Value = failwith "QuoteLang marker"
 let null_ () : Value = failwith "QuoteLang marker"
 let bool (_value: bool) : Value = failwith "QuoteLang marker"
 let int (_value: int64) : Value = failwith "QuoteLang marker"
-/// Allocates a JS HeapNumber from raw IEEE754 float64 bits on the JIT heap.
+/// Converts IEEE754 float64 bits to a JS number, using an immediate when it fits.
 let numberFromFloat64Bits (_bits: int64) : Value = failwith "QuoteLang marker"
 let intValue (_value: Value) : int64 = failwith "QuoteLang marker"
 /// Coerces to Number and returns explicit IEEE754 float64 bits.
@@ -297,8 +297,12 @@ let call2 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) : Value =
 let call3 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) : Value = failwith "QuoteLang marker"
 let call4 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) : Value = failwith "QuoteLang marker"
 let call5 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) (_arg4: Value) : Value = failwith "QuoteLang marker"
+let call0Protected (_fn: Value) (_thisArg: Value) : Value = failwith "QuoteLang marker"
 let call1Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) : Value = failwith "QuoteLang marker"
 let call2Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) : Value = failwith "QuoteLang marker"
+let call3Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) : Value = failwith "QuoteLang marker"
+let call4Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) : Value = failwith "QuoteLang marker"
+let call5Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) (_arg4: Value) : Value = failwith "QuoteLang marker"
 let hasException () : bool = failwith "QuoteLang marker"
 let takeException () : Value = failwith "QuoteLang marker"
 /// Execute a classic script in the current JS world. The source is a consumed
@@ -307,6 +311,10 @@ let takeException () : Value = failwith "QuoteLang marker"
 /// result in ExceptionValue; an uncaught throw stores its own value unchanged.
 /// Both are read via hasException/takeException.
 let executeClassicScript (_sourceChainId: int64) (_errorFactory: Value) : Value = failwith "QuoteLang marker"
+/// Executes a top-level classic script and its microtask checkpoint in one deadline scope.
+let executePageScript (_sourceChainId: int64) (_errorFactory: Value) : Value = failwith "QuoteLang marker"
+/// Resolves a module request before entering its compile/execution/checkpoint deadline scope.
+let executeModuleScript (_requestChainId: int64) (_errorFactory: Value) : Value = failwith "QuoteLang marker"
 let throwValue (_value: Value) : Value = failwith "QuoteLang marker"
 
 let globalThis () : Value = failwith "QuoteLang marker"

@@ -3431,6 +3431,42 @@ let private emitFunctionPrototypeICFastPath (buf: CodeBuffer) (emitHit: unit -> 
     patchRel32 buf jneNotFunctionPatch notFunctionPos
     missPatches |> Seq.toList
 
+/// At a matching dynamic-map bucket, RCX holds its pair index (key slot).
+/// The map's optional flags array has one entry per pair. Only data values
+/// may be returned directly; accessors must take the semantic read path.
+/// R8 is the receiver address; RDI and R9 remain intact for that path.
+let private emitDynMapReadAccessorGuard
+    (buf: CodeBuffer)
+    (dynMissPatches: ResizeArray<int>)
+    (accessorSlowPatches: ResizeArray<int>) =
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 (int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef))
+    buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R11 (int32 Js.QuoteLang.TypedPtr.Offsets.DynMapFlags))
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let noFlagsPatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.R10 Reg.R11)
+    buf.Emit(andImm32 Reg.R10 7)
+    buf.Emit(X64.jneRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RCX)
+    buf.Emit(X64.shrImm Reg.R10 1)
+    buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.R11 Reg.R10 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.ArrayData))
+    // Encoded Smi flags have tag 1; legacy untagged flags use their low 7
+    // bits. A zero entry is default data metadata (7).
+    buf.Emit(X64.movRegReg Reg.R10 Reg.R11)
+    buf.Emit(andImm32 Reg.R10 7)
+    buf.Emit(X64.cmpImm32 Reg.R10 1)
+    buf.Emit(X64.jneRel32 0)
+    let rawFlagsPatch = buf.Position - 4
+    buf.Emit(X64.shrImm Reg.R11 3)
+    patchRel32 buf rawFlagsPatch buf.Position
+    buf.Emit(andImm32 Reg.R11 24)
+    buf.Emit(X64.jneRel32 0)
+    accessorSlowPatches.Add(buf.Position - 4)
+    patchRel32 buf noFlagsPatch buf.Position
+
 /// IC-aware named-read word.  Call-stream layout after the call site:
 ///   <symbol_idx: 4 bytes>
 ///   <ic_slot_addr: 8 bytes>
@@ -3461,6 +3497,9 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.R9 Reg.R10 4y)            // R9 = ic_slot_addr (8 bytes)
     buf.Emit(X64.addImm32 Reg.R10 12)
     buf.Emit(X64.push Reg.R10)
+    // A dynamic-map hit may need to resume at the semantic slow path after
+    // scratch registers have been reused by the bucket probe.
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
 
     // --- Pop obj from the value stack ---
     buf.Emit(X64.subImm32 Reg.R13 8)
@@ -3585,6 +3624,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     // --- Polymorphic own-data IC search. Entry0 may also hold the conservative
     // inherited-property cache; entries 1-3 are own-data only.
     let icMissPatches = ResizeArray<int>()
+    let icAccessorSlowPatches = ResizeArray<int>()
     let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
     let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
     let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
@@ -3680,6 +3720,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
 
     let emitOwnDynMapEntryHit entry =
         let dynMissPatches = ResizeArray<int>()
+        let accessorSlowPatches = ResizeArray<int>()
         let dynHashProbePatches = ResizeArray<int>()
 
         buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 objDynMapRefDisp)
@@ -3734,6 +3775,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
         buf.Emit(X64.jneRel32 0)
         dynHashProbePatches.Add(buf.Position - 4)
+        emitDynMapReadAccessorGuard buf dynMissPatches accessorSlowPatches
         buf.Emit(X64.addImm32 Reg.RCX 1)
         buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RCX 4 arrayDataDisp)
         buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
@@ -3766,8 +3808,9 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.jmpRel32 (probeLoopPos - (buf.Position + 5)))
         let hashKeyFoundPos = buf.Position
         patchRel32 buf jeHashKeyFoundPatch hashKeyFoundPos
+        buf.Emit(X64.shlImm Reg.RCX 1)                    // bucket -> pair index
+        emitDynMapReadAccessorGuard buf dynMissPatches accessorSlowPatches
         buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
-        buf.Emit(X64.shlImm Reg.R11 1)
         buf.Emit(X64.addImm32 Reg.R11 1)
         buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.R11 4 arrayDataDisp)
         buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
@@ -3776,6 +3819,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
         buf.Emit(X64.addImm32 Reg.R13 8)
         buf.Emit(X64.ret())
+        // Unlike a missing entry, an accessor is a found property: do not
+        // continue searching other polymorphic IC entries.
+        for patch in accessorSlowPatches do
+            icAccessorSlowPatches.Add patch
 
         match dynMapContinueSearchPos entry with
         | Some continueSearchPos ->
@@ -3974,6 +4021,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     // --- Full semantic slow path: shape mismatch / invalid validity cell.
     // Call ic_slow_get(obj, propHash, ic_slot_addr).  The builtin updates
     // the slot.
+    let accessorSlowPos = buf.Position
+    for patch in icAccessorSlowPatches do
+        patchRel32 buf patch accessorSlowPos
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 currentNameSymbolDisp)
     let icSlowPos = buf.Position
     for patch in ownDynProbeMissPatches do
         patchRel32 buf patch icSlowPos
@@ -4097,6 +4148,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
     buf.Emit(movRegMemDisp8 Reg.R9 Reg.R10 4y)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R10 12)
     buf.Emit(X64.push Reg.R10)
 
@@ -4144,6 +4196,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     // --- Polymorphic own-data IC search. Entry0 may also be the conservative
     // inherited-property cache; entries 1-3 are own-data only.
     let icMissPatches = ResizeArray<int>()
+    let icAccessorSlowPatches = ResizeArray<int>()
     let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
     let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
     let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
@@ -4236,6 +4289,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let emitOwnDynMapEntryHit entry =
         let dynMissPatches = ResizeArray<int>()
         let dynHashProbePatches = ResizeArray<int>()
+        let accessorSlowPatches = ResizeArray<int>()
 
         buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 objDynMapRefDisp)
         buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
@@ -4289,6 +4343,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
         buf.Emit(X64.jneRel32 0)
         dynHashProbePatches.Add(buf.Position - 4)
+        emitDynMapReadAccessorGuard buf dynMissPatches accessorSlowPatches
         buf.Emit(X64.addImm32 Reg.RCX 1)
         buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RCX 4 arrayDataDisp)
         buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
@@ -4319,14 +4374,17 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.jmpRel32 (probeLoopPos - (buf.Position + 5)))
         let hashKeyFoundPos = buf.Position
         patchRel32 buf jeHashKeyFoundPatch hashKeyFoundPos
+        buf.Emit(X64.shlImm Reg.RCX 1)                    // bucket -> pair index
+        emitDynMapReadAccessorGuard buf dynMissPatches accessorSlowPatches
         buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
-        buf.Emit(X64.shlImm Reg.R11 1)
         buf.Emit(X64.addImm32 Reg.R11 1)
         buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.R11 4 arrayDataDisp)
         buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
         buf.Emit(X64.jeRel32 0)
         dynMissPatches.Add(buf.Position - 4)
         emitResultWithReceiver ()
+        for patch in accessorSlowPatches do
+            icAccessorSlowPatches.Add patch
 
         match dynMapContinueSearchPos entry with
         | Some continueSearchPos ->
@@ -4519,6 +4577,10 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 32)
 
     // --- Ordinary object slow path: call ic_slow_get to look up + populate IC. ---
+    let accessorSlowPos = buf.Position
+    for patch in icAccessorSlowPatches do
+        patchRel32 buf patch accessorSlowPos
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 currentNameSymbolDisp)
     let icSlowPos = buf.Position
     for patch in ownDynProbeMissPatches do
         patchRel32 buf patch icSlowPos
@@ -4850,6 +4912,7 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
 
     let dynMissPatches = ResizeArray<int>()
     let dynHashProbePatches = ResizeArray<int>()
+    let accessorSlowPatches = ResizeArray<int>()
     let dynMapPos = buf.Position
     patchRel32 buf jeDynMapShapeMissPatch dynMapPos
     patchRel32 buf jeDynMapPatch dynMapPos
@@ -4901,6 +4964,7 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
     buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
     buf.Emit(X64.jneRel32 0)
     dynHashProbePatches.Add(buf.Position - 4)
+    emitDynMapReadAccessorGuard buf dynMissPatches accessorSlowPatches
     buf.Emit(X64.addImm32 Reg.RCX 1)
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RCX 4 arrayDataDisp)
     buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
@@ -4933,8 +4997,9 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
     buf.Emit(X64.jmpRel32 (probeLoopPos - (buf.Position + 5)))
     let hashKeyFoundPos = buf.Position
     patchRel32 buf jeHashKeyFoundPatch hashKeyFoundPos
+    buf.Emit(X64.shlImm Reg.RCX 1)                        // bucket -> pair index
+    emitDynMapReadAccessorGuard buf dynMissPatches accessorSlowPatches
     buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
-    buf.Emit(X64.shlImm Reg.R11 1)
     buf.Emit(X64.addImm32 Reg.R11 1)
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.R11 4 arrayDataDisp)
     buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
@@ -4953,6 +5018,8 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
     patchRel32 buf jmpShapeMissSlowPatch slowPos
     patchRel32 buf jmpNotOwnSlowPatch slowPos
     for patch in dynMissPatches do
+        patchRel32 buf patch slowPos
+    for patch in accessorSlowPatches do
         patchRel32 buf patch slowPos
     // Call ic_slow_get(obj=rdi, propHash=rsi, icSlotAddr=rdx). RDI is still
     // the globalThis offset loaded above; CurrentNameSymbol was set before the
@@ -10558,6 +10625,11 @@ let compileProgramWithOptions
 
     let (code, patches), finishTicks =
         measureTicks profileEnabled (fun () ->
+            if emitter.ReturnPatches.Count > 0 then
+                emitFlushStackCache emitter
+                let epiloguePos = emitter.Buffer.Position
+                for patch in emitter.ReturnPatches do
+                    patchRel32FromAfterOperand emitter patch epiloguePos
             emitResultInline emitter
             emitRestoreCurrentBaselineFtIdxInline emitter
 

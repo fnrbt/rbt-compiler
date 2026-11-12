@@ -2334,7 +2334,7 @@ let private registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (
 
 /// Decode a primitive chain id before managed compilation and return the raw
 /// executable address. Neither side of this callback transports a JS value.
-let private registerManagedPrimitiveChainToCodeBuiltin (jit: JitCompiler) (callback: DomUnaryDelegate) =
+let private registerManagedPrimitiveChainToCodeBuiltin (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
     domUnaryDelegates <- callback :: domUnaryDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
     let buf = CodeBuffer()
@@ -2352,7 +2352,7 @@ let private registerManagedPrimitiveChainToCodeBuiltin (jit: JitCompiler) (callb
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    registerPrimitiveGeneratedBuiltin jit "browser_compile_classic_script" 1 (buf.ToArray())
+    registerPrimitiveGeneratedBuiltin jit name 1 (buf.ToArray())
 
 /// Register a JS-callable builtin that accepts two Smis and returns one Smi,
 /// with all tag operations handled in generated code.
@@ -3457,40 +3457,32 @@ let compilePageScriptNoGlobalConstFoldAddress (jit: JitCompiler) (source: string
 let compilePageScriptNoGlobalConstFold (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(compilePageScriptNoGlobalConstFoldAddress jit source)
 
-/// Install the browser's consuming UTF-8 source-chain provider. Compilation
-/// happens in managed code; execution below stays on the current JIT stack.
-let registerClassicScriptSourceProvider
+/// Shared protected current-stack entry for classic scripts and module graphs.
+/// A module resolver runs before the independently owned execution deadline.
+let private registerCurrentStackScriptEntry
     (jit: JitCompiler)
-    (takeSource: int -> string option)
-    (compileSource: string -> nativeint)
+    (builtinName: string)
+    (beginName: string)
+    (endName: string)
+    (compileName: string)
+    (resolveCallback: DomUnaryDelegate option)
+    (compileCallback: DomUnaryDelegate)
+    (checkpoint: bool)
     (beginExecution: unit -> int64)
     (endExecution: int64 -> unit)
     : unit =
-    let compileCallback = DomUnaryDelegate(fun chainId ->
-        try
-            match takeSource (int chainId) with
-            | None -> 0L
-            | Some source ->
-                let heap = Js.Runtime.Heap.get()
-                // The callback stub published the outer JIT's allocation pointer.
-                Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-                try
-                    int64 (compileSource source)
-                finally
-                    writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
-        with ex ->
-            eprintfn "[classic-script] compilation failed: %s" ex.Message
-            0L)
-    let compileAddr = registerManagedPrimitiveChainToCodeBuiltin jit compileCallback
+    let resolveAddr =
+        resolveCallback |> Option.map (registerManagedPrimitiveChainToCodeBuiltin jit (builtinName + "_resolve"))
+    let compileAddr = registerManagedPrimitiveChainToCodeBuiltin jit compileName compileCallback
     let beginCallback = DomNullaryDelegate(fun () -> beginExecution ())
     let endCallback = DomUnaryDelegate(fun token -> endExecution token; 0L)
     domNullaryDelegates <- beginCallback :: domNullaryDelegates
     domUnaryDelegates <- endCallback :: domUnaryDelegates
     // Named managed stubs are repatched when a runtime snapshot is restored.
-    let beginAddr = registerManagedPrimitiveBuiltin jit "browser_begin_classic_script_execution" 0 (Marshal.GetFunctionPointerForDelegate(beginCallback))
-    let endAddr = registerManagedPrimitiveBuiltin jit "browser_end_classic_script_execution" 1 (Marshal.GetFunctionPointerForDelegate(endCallback))
+    let beginAddr = registerManagedPrimitiveBuiltin jit beginName 0 (Marshal.GetFunctionPointerForDelegate(beginCallback))
+    let endAddr = registerManagedPrimitiveBuiltin jit endName 1 (Marshal.GetFunctionPointerForDelegate(endCallback))
     let installed =
-        match Js.Runtime.BuiltinRegistry.tryGet "browser_execute_classic_script" with
+        match Js.Runtime.BuiltinRegistry.tryGet builtinName with
         | Some builtin ->
             jit.Segments
             |> Seq.exists (fun segment ->
@@ -3528,13 +3520,49 @@ let registerClassicScriptSourceProvider
         buf.Emit(movMemDisp32Reg Reg.R14 spillDisp Reg.RSP)
         buf.Emit(X64.movImm64 Reg.RDX 1UL)
         buf.Emit(movMemDisp32Reg Reg.R14 spillCountDisp Reg.RDX)
+        // Untraced state below the root frame: 0=no scope, 1=script,
+        // 2=checkpoint after failure, 3=checkpoint after success.
+        buf.Emit(X64.xorRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.push Reg.RDX)
+        match resolveAddr with
+        | Some addr ->
+            buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
+            buf.Emit(X64.push Reg.RAX)
+            buf.EmitCallAddr addr
+            buf.Emit(X64.addImm32 Reg.RSP 8)
+            buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)
+        | None -> ()
+        let resolveFailedPatch =
+            match resolveAddr with
+            | Some _ ->
+                buf.Emit(X64.testRegReg Reg.R15 Reg.R15)
+                let patch = buf.Position
+                buf.Emit(X64.jeRel32 0)
+                Some patch
+            | None -> None
         buf.EmitCallAddr beginAddr
         buf.Emit(movMemDisp32Reg Reg.RBP -128 Reg.RAX)
-        buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
-        buf.Emit(X64.push Reg.RAX)
-        buf.EmitCallAddr compileAddr
-        buf.Emit(X64.addImm32 Reg.RSP 8)
-        buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RDX 1UL)
+        buf.Emit(movMemDisp32Reg Reg.RBP -160 Reg.RDX)
+        match resolveAddr with
+        | Some _ ->
+            // The resolver returns token+1; zero is the failure sentinel.
+            buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
+            buf.Emit(X64.subImm32 Reg.RAX 1)
+            buf.Emit(X64.shlImm Reg.RAX 3)
+            buf.Emit(X64.orImm32 Reg.RAX 1)
+            buf.Emit(X64.push Reg.RAX)
+            buf.EmitCallAddr compileAddr
+            buf.Emit(X64.addImm32 Reg.RSP 8)
+            buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)
+            let patch = resolveFailedPatch.Value
+            buf.PatchInt32(patch + 2, buf.Position - (patch + 6))
+        | None ->
+            buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
+            buf.Emit(X64.push Reg.RAX)
+            buf.EmitCallAddr compileAddr
+            buf.Emit(X64.addImm32 Reg.RSP 8)
+            buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)
         buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 handlerDisp)
         buf.Emit(movMemDisp8Reg Reg.RBP (record 0) Reg.RDX)
         buf.Emit([| 0x48uy; 0x8Duy; 0x05uy; 0uy; 0uy; 0uy; 0uy |])
@@ -3557,7 +3585,7 @@ let registerClassicScriptSourceProvider
         buf.Emit(X64.xorRegReg Reg.RDX Reg.RDX)
         buf.Emit(movMemDisp32Reg Reg.R14 exceptionDisp Reg.RDX)
         buf.Emit(X64.movRegReg Reg.RDX Reg.RSP)
-        buf.Emit(X64.addImm32 Reg.RDX 32)
+        buf.Emit(X64.addImm32 Reg.RDX 40)
         buf.Emit(movMemDisp32Reg Reg.R14 handlerDisp Reg.RDX)
         buf.Emit(X64.testRegReg Reg.R15 Reg.R15)
         let failedPatch = buf.Position
@@ -3566,6 +3594,14 @@ let registerClassicScriptSourceProvider
         buf.Emit(X64.movRegReg Reg.RDI Reg.R14)
         buf.Emit(X64.subImm32 Reg.RDI ContextSize)
         buf.Emit(X64.callReg Reg.R15)
+        if checkpoint then
+            buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+            // Keep the completion rooted while the checkpoint can collect.
+            buf.Emit(movMemDisp32Reg Reg.RBP -136 Reg.RAX)
+            buf.Emit(X64.movImm64 Reg.RDX 3UL)
+            buf.Emit(movMemDisp32Reg Reg.RBP -160 Reg.RDX)
+            buf.EmitCallAddr (Js.Runtime.BuiltinRegistry.getAddress "microtask_checkpoint")
+            buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP -136)
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 0))
         buf.Emit(movMemDisp32Reg Reg.R14 handlerDisp Reg.RDX)
         buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -3594,7 +3630,7 @@ let registerClassicScriptSourceProvider
         buf.Emit(movMemDisp32Reg Reg.R14 baselineFtDisp Reg.RDX)
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 72))
         buf.Emit(movMemDisp32Reg Reg.R14 baselineSiteDisp Reg.RDX)
-        let failedExitPatch = buf.Position
+        let failedCheckpointPatch = buf.Position
         buf.Emit(X64.jmpRel32 0)
 
         // A throw abandons frames below this record; restore the published
@@ -3605,6 +3641,14 @@ let registerClassicScriptSourceProvider
         buf.Emit(movRegMemDisp8 Reg.R14 Reg.RSP 40y)
         buf.Emit(movRegMemDisp8 Reg.R13 Reg.RSP 32y)
         buf.Emit(movRegMemDisp8 Reg.R15 Reg.RSP 48y)
+        if checkpoint then
+            // A checkpoint failure must not replace the original script throw.
+            buf.Emit(movRegMemDisp32 Reg.RDX Reg.RBP -160)
+            buf.Emit(X64.cmpImm32 Reg.RDX 2)
+            let ordinaryThrowPatch = buf.Position
+            buf.Emit(X64.jneRel32 0)
+            buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP -136)
+            buf.PatchInt32(ordinaryThrowPatch + 2, buf.Position - (ordinaryThrowPatch + 6))
         buf.Emit(movMemDisp32Reg Reg.R14 exceptionDisp Reg.RAX)
         buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP 24y)
@@ -3623,13 +3667,45 @@ let registerClassicScriptSourceProvider
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP 72y)
         buf.Emit(movMemDisp32Reg Reg.R14 baselineSiteDisp Reg.RDX)
         buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        let failureCheckpointPos = buf.Position
+        buf.PatchInt32(failedCheckpointPatch + 1, failureCheckpointPos - (failedCheckpointPatch + 5))
+        if checkpoint then
+            // Only an owned script scope gets a checkpoint. Save the original
+            // exception in the counted root and clear the context for jobs.
+            buf.Emit(movRegMemDisp32 Reg.RDX Reg.RBP -160)
+            buf.Emit(X64.cmpImm32 Reg.RDX 1)
+            let skipCheckpointPatch = buf.Position
+            buf.Emit(X64.jneRel32 0)
+            buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exceptionDisp)
+            buf.Emit(movMemDisp32Reg Reg.RBP -136 Reg.RDX)
+            buf.Emit(X64.xorRegReg Reg.RDX Reg.RDX)
+            buf.Emit(movMemDisp32Reg Reg.R14 exceptionDisp Reg.RDX)
+            buf.Emit(X64.movImm64 Reg.RDX 2UL)
+            buf.Emit(movMemDisp32Reg Reg.RBP -160 Reg.RDX)
+            // Reinstall the same handler for a throw from a microtask.
+            buf.Emit(X64.movRegReg Reg.RDX Reg.RBP)
+            buf.Emit(X64.subImm32 Reg.RDX 120)
+            buf.Emit(movMemDisp32Reg Reg.R14 handlerDisp Reg.RDX)
+            buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+            buf.Emit(X64.subImm32 Reg.RSP 160)
+            buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+            buf.EmitCallAddr (Js.Runtime.BuiltinRegistry.getAddress "microtask_checkpoint")
+            buf.Emit(movRegMemDisp32 Reg.RDX Reg.RBP -136)
+            buf.Emit(movMemDisp32Reg Reg.R14 exceptionDisp Reg.RDX)
+            buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 0))
+            buf.Emit(movMemDisp32Reg Reg.R14 handlerDisp Reg.RDX)
+            buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+            buf.PatchInt32(skipCheckpointPatch + 2, buf.Position - (skipCheckpointPatch + 6))
 
         let exitPos = buf.Position
         buf.PatchInt32(successExitPatch + 1, exitPos - (successExitPatch + 5))
-        buf.PatchInt32(failedExitPatch + 1, exitPos - (failedExitPatch + 5))
         // Preserve the returned JS value in the counted root while cleanup runs.
         // ExceptionValue is itself a context root. The token is never traced.
         buf.Emit(movMemDisp32Reg Reg.RBP -136 Reg.RAX)
+        buf.Emit(movRegMemDisp32 Reg.RDX Reg.RBP -160)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        let noScopePatch = buf.Position
+        buf.Emit(X64.jeRel32 0)
         // A throw arrives with RSP at the catch record, not the root frame.
         buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
         buf.Emit(X64.subImm32 Reg.RSP 152)
@@ -3637,6 +3713,7 @@ let registerClassicScriptSourceProvider
         buf.Emit(X64.push Reg.RDX)
         buf.EmitCallAddr endAddr
         buf.Emit(X64.addImm32 Reg.RSP 8)
+        buf.PatchInt32(noScopePatch + 2, buf.Position - (noScopePatch + 6))
         buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP -136)
         buf.Emit(movRegMemDisp32 Reg.RDX Reg.RBP -152)
         buf.Emit(movMemDisp32Reg Reg.R14 spillDisp Reg.RDX)
@@ -3658,7 +3735,65 @@ let registerClassicScriptSourceProvider
         buf.Emit(X64.pop Reg.RBP)
         buf.Emit(X64.ret ())
         let addr, _ = writeCodeBuffer jit buf
-        Js.Runtime.BuiltinRegistry.registerByAddress "browser_execute_classic_script" (int64 addr) 2
+        Js.Runtime.BuiltinRegistry.registerByAddress builtinName (int64 addr) 2
+
+/// Install the browser's consuming UTF-8 source-chain provider.
+let registerClassicScriptSourceProvider
+    (jit: JitCompiler)
+    (takeSource: int -> string option)
+    (compileSource: string -> nativeint)
+    (beginExecution: unit -> int64)
+    (endExecution: int64 -> unit)
+    : unit =
+    let compileCallback = DomUnaryDelegate(fun chainId ->
+        try
+            match takeSource (int chainId) with
+            | None -> 0L
+            | Some source ->
+                let heap = Js.Runtime.Heap.get()
+                Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+                try int64 (compileSource source)
+                finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
+        with ex ->
+            eprintfn "[classic-script] compilation failed: %s" ex.Message
+            0L)
+    registerCurrentStackScriptEntry jit "browser_execute_classic_script"
+        "browser_begin_classic_script_execution" "browser_end_classic_script_execution" "browser_compile_classic_script"
+        None compileCallback false beginExecution endExecution
+    registerCurrentStackScriptEntry jit "browser_execute_page_script"
+        "browser_begin_page_script_execution" "browser_end_page_script_execution" "browser_compile_page_script"
+        None compileCallback true beginExecution endExecution
+
+/// Resolve the graph outside the module deadline; compile it inside that scope.
+/// The provider retains the resolved graph by id until compileGraph consumes it.
+let registerModuleGraphProvider
+    (jit: JitCompiler)
+    (resolveGraph: int -> int option)
+    (compileGraph: int -> nativeint)
+    (beginExecution: unit -> int64)
+    (endExecution: int64 -> unit)
+    : unit =
+    let resolveCallback = DomUnaryDelegate(fun id ->
+        try
+            match resolveGraph (int id) with
+            | Some token when token >= 0 -> int64 token + 1L
+            | Some _ -> invalidArg "resolveGraph" "module token must be nonnegative"
+            | None -> 0L
+        with ex ->
+            eprintfn "[module-script] resolution failed: %s" ex.Message
+            0L)
+    let compileCallback = DomUnaryDelegate(fun id ->
+        try
+            let heap = Js.Runtime.Heap.get()
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            try int64 (compileGraph (int id))
+            finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
+        with ex ->
+            eprintfn "[module-script] compilation failed: %s" ex.Message
+            0L)
+    registerCurrentStackScriptEntry jit "browser_execute_module_script"
+        "browser_begin_module_script_execution" "browser_end_module_script_execution" "browser_compile_module_script"
+        (Some resolveCallback) compileCallback true beginExecution endExecution
 
 
 let private buildDirectBaselineModuleProgram (modules: Js.Compile.ModuleLoader.ResolvedModule list) : Js.Lang.Ast.Program =
@@ -3765,16 +3900,19 @@ let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithH
         useBaselineJIT <- prev
 
 /// Compile a pre-resolved module graph (from URL-based resolution)
-let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : CompiledFuncWithHeap =
+let compileModuleGraphAddress (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : nativeint =
     let prev = useBaselineJIT
     useBaselineJIT <- true
     try
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
         let program = buildDirectBaselineModuleProgram modules
-        compileBaselineAstOrHl true jit compileShapes false program
+        compileBaselineV4 jit compileShapes false program
     finally
         useBaselineJIT <- prev
+
+let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : CompiledFuncWithHeap =
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(compileModuleGraphAddress jit modules)
 
 // ============================================================================
 // IC Slow Path Compilation
@@ -6929,6 +7067,7 @@ let initializeIC (jit: JitCompiler) =
     // chain / objDynMap* builtins, which reference it.
     compileSingleBuiltin jit (createObjDictInsertBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDynMapGetBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjDynMapReadBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDynMapSetBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDynMapGetFlagsBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjDynMapSetFlagsBuiltin ctxAddr) 3 |> ignore
@@ -7302,7 +7441,7 @@ let private drainMicrotasksBounded (maxIterations: int) : int =
 let performMicrotaskCheckpointBounded (maxIterations: int) : int =
     drainMicrotasksBounded maxIterations
 
-let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
+let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context allocation state with the heap before running JIT code.
     // R14 is loaded from the fixed compressed-pointer base. YoungFromBase and
     // AllocEnd track semispace flips; HeapBase must stay anchored before space 0
@@ -7364,18 +7503,19 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
                 // roots: it sits in the native root table for the duration and is
                 // read back afterwards. (A stale result was stringified by the
                 // caller: `await-promise-all` under a collection every 4 KB.)
-                let resultRoot = Js.Runtime.Roots.pushTemporaryRoots [| result |]
-                try
+                if drainMicrotasks then
+                    let resultRoot = Js.Runtime.Roots.pushTemporaryRoots [| result |]
                     try
-                        let drained = drainMicrotasksBounded 10000
-                        writeCtx64 (int ContextOffsets.EntryRBP) 0L
-                    with mtEx ->
-                        eprintfn "[JIT-CRASH] Exception draining microtasks: %s (%s)" mtEx.Message (mtEx.GetType().Name)
-                        eprintfn "[JIT-CRASH] %s" mtEx.StackTrace
-                        writeCtx64 (int ContextOffsets.EntryRBP) 0L
-                finally
-                    result <- (Js.Runtime.Roots.readTemporaryRoots resultRoot 1).[0]
-                    Js.Runtime.Roots.popTemporaryRoots resultRoot
+                        try
+                            let drained = drainMicrotasksBounded 10000
+                            writeCtx64 (int ContextOffsets.EntryRBP) 0L
+                        with mtEx ->
+                            eprintfn "[JIT-CRASH] Exception draining microtasks: %s (%s)" mtEx.Message (mtEx.GetType().Name)
+                            eprintfn "[JIT-CRASH] %s" mtEx.StackTrace
+                            writeCtx64 (int ContextOffsets.EntryRBP) 0L
+                    finally
+                        result <- (Js.Runtime.Roots.readTemporaryRoots resultRoot 1).[0]
+                        Js.Runtime.Roots.popTemporaryRoots resultRoot
             with ex ->
                 eprintfn "[JIT-CRASH] Exception in JIT thread: %s (%s)" ex.Message (ex.GetType().Name)
                 eprintfn "[JIT-CRASH] %s" ex.StackTrace
@@ -7407,3 +7547,9 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Return raw JIT result (32-bit tagged value, zero-extended to int64)
     // Callers either truncate raw tagged bits or convert heap offsets to absolute pointers.
     result
+
+let runWithHeapNamed label func = runWithHeapNamedCore true label func
+
+/// A compiled document turn owns its own checkpoints; do not re-enter JIT
+/// from managed code after it returns, especially while async work is yielded.
+let runWithHeapNamedWithoutCheckpoint label func = runWithHeapNamedCore false label func

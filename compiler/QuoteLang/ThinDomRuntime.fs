@@ -117,6 +117,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         let fn = JsHeap.get vmOperations name
         if JsHeap.kind fn = JsHeap.ValueKind.function_ then fn
         else JsHeap.throwValue (JsHeap.stringLiteral "Missing shared DOM operation")
+    let vmCall0 (name: JsHeap.Name) =
+        JsHeap.call0 (vmOp name) vmOperations
     let vmCall1 (name: JsHeap.Name) (arg: JsHeap.Value) =
         JsHeap.call1 (vmOp name) vmOperations arg
     let vmCall2 (name: JsHeap.Name) (a: JsHeap.Value) (b: JsHeap.Value) =
@@ -319,7 +321,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                 HostBuffer.commitBuilder builder
 
     let locationComponent (part: int64) =
-        textFromChain (HostDom.locationComponentChain part)
+        if vmMode = JsHeap.bool true then vmCall1 (JsHeap.nameLiteral "locationComponent") (JsHeap.int part)
+        else textFromChain (HostDom.locationComponentChain part)
 
     let stringValueStartsWith (left: JsHeap.Value) (prefix: JsHeap.Value) =
         let leftText = JsHeap.toString left
@@ -1709,6 +1712,15 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             i <- i + 1L
         JsHeap.undefined()
 
+    // Timer state is private to this world. Reclassify media tasks there rather
+    // than asking the host to track an ID or select a callback.
+    let markBrowserTask (timerId: JsHeap.Value) =
+        if JsHeap.kind timerId = JsHeap.ValueKind.number then
+            let state = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.browserTimerState
+            if isObjectLike state then
+                let mark = JsHeap.get state (JsHeap.nameLiteral "markBrowserTask")
+                if isFunction mark then JsHeap.call1 mark state timerId |> ignore
+
     let queueMediaSourceOpen (mediaSource: JsHeap.Value) =
         if isMediaSource mediaSource then
             JsHeap.set mediaSource (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "open") |> ignore
@@ -1721,8 +1733,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                         (JsHeap.globalThis())
                         (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue"))
                         (JsHeap.int 0L)
-                if JsHeap.kind timerId = JsHeap.ValueKind.number then
-                    HostTimer.armTimer (JsHeap.intValue timerId) (HostTimer.nowMs()) 3L |> ignore
+                markBrowserTask timerId
             else
                 HostTimer.enqueueMicrotask (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue")) |> ignore
         JsHeap.undefined()
@@ -1761,8 +1772,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                         (JsHeap.globalThis())
                         (JsHeap.functionValue drainSourceBufferUpdateQueue (JsHeap.nameLiteral "SourceBuffer.drainUpdateQueue"))
                         (JsHeap.int 0L)
-                if JsHeap.kind timerId = JsHeap.ValueKind.number then
-                    HostTimer.armTimer (JsHeap.intValue timerId) (HostTimer.nowMs()) 3L |> ignore
+                markBrowserTask timerId
             else
                 HostTimer.enqueueMicrotask (JsHeap.functionValue drainSourceBufferUpdateQueue (JsHeap.nameLiteral "SourceBuffer.drainUpdateQueue")) |> ignore
         JsHeap.undefined()
@@ -2845,7 +2855,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "location")
 
     let documentUrlGetter (_thisArg: JsHeap.Value) =
-        textFromChain (HostDom.locationComponentChain 1L)
+        locationComponent 1L
 
     let documentDefaultViewGetter (_thisArg: JsHeap.Value) =
         JsHeap.globalThis()
@@ -3805,6 +3815,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         if (vmMode = JsHeap.bool true) && JsHeap.arrayLength mutationObservers > 0L then
             vmCall1 (JsHeap.nameLiteral "setMutationRecording") (JsHeap.bool false) |> ignore
         mutationObservers <- JsHeap.newArray 0L
+        if vmMode = JsHeap.bool true then
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.domState (JsHeap.undefined()) |> ignore
         JsHeap.undefined()
     let intersectionObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) (options: JsHeap.Value) =
         let self = constructorTarget thisArg (JsHeap.nameLiteral "IntersectionObserver")
@@ -4327,7 +4339,9 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsHeap.undefined()
 
     let windowMatchMedia (_thisArg: JsHeap.Value) (query: JsHeap.Value) =
-        let matches = HostDom.matchMedia (textChain query) <> 0L
+        let matches =
+            if vmMode = JsHeap.bool true then vmCall1 (JsHeap.nameLiteral "matchMedia") query = JsHeap.bool true
+            else HostDom.matchMedia (textChain query) <> 0L
         let list =
             JsObjectDef.defineDefault<ThinMediaQueryListBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "matches") (JsHeap.bool matches)
@@ -4424,7 +4438,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
 
     let locationToString (thisArg: JsHeap.Value) =
         let overrideHref = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.locationHref
-        if usable overrideHref then JsHeap.toString overrideHref else locationComponent 1L
+        if vmMode = JsHeap.bool true then locationComponent 1L
+        elif usable overrideHref then JsHeap.toString overrideHref else locationComponent 1L
 
     let locationHrefGetter (thisArg: JsHeap.Value) =
         locationToString thisArg
@@ -4472,14 +4487,16 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
 
     let historyPushState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (url: JsHeap.Value) =
         JsHeap.set thisArg (JsHeap.nameLiteral "state") state |> ignore
-        if usable url && HostDom.history 1L 0L (textChain url) <> 0L && (vmMode = JsHeap.bool true) then
-            vmCall1 (JsHeap.nameLiteral "historyUrlChanged") (locationComponent 1L) |> ignore
+        if usable url then
+            let target = if vmMode = JsHeap.bool true then vmCall1 (JsHeap.nameLiteral "historyUrlChanged") url else url
+            HostDom.history 1L 0L (textChain target) |> ignore
         JsHeap.undefined()
 
     let historyReplaceState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (url: JsHeap.Value) =
         JsHeap.set thisArg (JsHeap.nameLiteral "state") state |> ignore
-        if usable url && HostDom.history 2L 0L (textChain url) <> 0L && (vmMode = JsHeap.bool true) then
-            vmCall1 (JsHeap.nameLiteral "historyUrlChanged") (locationComponent 1L) |> ignore
+        if usable url then
+            let target = if vmMode = JsHeap.bool true then vmCall1 (JsHeap.nameLiteral "historyUrlChanged") url else url
+            HostDom.history 2L 0L (textChain target) |> ignore
         JsHeap.undefined()
 
     let scrollCoordinateFromOptions (options: JsHeap.Value) (name: JsHeap.Name) =
@@ -4770,8 +4787,26 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             reportDomError (JsHeap.takeException()) |> ignore
             JsHeap.bool false
         else JsHeap.bool true
+    let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
+        JsHeap.executePageScript (textChainId source) classicSyntaxErrorFactory |> ignore
+        if JsHeap.hasException() then
+            reportDomError (JsHeap.takeException()) |> ignore
+            JsHeap.bool false
+        else JsHeap.bool true
+    let executeModuleScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
+        let payload = JsHeap.concat (JsHeap.concat (JsHeap.toString url) (JsHeap.stringLiteral "\n")) (JsHeap.toString source)
+        JsHeap.executeModuleScript (textChainId payload) classicSyntaxErrorFactory |> ignore
+        if JsHeap.hasException() then
+            reportDomError (JsHeap.takeException()) |> ignore
+            JsHeap.bool false
+        else JsHeap.bool true
+    let navigationPending (_thisArg: JsHeap.Value) =
+        JsHeap.bool (HostTimer.vmHasNavigation() <> 0L)
 
     if (vmMode = JsHeap.bool true) then
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.domState vmOperations |> ignore
+        JsHeap.set (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.browserTimerState)
+            (JsHeap.nameLiteral "__vmTurn") (JsHeap.bool true) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "initializeNode")
             (JsHeap.functionValue initializeNode (JsHeap.nameLiteral "BrowserDom.initializeNode")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "attributeChanged")
@@ -4790,6 +4825,12 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             (JsHeap.functionValue applyMediaState (JsHeap.nameLiteral "BrowserDom.applyMediaState")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "executeScript")
             (JsHeap.functionValue executeScript (JsHeap.nameLiteral "BrowserDom.executeScript")) |> ignore
+        JsHeap.set vmOperations (JsHeap.nameLiteral "executePageScript")
+            (JsHeap.functionValue executePageScript (JsHeap.nameLiteral "BrowserDom.executePageScript")) |> ignore
+        JsHeap.set vmOperations (JsHeap.nameLiteral "executeModuleScript")
+            (JsHeap.functionValue executeModuleScript (JsHeap.nameLiteral "BrowserDom.executeModuleScript")) |> ignore
+        JsHeap.set vmOperations (JsHeap.nameLiteral "navigationPending")
+            (JsHeap.functionValue navigationPending (JsHeap.nameLiteral "BrowserDom.navigationPending")) |> ignore
 
     // ShadyDOM saves "native" window listener methods via the window's
     // prototype chain (window -> Window.prototype), which this engine's global
@@ -4921,8 +4962,16 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     publish (JsHeap.nameLiteral "crypto") (createCryptoObject()) |> ignore
     publish (JsHeap.nameLiteral "trustedTypes") (createTrustedTypesObject()) |> ignore
     publish (JsHeap.nameLiteral "matchMedia") (JsHeap.functionValue windowMatchMedia (JsHeap.nameLiteral "window.matchMedia")) |> ignore
-    publish (JsHeap.nameLiteral "innerWidth") (JsHeap.int (HostDom.viewportWidth())) |> ignore
-    publish (JsHeap.nameLiteral "innerHeight") (JsHeap.int (HostDom.viewportHeight())) |> ignore
+    if vmMode = JsHeap.bool true then
+        let widthGetter (_thisArg: JsHeap.Value) = vmCall0 (JsHeap.nameLiteral "viewportWidth")
+        let heightGetter (_thisArg: JsHeap.Value) = vmCall0 (JsHeap.nameLiteral "viewportHeight")
+        JsObjectDef.ofValue<ThinLocationBrand> globalObj
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "innerWidth") (JsHeap.functionValue widthGetter (JsHeap.nameLiteral "Window.innerWidth.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "innerHeight") (JsHeap.functionValue heightGetter (JsHeap.nameLiteral "Window.innerHeight.get")) true true
+        |> JsObjectDef.value |> ignore
+    else
+        publish (JsHeap.nameLiteral "innerWidth") (JsHeap.int (HostDom.viewportWidth())) |> ignore
+        publish (JsHeap.nameLiteral "innerHeight") (JsHeap.int (HostDom.viewportHeight())) |> ignore
     publish (JsHeap.nameLiteral "scrollTo") (JsHeap.functionValue windowScrollTo (JsHeap.nameLiteral "window.scrollTo")) |> ignore
     publish (JsHeap.nameLiteral "scroll") (JsHeap.functionValue windowScrollTo (JsHeap.nameLiteral "window.scroll")) |> ignore
     publish (JsHeap.nameLiteral "scrollBy") (JsHeap.functionValue windowScrollBy (JsHeap.nameLiteral "window.scrollBy")) |> ignore

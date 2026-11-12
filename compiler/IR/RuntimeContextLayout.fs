@@ -4,6 +4,12 @@ module Js.IR.RuntimeContextLayout
 let ContextSize = 1488
 
 [<Literal>]
+let MicrotaskQueueHead = 120L
+
+[<Literal>]
+let MicrotaskQueueTail = 128L
+
+[<Literal>]
 let ShapeTransitionBucketsBase = 680L
 
 [<Literal>]

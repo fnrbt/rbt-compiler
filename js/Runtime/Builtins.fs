@@ -989,6 +989,9 @@ let hashPropertyName (name: string) : int64 =
 /// Forward stub: the per-object dynamic-map lookup. Declared here (before
 /// ic_slow_get) so the named-read slow path can fall back to the dynamic map.
 let objDynMapGet (obj: int64) (nameStr: int64) : int64 = builtinStub "objDynMapGet"
+/// Observable dynamic-map read; returns the accessor sentinel with getter and
+/// original receiver published in the runtime context, or the data value.
+let objDynMapRead (obj: int64) (nameStr: int64) (receiver: int64) : int64 = builtinStub "objDynMapRead"
 let objDynMapGetFlags (obj: int64) (nameStr: int64) : int64 = builtinStub "objDynMapGetFlags"
 let objGetShapeOwn (startAbs: int64) (nameHash: int64) (receiver: int64) (nameStr: int64) : int64 = builtinStub "objGetShapeOwn"
 let objSetNamedObjectProp (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectProp"
@@ -1262,7 +1265,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         let largeNameStr = int64 (load32i(icDataAddr + icNameStrOffset))
                         let mutable largeFound = 0L
                         if icAddrOk <> 0L && largeNameStr <> 0L then
-                            let dynValue = objDynMapGet (ptr - QMarkers.heapBase()) largeNameStr
+                            let dynValue = objDynMapRead (ptr - QMarkers.heapBase()) largeNameStr obj
                             if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
                                 earlyResult <- dynValue
                                 largeFound <- 1L
@@ -1596,10 +1599,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     bumpCounter icSlowOwnShapeHitCounterAddr
                     ownFound
             else
-                // Own shape miss: named reads must also see the per-object dynamic
-                // map (dynamic keys live there, not the shape). Not IC-cacheable.
+                // Own dynamic hits may be cached; consumers guard their entry flags.
                 let icPropNameStr = int64 (load32i(icDataAddr + icNameStrOffset))
-                let dynOwn = objDynMapGet obj icPropNameStr
+                let dynOwn = objDynMapRead obj icPropNameStr obj
                 if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
                     let ownDynPairIndex = load64i dynMapGetLastPairIndexCounterAddr
                     canonicalizeOwnDynMapKey ptr ownDynPairIndex icPropNameStr
@@ -1688,20 +1690,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     walking <- 0L
                             else
                                 // Not found in this proto's shape — check its dynamic map.
-                                let dynP = objDynMapGet (nextAbs - hb) icPropNameStr
+                                let dynP = objDynMapRead (nextAbs - hb) icPropNameStr obj
                                 if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
-                                    let mutable cellIdx = int64 (load32i(nextDescA + validityCellIdxFieldOffset))
-                                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                                    let cellVal =
-                                        if cellIdx > 0L then int64 (load32i(vcBase + cellIdx))
-                                        else 0L
-                                    if cellVal <= 0L then
-                                        cellIdx <- load64i(ctxAddr + nextValidityCellOffset)
-                                        store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
-                                        store32i(vcBase + cellIdx) 1 |> ignore
-                                        store32i(nextDescA + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
-                                    if ownDeleted = 0L then
-                                        cacheEntry0 shapeIdRaw dynP cellIdx receiverProtoGuard
+                                    // Dynamic metadata and values can change independently of
+                                    // the receiver's shape; do not cache a prototype value.
                                     protoResult <- dynP
                                     protoFound <- 1L
                                     bumpCounter icSlowProtoDynHitCounterAddr
@@ -1987,7 +1979,7 @@ let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                     if mapTag <> dynMapTag then
                                         miss
                                     else
-                                        let value = objDynMapGet liveObj nameStr
+                                        let value = objDynMapRead liveObj nameStr obj
                                         if ((ctx .*-> fun c -> c.PropertyLookupFound) |> deref) = 0L then
                                             miss
                                         elif value = deletedSentinel then
@@ -2464,6 +2456,8 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
 let referenceParameterDeclarations : (string * int list) list =
     [ "baseline_named_get", [ 0; 1 ]            // receiver, nameStr
       "baseline_indexed_get", [ 0; 1 ]          // receiver, numeric string key
+      "js_get_by_val", [ 0; 1 ]                 // receiver, arbitrary property key
+      "js_set_by_val", [ 0; 1; 2 ]              // receiver, arbitrary key, assigned value
       "baseline_named_set", [ 0; 1; 2 ]         // receiver, nameStr, value (returned)
       "baseline_global_lex_cell", [ 0 ]
       "baseline_global_decl_check", [ 0 ]
@@ -2475,6 +2469,7 @@ let referenceParameterDeclarations : (string * int list) list =
       "objDictInsert", [ 0; 1; 2 ]              // map, nameStr, value
       "objDefineOwnPropertyByNameFlags", [ 0; 1; 2; 3 ] // obj, nameStr, value, setter
       "objDynMapSet", [ 0; 1; 2 ]               // obj, nameStr, value
+      "objDynMapRead", [ 0; 1; 2 ]              // owner, key, original receiver
       "objDynMapSetFlags", [ 0; 1 ]             // obj, nameStr
       "objSetNamedObjectPropCachedChild", [ 0; 1; 2 ]
       "objSetNamedObjectPropNewShape", [ 0; 1; 2 ]
@@ -4351,6 +4346,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectProp @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDictInsert @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGet @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapRead @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapSet @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGetFlags @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapSetFlags @>)
@@ -4684,7 +4680,7 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
                             else
                                 true
                         if hasDynMap then
-                            let dynV = objDynMapGet (curAbs - hb) activeNameStr
+                            let dynV = objDynMapRead (curAbs - hb) activeNameStr receiver
                             if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                               result <- dynV
                               lookupFound <- 1L
@@ -4965,7 +4961,7 @@ let createObjGetArrayByNameBuiltin (ctxAddr: int64) : Builtin =
                             if (((int64 (load32i absPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
                                 // Large array: +4 is the Length field, not a companion.
                                 // Expandos live in the per-object dynamic map.
-                                objDynMapGet liveObj nameStr
+                                objDynMapRead liveObj nameStr liveObj
                             else
                                 let companionRaw = int64 (load32i(absPtr + 4L))
                                 if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
@@ -5324,7 +5320,7 @@ let createObjGetFunctionFallbackByHashBuiltin (ctxAddr: int64) : Builtin =
                                 directFound <- 1L
                                 directRes <- r
                             else
-                                let mapResult = objDynMapGet liveCompanion nameStr
+                                let mapResult = objDynMapRead liveCompanion nameStr obj
                                 if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                                     directFound <- 1L
                                     directRes <- mapResult
@@ -7295,6 +7291,50 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "objDynMapGet" quot.Raw
 
+/// Read a dynamic property without changing the raw lookup used by descriptors
+/// and mutation. The raw lookup publishes its bucket index, so metadata can be
+/// inspected without a second hash-table probe.
+let createObjDynMapReadBuiltin (ctxAddr: int64) : Builtin =
+    let foundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let getterOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
+    let receiverOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
+    let pairIndexAddr = dynMapGetLastPairIndexAddr
+    let quot = <@
+        fun (obj: int64) (nameStr: int64) (receiver: int64) ->
+            let value = objDynMapGet obj nameStr
+            if load64i(ctxAddr + foundOffset) = 0L then value
+            else
+                let mutable abs = toAbsolute (int32 obj)
+                let mutable tag = int64 (load32i abs) &&& 0xFFL
+                while tag = 7L do
+                    abs <- toAbsolute (load32i (abs + 4L))
+                    tag <- int64 (load32i abs) &&& 0xFFL
+                let mapRef =
+                    if tag = 2L then
+                        let hdr = ptr<JsObjectHeader> abs
+                        int64 ((JsObject.dynMapSlot hdr .*-> fun s -> s.Value) |> deref)
+                    else
+                        let hdr = ptr<JsLargeArrayHeader> abs
+                        int64 ((hdr .*-> fun h -> h.MapRef) |> deref)
+                let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                let pairIndex = load64i pairIndexAddr
+                let flags =
+                    if flagsRef = 0L || (flagsRef &&& 7L) <> 0L then 7L
+                    else
+                        let encoded = int64 (Arr.get (Arr.open_ (int32 flagsRef)) (pairIndex >>> 1))
+                        if encoded = 0L then 7L
+                        elif (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
+                        else encoded &&& 0x7FL
+                if (flags &&& 8L) <> 0L && value <> 3L then
+                    store64i(ctxAddr + getterOffset) value |> ignore
+                    store64i(ctxAddr + receiverOffset) receiver |> ignore
+                    7L
+                elif (flags &&& 16L) <> 0L then 3L
+                else value
+    @>
+    defineBuiltin "objDynMapRead" quot.Raw
+
 /// Computed string reads (`obj[key]` where key is a runtime string) cannot use
 /// normal named shape IC entries because one call site can see many different
 /// keys. Cache only own dynamic-map hits, where the runtime key is validated
@@ -7475,8 +7515,16 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                                         if pairIndex >= 0L && pairIndex + 1L < cap * 2L then
                                                             let bucketKey = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) |> deref)
                                                             if bucketKey <> 0L && stringEquals liveKey bucketKey then
+                                                                let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                                                                let flags =
+                                                                    if flagsRef = 0L || (flagsRef &&& 7L) <> 0L then 7L
+                                                                    else
+                                                                        let encoded = int64 (Arr.get (Arr.open_ (int32 flagsRef)) (pairIndex >>> 1))
+                                                                        if encoded = 0L then 7L
+                                                                        elif (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
+                                                                        else encoded &&& 0x7FL
                                                                 let bucketValue = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) |> deref)
-                                                                if bucketValue <> 7L then
+                                                                if bucketValue <> 7L && (flags &&& 24L) = 0L then
                                                                     store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                                                                     if perfEnabled then
                                                                         store64i computedDynMapGetCacheHitCounterAddr (load64i computedDynMapGetCacheHitCounterAddr + 1L) |> ignore
@@ -7553,7 +7601,7 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                             store64i computedDynMapGetOwnShapeHitCounterAddr (load64i computedDynMapGetOwnShapeHitCounterAddr + 1L) |> ignore
                                         ownShape
                                     else
-                                        let ownDyn = objDynMapGet liveObj liveKey
+                                        let ownDyn = objDynMapRead liveObj liveKey liveObj
                                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                                             if perfEnabled then
                                                 store64i computedDynMapGetOwnDynFallbackHitCounterAddr (load64i computedDynMapGetOwnDynFallbackHitCounterAddr + 1L) |> ignore
@@ -9887,7 +9935,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                 store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
                 let named = obj_get_by_name objBits keyName
                 if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
-                    objDynMapGet objBits keyName
+                    objDynMapRead objBits keyName objBits
                 else
                     named
             // A number key that is not an array index (`o[1.5]`, `o[-1]`, `o[-0]`, `o[1e21]`,
@@ -9944,7 +9992,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                             store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
                             let named = obj_get_by_name (load64i rootObj) (load64i rootKey)
                             if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
-                                objDynMapGet (load64i rootObj) (load64i rootKey)
+                                objDynMapRead (load64i rootObj) (load64i rootKey) (load64i rootObj)
                             else
                                 named
                         let result =
@@ -9980,7 +10028,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                             store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
                             let named = obj_get_by_name obj liveKey
                             if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
-                                objDynMapGet obj liveKey
+                                objDynMapRead obj liveKey obj
                             else
                                 named
                     else
@@ -9990,7 +10038,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                         let named = obj_get_by_name obj liveKey
                         let result =
                             if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
-                                objDynMapGet obj liveKey
+                                objDynMapRead obj liveKey obj
                             else
                                 named
                         if load64i(ctxAddr + propertyLookupFoundOffset) = 0L && idx >= 0L then
@@ -10725,6 +10773,15 @@ let createBaselineNamedAccessBuiltins
                 let value = callIndirect2 objGetByNameAddr receiver nameStr
                 if value = 7L then callIndirect1 invokeAccessorGetterAddr value else value
 
+        let js_get_by_val (receiver: int64) (key: int64) =
+            let value = obj_get_by_val receiver key
+            if value = 7L then callIndirect1 invokeAccessorGetterAddr value else value
+
+        let js_set_by_val (receiver: int64) (key: int64) (value: int64) =
+            let result = obj_set_by_val receiver key value
+            if result = 7L then callIndirect1 invokeAccessorSetterAddr result |> ignore
+            value
+
         // Array-like indexed reads need the value-key lookup: it recognizes typed
         // array elements after the ordinary named-property lookup misses.
         let baseline_indexed_get (receiver: int64) (nameStr: int64) =
@@ -10736,8 +10793,7 @@ let createBaselineNamedAccessBuiltins
                 let args = int64 (load32i(pkgAbs + 16L))
                 callIndirect3 fnApplyAddr fn thisArg args
             else
-                let value = obj_get_by_val receiver nameStr
-                if value = 7L then callIndirect1 invokeAccessorGetterAddr value else value
+                js_get_by_val receiver nameStr
 
         let baseline_named_set (receiver: int64) (nameStr: int64) (value: int64) =
             // `u.x = v` with u undefined or null is a TypeError (after the value was
@@ -18523,7 +18579,8 @@ let createJsObjectOwnValueByKeyBuiltin (ctxAddr: int64) (invokeAccessorGetterAdd
                         objTag <- int64 (load32i absObj) &&& 0xFFL
 
                     if objTag = 4L then
-                        obj_get_by_name (absObj - QMarkers.heapBase()) keyStr
+                        let got = obj_get_by_name (absObj - QMarkers.heapBase()) keyStr
+                        if got = 7L then callIndirect1 invokeAccessorGetterAddr got else got
                     elif objTag = 2L then
                         let shapeId = int64 (load32i(absObj + 4L))
                         let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
@@ -18561,16 +18618,15 @@ let createJsObjectOwnValueByKeyBuiltin (ctxAddr: int64) (invokeAccessorGetterAdd
                             let got = obj_get_by_name obj keyStr
                             if got = 7L then callIndirect1 invokeAccessorGetterAddr got else got
                         elif foundFlag = 0L then
-                            // Shape miss: the key may live in the per-object dynamic map
-                            // (computed o[expr] writes). Used by JSON.stringify /
-                            // Object.values / Object.entries value lookups.
-                            objDynMapGet (absObj - QMarkers.heapBase()) keyStr
+                            let got = objDynMapRead (absObj - QMarkers.heapBase()) keyStr obj
+                            if got = 7L then callIndirect1 invokeAccessorGetterAddr got else got
                         else
                             found
                     elif objTag = 3L then
                         let companionRaw = int64 (load32i(absObj + 8L))
                         if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
-                            obj_get_by_name companionRaw keyStr
+                            let got = obj_get_by_name obj keyStr
+                            if got = 7L then callIndirect1 invokeAccessorGetterAddr got else got
                         else
                             int64 jsUndefined
                     else

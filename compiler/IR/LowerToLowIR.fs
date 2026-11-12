@@ -911,13 +911,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
                     let coercible = coercibleReadWrapper ctx objAtom
-                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, Low.javaScriptLowBuiltin "obj_get_by_val", [objAtom; keyAtom], b))); cur <- body
+                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, Low.javaScriptLowBuiltin "js_get_by_val", [objAtom; keyAtom], b))); cur <- body
                 | LJsPropSetDyn(obj, key, value, body) ->
                     clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.javaScriptLowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.javaScriptLowBuiltin "js_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsNewArray(var, elems, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var

@@ -2398,6 +2398,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arg4Imp, _, env''''''') = compileExpr env'''''' arg4Expr
         (callFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp; arg2Imp; arg3Imp; arg4Imp], TInt64, env''''''')
 
+    | Call(None, mi, [fnExpr; thisExpr]) when isModuleCall "JsHeap" mi && mi.Name = "call0Protected" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        (callProtectedFunctionWithArgListExpr fnImp thisImp [], TInt64, env'')
+
     | Call(None, mi, [fnExpr; thisExpr; arg0Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call1Protected" ->
         let (fnImp, _, env') = compileExpr env fnExpr
         let (thisImp, _, env'') = compileExpr env' thisExpr
@@ -2411,6 +2416,33 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
         (callProtectedFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp], TInt64, env'''')
 
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr; arg1Expr; arg2Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call3Protected" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
+        let (arg2Imp, _, env''''') = compileExpr env'''' arg2Expr
+        (callProtectedFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp; arg2Imp], TInt64, env''''')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr; arg1Expr; arg2Expr; arg3Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call4Protected" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
+        let (arg2Imp, _, env''''') = compileExpr env'''' arg2Expr
+        let (arg3Imp, _, env'''''') = compileExpr env''''' arg3Expr
+        (callProtectedFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp; arg2Imp; arg3Imp], TInt64, env'''''')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr; arg1Expr; arg2Expr; arg3Expr; arg4Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call5Protected" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
+        let (arg2Imp, _, env''''') = compileExpr env'''' arg2Expr
+        let (arg3Imp, _, env'''''') = compileExpr env''''' arg3Expr
+        let (arg4Imp, _, env''''''') = compileExpr env'''''' arg4Expr
+        (callProtectedFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp; arg2Imp; arg3Imp; arg4Imp], TInt64, env''''''')
+
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "hasException" ->
         (jsBuiltin "js_has_exception" [], TInt64, env)
 
@@ -2420,6 +2452,16 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (chainImp, _, env') = compileExpr env chainExpr
         let (factoryImp, _, env'') = compileExpr env' factoryExpr
         (jsBuiltin "browser_execute_classic_script" [mkSmiExpr chainImp; factoryImp], TInt64, env'')
+
+    | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executeModuleScript" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        let (factoryImp, _, env'') = compileExpr env' factoryExpr
+        (jsBuiltin "browser_execute_module_script" [mkSmiExpr chainImp; factoryImp], TInt64, env'')
+
+    | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executePageScript" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        let (factoryImp, _, env'') = compileExpr env' factoryExpr
+        (jsBuiltin "browser_execute_page_script" [mkSmiExpr chainImp; factoryImp], TInt64, env'')
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "throwValue" ->
         let (valueImp, _, env') = compileExpr env valueExpr
@@ -3544,7 +3586,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // ========================================================================
 
     | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "nowMs" ->
-        (hostBuiltin "browser_host_now_ms" [] |> decodeSmiExpr, TInt64, env)
+        (hostBuiltin "browser_host_now_ms" [], TInt64, env)
 
     | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "eventLoopBudgetMs" ->
         (hostBuiltin "browser_host_event_loop_budget_ms" [] |> decodeSmiExpr, TInt64, env)
@@ -3553,19 +3595,47 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (millisecondsImp, _, env') = compileExpr env millisecondsExpr
         (HL.Seq(hostBuiltin "browser_host_wait_ms" [mkSmiExpr millisecondsImp], intLit 0L), TInt64, env')
 
-    | Call(None, mi, [timerIdExpr; deadlineMsExpr; kindExpr]) when isModuleCall "HostTimer" mi && mi.Name = "armTimer" ->
-        let (timerIdImp, _, env') = compileExpr env timerIdExpr
-        let (deadlineMsImp, _, env'') = compileExpr env' deadlineMsExpr
-        let (kindImp, _, env''') = compileExpr env'' kindExpr
-        (hostBuiltin "browser_host_timer_arm" [mkSmiExpr timerIdImp; mkSmiExpr deadlineMsImp; mkSmiExpr kindImp] |> decodeSmiExpr, TInt64, env''')
+    | Call(None, mi, [countExpr; minAnyExpr; minBrowserTaskExpr]) when isModuleCall "HostTimer" mi && mi.Name = "publishTimerHints" ->
+        let (countImp, _, env') = compileExpr env countExpr
+        let (minAnyImp, _, env'') = compileExpr env' minAnyExpr
+        let (minBrowserTaskImp, _, env''') = compileExpr env'' minBrowserTaskExpr
+        (hostBuiltin "browser_host_timer_publish_hints" [countImp; minAnyImp; minBrowserTaskImp], TInt64, env''')
 
-    | Call(None, mi, [timerIdExpr]) when isModuleCall "HostTimer" mi && mi.Name = "clearTimer" ->
-        let (timerIdImp, _, env') = compileExpr env timerIdExpr
-        (hostBuiltin "browser_host_timer_clear" [mkSmiExpr timerIdImp] |> decodeSmiExpr, TInt64, env')
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "vmSweepAsync" ->
+        (hostBuiltin "browser_vm_sweep_async" [] |> decodeSmiExpr, TInt64, env)
 
-    | Call(None, mi, [preferredKindExpr]) when isModuleCall "HostTimer" mi && mi.Name = "takeDueTimer" ->
-        let (preferredKindImp, _, env') = compileExpr env preferredKindExpr
-        (hostBuiltin "browser_host_timer_take_due" [mkSmiExpr preferredKindImp] |> decodeSmiExpr, TInt64, env')
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "vmNextEvent" ->
+        (hostBuiltin "browser_vm_next_event" [] |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "vmFinishEvent" ->
+        (hostBuiltin "browser_vm_finish_event" [] |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "vmYieldActive" ->
+        (hostBuiltin "browser_vm_yield_active" [] |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "vmHasNavigation" ->
+        (hostBuiltin "browser_vm_has_navigation" [] |> decodeSmiExpr, TInt64, env)
+
+    // Microtask links are raw tagged JS references in 64-bit context slots.
+    // Read their low word as a traced JS value, and keep zero as the empty node.
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "microtaskEmpty" ->
+        (intLit 0L, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "microtaskHead" ->
+        (HL.Load(W32, ctxAddrExpr Js.IR.RuntimeContextLayout.MicrotaskQueueHead), TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "microtaskTail" ->
+        (HL.Load(W32, ctxAddrExpr Js.IR.RuntimeContextLayout.MicrotaskQueueTail), TInt64, env)
+
+    | Call(None, mi, [headExpr]) when isModuleCall "HostTimer" mi && mi.Name = "setMicrotaskHead" ->
+        let (headImp, _, env') = compileExpr env headExpr
+        (HL.Seq(HL.Store(W64, ctxAddrExpr Js.IR.RuntimeContextLayout.MicrotaskQueueHead, headImp), intLit 0L),
+         TInt64, env')
+
+    | Call(None, mi, [tailExpr]) when isModuleCall "HostTimer" mi && mi.Name = "setMicrotaskTail" ->
+        let (tailImp, _, env') = compileExpr env tailExpr
+        (HL.Seq(HL.Store(W64, ctxAddrExpr Js.IR.RuntimeContextLayout.MicrotaskQueueTail, tailImp), intLit 0L),
+         TInt64, env')
 
     | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "asyncReady" ->
         (hostBuiltin "browser_host_async_ready" [] |> decodeSmiExpr, TInt64, env)

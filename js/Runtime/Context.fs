@@ -322,8 +322,8 @@ module ContextOffsets =
     // Exception handling
     let ExceptionHandlerChain = 112L
     // Microtask queue
-    let MicrotaskQueueHead = 120L
-    let MicrotaskQueueTail = 128L
+    let MicrotaskQueueHead = Js.IR.RuntimeContextLayout.MicrotaskQueueHead
+    let MicrotaskQueueTail = Js.IR.RuntimeContextLayout.MicrotaskQueueTail
     // Global object
     let GlobalThis = 136L
     // Validity cells

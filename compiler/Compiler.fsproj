@@ -90,6 +90,7 @@
     <Compile Include="QuoteLang\BrowserWebRtcRuntime.fs" />
     <Compile Include="QuoteLang\BrowserTimerRuntime.fs" />
     <Compile Include="QuoteLang\BrowserPromiseRuntime.fs" />
+    <Compile Include="QuoteLang\BrowserVmTurnRuntime.fs" />
     <Compile Include="QuoteLang\BrowserMessageRuntime.fs" />
     <Compile Include="QuoteLang\BrowserTestRuntime.fs" />
     <Compile Include="NamedFunctions.fs" />

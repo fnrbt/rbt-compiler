@@ -1497,6 +1497,15 @@ let compilePageScriptForNativeExecution (jit: JitCompiler) (source: string) : na
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     entry
 
+/// Prepare a resolved module graph for a protected current-JIT-stack entry.
+let compileModuleGraphForNativeExecution
+    (jit: JitCompiler)
+    (modules: Js.Compile.ModuleLoader.ResolvedModule list) : nativeint =
+    let entry = Js.Compile.Compile.compileModuleGraphAddress jit modules
+    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    entry
+
 let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()

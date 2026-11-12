@@ -17,6 +17,26 @@ let pack : Backend.LanguagePack =
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1 ]
                   Result = BuiltinMetadata.ResultIsRoot }
+              "js_get_by_val",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
+              "js_set_by_val",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1; 2 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
+              "objDynMapRead",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1; 2 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
+              "browser_execute_page_script",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
+              "browser_execute_module_script",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
               "browser_execute_classic_script",
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]

@@ -1111,7 +1111,14 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable bodyChainId = 0L
             let mutable ok = writeMessageLine builder (JsHeap.stringLiteral "BRHTTP2")
             if ok <> 0L then ok <- writeMessageField builder methodText
-            if ok <> 0L then ok <- writeMessageField builder url
+            if ok <> 0L then
+                let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
+                let target =
+                    if JsHeap.kind operations = JsHeap.ValueKind.object then
+                        let resolve = JsHeap.get operations (JsHeap.nameLiteral "resolveUrl")
+                        JsHeap.call1 resolve operations url
+                    else url
+                ok <- writeMessageField builder target
             let headers = collectHeaderPairs headerInit
             let count = JsHeap.arrayLength headers / 2L
             if ok <> 0L then ok <- writeMessageLine builder (JsHeap.toString (JsHeap.int count))
@@ -1912,7 +1919,14 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable bodyChainId = 0L
             let mutable ok = writeMessageLine builder (JsHeap.stringLiteral "BRHTTP2")
             if ok <> 0L then ok <- writeMessageField builder methodText
-            if ok <> 0L then ok <- writeMessageField builder url
+            if ok <> 0L then
+                let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
+                let target =
+                    if JsHeap.kind operations = JsHeap.ValueKind.object then
+                        let resolve = JsHeap.get operations (JsHeap.nameLiteral "resolveUrl")
+                        JsHeap.call1 resolve operations url
+                    else url
+                ok <- writeMessageField builder target
             let headers = collectHeaderPairs headerInit
             let count = JsHeap.arrayLength headers / 2L
             if ok <> 0L then ok <- writeMessageLine builder (JsHeap.toString (JsHeap.int count))
