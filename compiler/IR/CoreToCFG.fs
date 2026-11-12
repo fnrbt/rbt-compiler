@@ -1191,6 +1191,24 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         // Functions not directly called at all → standalone (captures via closure env)
         let extraLambdaLifted, closureOnly =
             capturableRest |> List.partition (fun f -> Set.contains f.Name directCallNamesDeep)
+        // An unreferenced non-closure function still needs a valid standalone
+        // body: it has no environment from which to load its free variables.
+        // Reachability, rather than a raw reference count, also handles dead
+        // recursive helper groups.
+        let unusedLifted, closureOnly =
+            if List.isEmpty closureOnly then [], []
+            else
+                let names = funs |> List.map (fun f -> f.Name) |> Set.ofList
+                let refs t =
+                    Set.intersect names (Set.union (collectFuncAddrsTerm t Set.empty) (freeVarsTerm t Set.empty))
+                let dependencies = funs |> List.map (fun f -> f.Name, refs f.Body) |> Map.ofList
+                let mutable reachable = refs body
+                let mutable changed = true
+                while changed do
+                    let next = reachable |> Set.fold (fun acc name -> Set.union acc (Map.find name dependencies)) reachable
+                    changed <- next <> reachable
+                    reachable <- next
+                closureOnly |> List.partition (fun f -> not (Set.contains f.Name reachable))
         let capturableExtractable = closureEntries @ closureOnly
 
         // Detect cycles among capturableInline functions.
@@ -1240,7 +1258,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         // Merge lambda-lifted functions that are called directly from compiled code.
         // capturableExtractable functions are compiled separately below because they are
         // reached via closures and still need env-based capture access.
-        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ restLifted @ allInlineLifted
+        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ unusedLifted @ restLifted @ allInlineLifted
         // Lambda-lifted functions: extract as standalone with captures as extra params
         let lambdaLiftedRenames =
             lambdaLifted |> List.fold (fun acc (f: C.FunDef) ->
