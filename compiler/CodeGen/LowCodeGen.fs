@@ -3745,6 +3745,13 @@ let computeCallSafepointRootsForTesting (builtins: BuiltinRegistry) (expr: Expr)
 let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Collections.Generic.HashSet<VReg> =
     let jsUsed = System.Collections.Generic.HashSet<VReg>()
     let defined = System.Collections.Generic.HashSet<VReg>()
+    // Vregs can be rebound, so only follow a shift temporary with one definition.
+    let defCounts = System.Collections.Generic.Dictionary<VReg, int>()
+    let noteDef v =
+        defined.Add v |> ignore
+        match defCounts.TryGetValue v with
+        | true, count -> defCounts.[v] <- count + 1
+        | false, _ -> defCounts.[v] <- 1
     // flowsTo.[a] = vregs whose value is derived from a in a way that keeps "is a JS value" open
     let flowsTo = System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.List<VReg>>()
     let heapBase = System.Collections.Generic.HashSet<VReg>()
@@ -3761,7 +3768,9 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
                 flowsTo.[v] <- list
         | Lit _ -> ()
     // Parameters arrive from a caller that treats them as it likes.
-    for i = 0 to paramCount - 1 do jsUsed.Add i |> ignore
+    for i = 0 to paramCount - 1 do
+        jsUsed.Add i |> ignore
+        noteDef i
     let prims = System.Collections.Generic.List<VReg * Op * Atom list>()
     let resolver = ContextLoadResolver()
     let loads = System.Collections.Generic.List<VReg * Width * Atom>()
@@ -3773,9 +3782,9 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
         match work.Pop() with
         | LetAtom(v, a, b) ->
             (match a with Lit n -> resolver.DefineLit(v, n) | Vreg _ -> resolver.Define v)
-            defined.Add v |> ignore; flow a v; work.Push b
+            noteDef v; flow a v; work.Push b
         | LetPrim(v, prim, args, b) ->
-            defined.Add v |> ignore
+            noteDef v
             (match normalizeSemanticPrimop prim, args with
              | LowOp (IAdd W64), [x; y] -> resolver.DefineSum(v, x, y)
              | LowBuiltin "CtxPtr", [] when runtimeContextAddress <> 0L -> resolver.DefineLit(v, runtimeContextAddress)
@@ -3790,24 +3799,24 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
                 args |> List.iteri (fun i a -> if roots.[i] then mark a)
             | _ -> markAll args
             work.Push b
-        | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) -> defined.Add v |> ignore; work.Push b
+        | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) -> noteDef v; work.Push b
         | SetAllocPtr(_, b) -> work.Push b
-        | LetLoad(v, w, ptr, b) -> defined.Add v |> ignore; loads.Add((v, w, ptr)); work.Push b
+        | LetLoad(v, w, ptr, b) -> noteDef v; loads.Add((v, w, ptr)); work.Push b
         | Store(w, ptr, value, b) ->
             (if w = W32 then mark value
              elif w = W64 then contextStores.Add((ptr, value)))
             work.Push b
-        | LetPtrAdd(v, ptr, off, b) -> defined.Add v |> ignore; resolver.DefineSum(v, ptr, off); work.Push b
-        | LetHeapLoad(v, _, ptr, _, b) -> defined.Add v |> ignore; mark ptr; work.Push b
+        | LetPtrAdd(v, ptr, off, b) -> noteDef v; resolver.DefineSum(v, ptr, off); work.Push b
+        | LetHeapLoad(v, _, ptr, _, b) -> noteDef v; mark ptr; work.Push b
         | HeapStore(w, ptr, _, value, b) -> mark ptr; (if w = W32 then mark value); work.Push b
-        | LetICGet(v, o, _, _, b) -> defined.Add v |> ignore; mark o; work.Push b
-        | Call(v, _, args, b) | CallDirect(v, _, args, b) -> defined.Add v |> ignore; markAll args; work.Push b
-        | CallIndirect(v, addr, args, b) -> defined.Add v |> ignore; mark addr; markAll args; work.Push b
-        | JsCall(v, _, t, args, b) -> defined.Add v |> ignore; mark t; markAll args; work.Push b
-        | JsCallIndirect(v, addr, t, args, b) -> defined.Add v |> ignore; mark addr; mark t; markAll args; work.Push b
-        | LetJsNewArray(v, elems, b) -> defined.Add v |> ignore; markAll elems; work.Push b
+        | LetICGet(v, o, _, _, b) -> noteDef v; mark o; work.Push b
+        | Call(v, _, args, b) | CallDirect(v, _, args, b) -> noteDef v; markAll args; work.Push b
+        | CallIndirect(v, addr, args, b) -> noteDef v; mark addr; markAll args; work.Push b
+        | JsCall(v, _, t, args, b) -> noteDef v; mark t; markAll args; work.Push b
+        | JsCallIndirect(v, addr, t, args, b) -> noteDef v; mark addr; mark t; markAll args; work.Push b
+        | LetJsNewArray(v, elems, b) -> noteDef v; markAll elems; work.Push b
         | LetHeapRecord(v, record, elems, b) ->
-            defined.Add v |> ignore
+            noteDef v
             let roots = heapRecordOperandRoots record elems.Length
             elems |> List.iteri (fun i a -> if roots.[i] then mark a)
             work.Push b
@@ -3818,11 +3827,11 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
             for (_, pars, body) in blocks do
                 // A join parameter fed through GotoArgs that is still in this form:
                 // unknown sources, keep it a JS value.
-                for p in pars do defined.Add p |> ignore
+                for p in pars do noteDef p
                 work.Push body
         | Loop(vars, inits, _, body, after) ->
             for (v, a) in List.zip (List.truncate inits.Length vars) (List.truncate vars.Length inits) do
-                defined.Add v |> ignore
+                noteDef v
                 flow a v
             work.Push body; work.Push after
         | PushCatchFrame(ctxAddr, _, body, after) -> mark ctxAddr; work.Push body; work.Push after
@@ -3847,8 +3856,20 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
             match resolver.Const(ptr, 0) with
             | Some addr when contextRootSlotOffsets.Contains (addr - runtimeContextAddress) -> mark value
             | _ -> ()
+    // A 32-bit conversion is `(x << 32) >> 32` (signed or unsigned).
+    // Only its result, not the shifted intermediate, can hold the same reference
+    // as x. Propagate a JS-value use back to x, leaving ordinary shifts as integers.
+    let shiftSources = System.Collections.Generic.Dictionary<VReg, Atom>()
+    for (v, op, args) in prims do
+        match op, args, defCounts.TryGetValue v with
+        | IShl W64, [source; Lit 32L], (true, 1) -> shiftSources.[v] <- source
+        | _ -> ()
     for (v, op, args) in prims do
         match op, args with
+        | (IShr W64 | IShrU W64), [Vreg shifted; Lit 32L] ->
+            match shiftSources.TryGetValue shifted with
+            | true, source -> flow source v
+            | _ -> ()
         | (IMul _ | IDiv _ | IDivU _ | IRem _ | IRemU _ | IShl _ | IShr _ | IShrU _), _ -> ()
         | (ICmp(_, (Lt | Le | Gt | Ge)) | ICmpU(_, (Lt | Le | Gt | Ge))), _ -> ()
         | (ICmp(_, (Eq | Ne)) | ICmpU(_, (Eq | Ne))), [Vreg a; Vreg b] ->
