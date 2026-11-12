@@ -723,13 +723,18 @@ let ensureJitInitialized() =
         // JS_SNAPSHOT_AUTO=0.  The snapshot validates its source hash before
         // restoring any JIT state, so stale caches fall back to slow init.
         let snapshotLoadPath = configuredSnapshotLoadPath()
+        let snapshotRequired = Environment.GetEnvironmentVariable("JS_SNAPSHOT_REQUIRED") = "1"
         let warnNoSnapshot (snapPath: string) (why: string) =
+            if snapshotRequired then
+                invalidOp (sprintf "Required runtime snapshot unusable (%s): %s" why snapPath)
             eprintfn "[snapshot] WARNING: no usable runtime snapshot (%s): %s" why snapPath
             eprintfn "[snapshot] WARNING: compiling the JS runtime now; this start-up takes tens of seconds."
             eprintfn "[snapshot] WARNING: the build writes the snapshot (dotnet build app/App.fsproj, target RuntimeSnapshot)."
         let snapshotLoaded =
             match snapshotLoadPath with
-            | None -> None
+            | None ->
+                if snapshotRequired then invalidOp "A runtime snapshot is required but snapshot loading is disabled"
+                None
             | Some (snapPath, _isAuto) ->
                 if not (System.IO.File.Exists(snapPath)) then
                     warnNoSnapshot snapPath "missing"
@@ -737,6 +742,9 @@ let ensureJitInitialized() =
                 else
                     try
                         let loaded = Js.Runtime.Snapshot.load snapPath
+                        if snapshotRequired && loaded.RuntimeExtension.IsNone then
+                            (loaded.Jit :> IDisposable).Dispose()
+                            invalidOp "Required runtime snapshot has no runtime extension"
                         eprintfn "[snapshot] loaded %s" snapPath
                         Some loaded
                     with ex ->
