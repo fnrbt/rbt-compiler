@@ -133,12 +133,13 @@ module RuntimeContextSlot =
     let arrayIteratorNext = 28L
     // 29..45: iteration protocol and async intrinsics, numbered in CoroutineLayout.ContextSlot.
     // 46..55: language-construct intrinsics, numbered in LangIntrinsicsRuntime.Slot.
-    /// The iteration intrinsics: a fixed-length array (never handed to page code)
+    /// Realm intrinsics: a fixed-length traced array (never handed to page code)
     /// indexed by `IteratorIntrinsic`. Element 0 is %IteratorPrototype%, the one object
     /// every built-in iterator prototype (array, map, set, string, regexp-string,
-    /// generator) inherits from. Created by whichever runtime module needs it first.
-    /// (An array, not hidden slots of %IteratorPrototype%: hidden-slot shapes written
-    /// while the runtime is being installed do not survive the world reset.)
+    /// generator) inherits from. Other entries retain original constructors, symbols,
+    /// and error prototypes independently of writable global bindings. Created by
+    /// whichever runtime module needs it first. An array, rather than hidden slots
+    /// of %IteratorPrototype%, survives the world reset during runtime installation.
     let iteratorIntrinsics = 56L
     /// Smi counter of symbol ids (symbol_alloc): a symbol's property key is "@@s<id>".
     let symbolIdCounter = 57L
@@ -156,7 +157,7 @@ module RuntimeContextSlot =
     let symbolDescriptiveString = 62L
     // 63: RuntimeContextLayout.ReferenceParameterMarkSlot (written by the backend).
 
-/// Indices into the iteration-intrinsics array (RuntimeContextSlot.iteratorIntrinsics).
+/// Indices into the realm-intrinsics array (RuntimeContextSlot.iteratorIntrinsics).
 module IteratorIntrinsic =
     let iteratorPrototype = 0L
     let mapIteratorPrototype = 1L
@@ -194,7 +195,11 @@ module IteratorIntrinsic =
     /// A function reading `value.then` (BrowserPromiseRuntime): the promise resolve
     /// function calls it protected, so a throwing `then` getter rejects the promise.
     let promiseThenReader = 20L
-    let count = 21L
+    /// The original error prototypes, unaffected by writes to global constructors.
+    let errorReferencePrototype = 21L
+    let errorTypePrototype = 22L
+    let errorSyntaxPrototype = 23L
+    let count = 24L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -296,6 +301,12 @@ let call1Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) : Value = failw
 let call2Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) : Value = failwith "QuoteLang marker"
 let hasException () : bool = failwith "QuoteLang marker"
 let takeException () : Value = failwith "QuoteLang marker"
+/// Execute a classic script in the current JS world. The source is a consumed
+/// UTF-8 HostBuffer chain id, not a JS reference crossing the host boundary.
+/// Compilation failure calls errorFactory only on failure, storing its SyntaxError
+/// result in ExceptionValue; an uncaught throw stores its own value unchanged.
+/// Both are read via hasException/takeException.
+let executeClassicScript (_sourceChainId: int64) (_errorFactory: Value) : Value = failwith "QuoteLang marker"
 let throwValue (_value: Value) : Value = failwith "QuoteLang marker"
 
 let globalThis () : Value = failwith "QuoteLang marker"
@@ -341,6 +352,9 @@ module HiddenSlot =
     let weakCollectionNextObjectKey = 204L
     let mapObjectIndex = 205L
     let setObjectIndex = 206L
+    /// Realm-owned classic-script lexical bindings. Lives on globalThis's
+    /// traced hidden storage, never in its observable property namespace.
+    let globalLexicalEnvironment = 207L
     let animationTimeline = 12L
     let keyframeEffectKeyframes = 13L
     let keyframeEffectTiming = 14L
@@ -462,6 +476,10 @@ module HiddenSlot =
     // Thin-DOM id -> HandleTable-handle resolver fn (call1-able from any
     // quotation context; managed primitives can't lower from inlined helpers).
     let domThinIdToHandleFn = 135L
+    /// Strong, GC-traced owner reference from VM CSSOM/DOMTokenList/dataset objects.
+    let domOwnerNode = 163L
+    /// Marks shared nodes whose prototype and inline handlers were initialized.
+    let domInitialized = 164L
     let fetchCompletionId = 119L
     let fetchCompletionStatus = 120L
     let fetchCompletionBodyChain = 121L

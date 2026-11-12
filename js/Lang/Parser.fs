@@ -925,7 +925,8 @@ and private parseCall state =
                 | SVar(_, value)
                 | SLet(_, value) ->
                     value |> Option.exists exprContainsAwait
-                | SConst(_, value) ->
+                | SConst(_, value)
+                | SSyntheticDecl(_, value) ->
                     exprContainsAwait value
                 | SReturn value ->
                     value |> Option.exists exprContainsAwait
@@ -970,8 +971,7 @@ and private parseCall state =
                 | SImport _
                 | SEmpty
                 | SBreak _
-                | SContinue _
-                | SPrivateSymbolDecl _ ->
+                | SContinue _ ->
                     false
             and stmtsContainAwait stmts =
                 List.exists stmtContainsAwait stmts
@@ -1019,6 +1019,7 @@ and private parseCall state =
                 | SVar(n, value) -> SVar(n, Option.map rw value)
                 | SLet(n, value) -> SLet(n, Option.map rw value)
                 | SConst(n, value) -> SConst(n, rw value)
+                | SSyntheticDecl(n, value) -> SSyntheticDecl(n, rw value)
                 | SReturn value -> SReturn(Option.map rw value)
                 | SBlock body -> SBlock(List.map rs body)
                 | SSeq body -> SSeq(List.map rs body)
@@ -1831,7 +1832,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                     match nestedArity with
                     | Some count -> iterTakeExpr initExpr count
                     | None -> initExpr
-                stmts.Insert(insertIdx, makeDecl nestedTmp initExpr)
+                stmts.Insert(insertIdx, SSyntheticDecl(nestedTmp, initExpr))
                 idx <- idx + 1
             else
                 match advance state with
@@ -1937,7 +1938,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                                 match nestedArity with
                                 | Some count -> iterTakeExpr initExpr count
                                 | None -> initExpr
-                            stmts.Insert(insertIdx, makeDecl nestedTmp initExpr)
+                            stmts.Insert(insertIdx, SSyntheticDecl(nestedTmp, initExpr))
                         else
                             match tryConsumeIdent state with
                             | Some varName ->
@@ -1999,7 +2000,7 @@ and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt
         match arity with
         | Some count -> iterTakeExpr initExpr count
         | None -> initExpr
-    let tmpDecl = makeDecl tmpName initExpr
+    let tmpDecl = SSyntheticDecl(tmpName, initExpr)
     SSeq(tmpDecl :: List.ofSeq stmts)
 
 and private parseVarDecl state =
@@ -2658,6 +2659,7 @@ and private parseClassBody state className =
         | SVar(n, Some e) -> SVar(n, Some(rewriteThisExpr selfVar e))
         | SLet(n, Some e) -> SLet(n, Some(rewriteThisExpr selfVar e))
         | SConst(n, e) -> SConst(n, rewriteThisExpr selfVar e)
+        | SSyntheticDecl(n, e) -> SSyntheticDecl(n, rewriteThisExpr selfVar e)
         | SIf(c, t, e) -> SIf(rewriteThisExpr selfVar c, rewriteThisStmt selfVar t, Option.map (rewriteThisStmt selfVar) e)
         | SReturn(Some e) -> SReturn(Some(rewriteThisExpr selfVar e))
         | SWhile(c, b) -> SWhile(rewriteThisExpr selfVar c, rewriteThisStmt selfVar b)
@@ -2730,6 +2732,7 @@ and private parseClassBody state className =
                 | SVar(n, Some e) -> SVar(n, Some(rewriteSuperExpr e))
                 | SLet(n, Some e) -> SLet(n, Some(rewriteSuperExpr e))
                 | SConst(n, e) -> SConst(n, rewriteSuperExpr e)
+                | SSyntheticDecl(n, e) -> SSyntheticDecl(n, rewriteSuperExpr e)
                 | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
                 | SWhile(c, b) -> SWhile(rewriteSuperExpr c, rewriteSuperStmt b)
                 | SDoWhile(b, c) -> SDoWhile(rewriteSuperStmt b, rewriteSuperExpr c)
@@ -2791,6 +2794,10 @@ and private parseClassBody state className =
             // gets the same check from the base class its `super(...)` reaches.
             SExpr(intrinsicCall ClassCallCheck [EThis; EVar className])
             :: (fieldInits @ constructorBody)
+
+    // Constructor bodies, including field initializers and generated guards,
+    // are class code and therefore strict even without a source directive.
+    let fullBody = SExpr(EString "use strict") :: fullBody
 
     // Members are DEFINED, not assigned: methods are non-enumerable data properties and
     // accessors are accessor properties, on the prototype (instance members) or on the
@@ -2871,10 +2878,11 @@ and private parseClassBody state className =
         staticFields |> List.map (fun (name, value) ->
             SExpr(EAssign(EProperty(EVar className, name), value)))
 
-    // Emit SPrivateSymbolDecl for each private field in this class
+    // Private names are represented directly by their ids in expressions; the
+    // corresponding parser-generated declarations are local temporaries.
     let privateSymbolDecls =
         ParserThreadState.PrivateSymbolMap |> Map.toList |> List.map (fun (_name, id) ->
-            SPrivateSymbolDecl id)
+            SSyntheticDecl(sprintf "%%%%private_%d" id, ENumber(float id)))
 
     // Pop private scope
     match ParserThreadState.PrivateSymbolStack with

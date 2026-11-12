@@ -141,6 +141,7 @@ type private ThreadedEmitter = {
     Layout: FunctionLayout
     FunctionName: string
     FunctionIndex: int option
+    GlobalLexicals: Set<string>
     Parameters: string list
     /// Canonical frame slot order, in JsIR declaration order (never name-sorted).
     SnapshotLocals: string list
@@ -413,6 +414,9 @@ let mutable private wordGlobalBindingReadICAddr = 0L
 let mutable private wordGlobalBindingTypeofReadICAddr = 0L
 let mutable private wordGlobalVarDeclareAddr = 0L
 let mutable private wordSemanticGlobalNamedWriteICAddr = 0L
+let private wordGlobalDeclarationAddrs = Array.zeroCreate<int64> 6
+let mutable private wordGlobalLexicalInitAddr = 0L
+let mutable private wordGlobalBindingDeleteAddr = 0L
 let mutable private wordSemanticCallAddr = 0L
 let mutable private wordCallFromStackAddr = 0L
 let mutable private wordCallNoThisFromStackAddr = 0L
@@ -1865,6 +1869,7 @@ let private collectBodyVarDecls (body: Stmt list) =
     for stmt in body do collectVarDeclsInto decls stmt
     decls
 
+
 let private localNamesOfFuncFast (fn: FuncDef) =
     let locals = newNameHashSet()
     match fn.SelfBinding with
@@ -1970,7 +1975,13 @@ let private analyzeProgram (program: Program) =
     let rootDecls = collectBodyDecls program.Body
     let rootGlobalVars =
         match program.Kind with
-        | Script -> collectBodyVarDecls program.Body
+        | Script ->
+            let globals = collectBodyVarDecls program.Body
+            for name, _ in program.ScriptLexicalDecls do
+                globals.Add name |> ignore
+            for name in program.SyntheticLocals do
+                globals.Remove name |> ignore
+            globals
         | Module -> emptyNameHashSet()
     let rootLocals = differenceNameHashSet rootDecls rootGlobalVars
     let raw = analyzeFunctionTree nextId rootLocals program.Body
@@ -2290,6 +2301,9 @@ let resetProcessLocalCachesForTesting () =
     wordGlobalBindingTypeofReadICAddr <- 0L
     wordGlobalVarDeclareAddr <- 0L
     wordSemanticGlobalNamedWriteICAddr <- 0L
+    Array.Clear(wordGlobalDeclarationAddrs, 0, wordGlobalDeclarationAddrs.Length)
+    wordGlobalLexicalInitAddr <- 0L
+    wordGlobalBindingDeleteAddr <- 0L
     wordSemanticCallAddr <- 0L
     wordCallFromStackAddr <- 0L
     wordCallNoThisFromStackAddr <- 0L
@@ -4630,6 +4644,64 @@ let private emitThrowValueInRaxForWord (buf: CodeBuffer) =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.ret())
 
+/// Load a name-table string for an internal global property lookup.
+let private emitConstantNameString (buf: CodeBuffer) (name: string) =
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getNameSymbol name)))
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+
+type private BindingError = BindingReferenceError | BindingTypeError | BindingSyntaxError
+
+let private emitThrowBindingError (buf: CodeBuffer) kind =
+    let intrinsic, name =
+        match kind with
+        | BindingReferenceError -> Js.QuoteLang.JsHeap.IteratorIntrinsic.errorReferencePrototype, "ReferenceError"
+        | BindingTypeError -> Js.QuoteLang.JsHeap.IteratorIntrinsic.errorTypePrototype, "TypeError"
+        | BindingSyntaxError -> Js.QuoteLang.JsHeap.IteratorIntrinsic.errorSyntaxPrototype, "SyntaxError"
+    let intrinsicsOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+        + Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics * 8L
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 (int32 (intrinsicsOffset - int64 contextSize)))
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.RAX
+        (int32 (Js.QuoteLang.TypedPtr.Offsets.ArrayData + intrinsic * 4L)))
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 1 "obj_create"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    // ErrorRuntime's constructors set an own name; creating directly from the
+    // captured prototype avoids consulting an author-replaced constructor.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    emitConstantNameString buf name
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RSI)
+    emitConstantNameString buf "name"
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 3 "obj_define_own_data_by_name"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
+    emitThrowValueInRaxForWord buf
+
+/// CurrentNameSymbol identifies the binding. Preserve the raw IC slot in R9
+/// across the collecting helper; the returned cell itself is a live heap value.
+let private emitGlobalLexicalCellLookup (buf: CodeBuffer) =
+    buf.Emit(X64.push Reg.R9)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 currentNameSymbolDisp)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 1 "baseline_global_lex_cell"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R9)
+
 let private emitReferenceErrorIfMissingGlobal (buf: CodeBuffer) =
     buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.jneRel32 0)
@@ -4712,6 +4784,25 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
     buf.Emit(X64.addImm32 Reg.R10 12)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+
+    // A global lexical binding can be introduced after this IC was compiled,
+    // so it must be checked even on a global-object shape hit.
+    emitGlobalLexicalCellLookup buf
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jeRel32 0)
+    let noLexicalPatch = buf.Position - 4
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RAX (int32 Js.QuoteLang.TypedPtr.Offsets.ArrayData))
+    buf.Emit(X64.cmpImm32 Reg.RDX (int32 (Js.Value.Tagged.mkSmi 2)))
+    buf.Emit(X64.jgeRel32 0)
+    let lexicalInitializedPatch = buf.Position - 4
+    emitThrowBindingError buf BindingReferenceError
+    patchRel32 buf lexicalInitializedPatch buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX (int32 Js.QuoteLang.TypedPtr.Offsets.ArrayData + 4))
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    patchRel32 buf noLexicalPatch buf.Position
 
     // Load globalThis offset into RDI, absolute address into R8.
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
@@ -4910,6 +5001,30 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.R9 Reg.R10 4y)
     buf.Emit(X64.addImm32 Reg.R10 12)
     buf.Emit(X64.push Reg.R10)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    emitGlobalLexicalCellLookup buf
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jeRel32 0)
+    let noLexicalPatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
+    buf.Emit(X64.xorRegReg Reg.RDX Reg.RDX)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 3 "baseline_global_lex_store"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0)
+    buf.Emit(X64.jneRel32 0)
+    let notTdzPatch = buf.Position - 4
+    emitThrowBindingError buf BindingReferenceError
+    patchRel32 buf notTdzPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0)
+    let notConstPatch = buf.Position - 4
+    emitThrowBindingError buf BindingTypeError
+    patchRel32 buf notConstPatch buf.Position
+    buf.Emit(X64.ret())
+    patchRel32 buf noLexicalPatch buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 currentNameSymbolDisp)
 
     // Pop the assigned value off the JS stack into RDX.
     buf.Emit(X64.subImm32 Reg.R13 8)
@@ -4972,6 +5087,38 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileGlobalNamedWriteICWord" buf
 
+/// Delete an unqualified global binding: a declarative binding is never
+/// deletable; otherwise delete the global object's own property.
+let private compileGlobalBindingDeleteWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    emitGlobalLexicalCellLookup buf
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jeRel32 0)
+    let noLexical = buf.Position - 4
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsFalse))
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    patchRel32 buf noLexical buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 currentNameSymbolDisp)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 2 "reflect_delete_property"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    writePerfMappedBuffer jit "b4_global_binding_delete" buf
+
 let private compileGlobalVarDeclareWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
@@ -5004,6 +5151,63 @@ let private compileGlobalVarDeclareWord (jit: JitCompiler) =
     patchRel32 buf jneExistingPatch donePos
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileGlobalVarDeclareWord" buf
+
+/// mode 0/1 validate var/lexical, 2/3/4 install var/let/const, 5
+/// rejects a conflict found between declarations in the same script.
+let private compileGlobalDeclarationWord (jit: JitCompiler) mode =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    if mode = 5 then
+        emitThrowBindingError buf BindingSyntaxError
+    else
+        buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+        buf.Emit(X64.shlImm Reg.RAX 4)
+        buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+        buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R11 nameEntryStringBitsOffset)
+        buf.Emit(X64.movImm64 Reg.RSI (uint64 (if mode < 2 then mode else mode - 2)))
+        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+        emitRootedRawBuiltinCall buf 0 2
+            (if mode < 2 then "baseline_global_decl_check" else "baseline_global_decl_install")
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+        if mode < 2 then
+            buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+            buf.Emit(X64.jeRel32 0)
+            let validPatch = buf.Position - 4
+            emitThrowBindingError buf BindingSyntaxError
+            patchRel32 buf validPatch buf.Position
+        buf.Emit(X64.ret())
+    writePerfMappedBuffer jit (sprintf "b4_global_declaration_%d" mode) buf
+
+/// Initialize the pre-created global lexical cell from the top value.
+let private compileGlobalLexicalInitWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    emitGlobalLexicalCellLookup buf
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jneRel32 0)
+    let cellFound = buf.Position - 4
+    emitThrowBindingError buf BindingReferenceError
+    patchRel32 buf cellFound buf.Position
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
+    buf.Emit(X64.movImm64 Reg.RDX 1UL)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 3 "baseline_global_lex_store"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX 2)
+    buf.Emit(X64.jeRel32 0)
+    let stored = buf.Position - 4
+    emitThrowBindingError buf BindingTypeError
+    patchRel32 buf stored buf.Position
+    buf.Emit(X64.ret())
+    writePerfMappedBuffer jit "b4_global_lexical_init" buf
 
 /// IC-aware named-write word. Uses the emitted site's IC slot. Fast path
 /// requires:
@@ -5197,12 +5401,11 @@ let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsNull))
     buf.Emit(X64.jeRel32 0)
     let jeNullReceiverPatch = buf.Position - 4
-    buf.Emit(X64.movImm64 Reg.RDX 7UL)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    // obj_set_by_val can collect (dynamic-map and shape changes): root the frame.
-    emitRootedRawBuiltinCall buf 16 3 "obj_set_by_val"
+    // The shared deletion builtin checks configurability and also updates
+    // global var bookkeeping after a successful own-property deletion.
+    emitRootedRawBuiltinCall buf 16 2 "reflect_delete_property"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsTrue))
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -7544,6 +7747,21 @@ let private getGlobalVarDeclareWord jit =
     if wordGlobalVarDeclareAddr = 0L then wordGlobalVarDeclareAddr <- compileGlobalVarDeclareWord jit
     wordGlobalVarDeclareAddr
 
+let private getGlobalBindingDeleteWord jit =
+    if wordGlobalBindingDeleteAddr = 0L then
+        wordGlobalBindingDeleteAddr <- compileGlobalBindingDeleteWord jit
+    wordGlobalBindingDeleteAddr
+
+let private getGlobalDeclarationWord jit mode =
+    if wordGlobalDeclarationAddrs.[mode] = 0L then
+        wordGlobalDeclarationAddrs.[mode] <- compileGlobalDeclarationWord jit mode
+    wordGlobalDeclarationAddrs.[mode]
+
+let private getGlobalLexicalInitWord jit =
+    if wordGlobalLexicalInitAddr = 0L then
+        wordGlobalLexicalInitAddr <- compileGlobalLexicalInitWord jit
+    wordGlobalLexicalInitAddr
+
 let private getSemanticNamedWriteICWord jit =
     if wordSemanticNamedWriteICAddr = 0L then wordSemanticNamedWriteICAddr <- compileNamedWriteICWord jit
     wordSemanticNamedWriteICAddr
@@ -8412,6 +8630,15 @@ let private emitGlobalVarDeclare jit emitter name =
     emitThreadedCall emitter (getGlobalVarDeclareWord jit)
     emitI32 emitter (getNameSymbol name)
 
+let private emitGlobalDeclaration jit emitter mode name =
+    emitThreadedCall emitter (getGlobalDeclarationWord jit mode)
+    emitI32 emitter (getNameSymbol name)
+
+let private emitGlobalLexicalInit jit emitter name =
+    emitThreadedCall emitter (getGlobalLexicalInitWord jit)
+    emitI32 emitter (getNameSymbol name)
+    emitDropInline emitter
+
 let private emitGlobalNamedStoreIfNeeded jit emitter name =
     match bindingRef emitter name with
     | Global -> emitGlobalNamedStore jit emitter name
@@ -8837,7 +9064,9 @@ and private compileFunctionBodyIntoSlot
         else
             None
     // The start site and the generator-function wiring use a few eval slots themselves.
-    let valueStackSlots = if suspend.IsSome then max 8 valueStackSlots else valueStackSlots
+    // A binding error temporarily roots the newly-created exception above the
+    // current value stack, including when it interrupts a full expression.
+    let valueStackSlots = (if suspend.IsSome then max 8 valueStackSlots else valueStackSlots) + 1
     // I6: a resumed frame has no caller-pushed arguments, so a suspendable function
     // never reads the rest parameter from the frame; it is always materialised.
     let restFrameReadNames = if suspend.IsSome then Set.empty else computeRestFrameReadNames fn
@@ -8855,6 +9084,7 @@ and private compileFunctionBodyIntoSlot
         Layout = layout
         FunctionName = Js.Compile.JsIR.canonicalFunctionName fn
         FunctionIndex = Some funcIdx
+        GlobalLexicals = Set.empty
         Parameters = fn.Parameters
         SnapshotLocals = declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
         RestFrameReadNames = restFrameReadNames
@@ -9434,6 +9664,12 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             emitThreadedCall emitter (getTernaryBuiltinWord jit name)
         | _ ->
             failwithf "BaselineV4: builtin access supports up to 3 arguments for '%s' (%d provided)" name args.Length
+    | EUnary(Js.Lang.Ast.Delete, EVar name) ->
+        match bindingRef emitter name with
+        | Global ->
+            emitThreadedCallWithValueStackEffect emitter (getGlobalBindingDeleteWord jit) 8 (fun () ->
+                emitI32 emitter (getNameSymbol name))
+        | _ -> emitPushBits jit emitter (int64 Js.Value.Tagged.jsFalse)
     | EUnary(Js.Lang.Ast.Neg, inner) ->
         // Not `0 - x`: that is +0 for x = 0. A Smi other than 0 and the smallest one is
         // negated inline; the rest (-0, heap numbers, values to convert) is js_neg_runtime.
@@ -9854,16 +10090,22 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         for stmt in body do emitStmt jit emitter stmt
     | SVarDecl decls ->
         for decl in decls do
-            match decl.Value with
-            | Some value ->
-                emitExpr jit emitter value
-                emitStoreLocalAndDropInline jit emitter decl.Name
-            | None ->
-                match decl.Kind with
-                | Var -> emitGlobalVarDeclareIfNeeded jit emitter decl.Name
-                | Let
-                | Const ->
-                    emitInitializeUndefinedAndDropInline jit emitter decl.Name
+            if decl.Kind <> Var && Set.contains decl.Name emitter.GlobalLexicals then
+                match decl.Value with
+                | Some value -> emitExpr jit emitter value
+                | None -> emitPushUndefinedInline emitter
+                emitGlobalLexicalInit jit emitter decl.Name
+            else
+                match decl.Value with
+                | Some value ->
+                    emitExpr jit emitter value
+                    emitStoreLocalAndDropInline jit emitter decl.Name
+                | None ->
+                    match decl.Kind with
+                    | Var -> emitGlobalVarDeclareIfNeeded jit emitter decl.Name
+                    | Let
+                    | Const ->
+                        emitInitializeUndefinedAndDropInline jit emitter decl.Name
     | SFunctionDecl(_, _) ->
         emitter.NextChildIndex <- emitter.NextChildIndex + 1
     | SReturn value ->
@@ -10176,6 +10418,7 @@ let compileProgramWithOptions
         else
             None
     let lazyStubBatch = ResizeArray<string * int>()
+    let globalLexicalDecls = program.ScriptLexicalDecls
     let layout, analyzeTicks = measureTicks profileEnabled (fun () -> analyzeProgram program)
     let valueStackSlots, stackSlotsTicks =
         measureTicks profileEnabled (fun () -> stmtListValueStackSlots program.Body)
@@ -10187,6 +10430,7 @@ let compileProgramWithOptions
         Layout = layout
         FunctionName = Js.Compile.JsIR.ScriptFunctionName
         FunctionIndex = None
+        GlobalLexicals = globalLexicalDecls |> Seq.map fst |> Set.ofSeq
         Parameters = []
         SnapshotLocals = declarationOrderedLocalNames layout None [] None program.Body
         RestFrameReadNames = Set.empty
@@ -10203,7 +10447,7 @@ let compileProgramWithOptions
         LocalRootDisps = ResizeArray()
         RestFrameReads = System.Collections.Generic.SortedDictionary<int, int32>()
         RestFrameCopyJump = None
-        ValueStackSlots = valueStackSlots
+        ValueStackSlots = valueStackSlots + 1
         ReturnPatches = ResizeArray()
         Labels = System.Collections.Generic.Dictionary<string, LabelTarget>(StringComparer.Ordinal)
         WordCount = 0
@@ -10246,6 +10490,36 @@ let compileProgramWithOptions
         measureUnitTicks profileEnabled (fun () ->
             let hoistedDecls =
                 if emitter.Layout.Children.Length = 0 then [] else hoistedFunctionDecls program.Body
+            if program.Kind = Script then
+                let syntheticLocals = Set.ofList program.SyntheticLocals
+                let vars =
+                    Seq.append
+                        (program.Body |> Seq.collect stmtVarDecls)
+                        (hoistedDecls |> Seq.map (fun (name, _, _) -> name))
+                    |> Seq.filter (fun name -> not (Set.contains name syntheticLocals))
+                    |> Seq.distinct
+                    |> Seq.toList
+                let varSet = Set.ofList vars
+                let seen = newNameHashSet()
+                let conflict =
+                    globalLexicalDecls
+                    |> List.tryPick (fun (name, _) ->
+                        if not (seen.Add name) || Set.contains name varSet then Some name
+                        else None)
+                match conflict with
+                | Some name -> emitGlobalDeclaration jit emitter 5 name
+                | None -> ()
+                // Validate the entire declaration set before installing any
+                // binding or running a hoisted function initializer.
+                for name, _ in globalLexicalDecls do
+                    emitGlobalDeclaration jit emitter 1 name
+                for name in vars do
+                    emitGlobalDeclaration jit emitter 0 name
+                for name, kind in globalLexicalDecls do
+                    emitGlobalDeclaration jit emitter (if kind = Const then 4 else 3) name
+                for name in vars do
+                    emitGlobalDeclaration jit emitter 2 name
+                    emitGlobalVarDeclare jit emitter name
             if not (List.isEmpty hoistedDecls) then
                 let escapingFunctionRefs =
                     if emitter.DeferFunctionBodies then Set.empty

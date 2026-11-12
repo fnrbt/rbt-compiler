@@ -991,6 +991,21 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.functionValue arrayIteratorStep (JsHeap.nameLiteral "arrayIteratorStep"))
             |> ignore
 
+            // ErrorRuntime is installed before ArrayRuntime. Preserve the
+            // realm's original prototypes in the traced intrinsics array:
+            // declaration/TDZ errors must not consult author-replaced globals.
+            let realmIntrinsics = iteratorIntrinsics ()
+            let globalObject = JsHeap.globalThis ()
+            JsHeap.arraySet realmIntrinsics JsHeap.IteratorIntrinsic.errorReferencePrototype
+                (JsHeap.get (JsHeap.get globalObject (JsHeap.nameLiteral "ReferenceError"))
+                    (JsHeap.nameLiteral "prototype")) |> ignore
+            JsHeap.arraySet realmIntrinsics JsHeap.IteratorIntrinsic.errorTypePrototype
+                (JsHeap.get (JsHeap.get globalObject (JsHeap.nameLiteral "TypeError"))
+                    (JsHeap.nameLiteral "prototype")) |> ignore
+            JsHeap.arraySet realmIntrinsics JsHeap.IteratorIntrinsic.errorSyntaxPrototype
+                (JsHeap.get (JsHeap.get globalObject (JsHeap.nameLiteral "SyntaxError"))
+                    (JsHeap.nameLiteral "prototype")) |> ignore
+
             JsObjectDef.ofValue<ArrayPrototypeBrand> arrayProtoValue
                 |> JsObjectDef.defineProperty
                     (JsHeap.nameLiteral "constructor")

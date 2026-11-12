@@ -16,4 +16,8 @@ let pack : Backend.LanguagePack =
             [ "baseline_indexed_get",
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
+              "browser_execute_classic_script",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
                   Result = BuiltinMetadata.ResultIsRoot } ] }

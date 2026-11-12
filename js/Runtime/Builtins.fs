@@ -2465,6 +2465,11 @@ let referenceParameterDeclarations : (string * int list) list =
     [ "baseline_named_get", [ 0; 1 ]            // receiver, nameStr
       "baseline_indexed_get", [ 0; 1 ]          // receiver, numeric string key
       "baseline_named_set", [ 0; 1; 2 ]         // receiver, nameStr, value (returned)
+      "baseline_global_lex_cell", [ 0 ]
+      "baseline_global_decl_check", [ 0 ]
+      "baseline_global_decl_install", [ 0 ]
+      "baseline_global_lex_store", [ 0; 1 ]
+      "reflect_delete_property", [ 0; 1 ]
       "objGetShapeChain", [ 2; 3 ]              // receiver, nameStr
       "objSetNamedObjectPropEnsureCapacity", [ 0 ] // the object (re-read after its allocation)
       "objDictInsert", [ 0; 1; 2 ]              // map, nameStr, value
@@ -2572,6 +2577,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let icDataBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICDataBase"))
     let icSlotCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICSlotCount"))
     let invalidICShapeId = 0xDEADBEEFL
+    let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let youngFromBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("YoungFromBase"))
     let youngToBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("YoungToBase"))
     let youngSizeOffset = int64 (Marshal.OffsetOf<RuntimeContext>("YoungSize"))
@@ -3435,13 +3441,16 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     dwi <- dwi + 1L
 
             if pauseRecord <> 0L then gcPauseStamp (pauseRecord + 24L)
-            // An inline cache holds shape ids and offsets, which do not move, and for an
-            // inherited property the value itself. A nursery collection clears a cache only
-            // if such a value was in the nursery; a full one clears them all.
+            // Inherited entries cache their value in ByteOffset; dynamic-map
+            // entries cache the string key in ShapeId's upper word. Neither may
+            // retain a nursery reference after evacuation.
             let youngLimit = oldGenBase - heapBase
             let rec gcHoldsYoung (entryAddr: int64) (youngLimit: int64) : bool =
-                let cached = int64 (load32i (entryAddr + 8L))
-                load32i (entryAddr + 12L) <> 0 && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
+                let guard = int64 (load32i (entryAddr + 12L))
+                let cached =
+                    if guard = ownDynMapICGuardId then int64 (load32i (entryAddr + 4L))
+                    else int64 (load32i (entryAddr + 8L))
+                guard <> 0L && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
             let mutable ici = 0L
@@ -3450,7 +3459,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let icData = ptr<NamedICData> icAddr
                 let payload = icData .*-> fun ic -> ic.Payload
                 let payloadAddr = icAddr + icPayloadOff
-                if int64 (load32i (payloadAddr + 4L)) <> 0L then
+                // Computed-write caches use Entry0 directly without publishing
+                // the generic polymorphic State field.
+                if int64 (load32i (payloadAddr + 4L)) <> 0L
+                   || int64 (load32i (payloadAddr + 20L)) = ownDynMapICGuardId then
                     if isFull
                        || gcHoldsYoung (payloadAddr + 8L) youngLimit
                        || gcHoldsYoung (payloadAddr + 24L) youngLimit
@@ -3631,6 +3643,7 @@ let arr_set (arr: int64) (idx: int64) (value: int64) : int64 = builtinStub "arr_
 let js_throw_range_error () : int64 = builtinStub "js_throw_range_error"
 let method_arr_push (arr: int64) (value: int64) : int64 = builtinStub "method_arr_push"
 let js_object_define_property (_this: int64) (obj: int64) (nameStr: int64) (desc: int64) : int64 = builtinStub "js_object_define_property"
+let js_object_get_own_property_descriptor (_this: int64) (obj: int64) (nameStr: int64) : int64 = builtinStub "js_object_get_own_property_descriptor"
 
 /// Set a property on an object by string name at runtime
 /// Hashes the string, creates a new shape with the property, writes value
@@ -4305,6 +4318,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_create @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_create_default @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_object_define_property @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_object_get_own_property_descriptor @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objGetShapeChain @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objGetShapeOwn @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objGetProtoByName @>)
@@ -10610,7 +10624,95 @@ let createBaselineNamedAccessBuiltins
     : Builtin list =
     let runtimeTypeErrorThrowerOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
+    let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
+    let globalLexicalSlot = Js.QuoteLang.JsHeap.HiddenSlot.globalLexicalEnvironment
     defineBuiltins <@
+        // The environment is reachable only through globalThis's traced hidden
+        // storage. Its own hidden slots hold separate lexical and var maps.
+        // Cells are [state, value], with state 0/1 for uninitialized let/const
+        // and 2/3 after initialization.
+        let baseline_global_lex_cell (nameStr: int64) =
+            let globalObj = int64 (load32i (contextBase() + globalThisOffset))
+            let env = hidden_slot_get globalObj globalLexicalSlot
+            if env = 3L then 3L
+            else
+                let lex = hidden_slot_get env 1L
+                if lex = 3L then 3L else internal_prop_get lex nameStr
+
+        // Return 1 for a declaration conflict, otherwise 0. This is a pure
+        // validation pass: a failing script must not install any bindings.
+        let baseline_global_decl_check (nameStr: int64) (lexical: int64) =
+            let globalObj = int64 (load32i (contextBase() + globalThisOffset))
+            let env = hidden_slot_get globalObj globalLexicalSlot
+            let existingLex =
+                if env = 3L then 3L
+                else
+                    let lex = hidden_slot_get env 1L
+                    if lex = 3L then 3L else internal_prop_get lex nameStr
+            if existingLex <> 3L then 1L
+            elif lexical = 0L then 0L
+            else
+                let existingVar =
+                    if env = 3L then 3L
+                    else
+                        let vars = hidden_slot_get env 2L
+                        if vars = 3L then 3L else internal_prop_get vars nameStr
+                if existingVar <> 3L then 1L
+                else
+                    // A lexical declaration also cannot shadow a restricted
+                    // (non-configurable) own global property.
+                    let desc = js_object_get_own_property_descriptor 3L globalObj nameStr
+                    if desc = 3L then 0L
+                    else
+                        let configurable = obj_get_by_name desc (int64 (Str.literal "configurable"))
+                        if configurable = int64 jsFalse then 1L else 0L
+
+        // kind: 0=var/function, 1=let, 2=const.
+        let baseline_global_decl_install (nameStr: int64) (kind: int64) =
+            let globalObj = int64 (load32i (contextBase() + globalThisOffset))
+            let previous = hidden_slot_get globalObj globalLexicalSlot
+            let env =
+                if previous <> 3L then previous
+                else
+                    let created = obj_create 2L
+                    hidden_slot_set globalObj globalLexicalSlot created |> ignore
+                    created
+            let slot = if kind = 0L then 2L else 1L
+            let oldMap = hidden_slot_get env slot
+            let map =
+                if oldMap <> 3L then oldMap
+                else
+                    let created = obj_create 2L
+                    hidden_slot_set env slot created |> ignore
+                    created
+            if kind = 0L then
+                internal_prop_set map nameStr (int64 jsTrue) |> ignore
+            else
+                let cell = Arr.create 2L
+                Arr.set cell 0L (mkSmi (int32 (kind - 1L)))
+                Arr.set cell 1L jsUndefined
+                let cellBits = int64 (Arr.finish cell)
+                internal_prop_set map nameStr cellBits |> ignore
+            0L
+
+        // Return 0 for TDZ, 1 for const assignment, 2 for success.
+        // Initialization is separate from assignment even for let without an
+        // initializer; its value becomes undefined at its declaration.
+        let baseline_global_lex_store (cell: int64) (value: int64) (initialize: int64) =
+            let state = arr_get cell (int64 (mkSmi 0))
+            let n = state >>> 3
+            if initialize <> 0L then
+                if n >= 2L then 1L
+                else
+                    arr_set cell (int64 (mkSmi 1)) value |> ignore
+                    arr_set cell (int64 (mkSmi 0)) (int64 (mkSmi (int32 (n + 2L)))) |> ignore
+                    2L
+            elif n < 2L then 0L
+            elif n = 3L then 1L
+            else
+                arr_set cell (int64 (mkSmi 1)) value |> ignore
+                2L
+
         let baseline_named_get (receiver: int64) (nameStr: int64) =
             let proxyCall = callIndirect2 proxyPrepareGetCallAddr receiver nameStr
             if proxyCall <> 3L then
@@ -10806,6 +10908,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let setByValOrig = origAddr "obj_set_by_val"
     let inOrig = origAddr "js_in"
     let definePropertyOrig = origAddr "js_object_define_property"
+    let deletePropertyOrig = origAddr "reflect_delete_property"
     // GC: an operand converted first (`pa`) is held while the other one is converted,
     // and that conversion runs page code (valueOf / toString / Symbol.toPrimitive),
     // which allocates and can collect. `pa` is only passed on (through callIndirect):
@@ -11130,6 +11233,13 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 store64i (contextBase() + referenceMarkOffset) obj |> ignore
                 let k = coerce_toPropertyKey key
                 callIndirect2 inOrig k obj
+
+        let reflect_delete_property (obj: int64) (key: int64) =
+            if not (coerce_keyIsObject key) then callIndirect2 deletePropertyOrig obj key
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect2 deletePropertyOrig obj k
 
         /// Object.defineProperty, and through it the members of a class body and the
         /// accessors / computed data of object literals (LangIntrinsicsRuntime).
@@ -17696,8 +17806,24 @@ let createReflectDefinePropertyBuiltin () : Builtin =
 
 let createReflectDeletePropertyBuiltin () : Builtin =
     let symbolToKeyCellAddr = Js.QuoteLang.JsHeap.symbolToKeyCellAddress
+    let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
+    let globalLexicalSlot = Js.QuoteLang.JsHeap.HiddenSlot.globalLexicalEnvironment
     let quot = <@
         fun (target: int64) (prop: int64) ->
+            let clearGlobalVarRecord (obj: int64) (name: int64) =
+                let mutable live = obj
+                if live <> 0L && (live &&& 7L) = 0L then
+                    let mutable abs = toAbsolute (int32 live)
+                    while load8i abs = 7L do
+                        live <- int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 live)
+                    let globalObj = int64 (load32i (contextBase() + globalThisOffset))
+                    if live = globalObj then
+                        let env = hidden_slot_get globalObj globalLexicalSlot
+                        if env <> int64 jsUndefined then
+                            let vars = hidden_slot_get env 2L
+                            if vars <> int64 jsUndefined && internal_prop_get vars name <> int64 jsUndefined then
+                                internal_prop_set vars name (int64 jsUndefined) |> ignore
             let key =
                 if (prop &&& 7L) = 6L ||
                    ((prop &&& 7L) = 0L && prop <> 0L && load8i (toAbsolute (int32 prop)) = 5L) then
@@ -17706,6 +17832,7 @@ let createReflectDeletePropertyBuiltin () : Builtin =
                     to_string prop
             let flags = obj_get_prop_flags target key
             if flags = int64 (mkSmi (-1)) then
+                clearGlobalVarRecord target key
                 int64 jsTrue
             elif (((flags >>> 3) &&& 4L) = 0L) then
                 int64 jsFalse
@@ -17748,6 +17875,7 @@ let createReflectDeletePropertyBuiltin () : Builtin =
                             if ((flags >>> 3) &&& 0x18L) <> 0L then
                                 obj_set_prop_flags owner key 7L |> ignore
                             objDeleteOwnByNameFast owner key |> ignore
+                clearGlobalVarRecord target key
                 int64 jsTrue
     @>
     defineBuiltin "reflect_delete_property" quot.Raw

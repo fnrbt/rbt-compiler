@@ -127,6 +127,8 @@ and Stmt =
     | SVar of string * Expr option       // var x = expr; (function-scoped, hoisted)
     | SLet of string * Expr option       // let x = expr; (block-scoped)
     | SConst of string * Expr            // const x = expr; (block-scoped, immutable)
+    // A parser-generated temporary, never a source-level declaration.
+    | SSyntheticDecl of string * Expr
     // Expression statement
     | SExpr of Expr                      // expr;
     // Block
@@ -171,8 +173,6 @@ and Stmt =
     | SImport of ImportClause * string           // import { ... } from "path"
     | SExport of ExportClause                    // export ...
     | SExportDefault of Expr                     // export default expr
-    // Private class field symbol declaration (the front-end creates a generated var holding Symbol())
-    | SPrivateSymbolDecl of int
 
 /// Import clause variants
 and ImportClause =
@@ -367,6 +367,7 @@ and stmtFreeVars (stmt: Stmt) : string list =
     | SLet(name, Some expr) -> Set.remove name (exprFreeVars expr) |> Set.toList
     | SLet(_, None) -> []
     | SConst(name, expr) -> Set.remove name (exprFreeVars expr) |> Set.toList
+    | SSyntheticDecl(name, expr) -> Set.remove name (exprFreeVars expr) |> Set.toList
     | SExpr e -> exprFreeVars e |> Set.toList
     | SBlock stmts -> stmts |> List.collect stmtFreeVars
     // SSeq is a non-scoping statement list wrapper used by desugaring passes.
@@ -440,7 +441,6 @@ and stmtFreeVars (stmt: Stmt) : string list =
     | SExport(ExportFrom _) -> []
     | SExport(ExportAllFrom _) -> []
     | SExportDefault e -> exprFreeVars e |> Set.toList
-    | SPrivateSymbolDecl _ -> []
 
 /// Rewrite $name calls to EBuiltinCall nodes (prelude-only AST pass)
 /// Converts ECall(EVar "$name", args) → EBuiltinCall("name", args)
@@ -497,8 +497,10 @@ and private rewriteStmt (stmt: Stmt) : Stmt =
     | SVar(name, Some e) -> SVar(name, Some(rewriteExpr e))
     | SLet(name, Some e) -> SLet(name, Some(rewriteExpr e))
     | SConst(name, e) -> SConst(name, rewriteExpr e)
+    | SSyntheticDecl(name, e) -> SSyntheticDecl(name, rewriteExpr e)
     | SExpr e -> SExpr(rewriteExpr e)
     | SBlock stmts -> SBlock(stmts |> List.map rewriteStmt)
+    | SSeq stmts -> SSeq(stmts |> List.map rewriteStmt)
     | SIf(cond, t, e) -> SIf(rewriteExpr cond, rewriteStmt t, e |> Option.map rewriteStmt)
     | SWhile(cond, body) -> SWhile(rewriteExpr cond, rewriteStmt body)
     | SDoWhile(body, cond) -> SDoWhile(rewriteStmt body, rewriteExpr cond)
@@ -536,7 +538,7 @@ let private collectDeclaredNamesInBody (stmts: Stmt list) : Set<string> =
     let names = ResizeArray<string>()
     let rec walkStmt s =
         match s with
-        | SVar(name, _) | SLet(name, _) | SConst(name, _) -> names.Add(name)
+        | SVar(name, _) | SLet(name, _) | SConst(name, _) | SSyntheticDecl(name, _) -> names.Add(name)
         | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> names.Add(name)
         | SBlock stmts | SSeq stmts -> stmts |> List.iter walkStmt
         | SIf(_, t, e) -> walkStmt t; e |> Option.iter walkStmt
@@ -581,6 +583,11 @@ let desugarWithBody (withVarName: string) (enclosingScope: Set<string>) (body: S
                 EBinary(In, EString name, withObj),
                 EProperty(withObj, name),
                 EVar name)
+        | EUnary(Delete, EVar name) when shouldRewrite name ->
+            ETernary(
+                EBinary(In, EString name, withObj),
+                EUnary(Delete, EProperty(withObj, name)),
+                EUnary(Delete, EVar name))
         | EAssign(EVar name, rhs) when shouldRewrite name ->
             let rhs' = rExpr excluded rhs
             ETernary(
@@ -651,6 +658,7 @@ let desugarWithBody (withVarName: string) (enclosingScope: Set<string>) (body: S
         | SVar(name, init) -> SVar(name, init |> Option.map (rExpr excluded))
         | SLet(name, init) -> SLet(name, init |> Option.map (rExpr excluded))
         | SConst(name, init) -> SConst(name, rExpr excluded init)
+        | SSyntheticDecl(name, init) -> SSyntheticDecl(name, rExpr excluded init)
         | SReturn(Some e) -> SReturn(Some(rExpr excluded e))
         | SBlock stmts -> SBlock(stmts |> List.map (rStmt excluded))
         | SSeq stmts -> SSeq(stmts |> List.map (rStmt excluded))

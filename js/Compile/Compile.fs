@@ -2327,6 +2327,28 @@ let private registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (
     buf.Emit(X64.ret ())
     registerPrimitiveGeneratedBuiltin jit name 1 (buf.ToArray()) |> ignore
 
+/// Decode a primitive chain id before managed compilation and return the raw
+/// executable address. Neither side of this callback transports a JS value.
+let private registerManagedPrimitiveChainToCodeBuiltin (jit: JitCompiler) (callback: DomUnaryDelegate) =
+    domUnaryDelegates <- callback :: domUnaryDelegates
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    buf.Emit(X64.sarImm Reg.RDI 3)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    registerPrimitiveGeneratedBuiltin jit "browser_compile_classic_script" 1 (buf.ToArray())
+
 /// Register a JS-callable builtin that accepts two Smis and returns one Smi,
 /// with all tag operations handled in generated code.
 let private registerManagedPrimitiveSmiArgSmiResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
@@ -2994,7 +3016,7 @@ let private compileBaselineV4
     (compileShapes: Js.Object.Shape.ShapeRegistry)
     (deferFunctionBodies: bool)
     (program: Js.Lang.Ast.Program)
-    : CompiledFuncWithHeap =
+    : nativeint =
     let profileEnabled = baselineV4ProfileEnabled()
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let initTicks =
@@ -3075,7 +3097,7 @@ let private compileBaselineV4
             p.NestedFunctionBytes
             p.NestedFunctionWriteUs
             (result.Code.Length + p.NestedFunctionBytes)
-    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    addr
 
 let private compileBaselineAstOrHl
     (allowGlobalConstFold: bool)
@@ -3086,7 +3108,8 @@ let private compileBaselineAstOrHl
     : CompiledFuncWithHeap =
     // await and yield suspend on baseline activations, so every script - generators
     // and async functions mixed included - is baseline's.
-    compileBaselineV4 jit compileShapes deferFunctionBodies program
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(
+        compileBaselineV4 jit compileShapes deferFunctionBodies program)
 
 let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let compile () =
@@ -3385,7 +3408,7 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
 /// Compile a page script (no $builtin rewriting, safe for user code with $ variables).
 /// Page scripts should always start in baseline mode; optimizing compilation is reserved
 /// for explicit tier-up later, not first-execution browser startup.
-let private compilePageScriptCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+let private compilePageScriptCore (_allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : nativeint =
     let prev = useBaselineJIT
     useBaselineJIT <- true
     try
@@ -3402,8 +3425,7 @@ let private compilePageScriptCore (allowGlobalConstFold: bool) (jit: JitCompiler
             eprintfn "[page-baseline-v4] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
             let result, baselineTicks =
                 measureCompileTicks profileEnabled (fun () ->
-                    compileBaselineAstOrHl
-                        allowGlobalConstFold
+                    compileBaselineV4
                         jit
                         compileShapes
                         (baselineV4DeferBodiesForSourceLength source.Length)
@@ -3422,10 +3444,192 @@ let private compilePageScriptCore (allowGlobalConstFold: bool) (jit: JitCompiler
         useBaselineJIT <- prev
 
 let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    compilePageScriptCore true jit source
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(compilePageScriptCore true jit source)
 
 let compilePageScriptNoGlobalConstFold (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    compilePageScriptCore false jit source
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(compilePageScriptCore false jit source)
+
+/// Install the browser's consuming UTF-8 source-chain provider. Compilation
+/// happens in managed code; execution below stays on the current JIT stack.
+let registerClassicScriptSourceProvider
+    (jit: JitCompiler)
+    (takeSource: int -> string option)
+    : unit =
+    let compileCallback = DomUnaryDelegate(fun chainId ->
+        try
+            match takeSource (int chainId) with
+            | None -> 0L
+            | Some source ->
+                let heap = Js.Runtime.Heap.get()
+                // The callback stub published the outer JIT's allocation pointer.
+                Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+                try
+                    int64 (compilePageScriptCore true jit source)
+                finally
+                    writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
+        with ex ->
+            eprintfn "[classic-script] compilation failed: %s" ex.Message
+            0L)
+    let compileAddr = registerManagedPrimitiveChainToCodeBuiltin jit compileCallback
+    let installed =
+        match Js.Runtime.BuiltinRegistry.tryGet "browser_execute_classic_script" with
+        | Some builtin ->
+            jit.Segments
+            |> Seq.exists (fun segment ->
+                let first = int64 segment.ExecPtr
+                builtin.Address >= first && builtin.Address < first + int64 segment.Position)
+        | None -> false
+    if not installed then
+        let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
+        let buf = CodeBuffer()
+        let handlerDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
+        let exceptionDisp = int ContextOffsets.ExceptionValue - ContextSize
+        let spillDisp = int ContextOffsets.GcRootSpillBase - ContextSize
+        let spillCountDisp = int ContextOffsets.GcRootSpillCount - ContextSize
+        let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+        let baselineFtDisp = int ContextOffsets.CurrentBaselineFtIdx - ContextSize
+        let baselineSiteDisp = int ContextOffsets.CurrentBaselineSite - ContextSize
+        // Five saved registers, a 64-byte catch record and two outer baseline markers at [rbp-120].
+        // A counted root frame below it protects the error factory during compilation and error creation.
+        let record field = sbyte (-120 + field)
+        buf.Emit(X64.push Reg.RBP)
+        buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+        buf.Emit(X64.push Reg.RBX)
+        buf.Emit(X64.push Reg.R12)
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.R14)
+        buf.Emit(X64.push Reg.R15)
+        buf.Emit(X64.subImm32 Reg.RSP 80)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP 24y)
+        buf.Emit(X64.push Reg.RDX)
+        buf.Emit(X64.movImm64 Reg.RDX 1UL)
+        buf.Emit(X64.push Reg.RDX)
+        buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 spillDisp)
+        buf.Emit(X64.push Reg.RDX)
+        buf.Emit(movMemDisp32Reg Reg.R14 spillDisp Reg.RSP)
+        buf.Emit(X64.movImm64 Reg.RDX 1UL)
+        buf.Emit(movMemDisp32Reg Reg.R14 spillCountDisp Reg.RDX)
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
+        buf.Emit(X64.push Reg.RAX)
+        buf.EmitCallAddr compileAddr
+        buf.Emit(X64.addImm32 Reg.RSP 8)
+        buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)
+        buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 handlerDisp)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 0) Reg.RDX)
+        buf.Emit([| 0x48uy; 0x8Duy; 0x05uy; 0uy; 0uy; 0uy; 0uy |])
+        let catchPatch = buf.Position - 4
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 8) Reg.RAX)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 56) Reg.RAX)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 16) Reg.RBP)
+        buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 spillDisp)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 24) Reg.RDX)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP -24y)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 32) Reg.RDX)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP -32y)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 40) Reg.RDX)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP -40y)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 48) Reg.RDX)
+        buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 baselineFtDisp)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 64) Reg.RDX)
+        buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 baselineSiteDisp)
+        buf.Emit(movMemDisp8Reg Reg.RBP (record 72) Reg.RDX)
+        buf.Emit(X64.xorRegReg Reg.RDX Reg.RDX)
+        buf.Emit(movMemDisp32Reg Reg.R14 exceptionDisp Reg.RDX)
+        buf.Emit(X64.movRegReg Reg.RDX Reg.RSP)
+        buf.Emit(X64.addImm32 Reg.RDX 24)
+        buf.Emit(movMemDisp32Reg Reg.R14 handlerDisp Reg.RDX)
+        buf.Emit(X64.testRegReg Reg.R15 Reg.R15)
+        let failedPatch = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        // Keep the outer entry, handler, root chain, and allocator live.
+        buf.Emit(X64.movRegReg Reg.RDI Reg.R14)
+        buf.Emit(X64.subImm32 Reg.RDI ContextSize)
+        buf.Emit(X64.callReg Reg.R15)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 0))
+        buf.Emit(movMemDisp32Reg Reg.R14 handlerDisp Reg.RDX)
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 64))
+        buf.Emit(movMemDisp32Reg Reg.R14 baselineFtDisp Reg.RDX)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 72))
+        buf.Emit(movMemDisp32Reg Reg.R14 baselineSiteDisp Reg.RDX)
+        let successExitPatch = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+
+        let failedPos = buf.Position
+        buf.PatchInt32(failedPatch + 2, failedPos - (failedPatch + 6))
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP -128y)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        buf.Emit(X64.push Reg.RAX) // no argument array
+        buf.Emit(X64.push Reg.RAX) // undefined receiver
+        buf.Emit(X64.push Reg.RDX) // rooted factory
+        buf.EmitCallAddr fnApplyAddr
+        buf.Emit(X64.addImm32 Reg.RSP 24)
+        buf.Emit(movMemDisp32Reg Reg.R14 exceptionDisp Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 0))
+        buf.Emit(movMemDisp32Reg Reg.R14 handlerDisp Reg.RDX)
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 64))
+        buf.Emit(movMemDisp32Reg Reg.R14 baselineFtDisp Reg.RDX)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (record 72))
+        buf.Emit(movMemDisp32Reg Reg.R14 baselineSiteDisp Reg.RDX)
+        let failedExitPatch = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+
+        // A throw abandons frames below this record; restore the published
+        // root chain and handler from the record, not from abandoned frames.
+        let catchPos = buf.Position
+        buf.PatchInt32(catchPatch, catchPos - (catchPatch + 4))
+        buf.Emit(movRegMemDisp8 Reg.RBP Reg.RSP 16y)
+        buf.Emit(movRegMemDisp8 Reg.R14 Reg.RSP 40y)
+        buf.Emit(movRegMemDisp8 Reg.R13 Reg.RSP 32y)
+        buf.Emit(movRegMemDisp8 Reg.R15 Reg.RSP 48y)
+        buf.Emit(movMemDisp32Reg Reg.R14 exceptionDisp Reg.RAX)
+        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP 24y)
+        buf.Emit(movMemDisp32Reg Reg.R14 spillDisp Reg.RDX)
+        buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        let noRootsPatch = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(movRegMemDisp8 Reg.R9 Reg.RDX 8y)
+        buf.PatchInt32(noRootsPatch + 2, buf.Position - (noRootsPatch + 6))
+        buf.Emit(movMemDisp32Reg Reg.R14 spillCountDisp Reg.R9)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP 0y)
+        buf.Emit(movMemDisp32Reg Reg.R14 handlerDisp Reg.RDX)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP 64y)
+        buf.Emit(movMemDisp32Reg Reg.R14 baselineFtDisp Reg.RDX)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP 72y)
+        buf.Emit(movMemDisp32Reg Reg.R14 baselineSiteDisp Reg.RDX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+
+        let exitPos = buf.Position
+        buf.PatchInt32(successExitPatch + 1, exitPos - (successExitPatch + 5))
+        buf.PatchInt32(failedExitPatch + 1, exitPos - (failedExitPatch + 5))
+        // Remove the temporary factory root after the return value or exception
+        // has been installed in the caller-visible context.
+        buf.Emit(movRegMemDisp32 Reg.RDX Reg.RBP -144)
+        buf.Emit(movMemDisp32Reg Reg.R14 spillDisp Reg.RDX)
+        buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        let noOuterRootsPatch = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(movRegMemDisp8 Reg.R9 Reg.RDX 8y)
+        buf.PatchInt32(noOuterRootsPatch + 2, buf.Position - (noOuterRootsPatch + 6))
+        buf.Emit(movMemDisp32Reg Reg.R14 spillCountDisp Reg.R9)
+        buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+        buf.Emit(X64.subImm32 Reg.RSP 40)
+        buf.Emit(X64.pop Reg.R15)
+        buf.Emit(X64.pop Reg.R14)
+        buf.Emit(X64.pop Reg.R13)
+        buf.Emit(X64.pop Reg.R12)
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+        buf.Emit(X64.pop Reg.RBX)
+        buf.Emit(X64.pop Reg.RBP)
+        buf.Emit(X64.ret ())
+        let addr, _ = writeCodeBuffer jit buf
+        Js.Runtime.BuiltinRegistry.registerByAddress "browser_execute_classic_script" (int64 addr) 2
+
 
 let private buildDirectBaselineModuleProgram (modules: Js.Compile.ModuleLoader.ResolvedModule list) : Js.Lang.Ast.Program =
     let moduleIndex = modules |> List.mapi (fun i m -> (m.Path, i)) |> Map.ofList

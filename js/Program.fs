@@ -54,6 +54,7 @@ let private pendingProgramResultTexts = System.Collections.Generic.Dictionary<in
 let private programResultTexts = System.Collections.Generic.Dictionary<int, string>()
 let mutable private programResultPrimitiveBuiltinsRegistered = false
 let mutable private programValueStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
+let mutable private programStringCompletionThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
 let mutable private programGlobalStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
 let mutable private programExceptionStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
 let mutable private programDomScriptDidLoadThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
@@ -471,6 +472,9 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
     // Shape ids are reused after a world reset: drop the array-iteration
     // pristine check's (shapeId, slot) inline cache.
     Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
+    // HL IC name offsets point into permanent heap space, which the image
+    // restore rewinds and overwrites.
+    Js.Compile.HlIcSeed.clearPerWorldCaches()
     match source with
     | None -> () // Runtime image is created by ensureJitInitialized.
     | Some image ->
@@ -497,7 +501,7 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
         if image.PermanentBytes.Length > 0 then
             let permanentBase = Js.Value.Tagged.heapBase + nativeint image.PermanentBytesOffset
             Marshal.Copy(image.PermanentBytes, 0, permanentBase, image.PermanentBytes.Length)
-            Js.Runtime.Heap.get().SyncPermanentUsed(image.PermanentBytes.Length)
+        Js.Runtime.Heap.get().SyncPermanentUsed(image.PermanentBytes.Length)
         if image.ShapeBytes.Length > 0 then
             Marshal.Copy(image.ShapeBytes, 0, nativeint (Js.Compile.Compile.getShapeTableBase()), image.ShapeBytes.Length)
         if image.ValidityBytes.Length > 0 then
@@ -634,6 +638,7 @@ let resetEngineForTesting () =
     match globalTestJit with
     | Some jit -> (jit :> IDisposable).Dispose()
     | None -> ()
+    Js.IR.LowCodeGen.resetProcessLocalJitStateForTesting()
     Js.Asm.Jit.JitCompiler.ResetExecIntervals()
     globalTestJit <- None
     runtimeImage <- None
@@ -644,6 +649,7 @@ let resetEngineForTesting () =
     programResultTexts.Clear()
     programResultPrimitiveBuiltinsRegistered <- false
     programValueStringThunk <- None
+    programStringCompletionThunk <- None
     programGlobalStringThunk <- None
     programExceptionStringThunk <- None
     programDomScriptDidLoadThunk <- None
@@ -664,6 +670,7 @@ let resetEngineForTesting () =
     Js.Compile.Compile.resetLazyCompilationForTesting()
     Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
     Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
+    Js.Compile.HlIcSeed.clearPerWorldCaches()
     Js.Compile.Compile.clearPropNameStringCache()
     Js.Runtime.ObjectDef.clearCachesForTesting()
     Js.Runtime.ObjectDef.resetRegisteredPrototypesForTesting()
@@ -907,6 +914,19 @@ let private getProgramValueStringThunk (jit: JitCompiler) =
         programValueStringThunk <- Some thunk
         thunk
 
+let private getProgramStringCompletionThunk (jit: JitCompiler) =
+    match programStringCompletionThunk with
+    | Some thunk -> thunk
+    | None ->
+        let emit = emitProgramResultTextQuotation <@ Js.QuoteLang.JsHeap.runtimeScratchRoot0() @>
+        let quotation =
+            <@ if Js.QuoteLang.JsHeap.kind (Js.QuoteLang.JsHeap.runtimeScratchRoot0()) = Js.QuoteLang.JsHeap.ValueKind.string then
+                   %emit
+               else Js.QuoteLang.JsHeap.undefined() @>
+        let thunk = compileProgramThunk jit "program-string-completion" quotation
+        programStringCompletionThunk <- Some thunk
+        thunk
+
 let private getProgramGlobalStringThunk (jit: JitCompiler) =
     match programGlobalStringThunk with
     | Some thunk -> thunk
@@ -1051,7 +1071,7 @@ let private raisePendingJsException (label: string) =
         raise (System.InvalidOperationException(sprintf "Uncaught JavaScript exception in %s: 0x%X%s" label (uint64 bits) suffix))
     | None -> ()
 
-let private runProgramStringThunk (label: string) (thunk: Js.Compile.Compile.CompiledFuncWithHeap) (roots: int64 array) =
+let private runProgramTextThunk (label: string) (thunk: Js.Compile.Compile.CompiledFuncWithHeap) (roots: int64 array) =
     if roots.Length > 4 then
         invalidArg (nameof roots) "Program string thunks have four runtime scratch roots"
     pendingProgramResultTexts.Remove(programResultId) |> ignore
@@ -1070,10 +1090,13 @@ let private runProgramStringThunk (label: string) (thunk: Js.Compile.Compile.Com
             Js.Runtime.Context.writeCtx64 (int offset) rooted.[i]
         Js.Compile.Compile.runWithHeapNamed label thunk |> ignore
         raisePendingJsException label
-        readProgramResultText() |> Option.defaultValue ""
+        readProgramResultText()
     finally
         clearProgramRuntimeScratchRoots()
         Js.Runtime.Roots.popTemporaryRoots rootStart
+
+let private runProgramStringThunk label thunk roots =
+    runProgramTextThunk label thunk roots |> Option.defaultValue ""
 
 let private runProgramEffectThunk (label: string) (thunk: Js.Compile.Compile.CompiledFuncWithHeap) (roots: int64 array) =
     if roots.Length > 4 then
@@ -1426,6 +1449,15 @@ let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64
 
 let runPageScriptToString (code: string) : string =
     valueBitsToString (runPageScriptCoreBits true code)
+
+/// A navigation completion is HTML only when the value itself is a string.
+/// Inspect it in the VM; never coerce objects or expose heap addresses to the host.
+let runPageScriptStringCompletion (code: string) : string option =
+    withSerializedJsExecution (fun () ->
+        let bits = runPageScriptCoreBits true code
+        Js.Runtime.Roots.withRoots [| bits |] (fun rooted ->
+            let thunk = getProgramStringCompletionThunk (ensureJitInitialized())
+            runProgramTextThunk "program-string-completion" thunk [| rooted 0 |]))
 
 let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     withSerializedJsExecution (fun () ->

@@ -157,6 +157,8 @@ type Heap(size: int) =
     member _.SyncPermanentUsed(used: int) =
         if used < 0 || used > permSize then
             failwithf "Invalid permanent-space usage: %d (capacity %d)" used permSize
+        // Entries may refer to allocations made after the restored image.
+        permNumberCache.Clear()
         permFree <- used
 
     /// Get current free pointer

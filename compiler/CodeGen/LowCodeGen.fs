@@ -1457,6 +1457,27 @@ let mutable private runtimeContextAddress = 0L
 /// The absolute address of the runtime context that compiled code reads through
 /// literal addresses (the JS engine's; 0 = none, e.g. the F# compiler).
 let setRuntimeContextAddress (addr: int64) = runtimeContextAddress <- addr
+/// Disposing a JIT unmaps its code, but these compile-time call targets outlive
+/// that JIT. Clear them before loading/compiling another world so new code cannot
+/// call a stale address that the next executable mapping may have reused.
+/// Snapshot loading and cold initialization must install the new targets before
+/// compiling code that uses them. The exhausted-object pointer and diagnostic
+/// buffers are process-stable allocations, not JIT code.
+let resetProcessLocalJitStateForTesting () =
+    indirectCallGuardStart <- 0L
+    indirectCallGuardEnd <- 0L
+    indirectCallValidatorAddr <- 0L
+    gcTrampolineAddr <- 0L
+    heapExhaustedAddr <- 0L
+    oldAllocAddr <- 0L
+    icSlowPathAddr <- 0L
+    typeErrorThrowAddr <- 0L
+    fnApplyAddr <- 0L
+    toPrimStrAddr <- 0L
+    toPrimNumAddr <- 0L
+    runtimeContextAddress <- 0L
+    icPropHashes.Clear()
+
 
 type private ContextLoadKind =
     | LoadsHeapBase

@@ -37,9 +37,9 @@ let private freshSynthetic prefix =
     sprintf "$bc$%s%d" prefix id
 
 let private hasUseStrict (body: AST.Stmt list) =
-    match body with
-    | AST.SExpr(AST.EString "use strict") :: _ -> true
-    | _ -> false
+    body
+    |> List.takeWhile (function AST.SExpr(AST.EString _) -> true | _ -> false)
+    |> List.exists (function AST.SExpr(AST.EString "use strict") -> true | _ -> false)
 
 let private splitParameters (parameters: string list) =
     let rest =
@@ -58,6 +58,7 @@ type private LowerScope = {
     Lexical: Map<string, string>
     ThisAlias: string option
     InArrow: bool
+    IsStrict: bool
     SyntheticVars: ResizeArray<string>
 }
 
@@ -163,6 +164,7 @@ and private arrowBodyUsesThisInStmt (stmt: AST.Stmt) =
     | AST.SLet(_, init) ->
         init |> Option.exists arrowBodyUsesThisInExpr
     | AST.SConst(_, init)
+    | AST.SSyntheticDecl(_, init)
     | AST.SExpr init
     | AST.SThrow init
     | AST.SExportDefault init ->
@@ -210,8 +212,7 @@ and private arrowBodyUsesThisInStmt (stmt: AST.Stmt) =
     | AST.SImport _
     | AST.SBreak _
     | AST.SContinue _
-    | AST.SEmpty
-    | AST.SPrivateSymbolDecl _ -> false
+    | AST.SEmpty -> false
 
 let rec private exprNeedsArrowThisCapture (expr: AST.Expr) =
     let hasSpread items =
@@ -311,6 +312,7 @@ and private stmtNeedsArrowThisCapture (stmt: AST.Stmt) =
     | AST.SLet(_, init) ->
         init |> Option.exists exprNeedsArrowThisCapture
     | AST.SConst(_, init)
+    | AST.SSyntheticDecl(_, init)
     | AST.SExpr init
     | AST.SThrow init
     | AST.SExportDefault init ->
@@ -358,8 +360,7 @@ and private stmtNeedsArrowThisCapture (stmt: AST.Stmt) =
     | AST.SImport _
     | AST.SBreak _
     | AST.SContinue _
-    | AST.SEmpty
-    | AST.SPrivateSymbolDecl _ -> false
+    | AST.SEmpty -> false
 
 let private bodyNeedsArrowThisCapture body =
     body |> List.exists stmtNeedsArrowThisCapture
@@ -371,11 +372,33 @@ let rec private lexicalNamesInStmtList (stmts: AST.Stmt list) =
         if seen.Add name then names.Add name
     let rec walkStmt = function
         | AST.SLet(name, _)
-        | AST.SConst(name, _) -> add name
+        | AST.SConst(name, _)
+        | AST.SSyntheticDecl(name, _) -> add name
         | AST.SSeq stmts -> stmts |> List.iter walkStmt
         | _ -> ()
     stmts |> List.iter walkStmt
     List.ofSeq names
+
+let private scriptLexicalDecls (stmts: AST.Stmt list) =
+    let rec collect stmt =
+        seq {
+            match stmt with
+            | AST.SLet(name, _) -> yield name, JIR.BindingKind.Let
+            | AST.SConst(name, _) -> yield name, JIR.BindingKind.Const
+            | AST.SSeq body -> for child in body do yield! collect child
+            | _ -> ()
+        }
+    stmts |> Seq.collect collect |> Seq.toList
+
+let private syntheticNamesInStmtList (stmts: AST.Stmt list) =
+    let rec collect stmt =
+        seq {
+            match stmt with
+            | AST.SSyntheticDecl(name, _) -> yield name
+            | AST.SSeq body -> for child in body do yield! collect child
+            | _ -> ()
+        }
+    stmts |> Seq.collect collect |> Seq.distinct
 
 let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string> =
     let names = ResizeArray<string>()
@@ -475,7 +498,9 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.EUnary(AST.Delete, AST.EIndex(obj, key)) ->
         JIR.EDelete(lowerExpr scope obj, JIR.Computed(lowerExpr scope key))
     | AST.EUnary(AST.Delete, AST.EVar name) ->
-        JIR.EDelete(JIR.EGlobalThis, JIR.Named name)
+        if scope.IsStrict then
+            failwith "SyntaxError: deleting an unqualified identifier in strict mode"
+        JIR.EUnary(AST.Delete, JIR.EVar(bindName scope name))
     | AST.EUnary(AST.Delete, inner) ->
         JIR.ESequence([lowerExpr scope inner; JIR.ELiteral(JIR.LBool true)])
     | AST.EBinary(op, a, b) -> JIR.EBinary(op, lowerExpr scope a, lowerExpr scope b)
@@ -721,7 +746,7 @@ and private lowerAssign (scope: LowerScope) (lhs: AST.Expr) (rhs: AST.Expr) : JI
     | AST.EVar name ->
         match resolveLocalName scope name with
         | Some localName -> JIR.EAssign(JIR.EVar localName, lowerExprNamed scope name rhs)
-        | None -> JIR.EWrite(JIR.EGlobalThis, JIR.Named name, lowerExprNamed scope name rhs, true)
+        | None -> JIR.EAssign(JIR.EVar name, lowerExprNamed scope name rhs)
     | AST.EProperty(obj, name) -> JIR.EWrite(lowerExpr scope obj, JIR.Named name, lowerExpr scope rhs, true)
     | AST.EIndex(obj, AST.EPrivateSymbol id) -> JIR.EWrite(lowerExpr scope obj, JIR.Private id, lowerExpr scope rhs, true)
     | AST.EIndex(obj, key) -> JIR.EWrite(lowerExpr scope obj, JIR.Computed(lowerExpr scope key), lowerExpr scope rhs, true)
@@ -771,7 +796,7 @@ and private lowerPostUpdate (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.Ex
         let write =
             match resolveLocalName scope name with
             | Some localName -> JIR.EAssign(JIR.EVar localName, updatedValue)
-            | None -> JIR.EWrite(JIR.EGlobalThis, JIR.Named name, updatedValue, true)
+            | None -> JIR.EAssign(JIR.EVar name, updatedValue)
         JIR.ESequence [
             JIR.EAssign(oldVar, numericOld (lowerExpr scope inner))
             write
@@ -868,6 +893,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
                 |> Seq.fold (fun lexical localName -> Map.remove localName lexical) enclosingScope.Lexical
             ThisAlias = if isArrow then enclosingScope.ThisAlias else thisAlias
             InArrow = isArrow
+            IsStrict = enclosingScope.IsStrict || hasUseStrict body
             SyntheticVars = syntheticVars
         }
         |> withLexicalBindings (lexicalNamesInStmtList body)
@@ -898,7 +924,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
         RestParameter = rest
         Body = loweredBody
         PrologueLength = loweredPrologueLength
-        IsStrict = hasUseStrict body
+        IsStrict = bodyScope.IsStrict
         FormalLength = (if formalLength >= 0 then formalLength else positional.Length)
         SourceId = sourceId
         SourceStart = sourceStart
@@ -943,6 +969,8 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
         JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Let; Value = init |> Option.map (lowerExprNamed scope name) }]
     | AST.SConst(name, init) ->
         JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Const; Value = Some(lowerExprNamed scope name init) }]
+    | AST.SSyntheticDecl(name, init) ->
+        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Let; Value = Some(lowerExpr scope init) }]
     | AST.SExpr expr ->
         JIR.SExpr(lowerExpr scope expr)
     | AST.SBlock body ->
@@ -1038,8 +1066,6 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
         // `export default function () {}` binds the function to "default", and
         // NamedEvaluation names it accordingly.
         JIR.SExportDefault(lowerExprNamed scope "default" expr)
-    | AST.SPrivateSymbolDecl id ->
-        JIR.SVarDecl [{ Name = sprintf "%%%%private_%d" id; Kind = JIR.BindingKind.Const; Value = Some(JIR.ELiteral(JIR.LNumber(float id))) }]
 
 and private lowerStmtMany (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt list =
     match stmt with
@@ -1093,9 +1119,16 @@ let compileProgram (program: AST.Program) : JIR.Program =
             Lexical = Map.empty
             ThisAlias = thisAlias
             InArrow = false
+            IsStrict = AST.classifySource program = AST.SourceType.Module || hasUseStrict program
             SyntheticVars = syntheticVars
         }
-        |> withLexicalBindings (lexicalNamesInStmtList program)
+        // Script lexical declarations live in the global declarative
+        // environment, so their source names must survive lowering. Module and
+        // nested lexical scopes retain their independent renamed bindings.
+        |> fun scope ->
+            match AST.classifySource program with
+            | AST.SourceType.Script -> withLexicalBindings (syntheticNamesInStmtList program) scope
+            | AST.SourceType.Module -> withLexicalBindings (lexicalNamesInStmtList program) scope
     let loweredBody = lowerStmtList topScope program
     let loweredBody =
         match thisAlias with
@@ -1109,5 +1142,15 @@ let compileProgram (program: AST.Program) : JIR.Program =
             | AST.SourceType.Script -> JIR.ProgramKind.Script
             | AST.SourceType.Module -> JIR.ProgramKind.Module
         IsStrict = hasUseStrict program
+        ScriptLexicalDecls =
+            match AST.classifySource program with
+            | AST.SourceType.Script -> scriptLexicalDecls program
+            | AST.SourceType.Module -> []
+        SyntheticLocals =
+            [ yield! syntheticNamesInStmtList program |> Seq.map (bindName topScope)
+              yield! syntheticVars
+              match thisAlias with
+              | Some name -> yield name
+              | None -> () ]
         Body = loweredBody
     }

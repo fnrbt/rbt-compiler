@@ -152,6 +152,11 @@ type ProgramKind =
 type Program = {
     Kind: ProgramKind
     IsStrict: bool
+    /// Direct Script lexical declarations, before lowering introduces synthetic
+    /// declarations. Order and duplicates are retained for instantiation.
+    ScriptLexicalDecls: (string * BindingKind) list
+    /// Renamed compiler-generated declarations at program scope.
+    SyntheticLocals: string list
     Body: Stmt list
 }
 

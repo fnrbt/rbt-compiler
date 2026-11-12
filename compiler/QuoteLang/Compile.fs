@@ -2416,6 +2416,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "takeException" ->
         (jsBuiltin "js_take_exception" [], TInt64, env)
+    | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executeClassicScript" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        let (factoryImp, _, env'') = compileExpr env' factoryExpr
+        (jsBuiltin "browser_execute_classic_script" [mkSmiExpr chainImp; factoryImp], TInt64, env'')
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "throwValue" ->
         let (valueImp, _, env') = compileExpr env valueExpr

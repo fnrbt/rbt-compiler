@@ -146,5 +146,5 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.ICGet(go allowRewrite inLoop obj, propHash, icDataAddr)
     { module' with Main = go true false module'.Main }
 
-let resetProcessLocalStateForTesting () =
+let clearPerWorldCaches () =
     permanentStringOffsets.Clear()

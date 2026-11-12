@@ -784,6 +784,12 @@ let load (path: string) : LoadedSnapshot =
         else
             // Address outside any segment (unexpected). Skip.
             ()
+    // These allocation slow-path targets are named builtins, not part of the
+    // serialized compile-time address cells above. Rebind them to this JIT's
+    // relocated entries before compiling any new code. The managed exhaustion
+    // stub is subsequently patched/replaced by registerHeapExhaustedCallback.
+    Js.IR.LowCodeGen.setOldAllocHandler (Js.Runtime.BuiltinRegistry.getAddress "gc_old_alloc")
+    Js.IR.LowCodeGen.setHeapExhaustedHandler (Js.Runtime.BuiltinRegistry.getAddress "gc_heap_exhausted")
     let runtimeExtension =
         if fs.Position < fs.Length && readU8 r <> 0uy then
             let funcTable = readFuncTableSnapshot r |> relocateFuncTableSnapshot segData segBases

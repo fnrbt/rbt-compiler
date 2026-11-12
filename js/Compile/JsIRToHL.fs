@@ -528,6 +528,8 @@ and private lowerUnary ctx op inner =
     | Js.Lang.Ast.UnaryOp.Void -> HL.seqList [e; HL.Lit HL.LUndefined]
     | Js.Lang.Ast.UnaryOp.Delete ->
         match inner with
+        | EVar name when isLexical ctx name -> HL.Lit(HL.LBool false)
+        | EVar name -> builtin "reflect_delete_property" [globalThis (); HL.Lit(HL.LString name)]
         | ERead(baseExpr, key, _) -> lowerExpr ctx (EDelete(baseExpr, key))
         | _ -> HL.Lit(HL.LBool true)
     | Js.Lang.Ast.UnaryOp.PreInc -> emitPrePostIncDec true true
@@ -1288,21 +1290,24 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
     // here, so AllowGlobalConstFold has no equivalent site.
     let _allowGlobalConstFold = options.AllowGlobalConstFold
     let _preferBuiltinNamedGet = options.PreferBuiltinNamedGet
-    // Program-scope declarations are NOT lexical: top-level vars/functions live
-    // on globalThis (matching JS semantics). Only
-    // globalThis/this are pre-bound locals of main.
-    let topScope =
-        Set.empty
-        |> Set.add "this"
+    // Script lexical declarations are not global-object properties. Keep them
+    // as program-frame bindings on this tier; var and function declarations
+    // remain global-object bindings.
+    let scriptLexicals =
+        program.ScriptLexicalDecls |> Seq.map fst |> Set.ofSeq
+    let programLocals = Set.union scriptLexicals (Set.ofList program.SyntheticLocals)
+    let topScope = Set.add "this" programLocals
     let ctx = {
         emptyCtx with
             MutableLocals = collectMutableLocals program.Body
             ScopeNames = topScope
-            // Program-scope declarations are globals; the only lexical names here are
-            // catch parameters, shared with a nested function exactly like a local.
+            // A top-level lexical captured by a closure needs a shared cell.
             CellNames = Set.remove "this" (capturedNames program.Body)
     }
-    let mainBody = lowerStmtListWithTopLevelReturn ctx (hoistFunctionDeclarations program.Body)
+    let mainBody =
+        let body = lowerStmtListWithTopLevelReturn ctx (hoistFunctionDeclarations program.Body)
+        (programLocals, body)
+        ||> Set.foldBack (fun name body -> bindLocal ctx name (HL.Lit HL.LUndefined) body)
     { HL.Main =
         // `globalThis` is not bound here: it is an ordinary property of the global
         // object, read like any other global name (and shadowed like one).
