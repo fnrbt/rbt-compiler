@@ -1177,14 +1177,21 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let directCallNamesDeep =
             funs |> List.fold (fun a f -> collectDirectCallsTerm f.Body a) (collectDirectCallsTerm body Set.empty)
 
+        // A closure entry can also have direct callers, including a recursive call from a
+        // nested function. Its indirect callers pass only the closure and declared arguments:
+        // lambda-lifting it would append capture parameters that those callers cannot supply.
+        // Keep it on the closure path, which loads any additional captures from its environment.
+        let closureEntries, directCandidates =
+            capturable |> List.partition (fun f -> f.Conv.HasEnv)
         // Functions directly called from same-CFG code → capturableInline candidates
         let capturableInlineCandidates, capturableRest =
-            capturable |> List.partition (fun f -> Set.contains f.Name directCallNamesShallow)
+            directCandidates |> List.partition (fun f -> Set.contains f.Name directCallNamesShallow)
 
         // Functions called from separately-compiled code → lambda-lift
         // Functions not directly called at all → standalone (captures via closure env)
-        let extraLambdaLifted, capturableExtractable =
+        let extraLambdaLifted, closureOnly =
             capturableRest |> List.partition (fun f -> Set.contains f.Name directCallNamesDeep)
+        let capturableExtractable = closureEntries @ closureOnly
 
         // Detect cycles among capturableInline functions.
         // Inline dispatch uses a single retAddr per function, so re-entrant calls
@@ -1248,18 +1255,28 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                    OriginalParamCount = f.Params.Length
                    HasThisParam = f.Conv.HasThis })) |> Map.ofList
 
+        // ClosureConvert permits a direct call between escaping siblings to reuse the caller's
+        // environment. Their base captures already share a layout; extra captures needed by
+        // lambda-lifted callees must therefore also have one shared layout, even on siblings
+        // that do not themselves read any extra capture.
+        let sharedClosureEntries =
+            capturableExtractable @ (extractable |> List.filter (fun f -> f.Conv.HasEnv))
         let computeCapExtExtraCaps merged =
-            capturableExtractable |> List.fold (fun acc (f: C.FunDef) ->
-                let callees = collectShallowFuncAddrsTerm f.Body Set.empty
-                let needed =
-                    callees |> Set.fold (fun vars callee ->
+            let needed =
+                capturableExtractable
+                |> List.fold (fun acc (f: C.FunDef) ->
+                    let paramSet = Set.ofList f.Params
+                    collectShallowFuncAddrsTerm f.Body Set.empty
+                    |> Set.fold (fun vars callee ->
                         match Map.tryFind callee merged with
-                        | Some info -> info.Captures |> List.fold (fun s c -> Set.add c s) vars
-                        | None -> vars) Set.empty
-                let paramSet = Set.ofList f.Params
-                let needed = Set.difference needed paramSet
-                if Set.isEmpty needed then acc
-                else Map.add f.Name (Set.toList needed) acc) Map.empty
+                        | Some info ->
+                            info.Captures |> List.fold (fun s c ->
+                                if Set.contains c paramSet then s else Set.add c s) vars
+                        | None -> vars) acc) Set.empty
+            if Set.isEmpty needed then Map.empty
+            else
+                let captures = Set.toList needed
+                sharedClosureEntries |> List.map (fun f -> f.Name, captures) |> Map.ofList
 
         let appendDistinct existing extras =
             extras |> List.fold (fun acc v -> if List.contains v acc then acc else acc @ [v]) existing

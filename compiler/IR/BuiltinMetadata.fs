@@ -133,6 +133,7 @@ let private knownSharedAbiBuiltinNames =
         "browser_buffer_retain"
         "browser_buffer_slice"
         "browser_buffer_u8"
+        "browser_engine_query"
         "obj_alloc_default"
         "browser_canvas_command"
         "browser_canvas_get_context_2d"

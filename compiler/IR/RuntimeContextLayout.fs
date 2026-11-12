@@ -128,3 +128,8 @@ let RuntimeContextHeapSlotCount = 64L
 /// Nothing reads it; the store is what tells the backend the value is a reference.
 [<Literal>]
 let ReferenceParameterMarkSlot = 63L
+
+/// A traced embedder-owned value in the reserved context tail.
+/// Retained until the owning world is reset; existing field offsets stay unchanged.
+[<Literal>]
+let EmbedderStateRoot = 1472L
