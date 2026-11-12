@@ -4833,6 +4833,159 @@ let compileJsArrayOfAdapter (jit: JitCompiler) : int64 =
 
     writeExternalPerfMappedBuffer jit "compile_compileJsArrayOfAdapter" buf
 
+/// Install an export builtin which turns a curried internal closure
+/// (receiver -> argument-array -> result) into an ordinary JS function.
+/// The name of the builtin is supplied by the language pack.
+let private compileCurriedCallbackExportCore (jit: JitCompiler) (builtinName: string) : unit =
+    let arrAlloc = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
+    let arrPush = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
+    let create = Js.Runtime.BuiltinRegistry.getAddress "closure_create1_val"
+    let table = uint64 (Js.Runtime.FuncTable.baseAddress())
+    let body = CodeBuffer()
+    let closureDisp = adapterRootedLocalDisp 16 2 0
+    let argsDisp = adapterRootedLocalDisp 16 2 1
+    let indexDisp = -88y
+    body.Emit(X64.push Reg.RBP)
+    body.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    body.Emit(X64.push Reg.R13)
+    body.Emit(X64.push Reg.R15)
+    emitAdapterPushRootFrames body 2
+    body.Emit(X64.subImm32 Reg.RSP 24)
+    // Modern closure layout: call metadata at 16, captured closure at 20.
+    body.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 32y)
+    body.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    // A function object can be forwarded when its properties grow.
+    body.Emit([| 0x80uy; 0x38uy; 0x07uy |])
+    body.Emit([| 0x75uy; 0x08uy |])
+    body.Emit([| 0x8Buy; 0x40uy; 0x04uy |])
+    body.Emit([| 0x4Cuy; 0x01uy; 0xF0uy |])
+    body.Emit([| 0xEBuy; 0xF3uy |])
+    body.Emit(movReg32MemDisp8 Reg.RAX Reg.RAX 20y)
+    body.Emit(movMemDisp8Reg Reg.RBP closureDisp Reg.RAX)
+    body.Emit(X64.movImm64 Reg.RAX 1UL)
+    emitAdapterSaveR13BeforeRawArgs body 1
+    body.Emit(X64.push Reg.RAX)
+    emitAdapterRawCallAfterArgs body arrAlloc 1
+    body.Emit(movMemDisp8Reg Reg.RBP argsDisp Reg.RAX)
+    // Index 0 of the JS argument area is the exported function's environment.
+    body.Emit(X64.movImm64 Reg.RAX 1UL)
+    body.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.RAX)
+    let loop = body.Position
+    body.Emit(movRegMemDisp8 Reg.R10 Reg.RBP indexDisp)
+    body.Emit(movRegMemDisp8 Reg.R11 Reg.RBP 24y)
+    body.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
+    let doneJump = body.Position
+    body.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])
+    body.Emit(leaRegSib Reg.RDI Reg.RBP Reg.R10 8)
+    body.Emit(X64.addImm32 Reg.RDI 32)
+    body.Emit(movRegMem Reg.RDX Reg.RDI)
+    body.Emit(movRegMemDisp8 Reg.R13 Reg.RBP argsDisp)
+    emitAdapterSaveR13BeforeRawArgs body 2
+    body.Emit(X64.push Reg.RDX)
+    body.Emit(X64.push Reg.R13)
+    emitAdapterRawCallAfterArgs body arrPush 2
+    body.Emit(movRegMemDisp8 Reg.R10 Reg.RBP indexDisp)
+    body.Emit(X64.addImm32 Reg.R10 1)
+    body.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.R10)
+    body.Emit(X64.jmpRel32 (loop - (body.Position + 5)))
+    body.PatchInt32(doneJump + 2, body.Position - (doneJump + 6))
+    // The F# front-end flattens the curried arrow chain into one call.
+    body.Emit(movRegMemDisp8 Reg.RAX Reg.RBP closureDisp)
+    body.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+    body.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    body.Emit(movReg32MemDisp8 Reg.RSI Reg.RSI 4y)
+    body.Emit(andImm32 Reg.RSI -8)
+    body.Emit(X64.movImm64 Reg.RDX table)
+    body.Emit(X64.addRegReg Reg.RSI Reg.RDX)
+    body.Emit(movRegMem Reg.RSI Reg.RSI)
+    body.Emit(movRegMemDisp8 Reg.RDX Reg.RBP argsDisp)
+    body.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 16y)
+    emitAdapterSaveR13BeforeRawArgs body 3
+    body.Emit(X64.push Reg.RDX)
+    body.Emit(X64.push Reg.RCX)
+    body.Emit(X64.push Reg.RAX)
+    emitReloadAllocPtrForAdapter body
+    body.Emit(X64.callReg Reg.RSI)
+    body.Emit(X64.movsxd Reg.RAX)
+    body.Emit(X64.addImm32 Reg.RSP 24)
+    body.Emit(X64.pop Reg.R13)
+    body.Emit(X64.addImm32 Reg.RSP 8)
+    emitPublishAllocPtrFromAdapter body
+    emitAdapterPopRootFramesAndReturn body
+    let code = writeExternalPerfMappedBuffer jit "compile_curried_callback_invoker" body
+    let index = Js.Runtime.FuncTable.register code
+
+    // This entry is a normal builtin, not a JS call. Publish name and callback
+    // as roots across allocation; the caller's argument copies are not roots.
+    let export = CodeBuffer()
+    let spillDisp = int ContextOffsets.GcRootSpillBase - ContextSize
+    export.Emit(X64.push Reg.RBP)
+    export.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    export.Emit(X64.push Reg.R13)
+    export.Emit(X64.push Reg.R15)
+    export.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
+    export.Emit(X64.push Reg.RAX) // name [rbp-24]
+    export.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 32y)
+    export.Emit(X64.push Reg.RAX) // closure [rbp-32]
+    export.Emit(X64.movImm64 Reg.RAX 2UL)
+    export.Emit(X64.push Reg.RAX)
+    export.Emit(movRegMemDisp32 Reg.RAX Reg.R14 spillDisp)
+    export.Emit(X64.push Reg.RAX)
+    export.Emit(movMemDisp32Reg Reg.R14 spillDisp Reg.RSP)
+    // create1 roots its capture itself. Install the name only after it returns.
+    export.Emit(movRegMemDisp8 Reg.RDX Reg.RBP -32y)
+    emitAdapterSaveR13BeforeRawArgs export 4
+    export.Emit(X64.push Reg.RDX)
+    export.Emit(X64.movImm64 Reg.RAX 3UL)
+    export.Emit(X64.push Reg.RAX)
+    export.Emit(X64.movImm64 Reg.RAX 1UL)
+    export.Emit(X64.push Reg.RAX)
+    export.Emit(X64.movImm64 Reg.RAX (uint64 ((index <<< 3) ||| 1)))
+    export.Emit(X64.push Reg.RAX)
+    emitAdapterRawCallAfterArgs export create 4
+    // Convert the freshly allocated closure to the modern metadata layout.
+    // meta = smi(-((arity << 1 | env) + 1)); env=1.
+    export.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    export.Emit(X64.addRegReg Reg.RDX Reg.R14)
+    export.Emit(movReg32MemDisp8 Reg.RCX Reg.RDX 16y)
+    export.Emit(movMemDisp32Reg32 Reg.RDX 20 Reg.RCX) // gc-store: fresh
+    export.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)
+    export.Emit(X64.sarImm Reg.RCX 3)
+    export.Emit(X64.shlImm Reg.RCX 4)
+    export.Emit(X64.addImm32 Reg.RCX 15)
+    export.Emit(X64.xorRegReg Reg.RSI Reg.RSI)
+    export.Emit(subRegReg Reg.RSI Reg.RCX)
+    export.Emit(movMemDisp32Reg32 Reg.RDX 16 Reg.RSI) // gc-store: fresh
+    export.Emit(movRegMemDisp8 Reg.RCX Reg.RBP -24y)
+    export.Emit(movMemDisp32Reg32 Reg.RDX 12 Reg.RCX) // gc-store: fresh
+    export.Emit(X64.movImm64 Reg.RCX 0x00054303UL)
+    export.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX) // gc-store: fresh
+    export.Emit(movRegMemDisp8 Reg.RCX Reg.RBP -48y)
+    export.Emit(movMemDisp32Reg Reg.R14 spillDisp Reg.RCX)
+    export.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    export.Emit(X64.subImm32 Reg.RSP 16)
+    export.Emit(X64.pop Reg.R15)
+    export.Emit(X64.pop Reg.R13)
+    export.Emit(X64.pop Reg.RBP)
+    export.Emit(X64.ret ())
+    let addr = writeExternalPerfMappedBuffer jit "compile_curried_callback_export" export
+    Js.Runtime.BuiltinRegistry.registerByAddress builtinName addr 3
+
+/// A snapshot restores both this builtin and its invoker's FuncTable slot.
+/// Reuse the restored pair: compiled callers and existing function objects
+/// retain the original slot index even when the JIT segments were relocated.
+let compileCurriedCallbackExport (jit: JitCompiler) (builtinName: string) : unit =
+    let alreadyInJit =
+        match Js.Runtime.BuiltinRegistry.tryGet builtinName with
+        | Some builtin ->
+            jit.Segments
+            |> Seq.exists (fun segment ->
+                let first = int64 segment.ExecPtr
+                builtin.Address >= first && builtin.Address < first + int64 segment.Position)
+        | None -> false
+    if not alreadyInJit then
+        compileCurriedCallbackExportCore jit builtinName
+
 let mutable private boundCallInvokerCode: int64 option = None
 let mutable private boundCallInvokerFuncIdxSmi: int32 option = None
 

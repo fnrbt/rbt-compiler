@@ -16,6 +16,9 @@ let private group (fact: PackBuiltinFacts) (names: string list) = names |> List.
 let facts : (string * PackBuiltinFacts) list =
     List.concat [
       // String(char[]): argument 0 is the compact code-unit array, the result a string.
+      // JS callback export can collect and retains the source closure and name.
+      group { fsharp with RootArgs = RootArgsAt [ 0; 2 ]; Result = ResultIsRoot } [ "fsharp_js_export" ]
+      group { fsharp with Result = ResultIsRoot } [ "fsharp_js_new_array" ]
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_string_from_char_array" ]
       // .NET's text of a double from its JavaScript text (argument 0) and the number (argument 1).
       group { fsharp with RootArgs = RootArgsAt [ 0; 1 ]; Result = ResultIsRoot } [ "fsharp_float_text_dotnet" ]

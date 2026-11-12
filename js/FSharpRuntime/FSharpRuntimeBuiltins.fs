@@ -21,11 +21,27 @@ open Js.Runtime.BuiltinRegistry
 module FloatI = Js.QuoteLang.Float
 
 let private defineAll () =
+    // Pack builtins are quoted before the JS builtin group registers its calls.
+    Js.QuoteLang.Compile.registerBuiltinMethod (getMethodInfo <@ Js.Runtime.Builtins.js_throw_range_error @>)
     // Values the quotations below splice in (the JS registry binds the same
     // ones for its own object-allocation builtins).
     let allocEndOffset = Js.Runtime.Context.ContextOffsets.AllocEnd
     let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let objectProtoOffset = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
+
+    // The source int is a raw int32, not a Smi. Allocate the JS array directly:
+    // looking up the Array constructor in the global object is observable after
+    // page code replaces it. Slots begin as holes, as for Array(length).
+    define "fsharp_js_new_array" <@ fun (length: int64) ->
+        if length < 0L then
+            Js.Runtime.Builtins.js_throw_range_error () |> ignore
+        let array = Arr.create length
+        let mutable i = 0L
+        while i < length do
+            Arr.set array i 7
+            i <- i + 1L
+        Arr.finish array
+    @>
 
     // `xs.[i]` of a ResizeArray: what the JS runtime's arr_get_index does (a hole reads as
     // undefined, a forwarded element is followed), in a group that allocates nothing, so a read is

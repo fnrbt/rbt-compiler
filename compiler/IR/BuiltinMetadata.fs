@@ -573,13 +573,15 @@ let private javaScriptBuiltinRootArgs =
             at [0] [
                 "obj_create"; "obj_tostring_tag"; "obj_get_prototype"; "obj_keys"; "obj_symbol_keys"; "obj_values"
                 "obj_entries"; "obj_prevent_extensions"; "obj_is_extensible"; "obj_keys_enum"; "obj_keys_enum_proto"
+                "to_number"; "to_string"; "js_not"; "js_value_kind"
               ]
             at [0; 1] [
                 "obj_set_prototype"; "obj_get_by_name"; "baseline_named_get"; "obj_get_by_val"; "obj_get_accessor_setter"
                 "obj_get_prop_flags"; "obj_assign"; "obj_delete_by_name"; "obj_delete_by_key"; "objDeleteOwnByNameFast"
+                "js_in"; "js_bitor"; "reflect_delete_property"; "js_object_set_prototype_static"
               ]
             at [0] [ "obj_get_by_hash" ]
-            at [0; 1; 2] [ "obj_set_prop"; "obj_set_accessor_setter"; "obj_set_by_val"; "obj_define_own_data_by_name" ]
+            at [0; 1; 2] [ "obj_set_prop"; "obj_set_accessor_setter"; "obj_set_by_val"; "obj_define_own_data_by_name"; "baseline_named_set" ]
             at [0; 1] [ "obj_set_prop_flags" ]
             at [0; 1; 2; 3] [ "objDefineOwnPropertyByNameFlags" ]
             // Array
@@ -605,7 +607,7 @@ let private javaScriptBuiltinRootArgs =
             all [ "math_pow"; "math_atan2"; "math_hypot"; "math_imul" ]
             // Number: no heap-reference argument
             at [] [ "number_isNaN"; "number_isFinite"; "number_isInteger"; "number_isSafeInteger" ]
-            at [] [ "number_to_int_raw" ]
+            at [0] [ "number_to_int_raw" ]
         ]
     for name, rootArgs in entries do
         if not (table.ContainsKey name) then
@@ -742,6 +744,8 @@ let builtinRootArgMask (name: string) (argCount: int) =
         | "heap_abs_from_ref"
         | "gc_ref_to_addr" ->
             Some(only [0])
+        | "hidden_slot_get" | "hidden_slot_get_ic" -> Some(only [0])
+        | "hidden_slot_set" -> Some(only [0; 2])
         | "allocNumber"
         | "allocString"
         | "json_buffer_byte"
@@ -779,6 +783,11 @@ let resultRootKind (name: string) =
     // (LowCodeGen rematerializeAddressesAcrossSafepoints).
     | "gc_addr_to_ref" -> ResultIsRoot
     | "dom_weak_get" -> ResultIsRoot
+    // A JS tagged result may be either an immediate or a moving heap reference.
+    | "hidden_slot_get" | "hidden_slot_get_ic"
+    | "obj_create" | "obj_create_default" | "obj_get_prototype"
+    | "obj_get_by_val" | "baseline_named_get" | "fn_apply"
+    | "to_number" | "to_string" | "num_from_f64_bits" -> ResultIsRoot
 
     // Builtins in this group return raw integers, Smis, tags, lengths,
     // predicate bits, or dummy write results. Treating them as roots can poison

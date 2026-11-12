@@ -146,8 +146,6 @@ type BuiltinInfo = {
 /// private to the program being optimized.
 type ProgramOptimizationContract = {
     WholeProgram: bool
-    IsSharedRecordType: string -> bool
-    IsSharedGlobalName: string -> bool
     IsPinnedRuntimeContract: string -> bool
     IsPinnedFunction: string -> bool
 }
@@ -155,8 +153,6 @@ type ProgramOptimizationContract = {
 module ProgramOptimizationContract =
     let openWorld =
         { WholeProgram = false
-          IsSharedRecordType = fun _ -> false
-          IsSharedGlobalName = fun _ -> false
           IsPinnedRuntimeContract = fun _ -> false
           IsPinnedFunction = fun _ -> false }
 
