@@ -829,31 +829,31 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
             with ex ->
                 failwithf "%s\nwhile validating stmt `%s`" ex.Message (C.prettyStmt s)
         let rec validateTerm boxedSet boxNameSet t =
-            try
-                match t with
-                | C.THalt e -> validateExpr boxedSet false e
-                | C.TSeq(stmts, term) ->
-                    stmts |> List.iter (validateStmt boxedSet boxNameSet)
-                    validateTerm boxedSet boxNameSet term
-                | C.TSeqTerm(t1, t2) ->
-                    validateTerm boxedSet boxNameSet t1
-                    validateTerm boxedSet boxNameSet t2
-                | C.TIfTaggedBool(cond, thn, els)
-                | C.TIfRawBool(cond, thn, els) ->
-                    validateExpr boxedSet false cond
-                    validateTerm boxedSet boxNameSet thn
-                    validateTerm boxedSet boxNameSet els
-                | C.TBlock body | C.TLoop body -> validateTerm boxedSet boxNameSet body
-                | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-                    vs |> List.iter (validateExpr boxedSet false)
-                | C.TLetRec(funs, body) ->
-                    funs |> List.iter (fun f -> validateTerm boxedSet boxNameSet f.Body)
-                    validateTerm boxedSet boxNameSet body
-                | C.TTry(body, _, handler) ->
-                    validateTerm boxedSet boxNameSet body
-                    validateTerm boxedSet boxNameSet handler
-            with ex ->
-                failwithf "%s\nwhile validating term `%s`" ex.Message (C.prettyTerm "" t)
+            match t with
+            | C.THalt e -> validateExpr boxedSet false e
+            | C.TSeq(stmts, term) ->
+                stmts |> List.iter (validateStmt boxedSet boxNameSet)
+                validateTerm boxedSet boxNameSet term
+            | C.TSeqTerm(t1, t2) ->
+                validateTerm boxedSet boxNameSet t1
+                validateTerm boxedSet boxNameSet t2
+            | C.TIfTaggedBool(cond, thn, els)
+            | C.TIfRawBool(cond, thn, els) ->
+                validateExpr boxedSet false cond
+                validateTerm boxedSet boxNameSet thn
+                validateTerm boxedSet boxNameSet els
+            | C.TBlock body | C.TLoop body -> validateTerm boxedSet boxNameSet body
+            | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+                vs |> List.iter (validateExpr boxedSet false)
+            | C.TLetRec(funs, body) ->
+                funs |> List.iter (fun f ->
+                    try validateTerm boxedSet boxNameSet f.Body
+                    with ex ->
+                        failwithf "%s\nin function '%s'" ex.Message (Ident.toLabel f.Name))
+                validateTerm boxedSet boxNameSet body
+            | C.TTry(body, _, handler) ->
+                validateTerm boxedSet boxNameSet body
+                validateTerm boxedSet boxNameSet handler
         validateTerm boxedSet0 boxNameSet0 t
 
 let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
@@ -1279,7 +1279,36 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     match t with
     | C.THalt e -> C.THalt(rewriteExpr ctx (sibExpr ctx e))
     | C.TSeq(stmts, term) ->
-        C.TSeq(stmts |> List.map (fun s -> rewriteStmt ctx (sibStmt ctx s)), rewriteTerm ctx term)
+        let tail = rewriteTerm ctx term
+        let pending =
+            [ for kv in ctx.BoxAccum do
+                if not (Map.containsKey kv.Key ctx.BoxedVars) then yield kv.Key, kv.Value ]
+        if pending.IsEmpty then
+            C.TSeq(stmts |> List.map (fun s -> rewriteStmt ctx (sibStmt ctx s)), tail)
+        else
+            let uses, definitions =
+                stmts |> List.fold (fun (uses, definitions) statement ->
+                    let reads, binds = freeVarsStmt (sibStmt ctx statement)
+                    Set.union uses reads, Set.union definitions binds) (Set.empty, Set.empty)
+            // A closure in the tail can box a value initialized by this prefix.
+            // Revisit that prefix and tail with the same box, including inside
+            // function-body scopes that the module's boxing fixpoint cannot see.
+            // Leave tail-local boxes alone, especially per-iteration loop locals.
+            let prefixVars = Set.union uses definitions
+            let boxes = pending |> List.filter (fun (variable, _) -> Set.contains variable prefixVars)
+            if boxes.IsEmpty then
+                C.TSeq(stmts |> List.map (fun s -> rewriteStmt ctx (sibStmt ctx s)), tail)
+            else
+                let boxed = boxes |> List.fold (fun vars (variable, box) -> Map.add variable box vars) ctx.BoxedVars
+                let updatedCtx = { ctx with BoxedVars = boxed }
+                let allocations =
+                    boxes |> List.map (fun (variable, box) ->
+                        let initial =
+                            if Set.contains variable definitions then C.EUndefined
+                            else rewriteExpr ctx (C.EVar variable)
+                        C.SLet(box, C.EAllocBox(wrapBoxInit variable initial)))
+                let prefix = stmts |> List.map (fun s -> rewriteStmt updatedCtx (sibStmt updatedCtx s))
+                C.TSeq(allocations @ prefix, rewriteTerm updatedCtx term)
     | C.TSeqTerm _ ->
         // Iterative processing of TSeqTerm chains to avoid deep stack growth (200K+ nodes).
         // A later sibling can force boxing for an outer variable used by earlier siblings,
@@ -2103,15 +2132,17 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
 
             let rewriteClosureWithCaptures (captureList: C.Var list) =
                 let sharedEnvVars = mkSharedEnvVars captureList
+                // Nested groups can introduce boxing after an earlier assignment.
+                // The expression-only fast path cannot propagate those decisions.
                 let simpleSelfOnly =
                     closureFuns.Length = 1
                     && otherFuns.IsEmpty
+                    && not (containsNestedLetRecTerm closureFuns.Head.Body)
                     && Map.isEmpty allBoxedVars
                     && closureBoxMap.IsEmpty
                     && envExtractStmts.IsEmpty
                 let simpleCacheable =
                     simpleSelfOnly
-                    && not (containsNestedLetRecTerm closureFuns.Head.Body)
                     && Map.isEmpty ctx.EnvVars
                     && Map.isEmpty allBoxedVars
                     && Map.isEmpty ctx.ClosureVars
@@ -2234,11 +2265,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         | C.TContinue(label, vs) -> C.TContinue(label, vs |> List.map fastTopExpr)
                         | C.TReturn vs -> C.TReturn(vs |> List.map fastTopExpr)
                         | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map fastTopExpr)
-                        | C.TLetRec(nestedFuns, nestedBody) ->
-                            let selfRef = funCtx.Gen.Fresh(Ident.name f.Name + "_self")
-                            let preReplaceMap = Map.add f.Name selfRef funCtx.ClosureVars
-                            let nestedCtx = { funCtx with PendingSib = composeSib funCtx.PendingSib preReplaceMap }
-                            C.TSeq([C.SLet(selfRef, C.EVar envIdent)], convertLetRec nestedCtx nestedFuns nestedBody)
+                        | C.TLetRec _ -> failwith "ClosureConvert: nested function reached flat rewrite"
                         | C.TTry(body, exn, handler) -> C.TTry(rewriteFastTerm body, exn, rewriteFastTerm handler)
                     if simpleCacheable then
                         let cacheKey = struct (f.Name, captureList)
