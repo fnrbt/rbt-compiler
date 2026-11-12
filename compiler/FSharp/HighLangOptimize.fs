@@ -923,10 +923,16 @@ let rec private orderOperands (expr: HL.Expr) : HL.Expr =
     | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
 
 let optimizeExpr expr =
-    expr
-    |> requireOptimizerSemantics "HighLangOptimize input"
-    |> optimizeExprPass
-    |> requireOptimizerSemantics "HighLangOptimize output"
+    try
+        expr
+        |> requireOptimizerSemantics "HighLangOptimize input"
+        |> optimizeExprPass
+        |> requireOptimizerSemantics "HighLangOptimize output"
+    finally
+        // Weak keys do not bound the table's backing storage or analyses of IR
+        // still retained by callers. Memoization is needed only during a pass.
+        // Clear is thread-safe; concurrent passes may lose hits, never results.
+        freeVarsCache.Clear()
 
 let optimizeModule (m: HL.Module) : HL.Module =
     let timing = traceTiming()

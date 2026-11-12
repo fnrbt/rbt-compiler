@@ -59,8 +59,9 @@ from the source build's) and warns when it does; the engine corpus no longer tri
 
 ## Where this stands
 
-The destination is not reached. The browser still runs the .NET build of `engine/`; the FCS build runs only in the
-experiment's harness. The .NET build is a development build and a correctness oracle until cutover, not the product.
+The destination is not reached. The default browser still runs the .NET build of `engine/`,
+while `--engine=vm` runs the FCS-compiled document engine with shared JS/DOM objects and
+VM-owned scheduling. The .NET build remains the correctness oracle pending verified cutover.
 
 ## FCS and JS share only the backend and the collector
 
@@ -149,15 +150,15 @@ of `engine/` stays the default and the oracle.
 
 ### The seam
 
-The app hosts a *world*: one VM heap (JS runtime, engine code, the document's DOM, style, layout and paint state) and one
-entry point the host calls per frame, `tick`. Today the frame loop on the UI thread flushes the DOM command ring, calls
-`layoutRootOptimized` and `Paint.paint` in .NET, and translates the `DrawOp` list to Rbt.Renderer commands
-(`RendererBackend`). With `--engine=vm` the same loop calls `tick` instead, and only this crosses:
+VM mode hosts a document world: one VM heap containing the JS runtime and the document's
+DOM, style, layout and paint state. The compiled `engine-document-dispatch` entry services
+open, turn, frame, input and disposal operations. The default .NET path still flushes DOM
+commands and runs layout/paint in managed code; the VM path does not. Its shell transports:
 
 | In (host to VM) | Out (VM to host) |
 |---|---|
 | input events, through a ring (records of plain integers) | the display list: one flat byte buffer per frame |
-| response bytes, font tables, decoded images: buffer chains by handle | requests: fetch, image decode, font load, timer |
+| response bytes, font tables, decoded images: buffer chains by handle | resource requests and scalar wake hints |
 | viewport size, scale, scroll, the clock | page state: title, URL, cursor, scroll extents |
 | answers to PaintHost queries (metrics, shaping, image sizes) | PaintHost queries, as calls out of the VM |
 
@@ -167,11 +168,11 @@ entry point the host calls per frame, `tick`. Today the frame loop on the UI thr
 - PaintHost is the existing seam (`engine/PaintHost.fs`). In the VM its functions are host builtins. They do not call
   back into the VM, and what they return (glyph positions, metrics) is copied into checked allocations, or returned as a
   handle to a host buffer that the VM reads.
-- The DOM bridge. Today the DOM is .NET's `MutableDom`; JS sees thin-DOM wrappers by handle and posts mutations
-  through the command ring; layout queries (`getBoundingClientRect`, computed style) are answered from .NET. With the DOM
-  in the VM, the handles, the ring and the layout context go away: a node is one heap object that F# reads by hidden
-  slots and JS through its prototypes. The thin DOM runtime (QuoteLang) is retargeted from ring commands to direct
-  calls into the VM-compiled DOM, and layout queries become calls to layout.
+- The DOM bridge remains on the default .NET path: JS wrappers address managed DOM nodes
+  through handles and commands. VM pages instead use the actual shared mutable node:
+  F# reads its hidden slots and JS uses its prototypes. DOM mutation and layout queries
+  execute within that world, not through the managed DOM command ring. Native resource,
+  input and display transport remains; removing the DOM bridge does not remove those services.
 
 ### Order
 
@@ -180,7 +181,7 @@ the boundary per node.
 
 1. **Snapshot and build step.** The FCS layout compiler runs at build time and the engine's compiled code joins the
    runtime snapshot (below). Nothing user-visible yet; it is required before any of the steps below can ship.
-   Status (branch `engine-vm-snapshot`):
+   Original milestone (branch `engine-vm-snapshot`; historical figures):
    - `dotnet build app/App.fsproj -p:EngineSnapshot=true` writes `js-runtime-blv4.fsharp+javascript.snap` next to
      the binaries. It holds the runtime and the 14 installers under both packs, plus `engine/vm/VmEntry.fs`'s
      `renderStaticOracle` (HTML to the canonical display list through `engine/StaticRender.fs`).
@@ -220,22 +221,29 @@ the boundary per node.
    from host services; the shell keeps no managed DOM/layout mirror for a VM document.
    Each document owns a checkpointed heap world; switching documents or returning to .NET JS
    preserves its traced state and indexed native roots without replacing the navigation base image.
-   Executable scripts, event attributes, JavaScript URLs and `srcdoc` take an explicit logged .NET
-   fallback, as do missing/stale engine images. There is no scripts-off flag or JS-in-VM driver.
-   Integration verification is recorded in `ENGINE-CONTINUATION-PLAN.md`, “Static-document VM continuation”.
+   The original static-only milestone fell back for executable content. Top-level scripts,
+   event attributes and JavaScript URLs now run in the VM (steps 4–5). Scripted iframes and
+   `srcdoc` still require iframe VM worlds and remain unsupported there; missing/stale engine
+   images retain explicit fallback. There is no scripts-off flag.
+   Verification and current image figures are recorded in `ENGINE-CONTINUATION-PLAN.md`.
 3. **Interaction without JS.** The shell sends viewport-CSS-coordinate pointer events, focus keys and copy requests
    through the document's byte-chain dispatch. Hit testing, hover/active ancestors, focus traversal, selection,
    fragment targets and layout invalidation live with the VM document. Results request shell navigation,
    scrolling and process-local clipboard updates; no managed DOM/layout mirror is introduced.
    Layout and its cache-pass epoch persist together across dispatches. Paint scopes selection state to the
    active document. Fixed positioning, transforms and rectangular overflow clipping participate in hit testing;
-   rounded hit clips, per-element scrolling, editable controls and JS event dispatch are not implemented here.
+   rounded hit clips, per-element scrolling and editable controls remain limitations of this path.
    The shared cascade still ignores custom `transform-origin`; hit testing follows the painted center origin.
-4. **JS in the same world.** The DOM nodes become the shared objects (`SHARED-HEAP-DOM.md`): the thin DOM runtime calls
-   the VM DOM directly, and the command ring and the handle table are removed for VM pages. Pages with scripts run
-   under `--engine=vm`. This is the large step and is gated hardest.
-5. **The document driver in the VM.** Parser, tasks, microtasks, timers and the fetch and input rings are driven by
-   compiled code (`documentTick`); the host loop only pumps rings and rasterizes.
+4. **JS in the same world.** Implemented: JS and F# operate on the same mutable DOM nodes
+   (`SHARED-HEAP-DOM.md`), without a managed DOM mirror or per-mutation command transport.
+   Production pointer-input checks preserve node identity and synchronous nested execution
+   while JS changes the rendered node. The legacy .NET bridge is not the VM document model.
+5. **The document driver in the VM.** Implemented: compiled `DocumentJs.drive`/`turn` own
+   parser progress and task dispatch; timer selection and microtask checkpoints run in the VM.
+   Native code supplies resource completions, clock/input data and shell wakeups rather than
+   choosing callbacks. Lifecycle checks pass normally, under GC stress and on a 4 MiB heap;
+   deterministic recorded-input replay now passes normally, under GC stress, and with
+   a fresh 4 MiB image under GC stress, trap-mode poisoning and heap verification.
 6. **Cutover.** `--engine=vm` becomes the default; the .NET engine remains in the test build as the oracle, then leaves
    the app.
 

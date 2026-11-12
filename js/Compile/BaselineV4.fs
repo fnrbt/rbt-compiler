@@ -2175,8 +2175,8 @@ let private emitTypeErrorDiagFromICSlot (buf: CodeBuffer) (reason: int64) =
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
     buf.Emit(movMemReg Reg.RDX Reg.RCX)
 
-/// Global binding ICs are keyed by name because every site reads from the same
-/// global object. Ordinary property ICs are allocated per emitted site below;
+/// Global binding ICs are keyed by name within the active world. Ordinary
+/// property ICs are allocated per emitted site below;
 /// sharing one slot for all `obj.x` sites makes unrelated receiver shapes evict
 /// each other.
 let private globalICSlotByName =
@@ -2243,6 +2243,10 @@ let private allocDynamicWriteICSlot () : int64 =
 /// 0xDEADBEEF sentinel and clears ProtoValidity while preserving the arena-tail
 /// metadata used to recover the property key on slow path.
 let invalidateAllICSlots () =
+    // The arena-tail name string belongs to its world. Sharing a slot with code
+    // compiled in another world would overwrite that identity even after its
+    // shape payload was invalidated. Existing code keeps its original slots.
+    globalICSlotByName.Clear()
     for slotAddr in allNamedICSlots do
         let addr = nativeint slotAddr
         Marshal.WriteInt32(addr + 0n, 0)
