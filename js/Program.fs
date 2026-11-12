@@ -100,20 +100,19 @@ type PageScriptExecutionTiming = {
     ShapeTransitionsAfterExec: int64
 }
 
-let private baselineExecutionTimeoutMs () =
-    let baselineActive =
-        Js.Compile.Compile.useBaselineJIT
-        || Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
-    if not baselineActive then 0
-    else
-        match Environment.GetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS") with
-        | null
-        | "" -> 5000
-        | raw ->
-            match Int32.TryParse raw with
-            | true, ms when ms > 0 -> ms
-            | true, _ -> 0
-            | _ -> 5000
+let private baselineExecutionTimeoutActive () =
+    Js.Compile.Compile.useBaselineJIT
+    || Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
+
+let private configuredBaselineExecutionTimeoutMs () =
+    match Environment.GetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS") with
+    | null
+    | "" -> 5000
+    | raw ->
+        match Int32.TryParse raw with
+        | true, ms when ms > 0 -> ms
+        | true, _ -> 0
+        | _ -> 5000
 
 [<System.Runtime.InteropServices.DllImport("libc", EntryPoint = "_exit")>]
 extern void private posixExitNow(int code)
@@ -126,12 +125,15 @@ let private hardExit (code: int) : unit =
     with _ ->
         System.Diagnostics.Process.GetCurrentProcess().Kill()
 
-let private withBaselineExecutionTimeout (label: string) (body: unit -> 'T) : 'T =
-    let timeoutMs = baselineExecutionTimeoutMs ()
-    if timeoutMs <= 0 then
-        body()
+/// Each invocation owns its own timer, including when JIT execution is nested.
+/// The native caller already knows it is executing baseline code; managed callers
+/// keep their existing baseline-active gate in withBaselineExecutionTimeout.
+/// The handle contains only a managed Timer; it never refers to the JS heap.
+let beginBaselineExecutionTimeout (label: string) : int64 =
+    let timeoutMs = configuredBaselineExecutionTimeoutMs ()
+    if timeoutMs <= 0 then 0L
     else
-        use timer =
+        let timer =
             new System.Threading.Timer(
                 System.Threading.TimerCallback(fun _ ->
                     eprintfn "[baseline-timeout] label=%s timeout=%dms" label timeoutMs
@@ -146,7 +148,29 @@ let private withBaselineExecutionTimeout (label: string) (body: unit -> 'T) : 'T
                 null,
                 timeoutMs,
                 System.Threading.Timeout.Infinite)
+        try
+            let handle = GCHandle.Alloc(timer)
+            int64 (GCHandle.ToIntPtr(handle))
+        with _ ->
+            timer.Dispose()
+            reraise()
+
+let endBaselineExecutionTimeout (token: int64) : unit =
+    if token <> 0L then
+        let handle = GCHandle.FromIntPtr(nativeint token)
+        try
+            (handle.Target :?> System.Threading.Timer).Dispose()
+        finally
+            handle.Free()
+
+let private withBaselineExecutionTimeout (label: string) (body: unit -> 'T) : 'T =
+    let token =
+        if baselineExecutionTimeoutActive () then beginBaselineExecutionTimeout label
+        else 0L
+    try
         body()
+    finally
+        endBaselineExecutionTimeout token
 
 let private programResultBeginFromPrimitives (id: int) : int =
     if id <= 0 then 0
@@ -1459,6 +1483,20 @@ let runPageScriptStringCompletion (code: string) : string option =
             let thunk = getProgramStringCompletionThunk (ensureJitInitialized())
             runProgramTextThunk "program-string-completion" thunk [| rooted 0 |]))
 
+/// Prepare a baseline page script for execution on the current native JS stack.
+/// This only compiles and reserves shape capacity; callers own execution and
+/// microtask checkpoints.
+let compilePageScriptForNativeExecution (jit: JitCompiler) (source: string) : nativeint =
+    pageSnippetCache.Clear()
+    let entry =
+        withTemporaryEnvVars
+            [ "JS_BASELINE_V4", Some "1"
+              "JS_BASELINE_V4_FAIL_UNSUPPORTED", Some "1" ]
+            (fun () -> Js.Compile.Compile.compilePageScriptNoGlobalConstFoldAddress jit source)
+    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    entry
+
 let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
@@ -1474,12 +1512,8 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     let transitionsBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
     if traceTiming then
         eprintfn "[runPageScript/effects] compile-start len=%d" code.Length
-    pageSnippetCache.Clear()
-    let func =
-        withTemporaryEnvVars
-            [ "JS_BASELINE_V4", Some "1"
-              "JS_BASELINE_V4_FAIL_UNSUPPORTED", Some "1" ]
-            (fun () -> Js.Compile.Compile.compilePageScriptNoGlobalConstFold jit code)
+    let entry = compilePageScriptForNativeExecution jit code
+    let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(entry)
     let compileDone = System.Diagnostics.Stopwatch.GetTimestamp()
     let allocAfterCompile = System.GC.GetTotalAllocatedBytes(false)
     let gc0AfterCompile = System.GC.CollectionCount(0)
@@ -1491,8 +1525,6 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript/effects] compile-done len=%d elapsed=%dms" code.Length ms
     let lazyBeforeExec = Js.Compile.BaselineV4.readBaselineV4LazyCompileMetrics()
-    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
-    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript/effects] exec-start len=%d elapsed=%dms" code.Length ms
