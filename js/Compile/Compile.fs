@@ -717,21 +717,26 @@ let private validateFuncTableState (phase: string) (entries: (string * int) list
 
 /// Compile HL.Expr through full pipeline to machine code using the supplied
 /// optimization contract. Default callers should use the open-world wrapper.
-/// The code with the native pointers among its 64-bit immediates zeroed (`mov r64, imm64` whose value lies in the
-/// user address range above 4 GiB). Such a value is a malloc'd address: it moves between two runs of one binary when
-/// allocation order does, so tools/output-hash.sh compares this hash for compiles made in a multi-threaded process.
-let private maskNativeAddresses (code: byte[]) =
-    let masked = Array.copy code
+/// Hash code with native pointers in 64-bit mov immediates zeroed. Feed unchanged
+/// spans directly to the hasher: copying a whole engine image for diagnostics can
+/// exhaust the compiler's managed-memory cap.
+let private hashWithMaskedNativeAddresses (code: byte[]) =
+    use hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+    let zeros = Array.zeroCreate<byte> 8
+    let mutable start = 0
     let mutable i = 0
-    while i + 10 <= masked.Length do
-        if (masked.[i] = 0x48uy || masked.[i] = 0x49uy) && masked.[i + 1] >= 0xB8uy && masked.[i + 1] <= 0xBFuy then
-            let value = BitConverter.ToUInt64(masked, i + 2)
+    while i + 10 <= code.Length do
+        if (code.[i] = 0x48uy || code.[i] = 0x49uy) && code.[i + 1] >= 0xB8uy && code.[i + 1] <= 0xBFuy then
+            let value = BitConverter.ToUInt64(code, i + 2)
             if value >= 0x1_0000_0000UL && value < 0x8000_0000_0000UL then
-                Array.fill masked (i + 2) 8 0uy
+                hash.AppendData(code, start, i + 2 - start)
+                hash.AppendData(zeros)
+                start <- i + 10
             i <- i + 10
         else
             i <- i + 1
-    masked
+    hash.AppendData(code, start, code.Length - start)
+    hash.GetHashAndReset()
 
 // Keep each intermediate graph in a separate non-inlined frame. The caller
 // still owns the HL expression (including the large-stack worker's closure).
@@ -831,7 +836,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
                 code.Length
                 labelOffsets.Count
                 (BitConverter.ToString(SHA256.HashData(code)).Replace("-", "").Substring(0, 16))
-                (BitConverter.ToString(SHA256.HashData(maskNativeAddresses code)).Replace("-", "").Substring(0, 16))
+                (BitConverter.ToString(hashWithMaskedNativeAddresses code).Replace("-", "").Substring(0, 16))
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
