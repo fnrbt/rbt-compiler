@@ -223,8 +223,14 @@ the boundary per node.
    Executable scripts, event attributes, JavaScript URLs and `srcdoc` take an explicit logged .NET
    fallback, as do missing/stale engine images. There is no scripts-off flag or JS-in-VM driver.
    Integration verification is recorded in `ENGINE-CONTINUATION-PLAN.md`, “Static-document VM continuation”.
-3. **Interaction without JS.** Input through the ring: scroll, hover, focus, selection, links. Incremental relayout and
-   hit testing in the VM.
+3. **Interaction without JS.** The shell sends viewport-CSS-coordinate pointer events, focus keys and copy requests
+   through the document's byte-chain dispatch. Hit testing, hover/active ancestors, focus traversal, selection,
+   fragment targets and layout invalidation live with the VM document. Results request shell navigation,
+   scrolling and process-local clipboard updates; no managed DOM/layout mirror is introduced.
+   Layout and its cache-pass epoch persist together across dispatches. Paint scopes selection state to the
+   active document. Fixed positioning, transforms and rectangular overflow clipping participate in hit testing;
+   rounded hit clips, per-element scrolling, editable controls and JS event dispatch are not implemented here.
+   The shared cascade still ignores custom `transform-origin`; hit testing follows the painted center origin.
 4. **JS in the same world.** The DOM nodes become the shared objects (`SHARED-HEAP-DOM.md`): the thin DOM runtime calls
    the VM DOM directly, and the command ring and the handle table are removed for VM pages. Pages with scripts run
    under `--engine=vm`. This is the large step and is gated hardest.
