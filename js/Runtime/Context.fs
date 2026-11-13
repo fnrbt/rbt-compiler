@@ -784,6 +784,11 @@ let initRegexScratch () =
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.RegexScratchBase), int64 regexScratchPtr)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.RegexScratchSize), int64 regexScratchSize)
 
+/// Process-local host delivery; command-line callers retain stdout by default.
+let mutable consoleOutputSink: string -> unit = fun output ->
+    System.Console.Out.Write(output)
+    System.Console.Out.Flush()
+
 /// Flush console output buffer: returns output string and resets position
 let flushConsoleOutput () : string option =
     let pos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))

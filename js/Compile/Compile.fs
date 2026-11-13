@@ -7549,8 +7549,7 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
         Marshal.Copy(Js.Runtime.Context.consoleOutputPtr, consBytes, 0, consLen)
         let consStr = System.Text.Encoding.UTF8.GetString(consBytes, 0, consLen)
         Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos), 0L)
-        System.Console.Out.Write(consStr)
-        System.Console.Out.Flush()
+        Js.Runtime.Context.consoleOutputSink consStr
     // Return raw JIT result (32-bit tagged value, zero-extended to int64)
     // Callers either truncate raw tagged bits or convert heap offsets to absolute pointers.
     result
