@@ -10759,6 +10759,13 @@ let private ensureBaselineV4LazyCompileDelegate () =
             Some(System.Runtime.InteropServices.GCHandle.Alloc(baselineV4LazyCompileDelegate))
     baselineV4LazyCompileDelegate
 
+/// Import slot of the lazy-compile callback (Js.Asm.Memory.ImportSlots).
+let baselineLazyCompileImportKey = "baseline:lazy_compile"
+
+/// This process's entry point of the lazy-compile callback.
+let baselineLazyCompileCallbackPtr () : int64 =
+    int64 (Marshal.GetFunctionPointerForDelegate(ensureBaselineV4LazyCompileDelegate()))
+
 let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: ResizeArray<string * int>) =
     let entries =
         deferrableIndices
@@ -10800,8 +10807,7 @@ let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: Re
         buf.Emit(subRegReg Reg.RSP Reg.RAX)
         buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
         buf.Emit(X64.addImm32 Reg.RSI 48)
-        let callbackPtr = Marshal.GetFunctionPointerForDelegate(ensureBaselineV4LazyCompileDelegate())
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+        buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot baselineLazyCompileImportKey (baselineLazyCompileCallbackPtr ()))
         buf.Emit(X64.callReg Reg.RAX)
         buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
         buf.Emit([| 0x44uy; 0x89uy; modrm 0b11 (Reg.low3 Reg.R15) (Reg.low3 Reg.RAX) |])

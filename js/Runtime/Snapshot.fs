@@ -81,7 +81,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 13u
+let private VERSION = 14u
 
 type RuntimeThunkEntry =
     { Label: string
@@ -102,10 +102,6 @@ type private JitRelocationSnapshot =
       TargetSegment: int
       TargetOffset: int64 }
 
-type private ExternalCallTargetSnapshot =
-    { Key: string
-      SavedAddr: int64
-      Locations: (int * int)[] }
 
 /// The build identity of the running engine: the module version id of every
 /// managed assembly in the application directory (name-sorted). The compiler
@@ -206,26 +202,50 @@ let private writeBuiltinMode (w: BinaryWriter) (mode: Js.QuoteLang.Compile.Built
         | None -> 0uy
     writeU8 w tag
 
-/// Snapshot one JIT segment into memory so the file writer and relocation
-/// metadata builder use the same byte image.
-let private captureJitSegment (seg: Js.Asm.Memory.DualMappedRegion) =
-    let usedBytes = seg.Position
+/// Copy one range of emitted code (a shared image or a writable segment) out of
+/// its executable view, so the file writer and the relocation builder see the
+/// same bytes.
+let private captureCodeRange (execBase: nativeint, usedBytes: int) =
     let bytes = Array.zeroCreate<byte> usedBytes
     if usedBytes > 0 then
-        Marshal.Copy(seg.WritePtr, bytes, 0, usedBytes)
-    { ExecBase = seg.ExecPtr; Bytes = bytes }
+        Marshal.Copy(execBase, bytes, 0, usedBytes)
+    { ExecBase = execBase; Bytes = bytes }
 
-/// Snapshot the entire JIT compiler (all segments) to a binary writer.
 let private captureJitSegments (jit: Js.Asm.Jit.JitCompiler) =
-    jit.Segments |> Seq.map captureJitSegment |> Seq.toArray
+    jit.CodeRanges |> Array.map captureCodeRange
 
-let private writeJitSegments (w: BinaryWriter) (segs: JitSegmentSnapshot[]) =
+[<Literal>]
+let private PageSize = 4096L
+
+let private pageAlign (n: int64) = (n + PageSize - 1L) &&& ~~~(PageSize - 1L)
+
+/// File offset of each segment's code: the first page after the segment table,
+/// each segment padded to whole pages, so the loader can map it directly.
+let private segmentFileOffsets (tableEnd: int64) (sizes: int64[]) =
+    let offsets = Array.zeroCreate<int64> sizes.Length
+    let mutable at = pageAlign tableEnd
+    for i = 0 to sizes.Length - 1 do
+        offsets.[i] <- at
+        at <- at + pageAlign sizes.[i]
+    offsets, at
+
+let private writeJitSegments (w: BinaryWriter) (fs: FileStream) (segs: JitSegmentSnapshot[]) =
     writeU32 w (uint32 segs.Length)
     for seg in segs do
         writeU64 w (uint64 (int64 seg.ExecBase))
         writeU64 w (uint64 seg.Bytes.Length)
-        if seg.Bytes.Length > 0 then
-            writeBytes w seg.Bytes
+    w.Flush()
+    let offsets, codeEnd = segmentFileOffsets fs.Position (segs |> Array.map (fun seg -> int64 seg.Bytes.Length))
+    for i = 0 to segs.Length - 1 do
+        w.Flush()
+        // Zero padding up to the page; the code's own last page is padded with int3.
+        let gap = offsets.[i] - fs.Position
+        if gap > 0L then writeBytes w (Array.zeroCreate<byte> (int gap))
+        writeBytes w segs.[i].Bytes
+        let tail = pageAlign (int64 segs.[i].Bytes.Length) - int64 segs.[i].Bytes.Length
+        if tail > 0L then writeBytes w (Array.create (int tail) 0xCCuy)
+    w.Flush()
+    if fs.Position < codeEnd then writeBytes w (Array.zeroCreate<byte> (int (codeEnd - fs.Position)))
 
 let private locateAddressInCapturedSegments (segs: JitSegmentSnapshot[]) (addr: int64) : (int * int64) option =
     let mutable found = None
@@ -287,7 +307,7 @@ let private reportEmbeddedAddressInventory (segs: JitSegmentSnapshot[]) =
         found
     let counts = System.Collections.Generic.Dictionary<string, int>()
     let examples = System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>()
-    let bump key (example: string) =
+    let bump key (example: unit -> string) =
         counts.[key] <- (match counts.TryGetValue key with | true, v -> v + 1 | _ -> 1)
         let list =
             match examples.TryGetValue key with
@@ -296,7 +316,7 @@ let private reportEmbeddedAddressInventory (segs: JitSegmentSnapshot[]) =
                 let l = System.Collections.Generic.List<string>()
                 examples.[key] <- l
                 l
-        if list.Count < 4 then list.Add example
+        if list.Count < 4 then list.Add(example ())
     let describe (segIdx: int) (offset: int) =
         let addr = int64 segs.[segIdx].ExecBase + int64 offset
         match Js.Compile.Compile.tryDescribeCodeAddress addr with
@@ -314,14 +334,14 @@ let private reportEmbeddedAddressInventory (segs: JitSegmentSnapshot[]) =
                 let imm = BitConverter.ToInt64(bytes, i + 2)
                 let form = if isMovabs then "movabs" else "mov rax,[moffs64]"
                 match locateAddressInCapturedSegments segs imm with
-                | Some _ -> bump (sprintf "%s -> JIT code" form) (describe segIdx i)
+                | Some _ -> bump (sprintf "%s -> JIT code" form) (fun () -> describe segIdx i)
                 | None ->
                     match findMapping imm with
                     | Some m ->
                         let label =
                             if m.Path <> "" then m.Path
                             else sprintf "anonymous mapping at 0x%X (%s)" m.Start m.Perms
-                        bump (sprintf "%s -> %s" form label) (sprintf "%s imm=0x%X" (describe segIdx i) imm)
+                        bump (sprintf "%s -> %s" form label) (fun () -> sprintf "%s imm=0x%X" (describe segIdx i) imm)
                     | None -> constants <- constants + 1
     eprintfn "[snapshot-inventory] rel32 operands patched to a target outside JIT code (this process): %d"
         Js.Asm.Jit.JitCompiler.ExternalRel32PatchCount
@@ -360,7 +380,8 @@ let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnap
     match Environment.GetEnvironmentVariable("JS_SNAPSHOT_RELOC_DEBUG") with
     | "1" | "true" | "True" | "TRUE" ->
         let counts = System.Collections.Generic.Dictionary<string, int>()
-        for reloc in result do
+        // Labels are looked up linearly through every code block: only a sample.
+        for reloc in Seq.truncate 2000 result do
             let instrAddr = int64 segs.[reloc.SourceSegment].ExecBase + int64 (reloc.SourceOffset - 2)
             let sourceLabel =
                 match Js.Compile.Compile.tryDescribeCodeAddress instrAddr with
@@ -389,79 +410,58 @@ let private writeJitRelocations (w: BinaryWriter) (relocs: JitRelocationSnapshot
         writeU32 w (uint32 reloc.TargetSegment)
         writeU64 w (uint64 reloc.TargetOffset)
 
-let private snapshotExternalCallTargets () : (string * int64)[] =
-    Array.append
-        (Js.IR.LowCodeGen.snapshotExternalCallTargets())
-        (Js.Compile.Compile.snapshotExternalCallTargets())
-
-let private writeExternalCallTargets (w: BinaryWriter) (segments: JitSegmentSnapshot[]) =
-    let targets = snapshotExternalCallTargets()
-    let locations: System.Collections.Generic.List<int * int>[] =
-        Array.init targets.Length (fun _ -> System.Collections.Generic.List<int * int>())
-    let targetIndexesByAddress = System.Collections.Generic.Dictionary<uint64, System.Collections.Generic.List<int>>()
-    for i = 0 to targets.Length - 1 do
-        let (_, addr) = targets.[i]
-        if addr <> 0L then
-            let bits = int64BitsToUInt64 addr
-            let indexes =
-                match targetIndexesByAddress.TryGetValue(bits) with
-                | true, existing -> existing
-                | false, _ ->
-                    let created = System.Collections.Generic.List<int>()
-                    targetIndexesByAddress.[bits] <- created
-                    created
-            indexes.Add(i)
-    if targetIndexesByAddress.Count > 0 then
+/// The import table's slot assignment, and a check that no process-local call
+/// target is left in the code: every 8-byte value of the code is compared with the
+/// current target of every import slot (libm exports, managed delegates). Such a
+/// value would be wrong in the next process, and nothing patches code any more.
+let private writeImportSlots (w: BinaryWriter) (segments: JitSegmentSnapshot[]) =
+    let entries = Js.Asm.Memory.ImportSlots.entries ()
+    let keysByTarget = System.Collections.Generic.Dictionary<uint64, string>()
+    for (key, _) in entries do
+        let target = Js.Asm.Memory.ImportSlots.get key
+        if target <> 0L then keysByTarget.[int64BitsToUInt64 target] <- key
+    let found = System.Collections.Generic.List<string>()
+    if keysByTarget.Count > 0 then
         for segIdx = 0 to segments.Length - 1 do
             let bytes = segments.[segIdx].Bytes
-            if bytes.Length >= 8 then
-                for offset = 0 to bytes.Length - 8 do
-                    let candidate = BitConverter.ToUInt64(bytes, offset)
-                    match targetIndexesByAddress.TryGetValue(candidate) with
-                    | true, targetIndexes ->
-                        for targetIndex in targetIndexes do
-                            locations.[targetIndex].Add((segIdx, offset))
-                    | false, _ -> ()
+            for offset = 0 to bytes.Length - 8 do
+                match keysByTarget.TryGetValue(BitConverter.ToUInt64(bytes, offset)) with
+                | true, key ->
+                    let addr = int64 segments.[segIdx].ExecBase + int64 offset
+                    let where =
+                        match Js.Compile.Compile.tryDescribeCodeAddress addr with
+                        | Some d -> d
+                        | None -> sprintf "seg%d+0x%X" segIdx offset
+                    found.Add(sprintf "%s at %s" key where)
+                | _ -> ()
     if relocDebugEnabled () then
-        for i = 0 to targets.Length - 1 do
-            let (key, addr) = targets.[i]
-            if locations.[i].Count > 0 then
-                eprintfn "[snapshot-external] %5d %s (0x%X)" locations.[i].Count key addr
-        eprintfn "[snapshot-external] total byte-scan patch locations: %d" (locations |> Array.sumBy (fun l -> l.Count))
-    writeU32 w (uint32 targets.Length)
-    for i = 0 to targets.Length - 1 do
-        let (key, addr) = targets.[i]
+        for (key, index) in entries do
+            eprintfn "[snapshot-import] slot %4d %s = 0x%X" index key (Js.Asm.Memory.ImportSlots.get key)
+        eprintfn "[snapshot-import] %d import slots; process-local targets embedded in code: %d" entries.Length found.Count
+    if found.Count > 0 then
+        for line in found |> Seq.truncate 20 do eprintfn "[snapshot] embedded process-local address: %s" line
+        failwithf "Snapshot code embeds %d process-local call target address(es) (first: %s); such a call must go through an import slot (Js.Asm.Memory.ImportSlots)" found.Count found.[0]
+    writeU32 w (uint32 entries.Length)
+    for (key, index) in entries do
         writeString w key
-        writeI64 w addr
-        writeU32 w (uint32 locations.[i].Count)
-        for (segIdx, offset) in locations.[i] do
-            writeU32 w (uint32 segIdx)
-            writeU64 w (uint64 offset)
+        writeU32 w (uint32 index)
 
-let private patchExternalCallTargetsInSegments
-    (targets: ExternalCallTargetSnapshot[])
-    (segData: (nativeint * byte[])[])
-    : int =
-    let mutable patched = 0
-    for target in targets do
+/// Fill the restored import slots with this process's targets. Managed callback
+/// slots are filled when the callback is registered; others must resolve.
+let private resolveImportSlots (entries: (string * int)[]) =
+    let mutable unresolved = 0
+    for (key, _) in entries do
         let resolved =
-            match Js.IR.LowCodeGen.tryResolveSnapshotExternalCallTarget target.Key with
+            match Js.IR.LowCodeGen.tryResolveSnapshotExternalCallTarget key with
             | Some addr -> Some addr
-            | None -> Js.Compile.Compile.tryResolveSnapshotExternalCallTarget target.Key
+            | None -> Js.Compile.Compile.tryResolveSnapshotExternalCallTarget key
         match resolved with
-        | Some currentAddr when target.SavedAddr <> 0L && currentAddr <> 0L && currentAddr <> target.SavedAddr ->
-            let newBytes = BitConverter.GetBytes(currentAddr)
-            for (segIdx, offset) in target.Locations do
-                if segIdx >= 0 && segIdx < segData.Length then
-                    let (_, bytes) = segData.[segIdx]
-                    if offset >= 0 && offset <= bytes.Length - 8 then
-                        Buffer.BlockCopy(newBytes, 0, bytes, offset, 8)
-                        patched <- patched + 1
-        | _ -> ()
-    patched
+        | Some addr when addr <> 0L -> Js.Asm.Memory.ImportSlots.set key addr
+        | _ -> unresolved <- unresolved + 1
+    unresolved
 
 let private relocateSavedAddress
-    (savedSegments: (nativeint * byte[])[])
+    (savedSegments: (nativeint * int64)[])
     (newSegmentBases: nativeint[])
     (addr: int64)
     : int64 =
@@ -472,9 +472,9 @@ let private relocateSavedAddress
         let mutable found = false
         let mutable i = 0
         while (not found) && i < savedSegments.Length && i < newSegmentBases.Length do
-            let (savedBaseNative, bytes) = savedSegments.[i]
+            let (savedBaseNative, length) = savedSegments.[i]
             let savedBase = int64 savedBaseNative
-            let savedEnd = savedBase + int64 bytes.Length
+            let savedEnd = savedBase + length
             if addr >= savedBase && addr < savedEnd then
                 relocated <- int64 newSegmentBases.[i] + (addr - savedBase)
                 found <- true
@@ -500,7 +500,7 @@ let private patchJitRelocationsInSegments
     patched
 
 let private relocateFuncTableSnapshot
-    (savedSegments: (nativeint * byte[])[])
+    (savedSegments: (nativeint * int64)[])
     (newSegmentBases: nativeint[])
     (image: Js.Runtime.FuncTable.Snapshot)
     : Js.Runtime.FuncTable.Snapshot =
@@ -534,9 +534,9 @@ let private relocateFuncTableSnapshot
 let private locateAddressInSegments (jit: Js.Asm.Jit.JitCompiler) (addr: int64) : (int * int64) option =
     let mutable result = None
     let mutable idx = 0
-    for seg in jit.Segments do
-        let segBase = int64 seg.ExecPtr
-        let segEnd = segBase + int64 seg.Position
+    for (execBase, length) in jit.CodeRanges do
+        let segBase = int64 execBase
+        let segEnd = segBase + int64 length
         if addr >= segBase && addr < segEnd then
             result <- Some (idx, addr - segBase)
         idx <- idx + 1
@@ -664,9 +664,9 @@ let saveWithRuntimeExtension
     let mutable p = fs.Position
     let jitSegments = captureJitSegments jit
     eprintfn "[snap-size] (jit segments: %d, total code %.1f MB)" jitSegments.Length (mb (jitSegments |> Array.sumBy (fun s -> int64 s.Bytes.Length)))
-    writeJitSegments w jitSegments; p <- mark "jitCode" p
+    writeJitSegments w fs jitSegments; p <- mark "jitCode" p
     writeJitRelocations w (buildJitRelocations jitSegments); p <- mark "relocations" p
-    writeExternalCallTargets w jitSegments; p <- mark "externalTargets" p
+    writeImportSlots w jitSegments; p <- mark "importSlots" p
     writeCompileTimeAddrs w; p <- mark "compileTimeAddrs" p
     writeBuiltinRegistry w jit; p <- mark "builtinRegistry" p
     writeRuntimeExtension w jit extension; p <- mark "runtimeExt(heap+shapes)" p
@@ -689,18 +689,12 @@ let private readString (r: BinaryReader) : string =
     let len = int (readU32 r)
     Encoding.UTF8.GetString(readBytes r len)
 
-let private readExternalCallTargets (r: BinaryReader) : ExternalCallTargetSnapshot[] =
+let private readImportSlots (r: BinaryReader) : (string * int)[] =
     let count = int (readU32 r)
     Array.init count (fun _ ->
         let key = readString r
-        let savedAddr = readI64 r
-        let locationCount = int (readU32 r)
-        let locations =
-            Array.init locationCount (fun _ ->
-                let segIdx = int (readU32 r)
-                let offset = int (readU64 r)
-                segIdx, offset)
-        { Key = key; SavedAddr = savedAddr; Locations = locations })
+        let index = int (readU32 r)
+        key, index)
 
 let private readJitRelocations (r: BinaryReader) : JitRelocationSnapshot[] =
     let count = int (readU32 r)
@@ -762,6 +756,74 @@ let private readFuncTableSnapshot (r: BinaryReader) : Js.Runtime.FuncTable.Snaps
     { Count = int (readI32 r)
       Bytes = readByteArray r }
 
+/// Map every non-empty code segment of an open snapshot file at the address it was
+/// compiled at, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED_NOREPLACE, from its
+/// page-aligned file offset, and find room for the private code segment next to
+/// them (rel32 calls go both ways between the two). Error when an address is
+/// taken; nothing stays mapped then.
+let private tryMapSharedImages
+    (fs: FileStream)
+    (headers: (int64 * int64)[])
+    (fileOffsets: int64[])
+    (regionSize: int)
+    : Result<Js.Asm.Jit.SharedCodeImage list * nativeint, string> =
+    if not Js.Asm.Memory.isLinux then
+        Error "a shared code image needs Linux (MAP_FIXED_NOREPLACE)"
+    elif headers |> Array.forall (fun (_, used) -> used = 0L) then
+        Error "the snapshot has no code"
+    else
+        if Environment.GetEnvironmentVariable "JS_SHARED_CODE_IMAGE_OCCUPY" = "1" then
+            // Test hook: take the first segment's address before mapping it.
+            let (first, _) = headers |> Array.find (fun (_, used) -> used > 0L)
+            let p =
+                Js.Asm.Memory.Unix.mmap(nativeint first, unativeint PageSize, Js.Asm.Memory.Unix.PROT_NONE,
+                     Js.Asm.Memory.Unix.MAP_PRIVATE ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG ||| Js.Asm.Memory.Unix.MAP_FIXED_NOREPLACE, -1, 0L)
+            eprintfn "[snapshot] test hook JS_SHARED_CODE_IMAGE_OCCUPY=1: occupied 0x%X (mmap returned 0x%X)" first (int64 p)
+        let fd = int (fs.SafeFileHandle.DangerousGetHandle())
+        let mapped = System.Collections.Generic.List<Js.Asm.Jit.SharedCodeImage>()
+        let unmapAll () =
+            for img in mapped do
+                Js.Asm.Memory.Unix.munmap(img.ExecBase, unativeint img.MappedLength) |> ignore
+        let mutable failure = None
+        for i = 0 to headers.Length - 1 do
+            let (execBase, used) = headers.[i]
+            if failure.IsNone && used > 0L then
+                let length = pageAlign used
+                let p =
+                    Js.Asm.Memory.Unix.mmap(nativeint execBase, unativeint length,
+                         Js.Asm.Memory.Unix.PROT_READ ||| Js.Asm.Memory.Unix.PROT_EXEC,
+                         Js.Asm.Memory.Unix.MAP_PRIVATE ||| Js.Asm.Memory.Unix.MAP_FIXED_NOREPLACE,
+                         fd, fileOffsets.[i])
+                if p = nativeint execBase then
+                    mapped.Add({ ExecBase = p; Length = int used; MappedLength = int length })
+                else
+                    let errno = Marshal.GetLastWin32Error()
+                    if p <> nativeint -1 then Js.Asm.Memory.Unix.munmap(p, unativeint length) |> ignore
+                    failure <- Some (sprintf "segment %d's address 0x%X is taken (mmap errno %d)" i execBase errno)
+        match failure with
+        | Some why ->
+            unmapAll ()
+            Error why
+        | None ->
+            let imageStart = mapped |> Seq.map (fun img -> int64 img.ExecBase) |> Seq.min
+            let imageEnd = mapped |> Seq.map (fun img -> int64 img.ExecBase + int64 img.MappedLength) |> Seq.max
+            let align2M (a: int64) = (a + 0x1FFFFFL) &&& ~~~0x1FFFFFL
+            let candidates =
+                [ align2M imageEnd
+                  align2M imageEnd + int64 regionSize
+                  (imageStart - int64 regionSize - 0x200000L) &&& ~~~0x1FFFFFL ]
+            let isFree (a: int64) =
+                let p =
+                    Js.Asm.Memory.Unix.mmap(nativeint a, unativeint regionSize, Js.Asm.Memory.Unix.PROT_NONE,
+                         Js.Asm.Memory.Unix.MAP_PRIVATE ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG ||| Js.Asm.Memory.Unix.MAP_FIXED_NOREPLACE, -1, 0L)
+                if p <> nativeint -1 then Js.Asm.Memory.Unix.munmap(p, unativeint regionSize) |> ignore
+                p = nativeint a
+            match candidates |> List.tryFind (fun a -> a > 0L && isFree a) with
+            | Some privateBase -> Ok (List.ofSeq mapped, nativeint privateBase)
+            | None ->
+                unmapAll ()
+                Error (sprintf "no room for the private code segment next to the image at 0x%X-0x%X" imageStart imageEnd)
+
 /// Result of a successful Snapshot.load.  Only the JitCompiler is
 /// returned — heap/context/shape state are NOT in the snapshot;
 /// the caller re-runs the prelude on a fresh heap.
@@ -800,46 +862,70 @@ let load (path: string) : LoadedSnapshot =
             eprintfn "[snapshot] WARNING: loading stale snapshot because JS_SNAPSHOT_ALLOW_STALE=1"
         else
             failwith "Snapshot stale: written by another build of the engine or for another heap geometry (key mismatch)"
-    // JIT segments — map each saved segment at a fresh executable base, then
-    // relocate embedded absolute JIT addresses through the saved relocation
-    // table. The saved exec base remains only the coordinate system for
-    // decoding relocation targets.
+    // JIT code. The shared path maps each segment's pages straight from this
+    // file at the address the code was compiled at: read-only, executable,
+    // MAP_PRIVATE and never written, so every process that loads this file shares
+    // the pages through the page cache, and nothing is relocated. When an address
+    // is taken (or JS_SHARED_CODE_IMAGE=0), the code is copied into private
+    // segments and relocated through the saved table, as before.
     let segCount = int (readU32 r)
-    // First pass: read headers + bytes into RAM so we know all desired bases
-    // before constructing the JitCompiler.
-    let segData = Array.zeroCreate<nativeint * byte[]> segCount
-    for i = 0 to segCount - 1 do
-        let savedExecBase = readU64 r
-        let usedBytes = int (readU64 r)
-        let bytes = if usedBytes > 0 then readBytes r usedBytes else [||]
-        segData.[i] <- (nativeint (int64 savedExecBase), bytes)
+    let segHeaders = Array.init segCount (fun _ -> let b = readU64 r in let u = readU64 r in int64 b, int64 u)
+    let fileOffsets, codeEnd = segmentFileOffsets fs.Position (segHeaders |> Array.map snd)
+    if codeEnd > fs.Length then failwith "Snapshot truncated in its code segments"
+    fs.Seek(codeEnd, SeekOrigin.Begin) |> ignore
     let jitRelocations = readJitRelocations r
-    let externalCallTargets = readExternalCallTargets r
-    // Reserve enough room in each segment for the saved bytes plus headroom
-    // for additional emissions (page scripts) that will be appended after
-    // load.  The default region size matches the slow-init path.
+    let importSlots = readImportSlots r
+    Js.Asm.Memory.ImportSlots.restore importSlots
+    let unresolvedImports = resolveImportSlots importSlots
+    let savedRanges = segHeaders |> Array.map (fun (b, used) -> nativeint b, used)
+    // Room for code emitted after load (page scripts, callback stubs).
     let regionSize = 256 * 1024 * 1024
-    let segmentSizes =
-        segData
-        |> Array.map (fun (_, bytes) -> (max regionSize bytes.Length, nativeint 0))
-        |> Array.toList
-    let jit = new Js.Asm.Jit.JitCompiler(regionSize, segmentSizes)
-    let segBases = Array.zeroCreate<nativeint> segCount
-    let segs = jit.Segments |> Seq.toArray
-    for i = 0 to segCount - 1 do
-        segBases.[i] <- segs.[i].ExecPtr
-    let externalPatchCount = patchExternalCallTargetsInSegments externalCallTargets segData
-    if externalPatchCount > 0 then
-        eprintfn "[snapshot] patched %d process-local external call targets" externalPatchCount
-    let relocPatchCount = patchJitRelocationsInSegments jitRelocations segData segBases
-    if relocPatchCount > 0 then
-        eprintfn "[snapshot] relocated %d embedded JIT addresses" relocPatchCount
-    for i = 0 to segCount - 1 do
-        let (_, bytes) = segData.[i]
-        let seg = segs.[i]
-        if bytes.Length > 0 then
-            let execAddr = seg.Write(bytes)
-            Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 execAddr, bytes.Length)
+    let sharedAttempt =
+        match Environment.GetEnvironmentVariable "JS_SHARED_CODE_IMAGE" with
+        | "0" -> Error "disabled by JS_SHARED_CODE_IMAGE=0"
+        | _ -> tryMapSharedImages fs segHeaders fileOffsets regionSize
+    let jit, segBases =
+        match sharedAttempt with
+        | Ok (images, privateBase) ->
+            let jit = new Js.Asm.Jit.JitCompiler(regionSize, [ (regionSize, privateBase) ], images)
+            for img in images do
+                Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 img.ExecBase, img.Length)
+            eprintfn "[snapshot] shared code image: %d segment(s), %.1f MB mapped read-only at 0x%X from %s; private code at 0x%X; %d import slots (%d filled at registration)"
+                images.Length
+                (float (images |> List.sumBy (fun img -> int64 img.Length)) / 1048576.0)
+                (int64 (images |> List.head).ExecBase)
+                path
+                (int64 privateBase)
+                importSlots.Length
+                unresolvedImports
+            jit, savedRanges |> Array.map fst
+        | Error why ->
+            eprintfn "[snapshot] WARNING: shared code image NOT used (%s): loading a private, relocated copy of %s; its code pages are not shared with other processes" why path
+            let segData =
+                Array.init segCount (fun i ->
+                    let (savedBase, used) = segHeaders.[i]
+                    fs.Seek(fileOffsets.[i], SeekOrigin.Begin) |> ignore
+                    let bytes = if used > 0L then readBytes r (int used) else [||]
+                    nativeint savedBase, bytes)
+            fs.Seek(codeEnd, SeekOrigin.Begin) |> ignore
+            readJitRelocations r |> ignore
+            readImportSlots r |> ignore
+            let segmentSizes =
+                segData
+                |> Array.map (fun (_, bytes) -> (max regionSize bytes.Length, nativeint 0))
+                |> Array.toList
+            let jit = new Js.Asm.Jit.JitCompiler(regionSize, segmentSizes)
+            let segs = jit.Segments |> Seq.toArray
+            let segBases = segs |> Array.map (fun seg -> seg.ExecPtr)
+            let relocPatchCount = patchJitRelocationsInSegments jitRelocations segData segBases
+            eprintfn "[snapshot] relocated %d embedded JIT addresses" relocPatchCount
+            for i = 0 to segCount - 1 do
+                let (_, bytes) = segData.[i]
+                if bytes.Length > 0 then
+                    let execAddr = segs.[i].Write(bytes)
+                    Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 execAddr, bytes.Length)
+            jit, segBases
+    let segData = savedRanges
     // Compile-time mutable cells (IC slow path, TypeError throw, GC
     // trampoline).  These addresses live inside the saved JIT
     // region, so relocate them through the same segment coordinate system.
@@ -952,10 +1038,12 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
         Array.init (count 16L) (fun _ ->
             let execBase = readU64 r
             let size = readU64 r
-            if execBase = 0UL || size > uint64 (remaining ()) then
+            if execBase = 0UL || size > uint64 (remaining ()) || execBase % uint64 PageSize <> 0UL then
                 invalid "invalid JIT segment"
-            skip (int64 size)
             size)
+    let _, codeEnd = segmentFileOffsets fs.Position (segments |> Array.map int64)
+    if codeEnd > fs.Length then invalid "truncated JIT code"
+    fs.Seek(codeEnd, SeekOrigin.Begin) |> ignore
     if not (Array.exists (fun size -> size > 0UL) segments) then invalid "missing JIT code"
     for _ = 1 to count 24L do
         let source = readU32 r
@@ -966,16 +1054,10 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
         if segments.[int source] - sourceOffset < 8UL then
             invalid "truncated JIT relocation location"
         checkLocation segments target targetOffset
-    for _ = 1 to count 16L do
+    let importSlots = count 8L
+    for i = 0 to importSlots - 1 do
         skipString ()
-        readI64 r |> ignore
-        for _ = 1 to count 12L do
-            let segment = readU32 r
-            let offset = readU64 r
-            if uint64 segment >= uint64 segments.Length
-               || offset > segments.[int segment]
-               || segments.[int segment] - offset < 8UL then
-                invalid "invalid external call location"
+        if readU32 r <> uint32 i then invalid "import slots not dense"
     skip 48L // six compile-time JIT addresses
     for _ = 1 to count 18L do
         skipString ()

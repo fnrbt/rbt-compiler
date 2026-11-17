@@ -263,6 +263,8 @@ type DualMappedRegion(size: int, desiredExecBase: nativeint) =
                         // giving us a fallback mapping).
                         if p <> nativeint -1 && p <> desiredExecBase then
                             Unix.munmap(p, unativeint size) |> ignore
+                        Unix.munmap(wPtr, unativeint size) |> ignore
+                        Unix.close(fd) |> ignore
                         failwithf "MAP_FIXED_NOREPLACE failed at desired base 0x%X" (int64 desiredExecBase)
                     p
                 else
@@ -408,3 +410,98 @@ module StableAlloc =
             for i in 0 .. bytes - 1 do
                 Marshal.WriteByte(p + nativeint i, 0uy)
             p)
+
+/// The import table of compiled code: one 8-byte slot per process-local call
+/// target (a libm export, a managed delegate's entry point, ...), in a data page
+/// at a fixed address. Code calls such a target as `mov rax, [slot]; call rax`
+/// (REX.W A1 moffs64, then FF D0), so its bytes hold the slot's address, which is
+/// the same in every process, never the target's, which is not. The loader of a
+/// snapshot restores the key -> slot assignment and fills each slot with the
+/// current process's address; a managed callback's slot is filled when the
+/// callback is registered.
+module ImportSlots =
+    [<Literal>]
+    let TableBase = 0x530000400000L  // above the exec-interval table (0x530000100000, 1 MiB)
+    [<Literal>]
+    let Capacity = 8192
+
+    let private mutex = obj()
+    let mutable private table : nativeint = nativeint 0
+    let private slotByKey = System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
+    let private keyBySlot = System.Collections.Generic.List<string>()
+
+    let private ensureTable () =
+        if table = nativeint 0 then
+            table <- StableAlloc.allocFixed TableBase (Capacity * 8)
+
+    let private slotAddr (index: int) = int64 table + int64 (index * 8)
+
+    /// The slot of `key`, allocated on first use (value 0 until set).
+    let slotAddress (key: string) : int64 =
+        lock mutex (fun () ->
+            ensureTable ()
+            match slotByKey.TryGetValue key with
+            | true, index -> slotAddr index
+            | _ ->
+                let index = keyBySlot.Count
+                if index >= Capacity then
+                    failwithf "FATAL: import table full (%d slots) at key %s" Capacity key
+                slotByKey.[key] <- index
+                keyBySlot.Add key
+                slotAddr index)
+
+    /// Write the current process's target address into the slot of `key`.
+    let set (key: string) (target: int64) =
+        let addr = slotAddress key
+        Marshal.WriteInt64(nativeint addr, target)
+
+    /// Allocate the slot of `key`, store `target` in it and return the slot address.
+    let bind (key: string) (target: int64) : int64 =
+        set key target
+        slotAddress key
+
+    let get (key: string) : int64 =
+        Marshal.ReadInt64(nativeint (slotAddress key))
+
+    let tryFind (key: string) : int64 option =
+        lock mutex (fun () ->
+            match slotByKey.TryGetValue key with
+            | true, index -> Some(slotAddr index)
+            | _ -> None)
+
+    /// (key, slot index) in slot order, for a snapshot.
+    let entries () : (string * int)[] =
+        lock mutex (fun () -> keyBySlot |> Seq.mapi (fun i k -> k, i) |> Seq.toArray)
+
+    /// Re-create a snapshot's slot assignment in this process. Slots this process
+    /// already has must agree with it (same key at the same index); anything else is
+    /// an error, since the snapshot's code would read another target's slot.
+    let restore (saved: (string * int)[]) =
+        lock mutex (fun () ->
+            ensureTable ()
+            for (key, index) in saved |> Array.sortBy snd do
+                match slotByKey.TryGetValue key with
+                | true, existing when existing = index -> ()
+                | true, existing ->
+                    failwithf "import slot of %s is %d in this process but %d in the snapshot" key existing index
+                | _ ->
+                    if index < keyBySlot.Count then
+                        failwithf "import slot %d is %s in this process but %s in the snapshot" index keyBySlot.[index] key
+                    if index <> keyBySlot.Count then
+                        failwithf "import slots of the snapshot are not dense at %d (%s)" index key
+                    if index >= Capacity then
+                        failwithf "import table full (%d slots) at key %s" Capacity key
+                    slotByKey.[key] <- index
+                    keyBySlot.Add key)
+
+    /// `mov rax, [slot]` (REX.W A1 moffs64): 10 bytes, the size of `movabs rax, imm64`.
+    let movRaxFromSlot (slot: int64) : byte[] =
+        let bytes = Array.zeroCreate<byte> 10
+        bytes.[0] <- 0x48uy
+        bytes.[1] <- 0xA1uy
+        BitConverter.GetBytes(slot).CopyTo(bytes, 2)
+        bytes
+
+    /// `mov rax, [slot of key]` with `target` stored in the slot.
+    let movRaxFromBoundSlot (key: string) (target: int64) : byte[] =
+        movRaxFromSlot (bind key target)
