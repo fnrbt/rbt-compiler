@@ -80,23 +80,21 @@ let private defineAll () =
     // Length is Smi-encoded to match arr_alloc's ABI. Root arrays use the
     // all-root bitmap sentinel so arrays longer than 32 fields remain precise
     // enough for refs; raw arrays use a zero bitmap.
+    // The block is up to 256 KB, four times the nursery reserve: it is allocated with
+    // allocBytes (checked, collects, zero-filled, old space when the nursery cannot take
+    // it), never with a raw bump at allocPtr(). A length the header cannot hold throws
+    // the RangeError; it used to return 0, which the caller indexed as an array.
     define "fsharp_array_alloc_root" <@ fun (len: int32) ->
         let rawLen = int64 (decodeSmi len)
         let slotCount = rawLen + 1L
         if rawLen < 0L || slotCount >= 0xFFFFL then
+            Js.Runtime.Builtins.js_throw_range_error () |> ignore
             0
         else
-            let a = allocPtr()
+            let a = allocBytes ((8L + rawLen * 4L + 7L) &&& ~~~7L)
             let header = int32 (10L ||| (0x42L <<< 8) ||| (slotCount <<< 16))
             store32i a header |> ignore
             store32i (a + 4L) -1 |> ignore
-            let mutable i = 0L
-            while i < rawLen do
-                store32i (a + 8L + i * 4L) 0 |> ignore
-                i <- i + 1L
-            let total = 8L + rawLen * 4L
-            let aligned = (total + 7L) &&& ~~~7L
-            allocPtrSet (a + aligned) |> ignore
             int32 (a - heapBase())
     @>
 
@@ -104,38 +102,25 @@ let private defineAll () =
         let rawLen = int64 (decodeSmi len)
         let slotCount = rawLen + 1L
         if rawLen < 0L || slotCount >= 0xFFFFL then
+            Js.Runtime.Builtins.js_throw_range_error () |> ignore
             0
         else
-            let a = allocPtr()
+            let a = allocBytes ((8L + rawLen * 4L + 7L) &&& ~~~7L)
             let header = int32 (10L ||| (0x42L <<< 8) ||| (slotCount <<< 16))
             store32i a header |> ignore
             store32i (a + 4L) 0 |> ignore
-            let mutable i = 0L
-            while i < rawLen do
-                store32i (a + 8L + i * 4L) 0 |> ignore
-                i <- i + 1L
-            let total = 8L + rawLen * 4L
-            let aligned = (total + 7L) &&& ~~~7L
-            allocPtrSet (a + aligned) |> ignore
             int32 (a - heapBase())
     @>
 
     define "fsharp_byte_array_alloc" <@ fun (len: int32) ->
         let rawLen = int64 (decodeSmi len)
         if rawLen < 0L || rawLen >= 0xFFFFL then
+            Js.Runtime.Builtins.js_throw_range_error () |> ignore
             0
         else
-            let a = allocPtr()
+            let a = allocBytes ((8L + rawLen + 7L) &&& ~~~7L)
             let header = int32 (11L ||| (0x42L <<< 8) ||| (rawLen <<< 16))
             store32i a header |> ignore
-            store32i (a + 4L) 0 |> ignore
-            let total = 8L + rawLen
-            let aligned = (total + 7L) &&& ~~~7L
-            let mutable i = 0L
-            while i < aligned - 8L do
-                store8i (a + 8L + i) 0L |> ignore
-                i <- i + 1L
-            allocPtrSet (a + aligned) |> ignore
             int32 (a - heapBase())
     @>
 
