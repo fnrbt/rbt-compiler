@@ -18,6 +18,9 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
     static let execIntervalCountPtr = StableAlloc.allocFixed 0x530000000000L 8
     static let execIntervalTable = StableAlloc.allocFixed 0x530000100000L (execIntervalCapacity * 16)
     static let execIntervalSync = obj()
+    /// rel32 operands written with a target outside emitted JIT code (inventory).
+    static let mutable externalRel32Patches = 0
+    static let codePatchTrace = Environment.GetEnvironmentVariable "JS_CODE_PATCH_TRACE" = "1"
     static let mutable execIntervalCount = 0
     static do Marshal.WriteInt64(execIntervalCountPtr, 0L)
 
@@ -76,6 +79,8 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
     static member RegisterExecInterval(startAddr: int64, byteLength: int) =
         registerExecInterval startAddr byteLength
     static member ResetExecIntervals() = resetExecIntervals ()
+    /// Number of rel32 call/jump operands patched to a target outside JIT code.
+    static member ExternalRel32PatchCount = externalRel32Patches
 
     /// Plain constructor: kernel chooses the segment address.
     new(regionSize: int) = new JitCompiler(regionSize, [])
@@ -113,6 +118,8 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
 
     /// Patch emitted code by executable address, writing through the segment's RW mapping.
     member _.TryPatchExecAddress(execAddr: int64, bytes: byte[]) : bool =
+        if codePatchTrace then
+            eprintfn "[code-patch] %d bytes at 0x%X" bytes.Length execAddr
         lock syncRoot (fun () ->
             let mutable patched = false
             let mutable i = 0
@@ -136,6 +143,8 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
         for patch in patches do
             match patch.Kind with
             | Js.Asm.StructuredAsm.Rel32Operand ->
+                if not (this.ContainsExecAddress(patch.Target)) then
+                    externalRel32Patches <- externalRel32Patches + 1
                 let callSiteRip = int64 execAddr + int64 patch.Offset + 4L
                 let rel32 = patch.Target - callSiteRip
                 if rel32 < int64 System.Int32.MinValue || rel32 > int64 System.Int32.MaxValue then

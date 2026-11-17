@@ -239,6 +239,99 @@ let private locateAddressInCapturedSegments (segs: JitSegmentSnapshot[]) (addr: 
         i <- i + 1
     found
 
+let private relocDebugEnabled () =
+    match Environment.GetEnvironmentVariable("JS_SNAPSHOT_RELOC_DEBUG") with
+    | "1" | "true" | "True" | "TRUE" -> true
+    | _ -> false
+
+/// One mapping of /proc/self/maps.
+type private ProcMapping =
+    { Start: int64
+      End: int64
+      Perms: string
+      Path: string }
+
+let private readProcMappings () : ProcMapping[] =
+    try
+        File.ReadAllLines "/proc/self/maps"
+        |> Array.choose (fun line ->
+            let parts = line.Split([| ' ' |], 6, StringSplitOptions.RemoveEmptyEntries)
+            if parts.Length < 5 then None
+            else
+                let range = parts.[0].Split('-')
+                Some
+                    { Start = Convert.ToInt64(range.[0], 16)
+                      End = Convert.ToInt64(range.[1], 16)
+                      Perms = parts.[1]
+                      Path = if parts.Length >= 6 then parts.[5].Trim() else "" })
+    with _ -> [||]
+
+/// JS_SNAPSHOT_RELOC_DEBUG=1: the inventory of absolute addresses in the captured code.
+/// Every `movabs r64, imm64` (REX.W B8+r) and every `mov rax, [moffs64]` (REX.W A1) is
+/// classified by what its immediate points at in this process: JIT code (a relocation),
+/// a mapping of this process (named by its path, or anonymous with its start address),
+/// or nothing (a plain constant). An opcode-byte scan: an immediate that happens to
+/// contain the pattern is counted too, so the counts are an upper bound.
+let private reportEmbeddedAddressInventory (segs: JitSegmentSnapshot[]) =
+    let mappings = readProcMappings () |> Array.sortBy (fun m -> m.Start)
+    let findMapping (addr: int64) =
+        let mutable lo = 0
+        let mutable hi = mappings.Length - 1
+        let mutable found = None
+        while Option.isNone found && lo <= hi do
+            let mid = (lo + hi) / 2
+            let m = mappings.[mid]
+            if addr < m.Start then hi <- mid - 1
+            elif addr >= m.End then lo <- mid + 1
+            else found <- Some m
+        found
+    let counts = System.Collections.Generic.Dictionary<string, int>()
+    let examples = System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>()
+    let bump key (example: string) =
+        counts.[key] <- (match counts.TryGetValue key with | true, v -> v + 1 | _ -> 1)
+        let list =
+            match examples.TryGetValue key with
+            | true, l -> l
+            | _ ->
+                let l = System.Collections.Generic.List<string>()
+                examples.[key] <- l
+                l
+        if list.Count < 4 then list.Add example
+    let describe (segIdx: int) (offset: int) =
+        let addr = int64 segs.[segIdx].ExecBase + int64 offset
+        match Js.Compile.Compile.tryDescribeCodeAddress addr with
+        | Some d -> d
+        | None -> sprintf "seg%d+0x%X" segIdx offset
+    let mutable constants = 0
+    for segIdx = 0 to segs.Length - 1 do
+        let bytes = segs.[segIdx].Bytes
+        for i = 0 to bytes.Length - 10 do
+            let rex = bytes.[i]
+            let op = bytes.[i + 1]
+            let isMovabs = (rex = 0x48uy || rex = 0x49uy) && op >= 0xB8uy && op <= 0xBFuy
+            let isMoffsLoad = rex = 0x48uy && op = 0xA1uy
+            if isMovabs || isMoffsLoad then
+                let imm = BitConverter.ToInt64(bytes, i + 2)
+                let form = if isMovabs then "movabs" else "mov rax,[moffs64]"
+                match locateAddressInCapturedSegments segs imm with
+                | Some _ -> bump (sprintf "%s -> JIT code" form) (describe segIdx i)
+                | None ->
+                    match findMapping imm with
+                    | Some m ->
+                        let label =
+                            if m.Path <> "" then m.Path
+                            else sprintf "anonymous mapping at 0x%X (%s)" m.Start m.Perms
+                        bump (sprintf "%s -> %s" form label) (sprintf "%s imm=0x%X" (describe segIdx i) imm)
+                    | None -> constants <- constants + 1
+    eprintfn "[snapshot-inventory] rel32 operands patched to a target outside JIT code (this process): %d"
+        Js.Asm.Jit.JitCompiler.ExternalRel32PatchCount
+    eprintfn "[snapshot-inventory] code bytes: %d in %d segment(s); unmapped movabs immediates (constants): %d"
+        (segs |> Array.sumBy (fun s -> s.Bytes.Length)) segs.Length constants
+    for kv in counts |> Seq.sortByDescending (fun kv -> kv.Value) do
+        eprintfn "[snapshot-inventory] %6d %s" kv.Value kv.Key
+        for example in examples.[kv.Key] do
+            eprintfn "[snapshot-inventory]          e.g. %s" example
+
 let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnapshot[] =
     let relocs = System.Collections.Generic.List<JitRelocationSnapshot>()
     for sourceIdx = 0 to segs.Length - 1 do
@@ -262,6 +355,8 @@ let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnap
                               TargetOffset = targetOff })
                     | None -> ()
     let result = relocs.ToArray()
+    if relocDebugEnabled () then
+        reportEmbeddedAddressInventory segs
     match Environment.GetEnvironmentVariable("JS_SNAPSHOT_RELOC_DEBUG") with
     | "1" | "true" | "True" | "TRUE" ->
         let counts = System.Collections.Generic.Dictionary<string, int>()
@@ -282,6 +377,7 @@ let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnap
         |> Seq.sortByDescending (fun kv -> kv.Value)
         |> Seq.truncate 60
         |> Seq.iter (fun kv -> eprintfn "[snapshot-reloc] %5d %s" kv.Value kv.Key)
+        eprintfn "[snapshot-reloc] total JIT relocations: %d" result.Length
     | _ -> ()
     result
 
@@ -326,6 +422,12 @@ let private writeExternalCallTargets (w: BinaryWriter) (segments: JitSegmentSnap
                         for targetIndex in targetIndexes do
                             locations.[targetIndex].Add((segIdx, offset))
                     | false, _ -> ()
+    if relocDebugEnabled () then
+        for i = 0 to targets.Length - 1 do
+            let (key, addr) = targets.[i]
+            if locations.[i].Count > 0 then
+                eprintfn "[snapshot-external] %5d %s (0x%X)" locations.[i].Count key addr
+        eprintfn "[snapshot-external] total byte-scan patch locations: %d" (locations |> Array.sumBy (fun l -> l.Count))
     writeU32 w (uint32 targets.Length)
     for i = 0 to targets.Length - 1 do
         let (key, addr) = targets.[i]
