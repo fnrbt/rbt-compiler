@@ -14,31 +14,32 @@
 /// File layout (single binary file, little-endian):
 ///
 ///   magic         : 8 bytes  = "BLV4SNAP"
-///   version       : u32      = 11
+///   version       : u32      = 14
 ///   created_unix  : i64      = unix epoch seconds (for staleness checks)
 ///   source_hash   : 32 bytes = SHA-256 over the MVIDs of the assemblies in the
-///                              application directory and key source files; if the loader
+///                              application directory and the heap geometry; if the loader
 ///                              recomputes a different hash, the snapshot is
 ///                              treated as stale and ignored
 ///
 ///   jit_segment_count : u32
 ///   per segment:
-///     exec_base       : u64   = address the segment was originally emitted at
+///     exec_base       : u64   = address the segment was compiled at (and is mapped at)
 ///     used_size       : u64
-///     bytes           : used_size bytes
+///   zero padding to the next page; then per segment its used_size bytes of code,
+///   padded with int3 to whole pages (the shared code image: docs/SHARED-CODE-IMAGE.md)
 ///
-///   jit_relocation_count : u32
+///   jit_relocation_count : u32   (used only by the private-copy fallback)
 ///   per relocation:
 ///     source_segment : u32
 ///     source_offset  : u64   = byte offset of an embedded absolute JIT address
 ///     target_segment : u32
 ///     target_offset  : u64   = address target as segment-relative offset
 ///
-///   external_call_target_count : u32
-///   per target:
+///   import_slot_count : u32
+///   per slot (in slot order):
 ///     key_len     : u32
 ///     key         : key_len bytes (UTF-8)
-///     saved_addr  : i64      = process-local native address embedded in bytes
+///     slot        : u32      = index in Js.Asm.Memory.ImportSlots
 ///
 ///   compile-time addresses:
 ///     ic_slow_get     : i64
