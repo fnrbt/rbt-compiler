@@ -2721,6 +2721,13 @@ let inlineBuiltins : InlineBuiltin list =
           IsInlineOnly = (function [_; _; _] -> true | _ -> false)
           NeverSafepoints = true
       }
+      // The same store; only the facts differ (FSharpBuiltinFacts: the value is not a root).
+      { inlineBuiltin "fsharp_array_set_raw" with
+          Emit = emit_fsharp_array_set
+          EmitEffectOnly = emitEffectOnly_fsharp_array_set
+          IsInlineOnly = (function [_; _; _] -> true | _ -> false)
+          NeverSafepoints = true
+      }
       { inlineBuiltin "fsharp_byte_array_len_smi" with
           Emit = emit_fsharp_byte_array_len_smi
           IsInlineOnly = (function [_] -> true | _ -> false)

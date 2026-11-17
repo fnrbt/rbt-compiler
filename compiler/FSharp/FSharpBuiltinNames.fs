@@ -7,7 +7,10 @@ module Js.FSharpBackend.BuiltinNames
 open Js.IR.BuiltinMetadata
 
 type FSharpArrayWriteSemantics =
+    /// An element the collector traces (a slots block): the value is a reference by use.
     | ArrayWriteValue
+    /// A raw 32-bit scalar (a bytes block of 4-byte elements): the value is not a root.
+    | ArrayWriteScalar
 
 type FSharpByteArrayWriteSemantics =
     | ByteArrayWriteU8
@@ -110,6 +113,7 @@ let isFSharpCharPredicateName (name: string) =
 let fSharpArrayWriteBuiltinName =
     function
     | ArrayWriteValue -> "fsharp_array_set"
+    | ArrayWriteScalar -> "fsharp_array_set_raw"
 
 let fSharpByteArrayWriteBuiltinName =
     function

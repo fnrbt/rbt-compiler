@@ -117,6 +117,11 @@ let facts : (string * PackBuiltinFacts) list =
           "fsharp_array_set"
           "fsharp_byte_array_set_u8"
           "fsharp_resize_array_set" ]
+      // A raw scalar into an array of raw elements: the stored value is an int, a char or a
+      // bool, not a reference - as a root, a multiple of 8 reads as a heap offset and the
+      // collector rewrites it (a loop counter stored with `a.[0] <- i` ended its loop).
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; DummyResult = true } [
+          "fsharp_array_set_raw" ]
       group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true; IntegerRange = Some(UnsignedIntegerResult 16) } [
           "fsharp_byte_array_get_u16_be_unchecked" ]
       group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true; IntegerRange = Some(UnsignedIntegerResult 32) } [

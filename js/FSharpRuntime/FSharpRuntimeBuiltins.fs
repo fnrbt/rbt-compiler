@@ -2136,6 +2136,8 @@ let private defineAll () =
     @>
 
 let private registerAliases () =
+    // The store of a raw scalar into an array of raw elements (the facts differ, not the code).
+    registerAlias "fsharp_array_set_raw" "fsharp_array_set"
     registerAlias "fsharp_string_substring" "method_str_substring"
     registerAlias "fsharp_string_index_of" "method_str_indexOf"
     registerAlias "fsharp_string_contains" "method_str_includes"
