@@ -50,9 +50,10 @@ let private allocFixedHeap (preferredBase: nativeint) (size: int) : nativeint =
     let MAP_PRIVATE_ANON_FIXED_NR = 0x02 ||| 0x20 ||| 0x100000
     let p = mmapHeap(preferredBase, unativeint padded, PROT_RW, MAP_PRIVATE_ANON_FIXED_NR, -1, 0L)
     if p = nativeint -1 || p <> preferredBase then
-        if p <> nativeint -1 && p <> preferredBase then
-            ignore (mmapHeap(p, unativeint padded, 0, 0, -1, 0L))
-        Marshal.AllocHGlobal(size)
+        // Compiled code (snapshot code too) embeds heap addresses (the heap's
+        // control words at its base): a heap anywhere else would be corrupted.
+        failwithf "FATAL: the JS heap (%d bytes) cannot be mapped at its fixed address 0x%X (mmap returned 0x%X, errno %d)"
+            padded (int64 preferredBase) (int64 p) (Marshal.GetLastWin32Error())
     else
         // Transparent huge pages for the heap: a promotion touches old space for the first time, and a
         // 4 KiB fault per page is a large part of its cost. (MADV_HUGEPAGE = 14; JS_HEAP_THP=0 turns it off.)

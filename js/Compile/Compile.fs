@@ -158,7 +158,10 @@ let mutable private shapeTableBase =
         else
             if fixedPtr <> nativeint -1 && fixedPtr <> preferredBase then
                 shapeTableMunmap(fixedPtr, unativeint shapeTableReservationSize) |> ignore
-            shapeTableMmap(nativeint 0, unativeint shapeTableReservationSize, 1 ||| 2, flags, -1, 0L)
+            // Snapshot code embeds this address (engine code, 2026-11-17 inventory in
+            // docs/SHARED-CODE-IMAGE.md): a table elsewhere would be read through it.
+            failwithf "FATAL: the shape table cannot be mapped at its fixed address 0x%X (errno %d)"
+                (int64 preferredBase) (Marshal.GetLastWin32Error())
     if ptr = nativeint -1 then
         failwithf "Shape table mmap failed: %d" (Marshal.GetLastWin32Error())
     int64 ptr
@@ -1098,6 +1101,10 @@ type LazyCompileDelegate = delegate of int32 * nativeint -> unit
 let mutable private lazyJit: JitCompiler option = None
 
 /// Native int64 counter of lazily compiled functions (read by __compiledCount builtin)
+/// The counter cell of `__compiledCount`, at a fixed address: the builtin embeds it,
+/// and the builtin is part of the runtime snapshot.
+let private lazyCompileCounterCell =
+    lazy (Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.LazyCompileCounterAddress 8)
 let mutable private lazyCompileCounterAddr: nativeint = 0n
 
 /// Prevent GC from collecting the delegate
@@ -2124,7 +2131,7 @@ let initLazyCompilation (jit: JitCompiler) =
     lazyTrampolineInitialized <- true
 
     // Allocate native int64 counter for compiled count
-    lazyCompileCounterAddr <- Marshal.AllocHGlobal(8)
+    lazyCompileCounterAddr <- lazyCompileCounterCell.Force()
     Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
 
     // Create the callback delegate (prevent GC collection)
@@ -2986,8 +2993,9 @@ let resetLazyCompilationForTesting () =
     resetCompileWithFunctionsState ()
     lazyJit <- None
     activeLazyJit <- None
+    // The counter cell is a fixed cell kept for the process (lazyCompileCounterCell).
     if lazyCompileCounterAddr <> 0n then
-        Marshal.FreeHGlobal(lazyCompileCounterAddr)
+        Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
         lazyCompileCounterAddr <- 0n
     lazyCallbackDelegate <- null
     lazyTrampolineInitialized <- false

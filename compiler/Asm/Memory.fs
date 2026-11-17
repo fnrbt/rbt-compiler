@@ -325,38 +325,68 @@ type DualMappedRegion(size: int, desiredExecBase: nativeint) =
 ///
 /// Fix: route every such allocation through this allocator, which carves
 /// out a 4 MiB region at a fixed high-canonical virtual address using
-/// MAP_FIXED_NOREPLACE.  Falls back to per-call AllocHGlobal if the slot
-/// is unavailable (rare; snapshots then won't load, but the process still
-/// works).
+/// MAP_FIXED_NOREPLACE.  On Linux a region that cannot be placed at its
+/// address is a fatal error: snapshot code embeds these addresses, and a
+/// buffer anywhere else would be corrupted by it (there is no relocation for
+/// data addresses). Other systems have no fixed placement here; they get
+/// ordinary allocations and cannot use snapshots that embed them.
 module StableAlloc =
     [<Literal>]
     let private PreferredBase = 0x500100000000L  // just above heap region at 0x500000000000
     [<Literal>]
     let private RegionSize = 4 * 1024 * 1024  // 4 MiB
 
+    // Fixed single-page cells inside the region's range (the region is no longer
+    // mapped as one block). Code embeds these addresses; `alloc`'s addresses
+    // depended on the order of the calls, i.e. on module initialization order.
+    [<Literal>]
+    let TypeErrorDiagAddress = 0x500100000000L
+    [<Literal>]
+    let TypeErrorDiagCountAddress = 0x500100010000L
+    [<Literal>]
+    let TypeErrorAbortCountAddress = 0x500100011000L
+    [<Literal>]
+    let IcAbortFallthroughCountAddress = 0x500100012000L
+    [<Literal>]
+    let ThrowWithUnwindCountAddress = 0x500100013000L
+    [<Literal>]
+    let FuncTableActivationCountAddress = 0x500100014000L
+    [<Literal>]
+    let LazyCompileCounterAddress = 0x500100015000L
+
     let private mutex = obj()
     let mutable private regionBase : nativeint = nativeint 0
     let mutable private cursor = 0
 
-    let private ensureRegion () =
-        if regionBase = nativeint 0 then
-            if isLinux then
-                let flags = Unix.MAP_PRIVATE ||| Unix.MAP_ANON_FLAG ||| Unix.MAP_FIXED_NOREPLACE
-                let p = Unix.mmap(nativeint PreferredBase, unativeint RegionSize, Unix.PROT_READ ||| Unix.PROT_WRITE, flags, -1, 0L)
-                if p <> nativeint -1 && p = nativeint PreferredBase then
-                    regionBase <- p
-                else
-                    if p <> nativeint -1 && p <> nativeint PreferredBase then
-                        Unix.munmap(p, unativeint RegionSize) |> ignore
+    /// Map `bytes` (page-rounded) read-write at exactly `address`, or fail.
+    let private mapFixedOrFail (what: string) (address: int64) (bytes: int) : nativeint =
+        let flags = Unix.MAP_PRIVATE ||| Unix.MAP_ANON_FLAG ||| Unix.MAP_FIXED_NOREPLACE
+        let mapped = Unix.mmap(nativeint address, unativeint bytes, Unix.PROT_READ ||| Unix.PROT_WRITE, flags, -1, 0L)
+        if mapped = nativeint address then
+            mapped
+        else
+            let errno = Marshal.GetLastWin32Error()
+            if mapped <> nativeint -1 then
+                Unix.munmap(mapped, unativeint bytes) |> ignore
+            failwithf
+                "FATAL: %s: cannot map %d bytes at the fixed address 0x%X (mmap returned 0x%X, errno %d). Compiled code embeds this address; a buffer elsewhere would be corrupted by it."
+                what bytes address (int64 mapped) errno
 
-    /// Allocate `bytes` from the stable region, 8-byte aligned.  Returns
-    /// AllocHGlobal address if the stable region is unavailable.
+    let private ensureRegion () =
+        if regionBase = nativeint 0 && isLinux then
+            regionBase <- mapFixedOrFail "StableAlloc region" PreferredBase RegionSize
+
+    /// Allocate `bytes` from the stable region, 8-byte aligned. The address
+    /// depends on the order of the calls (module initialization order), so a
+    /// buffer whose address code embeds must use `allocFixed` instead.
     let alloc (bytes: int) : nativeint =
         lock mutex (fun () ->
             ensureRegion ()
             let aligned = (bytes + 7) &&& ~~~7
-            if regionBase = nativeint 0 || cursor + aligned > RegionSize then
+            if regionBase = nativeint 0 then
                 Marshal.AllocHGlobal(bytes)
+            elif cursor + aligned > RegionSize then
+                failwithf "FATAL: StableAlloc region (%d bytes at 0x%X) exhausted by a request of %d bytes" RegionSize PreferredBase bytes
             else
                 let p = regionBase + nativeint cursor
                 cursor <- cursor + aligned
@@ -367,20 +397,14 @@ module StableAlloc =
 
     /// Allocate a dedicated buffer at a fixed address. This is for singleton
     /// process-local buffers whose addresses are baked directly into snapshot
-    /// JIT code and must not depend on StableAlloc cursor order.
+    /// JIT code and must not depend on StableAlloc cursor order. Fails (Linux)
+    /// when the address is taken.
     let allocFixed (preferredBase: int64) (bytes: int) : nativeint =
         lock mutex (fun () ->
             let aligned = (bytes + 4095) &&& ~~~4095
-            let mutable p = nativeint 0
-            if isLinux then
-                let flags = Unix.MAP_PRIVATE ||| Unix.MAP_ANON_FLAG ||| Unix.MAP_FIXED_NOREPLACE
-                let mapped = Unix.mmap(nativeint preferredBase, unativeint aligned, Unix.PROT_READ ||| Unix.PROT_WRITE, flags, -1, 0L)
-                if mapped <> nativeint -1 && mapped = nativeint preferredBase then
-                    p <- mapped
-                elif mapped <> nativeint -1 then
-                    Unix.munmap(mapped, unativeint aligned) |> ignore
-            if p = nativeint 0 then
-                p <- Marshal.AllocHGlobal(bytes)
+            let p =
+                if isLinux then mapFixedOrFail "StableAlloc.allocFixed" preferredBase aligned
+                else Marshal.AllocHGlobal(bytes)
             for i in 0 .. bytes - 1 do
                 Marshal.WriteByte(p + nativeint i, 0uy)
             p)
