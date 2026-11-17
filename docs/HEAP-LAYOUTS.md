@@ -1,6 +1,7 @@
 # Heap layouts: inventory and unification plan
 
-Status 2026-11-17: inventory from reading the source at master 4cff1f89. Nothing here has been built or measured yet.
+Status 2026-11-17: inventory from reading the source at master 4cff1f89. Steps 0 and 2 are done on branch `heap-slots`
+(section 5); the inventory below is the state before them.
 The rule (ARCHITECTURE-BOUNDARY.md, "Heap layouts belong to the backend") is one layout per storage purpose. The backend
 provides three primitives: untraced bytes, traced slots, and root-masked records. Languages add semantics on top of them.
 The compiler IR already speaks in that vocabulary: `HeapRecordKind = RecordSlots | RecordBytes` (compiler/IR/BuiltinMetadata.fs)
@@ -111,12 +112,12 @@ Neither one adds a layout.
 
 Each step lists what it changes and the gates it must pass, beyond the usual recipe in STATUS.md.
 
-0. **F2 alone.** Route `fsharp_array_alloc_*` and `fsharp_byte_array_alloc` through `allocBytes`, throw on overflow,
+0. **F2 alone.** Done, section 5. Route `fsharp_array_alloc_*` and `fsharp_byte_array_alloc` through `allocBytes`, throw on overflow,
    and add a small-heap script that allocates large F# arrays late in a nursery (it should fail before the change).
    Gates: small-heap, stress 4096/16384, FCS sweep, test-cps. Small; can go first, on its own.
 1. **One tag table (F5, F7).** A backend module owns the tag and magic numbers. The other definitions and the literals
    read from it. Mechanical: `tools/output-hash.sh` must be identical.
-2. **Slots and Bytes primitives, F# arrays first.** This lifts the 65,534 limit. F# arrays (root and raw) move out of
+2. **Slots and Bytes primitives, F# arrays first.** Done, section 5. This lifts the 65,534 limit. F# arrays (root and raw) move out of
    #13 onto the new primitives, and F# `byte[]` moves onto Bytes. Then remove the `VmWire`/`VmEntry` chunking.
    Gates: sweep (0 WRONG), boundary tests at 65,533 / 65,534 / 65,535 / 1M elements, growth past a nursery,
    old-space allocation, a dirty-card scan across a large array, snapshot round trip, small-heap, engine oracle
@@ -142,3 +143,95 @@ user-visible change, and each can stop if its measurement is worse.
   on)? Recommendation: the new primitive. Reusing JS arrays brings the very sentinel that step 4 removes.
 - A JS array header grows by nothing in the target (the companion word becomes the length). A box grows by 4 bytes,
   which rounds to 8 anyway (16 bytes vs 8). Check the box count on a page before step 5.
+
+## 5. Done (branch `heap-slots`, 2026-11-17)
+
+### Step 0: F2 (commit 2d0730c1)
+
+`fsharp_array_alloc_root`, `fsharp_array_alloc_raw` and `fsharp_byte_array_alloc` allocate with `allocBytes` and throw
+the RangeError for a length their header could not hold (they returned 0). Their callers already rooted across them:
+they are `define`d builtins (may safepoint) and already collected at their `allocPtr()` check.
+
+Evidence. Sweep row `array-large-late-nursery` (group collections, also run under stress): arrays of 60,000+ ints,
+strings and bytes after small allocations of a varying size, a ring of them live. **Before the fix** the typed leg
+threw an uncaught exception from 100 iterations on (3, 10 and 30 iterations matched .NET); **after it**, 100 and 1,000
+iterations match .NET, also with `JS_GC_VERIFY=1`. A small-heap script was not the right harness: F# arrays cannot be
+made from JS. In a 4 MB heap the row ends with the clean `FATAL: ... live data does not fit in old space` (its live
+ring is about 2.2 MB), as it should.
+
+The stressed leg of the same row then exposed a second, older bug, fixed in step 2 (commit 390a342e): a raw scalar
+stored into an F# array of raw elements became a GC root (below).
+
+### Step 2: Slots and Bytes, F# arrays on them (commits 731b5004, 390a342e, 5d817bf1, 563e190e)
+
+What was built:
+- **Slots block**, tag 12: `[header 0x420C][capacity:32][capacity 32-bit slots]`, every slot traced, capacity fixed at
+  allocation. **Bytes block**, tag 13: `[header 13 | width << 8][length:32][length elements of width bytes]`, never
+  traced; width 1, 2, 4 or 8. Both have the length at +4 and the elements at +8, the offset of a record's fields.
+  The constants are in `TypedPtr.Offsets` (`SlotsBlockTag`, `BytesBlockTag`, `SlotsBlockHeader`, `bytesBlockHeader`,
+  `BlockLength`, `BlockData`, `MaxBlockPayloadBytes`), the tags in all four tag tables of F5.
+- One checked allocator each: `heap_slots_alloc count`, `heap_bytes_alloc count width` (BuiltinRegistry, QuoteLang
+  stubs). allocBytes underneath; RangeError for a negative length, a bad width or a payload past 0x7FFFFFF0 bytes.
+- Collector: one size case (`gcObjectSizeAt`) and one scan case (`gcScanObject`, which the dirty-card scan and the
+  verifier use) per block; `gcIsValidForwardableHeader` accepts exactly the two header forms; slots blocks are in the
+  inline Cheney walk. The object maps need nothing per kind (the Cheney walk and `gc_old_alloc` set them from the size).
+- `HeapRecordKind = RecordSlots | SlotsBlock | BytesBlock of width` (RecordBytes is gone). LowCodeGen allocates a
+  constant block inline like a record, through one layout/init helper shared by both code generators; any inline
+  allocation of constant size above 4 KB is checked against the real end of the nursery after its collection (FATAL,
+  never a write past the nursery).
+- F# arrays: an array literal with a non-zero root mask is a slots block, root mask 0 a bytes block of 4-byte elements,
+  `byte[]` a bytes block of bytes. Allocators, every get/set/length emitter in FSharpCodeGen, `fsharp_array_set`,
+  `String(char[])`, Split's separator array, the UCD copy and the UCD decomposition arrays use the 32-bit length. The
+  front-end limit is the Smi range of the allocators' length argument: 268,435,455 elements (OutOfMemoryException
+  past it); a constant length of at most 16 is a literal of zeros (inline). Records, tuples, cons cells and union cases
+  stay records.
+- `fsharp_array_set_raw`: the store of a raw scalar into an array of raw elements, with the value not a root
+  (`fsharp_array_set` makes it one). Before, `a.[0] <- i` made `i` a root, and the collector rewrote it when it was a
+  multiple of 8 that pointed at an object: array-large-late-nursery under JS_GC_STRESS (4096, 16384, 65536) ended its
+  loop at round 8 (heap offset 8 is the first object of nursery 0) and gave the wrong checksum.
+- Removed: the 32,768-unit chunking in `VmWire.readString` and `VmEntry.inputText`, and the 65,534 caps on glyph
+  counts in VmEntry.
+- Tag 11 (the F# byte[] with a 16-bit length) is retired: nothing allocates it, the collector no longer knows it.
+
+Where the code made me deviate from the plan:
+- Snapshot serialization (js/Runtime/Snapshot.fs, the runtime image, world checkpoints) needs no case: the image is
+  the heap's bytes and the native tables, nothing in it walks objects by kind.
+- Raw-element arrays are bytes blocks of 4-byte elements, as planned, but the array builtins that are not byte-array
+  builtins accept either block: an empty literal has root mask 0 whatever its element type.
+- The fast path for small constant sizes is LetHeapRecord (constant blocks: literals, and `Array.zeroCreate` /
+  `Array.create` paths with a constant length of at most 16, which the front-end turns into a literal of zeros). There
+  is no inline path inside `heap_slots_alloc` itself: a builtin call is a call safepoint, an inline allocation an
+  allocation safepoint, and the pre-pass assigns them differently.
+- Not done (outside the two steps): the step-1 tag consolidation; the hash table's bucket cap of 2^15 (TypedLower
+  "LIMIT"), which was set because of the old array limit and now only needs measuring before it is raised.
+
+Tests added: sweep rows `array-large-late-nursery`, `array-boundary` (int, string, byte, char, int64, float, bool at
+0, 1, 65,533, 65,534, 65,535, 1,000,000: length, first and last element, IndexOutOfRangeException past both ends, and
+library-built arrays past the old limit), `array-larger-than-nursery` (24, 20 and 20 MB arrays in old space),
+`array-old-to-young-stores` (young strings into a 5,000,000-slot block in old space, then nursery collections), each
+also under stress; test-cps `blocks-survive-world-checkpoint` (slots and bytes blocks, literal and allocated past
+65,534, in the embedder root survive a world checkpoint, another world and a full collection after the restore).
+
+Gates (2026-11-17, head 563e190e plus this document and the allowlist; every run through tools/heavy.sh, one at a
+time; "master" is 4cff1f89 built from an exported copy for comparison):
+- app build, FCS build, `-p:EngineSnapshot=true` build: no errors; the engine snapshot self-test matched .NET.
+- `--suspend-conformance-test`: total=891 pass=849 xfail=42 fail=0, exit 0 (master: the same).
+- `SUSPEND_TIER=hl`: total=891 pass=435 xfail=449 fail=2 skipped=5, exit 1. Master: the same numbers and the same two
+  cases (plain-coercion `array-index-and-property-key-coercion`, `object-keys-go-through-to-property-key`).
+- `--test`: sim 328/328, chrome 58/58, dom-fixture 9/13, storage 44/44, jsruntime 438/441 (exit 1). Master: the same
+  dom-fixture and jsruntime failures (sim 324/328 there only because the exported copy has no ../renderer fonts).
+- `tools/gc-stress-gate.sh` 4096 and 16384, each also with `GC_STRESS_VERIFY=0`: conformance identical to the unstressed
+  run (849/42); jsruntime fails, besides the two named-write IC counter tests, `strict v4 named read IC caches prototype
+  dynamic-map fields` (values right, ic_slow_get=12003) - which master fails the same way, unstressed and at 16384.
+- `tools/gc-small-heap-gate.sh`: 13 scripts, status 0.
+- test-cps: exit 0, no failure (blocks-survive-world-checkpoint passes).
+- `experiments/fcs-renderer/sweep.sh`: rows=223 green=222 typed-FAIL=1 (regex-replace, the known Regex.Replace
+  refusal) WRONG=0. `repr-table.sh`: 304 cells ok, 0 WRONG, 0 refused.
+- `tools/engine-oracle-gate.sh`: sim 82 cases, 0 failing. Corpus: github 0 differing ops (allowance was 6708: the VM
+  side failed whole), python-docs 1 (was 84064), bbc, lobsters, mdn, react, wikipedia 0. The github line is gone from
+  tests/engine-oracle/corpus.allowlist and python-docs is 1: `&copy;` is not decoded on the VM side (the front-end's
+  WebUtility.HtmlDecode knows six references), a gap the array limit hid. The VM takes 821 s on python-docs
+  (.NET 2.8 s), 47 s on github (.NET 59 s). Rerun with the lowered allowlist: sim 0, corpus 0, exit 0.
+- `--browse` lobste.rs and react.dev: no script errors.
+- `tools/lang-name-gate.py`: exit 1, and on master too (JS names: BuiltinMetadata.fs 127 > 122, LowerToLowIR.fs
+  140 > 138, LowCodeGen.fs 352 > 350); this branch leaves every JS count as it was and lowers the F# count by one.
