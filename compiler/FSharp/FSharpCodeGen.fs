@@ -501,6 +501,14 @@ let private genFSharpStringEqLowerLit ctx value length chars =
             (doneLabel, Nil)
         ]
 
+// F# arrays are storage blocks (docs/HEAP-LAYOUTS.md): an array of references is a slots block,
+// an array of raw 32-bit scalars a bytes block of 4-byte elements, a byte[] a bytes block of
+// bytes. All three keep a 32-bit length at +4 and the elements at +8. The array builtins below
+// that are not byte-array builtins accept either block: an empty array literal has root mask 0
+// whatever its element type, so it is a bytes block.
+let private blockLengthDisp = sbyte heapBlockLengthOffset
+let private blockDataDisp = sbyte heapBlockDataOffset
+
 let private genFSharpArrayLenSmiRaw (ctx: AllocCtx) (arr: Atom) =
     let b = RawCodeBuilder()
     let emit bytes = b.Emit(bytes)
@@ -522,13 +530,13 @@ let private genFSharpArrayLenSmiRaw (ctx: AllocCtx) (arr: Atom) =
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     je "forwarded"
-    emit (X64.cmpImmBest Reg.RCX heapRecordTag)
+    emit (X64.cmpImmBest Reg.RCX heapSlotsTag)
+    je "block"
+    emit (X64.cmpImmBest Reg.RCX heapBytesTag)
     jne "zero"
 
-    emit (movReg32Mem Reg.RAX Reg.RDX)
-    emit (X64.shrImm Reg.RAX 16)
-    emit (andImmBest Reg.RAX 0xFFFF)
-    emit (X64.subImmBest Reg.RAX 1)
+    label "block"
+    emit (movReg32MemDisp8 Reg.RAX Reg.RDX blockLengthDisp)
 
     label "encode"
     emit (X64.shlImm Reg.RAX 3)
@@ -550,7 +558,6 @@ let private genFSharpArrayGetIndexRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) 
     let b = RawCodeBuilder()
     let emit bytes = b.Emit(bytes)
     let label name = b.Label(name)
-    let jmp name = b.Jmp8(name)
     let jmpNear name = b.Jmp(name)
     let je name = b.Jcc8(0x74uy, name)
     let jne name = b.Jcc8(0x75uy, name)
@@ -571,67 +578,49 @@ let private genFSharpArrayGetIndexRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) 
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     jeNear "forwarded"
-    emit (X64.cmpImmBest Reg.RCX heapRecordTag)
+    emit (X64.cmpImmBest Reg.RCX heapSlotsTag)
+    jeNear "slots"
+    emit (X64.cmpImmBest Reg.RCX heapBytesTag)
     jneNear "undef"
 
+    // A bytes block (4-byte raw elements): the element as it is.
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (X64.cmpImmBest Reg.RAX 0)
     jlNear "undef"
-
-    emit (movReg32Mem Reg.RCX Reg.RDX)
-    emit (X64.shrImm Reg.RCX 16)
-    emit (andImmBest Reg.RCX 0xFFFF)
-    emit (X64.subImmBest Reg.RCX 1)
+    emit (movReg32MemDisp8 Reg.RCX Reg.RDX blockLengthDisp)
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "undef"
+    emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 blockDataDisp)
+    jmpNear "done"
 
+    // A slots block: the element, a reference followed through a forwarding header when asked.
+    label "slots"
+    emit (loadAtomToBytes ctx index Reg.RAX)
+    emit (X64.cmpImmBest Reg.RAX 0)
+    jlNear "undef"
+    emit (movReg32MemDisp8 Reg.RCX Reg.RDX blockLengthDisp)
+    emit (X64.cmpRegReg Reg.RAX Reg.RCX)
+    jaeNear "undef"
+    emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 blockDataDisp)
     if normalizeRootElems then
-        emit (movReg32MemDisp8 Reg.RCX Reg.RDX (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateMeta))
-        emit (X64.push Reg.R8)
-        emit (X64.movImm64 Reg.R8 0xFFFFFFFFUL)
-        emit (X64.cmpRegReg Reg.RCX Reg.R8)
-        emit (X64.pop Reg.R8)
-        jeNear "root"
-        emit (X64.cmpImmBest Reg.RAX 32)
-        jaeNear "raw"
-        emit (X64.push Reg.R8)
-        emit (X64.movImm64 Reg.R8 1UL)
-        emit (X64.movRegReg Reg.RCX Reg.RAX)
-        emit (shlRegCl Reg.R8)
-        emit (movReg32MemDisp8 Reg.RCX Reg.RDX (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateMeta))
-        emit (X64.testRegReg Reg.RCX Reg.R8)
-        emit (X64.pop Reg.R8)
-        jneNear "root"
-
-    label "raw"
-    emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData))
-    if normalizeRootElems then
-        jmpNear "done"
-    else
-        jmp "done"
-
-    if normalizeRootElems then
-        label "root"
-        emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData))
-        jmpNear "normalize"
-
-        label "normalize"
         emit (X64.cmpImmBest Reg.RAX 7)
         jeNear "undef"
         emit (X64.testRegReg Reg.RAX Reg.RAX)
-        je "done"
+        jeNear "done"
         emit (X64.movRegReg Reg.RCX Reg.RAX)
         emit (andImmBest Reg.RCX 7)
-        jne "done"
+        jneNear "done"
         emit (leaRegSib Reg.RDX heapBaseReg Reg.RAX 1)
 
         label "value_forward_loop"
         emit (movzxRegMemByte Reg.RCX Reg.RDX)
         emit (X64.cmpImmBest Reg.RCX 7)
-        jne "done"
+        jneNear "done"
         emit (movReg32MemDisp8 Reg.RAX Reg.RDX 4y)
         emit (leaRegSib Reg.RDX heapBaseReg Reg.RAX 1)
-        jmp "value_forward_loop"
+        jmpNear "value_forward_loop"
+    else
+        jmpNear "done"
 
     label "forwarded"
     emit (movReg32MemDisp8 Reg.RDX Reg.RDX 4y)
@@ -651,7 +640,7 @@ let private genFSharpArrayGetIndexRawUnchecked (ctx: AllocCtx) (arr: Atom) (inde
     emit (loadAtomToBytes ctx arr Reg.RDX)
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData))
+    emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 blockDataDisp)
     b.ToArray()
 
 let private genFSharpArrayGetIndexRawKnownLength (ctx: AllocCtx) (arr: Atom) (index: Atom) (length: Atom) =
@@ -670,7 +659,7 @@ let private genFSharpArrayGetIndexRawKnownLength (ctx: AllocCtx) (arr: Atom) (in
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "undef"
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData))
+    emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 blockDataDisp)
     jmp "done"
 
     label "undef"
@@ -702,9 +691,7 @@ let private genFSharpByteArrayLenSmiRaw (ctx: AllocCtx) (arr: Atom) =
     emit (X64.cmpImmBest Reg.RCX heapBytesTag)
     jne "zero"
 
-    emit (movReg32Mem Reg.RAX Reg.RDX)
-    emit (X64.shrImm Reg.RAX 16)
-    emit (andImmBest Reg.RAX 0xFFFF)
+    emit (movReg32MemDisp8 Reg.RAX Reg.RDX blockLengthDisp)
     emit (X64.shlImm Reg.RAX 3)
     emit (X64.orImm32 Reg.RAX 1)
     jmpNear "done"
@@ -749,13 +736,11 @@ let private genFSharpByteArrayGetU8Raw (ctx: AllocCtx) (arr: Atom) (index: Atom)
     emit (X64.cmpImmBest Reg.RAX 0)
     jlNear "undef"
 
-    emit (movReg32Mem Reg.RCX Reg.RDX)
-    emit (X64.shrImm Reg.RCX 16)
-    emit (andImmBest Reg.RCX 0xFFFF)
+    emit (movReg32MemDisp8 Reg.RCX Reg.RDX blockLengthDisp)
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "undef"
 
-    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
+    emit (X64.addImmBest Reg.RDX heapBlockDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     jmpNear "done"
@@ -787,7 +772,7 @@ let private genFSharpByteArrayGetU8KnownLength (ctx: AllocCtx) (arr: Atom) (inde
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "undef"
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
+    emit (X64.addImmBest Reg.RDX heapBlockDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     jmp "done"
@@ -805,7 +790,7 @@ let private genFSharpByteArrayGetU8Unchecked (ctx: AllocCtx) (arr: Atom) (index:
     emit (loadAtomToBytes ctx arr Reg.RDX)
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
+    emit (X64.addImmBest Reg.RDX heapBlockDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     b.ToArray()
@@ -817,7 +802,7 @@ let private genFSharpByteArrayGetU16BEUnchecked (ctx: AllocCtx) (arr: Atom) (ind
     emit (loadAtomToBytes ctx arr Reg.RDX)
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
+    emit (X64.addImmBest Reg.RDX heapBlockDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     emit (X64.shlImm Reg.RAX 8)
@@ -833,7 +818,7 @@ let private genFSharpByteArrayGetU32BEUnchecked (ctx: AllocCtx) (arr: Atom) (ind
     emit (loadAtomToBytes ctx arr Reg.RDX)
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
+    emit (X64.addImmBest Reg.RDX heapBlockDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     emit (X64.shlImm Reg.RAX 24)
@@ -879,13 +864,11 @@ let private genFSharpByteArraySetU8 (ctx: AllocCtx) (arr: Atom) (index: Atom) (v
     emit (X64.cmpImmBest Reg.RAX 0)
     jlNear "done"
 
-    emit (movReg32Mem Reg.RCX Reg.RDX)
-    emit (X64.shrImm Reg.RCX 16)
-    emit (andImmBest Reg.RCX 0xFFFF)
+    emit (movReg32MemDisp8 Reg.RCX Reg.RDX blockLengthDisp)
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "done"
 
-    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
+    emit (X64.addImmBest Reg.RDX heapBlockDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (loadAtomToBytes ctx value Reg.RCX)
     emit (andImmBest Reg.RCX 0xFF)
@@ -907,6 +890,7 @@ let private genFSharpArraySetRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) (valu
     let emit bytes = b.Emit(bytes)
     let label name = b.Label(name)
     let jmp name = b.Jmp8(name)
+    let je name = b.Jcc8(0x74uy, name)
     let jmpNear name = b.Jmp(name)
     let jeNear name = b.Jcc(0x84uy, name)
     let jneNear name = b.Jcc(0x85uy, name)
@@ -925,9 +909,12 @@ let private genFSharpArraySetRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) (valu
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     jeNear "forwarded"
-    emit (X64.cmpImmBest Reg.RCX heapRecordTag)
+    emit (X64.cmpImmBest Reg.RCX heapSlotsTag)
+    je "block"
+    emit (X64.cmpImmBest Reg.RCX heapBytesTag)
     jneNear "done"
 
+    label "block"
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (X64.movRegReg Reg.RCX Reg.RAX)
     emit (andImmBest Reg.RCX 7)
@@ -937,18 +924,17 @@ let private genFSharpArraySetRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) (valu
     emit (X64.cmpImmBest Reg.RAX 0)
     jlNear "done"
 
-    emit (movReg32Mem Reg.RCX Reg.RDX)
-    emit (X64.shrImm Reg.RCX 16)
-    emit (andImmBest Reg.RCX 0xFFFF)
-    emit (X64.subImmBest Reg.RCX 1)
+    emit (movReg32MemDisp8 Reg.RCX Reg.RDX blockLengthDisp)
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "done"
 
+    // The barrier for either block: a raw element of a bytes block that looks like a young
+    // reference only marks a card the collector scans for nothing.
     emit (loadAtomToBytes ctx value Reg.RCX)
-    emit (movMemSibDisp8Reg32 Reg.RDX Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData) Reg.RCX)
+    emit (movMemSibDisp8Reg32 Reg.RDX Reg.RAX 4 blockDataDisp Reg.RCX)
     emit (X64.shlImm Reg.RAX 2)
     emit (X64.addRegReg Reg.RAX Reg.RDX)
-    emit (X64.addImmBest Reg.RAX (int Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData))
+    emit (X64.addImmBest Reg.RAX heapBlockDataOffset)
     appendHeapWriteBarrierFromRaxRcxRaw b
     jmpNear "done"
 

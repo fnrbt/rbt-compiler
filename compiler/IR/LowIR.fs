@@ -63,8 +63,9 @@ let private primopSemanticDomainMismatches path prim =
         (function LowSemanticBuiltin builtin -> Some builtin | _ -> None)
         prim
 
-/// A record on the heap: the header, then one slot per operand or one byte per operand. Layout boxes, style records and
-/// any front-end's aggregates share this form. The constructor name stays for diagnostics and for pack rules.
+/// An object on the heap built from its operands: a record (the header, the root mask, one slot per operand), a slots
+/// block or a bytes block (BuiltinMetadata.HeapRecordKind). Layout boxes, style records and any front-end's aggregates
+/// share these forms. The constructor name stays for diagnostics and for pack rules.
 type HeapRecord = {
     Ctor: string
     Kind: BuiltinMetadata.HeapRecordKind
@@ -72,7 +73,8 @@ type HeapRecord = {
     RootMask: int64 option
 }
 
-let private parseRootMask (ctor: string) =
+/// The root mask a constructor name states with a ":gc=<hex>" suffix, if it states one.
+let rootMaskOfConstructorName (ctor: string) =
     let marker = ":gc="
     let idx = ctor.LastIndexOf(marker, System.StringComparison.Ordinal)
     if idx < 0 then
@@ -91,7 +93,7 @@ let isHeapRecordConstructorName (name: string) =
 /// The record allocated by a constructor name the installed packs recognize.
 let heapRecord (ctor: string) : HeapRecord =
     match BuiltinMetadata.tryHeapRecordConstructor ctor with
-    | Some record -> { Ctor = ctor; Kind = record.Kind; RootMask = parseRootMask ctor }
+    | Some record -> { Ctor = ctor; Kind = record.Kind; RootMask = rootMaskOfConstructorName ctor }
     | None -> failwithf "'%s' is not a heap record constructor" ctor
 
 /// Low-level expression (nested, like STG)

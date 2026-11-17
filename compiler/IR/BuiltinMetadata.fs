@@ -96,11 +96,15 @@ let private tryPackBuiltinFacts (name: string) =
     | true, fact -> Some fact
     | false, _ -> None
 
-/// How a heap record holds its operands: in traced-or-raw 32-bit slots (the root mask says which), or as raw bytes.
-/// The two forms have their own heap tag; the collector knows both.
+/// How a heap record holds its operands (docs/HEAP-LAYOUTS.md). Each form has its own heap tag
+/// (Js.QuoteLang.TypedPtr.Offsets); the collector knows all three.
 type HeapRecordKind =
+    /// A record: 32-bit fields, traced or raw as the root mask says (at most 65,533 fields).
     | RecordSlots
-    | RecordBytes
+    /// A slots block: one 32-bit slot per operand, every slot traced; 32-bit length.
+    | SlotsBlock
+    /// A bytes block: one element of this many bytes per operand, never traced; 32-bit length.
+    | BytesBlock of elementWidth: int
 
 /// What a pack says about a constructor that allocates a heap record.
 type PackHeapRecord = {
@@ -786,6 +790,8 @@ let resultRootKind (name: string) =
     // (LowCodeGen rematerializeAddressesAcrossSafepoints).
     | "gc_addr_to_ref" -> ResultIsRoot
     | "dom_weak_get" -> ResultIsRoot
+    // The checked allocators of the storage primitives: the new block.
+    | "heap_slots_alloc" | "heap_bytes_alloc" -> ResultIsRoot
     // A JS tagged result may be either an immediate or a moving heap reference.
     | "hidden_slot_get" | "hidden_slot_get_ic"
     | "obj_create" | "obj_create_default" | "obj_get_prototype"
@@ -846,6 +852,8 @@ let semanticDomain (name: string) =
     | "AllocPtr"
     | "AllocBytes"
     | "AllocPtrSet"
+    | "heap_slots_alloc"
+    | "heap_bytes_alloc"
     | "HeapBase"
     | "CtxPtr"
     | "MemCopy"

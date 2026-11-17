@@ -479,10 +479,28 @@ module Offsets =
 
     // F# aggregate layout: [packed][meta][fields...].
     // Keep in sync with Js.Value.Tagged.HeapTag.FSharpAggregate and Js.IR.Types.HeapTag.FSharpAggregate.
+    // (Tag 11, the F# byte[] with a 16-bit length, is retired: byte[] is a bytes block.)
     let FSharpAggregateTag = 10L
-    let FSharpByteArrayTag = 11L
     let HeapRecordTag = FSharpAggregateTag
-    let HeapBytesTag = FSharpByteArrayTag
+
+    // The backend's storage primitives (docs/HEAP-LAYOUTS.md). Both have a 32-bit length at +4
+    // and their elements at +8; each has one checked allocator (heap_slots_alloc,
+    // heap_bytes_alloc) and one size and one scan case in the collector.
+    //   slots block [header = SlotsBlockHeader][capacity:32][capacity 32-bit slots]: every slot is
+    //     traced; the capacity is fixed at allocation.
+    //   bytes block [header = bytesBlockHeader width][length:32][length elements of `width`
+    //     bytes]: never traced. The element width (1, 2, 4 or 8) is the header's flags byte.
+    // Keep the tags in sync with Js.Value.Tagged.HeapTag, Js.IR.Types.HeapTag and
+    // Js.Runtime.SpecBuiltins.HeapTagI64.
+    let SlotsBlockTag = 12L
+    let BytesBlockTag = 13L
+    let SlotsBlockFlags = 0x42L
+    let SlotsBlockHeader = SlotsBlockTag ||| (SlotsBlockFlags <<< 8)
+    let bytesBlockHeader (width: int64) = BytesBlockTag ||| (width <<< 8)
+    let BlockLength = 4L
+    let BlockData = 8L
+    /// The largest block, in bytes after the 8-byte header: a heap reference is 32 bits.
+    let MaxBlockPayloadBytes = 0x7FFFFFF0L
     let FSharpAggregateMagic = 0x42L
     let FSharpAggregateMeta = int64 (Marshal.OffsetOf<FSharpAggregateHeader>("Meta"))
     let FSharpAggregateData = int64 (Marshal.SizeOf<FSharpAggregateHeader>())

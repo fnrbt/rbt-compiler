@@ -112,6 +112,22 @@ let allocPtrSet (value: int64) : int64 = 0L
 /// unbounded size, which must not be written at allocPtr() unchecked.
 let allocBytes (bytes: int64) : int64 = 0L
 
+/// The checked allocators of the backend's storage primitives (docs/HEAP-LAYOUTS.md,
+/// TypedPtr.Offsets): a zero-filled slots block of `count` traced 32-bit slots, and a
+/// zero-filled bytes block of `count` elements of `width` bytes (1, 2, 4 or 8). Both
+/// collect (allocBytes), go to old space when the nursery cannot take them, and throw the
+/// RangeError for a size no block can have. They return the reference.
+[<QuoteBuiltin>]
+let heap_slots_alloc (count: int64) : Val = 0
+
+[<QuoteBuiltin>]
+let heap_bytes_alloc (count: int64) (width: int64) : Val = 0
+
+/// Throws the runtime's RangeError (the heap allocators' answer to a request no block can
+/// satisfy; the same builtin the checked allocation of LowCodeGen calls).
+[<QuoteBuiltin>]
+let js_throw_range_error () : int64 = 0L
+
 /// Read heap base (R14 register)
 let heapBase () : int64 = 0L
 

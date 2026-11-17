@@ -2657,7 +2657,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let largeArrayDataOff = int64 (Marshal.SizeOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>())
     let smallArrayCompanionOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsArrayHeader>("Companion"))
     let fsharpAggregateTag = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateTag
-    let fsharpByteArrayTag = Js.QuoteLang.TypedPtr.Offsets.FSharpByteArrayTag
+    // The storage primitives (TypedPtr.Offsets): a slots block traces its capacity's slots
+    // from +8, a bytes block nothing; both sizes come from the 32-bit length at +4.
+    let slotsBlockTag = Js.QuoteLang.TypedPtr.Offsets.SlotsBlockTag
+    let bytesBlockTag = Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+    let slotsBlockHeader = Js.QuoteLang.TypedPtr.Offsets.SlotsBlockHeader
+    let blockLengthOff = Js.QuoteLang.TypedPtr.Offsets.BlockLength
+    let blockDataOff = Js.QuoteLang.TypedPtr.Offsets.BlockData
     let fsharpAggregateMetaOff = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateMeta
     let fsharpAggregateDataOff = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
@@ -2822,7 +2828,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 // tag-5 object used to be sized as 8 bytes, which cut a moved symbol down to
                 // its header and shape id: property array, description and prototype were lost.
                 elif tag = fsharpAggregateTag then (4L + slotCount * 4L + 7L) &&& ~~~7L
-                elif tag = fsharpByteArrayTag then (fsharpAggregateDataOff + slotCount + 7L) &&& ~~~7L
+                elif tag = slotsBlockTag then
+                    let capacity = (int64 (load32i (absPtr + blockLengthOff))) &&& 0xFFFFFFFFL
+                    (blockDataOff + capacity * 4L + 7L) &&& ~~~7L
+                elif tag = bytesBlockTag then
+                    let length = (int64 (load32i (absPtr + blockLengthOff))) &&& 0xFFFFFFFFL
+                    (blockDataOff + length * ((header >>> 8) &&& 0xFFL) + 7L) &&& ~~~7L
                 elif tag = dynMapTag then dynMapSize
                 else (4L + slotCount * 4L + 7L) &&& ~~~7L
 
@@ -2838,7 +2849,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     || (tag = 4L && magic = rawPayloadMagic)
                     || tag = 6L
                     || tag = fsharpAggregateTag
-                    || tag = fsharpByteArrayTag
+                    || header = slotsBlockHeader
+                    || (tag = bytesBlockTag && slotCount = 0L
+                        && (magic = 1L || magic = 2L || magic = 4L || magic = 8L))
                     || tag = dynMapTag
                     || (tag = forwardMarker && slotCount <> 0L))
 
@@ -2962,6 +2975,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     // not references. Nothing in it is read as a slot, by a collection, a dirty card or the
                     // verifier; its size is that of any array.
                     ()
+                elif tag = bytesBlockTag then
+                    // A bytes block: never traced.
+                    ()
                 elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
                     let mutable scanCount = 0L
@@ -3038,11 +3054,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                     gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
                             fieldIndex <- fieldIndex + 1L
                             bit <- bit <<< 1
-                    elif tag = fsharpByteArrayTag then
-                        // F# byte[]: meta@+4 is reserved and the payload is raw
-                        // bytes, so there are no compressed heap refs to scan.
-                        startOff <- fsharpAggregateDataOff
-                        scanCount <- 0L
+                    elif tag = slotsBlockTag then
+                        // A slots block: every slot of its capacity (+4) from +8.
+                        startOff <- blockDataOff
+                        scanCount <- (int64 (load32i (scanPtr + blockLengthOff))) &&& 0xFFFFFFFFL
                     elif tag = 8L then
                         // Out-of-line props array: [packed:cap@16-31][slot0][slot1]...
                         // Scan all `capacity` value slots (prop values may be heap refs).
@@ -3324,7 +3339,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let mutable oldScanPtr = oldScanStart
             // With the verifier off, the common kinds are walked here without the calls of the general
             // path: objects and closures (header word, then slots from +8), property arrays (slots from
-            // +4) and F# aggregates (the root mask). Everything else, and every walk with the verifier on,
+            // +4), F# aggregates (the root mask) and slots blocks (capacity at +4, slots from +8).
+            // Everything else, and every walk with the verifier on,
             // takes gcObjectSizeAt and gcScanObject as before.
             let fastWalk = load64i gcVerifyAddr = 0L
             while oldScanPtr < load64i oldAllocPtrAddr do
@@ -3342,6 +3358,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let mutable walkFrom = 0L
                 let mutable walkCount = 0L
                 let mutable walkMask = -1L
+                let mutable walkSize = 0L
                 if fastWalk then
                     if tag = 2L && magic = 0x42L then
                         walkFrom <- oldScanPtr + 8L
@@ -3357,8 +3374,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         walkCount <- if slotCount > 0L then slotCount - 1L else 0L
                         let rootMask = (int64 (load32i (oldScanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
                         walkMask <- if rootMask = 0xFFFFFFFFL then -1L else rootMask
+                    elif hdr = slotsBlockHeader then
+                        walkFrom <- oldScanPtr + blockDataOff
+                        walkCount <- (int64 (load32i (oldScanPtr + blockLengthOff))) &&& 0xFFFFFFFFL
+                        walkSize <- (blockDataOff + walkCount * 4L + 7L) &&& ~~~7L
                 let objSize =
-                    if walkFrom <> 0L then (4L + slotCount * 4L + 7L) &&& ~~~7L
+                    if walkSize <> 0L then walkSize
+                    elif walkFrom <> 0L then (4L + slotCount * 4L + 7L) &&& ~~~7L
                     else gcObjectSizeAt oldScanPtr
                 let mapOff = oldScanPtr - oldGenBase
                 let mapBitsAddr = mapBitsBase + (mapOff >>> 6)
