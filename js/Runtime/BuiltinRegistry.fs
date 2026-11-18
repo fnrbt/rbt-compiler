@@ -613,6 +613,42 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         printfn "Compiling builtins..."
 
+        // The checked allocators of the backend's storage primitives (docs/HEAP-LAYOUTS.md;
+        // the layouts are Js.QuoteLang.TypedPtr.Offsets). The one way to allocate a block of
+        // unbounded size: allocBytes collects when the nursery is full, puts a block the
+        // nursery cannot take in old space (with its object maps) and zero-fills it, so every
+        // slot reads as 0 ("not a reference") until it is written. A size no block can have
+        // (negative, or past MaxBlockPayloadBytes, which also keeps the byte count far from
+        // overflowing) throws the RangeError; one the heap has no room for throws it from
+        // allocBytes.
+        let slotsBlockHeader = int32 Js.QuoteLang.TypedPtr.Offsets.SlotsBlockHeader
+        let blockLengthOff = Js.QuoteLang.TypedPtr.Offsets.BlockLength
+        let blockDataOff = Js.QuoteLang.TypedPtr.Offsets.BlockData
+        let maxBlockPayload = Js.QuoteLang.TypedPtr.Offsets.MaxBlockPayloadBytes
+        let bytesBlockTag = Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+        define "heap_slots_alloc" <@ fun (count: int64) ->
+            if count < 0L || count > maxBlockPayload / 4L then
+                js_throw_range_error () |> ignore
+                0
+            else
+                let a = allocBytes ((blockDataOff + count * 4L + 7L) &&& ~~~7L)
+                store32i a slotsBlockHeader |> ignore
+                store32i (a + blockLengthOff) (int32 count) |> ignore
+                int32 (a - heapBase())
+        @>
+
+        define "heap_bytes_alloc" <@ fun (count: int64) (width: int64) ->
+            if (width <> 1L && width <> 2L && width <> 4L && width <> 8L)
+               || count < 0L || count > maxBlockPayload / width then
+                js_throw_range_error () |> ignore
+                0
+            else
+                let a = allocBytes ((blockDataOff + count * width + 7L) &&& ~~~7L)
+                store32i a (int32 (bytesBlockTag ||| (width <<< 8))) |> ignore
+                store32i (a + blockLengthOff) (int32 count) |> ignore
+                int32 (a - heapBase())
+        @>
+
         // Bridge-private fetch response factory slot. The function value is
         // installed by QuoteLang bootstrap and read by the temporary fetch
         // compatibility surface without publishing an internal global name.

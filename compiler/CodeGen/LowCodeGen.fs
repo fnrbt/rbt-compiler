@@ -568,25 +568,18 @@ let private smallArrayHeader (length: int) =
     int64 (0x4204L ||| (int64 length <<< 16))
 
 let heapRecordTag = int Js.QuoteLang.TypedPtr.Offsets.HeapRecordTag
-let heapBytesTag = int Js.QuoteLang.TypedPtr.Offsets.HeapBytesTag
 let heapRecordDataOffset = int Js.QuoteLang.TypedPtr.Offsets.HeapRecordData
-
-let private heapRecordAllocSize (fieldCount: int) =
-    align8 (heapRecordDataOffset + fieldCount * 4)
-
-let private heapBytesAllocSize (byteCount: int) =
-    align8 (heapRecordDataOffset + byteCount)
+/// The storage primitives (Js.QuoteLang.TypedPtr.Offsets): the length (capacity) at +4, the elements at +8.
+let heapSlotsTag = int Js.QuoteLang.TypedPtr.Offsets.SlotsBlockTag
+let heapBytesTag = int Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+let heapBlockLengthOffset = int Js.QuoteLang.TypedPtr.Offsets.BlockLength
+let heapBlockDataOffset = int Js.QuoteLang.TypedPtr.Offsets.BlockData
 
 let private heapRecordHeader (fieldCount: int) =
     let gcSlotCount = fieldCount + 1
     if gcSlotCount >= smallArrayLengthSentinel then
         failwithf "heap record has too many fields for compact header: %d" fieldCount
     int64 (heapRecordTag ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16))
-
-let private heapBytesHeader (byteCount: int) =
-    if byteCount >= smallArrayLengthSentinel then
-        failwithf "byte record has too many elements for compact header: %d" byteCount
-    int64 (heapBytesTag ||| (0x42 <<< 8) ||| (byteCount <<< 16))
 
 let private heapRecordAllRootMask = 0xFFFFFFFFL
 
@@ -596,17 +589,49 @@ let private heapRecordRootMask (record: HeapRecord) (fieldCount: int) =
     | None when fieldCount >= 32 -> heapRecordAllRootMask
     | None -> (1L <<< fieldCount) - 1L
 
+/// The constant-size allocation of a heap record of `operandCount` operands: its size in bytes,
+/// header word, the word at +4 (a record's root mask, a block's length) and the width of an
+/// element (4 for slots). A block's elements start at the same offset as a record's fields.
+let private heapRecordLayout (record: HeapRecord) (operandCount: int) =
+    match record.Kind with
+    | BuiltinMetadata.RecordSlots ->
+        align8 (heapRecordDataOffset + operandCount * 4),
+        heapRecordHeader operandCount,
+        heapRecordRootMask record operandCount,
+        4
+    | BuiltinMetadata.SlotsBlock ->
+        align8 (heapBlockDataOffset + operandCount * 4),
+        Js.QuoteLang.TypedPtr.Offsets.SlotsBlockHeader,
+        int64 operandCount,
+        4
+    | BuiltinMetadata.BytesBlock width ->
+        if width <> 1 && width <> 4 then
+            failwithf "constant bytes block of element width %d: only 1 and 4 are stored inline" width
+        align8 (heapBlockDataOffset + operandCount * width),
+        Js.QuoteLang.TypedPtr.Offsets.bytesBlockHeader (int64 width),
+        int64 operandCount,
+        width
+
 /// Which constructor operands of a heap record are JS values / references: the
 /// fields the collector traces (the constructor's root mask). The others are raw
 /// slots - an int, a char, half a float - and an operand stored there is not a JS
 /// value: it must not become a GC root because of the store. `raise (ParseFailure(i,
 /// "five"))` made the loop counter `i` a root of the whole function, and the first
 /// collection that found i = 56 "forwarded" it (heap offset 56 is an object).
+/// A slots block traces every slot, a bytes block none.
 let private heapRecordOperandRoots (record: HeapRecord) (operandCount: int) : bool array =
-    if record.Kind = BuiltinMetadata.RecordBytes then Array.create operandCount false
-    else
+    match record.Kind with
+    | BuiltinMetadata.BytesBlock _ -> Array.create operandCount false
+    | BuiltinMetadata.SlotsBlock -> Array.create operandCount true
+    | BuiltinMetadata.RecordSlots ->
         let mask = heapRecordRootMask record operandCount
         Array.init operandCount (fun i -> mask = heapRecordAllRootMask || i >= 32 || ((mask >>> i) &&& 1L) <> 0L)
+
+/// A constant heap record larger than this is checked against the real end of the nursery
+/// after the collection its allocation check runs: past the nursery reserve, the record
+/// might not fit even in an empty nursery (the small heap's is 256 KB). It then ends the
+/// process (FATAL) rather than being written past the nursery.
+let private heapRecordRecheckBytes = 4096
 
 let private directCompareBranchEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_COMPARE_BRANCH") with
@@ -1311,6 +1336,63 @@ let private unlinkCatchRootFrame : S list =
       storeContextField Context.GcRootSpillCount Reg.RDX
       Instr(X64.addImmBest Reg.RSP (catchRootFrameBytes + 8)) ]
 
+/// The stores that fill a heap record allocated at RDX (after the allocation check): header,
+/// the word at +4, then the operands.
+let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom list) : S list =
+    let _, header, word4, width = heapRecordLayout record elems.Length
+    seqList [
+        Instr(X64.movRegReg Reg.RDX allocPtrReg)
+        storeImm32ToMemOffsetBest Reg.RDX 0 (int32 header)
+        storeImm32ToMemOffsetBest Reg.RDX 4 (int32 word4)
+    ]
+    :: (elems |> List.mapi (fun i elem ->
+        if width = 1 then
+            seqList [
+                loadAtomTo ctx elem Reg.RCX
+                Instr(andImmBest Reg.RCX 0xFF)
+                Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                Instr(X64.addImmBest Reg.RAX (heapRecordDataOffset + i))
+                Instr(movMemReg8 Reg.RAX Reg.RCX)
+            ]
+        else
+            seqList [
+                loadAtomTo ctx elem Reg.RCX
+                Instr(movMemDisp32Reg32 Reg.RDX (heapRecordDataOffset + i * 4) Reg.RCX)
+            ]))
+
+/// After the collection of an inline allocation of constant size: a block larger than
+/// heapRecordRecheckBytes is checked against the real end of the nursery (the limit checked
+/// before is lower: the reserve, or the stress limit), RCX and RDX clobbered.
+let private allocationRecheckNeeded (allocationBytes: int) =
+    allocationBytes > heapRecordRecheckBytes && heapExhaustedAddr <> 0L
+
+let private allocationRecheckAfterCollection (allocationBytes: int) (lblOk: string) (lblFull: string) : S =
+    if allocationRecheckNeeded allocationBytes then
+        seqList [
+            Instr(X64.movRegReg Reg.RCX allocPtrReg)
+            Instr(X64.addImmBest Reg.RCX allocationBytes)
+            loadContextField Reg.RDX Context.YoungFromBase
+            Instr(subRegReg Reg.RCX Reg.RDX)
+            loadContextField Reg.RDX Context.YoungSize
+            Br(Cond.CLess(Reg.RCX, Reg.RDX), lblOk, lblFull)
+        ]
+    else
+        Goto lblOk
+
+/// An inline allocation of constant size that does not fit even an empty nursery: the process
+/// ends with the heap-exhausted message (nothing has been written).
+let private allocationDoesNotFitNursery (lblOk: string) : S =
+    if heapExhaustedAddr <> 0L then
+        seqList [
+            Instr(andImmBest Reg.RSP -16)
+            pushImm64Best 2L
+            pushImm64Best 2L
+            CallAddr heapExhaustedAddr
+            Goto lblOk
+        ]
+    else
+        Goto lblOk
+
 let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg list) (allocationBytes: int) : S =
     if gcTrampolineAddr = 0L then
         Nil
@@ -1319,6 +1401,7 @@ let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg
         let lblGcCheck = freshGuardLabel "gc_alloc_c"
         let lblGcTrig = freshGuardLabel "gc_alloc_trig"
         let lblGcOk = freshGuardLabel "gc_alloc_ok"
+        let lblGcFull = freshGuardLabel "gc_alloc_full"
         let stackMap = consumeAllocSafepointStackMap ctx "jit-inline-alloc"
         let rootFrameBytes = gcBitmapFrameBytes stackMap
         let saves =
@@ -1329,8 +1412,8 @@ let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg
             Instr(X64.addImmBest Reg.RCX allocationBytes)
             loadContextField Reg.RDX Context.AllocEnd
             LabelBlock [
-                (lblGcCheck, Br(Cond.CLess(Reg.RCX, Reg.RDX), lblGcOk, lblGcTrig))
-                (lblGcTrig, seqList [
+                yield (lblGcCheck, Br(Cond.CLess(Reg.RCX, Reg.RDX), lblGcOk, lblGcTrig))
+                yield (lblGcTrig, seqList [
                     yield Context.syncAllocPtr
                     yield! saves
                     yield storeRootHomes stackMap
@@ -1346,9 +1429,11 @@ let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg
                     yield Instr(X64.pop Reg.RBX)
                     yield reloadRootHomes stackMap
                     yield Context.reloadAllocPtr
-                    yield Goto lblGcOk
+                    yield allocationRecheckAfterCollection allocationBytes lblGcOk lblGcFull
                 ])
-                (lblGcOk, Nil)
+                if allocationRecheckNeeded allocationBytes then
+                    yield (lblGcFull, allocationDoesNotFitNursery lblGcOk)
+                yield (lblGcOk, Nil)
             ]
         ]
 
@@ -8290,52 +8375,18 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | LetHeapRecord(vr, record, elems, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
-            if record.Kind = BuiltinMetadata.RecordBytes then
-                let allocationBytes = heapBytesAllocSize elems.Length
-                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-                acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
-                acc.Add(seqList [
-                    Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (heapBytesHeader elems.Length))
-                    storeImm32ToMemOffsetBest Reg.RDX 4 0
-                ])
-                for i = 0 to elems.Length - 1 do
-                    acc.Add(seqList [
-                        loadAtomTo ctx elems.[i] Reg.RCX
-                        Instr(andImmBest Reg.RCX 0xFF)
-                        Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                        Instr(X64.addImmBest Reg.RAX (heapRecordDataOffset + i))
-                        Instr(movMemReg8 Reg.RAX Reg.RCX)
-                    ])
-                acc.Add(seqList [
-                    Instr(X64.addImmBest allocPtrReg allocationBytes)
-                    Context.syncAllocPtr
-                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                    Instr(subRegReg Reg.RAX heapBaseReg)
-                    storeTo ctx loc
-                ])
-            else
-                let allocationBytes = heapRecordAllocSize elems.Length
-                let rootMask = heapRecordRootMask record elems.Length
-                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-                acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
-                acc.Add(seqList [
-                    Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (heapRecordHeader elems.Length))
-                    storeImm32ToMemOffsetBest Reg.RDX 4 (int32 rootMask)
-                ])
-                for i = 0 to elems.Length - 1 do
-                    acc.Add(seqList [
-                        loadAtomTo ctx elems.[i] Reg.RCX
-                        Instr(movMemDisp32Reg32 Reg.RDX (heapRecordDataOffset + i * 4) Reg.RCX)
-                    ])
-                acc.Add(seqList [
-                    Instr(X64.addImmBest allocPtrReg allocationBytes)
-                    Context.syncAllocPtr
-                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                    Instr(subRegReg Reg.RAX heapBaseReg)
-                    storeTo ctx loc
-                ])
+            let allocationBytes, _, _, _ = heapRecordLayout record elems.Length
+            let callerSaved = callerSavedRegsForAllocation ctx vr elems body
+            acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
+            for code in heapRecordInitCode ctx record elems do
+                acc.Add code
+            acc.Add(seqList [
+                Instr(X64.addImmBest allocPtrReg allocationBytes)
+                Context.syncAllocPtr
+                Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                Instr(subRegReg Reg.RAX heapBaseReg)
+                storeTo ctx loc
+            ])
             ctx.RootKinds.[vr] <- true
             setKnownAllocPtr ctx vr false
             setKnownFreshHeapRef ctx vr true
@@ -9947,7 +9998,24 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
             jitEmit cfg lblGcTrig (CRaw (X64.pop r))
         jitFlattenS cfg lblGcTrig (reloadRootHomes stackMap) |> ignore
         jitFlattenS cfg lblGcTrig (Context.reloadAllocPtr) |> ignore
-        jitTerm cfg lblGcTrig (CJmp lblGcOk)
+        if allocationRecheckNeeded allocationBytes then
+            // As allocationRecheckAfterCollection / allocationDoesNotFitNursery.
+            let lblGcFull = jitNewBlock cfg
+            let mutable trig = lblGcTrig
+            trig <- jitFlattenS cfg trig (Instr(X64.movRegReg Reg.RCX allocPtrReg))
+            trig <- jitFlattenS cfg trig (Instr(X64.addImmBest Reg.RCX allocationBytes))
+            trig <- jitFlattenS cfg trig (loadContextField Reg.RDX Context.YoungFromBase)
+            trig <- jitFlattenS cfg trig (Instr(subRegReg Reg.RCX Reg.RDX))
+            trig <- jitFlattenS cfg trig (loadContextField Reg.RDX Context.YoungSize)
+            jitTerm cfg trig (CJcc(Cond.CLess(Reg.RCX, Reg.RDX), lblGcOk, lblGcFull))
+            let mutable full = lblGcFull
+            full <- jitFlattenS cfg full (Instr(andImmBest Reg.RSP -16))
+            full <- jitFlattenS cfg full (pushImm64Best 2L)
+            full <- jitFlattenS cfg full (pushImm64Best 2L)
+            full <- jitFlattenS cfg full (CallAddr heapExhaustedAddr)
+            jitTerm cfg full (CJmp lblGcOk)
+        else
+            jitTerm cfg lblGcTrig (CJmp lblGcOk)
         lblGcOk
 
 let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test thenBlock elseBlock =
@@ -10414,52 +10482,18 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetHeapRecord(vr, record, elems, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
-            if record.Kind = BuiltinMetadata.RecordBytes then
-                let allocationBytes = heapBytesAllocSize elems.Length
-                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-                block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
-                block <- jitFlattenS cfg block (seqList [
-                    Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (heapBytesHeader elems.Length))
-                    storeImm32ToMemOffsetBest Reg.RDX 4 0
-                ])
-                for i = 0 to elems.Length - 1 do
-                    block <- jitFlattenS cfg block (seqList [
-                        loadAtomTo ctx elems.[i] Reg.RCX
-                        Instr(andImmBest Reg.RCX 0xFF)
-                        Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                        Instr(X64.addImmBest Reg.RAX (heapRecordDataOffset + i))
-                        Instr(movMemReg8 Reg.RAX Reg.RCX)
-                    ])
-                block <- jitFlattenS cfg block (seqList [
-                    Instr(X64.addImmBest allocPtrReg allocationBytes)
-                    Context.syncAllocPtr
-                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                    Instr(subRegReg Reg.RAX heapBaseReg)
-                    storeTo ctx loc
-                ])
-            else
-                let allocationBytes = heapRecordAllocSize elems.Length
-                let rootMask = heapRecordRootMask record elems.Length
-                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-                block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
-                block <- jitFlattenS cfg block (seqList [
-                    Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (heapRecordHeader elems.Length))
-                    storeImm32ToMemOffsetBest Reg.RDX 4 (int32 rootMask)
-                ])
-                for i = 0 to elems.Length - 1 do
-                    block <- jitFlattenS cfg block (seqList [
-                        loadAtomTo ctx elems.[i] Reg.RCX
-                        Instr(movMemDisp32Reg32 Reg.RDX (heapRecordDataOffset + i * 4) Reg.RCX)
-                    ])
-                block <- jitFlattenS cfg block (seqList [
-                    Instr(X64.addImmBest allocPtrReg allocationBytes)
-                    Context.syncAllocPtr
-                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                    Instr(subRegReg Reg.RAX heapBaseReg)
-                    storeTo ctx loc
-                ])
+            let allocationBytes, _, _, _ = heapRecordLayout record elems.Length
+            let callerSaved = callerSavedRegsForAllocation ctx vr elems body
+            block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
+            for code in heapRecordInitCode ctx record elems do
+                block <- jitFlattenS cfg block code
+            block <- jitFlattenS cfg block (seqList [
+                Instr(X64.addImmBest allocPtrReg allocationBytes)
+                Context.syncAllocPtr
+                Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                Instr(subRegReg Reg.RAX heapBaseReg)
+                storeTo ctx loc
+            ])
             ctx.RootKinds.[vr] <- true
             setKnownAllocPtr ctx vr false
             setKnownFreshHeapRef ctx vr true

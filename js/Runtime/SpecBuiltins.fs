@@ -92,7 +92,9 @@ module HeapTagI64 =
     let RegExp = 6L
     let Forwarded = 7L
     let FSharpAggregate = 10L
-    let FSharpByteArray = 11L
+    // Backend storage primitives (Js.QuoteLang.TypedPtr.Offsets): a slots block and a bytes block.
+    let SlotsBlock = 12L
+    let BytesBlock = 13L
 
 // ============================================================================
 // IEEE 754 Float64 Bit Manipulation

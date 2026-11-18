@@ -76,68 +76,28 @@ let private defineAll () =
         fsharp_gc_count
     @>
 
-    // Allocate a compact F# array as an F# aggregate: [packed][root-mask][items...].
-    // Length is Smi-encoded to match arr_alloc's ABI. Root arrays use the
-    // all-root bitmap sentinel so arrays longer than 32 fields remain precise
-    // enough for refs; raw arrays use a zero bitmap.
+    // F# arrays are the backend's storage blocks (docs/HEAP-LAYOUTS.md, TypedPtr.Offsets): an
+    // array of references a slots block, an array of raw 32-bit scalars a bytes block of 4-byte
+    // elements, a byte[] a bytes block of bytes - each with its 32-bit length at +4 and the
+    // elements at +8. The length comes Smi-encoded (arr_alloc's ABI). The checked allocators
+    // collect, zero-fill, use old space for a block the nursery cannot take and throw the
+    // RangeError for a negative length.
     define "fsharp_array_alloc_root" <@ fun (len: int32) ->
-        let rawLen = int64 (decodeSmi len)
-        let slotCount = rawLen + 1L
-        if rawLen < 0L || slotCount >= 0xFFFFL then
-            0
-        else
-            let a = allocPtr()
-            let header = int32 (10L ||| (0x42L <<< 8) ||| (slotCount <<< 16))
-            store32i a header |> ignore
-            store32i (a + 4L) -1 |> ignore
-            let mutable i = 0L
-            while i < rawLen do
-                store32i (a + 8L + i * 4L) 0 |> ignore
-                i <- i + 1L
-            let total = 8L + rawLen * 4L
-            let aligned = (total + 7L) &&& ~~~7L
-            allocPtrSet (a + aligned) |> ignore
-            int32 (a - heapBase())
+        heap_slots_alloc (int64 (decodeSmi len))
     @>
 
     define "fsharp_array_alloc_raw" <@ fun (len: int32) ->
-        let rawLen = int64 (decodeSmi len)
-        let slotCount = rawLen + 1L
-        if rawLen < 0L || slotCount >= 0xFFFFL then
-            0
-        else
-            let a = allocPtr()
-            let header = int32 (10L ||| (0x42L <<< 8) ||| (slotCount <<< 16))
-            store32i a header |> ignore
-            store32i (a + 4L) 0 |> ignore
-            let mutable i = 0L
-            while i < rawLen do
-                store32i (a + 8L + i * 4L) 0 |> ignore
-                i <- i + 1L
-            let total = 8L + rawLen * 4L
-            let aligned = (total + 7L) &&& ~~~7L
-            allocPtrSet (a + aligned) |> ignore
-            int32 (a - heapBase())
+        heap_bytes_alloc (int64 (decodeSmi len)) 4L
     @>
 
     define "fsharp_byte_array_alloc" <@ fun (len: int32) ->
-        let rawLen = int64 (decodeSmi len)
-        if rawLen < 0L || rawLen >= 0xFFFFL then
-            0
-        else
-            let a = allocPtr()
-            let header = int32 (11L ||| (0x42L <<< 8) ||| (rawLen <<< 16))
-            store32i a header |> ignore
-            store32i (a + 4L) 0 |> ignore
-            let total = 8L + rawLen
-            let aligned = (total + 7L) &&& ~~~7L
-            let mutable i = 0L
-            while i < aligned - 8L do
-                store8i (a + 8L + i) 0L |> ignore
-                i <- i + 1L
-            allocPtrSet (a + aligned) |> ignore
-            int32 (a - heapBase())
+        heap_bytes_alloc (int64 (decodeSmi len)) 1L
     @>
+
+    let slotsBlockTag = Js.QuoteLang.TypedPtr.Offsets.SlotsBlockTag
+    let bytesBlockTag = Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+    let blockLengthOff = Js.QuoteLang.TypedPtr.Offsets.BlockLength
+    let blockDataOff = Js.QuoteLang.TypedPtr.Offsets.BlockData
 
     define "fsharp_array_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
         if arr <> 0 then
@@ -145,11 +105,11 @@ let private defineAll () =
             while load8i a = 7L do
                 a <- toAbsolute (load32i (a + 4L))
             let tag = load8i a
-            if tag = 10L && (idx &&& 7) = 1 then
+            if (tag = slotsBlockTag || tag = bytesBlockTag) && (idx &&& 7) = 1 then
                 let i = int64 (decodeSmi idx)
-                let slotCount = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L
-                if i >= 0L && i < slotCount then
-                    store32i (a + 8L + i * 4L) value |> ignore
+                let length = (int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL
+                if i >= 0L && i < length then
+                    store32i (a + blockDataOff + i * 4L) value |> ignore
         0
     @>
 
@@ -222,13 +182,13 @@ let private defineAll () =
                 Str.finish result
     @>
 
-    // String(char[]): one string from the code units of a compact F# array
-    // ([header: slot count << 16][mask][one raw 32-bit slot per element]).
+    // String(char[]): one string from the code units of an F# char[] (a bytes block of
+    // 4-byte elements: [header][length:32][one raw 32-bit element per char]).
     // The lowering used to make one str_fromCharCode and one str_concat call per
     // character. Str.create can collect, so the array's address is taken again
     // after it; nothing allocates between that and the last read.
     define "fsharp_string_from_char_array" <@ fun (arr: Val) ->
-        let len = ((int64 (load32i (toAbsolute arr)) >>> 16) &&& 0xFFFFL) - 1L
+        let len = (int64 (load32i (toAbsolute arr + blockLengthOff))) &&& 0xFFFFFFFFL
         if len <= 0L then
             Str.literal ""
         else
@@ -236,7 +196,7 @@ let private defineAll () =
             let src = toAbsolute arr
             let mutable i = 0L
             while i < len do
-                Str.set result i (int64 (load32i (src + 8L + i * 4L)) &&& 0xFFFFL)
+                Str.set result i (int64 (load32i (src + blockDataOff + i * 4L)) &&& 0xFFFFL)
                 i <- i + 1L
             Str.finish result
     @>
@@ -1165,10 +1125,10 @@ let private defineAll () =
             let dataLength = fsharp_ucd_data_length 0L
             if target <> 0 then
                 let targetBase = toAbsolute target
-                let targetLength = ((int64 (load32i targetBase) >>> 16) &&& 0xFFFFL)
+                let targetLength = (int64 (load32i (targetBase + blockLengthOff))) &&& 0xFFFFFFFFL
                 let mutable i = 0L
                 while i < count && sourceOff + i < dataLength && targetOff + i < targetLength do
-                    store8i (targetBase + 8L + targetOff + i) (load8i (ucdBase + sourceOff + i)) |> ignore
+                    store8i (targetBase + blockDataOff + targetOff + i) (load8i (ucdBase + sourceOff + i)) |> ignore
                     i <- i + 1L
                 i
             else
@@ -1449,26 +1409,19 @@ let private defineAll () =
                 i <- i + 1L
             found
 
+        // An int[] of code points: a bytes block of 4-byte elements, like any F# array of raw
+        // 32-bit scalars. (ucdBase is the pinned table outside the JS heap: it does not move.)
         let fsharp_ucd_empty_int_array (_dummy: int64) =
-            let a = allocPtr()
-            store32i a (int32 (10L ||| (0x42L <<< 8) ||| (1L <<< 16))) |> ignore
-            store32i (a + 4L) 0 |> ignore
-            allocPtrSet (a + 8L) |> ignore
-            int32 (a - heapBase())
+            heap_bytes_alloc 0L 4L
 
         let fsharp_ucd_alloc_decomposition_array (ucdBase: int64) (poolOff: int64) (pOff: int64) (pLen: int64) =
-            let a = allocPtr()
-            let header = int32 (10L ||| (0x42L <<< 8) ||| ((pLen + 1L) <<< 16))
-            store32i a header |> ignore
-            store32i (a + 4L) 0 |> ignore
+            let result = heap_bytes_alloc pLen 4L
+            let a = toAbsolute result
             let mutable i = 0L
             while i < pLen do
-                store32i (a + 8L + i * 4L) (load32i (ucdBase + poolOff + (pOff + i) * 4L)) |> ignore
+                store32i (a + blockDataOff + i * 4L) (load32i (ucdBase + poolOff + (pOff + i) * 4L)) |> ignore
                 i <- i + 1L
-            let total = 8L + pLen * 4L
-            let aligned = (total + 7L) &&& ~~~7L
-            allocPtrSet (a + aligned) |> ignore
-            int32 (a - heapBase())
+            result
 
         let fsharp_ucd_lookup_decomposition (tagValue: int64) (codePoint: int64) =
             let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
@@ -1867,11 +1820,11 @@ let private defineAll () =
                 while load8i a = 7L do
                     arr <- JsForwarding.forwarded (JsForwarding.header a)
                     a <- toAbsolute arr
-                let count = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L
+                let count = (int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL
                 let mutable k = 0L
                 let mutable found = 0L
                 while found = 0L && k < count do
-                    let mutable e = load32i (a + 8L + k * 4L)
+                    let mutable e = load32i (a + blockDataOff + k * 4L)
                     if (e &&& 7) = 0 && e <> 0 then
                         let mutable ea = toAbsolute e
                         while load8i ea = 7L do
@@ -1983,7 +1936,7 @@ let private defineAll () =
                     while load8i a = 7L do
                         arr <- JsForwarding.forwarded (JsForwarding.header a)
                         a <- toAbsolute arr
-                    if ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L <= 0L then mode <- 3L
+                    if ((int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL) <= 0L then mode <- 3L
             elif mode = 2L then
                 if seps = 0 then mode <- 3L
                 elif Str.length (Str.open_ seps) = 0L then mode <- 3L
@@ -2183,6 +2136,8 @@ let private defineAll () =
     @>
 
 let private registerAliases () =
+    // The store of a raw scalar into an array of raw elements (the facts differ, not the code).
+    registerAlias "fsharp_array_set_raw" "fsharp_array_set"
     registerAlias "fsharp_string_substring" "method_str_substring"
     registerAlias "fsharp_string_index_of" "method_str_indexOf"
     registerAlias "fsharp_string_contains" "method_str_includes"

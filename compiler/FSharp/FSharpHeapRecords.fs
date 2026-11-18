@@ -8,9 +8,11 @@ open Js.IR.BuiltinMetadata
 let private hasPrefix (prefix: string) (value: string) =
     value.StartsWith(prefix, StringComparison.Ordinal)
 
+let private isArrayLiteralConstructorName (name: string) =
+    name = "fsharp_array_new" || hasPrefix "fsharp_array_new:" name
+
 let private isPackedAggregateConstructorName (name: string) =
-    name = "fsharp_array_new"
-    || hasPrefix "fsharp_array_new:" name
+    isArrayLiteralConstructorName name
     || name = "fsharp_tuple_new"
     || hasPrefix "fsharp_tuple_new:" name
     || name = "fsharp_list_cons"
@@ -18,10 +20,19 @@ let private isPackedAggregateConstructorName (name: string) =
     || hasPrefix "fsharp_record_new:" name
     || hasPrefix "fsharp_union_new:" name
 
-/// The recognizer the pack installs.
+/// The recognizer the pack installs. An F# array is a storage block (docs/HEAP-LAYOUTS.md): an
+/// array of references a slots block, an array of raw 32-bit scalars (root mask 0) a bytes block
+/// of 4-byte elements, a byte[] a bytes block of bytes. Records, tuples, cons cells and union
+/// cases are records.
 let recognize (name: string) : PackHeapRecord option =
-    if isPackedAggregateConstructorName name then Some { Domain = FSharpSemantics; Kind = RecordSlots }
-    elif name = "fsharp_byte_array_new" then Some { Domain = FSharpSemantics; Kind = RecordBytes }
+    if isArrayLiteralConstructorName name then
+        let kind =
+            match Js.IR.LowIR.rootMaskOfConstructorName name with
+            | Some 0L -> BytesBlock 4
+            | _ -> SlotsBlock
+        Some { Domain = FSharpSemantics; Kind = kind }
+    elif isPackedAggregateConstructorName name then Some { Domain = FSharpSemantics; Kind = RecordSlots }
+    elif name = "fsharp_byte_array_new" then Some { Domain = FSharpSemantics; Kind = BytesBlock 1 }
     else None
 
 /// Aggregate allocations the linear passes follow: the records, and the resizable array.

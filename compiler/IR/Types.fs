@@ -118,8 +118,11 @@ module HeapTag =
     let Forwarded = 7L
     [<Literal>]
     let FSharpAggregate = 10L
+    // Backend storage primitives (Js.QuoteLang.TypedPtr.Offsets): a slots block and a bytes block.
     [<Literal>]
-    let FSharpByteArray = 11L
+    let SlotsBlock = 12L
+    [<Literal>]
+    let BytesBlock = 13L
 
 /// Builtin = string (open set, just function calls)
 /// For runtime helpers that don't need compiler reasoning

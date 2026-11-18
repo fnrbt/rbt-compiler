@@ -773,7 +773,10 @@ let private fsharpAggregateFieldForwardEnabled () =
 
 /// A record no collector-visible slot depends on can go when nothing reads it.
 let private canRemoveDeadHeapRecord (record: HeapRecord) =
-    record.Kind = BuiltinMetadata.RecordBytes || record.RootMask = Some 0L
+    match record.Kind with
+    | BuiltinMetadata.BytesBlock _ -> true
+    | BuiltinMetadata.SlotsBlock -> false
+    | BuiltinMetadata.RecordSlots -> record.RootMask = Some 0L
 
 let private atomMentionsVReg target = function
     | Lit _ -> false

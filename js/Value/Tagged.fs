@@ -161,8 +161,11 @@ module HeapTag =
     let RegExp = 6uy
     [<Literal>]
     let FSharpAggregate = 10uy
+    // Backend storage primitives (Js.QuoteLang.TypedPtr.Offsets): a slots block and a bytes block.
     [<Literal>]
-    let FSharpByteArray = 11uy
+    let SlotsBlock = 12uy
+    [<Literal>]
+    let BytesBlock = 13uy
 
 // ============================================================================
 // Heap Object Header (64-bit, read in one load)
