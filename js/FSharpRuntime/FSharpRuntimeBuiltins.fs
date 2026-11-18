@@ -254,6 +254,175 @@ let private defineAll () =
             Str.finish newStr
     @>
 
+    // System.Net.WebUtility.HtmlDecode as .NET does it. A '&' up to the next ';' (no '&' between)
+    // is a reference: "#" digits (decimal: uint.TryParse with NumberStyles.Integer, so white space
+    // around and a sign; "#x" / "#X" hexadecimal: digits only; both allow trailing '\0's) giving a
+    // code point below U+D800 or in U+E000..U+10FFFF, or a name of .NET's table (HTML 4's 253
+    // entities, looked up by .NET's key: up to 8 characters below U+0100, 8 bits each). A failed
+    // number leaves the '&' and goes on after it; an unknown name stays as it is. The text never
+    // grows, and is unchanged exactly when its length is: one pass counts, the second writes.
+    // Str.create can collect, so the source is reopened after it.
+    let htmlEntityLookup : Expr<int64 -> int64> =
+        let entities = [|
+            "AElig", 198; "Aacute", 193; "Acirc", 194; "Agrave", 192; "Alpha", 913; "Aring", 197; "Atilde", 195;
+            "Auml", 196; "Beta", 914; "Ccedil", 199; "Chi", 935; "Dagger", 8225; "Delta", 916; "ETH", 208; "Eacute", 201;
+            "Ecirc", 202; "Egrave", 200; "Epsilon", 917; "Eta", 919; "Euml", 203; "Gamma", 915; "Iacute", 205;
+            "Icirc", 206; "Igrave", 204; "Iota", 921; "Iuml", 207; "Kappa", 922; "Lambda", 923; "Mu", 924; "Ntilde", 209;
+            "Nu", 925; "OElig", 338; "Oacute", 211; "Ocirc", 212; "Ograve", 210; "Omega", 937; "Omicron", 927;
+            "Oslash", 216; "Otilde", 213; "Ouml", 214; "Phi", 934; "Pi", 928; "Prime", 8243; "Psi", 936; "Rho", 929;
+            "Scaron", 352; "Sigma", 931; "THORN", 222; "Tau", 932; "Theta", 920; "Uacute", 218; "Ucirc", 219;
+            "Ugrave", 217; "Upsilon", 933; "Uuml", 220; "Xi", 926; "Yacute", 221; "Yuml", 376; "Zeta", 918; "aacute", 225;
+            "acirc", 226; "acute", 180; "aelig", 230; "agrave", 224; "alefsym", 8501; "alpha", 945; "amp", 38;
+            "and", 8743; "ang", 8736; "apos", 39; "aring", 229; "asymp", 8776; "atilde", 227; "auml", 228; "bdquo", 8222;
+            "beta", 946; "brvbar", 166; "bull", 8226; "cap", 8745; "ccedil", 231; "cedil", 184; "cent", 162; "chi", 967;
+            "circ", 710; "clubs", 9827; "cong", 8773; "copy", 169; "crarr", 8629; "cup", 8746; "curren", 164;
+            "dArr", 8659; "dagger", 8224; "darr", 8595; "deg", 176; "delta", 948; "diams", 9830; "divide", 247;
+            "eacute", 233; "ecirc", 234; "egrave", 232; "empty", 8709; "emsp", 8195; "ensp", 8194; "epsilon", 949;
+            "equiv", 8801; "eta", 951; "eth", 240; "euml", 235; "euro", 8364; "exist", 8707; "fnof", 402; "forall", 8704;
+            "frac12", 189; "frac14", 188; "frac34", 190; "frasl", 8260; "gamma", 947; "ge", 8805; "gt", 62; "hArr", 8660;
+            "harr", 8596; "hearts", 9829; "hellip", 8230; "iacute", 237; "icirc", 238; "iexcl", 161; "igrave", 236;
+            "image", 8465; "infin", 8734; "int", 8747; "iota", 953; "iquest", 191; "isin", 8712; "iuml", 239;
+            "kappa", 954; "lArr", 8656; "lambda", 955; "lang", 9001; "laquo", 171; "larr", 8592; "lceil", 8968;
+            "ldquo", 8220; "le", 8804; "lfloor", 8970; "lowast", 8727; "loz", 9674; "lrm", 8206; "lsaquo", 8249;
+            "lsquo", 8216; "lt", 60; "macr", 175; "mdash", 8212; "micro", 181; "middot", 183; "minus", 8722; "mu", 956;
+            "nabla", 8711; "nbsp", 160; "ndash", 8211; "ne", 8800; "ni", 8715; "not", 172; "notin", 8713; "nsub", 8836;
+            "ntilde", 241; "nu", 957; "oacute", 243; "ocirc", 244; "oelig", 339; "ograve", 242; "oline", 8254;
+            "omega", 969; "omicron", 959; "oplus", 8853; "or", 8744; "ordf", 170; "ordm", 186; "oslash", 248;
+            "otilde", 245; "otimes", 8855; "ouml", 246; "para", 182; "part", 8706; "permil", 8240; "perp", 8869;
+            "phi", 966; "pi", 960; "piv", 982; "plusmn", 177; "pound", 163; "prime", 8242; "prod", 8719; "prop", 8733;
+            "psi", 968; "quot", 34; "rArr", 8658; "radic", 8730; "rang", 9002; "raquo", 187; "rarr", 8594; "rceil", 8969;
+            "rdquo", 8221; "real", 8476; "reg", 174; "rfloor", 8971; "rho", 961; "rlm", 8207; "rsaquo", 8250;
+            "rsquo", 8217; "sbquo", 8218; "scaron", 353; "sdot", 8901; "sect", 167; "shy", 173; "sigma", 963;
+            "sigmaf", 962; "sim", 8764; "spades", 9824; "sub", 8834; "sube", 8838; "sum", 8721; "sup", 8835; "sup1", 185;
+            "sup2", 178; "sup3", 179; "supe", 8839; "szlig", 223; "tau", 964; "there4", 8756; "theta", 952;
+            "thetasym", 977; "thinsp", 8201; "thorn", 254; "tilde", 732; "times", 215; "trade", 8482; "uArr", 8657;
+            "uacute", 250; "uarr", 8593; "ucirc", 251; "ugrave", 249; "uml", 168; "upsih", 978; "upsilon", 965;
+            "uuml", 252; "weierp", 8472; "xi", 958; "yacute", 253; "yen", 165; "yuml", 255; "zeta", 950; "zwj", 8205;
+            "zwnj", 8204;
+        |]
+        let keyOf (name: string) = name |> Seq.fold (fun key c -> (key <<< 8) ||| int64 c) 0L
+        let sorted = entities |> Array.map (fun (name, code) -> keyOf name, int64 code) |> Array.sortBy fst
+        let key = Var("key", typeof<int64>)
+        // A binary decision tree over the sorted keys: the code unit, or 0 for no entity.
+        let rec tree lo hi =
+            if hi - lo = 1 then
+                let k, code = sorted.[lo]
+                Expr.IfThenElse(<@@ (%%(Expr.Var key): int64) = k @@>, Expr.Value code, Expr.Value 0L)
+            else
+                let mid = (lo + hi) / 2
+                let k = fst sorted.[mid]
+                Expr.IfThenElse(<@@ (%%(Expr.Var key): int64) < k @@>, tree lo mid, tree mid hi)
+        Expr.Cast<int64 -> int64>(Expr.Lambda(key, tree 0 sorted.Length))
+
+    define "fsharp_html_decode" <@ fun (text: Val) ->
+        let lookup = %htmlEntityLookup
+        let decode (src: Val) (dst: int64) (write: int64) =
+            let s = Str.open_ src
+            let len = Str.length s
+            let mutable i = 0L
+            let mutable out = 0L
+            while i < len do
+                let ch = Str.get s i
+                let mutable consumed = 0L
+                if ch = 38L then
+                    let mutable j = i + 1L
+                    while j < len && Str.get s j <> 59L && Str.get s j <> 38L do
+                        j <- j + 1L
+                    if j < len && Str.get s j = 59L then
+                        if j - i > 1L && Str.get s (i + 1L) = 35L then
+                            let mutable value = 0L
+                            let mutable ok = 1L
+                            let mutable digits = 0L
+                            let second = Str.get s (i + 2L)
+                            let mutable p = i + 2L
+                            if second = 120L || second = 88L then
+                                p <- i + 3L
+                                let mutable go = 1L
+                                while go = 1L && p < j do
+                                    let c = Str.get s p
+                                    let d =
+                                        if c >= 48L && c <= 57L then c - 48L
+                                        elif c >= 97L && c <= 102L then c - 87L
+                                        elif c >= 65L && c <= 70L then c - 55L
+                                        else -1L
+                                    if d < 0L then go <- 0L
+                                    else
+                                        value <- value * 16L + d
+                                        if value > 0xFFFFFFFFL then
+                                            ok <- 0L
+                                            value <- 0x100000000L
+                                        digits <- digits + 1L
+                                        p <- p + 1L
+                            else
+                                while p < j && (Str.get s p = 32L || (Str.get s p >= 9L && Str.get s p <= 13L)) do
+                                    p <- p + 1L
+                                let mutable negative = 0L
+                                if p < j && Str.get s p = 43L then p <- p + 1L
+                                elif p < j && Str.get s p = 45L then
+                                    negative <- 1L
+                                    p <- p + 1L
+                                while p < j && Str.get s p >= 48L && Str.get s p <= 57L do
+                                    value <- value * 10L + (Str.get s p - 48L)
+                                    if value > 0xFFFFFFFFL then
+                                        ok <- 0L
+                                        value <- 0x100000000L
+                                    digits <- digits + 1L
+                                    p <- p + 1L
+                                if negative = 1L && value <> 0L then ok <- 0L
+                                if digits > 0L then
+                                    while p < j && (Str.get s p = 32L || (Str.get s p >= 9L && Str.get s p <= 13L)) do
+                                        p <- p + 1L
+                            if digits = 0L then ok <- 0L
+                            while p < j do
+                                if Str.get s p <> 0L then ok <- 0L
+                                p <- p + 1L
+                            if ok = 1L && (value < 0xD800L || (value > 0xDFFFL && value <= 0x10FFFFL)) then
+                                if value <= 0xFFFFL then
+                                    if write = 1L then Str.set dst out value
+                                    out <- out + 1L
+                                else
+                                    let v = value - 0x10000L
+                                    if write = 1L then
+                                        Str.set dst out (0xD800L + (v >>> 10))
+                                        Str.set dst (out + 1L) (0xDC00L + (v &&& 0x3FFL))
+                                    out <- out + 2L
+                                i <- j + 1L
+                                consumed <- 1L
+                        else
+                            let mutable key = 0L
+                            let mutable ok = if j - i - 1L <= 8L then 1L else 0L
+                            let mutable k = i + 1L
+                            while k < j do
+                                let c = Str.get s k
+                                if c > 0xFFL then ok <- 0L
+                                key <- (key <<< 8) ||| c
+                                k <- k + 1L
+                            let found = if ok = 1L then lookup key else 0L
+                            if found <> 0L then
+                                if write = 1L then Str.set dst out found
+                                out <- out + 1L
+                            else
+                                let mutable m = i
+                                while m <= j do
+                                    if write = 1L then Str.set dst out (Str.get s m)
+                                    out <- out + 1L
+                                    m <- m + 1L
+                            i <- j + 1L
+                            consumed <- 1L
+                if consumed = 0L then
+                    if write = 1L then Str.set dst out ch
+                    out <- out + 1L
+                    i <- i + 1L
+            out
+        let decodedLength = decode text 0L 0L
+        if decodedLength = Str.length (Str.open_ text) then
+            text
+        else
+            let result = Str.create decodedLength
+            decode text result 1L |> ignore
+            Str.finish result
+    @>
+
     // .NET's text for a double (F#'s `string x`, x.ToString(), x.ToString(InvariantCulture)),
     // made from the JavaScript text of the same number (`text`): the digits are the same
     // shortest round-trip ones, but .NET writes -0 as "-0" and uses the exponent form
