@@ -2526,7 +2526,8 @@ do
     Js.IR.LowCodeGen.declareContextRootSlots
         [ Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
           + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L
-          Js.IR.RuntimeContextLayout.EmbedderStateRoot ]
+          Js.IR.RuntimeContextLayout.EmbedderStateRoot
+          Js.IR.RuntimeContextLayout.EmbedderModuleRoot ]
 
 /// `mprotect(addr, len, prot)` issued from JIT code (hand-assembled in
 /// Js.Compile.Compile, registered before the collector is compiled). Only called
@@ -3208,6 +3209,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
 
             gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd
                 (ctxAddr + Js.IR.RuntimeContextLayout.EmbedderStateRoot)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd
+                (ctxAddr + Js.IR.RuntimeContextLayout.EmbedderModuleRoot)
 
             let mutable contextSlotIdx = 0L
             while contextSlotIdx < runtimeContextHeapSlotCount do
