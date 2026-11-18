@@ -22,6 +22,8 @@ let facts : (string * PackBuiltinFacts) list =
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_string_from_char_array" ]
       // .NET's text of a double from its JavaScript text (argument 0) and the number (argument 1).
       group { fsharp with RootArgs = RootArgsAt [ 0; 1 ]; Result = ResultIsRoot } [ "fsharp_float_text_dotnet" ]
+      // A builder's length and one code unit of it, read without joining it (no allocation).
+      group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsNonRoot } [ "fsharp_string_builder_length"; "fsharp_string_builder_char_at" ]
       // The collection count, behind the identity table.
       group { fsharp with Result = ResultIsNonRoot } [ "fsharp_gc_count" ]
       // The fold of an ordinal ignore-case comparison: a string in, a string out.

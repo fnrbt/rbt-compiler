@@ -116,70 +116,148 @@ let private defineAll () =
     // F# StringBuilder lowering stores string chunks and tagged char codes in
     // a private array-backed buffer. Join without allocating a one-char string
     // for every appended char.
+    let builderRootOff = Js.Runtime.Context.ContextOffsets.AccessorSetterValue
     define "fsharp_string_builder_to_string" <@ fun (arr: Val) ->
-        let resolveAbs (value: Val) =
-            let mutable abs = toAbsolute value
-            let mutable heapTag = int64 (JsString.tag (JsString.header abs))
-            while heapTag = 7L do
-                let fwd = JsForwarding.forwarded (JsForwarding.header abs)
-                abs <- toAbsolute fwd
-                heapTag <- int64 (JsString.tag (JsString.header abs))
-            abs
-
-        let writeString (dst: int64) (pos0: int64) (src: int64) =
-            let len = Str.length src
-            Str.copy dst pos0 src 0L len
-            pos0 + len
-
-        let elemStringAbs (elem: Val) =
-            if elem = 2 || elem = 3 then
-                Str.open_ (Str.literal "")
-            elif elem = 4 then
-                Str.open_ (Str.literal "false")
-            elif elem = 5 then
-                Str.open_ (Str.literal "true")
-            elif (elem &&& 7) = 0 && elem <> 0 then
-                let absElem = resolveAbs elem
-                let elemHeapTag = int64 (JsString.tag (JsString.header absElem))
-                if elemHeapTag = 1L then absElem
-                else Str.open_ (Str.literal "")
-            else
-                Str.open_ (Str.literal "")
-
-        let arrAbs0 = resolveAbs arr
-        let arrHeapTag = int64 (JsString.tag (JsString.header arrAbs0))
-        if arrHeapTag <> 4L then
+        // Everything is inline (no local function): a call to one is a safepoint, and an
+        // address live across it is re-derived - for the unfinished result in old space (a
+        // text larger than the nursery) that gave a wrong address and the text was lost.
+        // Nothing between Str.create and Str.finish allocates either: an allocation (a
+        // Str.literal for an empty part) would be placed over an unfinished result in the
+        // nursery. A null part (a null string) is empty, as in .NET; false / true (never
+        // pushed by the lowering) are their text; any other element is empty.
+        let mutable arrAbs = toAbsolute arr
+        while int64 (JsString.tag (JsString.header arrAbs)) = 7L do
+            arrAbs <- toAbsolute (JsForwarding.forwarded (JsForwarding.header arrAbs))
+        if int64 (JsString.tag (JsString.header arrAbs)) <> 4L then
             Str.literal ""
         else
-            let len = Arr.length arrAbs0
+            let len = Arr.length arrAbs
             if len = 0L then
                 Str.literal ""
             else
                 let mutable totalLen = 0L
                 let mutable i = 0L
                 while i < len do
-                    let arrNow = resolveAbs arr
-                    let elem = Arr.get arrNow i
+                    let elem = Arr.get arrAbs i
                     if (elem &&& 7) = 1 then
                         totalLen <- totalLen + 1L
-                    else
-                        let elemText = elemStringAbs elem
-                        totalLen <- totalLen + Str.length elemText
+                    elif elem = 4 then
+                        totalLen <- totalLen + 5L
+                    elif elem = 5 then
+                        totalLen <- totalLen + 4L
+                    elif (elem &&& 7) = 0 && elem <> 0 then
+                        let mutable e = toAbsolute elem
+                        while int64 (JsString.tag (JsString.header e)) = 7L do
+                            e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
+                        if int64 (JsString.tag (JsString.header e)) = 1L then
+                            totalLen <- totalLen + Str.length e
                     i <- i + 1L
+                // Str.create can collect - a full collection when the text does not fit the
+                // nursery, after which the evacuated old space is gone. The parameter was not
+                // updated by it (the read through it hit the released space under
+                // JS_GC_POISON=2), so the array is kept in a traced context slot across the
+                // allocation, as method_arr_push keeps its value.
+                store64i (contextBase() + builderRootOff) (int64 arr) |> ignore
                 let result = Str.create totalLen
+                let arrNow = int32 (load64i (contextBase() + builderRootOff))
+                store64i (contextBase() + builderRootOff) 0L |> ignore
+                let mutable a = toAbsolute arrNow
+                while int64 (JsString.tag (JsString.header a)) = 7L do
+                    a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
                 let mutable pos = 0L
                 let mutable j = 0L
                 while j < len do
-                    let arrNow = resolveAbs arr
-                    let elem = Arr.get arrNow j
+                    let elem = Arr.get a j
                     if (elem &&& 7) = 1 then
                         Str.set result pos (int64 (decodeSmi elem))
                         pos <- pos + 1L
-                    else
-                        let elemText = elemStringAbs elem
-                        pos <- writeString result pos elemText
+                    elif elem = 4 then
+                        Str.set result pos 102L
+                        Str.set result (pos + 1L) 97L
+                        Str.set result (pos + 2L) 108L
+                        Str.set result (pos + 3L) 115L
+                        Str.set result (pos + 4L) 101L
+                        pos <- pos + 5L
+                    elif elem = 5 then
+                        Str.set result pos 116L
+                        Str.set result (pos + 1L) 114L
+                        Str.set result (pos + 2L) 117L
+                        Str.set result (pos + 3L) 101L
+                        pos <- pos + 4L
+                    elif (elem &&& 7) = 0 && elem <> 0 then
+                        let mutable e = toAbsolute elem
+                        while int64 (JsString.tag (JsString.header e)) = 7L do
+                            e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
+                        if int64 (JsString.tag (JsString.header e)) = 1L then
+                            let partLen = Str.length e
+                            Str.copy result pos e 0L partLen
+                            pos <- pos + partLen
                     j <- j + 1L
                 Str.finish result
+    @>
+
+    // `sb.Length` and `sb.[i]` of the builder above without joining it (they used to call
+    // fsharp_string_builder_to_string, a copy of the whole text per call: quadratic for the
+    // `if sb.Length > 0 then sb.Append sep` loops). A walk over the parts that allocates
+    // nothing. The lowering pushes only strings (null for a null string) and tagged char codes;
+    // anything else counts as empty here. `char_at` takes an index inside the text.
+    defineBuiltinsNoGc <@
+        let fsharp_string_builder_length (arr: int64) =
+            let mutable a = toAbsolute (int32 arr)
+            while int64 (JsString.tag (JsString.header a)) = 7L do
+                a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
+            if int64 (JsString.tag (JsString.header a)) <> 4L then 0L
+            else
+                let len = Arr.length a
+                let mutable total = 0L
+                let mutable i = 0L
+                while i < len do
+                    let elem = Arr.get a i
+                    if (elem &&& 7) = 1 then
+                        total <- total + 1L
+                    elif (elem &&& 7) = 0 && elem <> 0 then
+                        let mutable e = toAbsolute elem
+                        while int64 (JsString.tag (JsString.header e)) = 7L do
+                            e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
+                        if int64 (JsString.tag (JsString.header e)) = 1L then
+                            total <- total + Str.length e
+                    i <- i + 1L
+                total
+        fsharp_string_builder_length
+    @>
+
+    defineBuiltinsNoGc <@
+        let fsharp_string_builder_char_at (arr: int64) (index: int64) =
+            let mutable a = toAbsolute (int32 arr)
+            while int64 (JsString.tag (JsString.header a)) = 7L do
+                a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
+            let mutable result = 0L
+            if int64 (JsString.tag (JsString.header a)) = 4L then
+                let len = Arr.length a
+                let mutable rest = index
+                let mutable i = 0L
+                while i < len do
+                    let elem = Arr.get a i
+                    if (elem &&& 7) = 1 then
+                        if rest = 0L then
+                            result <- int64 (decodeSmi elem)
+                            i <- len
+                        else
+                            rest <- rest - 1L
+                    elif (elem &&& 7) = 0 && elem <> 0 then
+                        let mutable e = toAbsolute elem
+                        while int64 (JsString.tag (JsString.header e)) = 7L do
+                            e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
+                        if int64 (JsString.tag (JsString.header e)) = 1L then
+                            let partLen = Str.length e
+                            if rest < partLen then
+                                result <- Str.get e rest
+                                i <- len
+                            else
+                                rest <- rest - partLen
+                    i <- i + 1L
+            result
+        fsharp_string_builder_char_at
     @>
 
     // String(char[]): one string from the code units of an F# char[] (a bytes block of
