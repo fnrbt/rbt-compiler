@@ -158,7 +158,10 @@ let mutable private shapeTableBase =
         else
             if fixedPtr <> nativeint -1 && fixedPtr <> preferredBase then
                 shapeTableMunmap(fixedPtr, unativeint shapeTableReservationSize) |> ignore
-            shapeTableMmap(nativeint 0, unativeint shapeTableReservationSize, 1 ||| 2, flags, -1, 0L)
+            // Snapshot code embeds this address (engine code, 2026-11-17 inventory in
+            // docs/SHARED-CODE-IMAGE.md): a table elsewhere would be read through it.
+            failwithf "FATAL: the shape table cannot be mapped at its fixed address 0x%X (errno %d)"
+                (int64 preferredBase) (Marshal.GetLastWin32Error())
     if ptr = nativeint -1 then
         failwithf "Shape table mmap failed: %d" (Marshal.GetLastWin32Error())
     int64 ptr
@@ -683,9 +686,22 @@ let private fnApplyBadTraceSnapshotKey = "compile:fn_apply_bad_trace"
 let snapshotExternalCallTargets () : (string * int64)[] =
     [| (fnApplyBadTraceSnapshotKey, getFnApplyBadTraceCallbackPtr ()) |]
 
+/// Import slot of the HL-tier lazy-compile callback (see installLazyTrampoline).
+let private lazyCallbackImportKey = "compile:lazy_compile_callback"
+
+/// This process's lazy-compile callback, once the lazy trampoline is installed.
+let mutable private lazyCallbackImportTarget : unit -> int64 option = fun () -> None
+
+/// This process's address of a process-local call target that compiled code reaches
+/// through an import slot (Js.Asm.Memory.ImportSlots), by slot key. Managed
+/// callbacks are not here: their slots are filled when they are registered.
 let tryResolveSnapshotExternalCallTarget (key: string) : int64 option =
     if key = fnApplyBadTraceSnapshotKey then
         Some(getFnApplyBadTraceCallbackPtr ())
+    elif key = lazyCallbackImportKey then
+        lazyCallbackImportTarget ()
+    elif key = Js.Compile.BaselineV4.baselineLazyCompileImportKey then
+        Some(Js.Compile.BaselineV4.baselineLazyCompileCallbackPtr ())
     else
         None
 
@@ -1098,6 +1114,10 @@ type LazyCompileDelegate = delegate of int32 * nativeint -> unit
 let mutable private lazyJit: JitCompiler option = None
 
 /// Native int64 counter of lazily compiled functions (read by __compiledCount builtin)
+/// The counter cell of `__compiledCount`, at a fixed address: the builtin embeds it,
+/// and the builtin is part of the runtime snapshot.
+let private lazyCompileCounterCell =
+    lazy (Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.LazyCompileCounterAddress 8)
 let mutable private lazyCompileCounterAddr: nativeint = 0n
 
 /// Prevent GC from collecting the delegate
@@ -2068,7 +2088,7 @@ let private compileLazyStubs (jit: JitCompiler) (deferrableIndices: (string * in
     buf.Emit(X64.addImm32 Reg.RSI 48)
     // movabs rax, <callback_addr>
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(lazyCallbackDelegate)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot lazyCallbackImportKey (int64 callbackPtr))
     // call rax                 — compileLazyFunction(ftIdx in edi, framePtr in rsi)
     buf.Emit(X64.callReg Reg.RAX)
     // mov rsp, rbx             — restore stack
@@ -2124,11 +2144,15 @@ let initLazyCompilation (jit: JitCompiler) =
     lazyTrampolineInitialized <- true
 
     // Allocate native int64 counter for compiled count
-    lazyCompileCounterAddr <- Marshal.AllocHGlobal(8)
+    lazyCompileCounterAddr <- lazyCompileCounterCell.Force()
     Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
 
     // Create the callback delegate (prevent GC collection)
     lazyCallbackDelegate <- LazyCompileDelegate(compileLazyFunction)
+    Js.Asm.Memory.ImportSlots.set lazyCallbackImportKey (int64 (Marshal.GetFunctionPointerForDelegate(lazyCallbackDelegate)))
+    lazyCallbackImportTarget <- fun () ->
+        if obj.ReferenceEquals(lazyCallbackDelegate, null) then None
+        else Some(int64 (Marshal.GetFunctionPointerForDelegate(lazyCallbackDelegate)))
 
     // Build __compiledCount builtin: hand-assembled 0-param function
     // Returns the counter value as SMI: (value << 3) | 1
@@ -2188,6 +2212,13 @@ let mutable domUnaryDelegates: DomUnaryDelegate list = []
 let mutable domBinaryDelegates: DomBinaryDelegate list = []
 let mutable domTernaryDelegates: DomTernaryDelegate list = []
 
+/// `mov rax, [slot]` for the managed callback `name`: the stub's code holds the
+/// address of the callback's import slot, the slot holds this process's delegate
+/// entry point. A process that loads the stub from a snapshot fills the slot when
+/// it registers the callback, and keeps the stub (registerManagedStubCode).
+let private emitManagedCallbackTarget (buf: CodeBuffer) (name: string) (callbackPtr: nativeint) =
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot ("managed:" + name) (int64 callbackPtr))
+
 let private patchPriorManagedCallbackStub (jit: JitCompiler) (name: string) (funcAddr: int64) =
     match Js.Runtime.BuiltinRegistry.tryGet name with
     | Some b when b.IsManaged && b.Address <> funcAddr ->
@@ -2205,6 +2236,32 @@ let private patchPriorManagedCallbackStub (jit: JitCompiler) (name: string) (fun
         if not (jit.TryPatchExecAddress(oldAddr, patch)) then
             eprintfn "[snapshot] failed to patch managed callback stub %s old=0x%X new=0x%X" name oldAddr funcAddr
     | _ -> ()
+
+/// Register the stub `code` of the managed callback `name`. A stub with the same
+/// bytes already in the code (loaded from a snapshot, or registered before) is
+/// kept: its import slot, already rebound by emitManagedCallbackTarget, makes it
+/// call this process's delegate, and code in a shared image is never patched.
+/// Different bytes get a new stub, and the old entry point is patched to jump to
+/// it when it is in writable code.
+let private registerManagedStubCode (jit: JitCompiler) (name: string) (arity: int) (code: byte[]) : int64 =
+    let reusable =
+        match Js.Runtime.BuiltinRegistry.tryGet name with
+        | Some b when b.IsManaged
+                      && jit.ContainsExecAddress b.Address
+                      && jit.ContainsExecAddress (b.Address + int64 code.Length - 1L) ->
+            let existing = Array.zeroCreate<byte> code.Length
+            Marshal.Copy(nativeint b.Address, existing, 0, code.Length)
+            if existing = code then Some b.Address else None
+        | _ -> None
+    match reusable with
+    | Some funcAddr ->
+        Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress name funcAddr arity
+        funcAddr
+    | None ->
+        let funcAddr = int64 (jit.WriteCode(code))
+        patchPriorManagedCallbackStub jit name funcAddr
+        Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress name funcAddr arity
+        funcAddr
 
 let private registerManagedCallbackBuiltin
     (kind: Js.Runtime.ManagedBoundary.ManagedCallbackKind)
@@ -2235,17 +2292,13 @@ let private registerManagedCallbackBuiltin
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    emitManagedCallbackTarget buf name callbackPtr
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    let addr = jit.WriteCode(buf.ToArray())
-    let funcAddr = int64 addr
-    patchPriorManagedCallbackStub jit name funcAddr
-    Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress name funcAddr arity
-    funcAddr
+    registerManagedStubCode jit name arity (buf.ToArray())
 
 let private registerManagedPrimitiveBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
     registerManagedCallbackBuiltin Js.Runtime.ManagedBoundary.PrimitiveCallback jit name arity callbackPtr
@@ -2256,10 +2309,7 @@ let private registerPrimitiveGeneratedBuiltin (jit: JitCompiler) (name: string) 
         Js.Runtime.ManagedBoundary.PrimitiveCallback
         arity
     |> ignore
-    let funcAddr = int64 (jit.WriteCode(code))
-    patchPriorManagedCallbackStub jit name funcAddr
-    Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress name funcAddr arity
-    funcAddr
+    registerManagedStubCode jit name arity code
 
 let private registerNativeUndefinedBuiltin (jit: JitCompiler) (name: string) (arity: int) : int64 =
     let buf = CodeBuffer()
@@ -2281,7 +2331,7 @@ let private registerManagedPrimitiveSmiResultBuiltin0 (jit: JitCompiler) (name: 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    emitManagedCallbackTarget buf name callbackPtr
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.shlImm Reg.RAX 3)
     buf.Emit(X64.orImm32 Reg.RAX 1)
@@ -2306,7 +2356,7 @@ let private registerManagedPrimitiveSmiArgUnitBuiltin1 (jit: JitCompiler) (name:
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    emitManagedCallbackTarget buf name callbackPtr
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -2329,7 +2379,7 @@ let private registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    emitManagedCallbackTarget buf name callbackPtr
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.shlImm Reg.RAX 3)
     buf.Emit(X64.orImm32 Reg.RAX 1)
@@ -2353,7 +2403,7 @@ let private registerManagedPrimitiveChainToCodeBuiltin (jit: JitCompiler) (name:
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    emitManagedCallbackTarget buf name callbackPtr
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
@@ -2377,7 +2427,7 @@ let private registerManagedPrimitiveSmiArgSmiResultBuiltin2 (jit: JitCompiler) (
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    emitManagedCallbackTarget buf name callbackPtr
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.shlImm Reg.RAX 3)
     buf.Emit(X64.orImm32 Reg.RAX 1)
@@ -2405,7 +2455,7 @@ let private registerManagedPrimitiveSmiArgSmiResultBuiltin3 (jit: JitCompiler) (
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    emitManagedCallbackTarget buf name callbackPtr
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.shlImm Reg.RAX 3)
     buf.Emit(X64.orImm32 Reg.RAX 1)
@@ -2986,8 +3036,9 @@ let resetLazyCompilationForTesting () =
     resetCompileWithFunctionsState ()
     lazyJit <- None
     activeLazyJit <- None
+    // The counter cell is a fixed cell kept for the process (lazyCompileCounterCell).
     if lazyCompileCounterAddr <> 0n then
-        Marshal.FreeHGlobal(lazyCompileCounterAddr)
+        Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
         lazyCompileCounterAddr <- 0n
     lazyCallbackDelegate <- null
     lazyTrampolineInitialized <- false
@@ -3491,10 +3542,7 @@ let private registerCurrentStackScriptEntry
     let installed =
         match Js.Runtime.BuiltinRegistry.tryGet builtinName with
         | Some builtin ->
-            jit.Segments
-            |> Seq.exists (fun segment ->
-                let first = int64 segment.ExecPtr
-                builtin.Address >= first && builtin.Address < first + int64 segment.Position)
+            jit.ContainsExecAddress builtin.Address
         | None -> false
     if not installed then
         let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
@@ -4919,7 +4967,7 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
     buf.Emit(X64.movRegReg Reg.RCX Reg.R15)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyBadTraceAddr))
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot fnApplyBadTraceSnapshotKey fnApplyBadTraceAddr)
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R15)
@@ -5357,10 +5405,7 @@ let compileCurriedCallbackExport (jit: JitCompiler) (builtinName: string) : unit
     let alreadyInJit =
         match Js.Runtime.BuiltinRegistry.tryGet builtinName with
         | Some builtin ->
-            jit.Segments
-            |> Seq.exists (fun segment ->
-                let first = int64 segment.ExecPtr
-                builtin.Address >= first && builtin.Address < first + int64 segment.Position)
+            jit.ContainsExecAddress builtin.Address
         | None -> false
     if not alreadyInJit then
         compileCurriedCallbackExportCore jit builtinName
@@ -5974,7 +6019,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
     buf.Emit(X64.movRegReg Reg.RCX Reg.R15)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyBadTraceAddr))
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot fnApplyBadTraceSnapshotKey fnApplyBadTraceAddr)
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R15)
@@ -7448,6 +7493,10 @@ let private drainMicrotasksBounded (maxIterations: int) : int =
 let performMicrotaskCheckpointBounded (maxIterations: int) : int =
     drainMicrotasksBounded maxIterations
 
+/// Called on the JIT thread: 1 when it starts, 2 when the compiled function has returned (before
+/// any microtask drain). Measurement only (app/src/EngineAttribution.fs); it must not touch the heap.
+let mutable jitThreadProbe : int -> unit = ignore
+
 let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context allocation state with the heap before running JIT code.
     // R14 is loaded from the fixed compressed-pointer base. YoungFromBase and
@@ -7493,7 +7542,9 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
     let thread = System.Threading.Thread(
         (fun () ->
             try
+                jitThreadProbe 1
                 result <- func.Invoke(contextPtr)
+                jitThreadProbe 2
                 // The top-level JIT entry frame is gone now.  Microtask drains
                 // below re-enter JIT from managed code and must establish their
                 // own entry frame; otherwise an uncaught throw in a microtask can
