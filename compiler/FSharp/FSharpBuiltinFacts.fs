@@ -22,10 +22,14 @@ let facts : (string * PackBuiltinFacts) list =
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_string_from_char_array" ]
       // .NET's text of a double from its JavaScript text (argument 0) and the number (argument 1).
       group { fsharp with RootArgs = RootArgsAt [ 0; 1 ]; Result = ResultIsRoot } [ "fsharp_float_text_dotnet" ]
+      // A builder's length and one code unit of it, read without joining it (no allocation).
+      group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsNonRoot } [ "fsharp_string_builder_length"; "fsharp_string_builder_char_at" ]
       // The collection count, behind the identity table.
       group { fsharp with Result = ResultIsNonRoot } [ "fsharp_gc_count" ]
       // The fold of an ordinal ignore-case comparison: a string in, a string out.
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_string_ordinal_ignore_case_fold" ]
+      // WebUtility.HtmlDecode: a string in, a string out.
+      group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_html_decode" ]
       // Char.ToUpperInvariant / ToLowerInvariant above U+007F: a code point in, a code point out.
       group { fsharp with Result = ResultIsNonRoot } [ "fsharp_char_to_upper_dotnet"; "fsharp_char_to_lower_dotnet" ]
       // The builtins named in the generic tables before the pack mechanism, with what those said.
@@ -117,6 +121,11 @@ let facts : (string * PackBuiltinFacts) list =
           "fsharp_array_set"
           "fsharp_byte_array_set_u8"
           "fsharp_resize_array_set" ]
+      // A raw scalar into an array of raw elements: the stored value is an int, a char or a
+      // bool, not a reference - as a root, a multiple of 8 reads as a heap offset and the
+      // collector rewrites it (a loop counter stored with `a.[0] <- i` ended its loop).
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; DummyResult = true } [
+          "fsharp_array_set_raw" ]
       group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true; IntegerRange = Some(UnsignedIntegerResult 16) } [
           "fsharp_byte_array_get_u16_be_unchecked" ]
       group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true; IntegerRange = Some(UnsignedIntegerResult 32) } [

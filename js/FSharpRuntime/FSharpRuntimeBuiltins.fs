@@ -76,68 +76,28 @@ let private defineAll () =
         fsharp_gc_count
     @>
 
-    // Allocate a compact F# array as an F# aggregate: [packed][root-mask][items...].
-    // Length is Smi-encoded to match arr_alloc's ABI. Root arrays use the
-    // all-root bitmap sentinel so arrays longer than 32 fields remain precise
-    // enough for refs; raw arrays use a zero bitmap.
+    // F# arrays are the backend's storage blocks (docs/HEAP-LAYOUTS.md, TypedPtr.Offsets): an
+    // array of references a slots block, an array of raw 32-bit scalars a bytes block of 4-byte
+    // elements, a byte[] a bytes block of bytes - each with its 32-bit length at +4 and the
+    // elements at +8. The length comes Smi-encoded (arr_alloc's ABI). The checked allocators
+    // collect, zero-fill, use old space for a block the nursery cannot take and throw the
+    // RangeError for a negative length.
     define "fsharp_array_alloc_root" <@ fun (len: int32) ->
-        let rawLen = int64 (decodeSmi len)
-        let slotCount = rawLen + 1L
-        if rawLen < 0L || slotCount >= 0xFFFFL then
-            0
-        else
-            let a = allocPtr()
-            let header = int32 (10L ||| (0x42L <<< 8) ||| (slotCount <<< 16))
-            store32i a header |> ignore
-            store32i (a + 4L) -1 |> ignore
-            let mutable i = 0L
-            while i < rawLen do
-                store32i (a + 8L + i * 4L) 0 |> ignore
-                i <- i + 1L
-            let total = 8L + rawLen * 4L
-            let aligned = (total + 7L) &&& ~~~7L
-            allocPtrSet (a + aligned) |> ignore
-            int32 (a - heapBase())
+        heap_slots_alloc (int64 (decodeSmi len))
     @>
 
     define "fsharp_array_alloc_raw" <@ fun (len: int32) ->
-        let rawLen = int64 (decodeSmi len)
-        let slotCount = rawLen + 1L
-        if rawLen < 0L || slotCount >= 0xFFFFL then
-            0
-        else
-            let a = allocPtr()
-            let header = int32 (10L ||| (0x42L <<< 8) ||| (slotCount <<< 16))
-            store32i a header |> ignore
-            store32i (a + 4L) 0 |> ignore
-            let mutable i = 0L
-            while i < rawLen do
-                store32i (a + 8L + i * 4L) 0 |> ignore
-                i <- i + 1L
-            let total = 8L + rawLen * 4L
-            let aligned = (total + 7L) &&& ~~~7L
-            allocPtrSet (a + aligned) |> ignore
-            int32 (a - heapBase())
+        heap_bytes_alloc (int64 (decodeSmi len)) 4L
     @>
 
     define "fsharp_byte_array_alloc" <@ fun (len: int32) ->
-        let rawLen = int64 (decodeSmi len)
-        if rawLen < 0L || rawLen >= 0xFFFFL then
-            0
-        else
-            let a = allocPtr()
-            let header = int32 (11L ||| (0x42L <<< 8) ||| (rawLen <<< 16))
-            store32i a header |> ignore
-            store32i (a + 4L) 0 |> ignore
-            let total = 8L + rawLen
-            let aligned = (total + 7L) &&& ~~~7L
-            let mutable i = 0L
-            while i < aligned - 8L do
-                store8i (a + 8L + i) 0L |> ignore
-                i <- i + 1L
-            allocPtrSet (a + aligned) |> ignore
-            int32 (a - heapBase())
+        heap_bytes_alloc (int64 (decodeSmi len)) 1L
     @>
+
+    let slotsBlockTag = Js.QuoteLang.TypedPtr.Offsets.SlotsBlockTag
+    let bytesBlockTag = Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+    let blockLengthOff = Js.QuoteLang.TypedPtr.Offsets.BlockLength
+    let blockDataOff = Js.QuoteLang.TypedPtr.Offsets.BlockData
 
     define "fsharp_array_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
         if arr <> 0 then
@@ -145,11 +105,11 @@ let private defineAll () =
             while load8i a = 7L do
                 a <- toAbsolute (load32i (a + 4L))
             let tag = load8i a
-            if tag = 10L && (idx &&& 7) = 1 then
+            if (tag = slotsBlockTag || tag = bytesBlockTag) && (idx &&& 7) = 1 then
                 let i = int64 (decodeSmi idx)
-                let slotCount = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L
-                if i >= 0L && i < slotCount then
-                    store32i (a + 8L + i * 4L) value |> ignore
+                let length = (int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL
+                if i >= 0L && i < length then
+                    store32i (a + blockDataOff + i * 4L) value |> ignore
         0
     @>
 
@@ -166,25 +126,17 @@ let private defineAll () =
                 heapTag <- int64 (JsString.tag (JsString.header abs))
             abs
 
-        let writeString (dst: int64) (pos0: int64) (src: int64) =
-            let len = Str.length src
-            Str.copy dst pos0 src 0L len
-            pos0 + len
-
-        let elemStringAbs (elem: Val) =
-            if elem = 2 || elem = 3 then
-                Str.open_ (Str.literal "")
-            elif elem = 4 then
-                Str.open_ (Str.literal "false")
-            elif elem = 5 then
-                Str.open_ (Str.literal "true")
-            elif (elem &&& 7) = 0 && elem <> 0 then
+        // The text of an element that is a heap string, or 0 for any other element. Nothing
+        // here allocates: the second pass runs between Str.create and Str.finish, where an
+        // allocation (a Str.literal) would be placed over the unfinished result. A null part
+        // (a null string) is empty, as in .NET; false / true (never pushed by the lowering)
+        // are their text.
+        let heapStringAbs (elem: Val) =
+            if (elem &&& 7) = 0 && elem <> 0 then
                 let absElem = resolveAbs elem
-                let elemHeapTag = int64 (JsString.tag (JsString.header absElem))
-                if elemHeapTag = 1L then absElem
-                else Str.open_ (Str.literal "")
+                if int64 (JsString.tag (JsString.header absElem)) = 1L then absElem else 0L
             else
-                Str.open_ (Str.literal "")
+                0L
 
         let arrAbs0 = resolveAbs arr
         let arrHeapTag = int64 (JsString.tag (JsString.header arrAbs0))
@@ -202,9 +154,14 @@ let private defineAll () =
                     let elem = Arr.get arrNow i
                     if (elem &&& 7) = 1 then
                         totalLen <- totalLen + 1L
+                    elif elem = 4 then
+                        totalLen <- totalLen + 5L
+                    elif elem = 5 then
+                        totalLen <- totalLen + 4L
                     else
-                        let elemText = elemStringAbs elem
-                        totalLen <- totalLen + Str.length elemText
+                        let elemText = heapStringAbs elem
+                        if elemText <> 0L then
+                            totalLen <- totalLen + Str.length elemText
                     i <- i + 1L
                 let result = Str.create totalLen
                 let mutable pos = 0L
@@ -215,20 +172,100 @@ let private defineAll () =
                     if (elem &&& 7) = 1 then
                         Str.set result pos (int64 (decodeSmi elem))
                         pos <- pos + 1L
+                    elif elem = 4 then
+                        Str.set result pos 102L
+                        Str.set result (pos + 1L) 97L
+                        Str.set result (pos + 2L) 108L
+                        Str.set result (pos + 3L) 115L
+                        Str.set result (pos + 4L) 101L
+                        pos <- pos + 5L
+                    elif elem = 5 then
+                        Str.set result pos 116L
+                        Str.set result (pos + 1L) 114L
+                        Str.set result (pos + 2L) 117L
+                        Str.set result (pos + 3L) 101L
+                        pos <- pos + 4L
                     else
-                        let elemText = elemStringAbs elem
-                        pos <- writeString result pos elemText
+                        let elemText = heapStringAbs elem
+                        if elemText <> 0L then
+                            let partLen = Str.length elemText
+                            Str.copy result pos elemText 0L partLen
+                            pos <- pos + partLen
                     j <- j + 1L
                 Str.finish result
     @>
 
-    // String(char[]): one string from the code units of a compact F# array
-    // ([header: slot count << 16][mask][one raw 32-bit slot per element]).
+    // `sb.Length` and `sb.[i]` of the builder above without joining it (they used to call
+    // fsharp_string_builder_to_string, a copy of the whole text per call: quadratic for the
+    // `if sb.Length > 0 then sb.Append sep` loops). A walk over the parts that allocates
+    // nothing. The lowering pushes only strings (null for a null string) and tagged char codes;
+    // anything else counts as empty here. `char_at` takes an index inside the text.
+    defineBuiltinsNoGc <@
+        let fsharp_string_builder_length (arr: int64) =
+            let mutable a = toAbsolute (int32 arr)
+            while int64 (JsString.tag (JsString.header a)) = 7L do
+                a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
+            if int64 (JsString.tag (JsString.header a)) <> 4L then 0L
+            else
+                let len = Arr.length a
+                let mutable total = 0L
+                let mutable i = 0L
+                while i < len do
+                    let elem = Arr.get a i
+                    if (elem &&& 7) = 1 then
+                        total <- total + 1L
+                    elif (elem &&& 7) = 0 && elem <> 0 then
+                        let mutable e = toAbsolute elem
+                        while int64 (JsString.tag (JsString.header e)) = 7L do
+                            e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
+                        if int64 (JsString.tag (JsString.header e)) = 1L then
+                            total <- total + Str.length e
+                    i <- i + 1L
+                total
+        fsharp_string_builder_length
+    @>
+
+    defineBuiltinsNoGc <@
+        let fsharp_string_builder_char_at (arr: int64) (index: int64) =
+            let mutable a = toAbsolute (int32 arr)
+            while int64 (JsString.tag (JsString.header a)) = 7L do
+                a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
+            let mutable result = 0L
+            if int64 (JsString.tag (JsString.header a)) = 4L then
+                let len = Arr.length a
+                let mutable rest = index
+                let mutable i = 0L
+                while i < len do
+                    let elem = Arr.get a i
+                    if (elem &&& 7) = 1 then
+                        if rest = 0L then
+                            result <- int64 (decodeSmi elem)
+                            i <- len
+                        else
+                            rest <- rest - 1L
+                    elif (elem &&& 7) = 0 && elem <> 0 then
+                        let mutable e = toAbsolute elem
+                        while int64 (JsString.tag (JsString.header e)) = 7L do
+                            e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
+                        if int64 (JsString.tag (JsString.header e)) = 1L then
+                            let partLen = Str.length e
+                            if rest < partLen then
+                                result <- Str.get e rest
+                                i <- len
+                            else
+                                rest <- rest - partLen
+                    i <- i + 1L
+            result
+        fsharp_string_builder_char_at
+    @>
+
+    // String(char[]): one string from the code units of an F# char[] (a bytes block of
+    // 4-byte elements: [header][length:32][one raw 32-bit element per char]).
     // The lowering used to make one str_fromCharCode and one str_concat call per
     // character. Str.create can collect, so the array's address is taken again
     // after it; nothing allocates between that and the last read.
     define "fsharp_string_from_char_array" <@ fun (arr: Val) ->
-        let len = ((int64 (load32i (toAbsolute arr)) >>> 16) &&& 0xFFFFL) - 1L
+        let len = (int64 (load32i (toAbsolute arr + blockLengthOff))) &&& 0xFFFFFFFFL
         if len <= 0L then
             Str.literal ""
         else
@@ -236,7 +273,7 @@ let private defineAll () =
             let src = toAbsolute arr
             let mutable i = 0L
             while i < len do
-                Str.set result i (int64 (load32i (src + 8L + i * 4L)) &&& 0xFFFFL)
+                Str.set result i (int64 (load32i (src + blockDataOff + i * 4L)) &&& 0xFFFFL)
                 i <- i + 1L
             Str.finish result
     @>
@@ -292,6 +329,175 @@ let private defineAll () =
                     out <- out + 1L
                     src <- src + 1L
             Str.finish newStr
+    @>
+
+    // System.Net.WebUtility.HtmlDecode as .NET does it. A '&' up to the next ';' (no '&' between)
+    // is a reference: "#" digits (decimal: uint.TryParse with NumberStyles.Integer, so white space
+    // around and a sign; "#x" / "#X" hexadecimal: digits only; both allow trailing '\0's) giving a
+    // code point below U+D800 or in U+E000..U+10FFFF, or a name of .NET's table (HTML 4's 253
+    // entities, looked up by .NET's key: up to 8 characters below U+0100, 8 bits each). A failed
+    // number leaves the '&' and goes on after it; an unknown name stays as it is. The text never
+    // grows, and is unchanged exactly when its length is: one pass counts, the second writes.
+    // Str.create can collect, so the source is reopened after it.
+    let htmlEntityLookup : Expr<int64 -> int64> =
+        let entities = [|
+            "AElig", 198; "Aacute", 193; "Acirc", 194; "Agrave", 192; "Alpha", 913; "Aring", 197; "Atilde", 195;
+            "Auml", 196; "Beta", 914; "Ccedil", 199; "Chi", 935; "Dagger", 8225; "Delta", 916; "ETH", 208; "Eacute", 201;
+            "Ecirc", 202; "Egrave", 200; "Epsilon", 917; "Eta", 919; "Euml", 203; "Gamma", 915; "Iacute", 205;
+            "Icirc", 206; "Igrave", 204; "Iota", 921; "Iuml", 207; "Kappa", 922; "Lambda", 923; "Mu", 924; "Ntilde", 209;
+            "Nu", 925; "OElig", 338; "Oacute", 211; "Ocirc", 212; "Ograve", 210; "Omega", 937; "Omicron", 927;
+            "Oslash", 216; "Otilde", 213; "Ouml", 214; "Phi", 934; "Pi", 928; "Prime", 8243; "Psi", 936; "Rho", 929;
+            "Scaron", 352; "Sigma", 931; "THORN", 222; "Tau", 932; "Theta", 920; "Uacute", 218; "Ucirc", 219;
+            "Ugrave", 217; "Upsilon", 933; "Uuml", 220; "Xi", 926; "Yacute", 221; "Yuml", 376; "Zeta", 918; "aacute", 225;
+            "acirc", 226; "acute", 180; "aelig", 230; "agrave", 224; "alefsym", 8501; "alpha", 945; "amp", 38;
+            "and", 8743; "ang", 8736; "apos", 39; "aring", 229; "asymp", 8776; "atilde", 227; "auml", 228; "bdquo", 8222;
+            "beta", 946; "brvbar", 166; "bull", 8226; "cap", 8745; "ccedil", 231; "cedil", 184; "cent", 162; "chi", 967;
+            "circ", 710; "clubs", 9827; "cong", 8773; "copy", 169; "crarr", 8629; "cup", 8746; "curren", 164;
+            "dArr", 8659; "dagger", 8224; "darr", 8595; "deg", 176; "delta", 948; "diams", 9830; "divide", 247;
+            "eacute", 233; "ecirc", 234; "egrave", 232; "empty", 8709; "emsp", 8195; "ensp", 8194; "epsilon", 949;
+            "equiv", 8801; "eta", 951; "eth", 240; "euml", 235; "euro", 8364; "exist", 8707; "fnof", 402; "forall", 8704;
+            "frac12", 189; "frac14", 188; "frac34", 190; "frasl", 8260; "gamma", 947; "ge", 8805; "gt", 62; "hArr", 8660;
+            "harr", 8596; "hearts", 9829; "hellip", 8230; "iacute", 237; "icirc", 238; "iexcl", 161; "igrave", 236;
+            "image", 8465; "infin", 8734; "int", 8747; "iota", 953; "iquest", 191; "isin", 8712; "iuml", 239;
+            "kappa", 954; "lArr", 8656; "lambda", 955; "lang", 9001; "laquo", 171; "larr", 8592; "lceil", 8968;
+            "ldquo", 8220; "le", 8804; "lfloor", 8970; "lowast", 8727; "loz", 9674; "lrm", 8206; "lsaquo", 8249;
+            "lsquo", 8216; "lt", 60; "macr", 175; "mdash", 8212; "micro", 181; "middot", 183; "minus", 8722; "mu", 956;
+            "nabla", 8711; "nbsp", 160; "ndash", 8211; "ne", 8800; "ni", 8715; "not", 172; "notin", 8713; "nsub", 8836;
+            "ntilde", 241; "nu", 957; "oacute", 243; "ocirc", 244; "oelig", 339; "ograve", 242; "oline", 8254;
+            "omega", 969; "omicron", 959; "oplus", 8853; "or", 8744; "ordf", 170; "ordm", 186; "oslash", 248;
+            "otilde", 245; "otimes", 8855; "ouml", 246; "para", 182; "part", 8706; "permil", 8240; "perp", 8869;
+            "phi", 966; "pi", 960; "piv", 982; "plusmn", 177; "pound", 163; "prime", 8242; "prod", 8719; "prop", 8733;
+            "psi", 968; "quot", 34; "rArr", 8658; "radic", 8730; "rang", 9002; "raquo", 187; "rarr", 8594; "rceil", 8969;
+            "rdquo", 8221; "real", 8476; "reg", 174; "rfloor", 8971; "rho", 961; "rlm", 8207; "rsaquo", 8250;
+            "rsquo", 8217; "sbquo", 8218; "scaron", 353; "sdot", 8901; "sect", 167; "shy", 173; "sigma", 963;
+            "sigmaf", 962; "sim", 8764; "spades", 9824; "sub", 8834; "sube", 8838; "sum", 8721; "sup", 8835; "sup1", 185;
+            "sup2", 178; "sup3", 179; "supe", 8839; "szlig", 223; "tau", 964; "there4", 8756; "theta", 952;
+            "thetasym", 977; "thinsp", 8201; "thorn", 254; "tilde", 732; "times", 215; "trade", 8482; "uArr", 8657;
+            "uacute", 250; "uarr", 8593; "ucirc", 251; "ugrave", 249; "uml", 168; "upsih", 978; "upsilon", 965;
+            "uuml", 252; "weierp", 8472; "xi", 958; "yacute", 253; "yen", 165; "yuml", 255; "zeta", 950; "zwj", 8205;
+            "zwnj", 8204;
+        |]
+        let keyOf (name: string) = name |> Seq.fold (fun key c -> (key <<< 8) ||| int64 c) 0L
+        let sorted = entities |> Array.map (fun (name, code) -> keyOf name, int64 code) |> Array.sortBy fst
+        let key = Var("key", typeof<int64>)
+        // A binary decision tree over the sorted keys: the code unit, or 0 for no entity.
+        let rec tree lo hi =
+            if hi - lo = 1 then
+                let k, code = sorted.[lo]
+                Expr.IfThenElse(<@@ (%%(Expr.Var key): int64) = k @@>, Expr.Value code, Expr.Value 0L)
+            else
+                let mid = (lo + hi) / 2
+                let k = fst sorted.[mid]
+                Expr.IfThenElse(<@@ (%%(Expr.Var key): int64) < k @@>, tree lo mid, tree mid hi)
+        Expr.Cast<int64 -> int64>(Expr.Lambda(key, tree 0 sorted.Length))
+
+    define "fsharp_html_decode" <@ fun (text: Val) ->
+        let lookup = %htmlEntityLookup
+        let decode (src: Val) (dst: int64) (write: int64) =
+            let s = Str.open_ src
+            let len = Str.length s
+            let mutable i = 0L
+            let mutable out = 0L
+            while i < len do
+                let ch = Str.get s i
+                let mutable consumed = 0L
+                if ch = 38L then
+                    let mutable j = i + 1L
+                    while j < len && Str.get s j <> 59L && Str.get s j <> 38L do
+                        j <- j + 1L
+                    if j < len && Str.get s j = 59L then
+                        if j - i > 1L && Str.get s (i + 1L) = 35L then
+                            let mutable value = 0L
+                            let mutable ok = 1L
+                            let mutable digits = 0L
+                            let second = Str.get s (i + 2L)
+                            let mutable p = i + 2L
+                            if second = 120L || second = 88L then
+                                p <- i + 3L
+                                let mutable go = 1L
+                                while go = 1L && p < j do
+                                    let c = Str.get s p
+                                    let d =
+                                        if c >= 48L && c <= 57L then c - 48L
+                                        elif c >= 97L && c <= 102L then c - 87L
+                                        elif c >= 65L && c <= 70L then c - 55L
+                                        else -1L
+                                    if d < 0L then go <- 0L
+                                    else
+                                        value <- value * 16L + d
+                                        if value > 0xFFFFFFFFL then
+                                            ok <- 0L
+                                            value <- 0x100000000L
+                                        digits <- digits + 1L
+                                        p <- p + 1L
+                            else
+                                while p < j && (Str.get s p = 32L || (Str.get s p >= 9L && Str.get s p <= 13L)) do
+                                    p <- p + 1L
+                                let mutable negative = 0L
+                                if p < j && Str.get s p = 43L then p <- p + 1L
+                                elif p < j && Str.get s p = 45L then
+                                    negative <- 1L
+                                    p <- p + 1L
+                                while p < j && Str.get s p >= 48L && Str.get s p <= 57L do
+                                    value <- value * 10L + (Str.get s p - 48L)
+                                    if value > 0xFFFFFFFFL then
+                                        ok <- 0L
+                                        value <- 0x100000000L
+                                    digits <- digits + 1L
+                                    p <- p + 1L
+                                if negative = 1L && value <> 0L then ok <- 0L
+                                if digits > 0L then
+                                    while p < j && (Str.get s p = 32L || (Str.get s p >= 9L && Str.get s p <= 13L)) do
+                                        p <- p + 1L
+                            if digits = 0L then ok <- 0L
+                            while p < j do
+                                if Str.get s p <> 0L then ok <- 0L
+                                p <- p + 1L
+                            if ok = 1L && (value < 0xD800L || (value > 0xDFFFL && value <= 0x10FFFFL)) then
+                                if value <= 0xFFFFL then
+                                    if write = 1L then Str.set dst out value
+                                    out <- out + 1L
+                                else
+                                    let v = value - 0x10000L
+                                    if write = 1L then
+                                        Str.set dst out (0xD800L + (v >>> 10))
+                                        Str.set dst (out + 1L) (0xDC00L + (v &&& 0x3FFL))
+                                    out <- out + 2L
+                                i <- j + 1L
+                                consumed <- 1L
+                        else
+                            let mutable key = 0L
+                            let mutable ok = if j - i - 1L <= 8L then 1L else 0L
+                            let mutable k = i + 1L
+                            while k < j do
+                                let c = Str.get s k
+                                if c > 0xFFL then ok <- 0L
+                                key <- (key <<< 8) ||| c
+                                k <- k + 1L
+                            let found = if ok = 1L then lookup key else 0L
+                            if found <> 0L then
+                                if write = 1L then Str.set dst out found
+                                out <- out + 1L
+                            else
+                                let mutable m = i
+                                while m <= j do
+                                    if write = 1L then Str.set dst out (Str.get s m)
+                                    out <- out + 1L
+                                    m <- m + 1L
+                            i <- j + 1L
+                            consumed <- 1L
+                if consumed = 0L then
+                    if write = 1L then Str.set dst out ch
+                    out <- out + 1L
+                    i <- i + 1L
+            out
+        let decodedLength = decode text 0L 0L
+        if decodedLength = Str.length (Str.open_ text) then
+            text
+        else
+            let result = Str.create decodedLength
+            decode text result 1L |> ignore
+            Str.finish result
     @>
 
     // .NET's text for a double (F#'s `string x`, x.ToString(), x.ToString(InvariantCulture)),
@@ -1165,10 +1371,10 @@ let private defineAll () =
             let dataLength = fsharp_ucd_data_length 0L
             if target <> 0 then
                 let targetBase = toAbsolute target
-                let targetLength = ((int64 (load32i targetBase) >>> 16) &&& 0xFFFFL)
+                let targetLength = (int64 (load32i (targetBase + blockLengthOff))) &&& 0xFFFFFFFFL
                 let mutable i = 0L
                 while i < count && sourceOff + i < dataLength && targetOff + i < targetLength do
-                    store8i (targetBase + 8L + targetOff + i) (load8i (ucdBase + sourceOff + i)) |> ignore
+                    store8i (targetBase + blockDataOff + targetOff + i) (load8i (ucdBase + sourceOff + i)) |> ignore
                     i <- i + 1L
                 i
             else
@@ -1449,26 +1655,19 @@ let private defineAll () =
                 i <- i + 1L
             found
 
+        // An int[] of code points: a bytes block of 4-byte elements, like any F# array of raw
+        // 32-bit scalars. (ucdBase is the pinned table outside the JS heap: it does not move.)
         let fsharp_ucd_empty_int_array (_dummy: int64) =
-            let a = allocPtr()
-            store32i a (int32 (10L ||| (0x42L <<< 8) ||| (1L <<< 16))) |> ignore
-            store32i (a + 4L) 0 |> ignore
-            allocPtrSet (a + 8L) |> ignore
-            int32 (a - heapBase())
+            heap_bytes_alloc 0L 4L
 
         let fsharp_ucd_alloc_decomposition_array (ucdBase: int64) (poolOff: int64) (pOff: int64) (pLen: int64) =
-            let a = allocPtr()
-            let header = int32 (10L ||| (0x42L <<< 8) ||| ((pLen + 1L) <<< 16))
-            store32i a header |> ignore
-            store32i (a + 4L) 0 |> ignore
+            let result = heap_bytes_alloc pLen 4L
+            let a = toAbsolute result
             let mutable i = 0L
             while i < pLen do
-                store32i (a + 8L + i * 4L) (load32i (ucdBase + poolOff + (pOff + i) * 4L)) |> ignore
+                store32i (a + blockDataOff + i * 4L) (load32i (ucdBase + poolOff + (pOff + i) * 4L)) |> ignore
                 i <- i + 1L
-            let total = 8L + pLen * 4L
-            let aligned = (total + 7L) &&& ~~~7L
-            allocPtrSet (a + aligned) |> ignore
-            int32 (a - heapBase())
+            result
 
         let fsharp_ucd_lookup_decomposition (tagValue: int64) (codePoint: int64) =
             let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
@@ -1867,11 +2066,11 @@ let private defineAll () =
                 while load8i a = 7L do
                     arr <- JsForwarding.forwarded (JsForwarding.header a)
                     a <- toAbsolute arr
-                let count = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L
+                let count = (int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL
                 let mutable k = 0L
                 let mutable found = 0L
                 while found = 0L && k < count do
-                    let mutable e = load32i (a + 8L + k * 4L)
+                    let mutable e = load32i (a + blockDataOff + k * 4L)
                     if (e &&& 7) = 0 && e <> 0 then
                         let mutable ea = toAbsolute e
                         while load8i ea = 7L do
@@ -1983,7 +2182,7 @@ let private defineAll () =
                     while load8i a = 7L do
                         arr <- JsForwarding.forwarded (JsForwarding.header a)
                         a <- toAbsolute arr
-                    if ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L <= 0L then mode <- 3L
+                    if ((int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL) <= 0L then mode <- 3L
             elif mode = 2L then
                 if seps = 0 then mode <- 3L
                 elif Str.length (Str.open_ seps) = 0L then mode <- 3L
@@ -2183,6 +2382,8 @@ let private defineAll () =
     @>
 
 let private registerAliases () =
+    // The store of a raw scalar into an array of raw elements (the facts differ, not the code).
+    registerAlias "fsharp_array_set_raw" "fsharp_array_set"
     registerAlias "fsharp_string_substring" "method_str_substring"
     registerAlias "fsharp_string_index_of" "method_str_indexOf"
     registerAlias "fsharp_string_contains" "method_str_includes"
