@@ -116,59 +116,58 @@ let private defineAll () =
     // F# StringBuilder lowering stores string chunks and tagged char codes in
     // a private array-backed buffer. Join without allocating a one-char string
     // for every appended char.
+    let builderRootOff = Js.Runtime.Context.ContextOffsets.AccessorSetterValue
     define "fsharp_string_builder_to_string" <@ fun (arr: Val) ->
-        let resolveAbs (value: Val) =
-            let mutable abs = toAbsolute value
-            let mutable heapTag = int64 (JsString.tag (JsString.header abs))
-            while heapTag = 7L do
-                let fwd = JsForwarding.forwarded (JsForwarding.header abs)
-                abs <- toAbsolute fwd
-                heapTag <- int64 (JsString.tag (JsString.header abs))
-            abs
-
-        // The text of an element that is a heap string, or 0 for any other element. Nothing
-        // here allocates: the second pass runs between Str.create and Str.finish, where an
-        // allocation (a Str.literal) would be placed over the unfinished result. A null part
-        // (a null string) is empty, as in .NET; false / true (never pushed by the lowering)
-        // are their text.
-        let heapStringAbs (elem: Val) =
-            if (elem &&& 7) = 0 && elem <> 0 then
-                let absElem = resolveAbs elem
-                if int64 (JsString.tag (JsString.header absElem)) = 1L then absElem else 0L
-            else
-                0L
-
-        let arrAbs0 = resolveAbs arr
-        let arrHeapTag = int64 (JsString.tag (JsString.header arrAbs0))
-        if arrHeapTag <> 4L then
+        // Everything is inline (no local function): a call to one is a safepoint, and an
+        // address live across it is re-derived - for the unfinished result in old space (a
+        // text larger than the nursery) that gave a wrong address and the text was lost.
+        // Nothing between Str.create and Str.finish allocates either: an allocation (a
+        // Str.literal for an empty part) would be placed over an unfinished result in the
+        // nursery. A null part (a null string) is empty, as in .NET; false / true (never
+        // pushed by the lowering) are their text; any other element is empty.
+        let mutable arrAbs = toAbsolute arr
+        while int64 (JsString.tag (JsString.header arrAbs)) = 7L do
+            arrAbs <- toAbsolute (JsForwarding.forwarded (JsForwarding.header arrAbs))
+        if int64 (JsString.tag (JsString.header arrAbs)) <> 4L then
             Str.literal ""
         else
-            let len = Arr.length arrAbs0
+            let len = Arr.length arrAbs
             if len = 0L then
                 Str.literal ""
             else
                 let mutable totalLen = 0L
                 let mutable i = 0L
                 while i < len do
-                    let arrNow = resolveAbs arr
-                    let elem = Arr.get arrNow i
+                    let elem = Arr.get arrAbs i
                     if (elem &&& 7) = 1 then
                         totalLen <- totalLen + 1L
                     elif elem = 4 then
                         totalLen <- totalLen + 5L
                     elif elem = 5 then
                         totalLen <- totalLen + 4L
-                    else
-                        let elemText = heapStringAbs elem
-                        if elemText <> 0L then
-                            totalLen <- totalLen + Str.length elemText
+                    elif (elem &&& 7) = 0 && elem <> 0 then
+                        let mutable e = toAbsolute elem
+                        while int64 (JsString.tag (JsString.header e)) = 7L do
+                            e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
+                        if int64 (JsString.tag (JsString.header e)) = 1L then
+                            totalLen <- totalLen + Str.length e
                     i <- i + 1L
+                // Str.create can collect - a full collection when the text does not fit the
+                // nursery, after which the evacuated old space is gone. The parameter was not
+                // updated by it (the read through it hit the released space under
+                // JS_GC_POISON=2), so the array is kept in a traced context slot across the
+                // allocation, as method_arr_push keeps its value.
+                store64i (contextBase() + builderRootOff) (int64 arr) |> ignore
                 let result = Str.create totalLen
+                let arrNow = int32 (load64i (contextBase() + builderRootOff))
+                store64i (contextBase() + builderRootOff) 0L |> ignore
+                let mutable a = toAbsolute arrNow
+                while int64 (JsString.tag (JsString.header a)) = 7L do
+                    a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
                 let mutable pos = 0L
                 let mutable j = 0L
                 while j < len do
-                    let arrNow = resolveAbs arr
-                    let elem = Arr.get arrNow j
+                    let elem = Arr.get a j
                     if (elem &&& 7) = 1 then
                         Str.set result pos (int64 (decodeSmi elem))
                         pos <- pos + 1L
@@ -185,11 +184,13 @@ let private defineAll () =
                         Str.set result (pos + 2L) 117L
                         Str.set result (pos + 3L) 101L
                         pos <- pos + 4L
-                    else
-                        let elemText = heapStringAbs elem
-                        if elemText <> 0L then
-                            let partLen = Str.length elemText
-                            Str.copy result pos elemText 0L partLen
+                    elif (elem &&& 7) = 0 && elem <> 0 then
+                        let mutable e = toAbsolute elem
+                        while int64 (JsString.tag (JsString.header e)) = 7L do
+                            e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
+                        if int64 (JsString.tag (JsString.header e)) = 1L then
+                            let partLen = Str.length e
+                            Str.copy result pos e 0L partLen
                             pos <- pos + partLen
                     j <- j + 1L
                 Str.finish result
