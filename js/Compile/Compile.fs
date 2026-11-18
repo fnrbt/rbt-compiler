@@ -7498,6 +7498,37 @@ let performMicrotaskCheckpointBounded (maxIterations: int) : int =
 /// any microtask drain). Measurement only (app/src/EngineAttribution.fs); it must not touch the heap.
 let mutable jitThreadProbe : int -> unit = ignore
 
+/// One long-lived thread with the JIT stack for the VM document entries, instead of a thread
+/// created and joined per call. JIT code keeps nothing on it between calls: every call resets
+/// EntryRBP, the handler chain and the root spill frames (below) before it runs, as for a new
+/// thread. Calls are serialized; the caller waits for the call to finish.
+type private PersistentJitThread() =
+    let gate = obj ()
+    let request = new System.Threading.SemaphoreSlim(0)
+    let finished = new System.Threading.SemaphoreSlim(0)
+    let mutable work : unit -> unit = ignore
+    let thread =
+        let t =
+            System.Threading.Thread(
+                (fun () ->
+                    while true do
+                        request.Wait()
+                        try work () finally finished.Release() |> ignore),
+                jitExecutionThreadStackSize)
+        t.IsBackground <- true
+        t.Name <- "vm-document-entry"
+        t.Start()
+        t
+    member _.IsCurrent = obj.ReferenceEquals(System.Threading.Thread.CurrentThread, thread)
+    member _.Run(body: unit -> unit) =
+        lock gate (fun () ->
+            work <- body
+            request.Release() |> ignore
+            finished.Wait()
+            work <- ignore)
+
+let private persistentJitThread = lazy (PersistentJitThread())
+
 let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context allocation state with the heap before running JIT code.
     // R14 is loaded from the fixed compressed-pointer base. YoungFromBase and
@@ -7540,7 +7571,7 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
     let mutable result = 0L
     let mutable jitException : exn = null
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let thread = System.Threading.Thread(
+    let body () =
         (fun () ->
             try
                 jitThreadProbe 1
@@ -7578,10 +7609,15 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
             with ex ->
                 eprintfn "[JIT-CRASH] Exception in JIT thread: %s (%s)" ex.Message (ex.GetType().Name)
                 eprintfn "[JIT-CRASH] %s" ex.StackTrace
-                jitException <- ex),
-        jitExecutionThreadStackSize)
-    thread.Start()
-    thread.Join()
+                jitException <- ex) ()
+    // A document entry (no microtask drain: VmEntry's dispatcher) runs on the persistent JIT
+    // thread; everything else, and an entry nested in one, on a thread of its own.
+    if not drainMicrotasks && not (persistentJitThread.Force().IsCurrent) then
+        persistentJitThread.Value.Run body
+    else
+        let thread = System.Threading.Thread(body, jitExecutionThreadStackSize)
+        thread.Start()
+        thread.Join()
     if jitException <> null then
         eprintfn "[JIT-CRASH] JIT thread crashed, result defaulted to 0"
     let result = result
