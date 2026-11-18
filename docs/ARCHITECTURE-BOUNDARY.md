@@ -29,9 +29,10 @@ construction.
 
 `engine/Engine.fsproj` is the VM corpus: the files of the left column above, the only project the FCS harness
 compiles. It references the text packages (compiled in the VM from their package sources) and nothing on the host
-side: not Rbt.Renderer, not the platform, not the network. What paint asks of the host (font metrics and shaping,
-decoded images, SVG text, iframe documents, canvas and video pixels) goes through `engine/PaintHost.fs`, a record of
-functions the host installs; with nothing installed every query fails loudly. An image in the display list is
+side: not Rbt.Renderer, not the platform, not the network. What paint asks of the host (text measurement, font
+metrics and shaping) goes through `engine/PaintHost.fs`, a record of functions the host installs; with nothing
+installed every query fails loudly. Images, SVG documents, iframe documents and canvas and video frames are not
+queries: they arrive as completions in `engine/ResourceStore.fs` (see "Resources cross as completions" below). An image in the display list is
 `DrawOp.ImageBitmap`: its size and an opaque handle for its pixels, which paint never reads.
 
 `engine/host/Engine.Host.fsproj` is the .NET host. `Browser.EngineHost.install ()` installs its answers to PaintHost and the
@@ -160,7 +161,8 @@ commands and runs layout/paint in managed code; the VM path does not. Its shell 
 | input events, through a ring (records of plain integers) | the display list: one flat byte buffer per frame |
 | response bytes, font tables, decoded images: buffer chains by handle | resource requests and scalar wake hints |
 | viewport size, scale, scroll, the clock | page state: title, URL, cursor, scroll extents |
-| answers to PaintHost queries (metrics, shaping, image sizes) | PaintHost queries, as calls out of the VM |
+| answers to PaintHost text queries (measurement, metrics, shaping) | PaintHost text queries, as calls out of the VM |
+| resource completions: decoded images by handle and size, undecoded bytes, iframe HTML; canvas and video frames | resource requests (pending images and documents) |
 
 - The display list is serialized in the VM by F# code that both builds compile (tagged records, a string table, image
   handles), into a raw byte block the collector never scans. The host decodes it into Rbt.Renderer commands. No VM
@@ -173,6 +175,45 @@ commands and runs layout/paint in managed code; the VM path does not. Its shell 
   F# reads its hidden slots and JS uses its prototypes. DOM mutation and layout queries
   execute within that world, not through the managed DOM command ring. Native resource,
   input and display transport remains; removing the DOM bridge does not remove those services.
+
+### Resources cross as completions (2026-11-17)
+
+`PaintHost.Services` holds only the four text functions (`MeasureTextForStyle`, `MetricsForStyle`,
+`GlyphsForStyle`, `ShapeForRendering`). Gone: `GetImageSizeForLayout`, `LoadImage`, `IsSvgUrl`, `LoadSvgContent`,
+`LoadIframeDocument`, `CanvasFrame`, `VideoFrame`, and IncrementalLayout's `imageSizeLookup` hook. Layout and paint
+read `engine/ResourceStore.fs` only; both builds run the same code.
+
+- **Request.** Looking up a URL the store does not know (layout's intrinsic size, paint's image, an iframe's
+  document, a JS `img.complete`) records it as pending. Nothing leaves layout or paint.
+- **Defined points.** The host settles the store before layout and after paint: it loads every pending URL and
+  delivers what has completed; when something arrived the frame is laid out and painted again, at most four times
+  (`EngineResources.renderSettled` in .NET, `DocumentRuntime.frame` in the VM). A load that completes at once
+  (cache, replay, synchronous headless mode) is therefore in the first frame; one still in flight arrives in a later
+  frame, and its size marks the image dirty at the next layout (IncrementalLayout's images awaiting a size; an
+  image whose width comes from its natural size now registers there too, not only one whose height does). Before
+  the size arrives layout uses the width/height attributes or CSS, as before. The VM also settles at a document
+  checkpoint (image load events).
+- **Images.** The host fetches and decodes (Rbt.Image, `ImageLoader.tryLoadImageResource`). Its completion is a
+  decoded image (an opaque handle and the intrinsic size: `DrawOp.ImageBitmap`), or a failure, or, when the decoder
+  rejects the response, the response's content type and bytes. The engine decides from those whether it is SVG
+  (`ResourceStore.isSvgResponse`) and parses it with Svg.fs; its intrinsic size comes from the root `<svg>`
+  (`svgIntrinsicSize`, a scanner instead of the host's regex). No URL test decides "is SVG". Paint emits the handle
+  and never reads pixels. In the VM the completion crosses on the existing host-query path: query 7 is now a poll
+  (12 = loading; 7 = handle, width, height; 10 = a body chain with the content type; 2 = failure), made by
+  `settle` only; query 8 (image size) is gone, and the JS image state reads the store.
+- **Iframes.** .NET: the host fetches the HTML (`IframeLoader.tryLoadText`; in the background, or at once in
+  synchronous mode and replay) and the engine parses it (`ResourceStore.deliverDocument`: DOM, `<style>` text,
+  no quirks, as IframeLoader did). VM: the document prepares its frames itself (`VmDocument.refreshResources`,
+  unchanged) and `settle` delivers them into the store; a frame still loading stays pending.
+- **Canvas and video.** The host sets the current frame handles per node as state before paint
+  (`ImageHandles.setCanvasFramebuffers` / `setVideoFramebuffers` write `ResourceStore.setCanvasFrames` /
+  `setVideoFrames`); paint references them. The VM has none.
+- **Oracle.** `StaticRender.installOracleHost` installs an offline store: every image and iframe fails at once
+  ("oracle host: no resources"), which paints as before.
+- **Behaviour changes.** An image, an SVG image or an iframe that is not available at once now draws first as
+  pending (an image placeholder, nothing for a background, a blank iframe) and appears in a later frame; SVG images
+  and .NET iframes used to be fetched synchronously inside paint. A VM iframe still loading used to paint as failed.
+  An SVG whose `width`/`height` the old regex read from another attribute (`stroke-width`) now gets its own.
 
 ### Order
 
