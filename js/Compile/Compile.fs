@@ -7493,6 +7493,10 @@ let private drainMicrotasksBounded (maxIterations: int) : int =
 let performMicrotaskCheckpointBounded (maxIterations: int) : int =
     drainMicrotasksBounded maxIterations
 
+/// Called on the JIT thread: 1 when it starts, 2 when the compiled function has returned (before
+/// any microtask drain). Measurement only (app/src/EngineAttribution.fs); it must not touch the heap.
+let mutable jitThreadProbe : int -> unit = ignore
+
 let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context allocation state with the heap before running JIT code.
     // R14 is loaded from the fixed compressed-pointer base. YoungFromBase and
@@ -7538,7 +7542,9 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
     let thread = System.Threading.Thread(
         (fun () ->
             try
+                jitThreadProbe 1
                 result <- func.Invoke(contextPtr)
+                jitThreadProbe 2
                 // The top-level JIT entry frame is gone now.  Microtask drains
                 // below re-enter JIT from managed code and must establish their
                 // own entry frame; otherwise an uncaught throw in a microtask can
