@@ -77,6 +77,12 @@ let tryResolveSnapshotExternalCallTarget (key: string) : int64 option =
     else
         None
 
+/// A call to a libm export through its import slot (`mov rax, [slot]; call rax`):
+/// the code holds the slot's fixed address, never libm's process-local one.
+let private libmCall (name: string) (funcAddr: int64) : S list =
+    [ Instr(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot (libmSnapshotKey name) funcAddr)
+      Instr(X64.callReg Reg.RAX) ]
+
 /// Register allocation: VReg -> physical location
 type Location =
     | InReg of Reg     // Physical register
@@ -469,7 +475,7 @@ module private TypeErrorDiagLayout =
 /// Diagnostic: pinned buffer where typeErrorThrow writes its throw metadata.
 /// Use StableAlloc so the buffer's address survives snapshot reload (the
 /// address is baked as an int64 immediate in compiled-builtin JIT bytes).
-let typeErrorDiagBuf = Js.Asm.Memory.StableAlloc.alloc TypeErrorDiagLayout.size
+let typeErrorDiagBuf = Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.TypeErrorDiagAddress TypeErrorDiagLayout.size
 
 let private typeErrorDiagFieldPtr fieldName =
     typeErrorDiagBuf + TypeErrorDiagLayout.offset fieldName
@@ -508,24 +514,24 @@ let getTypeErrorFtIdx () = Marshal.ReadInt64(typeErrorDiagFtIdxPtr)
 let getTypeErrorCallSite () = Marshal.ReadInt64(typeErrorDiagCallSitePtr)
 
 /// Pinned counter for raw JIT increment from the TypeError throw stub.
-let private typeErrorDiagCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
+let private typeErrorDiagCountBuf = Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.TypeErrorDiagCountAddress 8
 do Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
 let typeErrorDiagCountPtr = typeErrorDiagCountBuf
 let getTypeErrorDiagCountRaw () = Marshal.ReadInt64(typeErrorDiagCountBuf)
 
 /// Pinned counter for uncaught TypeError aborts from the TypeError throw stub.
-let private typeErrorAbortCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
+let private typeErrorAbortCountBuf = Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.TypeErrorAbortCountAddress 8
 do Marshal.WriteInt64(typeErrorAbortCountBuf, 0L)
 let typeErrorAbortCountPtr = typeErrorAbortCountBuf
 let getTypeErrorAbortCountRaw () = Marshal.ReadInt64(typeErrorAbortCountBuf)
 
 /// Counter for IC abort fallthroughs (pinned memory for JIT access)
-let private icAbortFallthroughCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
+let private icAbortFallthroughCountBuf = Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.IcAbortFallthroughCountAddress 8
 do Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
 let getIcAbortFallthroughCount () = Marshal.ReadInt64(icAbortFallthroughCountBuf)
 
 /// Counter for ThrowWithUnwind instruction (raw, pinned for JIT)
-let private throwWithUnwindCountBuf = Js.Asm.Memory.StableAlloc.alloc 48  // [count:8][lastValue:8][lastIP:8][lastSiteId:8][lastChain:8][tookAbort:8]
+let private throwWithUnwindCountBuf = Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.ThrowWithUnwindCountAddress 48  // [count:8][lastValue:8][lastIP:8][lastSiteId:8][lastChain:8][tookAbort:8]
 do for i in 0..5 do Marshal.WriteInt64(throwWithUnwindCountBuf + nativeint (i * 8), 0L)
 let throwWithUnwindCountPtr = throwWithUnwindCountBuf
 let getThrowWithUnwindCount () = Marshal.ReadInt64(throwWithUnwindCountBuf)
@@ -5789,19 +5795,19 @@ let rec private genPrimopWithCallerSaved
               | FloatSinh | FloatCosh | FloatTanh
               | FloatLog1p | FloatExpm1
               | FloatAsinh | FloatAcosh | FloatAtanh -> true | _ -> false) ->
-        let funcAddr =
+        let libmName, funcAddr =
             match intr with
-            | FloatSin -> libmSin.Value | FloatCos -> libmCos.Value
-            | FloatTan -> libmTan.Value | FloatLog -> libmLog.Value
-            | FloatLog2 -> libmLog2.Value | FloatLog10 -> libmLog10.Value
-            | FloatExp -> libmExp.Value | FloatCbrt -> libmCbrt.Value
-            | FloatAsin -> libmAsin.Value | FloatAcos -> libmAcos.Value
-            | FloatAtan -> libmAtan.Value | FloatSinh -> libmSinh.Value
-            | FloatCosh -> libmCosh.Value | FloatTanh -> libmTanh.Value
-            | FloatLog1p -> libmLog1p.Value | FloatExpm1 -> libmExpm1.Value
-            | FloatAsinh -> libmAsinh.Value | FloatAcosh -> libmAcosh.Value
-            | FloatAtanh -> libmAtanh.Value
-            | _ -> 0L
+            | FloatSin -> "sin", libmSin.Value | FloatCos -> "cos", libmCos.Value
+            | FloatTan -> "tan", libmTan.Value | FloatLog -> "log", libmLog.Value
+            | FloatLog2 -> "log2", libmLog2.Value | FloatLog10 -> "log10", libmLog10.Value
+            | FloatExp -> "exp", libmExp.Value | FloatCbrt -> "cbrt", libmCbrt.Value
+            | FloatAsin -> "asin", libmAsin.Value | FloatAcos -> "acos", libmAcos.Value
+            | FloatAtan -> "atan", libmAtan.Value | FloatSinh -> "sinh", libmSinh.Value
+            | FloatCosh -> "cosh", libmCosh.Value | FloatTanh -> "tanh", libmTanh.Value
+            | FloatLog1p -> "log1p", libmLog1p.Value | FloatExpm1 -> "expm1", libmExpm1.Value
+            | FloatAsinh -> "asinh", libmAsinh.Value | FloatAcosh -> "acosh", libmAcosh.Value
+            | FloatAtanh -> "atanh", libmAtanh.Value
+            | _ -> failwithf "unary libm intrinsic expected: %A" intr
         let callerSaved = ctx.AllocatedCallerSaved |> Seq.toList
         let extraStack = if callerSaved.Length % 2 = 1 then 8 else 0
         seqList [
@@ -5809,7 +5815,7 @@ let rec private genPrimopWithCallerSaved
             yield! (callerSaved |> List.map (fun reg -> Instr(X64.push reg)))
             if extraStack > 0 then pushStackAlignPad else Nil
             Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
-            CallAddr funcAddr
+            yield! libmCall libmName funcAddr
             Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
             if extraStack > 0 then Instr(X64.addImmBest Reg.RSP extraStack) else Nil
             yield! (List.rev callerSaved |> List.map (fun reg -> Instr(X64.pop reg)))
@@ -5818,10 +5824,11 @@ let rec private genPrimopWithCallerSaved
     // Float intrinsics — binary libm calls (pow, atan2, hypot)
     | LowIntrinsic(intr), [bits1; bits2]
         when (match intr with FloatPow | FloatAtan2 | FloatHypot -> true | _ -> false) ->
-        let funcAddr =
+        let libmName, funcAddr =
             match intr with
-            | FloatPow -> libmPow.Value | FloatAtan2 -> libmAtan2.Value
-            | FloatHypot -> libmHypot.Value | _ -> 0L
+            | FloatPow -> "pow", libmPow.Value | FloatAtan2 -> "atan2", libmAtan2.Value
+            | FloatHypot -> "hypot", libmHypot.Value
+            | _ -> failwithf "binary libm intrinsic expected: %A" intr
         let callerSaved = ctx.AllocatedCallerSaved |> Seq.toList
         let extraStack = if callerSaved.Length % 2 = 1 then 8 else 0
         seqList [
@@ -5831,7 +5838,7 @@ let rec private genPrimopWithCallerSaved
             if extraStack > 0 then pushStackAlignPad else Nil
             Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
             Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
-            CallAddr funcAddr
+            yield! libmCall libmName funcAddr
             Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
             if extraStack > 0 then Instr(X64.addImmBest Reg.RSP extraStack) else Nil
             yield! (List.rev callerSaved |> List.map (fun reg -> Instr(X64.pop reg)))

@@ -40,8 +40,9 @@ let mutable private tablePtr: nativeint =
         else
             if p <> nativeint -1 && p <> nativeint preferredBase then
                 munmap(p, unativeint reservationSize) |> ignore
-            // Fallback to kernel-chosen address (snapshot loads will fail).
-            mmap(nativeint 0, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS, -1, 0L)
+            // Compiled code (snapshot code too) embeds the table's address: a table
+            // anywhere else would be read through stale addresses. Fail instead.
+            failwithf "FATAL: FuncTable cannot be mapped at its fixed address 0x%X (errno %d)" preferredBase (Marshal.GetLastWin32Error())
     if ptr = nativeint -1 then
         failwithf "FuncTable mmap failed: %d" (Marshal.GetLastWin32Error())
     ptr
@@ -49,7 +50,7 @@ let mutable private tablePtr: nativeint =
 // Capacity is effectively unlimited (limited by virtual address space)
 let mutable private capacity = int (reservationSize / 8L)
 let mutable private count = 0
-let private activationCountPtr = Js.Asm.Memory.StableAlloc.alloc 8
+let private activationCountPtr = Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.FuncTableActivationCountAddress 8
 
 type Snapshot =
     { Count: int

@@ -7,8 +7,22 @@ open System.Collections.Generic
 open Js.Asm.Encoding
 open Js.Asm.Memory
 
+/// A read-only range of code mapped from a snapshot file (PROT_READ|PROT_EXEC,
+/// MAP_PRIVATE, never written): the kernel shares its pages between every
+/// process that maps the same file. `MappedLength` is page-rounded.
+type SharedCodeImage =
+    { ExecBase: nativeint
+      Length: int
+      MappedLength: int }
+
+/// The preferred address of a fresh JIT's first segment. A snapshot records the
+/// address its code was compiled at and is mapped there again (no relocation), so
+/// every snapshot built by a fresh JIT asks for the same place.
+[<Literal>]
+let PreferredCodeBase = 0x560000000000L
+
 /// Simple JIT compiler (W^X compliant via dual mapping)
-type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
+type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedImages: SharedCodeImage list) =
     static let execIntervalCapacity = 65536
     // Keep generated-code interval metadata out of the 0x500... heap/stable-data
     // address family. fn_apply and indirect-call guards bake these addresses into
@@ -18,6 +32,9 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
     static let execIntervalCountPtr = StableAlloc.allocFixed 0x530000000000L 8
     static let execIntervalTable = StableAlloc.allocFixed 0x530000100000L (execIntervalCapacity * 16)
     static let execIntervalSync = obj()
+    /// rel32 operands written with a target outside emitted JIT code (inventory).
+    static let mutable externalRel32Patches = 0
+    static let codePatchTrace = Environment.GetEnvironmentVariable "JS_CODE_PATCH_TRACE" = "1"
     static let mutable execIntervalCount = 0
     static do Marshal.WriteInt64(execIntervalCountPtr, 0L)
 
@@ -37,16 +54,29 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
             Marshal.WriteInt64(execIntervalCountPtr, 0L))
 
     let segments = ResizeArray<DualMappedRegion>()
+    let shared = sharedImages |> List.toArray
     let syncRoot = obj()
     let mutable activeSegment = 0
 
+    /// A region at `desired` when that address is free, else wherever the kernel puts it.
+    let regionPreferring (size: int) (desired: int64) =
+        if desired = 0L || not isLinux then new DualMappedRegion(size)
+        else
+            try new DualMappedRegion(size, nativeint desired)
+            with _ -> new DualMappedRegion(size)
+
+    let sharedContains (addr: int64) (length: int64) =
+        shared
+        |> Array.exists (fun img ->
+            let first = int64 img.ExecBase
+            addr >= first && addr + length <= first + int64 img.Length)
+
     do
         if List.isEmpty segmentSizes then
-            segments.Add(new DualMappedRegion(regionSize))
+            segments.Add(regionPreferring regionSize PreferredCodeBase)
         else
-            // Snapshot/restore path: callers may pass a desired base for
-            // fixed-address segments, but relocatable snapshots pass zero and
-            // patch embedded JIT addresses after mapping.
+            // Snapshot/restore path: a segment with a desired base must be mapped
+            // there (DualMappedRegion fails otherwise); zero lets the kernel choose.
             for (sz, desiredBase) in segmentSizes do
                 segments.Add(new DualMappedRegion(sz, desiredBase))
         activeSegment <- segments.Count - 1
@@ -55,7 +85,8 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
         let cur = segments.[activeSegment]
         if cur.Position + neededBytes > cur.Size then
             let newSize = max regionSize neededBytes
-            segments.Add(new DualMappedRegion(newSize))
+            // Next to the full one, so rel32 calls between them stay in range.
+            segments.Add(regionPreferring newSize (int64 cur.ExecPtr + int64 cur.Size))
             activeSegment <- segments.Count - 1
 
     let mutable printedBase = false
@@ -76,9 +107,13 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
     static member RegisterExecInterval(startAddr: int64, byteLength: int) =
         registerExecInterval startAddr byteLength
     static member ResetExecIntervals() = resetExecIntervals ()
+    /// Number of rel32 call/jump operands patched to a target outside JIT code.
+    static member ExternalRel32PatchCount = externalRel32Patches
 
-    /// Plain constructor: kernel chooses the segment address.
-    new(regionSize: int) = new JitCompiler(regionSize, [])
+    /// Plain constructor: the first segment goes to PreferredCodeBase when it is free.
+    new(regionSize: int) = new JitCompiler(regionSize, [], [])
+
+    new(regionSize: int, segmentSizes: (int * nativeint) list) = new JitCompiler(regionSize, segmentSizes, [])
 
     /// Indirect-call guard base for codegen.
     /// Segmented code heaps are non-contiguous, so range guarding is disabled.
@@ -92,10 +127,20 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
     /// (size of the live byte range starting at WritePtr).
     member _.Segments : seq<DualMappedRegion> = segments :> seq<_>
 
+    /// The read-only code images mapped from a snapshot file.
+    member _.SharedImages : SharedCodeImage[] = shared
+
+    /// Every range of emitted code, (exec address, used length): the shared images
+    /// first, then the writable segments. A snapshot captures these.
+    member _.CodeRanges : (nativeint * int)[] =
+        lock syncRoot (fun () ->
+            [| for img in shared do yield img.ExecBase, img.Length
+               for seg in segments do yield seg.ExecPtr, seg.Position |])
+
     /// Return true when `addr` points into emitted executable code.
     member _.ContainsExecAddress(addr: int64) : bool =
         lock syncRoot (fun () ->
-            let mutable found = false
+            let mutable found = sharedContains addr 1L
             let mutable i = 0
             while (not found) && i < segments.Count do
                 let seg = segments.[i]
@@ -113,6 +158,13 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
 
     /// Patch emitted code by executable address, writing through the segment's RW mapping.
     member _.TryPatchExecAddress(execAddr: int64, bytes: byte[]) : bool =
+        if codePatchTrace then
+            eprintfn "[code-patch] %d bytes at 0x%X" bytes.Length execAddr
+        if sharedContains execAddr 1L then
+            // The shared image is never writable (W^X, and shared between processes).
+            eprintfn "[jit] REFUSED: a %d-byte code patch at 0x%X lands in the read-only shared code image" bytes.Length execAddr
+            false
+        else
         lock syncRoot (fun () ->
             let mutable patched = false
             let mutable i = 0
@@ -136,6 +188,8 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
         for patch in patches do
             match patch.Kind with
             | Js.Asm.StructuredAsm.Rel32Operand ->
+                if not (this.ContainsExecAddress(patch.Target)) then
+                    externalRel32Patches <- externalRel32Patches + 1
                 let callSiteRip = int64 execAddr + int64 patch.Offset + 4L
                 let rel32 = patch.Target - callSiteRip
                 if rel32 < int64 System.Int32.MinValue || rel32 > int64 System.Int32.MaxValue then
@@ -190,4 +244,7 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
         member _.Dispose() =
             lock syncRoot (fun () ->
                 for seg in segments do
-                    (seg :> IDisposable).Dispose())
+                    (seg :> IDisposable).Dispose()
+                if not isWindows then
+                    for img in shared do
+                        Unix.munmap(img.ExecBase, unativeint img.MappedLength) |> ignore)
