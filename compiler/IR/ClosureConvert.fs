@@ -1500,15 +1500,29 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
             [ for kv in ctx.BoxAccum do
                 if not (savedKeys.Contains kv.Key) then
                     yield (kv.Key, kv.Value) ]
+        let loopBodyDefs = definedVarsTerm body
+        // A variable this body declares that an enclosing construct boxed already (a block, a
+        // branch or a sequence that re-rewrote this loop after boxing it, with its allocation at
+        // its own entry, outside the loop) still needs a fresh box per iteration: otherwise
+        // every closure made in the loop shares the one box and sees the last iteration's value.
+        let inheritedLoopLocal =
+            [ for KeyValue(origVar, boxName) in ctx.BoxedVars do
+                if Set.contains origVar loopBodyDefs then yield (origVar, boxName) ]
         if newBoxEntries.IsEmpty then
-            C.TLoop(body')
+            if inheritedLoopLocal.IsEmpty then C.TLoop(body')
+            else
+                let perIterAllocs = inheritedLoopLocal |> List.map (fun (origVar, boxName) ->
+                    C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar C.EUndefined)))
+                C.TLoop(C.TSeq(perIterAllocs, body'))
         else
             // Partition: variables defined inside the loop body (block-scoped const/let)
             // need a fresh box per iteration. Variables defined outside (var) get one box
             // hoisted before the loop.
-            let loopBodyDefs = definedVarsTerm body
             let (loopLocalEntries, outerEntries) =
                 newBoxEntries |> List.partition (fun (origVar, _) -> Set.contains origVar loopBodyDefs)
+            let loopLocalEntries =
+                loopLocalEntries
+                @ (inheritedLoopLocal |> List.filter (fun (v, _) -> not (List.exists (fun (n, _) -> n = v) newBoxEntries)))
             // Re-process body with ALL boxed vars in context
             let updatedCtx =
                 newBoxEntries |> List.fold (fun c (origVar, boxName) ->
