@@ -139,3 +139,10 @@ let ReferenceParameterMarkSlot = 63L
 /// Retained until the owning world is reset; existing field offsets stay unchanged.
 [<Literal>]
 let EmbedderStateRoot = 1472L
+
+/// A traced root for the module values of a compiled F# entry that keeps them across calls
+/// (TypedLower `buildEntryMain` with persistent module state): the module record, initialised
+/// at the world's first call. Like `EmbedderStateRoot`, it belongs to the world: a new world
+/// from the runtime image starts without it, and checkpoints carry it with the context bytes.
+[<Literal>]
+let EmbedderModuleRoot = 1480L

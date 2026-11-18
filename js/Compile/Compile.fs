@@ -7380,6 +7380,7 @@ let private clearHeapWorldContextSlots () =
     writeCtx64 (int ContextOffsets.DomScriptDidLoadHandler) 0L
     writeCtx64 (int ContextOffsets.TimerRunForFunction) 0L
     writeCtx64 (int Js.IR.RuntimeContextLayout.EmbedderStateRoot) 0L
+    writeCtx64 (int Js.IR.RuntimeContextLayout.EmbedderModuleRoot) 0L
     for slot = 0 to int Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotCount - 1 do
         let slotOffset = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + int64 slot * 8L
         writeCtx64 (int slotOffset) 0L
