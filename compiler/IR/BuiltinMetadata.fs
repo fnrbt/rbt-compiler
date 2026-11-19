@@ -135,6 +135,7 @@ let private knownSharedAbiBuiltinNames =
         "browser_buffer_builder_abort"
         "browser_buffer_builder_begin"
         "browser_buffer_builder_byte"
+        "browser_buffer_builder_bytes"
         "browser_buffer_builder_code_unit"
         "browser_buffer_copy_bytes"
         "browser_buffer_builder_commit"
