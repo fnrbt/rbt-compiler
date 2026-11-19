@@ -404,12 +404,14 @@ module StableAlloc =
     let allocFixed (preferredBase: int64) (bytes: int) : nativeint =
         lock mutex (fun () ->
             let aligned = (bytes + 4095) &&& ~~~4095
-            let p =
-                if isLinux then mapFixedOrFail "StableAlloc.allocFixed" preferredBase aligned
-                else Marshal.AllocHGlobal(bytes)
-            for i in 0 .. bytes - 1 do
-                Marshal.WriteByte(p + nativeint i, 0uy)
-            p)
+            // A fresh anonymous mapping (MAP_FIXED_NOREPLACE: never one that was there) is zero
+            // and commits pages on use. Writing zeros a byte at a time cost 0.4 s at every start
+            // and committed every page: the DOM ring alone is 128 MiB.
+            if isLinux then mapFixedOrFail "StableAlloc.allocFixed" preferredBase aligned
+            else
+                let p = Marshal.AllocHGlobal(bytes)
+                Marshal.Copy(Array.zeroCreate<byte> bytes, 0, p, bytes)
+                p)
 
 /// The import table of compiled code: one 8-byte slot per process-local call
 /// target (a libm export, a managed delegate's entry point, ...), in a data page
