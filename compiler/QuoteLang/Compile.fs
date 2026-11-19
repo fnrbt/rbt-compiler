@@ -427,6 +427,15 @@ let private jsStringHeaderConst (len: int) =
 let private jsStringHeaderExpr (len: HL.Expr) =
     HL.Op(IOr W64, [intLit 1L; HL.Op(IShl W64, [len; intLit 8L])])
 
+/// A 32-bit integer field of an array header (the large layout's length and capacity), read
+/// or written masked. A bare 32-bit load, or a value stored by a 32-bit store, may be a
+/// reference for the GC root analysis (LowCodeGen, references by use), and a length that is a
+/// multiple of 8 held across a collection was then "updated" as a heap offset: JSON.stringify
+/// of 11,000 strings joined past the end of its parts in the 4 MB heap. A masked value is an
+/// integer (an `and` with a constant mask cannot be the operand's reference).
+let private arrayIntField (value: HL.Expr) =
+    HL.Op(IAnd W64, [value; HL.Lit (HL.LInt 0x7FFFFFFFL)])
+
 let private jsStringLengthFromHeaderExpr (header: HL.Expr) =
     HL.Op(IShrU W64, [header; intLit 8L])
 
@@ -2142,6 +2151,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (startImp, _, env'') = compileExpr env' startExpr
         let (lengthImp, _, env''') = compileExpr env'' lengthExpr
         (jsBuiltin "method_str_substr" [valueImp; mkSmiExpr startImp; mkSmiExpr lengthImp], TInt64, env''')
+
+    | Call(None, mi, [fillExpr; countExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringRepeatFill" ->
+        let (fillImp, _, env') = compileExpr env fillExpr
+        let (countImp, _, env'') = compileExpr env' countExpr
+        (jsBuiltin "str_repeat_fill" [fillImp; mkSmiExpr countImp], TInt64, env'')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringAsciiUpper" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (jsBuiltin "method_str_toUpperCase" [valueImp], TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringAsciiLower" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (jsBuiltin "method_str_toLowerCase" [valueImp], TInt64, env')
 
     | Call(None, mi, [codeUnitExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringFromCodeUnit" ->
         let (codeUnitImp, _, env') = compileExpr env codeUnitExpr
@@ -5102,7 +5124,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let aVar = Ident.gen "__arrlen_a"
         let aRef = HL.Var aVar
         let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
-        let largeLen = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
+        let largeLen = arrayIntField (HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)])))
         let result =
             HL.Let([aVar], argImp,
                 HL.IfRawBool(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
@@ -5174,7 +5196,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let oldLow = HL.Op(IAnd W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 0xFFFFL)])
         let smallHeader = HL.Op(IOr W64, [oldLow; HL.Op(IShl W64, [nRef; HL.Lit (HL.LInt 16L)])])
         let smallStore = HL.Store(W32, aRef, smallHeader)
-        let largeStore = HL.Store(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), nRef)
+        let largeStore = HL.Store(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), arrayIntField nRef)
         let curSmallLen = HL.Op(IShrU W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 16L)])
         (HL.Let([aVar], aImp,
             HL.Let([nVar], nImp,
@@ -5222,8 +5244,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let largeHeader = HL.Lit (HL.LInt (4L ||| (arrayMagic <<< 8) ||| (sentinel <<< 16)))
         let largeInit =
             HL.Seq(HL.Store(W32, vRef, largeHeader),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), countRef),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]), cap),
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), arrayIntField countRef),
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]), arrayIntField cap),
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef)]), HL.Lit (HL.LInt 0L)), vRef))))
         (HL.Let([countVar], countImp,
             HL.Let([v], runtimeBuiltin "AllocBytes" [allocBytes],
@@ -5250,8 +5272,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let smallTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
         // Large layout: len32 @+4, capacity (raw) @+8, map ref @+12,
         // elements at LargeArrayData.
-        let largeLen = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
-        let largeCap = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]))
+        let largeLen = arrayIntField (HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)])))
+        let largeCap = arrayIntField (HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)])))
         let largeReserve = HL.IfRawBool(HL.Op(ICmp(W64, Gt), [largeCap; largeLen]), largeCap, largeLen)
         let largeTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData); HL.Op(IMul W64, [largeReserve; HL.Lit (HL.LInt 4L)])])
         let total = HL.IfRawBool(isLarge, largeTotal, smallTotal)

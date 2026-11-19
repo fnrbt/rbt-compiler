@@ -228,31 +228,25 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
             JsHeap.int result
 
+        // The result in one allocation. (Appending one code unit at a time copied the text
+        // built so far each time: 2.5 s for 150,000 characters.)
         and stringToUpperCase (thisArg: JsHeap.Value) =
-            let str = stringOf thisArg
-            let len = JsHeap.stringLength str
-            let mutable out = emptyString()
-            let mutable i = 0L
-            while i < len do
-                let mutable code = JsHeap.stringCharCodeAt str i
-                if code >= 97L && code <= 122L then
-                    code <- code - 32L
-                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
-                i <- i + 1L
-            out
+            JsHeap.stringAsciiUpper (stringOf thisArg)
 
         and stringToLowerCase (thisArg: JsHeap.Value) =
-            let str = stringOf thisArg
-            let len = JsHeap.stringLength str
-            let mutable out = emptyString()
-            let mutable i = 0L
-            while i < len do
-                let mutable code = JsHeap.stringCharCodeAt str i
-                if code >= 65L && code <= 90L then
-                    code <- code + 32L
-                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
-                i <- i + 1L
-            out
+            JsHeap.stringAsciiLower (stringOf thisArg)
+
+        /// The longest string: its length is the 24 bits above the tag byte of the header.
+        and maxStringLength () =
+            16777215L
+
+        and throwInvalidStringLength () =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+            JsHeap.throwValue (JsHeap.call1 ctor (JsHeap.undefined()) (JsHeap.stringLiteral "Invalid string length"))
+
+        /// Concatenation of the strings in `parts` (an array), every one copied once.
+        and joinParts (parts: JsHeap.Value) =
+            JsHeap.arrayJoinFast parts (emptyString())
 
         /// WhiteSpace and LineTerminator code units (what String.prototype.trim strips).
         and isTrimCode (code: int64) =
@@ -410,7 +404,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 if isGlobalRegex then
                     regexSetLastIndex searchArg 0L
                 let strLen = JsHeap.stringLength str
-                let mutable out = emptyString()
+                // The pieces are joined at the end: appending them to the text built so far
+                // copied it at every match (quadratic in the result).
+                let parts = JsHeap.newArray 0L
                 let mutable searchStart = 0L
                 let mutable appendStart = 0L
                 let mutable doneReplacing = false
@@ -426,8 +422,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         if matchPos < 0L then
                             doneReplacing <- true
                         else
-                            out <- JsHeap.concat out (sliceByLength str appendStart (matchPos - appendStart))
-                            out <- JsHeap.concat out (replacementText replacementArg matchArr str matchPos)
+                            JsHeap.arrayPush parts (sliceByLength str appendStart (matchPos - appendStart)) |> ignore
+                            JsHeap.arrayPush parts (replacementText replacementArg matchArr str matchPos) |> ignore
                             appendStart <- matchPos + matchLen
                             if isGlobalRegex then
                                 searchStart <- appendStart
@@ -437,7 +433,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                                 doneReplacing <- true
                 if isGlobalRegex then
                     regexSetLastIndex searchArg 0L
-                JsHeap.concat out (sliceByLength str appendStart (strLen - appendStart))
+                JsHeap.arrayPush parts (sliceByLength str appendStart (strLen - appendStart)) |> ignore
+                joinParts parts
             else
                 let searchText = stringOf searchArg
                 let pos = findFrom str searchText 0L
@@ -539,33 +536,36 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and stringConcat (thisArg: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
-            let mutable out = stringOf thisArg
+            let parts = JsHeap.newArray 0L
+            JsHeap.arrayPush parts (stringOf thisArg) |> ignore
             let mutable i = 0L
             while i < argc do
-                out <- JsHeap.concat out (stringOf (JsArgs.at args i))
+                JsHeap.arrayPush parts (stringOf (JsArgs.at args i)) |> ignore
                 i <- i + 1L
-            out
+            if argc = 0L then JsHeap.arrayGetIndex parts 0L else joinParts parts
 
         and stringRepeat (thisArg: JsHeap.Value) (countArg: JsHeap.Value) =
             let str = stringOf thisArg
             let count = toIntegerOr 0L countArg
             let repeatCount = if count > 0L then count else 0L
-            let mutable out = emptyString()
-            let mutable i = 0L
-            while i < repeatCount do
-                out <- JsHeap.concat out str
-                i <- i + 1L
-            out
+            let len = JsHeap.stringLength str
+            if repeatCount = 0L || len = 0L then
+                emptyString()
+            elif repeatCount > maxStringLength () / len then
+                throwInvalidStringLength ()
+            else
+                repeatFill str (repeatCount * len)
 
+        /// `count` code units of `fill` over and over, in one allocation (the result of
+        /// appending one code unit at a time was copied at every step).
         and repeatFill (fill: JsHeap.Value) (count: int64) =
             let fillLen = JsHeap.stringLength fill
-            let mutable out = emptyString()
-            if fillLen > 0L then
-                let mutable i = 0L
-                while i < count do
-                    out <- JsHeap.concat out (charAtIndex fill (i % fillLen))
-                    i <- i + 1L
-            out
+            if fillLen = 0L || count <= 0L then
+                emptyString()
+            elif count > maxStringLength () then
+                throwInvalidStringLength ()
+            else
+                JsHeap.stringRepeatFill fill count
 
         and stringPadStart (thisArg: JsHeap.Value) (targetArg: JsHeap.Value) (fillArg: JsHeap.Value) =
             let str = stringOf thisArg
@@ -704,7 +704,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let args = JsArgs.current()
             let argc = JsArgs.count args
             let expMask = 9218868437227405312L
-            let mutable out = emptyString()
+            let parts = JsHeap.newArray 0L
             let mutable i = 0L
             while i < argc do
                 let bits = JsHeap.float64Bits (JsArgs.at args i)
@@ -713,9 +713,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         0L
                     else
                         (Float.toInt bits) &&& 65535L
-                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                JsHeap.arrayPush parts (JsHeap.stringFromCodeUnit code) |> ignore
                 i <- i + 1L
-            out
+            joinParts parts
 
         let stringProto = JsHeap.intrinsicStringPrototype()
         if usable stringProto then

@@ -55,6 +55,13 @@ let stringLength (_value: Value) : int64 = failwith "QuoteLang marker"
 let stringCharCodeAt (_value: Value) (_index: int64) : int64 = failwith "QuoteLang marker"
 let stringSlice (_value: Value) (_start: int64) (_length: int64) : Value = failwith "QuoteLang marker"
 let stringFromCodeUnit (_codeUnit: int64) : Value = failwith "QuoteLang marker"
+/// `count` code units of `fill` repeated and cut off, in one allocation (builtin `str_repeat_fill`).
+/// `fill` must not be empty and `count` must be a valid string length.
+let stringRepeatFill (_fill: Value) (_count: int64) : Value = failwith "QuoteLang marker"
+/// The string with ASCII a-z mapped to A-Z (builtin `method_str_toUpperCase`), in one allocation.
+let stringAsciiUpper (_value: Value) : Value = failwith "QuoteLang marker"
+/// The string with ASCII A-Z mapped to a-z (builtin `method_str_toLowerCase`), in one allocation.
+let stringAsciiLower (_value: Value) : Value = failwith "QuoteLang marker"
 let isRegex (_value: Value) : Value = failwith "QuoteLang marker"
 let regexCompile (_source: Value) (_flags: Value) : Value = failwith "QuoteLang marker"
 let regexIsGlobal (_value: Value) : Value = failwith "QuoteLang marker"

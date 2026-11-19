@@ -556,7 +556,7 @@ let private javaScriptBuiltinRootArgs =
                 "method_str_at"; "method_str_charAt"; "method_str_charCodeAt"; "method_str_codePointAt"
                 "method_str_substring"; "method_str_substr"; "method_str_slice"; "method_str_toString"
                 "method_str_toUpperCase"; "method_str_toLowerCase"; "method_str_trim"; "method_str_trimStart"
-                "method_str_trimEnd"; "method_str_repeat"
+                "method_str_trimEnd"; "method_str_repeat"; "str_repeat_fill"
               ]
             at [0; 1] [
                 "method_str_indexOf"; "method_str_lastIndexOf"; "method_str_includes"; "method_str_split"

@@ -351,40 +351,50 @@ let objectQuotation : Expr<JsHeap.Value> =
             if firstEscape = len then
                 JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "\"") text) (JsHeap.stringLiteral "\"")
             else
-                let mutable out = appendSlice (JsHeap.stringLiteral "\"") text 0L firstEscape
+                // Pieces (unescaped runs and escapes) joined once at the end: appending each
+                // to the text built so far was quadratic in a long string with escapes.
+                let parts = JsHeap.newArray 0L
+                JsHeap.arrayPush parts (JsHeap.stringLiteral "\"") |> ignore
+                let mutable runStart = 0L
                 let mutable i = firstEscape
                 while i < len do
                     let code = JsHeap.stringCharCodeAt text i
+                    let mutable escape = JsHeap.undefined()
                     if code = 34L then
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "\\\"")
+                        escape <- JsHeap.stringLiteral "\\\""
                     elif code = 92L then
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "\\\\")
+                        escape <- JsHeap.stringLiteral "\\\\"
                     elif code = 8L then
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "\\b")
+                        escape <- JsHeap.stringLiteral "\\b"
                     elif code = 9L then
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "\\t")
+                        escape <- JsHeap.stringLiteral "\\t"
                     elif code = 10L then
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "\\n")
+                        escape <- JsHeap.stringLiteral "\\n"
                     elif code = 12L then
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "\\f")
+                        escape <- JsHeap.stringLiteral "\\f"
                     elif code = 13L then
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "\\r")
+                        escape <- JsHeap.stringLiteral "\\r"
                     elif code < 32L then
-                        out <- JsHeap.concat out (unicodeEscape code)
+                        escape <- unicodeEscape code
                     elif code >= 55296L && code <= 56319L then
                         // A lead surrogate: literal with its trail surrogate, escaped when alone.
                         let next = if i + 1L < len then JsHeap.stringCharCodeAt text (i + 1L) else 0L
                         if next >= 56320L && next <= 57343L then
-                            out <- appendCodeUnit (appendCodeUnit out code) next
                             i <- i + 1L
                         else
-                            out <- JsHeap.concat out (unicodeEscape code)
+                            escape <- unicodeEscape code
                     elif code >= 56320L && code <= 57343L then
-                        out <- JsHeap.concat out (unicodeEscape code)
-                    else
-                        out <- appendCodeUnit out code
+                        escape <- unicodeEscape code
+                    if JsHeap.kind escape <> JsHeap.ValueKind.undefined then
+                        if i > runStart then
+                            JsHeap.arrayPush parts (JsHeap.stringSlice text runStart (i - runStart)) |> ignore
+                        JsHeap.arrayPush parts escape |> ignore
+                        runStart <- i + 1L
                     i <- i + 1L
-                JsHeap.concat out (JsHeap.stringLiteral "\"")
+                if len > runStart then
+                    JsHeap.arrayPush parts (JsHeap.stringSlice text runStart (len - runStart)) |> ignore
+                JsHeap.arrayPush parts (JsHeap.stringLiteral "\"") |> ignore
+                JsHeap.arrayJoinFast parts (JsHeap.stringLiteral "")
 
         and isCallable (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
@@ -435,16 +445,16 @@ let objectQuotation : Expr<JsHeap.Value> =
                 let inner = JsHeap.concat indent gap
                 let separator =
                     if pretty then JsHeap.concat (JsHeap.stringLiteral ",\n") inner else JsHeap.stringLiteral ","
-                let mutable out = if pretty then JsHeap.concat (JsHeap.concat opening (JsHeap.stringLiteral "\n")) inner else opening
-                let mutable i = 0L
-                while i < count do
-                    if i > 0L then
-                        out <- JsHeap.concat out separator
-                    out <- JsHeap.concat out (JsHeap.arrayGetIndex members i)
-                    i <- i + 1L
+                // One join (the length summed first, every member copied once): appending
+                // member by member copied the text built so far each time, quadratic in
+                // the result (11,000 strings took minutes in a small heap).
+                let joined = JsHeap.arrayJoinFast members separator
                 if pretty then
-                    out <- JsHeap.concat (JsHeap.concat out (JsHeap.stringLiteral "\n")) indent
-                JsHeap.concat out closing
+                    JsHeap.concat
+                        (JsHeap.concat (JsHeap.concat (JsHeap.concat opening (JsHeap.stringLiteral "\n")) inner) joined)
+                        (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "\n") indent) closing)
+                else
+                    JsHeap.concat (JsHeap.concat opening joined) closing
 
         and stringifyArray (value: JsHeap.Value) (state: JsHeap.Value) (indent: JsHeap.Value) =
             enterValue state value |> ignore
