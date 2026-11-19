@@ -765,13 +765,14 @@ let private namedShapeParentFanoutBuf =
         0x500101000000L
         (namedShapeParentFanoutCapacity * namedShapeParentFanoutEntrySize)
 
-let resetNamedShapeFanoutTable () =
-    for i in 0 .. namedShapeParentFanoutCapacity - 1 do
-        let entry = namedShapeParentFanoutBuf + nativeint (i * namedShapeParentFanoutEntrySize)
-        Marshal.WriteInt64(entry, 0L)
-        Marshal.WriteInt64(entry + 8n, 0L)
+[<DllImport("libc", EntryPoint = "memset")>]
+extern nativeint private fanoutMemset(nativeint dest, int value, UIntPtr length)
 
-do resetNamedShapeFanoutTable()
+/// Every entry is two zero words (the table starts zero: a fresh fixed mapping). One memset of
+/// the 4 MiB: a world reset (every new document world) wrote it a word at a time.
+let resetNamedShapeFanoutTable () =
+    fanoutMemset(namedShapeParentFanoutBuf, 0,
+                 UIntPtr(uint64 (namedShapeParentFanoutCapacity * namedShapeParentFanoutEntrySize))) |> ignore
 
 let private regexCompileTraceCapacity = 4096
 let private regexCompileTraceCapacityL = int64 regexCompileTraceCapacity
