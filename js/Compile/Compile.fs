@@ -2156,28 +2156,31 @@ let initLazyCompilation (jit: JitCompiler) =
 
     // Build __compiledCount builtin: hand-assembled 0-param function
     // Returns the counter value as SMI: (value << 3) | 1
-    let buf = CodeBuffer()
-    // movabs rax, <counterAddr>   — 10 bytes
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 lazyCompileCounterAddr))
-    // mov rax, [rax]              — load counter value
-    buf.Emit(movRegMem Reg.RAX Reg.RAX)
-    // Include activation stubs. Those stubs patch an already-emitted direct
-    // function-table slot on first call, matching the lazy reachability event
-    // observed by this test builtin.
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Runtime.FuncTable.activationCountAddress())))
-    buf.Emit(movRegMem Reg.RDX Reg.RDX)
-    buf.Emit(X64.addRegReg Reg.RAX Reg.RDX)
-    // shl rax, 3                  — SMI shift
-    buf.Emit(X64.shlImm Reg.RAX 3)
-    // or rax, 1                   — SMI tag
-    buf.Emit(X64.orImm32 Reg.RAX 1)
-    // ret
-    buf.Emit(X64.ret ())
-    let addr, code = writeCodeBuffer jit buf
-    let funcAddr = int64 addr
-    Js.Runtime.BuiltinRegistry.registerByAddress "lazy_compiled_count" funcAddr 0
-    eprintfn "[lazy] initialized: counter at 0x%X, __compiledCount builtin at 0x%X (%d bytes)"
-        lazyCompileCounterAddr funcAddr code.Length
+    // It reads two fixed cells only, so the one a loaded snapshot registered (and the runtime
+    // image's `compiledCountNative` calls) is this process's as it stands.
+    if (Js.Runtime.BuiltinRegistry.tryGet "lazy_compiled_count").IsNone then
+        let buf = CodeBuffer()
+        // movabs rax, <counterAddr>   — 10 bytes
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 lazyCompileCounterAddr))
+        // mov rax, [rax]              — load counter value
+        buf.Emit(movRegMem Reg.RAX Reg.RAX)
+        // Include activation stubs. Those stubs patch an already-emitted direct
+        // function-table slot on first call, matching the lazy reachability event
+        // observed by this test builtin.
+        buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Runtime.FuncTable.activationCountAddress())))
+        buf.Emit(movRegMem Reg.RDX Reg.RDX)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.RDX)
+        // shl rax, 3                  — SMI shift
+        buf.Emit(X64.shlImm Reg.RAX 3)
+        // or rax, 1                   — SMI tag
+        buf.Emit(X64.orImm32 Reg.RAX 1)
+        // ret
+        buf.Emit(X64.ret ())
+        let addr, code = writeCodeBuffer jit buf
+        let funcAddr = int64 addr
+        Js.Runtime.BuiltinRegistry.registerByAddress "lazy_compiled_count" funcAddr 0
+        eprintfn "[lazy] initialized: counter at 0x%X, __compiledCount builtin at 0x%X (%d bytes)"
+            lazyCompileCounterAddr funcAddr code.Length
 
     // Debug helper for isolating lazy-call crashes: return JS undefined.
     let ubuf = CodeBuffer()

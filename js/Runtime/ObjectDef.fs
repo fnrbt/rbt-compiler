@@ -996,8 +996,6 @@ let publishGlobal (name: string) (valueBits: int64) =
     let nameBits = propertyNameValue name
     runObjectDefThunk (sprintf "objectdef-publish-global:%s" name) thunk [| valueBits; nameBits |] |> ignore
 
-let refreshLazyCompilationGlobals (jit: Js.Asm.Jit.JitCompiler) =
-    publishGlobal "compiledCountNative" (defineBuiltinFunctionValue0 jit "lazy_compiled_count")
 
 let publishContext (offset: int64) (valueBits: int64) =
     writeCtx64 (int offset) valueBits
