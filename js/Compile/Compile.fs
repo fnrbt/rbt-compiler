@@ -7529,6 +7529,17 @@ type private PersistentJitThread() =
 
 let private persistentJitThread = lazy (PersistentJitThread())
 
+/// A thread that runs document entries itself rather than handing each to the persistent JIT
+/// thread and waiting for it (two thread switches per entry): a process whose requests all
+/// enter the VM (the document worker) runs its request loop on it. An entry nested in one goes
+/// to the persistent thread as before.
+let mutable private documentEntryThread : System.Threading.Thread = null
+let mutable private documentEntryDepth = 0
+let createDocumentEntryThread (body: unit -> unit) =
+    let thread = System.Threading.Thread(body, jitExecutionThreadStackSize)
+    documentEntryThread <- thread
+    thread
+
 let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context allocation state with the heap before running JIT code.
     // R14 is loaded from the fixed compressed-pointer base. YoungFromBase and
@@ -7612,7 +7623,11 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
                 jitException <- ex) ()
     // A document entry (no microtask drain: VmEntry's dispatcher) runs on the persistent JIT
     // thread; everything else, and an entry nested in one, on a thread of its own.
-    if not drainMicrotasks && not (persistentJitThread.Force().IsCurrent) then
+    if not drainMicrotasks && documentEntryDepth = 0
+       && obj.ReferenceEquals(System.Threading.Thread.CurrentThread, documentEntryThread) then
+        documentEntryDepth <- 1
+        try body () finally documentEntryDepth <- 0
+    elif not drainMicrotasks && not (persistentJitThread.Force().IsCurrent) then
         persistentJitThread.Value.Run body
     else
         let thread = System.Threading.Thread(body, jitExecutionThreadStackSize)
