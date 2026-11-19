@@ -750,6 +750,7 @@ let ensureJitInitialized() =
                     with ex ->
                         warnNoSnapshot snapPath ex.Message
                         None
+        Js.Runtime.Snapshot.phaseProbe "runtime.snapshot-loaded"
         let jit =
             match snapshotLoaded with
             | Some loaded -> loaded.Jit
@@ -761,6 +762,7 @@ let ensureJitInitialized() =
             // Override with JS_HEAP_SIZE_MB to force smaller heaps while debugging GC.
             Js.Runtime.Heap.init(getConfiguredHeapSizeBytes ())
         initHeapState()
+        Js.Runtime.Snapshot.phaseProbe "runtime.heap-init"
         // Snapshot covers only the slow JIT-compile artifacts (compiled
         // builtins, IC slow path, GC trampoline, TypeError stub). Heap, context,
         // shape table, and validity cells are populated by the runtime image or
@@ -862,6 +864,7 @@ let ensureJitInitialized() =
         Js.Runtime.Roots.publishNativeRootTableToContext()
         let t3 = sw.ElapsedMilliseconds
 
+        Js.Runtime.Snapshot.phaseProbe "runtime.core-init"
         eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
             t0 (t1-t0) (t2-t1) (t3-t2) t3
 
@@ -900,10 +903,13 @@ let ensureJitInitialized() =
             | Some snapPath ->
                 saveRuntimeExtensionSnapshot snapPath jit [||] "base" |> ignore
         newWorldFromRuntimeImage()
+        Js.Runtime.Snapshot.phaseProbe "runtime.world-from-image"
         if loadedRuntimeExtensionApplied then
             Js.Compile.Compile.initLazyCompilation jit
             Js.Runtime.ObjectDef.refreshLazyCompilationGlobals jit
+            Js.Runtime.Snapshot.phaseProbe "runtime.lazy-compilation"
             recaptureRuntimeImageForCurrentWorld ()
+            Js.Runtime.Snapshot.phaseProbe "runtime.image-recaptured"
         globalTestJit <- Some jit
         // JS_PERFMAP=1: the runtime's symbols are on disk before any script runs, so a
         // fault report (tools/gc-trap.sh) can name runtime functions in suites that

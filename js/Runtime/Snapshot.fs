@@ -84,6 +84,9 @@ let private MAGIC = "BLV4SNAP"
 [<Literal>]
 let private VERSION = 14u
 
+/// Start-up phase marks: the host sets it to time snapshot loading (no-op by default).
+let mutable phaseProbe: string -> unit = ignore
+
 type RuntimeThunkEntry =
     { Label: string
       Address: int64 }
@@ -857,7 +860,9 @@ let load (path: string) : LoadedSnapshot =
         failwithf "Snapshot version mismatch: got %d, want %d" version VERSION
     let _createdUnix = readI64 r
     let savedHash = readBytes r 32
+    phaseProbe "snapshot.load.open"
     let currentHash = computeSnapshotKey ()
+    phaseProbe "snapshot.load.key"
     if not (System.Linq.Enumerable.SequenceEqual(savedHash, currentHash)) then
         if allowStaleSnapshotForFastIteration () then
             eprintfn "[snapshot] WARNING: loading stale snapshot because JS_SNAPSHOT_ALLOW_STALE=1"
@@ -878,6 +883,7 @@ let load (path: string) : LoadedSnapshot =
     let importSlots = readImportSlots r
     Js.Asm.Memory.ImportSlots.restore importSlots
     let unresolvedImports = resolveImportSlots importSlots
+    phaseProbe "snapshot.load.relocations-imports"
     let savedRanges = segHeaders |> Array.map (fun (b, used) -> nativeint b, used)
     // Room for code emitted after load (page scripts, callback stubs).
     let regionSize = 256 * 1024 * 1024
@@ -926,6 +932,7 @@ let load (path: string) : LoadedSnapshot =
                     let execAddr = segs.[i].Write(bytes)
                     Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 execAddr, bytes.Length)
             jit, segBases
+    phaseProbe "snapshot.load.map-code"
     let segData = savedRanges
     // Compile-time mutable cells (IC slow path, TypeError throw, GC
     // trampoline).  These addresses live inside the saved JIT
@@ -979,6 +986,7 @@ let load (path: string) : LoadedSnapshot =
     // stub is subsequently patched/replaced by registerHeapExhaustedCallback.
     Js.IR.LowCodeGen.setOldAllocHandler (Js.Runtime.BuiltinRegistry.getAddress "gc_old_alloc")
     Js.IR.LowCodeGen.setHeapExhaustedHandler (Js.Runtime.BuiltinRegistry.getAddress "gc_heap_exhausted")
+    phaseProbe "snapshot.load.builtins"
     let runtimeExtension =
         if fs.Position < fs.Length && readU8 r <> 0uy then
             let funcTable = readFuncTableSnapshot r |> relocateFuncTableSnapshot segData segBases
@@ -996,6 +1004,7 @@ let load (path: string) : LoadedSnapshot =
             Some { FuncTable = funcTable; RuntimeImage = runtimeImage; Thunks = thunks }
         else
             None
+    phaseProbe "snapshot.load.image"
     { Jit = jit; RuntimeExtension = runtimeExtension }
 
 /// Check a completed file before publishing it, without mapping JIT code or
