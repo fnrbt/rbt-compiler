@@ -528,6 +528,8 @@ module PrebuiltRangeError =
            "js_throw_invalid_string_length"; "js_throw_out_of_memory" |]
     /// What an AllocBytes with no second operand throws when the heap has no room.
     let AllocBytesDefault = OutOfMemory
+    /// The longest string: its length is the 24 bits above the tag byte of the header.
+    let MaxStringLength = 16777215L
 
 // ============================================================================
 // Type-Safe Accessor Modules
