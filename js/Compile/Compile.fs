@@ -3351,76 +3351,89 @@ let initTypeErrorThrow (jit: JitCompiler) =
     let funcAddr = int64 addr
     Js.IR.LowCodeGen.setTypeErrorThrow funcAddr
 
-/// Initialize RangeError throw infrastructure for native runtime builtins.
+/// Initialize RangeError throw infrastructure for native runtime builtins: one
+/// no-argument thrower per pre-built RangeError (TypedPtr.PrebuiltRangeError), each
+/// raising its own message.
 let initRangeErrorThrow (jit: JitCompiler) =
-    let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    let emitThrower (name: string) (index: int64) =
+        let buf = CodeBuffer()
+        buf.Emit(X64.push Reg.RBX)
+        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
 
-    let handlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
-    let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
-    let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    let rangeErrorDisp = int ContextOffsets.RangeErrorValue - ContextSize
-    let typeErrorUndefDisp = int ContextOffsets.TypeErrorUndefinedValue - ContextSize
-    let emitLoadCtx (dst: Reg) (disp: int) =
-        if disp >= -128 && disp <= 127 then
-            buf.Emit(movRegMemDisp8 dst Reg.R14 (int8 disp))
-        else
-            buf.Emit(movRegMemDisp32 dst Reg.R14 disp)
-    let emitStoreCtx (disp: int) (src: Reg) =
-        if disp >= -128 && disp <= 127 then
-            buf.Emit(movMemDisp8Reg Reg.R14 (int8 disp) src)
-        else
-            buf.Emit(movMemDisp32Reg Reg.R14 disp src)
+        let handlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
+        let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
+        let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
+        let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+        let rangeErrorDisp = int ContextOffsets.RangeErrorValue - ContextSize
+        let typeErrorUndefDisp = int ContextOffsets.TypeErrorUndefinedValue - ContextSize
+        let emitLoadCtx (dst: Reg) (disp: int) =
+            if disp >= -128 && disp <= 127 then
+                buf.Emit(movRegMemDisp8 dst Reg.R14 (int8 disp))
+            else
+                buf.Emit(movRegMemDisp32 dst Reg.R14 disp)
+        let emitStoreCtx (disp: int) (src: Reg) =
+            if disp >= -128 && disp <= 127 then
+                buf.Emit(movMemDisp8Reg Reg.R14 (int8 disp) src)
+            else
+                buf.Emit(movMemDisp32Reg Reg.R14 disp src)
 
-    emitLoadCtx Reg.RAX rangeErrorDisp
-    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
-    buf.Emit(X64.jneRel32 0)
-    let jneHaveRangeErrorPatch = buf.Position - 4
-    emitLoadCtx Reg.RAX typeErrorUndefDisp
-    let haveRangeErrorPos = buf.Position
-    buf.PatchInt32(jneHaveRangeErrorPatch, haveRangeErrorPos - (jneHaveRangeErrorPatch + 4))
+        // RangeErrorValue holds the array of pre-built errors (TypedPtr.PrebuiltRangeError):
+        // element `index`, a 32-bit reference (zero-extended: a heap reference has tag 0).
+        // Before the runtime has built it (start-up), the pre-built TypeError.
+        emitLoadCtx Reg.RAX rangeErrorDisp
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        buf.Emit(X64.jeRel32 0)
+        let jeNoRangeErrorsPatch = buf.Position - 4
+        buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R14 Reg.RAX 1
+                     (int8 (Js.QuoteLang.TypedPtr.Offsets.ArrayData + index * 4L)))
+        buf.Emit(X64.jmpRel32 0)
+        let jmpHaveRangeErrorPatch = buf.Position - 4
+        buf.PatchInt32(jeNoRangeErrorsPatch, buf.Position - (jeNoRangeErrorsPatch + 4))
+        emitLoadCtx Reg.RAX typeErrorUndefDisp
+        let haveRangeErrorPos = buf.Position
+        buf.PatchInt32(jmpHaveRangeErrorPatch, haveRangeErrorPos - (jmpHaveRangeErrorPatch + 4))
 
-    emitStoreCtx allocPtrDisp Reg.R12
-    emitLoadCtx Reg.RDX handlerChainDisp
-    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-    buf.Emit(X64.jeRel32 0)
-    let patchOffset = buf.Position - 4
-    buf.Emit(movRegMemDisp8 Reg.R8 Reg.RDX 8y)
-    buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)
-    buf.Emit(movRegMem Reg.R9 Reg.RDX)
-    emitStoreCtx handlerChainDisp Reg.R9
-    emitStoreCtx exceptionValueDisp Reg.RAX
-    buf.Emit(movRegMem Reg.RBX Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)
-    buf.Emit(jmpReg Reg.R8)
+        emitStoreCtx allocPtrDisp Reg.R12
+        emitLoadCtx Reg.RDX handlerChainDisp
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0)
+        let patchOffset = buf.Position - 4
+        buf.Emit(movRegMemDisp8 Reg.R8 Reg.RDX 8y)
+        buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)
+        buf.Emit(movRegMem Reg.R9 Reg.RDX)
+        emitStoreCtx handlerChainDisp Reg.R9
+        emitStoreCtx exceptionValueDisp Reg.RAX
+        buf.Emit(movRegMem Reg.RBX Reg.RBX)
+        buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)
+        buf.Emit(jmpReg Reg.R8)
 
-    let abortPos = buf.Position
-    buf.PatchInt32(patchOffset, abortPos - (patchOffset + 4))
-    emitStoreCtx exceptionValueDisp Reg.RAX
-    emitLoadCtx Reg.RDI entryRBPDisp
-    buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
-    buf.Emit(X64.jeRel32 0)
-    let jeFallbackPatch = buf.Position - 4
-    buf.Emit(movRegMem Reg.RBX Reg.RBX)
-    emitStoreCtx allocPtrDisp Reg.R12
-    buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDI -32y)
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI -24y)
-    buf.Emit(movRegMemDisp8 Reg.R13 Reg.RDI -16y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI -8y)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RDI)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-    let fallbackPos = buf.Position
-    buf.PatchInt32(jeFallbackPatch, fallbackPos - (jeFallbackPatch + 4))
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.ret ())
+        let abortPos = buf.Position
+        buf.PatchInt32(patchOffset, abortPos - (patchOffset + 4))
+        emitStoreCtx exceptionValueDisp Reg.RAX
+        emitLoadCtx Reg.RDI entryRBPDisp
+        buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+        buf.Emit(X64.jeRel32 0)
+        let jeFallbackPatch = buf.Position - 4
+        buf.Emit(movRegMem Reg.RBX Reg.RBX)
+        emitStoreCtx allocPtrDisp Reg.R12
+        buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDI -32y)
+        buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI -24y)
+        buf.Emit(movRegMemDisp8 Reg.R13 Reg.RDI -16y)
+        buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI -8y)
+        buf.Emit(X64.movRegReg Reg.RSP Reg.RDI)
+        buf.Emit(X64.pop Reg.RBP)
+        buf.Emit(X64.ret ())
+        let fallbackPos = buf.Position
+        buf.PatchInt32(jeFallbackPatch, fallbackPos - (jeFallbackPatch + 4))
+        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+        buf.Emit(X64.pop Reg.RBX)
+        buf.Emit(X64.ret ())
 
-    let code = buf.ToArray()
-    let funcAddr = int64 (jit.WriteCode(code))
-    Js.Runtime.BuiltinRegistry.registerByAddress "js_throw_range_error" funcAddr 0
+        let code = buf.ToArray()
+        let funcAddr = int64 (jit.WriteCode(code))
+        Js.Runtime.BuiltinRegistry.registerByAddress name funcAddr 0
+    Js.QuoteLang.TypedPtr.PrebuiltRangeError.throwerNames
+    |> Array.iteri (fun index name -> emitThrower name (int64 index))
 
 let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let prev = useBaselineJIT
@@ -7553,6 +7566,17 @@ type private PersistentJitThread() =
 
 let private persistentJitThread = lazy (PersistentJitThread())
 
+/// A thread that runs document entries itself rather than handing each to the persistent JIT
+/// thread and waiting for it (two thread switches per entry): a process whose requests all
+/// enter the VM (the document worker) runs its request loop on it. An entry nested in one goes
+/// to the persistent thread as before.
+let mutable private documentEntryThread : System.Threading.Thread = null
+let mutable private documentEntryDepth = 0
+let createDocumentEntryThread (body: unit -> unit) =
+    let thread = System.Threading.Thread(body, jitExecutionThreadStackSize)
+    documentEntryThread <- thread
+    thread
+
 let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context allocation state with the heap before running JIT code.
     // R14 is loaded from the fixed compressed-pointer base. YoungFromBase and
@@ -7636,7 +7660,11 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
                 jitException <- ex) ()
     // A document entry (no microtask drain: VmEntry's dispatcher) runs on the persistent JIT
     // thread; everything else, and an entry nested in one, on a thread of its own.
-    if not drainMicrotasks && not (persistentJitThread.Force().IsCurrent) then
+    if not drainMicrotasks && documentEntryDepth = 0
+       && obj.ReferenceEquals(System.Threading.Thread.CurrentThread, documentEntryThread) then
+        documentEntryDepth <- 1
+        try body () finally documentEntryDepth <- 0
+    elif not drainMicrotasks && not (persistentJitThread.Force().IsCurrent) then
         persistentJitThread.Value.Run body
     else
         let thread = System.Threading.Thread(body, jitExecutionThreadStackSize)

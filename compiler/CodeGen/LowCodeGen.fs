@@ -3735,6 +3735,7 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "ArraySet", [_; _; _]
     | "AllocPtrSet", [_]
     | "AllocBytes", [_]
+    | "AllocBytes", [_; Lit _]
     | "HeapBase", []
     | "CtxPtr", []
     | "MemCopy", [_; _; _]
@@ -6341,7 +6342,14 @@ let rec private genPrimopWithCallerSaved
         ]
 
     // Allocation pointer operations (R12 is alloc ptr)
-    | LowBuiltin("AllocBytes"), [byteLen] ->
+    | LowBuiltin("AllocBytes"), (byteLen :: failure) ->
+        // The optional second operand (a literal) picks the pre-built RangeError thrown
+        // when the heap has no room for the block (TypedPtr.PrebuiltRangeError).
+        let failureIndex =
+            match failure with
+            | [ Lit index ] -> index
+            | _ -> Js.QuoteLang.TypedPtr.PrebuiltRangeError.AllocBytesDefault
+        let failureThrower = Js.QuoteLang.TypedPtr.PrebuiltRangeError.throwerNames.[int failureIndex]
         let allocatedCallerSaved = defaultArg callerSavedRegs allocatableRegs
         // The block is zero-filled: its only user is Arr.create, whose header
         // announces the full element count at once, so an array that is still being
@@ -6450,8 +6458,8 @@ let rec private genPrimopWithCallerSaved
                         // string of 300 MB). Only where the thrower does not exist yet
                         // (runtime start-up) or finds nobody to unwind to does the
                         // process end.
-                        if BuiltinRegistry.isRegistered builtins "js_throw_range_error" then
-                            CallAddr (BuiltinRegistry.getAddress builtins "js_throw_range_error")
+                        if BuiltinRegistry.isRegistered builtins failureThrower then
+                            CallAddr (BuiltinRegistry.getAddress builtins failureThrower)
                         Instr(andImmBest Reg.RSP -16)
                         pushImm64Best 2L
                         pushImm64Best 2L
