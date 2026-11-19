@@ -3540,7 +3540,16 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let next = oldCurBase + live + headroom
                 store64i (ctxAddr + oldLimitOffset) (if next < oldCurEnd then next else oldCurEnd) |> ignore
                 let protectFrom = (oldCurBase0 + 4095L) &&& ~~~4095L
-                let protectEnd = (oldUsedEnd + 4095L) &&& ~~~4095L
+                // Whole pages of the evacuated space only. The spaces are not page aligned
+                // (the heap starts after the context prefix): rounding the used end up could
+                // pass the end of the space, and when the evacuated space was full to its
+                // last partial page, its release zeroed the first bytes of the next space -
+                // the other old space, where the collection had just copied the global object
+                // first (all its properties gone: `Object` undefined, an uncatchable
+                // `undefined` thrown by the missing-global path), or the permanent space.
+                let usedPagesEnd = (oldUsedEnd + 4095L) &&& ~~~4095L
+                let spacePagesEnd = (oldCurBase0 + oldSpaceSize) &&& ~~~4095L
+                let protectEnd = if usedPagesEnd < spacePagesEnd then usedPagesEnd else spacePagesEnd
                 if gcPoisonMode = 2L then
                     gc_protect_range protectFrom (((oldCurBase0 + oldSpaceSize) &&& ~~~4095L) - protectFrom) 0L |> ignore
                 elif gcPoisonMode = 1L then
@@ -3548,7 +3557,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     while poisonAt + 8L <= oldUsedEnd do
                         store64i poisonAt 0xFFFFFFF8FFFFFFF8L |> ignore
                         poisonAt <- poisonAt + 8L
-                else
+                elif protectEnd > protectFrom then
                     gc_release_range protectFrom (protectEnd - protectFrom) |> ignore
             // JS_GC_POISON: nothing may refer to the evacuated nursery any more.
             if gcPoisonMode = 2L then
