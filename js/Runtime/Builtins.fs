@@ -3683,7 +3683,12 @@ let arr_len_smi (arr: int64) : int64 = builtinStub "arr_len_smi"
 let arr_get (arr: int64) (idx: int64) : int64 = builtinStub "arr_get"
 let arr_get_index (arr: int64) (idx: int64) : int64 = builtinStub "arr_get_index"
 let arr_set (arr: int64) (idx: int64) (value: int64) : int64 = builtinStub "arr_set"
+/// The no-argument RangeError throwers (Compile.initRangeErrorThrow), one pre-built error
+/// each (TypedPtr.PrebuiltRangeError): "Invalid array length", "Offset is outside the
+/// bounds of the DataView", "Invalid string length".
 let js_throw_range_error () : int64 = builtinStub "js_throw_range_error"
+let js_throw_dataview_range_error () : int64 = builtinStub "js_throw_dataview_range_error"
+let js_throw_invalid_string_length () : int64 = builtinStub "js_throw_invalid_string_length"
 let method_arr_push (arr: int64) (value: int64) : int64 = builtinStub "method_arr_push"
 let js_object_define_property (_this: int64) (obj: int64) (nameStr: int64) (desc: int64) : int64 = builtinStub "js_object_define_property"
 let js_object_get_own_property_descriptor (_this: int64) (obj: int64) (nameStr: int64) : int64 = builtinStub "js_object_get_own_property_descriptor"
@@ -4391,6 +4396,8 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropStructNewShape @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropStruct @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_range_error @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_dataview_range_error @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_invalid_string_length @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectProp @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDictInsert @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGet @>)
@@ -15119,7 +15126,7 @@ let createJsDataViewConstructorBuiltin (ctxAddr: int64) : Builtin =
                 else sourceLength - byteOffset
             if byteLength < 0L || byteOffset + byteLength > sourceLength then invalidRange <- true
             if invalidRange then
-                js_throw_range_error () |> ignore
+                js_throw_dataview_range_error () |> ignore
             let viewBits = obj_create_default 0L
             objSetNamedObjectPropStruct viewBits (int64 (Str.literal "buffer")) bufferValue |> ignore
             objSetNamedObjectPropStruct viewBits (int64 (Str.literal "byteOffset")) (int64 (mkSmi (int32 byteOffset))) |> ignore
@@ -15383,7 +15390,7 @@ let createJsDataViewGetUint8Builtin () : Builtin =
 
             if value < 0L then
                 if missCounter = missBoundsCounterAddr then
-                    js_throw_range_error () |> ignore
+                    js_throw_dataview_range_error () |> ignore
                 if perfEnabled then
                     store64i slowCounterAddr (load64i slowCounterAddr + 1L) |> ignore
                 let slowThis = if thisTag >= 0L then thisLive else thisArg

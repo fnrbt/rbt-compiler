@@ -436,6 +436,22 @@ let private jsStringHeaderExpr (len: HL.Expr) =
 let private arrayIntField (value: HL.Expr) =
     HL.Op(IAnd W64, [value; HL.Lit (HL.LInt 0x7FFFFFFFL)])
 
+/// The block of a new string of `len` code units (Str.create, Str.sub). A short one is
+/// written at the allocation pointer, inside the nursery reserve (Context.nurseryReserveBytes,
+/// 64 KB); a long one is allocated with its size (AllocBytes: checked against the nursery,
+/// twice), so it cannot run past the semispace. A block the heap has no room for throws
+/// RangeError "Invalid string length".
+let private jsStringAllocExpr (len: HL.Expr) =
+    let bytes =
+        HL.Op(IAnd W64,
+            [HL.Op(IAdd W64, [HL.Op(IShl W64, [len; HL.Lit (HL.LInt 1L)]); HL.Lit (HL.LInt 11L)])
+             HL.Lit (HL.LInt -8L)])
+    HL.IfRawBool(
+        HL.Op(ICmp(W64, Lt), [len; HL.Lit (HL.LInt 16384L)]),
+        HL.runtimeBuiltin "AllocPtr" [],
+        HL.runtimeBuiltin "AllocBytes"
+            [bytes; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.PrebuiltRangeError.InvalidStringLength)])
+
 let private jsStringLengthFromHeaderExpr (header: HL.Expr) =
     HL.Op(IShrU W64, [header; intLit 8L])
 
@@ -4785,20 +4801,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let lenVar = Ident.gen "__str_len"
         let lenRef = HL.Var lenVar
         let header = jsStringHeaderExpr lenRef
-        // A string is written at the allocation pointer with no size check; the
-        // nursery reserve (Context.nurseryReserveBytes, 64 KB) covers that for a
-        // short one. A long one is allocated with its size (AllocBytes: checked
-        // against the nursery, twice), so it cannot run past the semispace.
-        // Str.finish commits the same end address either way.
-        let bytes =
-            HL.Op(IAnd W64,
-                [HL.Op(IAdd W64, [HL.Op(IShl W64, [lenRef; HL.Lit (HL.LInt 1L)]); HL.Lit (HL.LInt 11L)])
-                 HL.Lit (HL.LInt -8L)])
-        let alloc =
-            HL.IfRawBool(
-                HL.Op(ICmp(W64, Lt), [lenRef; HL.Lit (HL.LInt 16384L)]),
-                runtimeBuiltin "AllocPtr" [],
-                runtimeBuiltin "AllocBytes" [bytes])
+        // jsStringAllocExpr: a long string is allocated with its size. Str.finish
+        // commits the same end address either way.
+        let alloc = jsStringAllocExpr lenRef
         (HL.Let([lenVar], lenImp,
             HL.Let([Ident.gen v], alloc,
                 HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
@@ -4899,15 +4904,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let lenVar = Ident.gen "__sub_alloc_len"
         let lenRef = HL.Var lenVar
         let header = jsStringHeaderExpr lenRef
-        let bytes =
-            HL.Op(IAnd W64,
-                [HL.Op(IAdd W64, [HL.Op(IShl W64, [lenRef; HL.Lit (HL.LInt 1L)]); HL.Lit (HL.LInt 11L)])
-                 HL.Lit (HL.LInt -8L)])
-        let alloc =
-            HL.IfRawBool(
-                HL.Op(ICmp(W64, Lt), [lenRef; HL.Lit (HL.LInt 16384L)]),
-                runtimeBuiltin "AllocPtr" [],
-                runtimeBuiltin "AllocBytes" [bytes])
+        let alloc = jsStringAllocExpr lenRef
         (HL.Let([lenVar], lenImp,
             HL.Let([Ident.gen v], alloc,
                 HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
@@ -5248,7 +5245,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]), arrayIntField cap),
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef)]), HL.Lit (HL.LInt 0L)), vRef))))
         (HL.Let([countVar], countImp,
-            HL.Let([v], runtimeBuiltin "AllocBytes" [allocBytes],
+            HL.Let([v], runtimeBuiltin "AllocBytes"
+                            [allocBytes; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.PrebuiltRangeError.InvalidArrayLength)],
                 HL.IfRawBool(isLarge, largeInit, smallInit))), TInt64, env')
 
     // Arr.finish: int64 → int64 (reserve capacity, bump alloc, return offset)
