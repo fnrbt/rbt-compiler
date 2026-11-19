@@ -337,9 +337,14 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LLetCont(name, pars, _, contBody, body) ->
             if ctx.CatchHandlerConts.Contains(Ident.toLabel name) && not (ctx.LoopConts.ContainsKey(name)) then
                 let labelName = (+) "join_" (Ident.toLabel name)
+                // A handler's parameter receives the thrown value.
                 let paramVregs = pars |> List.map (fun p ->
-                    let v = ctx.NextVReg
+                    let id = ctx.NextVReg
                     ctx.NextVReg <- ctx.NextVReg + 1
+                    let v =
+                        match IdentKinds.tryFind p with
+                        | Some kind -> Low.VReg.stated id kind
+                        | None -> Low.VReg.assumed id ValueKind.Value
                     ctx.Vars.[p] <- v
                     v)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
@@ -369,10 +374,21 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LAppCont _ | LThrow _ | LHalt _ -> ()
     scan e
 
-let fresh (ctx: LowerCtx) : Low.VReg =
+/// The next register number (also used for unique label names).
+let freshNumber (ctx: LowerCtx) : int =
     let v = ctx.NextVReg
     ctx.NextVReg <- ctx.NextVReg + 1
     v
+
+/// A fresh register; `make` gives it its kind (Low.VReg.stated / assumed / pending, Low.primResult).
+let fresh (ctx: LowerCtx) (make: int -> Low.VReg) : Low.VReg =
+    make (freshNumber ctx)
+
+/// The kind of a copy of `atom`: its source's (a literal: a stated integer).
+let copyOf (atom: Low.Atom) : int -> Low.VReg =
+    match atom with
+    | Low.Vreg source -> fun id -> Low.VReg.like id source
+    | Low.Lit _ -> fun id -> Low.VReg.stated id ValueKind.Int
 
 let getVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
     match ctx.Vars.TryGetValue(name) with
@@ -401,8 +417,14 @@ let getVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
                 (snd name)
                 nearVars
 
-let bindVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
-    let v = fresh ctx
+/// A fresh register for `name`: of the kind the front-end stated for the identifier
+/// (IdentKinds), else of the kind `make` gives it.
+let bindVar (ctx: LowerCtx) (name: Ident) (make: int -> Low.VReg) : Low.VReg =
+    let id = freshNumber ctx
+    let v =
+        match IdentKinds.tryFind name with
+        | Some kind -> Low.VReg.stated id kind
+        | None -> make id
     ctx.Vars.[name] <- v
     v
 
@@ -436,12 +458,12 @@ let lowerValues (ctx: LowerCtx) (vs: LValue list) : Low.Atom list =
 /// linear lowerings) and captured by the returned wrapper, which the frame
 /// machinery invokes with the fully-lowered continuation.
 let private coercibleReadWrapper (ctx: LowerCtx) (objAtom: Low.Atom) : (Low.Expr -> Low.Expr) =
-    let tagReg = fresh ctx
-    let maskedReg = fresh ctx
-    let isNullishReg = fresh ctx
-    let isNullReg = fresh ctx
-    let errNullReg = fresh ctx
-    let errUndefReg = fresh ctx
+    let tagReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+    let maskedReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+    let isNullishReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+    let isNullReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+    let errNullReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
+    let errUndefReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
     // The runtime context lives just below the heap base: field f is at
     // [R14 + (f - ContextSize)] (R14 = heapBase), exactly as Context.loadField and
     // the baseline TypeError trampoline address it. LetHeapLoad(_, _, Lit 0L, d)
@@ -494,7 +516,7 @@ let private tryBindLinearPrimCse (ctx: LowerCtx) (cse: LinearPrimCse) (var: Iden
             ctx.Vars.[var] <- existing
             Some existing
         | false, _ ->
-            let vreg = bindVar ctx var
+            let vreg = bindVar ctx var (fun id -> Low.primResult id prim)
             cse.[key] <- vreg
             None
 
@@ -699,7 +721,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         let mutable res = tail
         for i = pairs.Length - 1 downto 0 do
             let (p, _) = pairs.[i]
-            let vreg = bindVar ctx p
+            let vreg = bindVar ctx p (copyOf argAtoms.[i])
             let atom = argAtoms.[i]
             res <- Low.LetAtom(vreg, atom, res)
         res
@@ -728,26 +750,26 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     ctx.Vars.[var] <- getVar ctx source
                     cur <- body
                 | LLetVal(var, value, body) ->
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Int)
                     let atom = lowerValue ctx value
                     frames.Add(fun b -> Low.LetAtom(vreg, atom, b)); cur <- body
                 | LLetPrim(var, LinearBuiltinName "js_arg_count", [], body) ->
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Int)
                     let envAdj = if ctx.HasEnvParam then 1 else 0
                     let totalAdj = envAdj + ctx.CaptureParamCount
                     if totalAdj > 0 then
-                        let rawReg = fresh ctx
+                        let rawReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
                         frames.Add(fun b -> Low.LetArgCount(rawReg, Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg rawReg; Low.Lit (int64 totalAdj)], b)))
                     else
                         frames.Add(fun b -> Low.LetArgCount(vreg, b))
                     cur <- body
                 | LLetPrim(var, LinearBuiltinName "js_args_base", [], body) ->
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let envAdj = if ctx.HasEnvParam then 8 else 0
                     let captureAdj = ctx.CaptureParamCount * 8
                     let totalBaseAdj = envAdj + captureAdj
                     if totalBaseAdj > 0 then
-                        let rawReg = fresh ctx
+                        let rawReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                         frames.Add(fun b -> Low.LetArgsBase(rawReg, Low.LetPrim(vreg, Low.LowOp(IAdd W64), [Low.Vreg rawReg; Low.Lit (int64 totalBaseAdj)], b)))
                     else
                         frames.Add(fun b -> Low.LetArgsBase(vreg, b))
@@ -765,19 +787,19 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LLetPrim(var, LinearBuiltinName "AllocPtr", [], body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     frames.Add(fun b -> Low.LetAllocPtr(vreg, b))
                     cur <- body
                 | LLetPrim(var, LinearBuiltinName "fsharp_resize_array_new", [], body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
                     // An empty array is the inline allocation of the array literal `[]` (room for
                     // four elements), not a runtime call per ResizeArray.
                     frames.Add(fun b -> Low.LetJsNewArray(vreg, [], b))
                     cur <- body
                 | LLetPrim(var, LinearBuiltinName name, args, body) when Low.isHeapRecordConstructorName name ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
                     let elemAtoms = lowerValues ctx args
                     frames.Add(fun b -> Low.LetHeapRecord(vreg, Low.heapRecord name, elemAtoms, b))
                     cur <- body
@@ -794,11 +816,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             cur <- body
                     else
                         clearLinearPrimCse cse
-                        let vreg = bindVar ctx var
+                        let vreg = bindVar ctx var (fun id -> Low.primResult id prim')
                         frames.Add(fun b -> Low.LetPrim(vreg, prim', largs, b))
                         cur <- body
                 | LLetLoad(var, width, ptr, body) ->
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id (if width = W32 then ValueKind.Value else ValueKind.Int))
                     let ptrAtom = lowerValue ctx ptr
                     frames.Add(fun b -> Low.LetLoad(vreg, width, ptrAtom, b)); cur <- body
                 | LStore(width, ptr, value, body) ->
@@ -808,10 +830,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     frames.Add(fun b -> Low.Store(width, ptrAtom, valAtom, b)); cur <- body
                 | LLetAllocBox(var, initial, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
                     let initAtom = lowerValue ctx initial
-                    let allocPtrReg = fresh ctx
-                    let newAllocPtrReg = fresh ctx
+                    let allocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                    let newAllocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     frames.Add(fun b ->
                         Low.LetAllocPtr(allocPtrReg,
                             Low.LetPrim(vreg, Low.runtimeLowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
@@ -821,7 +843,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                             Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.ValueOffset, initAtom, b)))))))
                     cur <- body
                 | LLetLoadBox(var, box, body) ->
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                     let boxAtom = lowerValue ctx box
                     frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, boxAtom, BoxLayout.ValueOffset, b))
                     cur <- body
@@ -833,11 +855,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LLetMakeClosure(var, funcName, captures, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
                     let funcLabel = Ident.toLabel funcName
                     let closureSize = ClosureLayout.size (List.length captures)
-                    let allocPtrReg = fresh ctx
-                    let newAllocPtrReg = fresh ctx
+                    let allocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                    let newAllocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let smiIdx = reserveFuncTableSlot funcLabel
                     let headerVal = 3L ||| (ClosureLayout.HeaderMagic <<< 8) ||| ((4L + int64 captures.Length) <<< 16)
                     let callMetaVal =
@@ -884,13 +906,14 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                                         Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CallMetaOffset, Low.Lit callMetaVal, cont))))))))))
                     cur <- body
                 | LLetEnvGet(var, env, slot, body) ->
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                     let envReg = getVar ctx env
                     frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, Low.Vreg envReg, ClosureLayout.captureOffset slot, b))
                     cur <- body
                 | LLetJsPropGet(var, obj, prop, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let getPrim = Low.javaScriptLowBuiltin "baseline_named_get"
+                    let vreg = bindVar ctx var (fun id -> Low.primResult id getPrim)
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     let coercible = coercibleReadWrapper ctx objAtom
@@ -898,37 +921,40 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     // invokes a getter. (The by-value read used here before answers an
                     // accessor property with the accessor sentinel and leaves the call to
                     // its caller, so on this tier `o.x` of a getter was the sentinel.)
-                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, Low.javaScriptLowBuiltin "baseline_named_get", [objAtom; keyAtom], b))); cur <- body
+                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, getPrim, [objAtom; keyAtom], b))); cur <- body
                 | LJsPropSet(obj, prop, value, body) ->
                     clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.javaScriptLowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
+                    let setPrim = Low.javaScriptLowBuiltin "obj_set_by_val"
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.primResult id setPrim), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsPropGetDyn(var, obj, key, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let getPrim = Low.javaScriptLowBuiltin "js_get_by_val"
+                    let vreg = bindVar ctx var (fun id -> Low.primResult id getPrim)
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
                     let coercible = coercibleReadWrapper ctx objAtom
-                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, Low.javaScriptLowBuiltin "js_get_by_val", [objAtom; keyAtom], b))); cur <- body
+                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, getPrim, [objAtom; keyAtom], b))); cur <- body
                 | LJsPropSetDyn(obj, key, value, body) ->
                     clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.javaScriptLowBuiltin "js_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
+                    let setPrim = Low.javaScriptLowBuiltin "js_set_by_val"
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.primResult id setPrim), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsNewArray(var, elems, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
                     let elemAtoms = lowerValues ctx elems
                     frames.Add(fun b -> Low.LetJsNewArray(vreg, elemAtoms, b)); cur <- body
                 | LLetFuncAddr(var, funcName, body) ->
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     frames.Add(fun b -> Low.LetFuncAddr(vreg, Ident.toLabel funcName, b)); cur <- body
                 | LLetICGet(var, obj, propHash, icDataAddr, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                     let objAtom = lowerValue ctx obj
                     // Same RequireObjectCoercible guard as the plain reads: HlIcSeed
                     // rewrites an in-loop named read to this IC node, so a nullish
@@ -937,7 +963,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     frames.Add(fun b -> coercible (Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b))); cur <- body
                 | LCall(var, func, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id ValueKind.Value)
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
                     let calleeHasThis =
@@ -966,7 +992,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LCallIndirect(var, addr, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id ValueKind.Value)
                     let addrAtom = lowerValue ctx addr
                     let argAtoms = lowerValues ctx args
                     if ctx.JsCallConvention then
@@ -979,7 +1005,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LJsCall(var, func, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
                     let thisArg, restArgAtoms =
@@ -991,7 +1017,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LJsCallIndirect(var, addr, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                     let addrAtom = lowerValue ctx addr
                     let argAtoms = lowerValues ctx args
                     let thisArg, restArgAtoms =
@@ -1003,13 +1029,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LJsClosureCall(var, closure, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                     let closureAtom = lowerValue ctx closure
                     let argAtoms = lowerValues ctx args
-                    let fIdxReg = fresh ctx
-                    let idxReg = fresh ctx
-                    let entryAddrReg = fresh ctx
-                    let funcPtrReg = fresh ctx
+                    let fIdxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
+                    let idxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                    let entryAddrReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                    let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let funcTableBase = funcTableBaseAddr
                     let thisArg, restArgs =
                         match argAtoms with
@@ -1025,13 +1051,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LInternalClosureCall(var, closure, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id ValueKind.Value)
                     let closureAtom = lowerValue ctx closure
                     let argAtoms = lowerValues ctx args
-                    let fIdxReg = fresh ctx
-                    let idxReg = fresh ctx
-                    let entryAddrReg = fresh ctx
-                    let funcPtrReg = fresh ctx
+                    let fIdxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
+                    let idxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                    let entryAddrReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                    let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let funcTableBase = funcTableBaseAddr
                     let callBody b =
                         Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
@@ -1073,27 +1099,27 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 | true, (existingLabel, regs) -> existingLabel, regs
                                 | _ ->
                                     let labelName = "join_" + nameLabel
-                                    let regs = pars |> List.map (bindVar ctx)
+                                    let regs = pars |> List.map (fun p -> bindVar ctx p Low.VReg.pending)
                                     ctx.LoopConts.[name] <- (labelName, regs)
                                     ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, regs)
                                     labelName, regs
                             elif ctx.CatchHandlerConts.Contains(nameLabel) then
                                 if not (ctx.LoopConts.ContainsKey(name)) then
                                     let labelName = "join_" + nameLabel
-                                    let regs = pars |> List.map (bindVar ctx)
+                                    let regs = pars |> List.map (fun p -> bindVar ctx p (fun id -> Low.VReg.assumed id ValueKind.Value))
                                     ctx.LoopConts.[name] <- (labelName, regs)
                                     ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
                                 ctx.LoopConts.[name]
                             else
                                 let labelName = "join_" + nameLabel
-                                let regs = pars |> List.map (bindVar ctx)
+                                let regs = pars |> List.map (fun p -> bindVar ctx p Low.VReg.pending)
                                 ctx.LoopConts.[name] <- (labelName, regs)
                                 ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
                                 labelName, regs
                         let (labelName, paramVregs) = ensureLoopCont()
                         push ctx contBody (fun lowContBody ->
                             push ctx body (fun lowBody ->
-                                deliver itemCont (applyFrames (Low.MultiLabel([("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)])) frames)))
+                                deliver itemCont (applyFrames (Low.resolvePendingKinds (Low.MultiLabel([("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)]))) frames)))
                 | Linearity.Escaping contHasEnvParam ->
                     let contUserParamCount = List.length pars - (if contHasEnvParam then 1 else 0)
                     ctx.FuncThisParams.[name] <- false
@@ -1125,13 +1151,23 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         CatchHandlerConts = scanCatchHandlers contBody
                         ForceOneShotLabels = ctx.ForceOneShotLabels
                     }
-                    pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
+                    // The closure env of an escaping continuation is its closure; the others
+                    // receive what the continuation is applied to.
+                    let contParams =
+                        pars |> List.mapi (fun i p ->
+                            let v =
+                                match IdentKinds.tryFind p with
+                                | Some kind -> Low.VReg.stated i kind
+                                | None when contHasEnvParam && i = 0 -> Low.VReg.stated i ValueKind.Ref
+                                | None -> Low.VReg.assumed i ValueKind.Value
+                            contCtx.Vars.[p] <- v
+                            v)
                     contCtx.NextVReg <- List.length pars
                     preRegisterHandlerConts contCtx contBody
                     push contCtx contBody (fun lowContBody ->
                         let contFun: Low.FunDef = {
                             Name = nameLabel
-                            Params = List.length pars
+                            Params = contParams
                             ThisParam = false
                             EnvParam = contHasEnvParam
                             // An Escaping continuation is applied by lowered code
@@ -1154,11 +1190,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     | true, _ ->
                         let closureAtom = lowerValue ctx (LVar cont)
                         let argAtoms = args |> List.map (lowerValue ctx)
-                        let resultReg = fresh ctx
-                        let fIdxReg = fresh ctx
-                        let idxReg = fresh ctx
-                        let entryAddrReg = fresh ctx
-                        let funcPtrReg = fresh ctx
+                        let resultReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
+                        let fIdxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
+                        let idxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                        let entryAddrReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                        let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                         let funcTableBase = funcTableBaseAddr
                         let callBody =
                             Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg))
@@ -1194,7 +1230,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 (Low.CaseRawBool(condAtom, lowThn, lowEls))
                                 frames)))
             | LTry(body, catches, catchAll) ->
-                let handlerLabel = "catch_" + string (fresh ctx)
+                let handlerLabel = "catch_" + string (freshNumber ctx)
                 let scheduleHandler finish =
                     match catchAll with
                     | Some h -> push ctx h finish
@@ -1203,7 +1239,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         | (_, pars, h) :: _ ->
                             if not (List.isEmpty pars) then
                                 let p = List.head pars
-                                let exnReg = fresh ctx
+                                let exnReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
                                 ctx.Vars.[p] <- exnReg
                             push ctx h finish
                         | [] -> finish (Low.Return(Low.Lit 0L))
@@ -1325,30 +1361,37 @@ let lowerProgramWithOptimizationContract
             CatchHandlerConts = scanCatchHandlers f.Body
             ForceOneShotLabels = forceOneShotLabels
         }
-        let hasThisParam = jsCallConvention && f.Conv.HasThis
-        let hasEnvParam = jsCallConvention && f.Conv.HasEnv
+        let callConvention = ctx.JsCallConvention
+        let hasThisParam = callConvention && f.Conv.HasThis
+        let hasEnvParam = callConvention && f.Conv.HasEnv
         ctx.HasEnvParam <- hasEnvParam
         let captureCount =
             match CoreToCFG.captureParamCounts.TryGetValue(fNameLabel) with
             | true, c -> c
             | false, _ -> 0
         ctx.CaptureParamCount <- captureCount
-        if hasThisParam then
-            // The receiver (Params[0], as the convention states) gets vreg 0 (loaded from [RBP+16] by codegen prologue)
-            ctx.Vars.[f.Params.Head] <- 0
-            // Remaining params get vregs 1, 2, ... (loaded from [RBP+32+] by prologue)
-            f.Params.Tail |> List.iteri (fun i p -> ctx.Vars.[p] <- i + 1)
-            ctx.NextVReg <- List.length f.Params
-        else
-            f.Params |> List.iteri (fun i p -> ctx.Vars.[p] <- i)
-            ctx.NextVReg <- List.length f.Params
-        preRegisterHandlerConts ctx f.Body
-        let body = lower ctx f.Body
+        // Parameter i is register i (the receiver, when there is one, is register 0: the codegen
+        // prologue loads it from [RBP+16], the others from [RBP+32+]). A JS-convention function's
+        // parameters are tagged values and the env of a closure-converted one is its closure; the
+        // front-end states the others (IdentKinds) or nothing is known.
         let directCallAbi =
             (directCallFuncs.Contains(f.Name)
                 || (hasEnvParam && not hasThisParam))
+        let paramRegs =
+            f.Params |> List.mapi (fun i p ->
+                let v =
+                    match IdentKinds.tryFind p with
+                    | Some kind -> Low.VReg.stated i kind
+                    | None when f.Conv.HasEnv && i = FunConv.envIndex f.Conv -> Low.VReg.stated i ValueKind.Ref
+                    | None when callConvention && not directCallAbi -> Low.VReg.stated i ValueKind.Value
+                    | None -> Low.VReg.assumed i ValueKind.Int
+                ctx.Vars.[p] <- v
+                v)
+        ctx.NextVReg <- List.length f.Params
+        preRegisterHandlerConts ctx f.Body
+        let body = lower ctx f.Body
         { Low.Name = fNameLabel
-          Low.Params = List.length f.Params
+          Low.Params = paramRegs
           Low.ThisParam = hasThisParam
           Low.EnvParam = hasEnvParam
           Low.DirectCallAbi = directCallAbi
