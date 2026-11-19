@@ -40,4 +40,8 @@ let pack : Backend.LanguagePack =
               "browser_execute_classic_script",
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
-                  Result = BuiltinMetadata.ResultIsRoot } ] }
+                  Result = BuiltinMetadata.ResultIsRoot }
+              // The RangeError throwers next to js_throw_range_error (TypedPtr.PrebuiltRangeError).
+              "js_throw_dataview_range_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
+              "js_throw_invalid_string_length", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
+              "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics ] }

@@ -514,6 +514,28 @@ module Offsets =
     // Number layout: [tag:4][float64:8]
     let NumberBits = 4L        // Offset to float64 bits
 
+/// The pre-built RangeErrors the no-argument throwers raise (js/Compile/Compile.fs
+/// initRangeErrorThrow): a fixed array in the context's RangeErrorValue field, built
+/// by ErrorRuntime in this order. Pre-built because a thrower may run when the heap
+/// has no room for a new object (an AllocBytes that found none). One message per
+/// cause: they used to share one, "Offset is outside the bounds of the DataView",
+/// whatever had failed (an array length, a string past the header's length field, a
+/// full heap).
+module PrebuiltRangeError =
+    let InvalidArrayLength = 0L
+    let DataViewBounds = 1L
+    let InvalidStringLength = 2L
+    let OutOfMemory = 3L
+    let Count = 4L
+    /// The thrower of each, by index (registered by initRangeErrorThrow).
+    let throwerNames =
+        [| "js_throw_range_error"; "js_throw_dataview_range_error"
+           "js_throw_invalid_string_length"; "js_throw_out_of_memory" |]
+    /// What an AllocBytes with no second operand throws when the heap has no room.
+    let AllocBytesDefault = OutOfMemory
+    /// The longest string: its length is the 24 bits above the tag byte of the header.
+    let MaxStringLength = 16777215L
+
 // ============================================================================
 // Type-Safe Accessor Modules
 // These provide clean APIs for accessing heap object fields and data

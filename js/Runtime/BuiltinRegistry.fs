@@ -6074,8 +6074,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
                     elif inst = 9L then  // BACKREF
                         let grp = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                        let refStart = int64 (load32i (capsBase + grp * 2L * 4L))
-                        let refEnd = int64 (load32i (capsBase + (grp * 2L + 1L) * 4L))
+                        let refStart = ((int64 (load32i (capsBase + grp * 2L * 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
+                        let refEnd = ((int64 (load32i (capsBase + (grp * 2L + 1L) * 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                         if refStart >= 0L && refEnd >= 0L then
                             let refLen = refEnd - refStart
                             let mutable k = 0L
@@ -6180,6 +6180,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // __regex_exec_from: RegExp offset -> string offset -> startBytePos -> result array or null
         // Tries matching starting at startBytePos, then at each subsequent position.
         // Returns match array or null (2L).
+        // Capture positions (-1 = unset) are read from the scratch area as
+        // ((p + 1) and 0x7FFFFFFF) - 1: the same value, an integer for the root analysis.
+        // A bare 32-bit load may be a reference, and a position that is a multiple of 8,
+        // held across the allocation of the matched substring, was a root the collector
+        // could "update" (JS_GC_ROOT_TRACE_FUNC=regex_exec_from).
         define "regex_exec_from" <@ fun (reOff: int32) (strOff: int32) (fromPos: int32) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
@@ -6220,8 +6225,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
                         let mutable gi = 0L
                         while gi <= numGroups do
-                            let gs = int64 (load32i (capsBase + gi * 2L * 4L))
-                            let ge = int64 (load32i (capsBase + (gi * 2L + 1L) * 4L))
+                            let gs = ((int64 (load32i (capsBase + gi * 2L * 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
+                            let ge = ((int64 (load32i (capsBase + (gi * 2L + 1L) * 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                             if gs >= 0L && ge >= 0L && ge >= gs then
                                 Arr.set resultArr gi (Str.sub s gs (ge - gs))
                             else
@@ -6361,8 +6366,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
                         let mutable gi = 0L
                         while gi <= numGroups do
-                            let gs = int64 (load32i (capsBase + gi * 2L * 4L))
-                            let ge = int64 (load32i (capsBase + (gi * 2L + 1L) * 4L))
+                            let gs = ((int64 (load32i (capsBase + gi * 2L * 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
+                            let ge = ((int64 (load32i (capsBase + (gi * 2L + 1L) * 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                             if gs >= 0L && ge >= 0L && ge >= gs then
                                 Arr.set resultArr gi (Str.sub s gs (ge - gs))
                             else Arr.set resultArr gi 3
@@ -6392,7 +6397,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
                     if matched = 1L then
                         let ms = int64 (load32i capsBase)
-                        let me = int64 (load32i (capsBase + 4L))
+                        let me = ((int64 (load32i (capsBase + 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                         store32i (posBase + matchCount * 8L) (int32 ms) |> ignore
                         store32i (posBase + matchCount * 8L + 4L) (int32 me) |> ignore
                         matchCount <- matchCount + 1L
@@ -6407,8 +6412,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     allocPtrSet (resultArr + ((8L + matchCount * 4L + 7L) &&& (~~~7L))) |> ignore
                     let mutable mi = 0L
                     while mi < matchCount do
-                        let ms = int64 (load32i (posBase + mi * 8L))
-                        let me = int64 (load32i (posBase + mi * 8L + 4L))
+                        let ms = ((int64 (load32i (posBase + mi * 8L)) + 1L) &&& 0x7FFFFFFFL) - 1L
+                        let me = ((int64 (load32i (posBase + mi * 8L + 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                         Arr.set resultArr mi (Str.sub s ms (me - ms))
                         mi <- mi + 1L
                     toOffset resultArr
@@ -6453,7 +6458,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         store32i (dst + si * 4L) (load32i (capsBase + si * 4L)) |> ignore
                         si <- si + 1L
                     let ms = int64 (load32i capsBase)
-                    let me = int64 (load32i (capsBase + 4L))
+                    let me = ((int64 (load32i (capsBase + 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                     matchCount <- matchCount + 1L
                     if me > ms then tryPos <- me
                     else tryPos <- me + 1L
@@ -6472,8 +6477,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let src = capsStoreBase + mi * numSlots * 4L
                 let mutable gi = 0L
                 while gi <= numGroups do
-                    let gs = int64 (load32i (src + gi * 2L * 4L))
-                    let ge = int64 (load32i (src + (gi * 2L + 1L) * 4L))
+                    let gs = ((int64 (load32i (src + gi * 2L * 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
+                    let ge = ((int64 (load32i (src + (gi * 2L + 1L) * 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                     if gs >= 0L && ge >= 0L && ge >= gs then
                         Arr.set matchArr gi (Str.sub s gs (ge - gs))
                     else
@@ -6524,7 +6529,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
                 if matched = 1L then
                     let ms = int64 (load32i capsBase)
-                    let me = int64 (load32i (capsBase + 4L))
+                    let me = ((int64 (load32i (capsBase + 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                     store32i (posBase + matchCount * 8L) (int32 ms) |> ignore
                     store32i (posBase + matchCount * 8L + 4L) (int32 me) |> ignore
                     matchCount <- matchCount + 1L
@@ -6543,9 +6548,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable prevEnd = 0L
                 let mutable mi = 0L
                 while mi < matchCount do
-                    let ms = int64 (load32i (posBase + mi * 8L))
+                    let ms = ((int64 (load32i (posBase + mi * 8L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                     totalLen <- totalLen + (ms - prevEnd) + replLen
-                    prevEnd <- int64 (load32i (posBase + mi * 8L + 4L))
+                    prevEnd <- ((int64 (load32i (posBase + mi * 8L + 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                     mi <- mi + 1L
                 totalLen <- totalLen + (sLen - prevEnd)  // trailing non-matched segment
 
@@ -6554,8 +6559,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 prevEnd <- 0L
                 mi <- 0L
                 while mi < matchCount do
-                    let ms = int64 (load32i (posBase + mi * 8L))
-                    let me = int64 (load32i (posBase + mi * 8L + 4L))
+                    let ms = ((int64 (load32i (posBase + mi * 8L)) + 1L) &&& 0x7FFFFFFFL) - 1L
+                    let me = ((int64 (load32i (posBase + mi * 8L + 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                     // Copy non-matched segment
                     let segLen = ms - prevEnd
                     if segLen > 0L then Str.copy result wp s prevEnd segLen
@@ -6609,7 +6614,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
                 if matched = 1L then
                     let ms = int64 (load32i capsBase)
-                    let me = int64 (load32i (capsBase + 4L))
+                    let me = ((int64 (load32i (capsBase + 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                     store32i (posBase + matchCount * 8L) (int32 ms) |> ignore
                     store32i (posBase + matchCount * 8L + 4L) (int32 me) |> ignore
                     matchCount <- matchCount + 1L
@@ -6626,8 +6631,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             allocPtrSet (resultArr + aligned) |> ignore
             let mutable mi = 0L
             while mi < matchCount do
-                let ms = int64 (load32i (posBase + mi * 8L))
-                let me = int64 (load32i (posBase + mi * 8L + 4L))
+                let ms = ((int64 (load32i (posBase + mi * 8L)) + 1L) &&& 0x7FFFFFFFL) - 1L
+                let me = ((int64 (load32i (posBase + mi * 8L + 4L)) + 1L) &&& 0x7FFFFFFFL) - 1L
                 Arr.set resultArr (mi * 2L) (int32 (ms * 2L + 1L))  // Smi encoding
                 Arr.set resultArr (mi * 2L + 1L) (int32 (me * 2L + 1L))  // Smi encoding
                 mi <- mi + 1L
@@ -8581,7 +8586,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         let nameHash = if which = 0L then pristineIteratorHash else pristineNextHash
                                         let shapeTableBase = load64i(ctx + shapeTableOffset2)
                                         let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                                        let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                                        let propCount = (int64 (load32i(descAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                                         let mutable blk = descAddr
                                         let mutable bj = 0L
                                         let mutable pi = 0L
@@ -8634,7 +8639,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let shapeProperty (shapeId: int64) (nameHash: int64) =
                 let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                 let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                let propCount = (int64 (load32i(descAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                 let mutable blk = descAddr
                 let mutable bj = 0L
                 let mutable pi = 0L
@@ -8722,7 +8727,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                             // Array.prototype still inherits from Object.prototype
                                             // (slot 0 when the shape has a prototype slot).
                                             let shapeTableBase = load64i(ctx + shapeTableOffset2)
-                                            let apFlags = int64 (load32i(shapeTableBase + (apShape >>> 8) * shapeDescSize2 + flagsFieldOffset2))
+                                            let apFlags = (int64 (load32i(shapeTableBase + (apShape >>> 8) * shapeDescSize2 + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                                             let apProto =
                                                 if (apFlags &&& 1L) <> 0L then ((JsObject.slotPtr apHdr 0L) .*-> fun s -> s.Value) |> deref
                                                 else 0
@@ -8751,7 +8756,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let shapeIsPlain (shapeId: int64) (mode: int64) =
                 let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                 let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                let propCount = (int64 (load32i(descAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                 let mutable blk = descAddr
                 let mutable bj = 0L
                 let mutable pi = 0L
@@ -8799,7 +8804,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if ok = 1L then
                             // The target's prototype: slot 0 when its shape has a prototype slot.
                             let shapeTableBase = load64i(ctx + shapeTableOffset2)
-                            let tFlags = int64 (load32i(shapeTableBase + (tShape >>> 8) * shapeDescSize2 + flagsFieldOffset2))
+                            let tFlags = (int64 (load32i(shapeTableBase + (tShape >>> 8) * shapeDescSize2 + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                             let tProps = int64 (JsObject.propsRef tHdr)
                             let tProto =
                                 if (tFlags &&& 1L) <> 0L && tProps <> 0L && (tProps &&& 7L) = 0L then
@@ -8825,7 +8830,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             // No accessor and no "@@" name among the shape's properties.
                             let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                             let descAddr = shapeTableBase + (sShape >>> 8) * shapeDescSize2
-                            let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                            let propCount = (int64 (load32i(descAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                             let mutable blk = descAddr
                             let mutable bj = 0L
                             let mutable pi = 0L
@@ -9082,7 +9087,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let shapeId = int64 (load32i(absObj + 4L))
                     let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                    let flags = int64 (load32i(descAddr + flagsFieldOffset2))
+                    let flags = (int64 (load32i(descAddr + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                     if (flags &&& 1L) <> 0L then
                         let objHdr = JsObject.header absObj
                         let propsRef = int64 (JsObject.propsRef objHdr)
@@ -9109,7 +9114,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                             let shapeId = int64 (load32i(compAbs + 4L))
                             let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                            let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                            let propCount = (int64 (load32i(descAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                             let mutable blk = descAddr
                             let mutable bj = 0L
                             let mutable pi = 0L
@@ -9159,11 +9164,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let curShapeId = int64 (load32i(absObj + 4L))
                     let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
-                    let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset2))
+                    let curFlags = (int64 (load32i(curDescAddr + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                     if (curFlags &&& 1L) <> 0L then
                         store32i (absObj + 8L) proto |> ignore
                     else
-                        let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset2))
+                        let curPropCount = (int64 (load32i(curDescAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                         let curGcSlotCount = int64 (load32i absObj) >>> 16
                         let curValueCap = if curGcSlotCount > 1L then curGcSlotCount - 2L else 0L
                         if curPropCount >= curValueCap then
@@ -9260,7 +9265,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let shapeId = int64 (load32i(absObj + 4L))
                     let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                    let flags = int64 (load32i(descAddr + flagsFieldOffset2))
+                    let flags = (int64 (load32i(descAddr + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                     if (flags &&& 1L) <> 0L then
                         let objHdr = JsObject.header absObj
                         let propsRef = int64 (JsObject.propsRef objHdr)
@@ -9287,7 +9292,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                             let shapeId = int64 (load32i(compAbs + 4L))
                             let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                            let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                            let propCount = (int64 (load32i(descAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                             let mutable blk = descAddr
                             let mutable bj = 0L
                             let mutable pi = 0L
@@ -9337,11 +9342,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let curShapeId = int64 (load32i(absObj + 4L))
                     let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
-                    let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset2))
+                    let curFlags = (int64 (load32i(curDescAddr + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                     if (curFlags &&& 1L) <> 0L then
                         store32i (absObj + 8L) proto |> ignore
                     else
-                        let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset2))
+                        let curPropCount = (int64 (load32i(curDescAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                         let curGcSlotCount = int64 (load32i absObj) >>> 16
                         let curValueCap = if curGcSlotCount > 1L then curGcSlotCount - 2L else 0L
                         if curPropCount >= curValueCap then
@@ -9444,7 +9449,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let curShapeId = int64 (load32i(companionAbs + 4L))
                     let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
-                    let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset2))
+                    let curPropCount = (int64 (load32i(curDescAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                     let mutable foundSlot = -1L
                     let mutable blk = curDescAddr
                     let mutable bj = 0L
@@ -9462,7 +9467,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if foundSlot >= 0L then
                         store32i(companionAbs + 8L + foundSlot * 4L) proto |> ignore
                     else
-                        let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset2))
+                        let curFlags = (int64 (load32i(curDescAddr + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                         let hasProtoSlot = curFlags &&& 1L
                         let newSlotIdx = curPropCount + hasProtoSlot
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
@@ -9515,7 +9520,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let shapeId = int64 (load32i(absObj + 4L))
                     let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                    let flags = int64 (load32i(descAddr + flagsFieldOffset2))
+                    let flags = (int64 (load32i(descAddr + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                     if (flags &&& 1L) <> 0L then
                         let objHdr = JsObject.header absObj
                         let propsRef = int64 (JsObject.propsRef objHdr)
@@ -9542,7 +9547,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                             let shapeId = int64 (load32i(compAbs + 4L))
                             let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                            let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                            let propCount = (int64 (load32i(descAddr + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                             let mutable blk = descAddr
                             let mutable bj = 0L
                             let mutable pi = 0L
@@ -9593,7 +9598,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let objHdr = JsObject.header absObj
                     let curShapeId = int64 (JsObject.shapeId objHdr)
                     let curDescHdr = Shape.header (shapeTableBase + (curShapeId >>> 8) * shapeDescSize2)
-                    let curFlags = int64 (Shape.flagsPtr curDescHdr |> deref)
+                    let curFlags = (int64 (Shape.flagsPtr curDescHdr |> deref) &&& 0x7FFFFFFFL)
                     if (curFlags &&& 1L) <> 0L then
                         let propsRef = int64 (JsObject.propsRef objHdr)
                         if propsRef <> 0L && (propsRef &&& 7L) = 0L then
@@ -9602,7 +9607,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let protoSlot = JsObject.slotPtr objHdr 0L
                             (protoSlot .*-> fun s -> s.Value) *<- proto
                     else
-                        let curPropCount = int64 (Shape.propCountPtr curDescHdr |> deref)
+                        let curPropCount = (int64 (Shape.propCountPtr curDescHdr |> deref) &&& 0x7FFFFFFFL)
                         let oldPropsRef = int64 (JsObject.propsRef objHdr)
                         let oldPropsOk = oldPropsRef <> 0L && (oldPropsRef &&& 7L) = 0L
                         let oldPropsHdr = JsObject.propsArray objHdr
@@ -9710,7 +9715,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let compHdr = JsObject.header companionAbs
                     let curShapeId = int64 (JsObject.shapeId compHdr)
                     let curDescHdr = Shape.header (shapeTableBase + (curShapeId >>> 8) * shapeDescSize2)
-                    let curPropCount = int64 (Shape.propCountPtr curDescHdr |> deref)
+                    let curPropCount = (int64 (Shape.propCountPtr curDescHdr |> deref) &&& 0x7FFFFFFFL)
                     let mutable foundSlot = -1L
                     let mutable blk = curDescHdr
                     let mutable bj = 0L
@@ -9731,7 +9736,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let protoSlot = JsObject.slotPtr compHdr foundSlot
                         (protoSlot .*-> fun s -> s.Value) *<- proto
                     else
-                        let curFlags = int64 (Shape.flagsPtr curDescHdr |> deref)
+                        let curFlags = (int64 (Shape.flagsPtr curDescHdr |> deref) &&& 0x7FFFFFFFL)
                         let hasProtoSlot = curFlags &&& 1L
                         let newSlotIdx = curPropCount + hasProtoSlot
                         let propsRef = int64 (JsObject.propsRef compHdr)
@@ -9887,8 +9892,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if absPtr <> 0L then
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let curHdr = Shape.header (objectShapeHeaderAddr absPtr)
-                    let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
-                    let oldFlags = int64 (Shape.flagsPtr curHdr |> deref)
+                    let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
+                    let oldFlags = (int64 (Shape.flagsPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                     if (oldFlags &&& 4L) = 0L then
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                         store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
@@ -9935,7 +9940,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let absObj = resolveOrdinaryObject obj
                 if absObj <> 0L then
                     let curHdr = Shape.header (objectShapeHeaderAddr absObj)
-                    let flags = int64 (Shape.flagsPtr curHdr |> deref)
+                    let flags = (int64 (Shape.flagsPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                     if (flags &&& 4L) <> 0L then 4 else 5
                 else
                     4
@@ -9945,7 +9950,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let hash = hashNameValue nameStr
                 if absObj <> 0L && (hash >= 0L || ((nameStr &&& 7) = 0 && nameStr <> 0)) then
                     let curBlk0 = objectShapeHeaderAddr absObj
-                    let curPropCount = int64 (load32i(curBlk0 + propCountFieldOffset2))
+                    let curPropCount = (int64 (load32i(curBlk0 + propCountFieldOffset2)) &&& 0x7FFFFFFFL)
                     let mutable found = 4L
                     let mutable blk = curBlk0
                     let mutable bj = 0L
@@ -10047,8 +10052,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let copyWithPatchedProps (absPtr: int64) (curHdrAddr: int64) (patchMode: int64) =
                 let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                 let curHdr = Shape.header curHdrAddr
-                let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
-                let oldFlags = int64 (Shape.flagsPtr curHdr |> deref)
+                let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
+                let oldFlags = (int64 (Shape.flagsPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                 let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                 store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
                 let newShapeId = (newShapeCounter <<< 8) ||| 2L
@@ -10120,7 +10125,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
             let checkFrozenLike (absPtr: int64) (sealMode: int64) =
                 let curHdr = Shape.header (shapeHeaderAddrFor absPtr)
-                let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
+                let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                 let mutable ok = 1L
                 let mutable blk = curHdr
                 let mutable bj = 0L
@@ -10158,7 +10163,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if ok = 0L then
                     4
                 else
-                    let flags = int64 (load32i(shapeHeaderAddrFor absPtr + flagsFieldOffset2))
+                    let flags = (int64 (load32i(shapeHeaderAddrFor absPtr + flagsFieldOffset2)) &&& 0x7FFFFFFFL)
                     if (flags &&& 4L) <> 0L then 5 else 4
 
             let js_object_freeze (obj: Val) =

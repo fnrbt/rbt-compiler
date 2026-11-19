@@ -227,17 +227,37 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                     obj
                     (JsHeap.stringLiteral "ReferenceError")
                     (JsHeap.stringLiteral "Unresolved binding")
+        // The pre-built RangeErrors of the no-argument throwers, in the order of
+        // TypedPtr.PrebuiltRangeError (InvalidArrayLength, DataViewBounds,
+        // InvalidStringLength, OutOfMemory). The three added ones carry `name` (one shared
+        // string) and `message`, no `stack`: the runtime initialization runs in a
+        // no-collection scope that a 4 MB heap's nursery (tools/gc-small-heap-gate.sh)
+        // only just holds.
+        let rangeErrorName = JsHeap.stringLiteral "RangeError"
         let rangeErrorObj =
             JsHeap.newObjectWithPrototype rangeErrorPrototype
-            |> fun obj ->
-                initError
-                    obj
-                    (JsHeap.stringLiteral "RangeError")
-                    (JsHeap.stringLiteral "Offset is outside the bounds of the DataView")
+            |> fun obj -> initError obj rangeErrorName (JsHeap.stringLiteral "Invalid array length")
+        let rangeErrorDataView = JsHeap.newObjectWithPrototype rangeErrorPrototype
+        JsHeap.defineOwnData rangeErrorDataView (JsHeap.nameLiteral "name") rangeErrorName |> ignore
+        JsHeap.defineOwnData rangeErrorDataView (JsHeap.nameLiteral "message")
+            (JsHeap.stringLiteral "Offset is outside the bounds of the DataView") |> ignore
+        let rangeErrorStringLength = JsHeap.newObjectWithPrototype rangeErrorPrototype
+        JsHeap.defineOwnData rangeErrorStringLength (JsHeap.nameLiteral "name") rangeErrorName |> ignore
+        JsHeap.defineOwnData rangeErrorStringLength (JsHeap.nameLiteral "message")
+            (JsHeap.stringLiteral "Invalid string length") |> ignore
+        let rangeErrorOutOfMemory = JsHeap.newObjectWithPrototype rangeErrorPrototype
+        JsHeap.defineOwnData rangeErrorOutOfMemory (JsHeap.nameLiteral "name") rangeErrorName |> ignore
+        JsHeap.defineOwnData rangeErrorOutOfMemory (JsHeap.nameLiteral "message")
+            (JsHeap.stringLiteral "Out of memory") |> ignore
+        let rangeErrors = JsHeap.newArray 4L
+        JsHeap.arraySet rangeErrors 0L rangeErrorObj |> ignore
+        JsHeap.arraySet rangeErrors 1L rangeErrorDataView |> ignore
+        JsHeap.arraySet rangeErrors 2L rangeErrorStringLength |> ignore
+        JsHeap.arraySet rangeErrors 3L rangeErrorOutOfMemory |> ignore
 
         publish (JsHeap.nameLiteral "typeErrorNullObj") typeErrorNullObj |> ignore
         publish (JsHeap.nameLiteral "typeErrorUndefinedObj") typeErrorUndefinedObj |> ignore
         publish (JsHeap.nameLiteral "referenceErrorObj") referenceErrorObj |> ignore
         publish (JsHeap.nameLiteral "rangeErrorObj") rangeErrorObj |> ignore
-        JsHeap.publishErrorContext typeErrorNullObj typeErrorUndefinedObj rangeErrorObj
+        JsHeap.publishErrorContext typeErrorNullObj typeErrorUndefinedObj rangeErrors
     @>

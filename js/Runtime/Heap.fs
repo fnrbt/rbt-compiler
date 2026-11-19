@@ -264,6 +264,9 @@ type Heap(size: int) =
     /// Layout matches JsStringHeader: tag=1 (HeapTag.String), then UTF-16 code units
     member this.AllocString(s: string) : nativeint =
         let numCodeUnits = s.Length
+        // The header's length field has 24 bits: a longer string would wrap it.
+        if numCodeUnits > int Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength then
+            raise (ArgumentOutOfRangeException("s", numCodeUnits, "Invalid string length: a JS string holds at most 2^24 - 1 code units"))
         let ptr = this.AllocRaw(4 + numCodeUnits * 2)  // 4 (uniform header) + code units * 2
         // Write string header: [tag:8=1][length:24=numCodeUnits]
         let header = 1 ||| (numCodeUnits <<< 8)
@@ -291,6 +294,8 @@ type Heap(size: int) =
     /// Allocate a string in permanent space (never collected by GC)
     member this.AllocPermanentString(s: string) : nativeint =
         let numCodeUnits = s.Length
+        if numCodeUnits > int Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength then
+            raise (ArgumentOutOfRangeException("s", numCodeUnits, "Invalid string length: a JS string holds at most 2^24 - 1 code units"))
         let ptr = this.AllocPermanent(4 + numCodeUnits * 2)
         let header = 1 ||| (numCodeUnits <<< 8)
         Marshal.WriteInt32(ptr, header)
