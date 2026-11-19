@@ -116,7 +116,6 @@ let private defineAll () =
     // F# StringBuilder lowering stores string chunks and tagged char codes in
     // a private array-backed buffer. Join without allocating a one-char string
     // for every appended char.
-    let builderRootOff = Js.Runtime.Context.ContextOffsets.AccessorSetterValue
     define "fsharp_string_builder_to_string" <@ fun (arr: Val) ->
         // Everything is inline (no local function): a call to one is a safepoint, and an
         // address live across it is re-derived - for the unfinished result in old space (a
@@ -152,16 +151,10 @@ let private defineAll () =
                         if int64 (JsString.tag (JsString.header e)) = 1L then
                             totalLen <- totalLen + Str.length e
                     i <- i + 1L
-                // Str.create can collect - a full collection when the text does not fit the
-                // nursery, after which the evacuated old space is gone. The parameter was not
-                // updated by it (the read through it hit the released space under
-                // JS_GC_POISON=2), so the array is kept in a traced context slot across the
-                // allocation, as method_arr_push keeps its value.
-                store64i (contextBase() + builderRootOff) (int64 arr) |> ignore
+                // Str.create can collect, so the array is opened again after it (the
+                // parameter is a root: the collector updates it).
                 let result = Str.create totalLen
-                let arrNow = int32 (load64i (contextBase() + builderRootOff))
-                store64i (contextBase() + builderRootOff) 0L |> ignore
-                let mutable a = toAbsolute arrNow
+                let mutable a = toAbsolute arr
                 while int64 (JsString.tag (JsString.header a)) = 7L do
                     a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
                 let mutable pos = 0L

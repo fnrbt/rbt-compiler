@@ -6412,6 +6412,16 @@ let rec private genPrimopWithCallerSaved
                             yield Instr(X64.movRegReg Reg.RSP Reg.RBX)
                             yield! (allocatedCallerSaved |> List.rev |> List.map (fun r -> Instr(X64.pop r)))
                             yield Instr(X64.pop Reg.RBX)
+                            // `saves` holds only the live caller-saved registers that are NOT
+                            // roots: a root in a register is restored from its GC home
+                            // (reloadRootHomes), and gc_old_alloc clobbers registers like any
+                            // call. Reached only from lblGcTrig, whose homes are current (the
+                            // block is placed without a collection), so they are reloaded
+                            // here too. Without this a root kept in R8 came back as the
+                            // block size gc_old_alloc had loaded into it (a runtime builtin's
+                            // parameter, read again after allocating a block larger than the
+                            // nursery).
+                            yield reloadRootHomes stackMap
                             yield Context.reloadAllocPtr
                             yield Br(Cond.CNotZero Reg.RAX, lblOldDone, lblNoRoom)
                         else

@@ -238,7 +238,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 179
+let private builtinPerfSlotCount = 180
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -470,6 +470,19 @@ let gcFullCount () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcFul
 // once per array). A raw payload (an ArrayBuffer's backing store) adds nothing; the small-heap gate bounds
 // it per script (tests/gc-small-heap/*.max-slots).
 let gcArraySlotsScannedSlot = 178
+// Full-collection stress: JS_GC_STRESS_FULL=<n> (slot 179) makes every n-th collection a full one
+// (1: every collection). A nursery collection never moves an object that is already in old space,
+// so a reference to one that no root set holds survives it unchanged; a full collection moves
+// everything and gives the evacuated old space back (under JS_GC_POISON=2 it is inaccessible).
+// Use it with JS_GC_STRESS, which decides how often there is a collection at all.
+let gcStressFullSlot = 179
+do
+    match System.Environment.GetEnvironmentVariable "JS_GC_STRESS_FULL" with
+    | null | "" | "0" -> ()
+    | raw ->
+        match System.Int64.TryParse raw with
+        | true, n when n > 0L -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcStressFullSlot * 8), n)
+        | _ -> failwithf "Invalid JS_GC_STRESS_FULL value: %s (expected a collection count >= 1)" raw
 let gcArraySlotsScanned () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcArraySlotsScannedSlot * 8))
 
 let gcVerifyFailure () : int64 * int64 =
@@ -2687,6 +2700,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcNoCollectAddr = builtinPerfAddr gcNoCollectDepthSlot
     let gcPauseFlagAddr = builtinPerfAddr gcPauseLogFlagSlot
     let gcForceFullAddr = builtinPerfAddr gcForceFullSlot
+    let gcStressFullAddr = builtinPerfAddr gcStressFullSlot
     let gcFullCountAddr = builtinPerfAddr gcFullCountSlot
     let gcArraySlotsScannedAddr = builtinPerfAddr gcArraySlotsScannedSlot
     let rawPayloadMagic = Js.QuoteLang.TypedPtr.Offsets.RawPayloadMagic
@@ -2754,7 +2768,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             store64i (ctxAddr + pendingLargeOffset) 0L |> ignore
             let isFull =
                 load64i gcForceFullAddr <> 0L
-
+                || (load64i gcStressFullAddr > 0L && load64i gcCountAddr % load64i gcStressFullAddr = 0L)
                 || oldUsedEnd + youngUsed + pendingLarge > load64i (ctxAddr + oldLimitOffset)
             store64i gcForceFullAddr 0L |> ignore
             let oldCurBase =
