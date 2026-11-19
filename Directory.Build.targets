@@ -1,0 +1,17 @@
+<Project>
+  <!--
+    CopyRefAssembly (Microsoft.Common.CurrentVersion.targets) leaves the destination alone when the MVIDs of source and
+    destination are equal. The F# compiler's reference assembly can keep its MVID when the public surface changes only in
+    a module-level value or [<Literal>] (a new `let X = 1480L`): obj/.../ref/X.dll then stays stale while obj/.../refint/X.dll
+    and bin/ are rebuilt, and every project that references it fails with FS0039 on the new name until the ref directory is
+    deleted. Copy by timestamp and size instead (Copy skips only a file that is really unchanged, so a no-change build still
+    does not touch the ref assembly and does not rebuild dependents).
+  -->
+  <Target Name="CopyFSharpRefAssemblyByTimestamp"
+          AfterTargets="CopyFilesToOutputDirectory"
+          Condition="'$(MSBuildProjectExtension)' == '.fsproj' and '$(ProduceReferenceAssembly)' == 'true' and '$(CopyBuildOutputToOutputDirectory)' == 'true' and '$(SkipCopyBuildProduct)' != 'true'">
+    <Copy SourceFiles="@(IntermediateRefAssembly)"
+          DestinationFiles="$(TargetRefPath)"
+          SkipUnchangedFiles="true" />
+  </Target>
+</Project>
