@@ -200,6 +200,21 @@ type Program = {
     Main: Expr
 }
 
+/// The register a node binds (if it binds one) and the expressions control goes on with.
+let exprStep (e: Expr) : VReg voption * Expr list =
+    match e with
+    | LetAtom(v, _, b) | LetPrim(v, _, _, b) | LetLoad(v, _, _, b) | LetHeapLoad(v, _, _, _, b)
+    | LetPtrAdd(v, _, _, b) | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgsBase(v, b)
+    | LetArgCount(v, b) | LetICGet(v, _, _, _, b) | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
+    | Call(v, _, _, b) | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b) | JsCall(v, _, _, _, b)
+    | JsCallIndirect(v, _, _, _, b) -> ValueSome v, [b]
+    | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
+    | Label(_, b) -> ValueNone, [b]
+    | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b) | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) ->
+        ValueNone, [a; b]
+    | MultiLabel blocks -> ValueNone, blocks |> List.map (fun (_, _, b) -> b)
+    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ValueNone, []
+
 let private atomMaxVReg = function
     | Lit _ -> -1
     | Vreg v -> v
@@ -460,12 +475,9 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
-        | JsCall(_, _, _, _, body)
-        | JsCallIndirect(_, _, _, _, body)
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             current <- body
             bodyCount <- bodyCount + 1
@@ -504,6 +516,12 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | Throw _
         | ThrowWithUnwind _ ->
             resume ()
+        | other ->
+            match exprStep other with
+            | _, [body] ->
+                current <- body
+                bodyCount <- bodyCount + 1
+            | _ -> resume ()
     List.ofSeq errors
 
 let requireSemanticBuiltinDomains context expr =
