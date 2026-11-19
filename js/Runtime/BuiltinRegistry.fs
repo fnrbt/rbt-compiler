@@ -2828,6 +2828,27 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
+        // str_repeat_fill fill count: `count` code units of `fill` repeated (and cut off), in one
+        // allocation: the first copy of `fill`, then the filled prefix doubled. Backs repeat,
+        // padStart and padEnd (StringRuntime), which appended one piece at a time: quadratic in
+        // the result, and in a small heap a collection per append once it outgrew the nursery.
+        // The caller checks the length (a Smi, at most the longest string) and a non-empty fill.
+        define "str_repeat_fill" <@ fun (fill: Val) (count: int32) ->
+            let n = int64 (decodeSmi count)
+            let out = Str.create n
+            // Str.create can collect: open the fill after it.
+            let f = Str.open_ fill
+            let fillLen = Str.length f
+            let first = if fillLen < n then fillLen else n
+            Str.copy out 0L f 0L first
+            let mutable filled = first
+            while filled > 0L && filled < n do
+                let chunk = if filled < n - filled then filled else n - filled
+                Str.copy out filled out 0L chunk
+                filled <- filled + chunk
+            Str.finish out
+        @>
+
         define "method_str_padStart" <@ fun (str: Val) (targetLen: int32) (fillStr: int32) ->
             let s = Str.open_ str
             let f = Str.open_ fillStr

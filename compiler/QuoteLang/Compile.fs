@@ -2152,6 +2152,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (lengthImp, _, env''') = compileExpr env'' lengthExpr
         (jsBuiltin "method_str_substr" [valueImp; mkSmiExpr startImp; mkSmiExpr lengthImp], TInt64, env''')
 
+    | Call(None, mi, [fillExpr; countExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringRepeatFill" ->
+        let (fillImp, _, env') = compileExpr env fillExpr
+        let (countImp, _, env'') = compileExpr env' countExpr
+        (jsBuiltin "str_repeat_fill" [fillImp; mkSmiExpr countImp], TInt64, env'')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringAsciiUpper" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (jsBuiltin "method_str_toUpperCase" [valueImp], TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringAsciiLower" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (jsBuiltin "method_str_toLowerCase" [valueImp], TInt64, env')
+
     | Call(None, mi, [codeUnitExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringFromCodeUnit" ->
         let (codeUnitImp, _, env') = compileExpr env codeUnitExpr
         (stringFromCodeUnitExpr codeUnitImp, TInt64, env')
