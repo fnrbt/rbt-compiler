@@ -2573,6 +2573,8 @@ let gc_release_range (addr: int64) (len: int64) : int64 = builtinStub "gc_releas
 /// gc_next_ref: the address of the first slot in [p, end) that holds one, or `end`; slot (address - base) / 4
 /// is looked at only if that bit of `mask` is set (-1: every slot).
 let gc_next_ref (p: int64) (e: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (mask: int64) (slotBase: int64) : int64 = builtinStub "gc_next_ref"
+/// gc_next_ref_strided: the address of the first slot p + k * stride in [p, end) that holds one, or `end`.
+let gc_next_ref_strided (p: int64) (e: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (stride: int64) : int64 = builtinStub "gc_next_ref_strided"
 /// gc_copy: copy bytes / 8 words from src to dst (not overlapping); returns 0.
 let gc_copy (dst: int64) (src: int64) (bytes: int64) : int64 = builtinStub "gc_copy"
 /// gc_prefetch_range: prefetch the object every such slot in [p, end) refers to; returns 0.
@@ -2588,6 +2590,7 @@ let registerGcCollectMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_protect_range @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_clock @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_next_ref @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_next_ref_strided @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_prefetch_range @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_copy @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_release_range @>)
@@ -3340,12 +3343,19 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let shapeTableBase = load64i (ctxAddr + shapeTableBaseOffset)
             let shapeCount = load64i (ctxAddr + shapeCountOffset)
             let mutable shapeIdx = 0L
+            // Every descriptor's name slot of every block (a world reset can leave names past
+            // PropCount). Nearly all are old (property names outlive a nursery): the hand-assembled
+            // strided scan finds the few that point into condemned space, one call per block.
             while shapeIdx < shapeCount do
                 let blockBase = shapeTableBase + shapeIdx * shapeDescSize
-                let mutable descIdx = 0L
-                while descIdx < descSlotsPerShapeBlock do
-                    gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (blockBase + shapeHeaderSize + descIdx * propDescSize + descNameStrOffset)
-                    descIdx <- descIdx + 1L
+                let namesEnd = blockBase + shapeHeaderSize + descSlotsPerShapeBlock * propDescSize
+                let mutable nameSlot = blockBase + shapeHeaderSize + descNameStrOffset
+                while nameSlot < namesEnd do
+                    let hit = gc_next_ref_strided nameSlot namesEnd heapBase c0Lo c0Hi c1Lo c1Hi propDescSize
+                    if hit < namesEnd then
+                        gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd hit
+                        nameSlot <- hit + propDescSize
+                    else nameSlot <- namesEnd
                 shapeIdx <- shapeIdx + 1L
 
             if pauseRecord <> 0L then gcPauseStamp (pauseRecord + 8L)
