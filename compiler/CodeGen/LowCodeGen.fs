@@ -575,11 +575,13 @@ let heapBytesTag = int Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
 let heapBlockLengthOffset = int Js.QuoteLang.TypedPtr.Offsets.BlockLength
 let heapBlockDataOffset = int Js.QuoteLang.TypedPtr.Offsets.BlockData
 
-let private heapRecordHeader (fieldCount: int) =
+let private heapRecordHeaderWith (magic: int) (fieldCount: int) =
     let gcSlotCount = fieldCount + 1
     if gcSlotCount >= smallArrayLengthSentinel then
         failwithf "heap record has too many fields for compact header: %d" fieldCount
-    int64 (heapRecordTag ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16))
+    int64 (heapRecordTag ||| (magic <<< 8) ||| (gcSlotCount <<< 16))
+
+let private heapRecordHeader (fieldCount: int) = heapRecordHeaderWith 0x42 fieldCount
 
 let private heapRecordAllRootMask = 0xFFFFFFFFL
 
@@ -598,6 +600,15 @@ let private heapRecordLayout (record: HeapRecord) (operandCount: int) =
         align8 (heapRecordDataOffset + operandCount * 4),
         heapRecordHeader operandCount,
         heapRecordRootMask record operandCount,
+        4
+    | BuiltinMetadata.WeakKeyRecord ->
+        if operandCount < 2 then failwithf "weak-key record of %d fields: it needs the key and the link" operandCount
+        // The collector traces neither the weak first field nor its own link, whatever the mask says.
+        let mask = heapRecordRootMask record operandCount &&& ~~~1L &&& ~~~(1L <<< (operandCount - 1))
+        if operandCount > 32 then failwithf "weak-key record of %d fields: at most 32" operandCount
+        align8 (heapRecordDataOffset + operandCount * 4),
+        heapRecordHeaderWith (int Js.QuoteLang.TypedPtr.Offsets.WeakRecordMagic) operandCount,
+        mask,
         4
     | BuiltinMetadata.SlotsBlock ->
         align8 (heapBlockDataOffset + operandCount * 4),
@@ -626,6 +637,10 @@ let private heapRecordOperandRoots (record: HeapRecord) (operandCount: int) : bo
     | BuiltinMetadata.RecordSlots ->
         let mask = heapRecordRootMask record operandCount
         Array.init operandCount (fun i -> mask = heapRecordAllRootMask || i >= 32 || ((mask >>> i) &&& 1L) <> 0L)
+    | BuiltinMetadata.WeakKeyRecord ->
+        // The weak key is a reference until it is stored (the allocation can collect); the link is raw.
+        let mask = heapRecordRootMask record operandCount
+        Array.init operandCount (fun i -> i = 0 || (i < operandCount - 1 && ((mask >>> i) &&& 1L) <> 0L))
 
 /// A constant heap record larger than this is checked against the real end of the nursery
 /// after the collection its allocation check runs: past the nursery reserve, the record
