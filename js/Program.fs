@@ -907,11 +907,12 @@ let ensureJitInitialized() =
         newWorldFromRuntimeImage()
         Js.Runtime.Snapshot.phaseProbe "runtime.world-from-image"
         if loadedRuntimeExtensionApplied then
+            // The process-local half (the compile callback); `__compiledCount` reads fixed cells,
+            // so the image's `compiledCountNative` and the snapshot's builtin are valid as they
+            // are: no global to publish again (that compiled a QuoteLang thunk, and with it most
+            // of the compiler's .NET code, at every start) and no image to capture again.
             Js.Compile.Compile.initLazyCompilation jit
-            Js.Runtime.ObjectDef.refreshLazyCompilationGlobals jit
             Js.Runtime.Snapshot.phaseProbe "runtime.lazy-compilation"
-            recaptureRuntimeImageForCurrentWorld ()
-            Js.Runtime.Snapshot.phaseProbe "runtime.image-recaptured"
         globalTestJit <- Some jit
         // JS_PERFMAP=1: the runtime's symbols are on disk before any script runs, so a
         // fault report (tools/gc-trap.sh) can name runtime functions in suites that
