@@ -6997,6 +6997,30 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
                   ("b", [| 0x31uy; 0xC0uy |], "") ] ])                // xor eax, eax
             [ popR 3; popR 2; popR 1; popR 0; [| 0x5Auy |]; [| 0x5Fuy |]; [| 0x5Euy |] ]
     Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_prefetch_range" prefetchRangeAddr 7
+    // gc_next_ref_strided(p, end, heapBase, c0Lo, c0Hi, c1Lo, c1Hi, stride): the address of the first
+    // slot p + k * stride below `end` that holds a reference into condemned space, or `end`. The
+    // shape table's name slots (one per 24-byte descriptor, every descriptor of a block below
+    // ShapeCount a root): one call per block instead of one collector call per descriptor.
+    // rsi = p, rdi = end, rdx = heapBase, r8/r9 = c0, r10/r11 = c1, r12 = stride
+    let nextRefStridedAddr =
+        assembleRoutine
+            [ pushRsi; pushRdi; pushRdx; pushR 0; pushR 1; pushR 2; pushR 3; pushR 4 ]
+            [ 6; 7; 2; 8; 9; 10; 11; 12 ]
+            (List.concat [
+                [ ("l", [||], "loop")
+                  ("b", [| 0x48uy; 0x39uy; 0xFEuy |], "")             // cmp rsi, rdi
+                  ("j", [| 0x73uy |], "none")                         // jae none
+                  ("b", [| 0x8Buy; 0x06uy |], "")                     // mov eax, [rsi]
+                  ("b", [| 0x4Cuy; 0x01uy; 0xE6uy |], "") ]           // add rsi, r12
+                refTest
+                [ ("b", [| 0x48uy; 0x89uy; 0xF0uy |], "")             // mov rax, rsi
+                  ("b", [| 0x4Cuy; 0x29uy; 0xE0uy |], "")             // sub rax, r12
+                  ("j", [| 0xEBuy |], "out")                          // jmp out
+                  ("l", [||], "none")
+                  ("b", [| 0x48uy; 0x89uy; 0xF8uy |], "")             // mov rax, rdi
+                  ("l", [||], "out") ] ])
+            [ popR 4; popR 3; popR 2; popR 1; popR 0; [| 0x5Auy |]; [| 0x5Fuy |]; [| 0x5Euy |] ]
+    Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_next_ref_strided" nextRefStridedAddr 8
     // gc_copy(dst, src, bytes): bytes / 8 words, the ranges not overlapping (a collection's object copy).
     let copyAddr =
         assembleRoutine
