@@ -1293,7 +1293,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             let tableIdx = shapeId >>> 8
                             let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
                             let descAddr = shapeTableBase2 + tableIdx * shapeDescSize
-                            let propCount = int64 (load32i(descAddr + propCountOffset))
+                            let propCount = (int64 (load32i(descAddr + propCountOffset)) &&& 0x7FFFFFFFL)
                             let mutable blk = descAddr
                             let mutable bj = 0L
                             let mutable ci = 0L
@@ -1341,7 +1341,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                         let compTableIdx = compShapeId >>> 8
                                         let compShapeTable = load64i(ctxAddr + shapeTableOffset)
                                         let compDescAddr = compShapeTable + compTableIdx * shapeDescSize
-                                        let compPropCount = int64 (load32i(compDescAddr + propCountOffset))
+                                        let compPropCount = (int64 (load32i(compDescAddr + propCountOffset)) &&& 0x7FFFFFFFL)
                                         let mutable compBlk = compDescAddr
                                         let mutable compBj = 0L
                                         let mutable compI = 0L
@@ -1447,7 +1447,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         let curShapeId = int64 (load32i(curProtoAbs + 4L))
                         let curTableIdx = curShapeId >>> 8
                         let curDescAddr = stBaseP + curTableIdx * shapeDescSize
-                        let curPropCount = int64 (load32i(curDescAddr + propCountOffset))
+                        let curPropCount = (int64 (load32i(curDescAddr + propCountOffset)) &&& 0x7FFFFFFFL)
                         // Scan this proto's properties
                         let mutable pFound = -1L
                         let mutable pfIsGetter = 0L
@@ -1564,7 +1564,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             else
 
             // Scan own property descriptors (iterative)
-            let ownPropCount = int64 (load32i(shapeDescAddr + propCountOffset))
+            let ownPropCount = (int64 (load32i(shapeDescAddr + propCountOffset)) &&& 0x7FFFFFFFL)
             let mutable ownFound = -1L
             let mutable ownByteOff = 0L
             let mutable ownIsGetter = 0L
@@ -1781,7 +1781,7 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                         let shapeId = int64 (JsObject.shapeId objHdr)
                         let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
                         let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
-                        let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                        let shapeFlags = (int64 ((Shape.flagsPtr shapeHdr) |> deref) &&& 0x7FFFFFFFL)
                         if (shapeFlags &&& proxyShapeFlag) <> 0L then
                             let icData = ptr<NamedICData> icDataAddr
                             let payload = icData .*-> fun ic -> ic.Payload
@@ -1801,7 +1801,7 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                                 0L
                             let propHash = (icData .*-> fun ic -> ic.PropHash) |> deref
                             let nameStr = int64 ((icData .*-> fun ic -> ic.NameStr) |> deref)
-                            let propCount = int64 ((Shape.propCountPtr shapeHdr) |> deref)
+                            let propCount = (int64 ((Shape.propCountPtr shapeHdr) |> deref) &&& 0x7FFFFFFFL)
                             let mutable blk = shapeHdr
                             let mutable bj = 0L
                             let mutable pi = 0L
@@ -1973,7 +1973,7 @@ let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                         let shapeId = int64 (JsObject.shapeId objHdr)
                         let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
                         let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
-                        let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                        let shapeFlags = (int64 ((Shape.flagsPtr shapeHdr) |> deref) &&& 0x7FFFFFFFL)
                         if (shapeFlags &&& proxyShapeFlag) <> 0L then
                             miss
                         else
@@ -2071,7 +2071,7 @@ let createICTrySetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                         let shapeId = int64 (JsObject.shapeId objHdr)
                         let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
                         let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
-                        let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                        let shapeFlags = (int64 ((Shape.flagsPtr shapeHdr) |> deref) &&& 0x7FFFFFFFL)
                         if (shapeFlags &&& proxyShapeFlag) <> 0L then
                             0L
                         else
@@ -2226,7 +2226,7 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                 let shapeId = int64 (JsObject.shapeId objHdr)
                                 let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
                                 let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
-                                let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                                let shapeFlags = (int64 ((Shape.flagsPtr shapeHdr) |> deref) &&& 0x7FFFFFFFL)
                                 if (shapeFlags &&& proxyShapeFlag) <> 0L then
                                     0L
                                 else
@@ -2377,7 +2377,7 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                 let shapeId = int64 (JsObject.shapeId objHdr)
                                 let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
                                 let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
-                                let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                                let shapeFlags = (int64 ((Shape.flagsPtr shapeHdr) |> deref) &&& 0x7FFFFFFFL)
                                 if (shapeFlags &&& proxyShapeFlag) <> 0L then
                                     0L
                                 else
@@ -3939,8 +3939,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     if (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
                         // Large flat layout stores elements at LargeArrayData. Mirrors the
                         // small path below but layout-aware, via the discriminating Arr.*.
-                        let arrLenL = int64 (load32i (rawAbsPtr + 4L))
-                        let curCapL = int64 (load32i (rawAbsPtr + 8L))
+                        // Masked: integers for the root analysis (a bare 32-bit load may be a
+                        // reference, and the length is used after Arr.create below).
+                        let arrLenL = int64 (load32i (rawAbsPtr + 4L)) &&& 0x7FFFFFFFL
+                        let curCapL = int64 (load32i (rawAbsPtr + 8L)) &&& 0x7FFFFFFFL
                         let newLenL = if idx + 1L > arrLenL then idx + 1L else arrLenL
                         if idx < arrLenL then
                             Arr.set rawAbsPtr idx (int32 value)
@@ -4063,7 +4065,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     let compShapeId = int64 (load32i(compAbs + 4L))
                     let compTableIdx = compShapeId >>> 8
                     let compDescHdr = Shape.header (shapeTableBase2 + compTableIdx * shapeDescSize)
-                    let compPropCount = int64 (Shape.propCountPtr compDescHdr |> deref)
+                    let compPropCount = (int64 (Shape.propCountPtr compDescHdr |> deref) &&& 0x7FFFFFFFL)
                     let activeCompNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
                     let compNameTableBase = load64i(ctxAddr + nameTableBaseOffset)
                     let activeCompNameSymbolMatchesName =
@@ -4103,7 +4105,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         if cachedCompIdx >= 0L then
                             let childShapeId3 = (cachedCompIdx <<< 8) ||| heapTagObject
                             store32i(compAbs + 4L) (int32 childShapeId3) |> ignore
-                            let hasProtoSlot3c = int64 (Shape.flagsPtr compDescHdr |> deref) &&& 1L
+                            let hasProtoSlot3c = (int64 (Shape.flagsPtr compDescHdr |> deref) &&& 0x7FFFFFFFL) &&& 1L
                             let slotIdx3c = compPropCount + hasProtoSlot3c
                             let compSlotAddr3 = int64 (load32i(compAbs + 8L)) + QMarkers.heapBase() + 4L + slotIdx3c * 4L
                             maybeMarkWrite compSlotAddr3 value |> ignore
@@ -4117,10 +4119,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let newDescHdr2 = Shape.header (shapeTableBase2 + newShapeCounter2 * shapeDescSize)
                             let newPropCount2 = compPropCount + 1L
                             store (Shape.propCountPtr newDescHdr2) (int32 newPropCount2)
-                            let hasProtoSlot2 = int64 (Shape.flagsPtr compDescHdr |> deref) &&& 1L
+                            let hasProtoSlot2 = (int64 (Shape.flagsPtr compDescHdr |> deref) &&& 0x7FFFFFFFL) &&& 1L
                             let rawSize2 = 8L + (newPropCount2 + hasProtoSlot2) * 4L
                             store (Shape.objectSizePtr newDescHdr2) (int32 ((rawSize2 + 7L) &&& ~~~7L))
-                            let oldFlags2 = int64 (Shape.flagsPtr compDescHdr |> deref)
+                            let oldFlags2 = (int64 (Shape.flagsPtr compDescHdr |> deref) &&& 0x7FFFFFFFL)
                             let newFlags2 = oldFlags2
                             store (Shape.flagsPtr newDescHdr2) (int32 newFlags2)
                             let oldCellIdx2 = int64 (Shape.validityCellIdxPtr compDescHdr |> deref)
@@ -4675,7 +4677,7 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
                     walking <- 0L
                 else
                     let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
-                    let propCount = int64 (load32i descHdr)
+                    let propCount = (int64 (load32i descHdr) &&& 0x7FFFFFFFL)
                     let mutable found = -1L
                     let mutable blk = descHdr
                     let mutable bj = 0L
@@ -4868,7 +4870,7 @@ let createObjGetShapeOwnBuiltin (ctxAddr: int64) : Builtin =
             else
                 let shapeId = int64 (load32i(curAbs + 4L))
                 let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
-                let propCount = int64 (load32i descHdr)
+                let propCount = (int64 (load32i descHdr) &&& 0x7FFFFFFFL)
                 let mutable found = 3L
                 let mutable foundFlag = 0L
                 let mutable isGetter = 0L
@@ -5070,7 +5072,7 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 let shapeId = int64 (load32i(objAbs + 4L))
                 let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
-                let propCount = int64 (load32i(descHdr + propCountOffset))
+                let propCount = (int64 (load32i(descHdr + propCountOffset)) &&& 0x7FFFFFFFL)
                 let mutable found = 0L
                 let mutable value = int64 jsUndefined
                 let mutable blk = descHdr
@@ -5202,7 +5204,7 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                         let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
                         let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
                         let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
-                        let companionPropCount = int64 (load32i(companionDescHdr + propCountOffset))
+                        let companionPropCount = (int64 (load32i(companionDescHdr + propCountOffset)) &&& 0x7FFFFFFFL)
                         let mutable pblk = companionDescHdr
                         let mutable pbj = 0L
                         let mutable pi = 0L
@@ -5298,7 +5300,7 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                         let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
                         let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
                         let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
-                        let companionPropCount = int64 (load32i(companionDescHdr + propCountOffset))
+                        let companionPropCount = (int64 (load32i(companionDescHdr + propCountOffset)) &&& 0x7FFFFFFFL)
                         let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
                         store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
                         store64i shapeAllocFunctionPrototypeCounterAddr (load64i shapeAllocFunctionPrototypeCounterAddr + 1L) |> ignore
@@ -5779,7 +5781,7 @@ let createObjSetNamedObjectPropExistingBuiltin (ctxAddr: int64) : Builtin =
             else
             let curDescAddr = shapeTableBase + (curShapeIdx * shapeDescSize)
             let curDescHdr = Shape.header curDescAddr
-            let curPropCount = int64 (load32i curDescAddr)
+            let curPropCount = (int64 (load32i curDescAddr) &&& 0x7FFFFFFFL)
             let rec scanExisting (blk: Ptr<NativeShapeHeader>) (bj: int64) (j: int64) : int64 =
                 if j < curPropCount then
                     if bj >= int64 Sizes.ShapePropsPerBlock then
@@ -5863,11 +5865,11 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
             let mutable protoAbs = rawAbsPtr
             let mutable protoWalking = 1L
             while protoWalking > 0L && setterFound = 0L do
-                let protoFlags = int64 (Shape.flagsPtr protoDA |> deref)
+                let protoFlags = (int64 (Shape.flagsPtr protoDA |> deref) &&& 0x7FFFFFFFL)
                 if (protoFlags &&& 1L) <> 1L then
                     protoWalking <- 0L
                 else
-                    let protoPC2 = int64 (Shape.propCountPtr protoDA |> deref)
+                    let protoPC2 = (int64 (Shape.propCountPtr protoDA |> deref) &&& 0x7FFFFFFFL)
                     let mutable foundProtoProp = 3L
                     let mutable foundProtoPropFlag = 0L
                     let mutable pblk = protoDA
@@ -5904,7 +5906,7 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                         else
                             let nextSID = int64 (load32i(nextAbs + 4L))
                             let nextDescA = Shape.header (shapeTableBase + ((nextSID >>> 8) * shapeDescSize))
-                            let nextPC = int64 (Shape.propCountPtr nextDescA |> deref)
+                            let nextPC = (int64 (Shape.propCountPtr nextDescA |> deref) &&& 0x7FFFFFFFL)
                             let mutable pb = nextDescA
                             let mutable pj = 0L
                             let mutable pi = 0L
@@ -5981,7 +5983,7 @@ let createObjSetNamedObjectPropProtoWriteBuiltin (ctxAddr: int64) : Builtin =
                 let curShapeId = int64 (JsObject.shapeId objHdr)
                 let curDescAddr = shapeTableBase + ((curShapeId >>> 8) * shapeDescSize)
                 let curDescHdr = Shape.header curDescAddr
-                let curFlags = int64 (Shape.flagsPtr curDescHdr |> deref)
+                let curFlags = (int64 (Shape.flagsPtr curDescHdr |> deref) &&& 0x7FFFFFFFL)
                 if (curFlags &&& 1L) <> 1L then
                     -1L
                 else
@@ -6123,7 +6125,7 @@ let createObjSetNamedObjectPropAfterOwnMissBuiltin (ctxAddr: int64) : Builtin =
             let curShapeId = int64 (JsObject.shapeId objHdr)
             let curDescAddr = load64i(ctxAddr + shapeTableOffset) + ((curShapeId >>> 8) * shapeDescSize)
             let curDescHdr = Shape.header curDescAddr
-            let curFlags = int64 (Shape.flagsPtr curDescHdr |> deref)
+            let curFlags = (int64 (Shape.flagsPtr curDescHdr |> deref) &&& 0x7FFFFFFFL)
             if (curFlags &&& 2L) <> 0L then
                 let setTrap = int64 (load32i(rawAbsPtr + 24L))
                 if setTrap <> 3L && setTrap &&& 7L = 0L && setTrap <> 0L then
@@ -6251,7 +6253,7 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
             let curTableIdx = if curTableIdxRaw >= 0L then curTableIdxRaw else 0L
             let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
             let curHdr = Shape.header curDescAddr
-            let curPropCount = int64 (load32i curDescAddr)
+            let curPropCount = (int64 (load32i curDescAddr) &&& 0x7FFFFFFFL)
             let cachedChildIdx = shape_transition_lookup curTableIdx hash
             if hasDynamicMapEntries || cachedChildIdx < 0L || cachedChildIdx >= shapeCount then
                 -1L
@@ -6297,7 +6299,7 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
                                     i <- i + 1L
                                 ok
                 let childDescAddr = shapeTableBase + cachedChildIdx * shapeDescSize
-                let childPropCount = int64 (load32i childDescAddr)
+                let childPropCount = (int64 (load32i childDescAddr) &&& 0x7FFFFFFFL)
                 let activeNameStr = normalizeHeapBits nameStr
                 let activeNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
                 let nameTableBase = load64i(ctxAddr + nameTableBaseOffset)
@@ -6518,7 +6520,7 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
             let curTableIdx = if curTableIdxRaw >= 0L then curTableIdxRaw else 0L
             let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
             let curHdr = Shape.header curDescAddr
-            let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
+            let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
             // This is the authoritative fallback after the cached-child fast
             // path declined. Do not trust a raw transition-cache hit here:
             // cache entries are hints and must not suppress property creation
@@ -6617,7 +6619,7 @@ let createObjSetNamedObjectPropStructNewShapeBuiltin (ctxAddr: int64) : Builtin 
                     let curTableIdx = if curTableIdxRaw >= 0L then curTableIdxRaw else 0L
                     let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
                     let curHdr = Shape.header curDescAddr
-                    let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
+                    let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                     let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
                     store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
                     store64i shapeAllocNamedNewCounterAddr (load64i shapeAllocNamedNewCounterAddr + 1L) |> ignore
@@ -7710,7 +7712,7 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                     let shapeId = int64 (JsObject.shapeId objHdr)
                     let shapeHdr = Shape.header (load64i(ctxAddr + shapeTableOffset) + (shapeId >>> 8) * shapeDescSize)
                     // Where a key inserted now sits among the shape properties.
-                    store64i insertShapeCountAddr (int64 (Shape.propCountPtr shapeHdr |> deref)) |> ignore
+                    store64i insertShapeCountAddr ((int64 (Shape.propCountPtr shapeHdr |> deref) &&& 0x7FFFFFFFL)) |> ignore
                     let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
                     if cellIdx > 0L then
                         store32i(load64i(ctxAddr + validityCellBaseOffset) + cellIdx) 0 |> ignore
@@ -8679,7 +8681,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                 hashI <- hashI + 1L
                             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                             let descHdr = shapeTableBase + (shapeIdMaybe >>> 8) * shapeDescSize
-                            let propCount = int64 (load32i descHdr)
+                            let propCount = (int64 (load32i descHdr) &&& 0x7FFFFFFFL)
                             let mutable found = -1L
                             let mutable foundFlag = 0L
                             let mutable blk = descHdr
@@ -9743,7 +9745,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                     1L
                 else
                     let mutable blk = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
-                    let propCount = int64 (Shape.propCountPtr blk |> deref)
+                    let propCount = (int64 (Shape.propCountPtr blk |> deref) &&& 0x7FFFFFFFL)
                     let mutable j = 0L
                     let mutable bj = 0L
                     let mutable hasNumeric = 0L
@@ -9795,7 +9797,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                                     else
                                         let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                                         let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
-                                        let shapeFlags = int64 (Shape.flagsPtr shapeHdr |> deref)
+                                        let shapeFlags = (int64 (Shape.flagsPtr shapeHdr |> deref) &&& 0x7FFFFFFFL)
                                         if (shapeFlags &&& 1L) = 0L then
                                             doneWalking <- 1L
                                         elif JsObject.publicSlotCapacity hdr <= 0L then
@@ -10931,7 +10933,7 @@ let createToPrimitiveNumberBuiltin (ctxAddr: int64) : Builtin =
                         let shapeId = int64 (load32i(curAbs + 4L))
                         let tableIndex = shapeId >>> 8
                         let descAddr = shapeTableBase + tableIndex * shapeDescSize
-                        let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                        let propCount = (int64 (load32i(descAddr + propCountFieldOffset)) &&& 0x7FFFFFFFL)
                         let mutable blk = descAddr
                         let mutable bj = 0L
                         let mutable ci = 0L
@@ -12378,7 +12380,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
             let curTableIdx = curShapeId >>> 8
             let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
             let curHdr = Shape.header curDescAddr
-            let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
+            let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
 
             // Check if property exists on this shape.
             let mutable found = 0L
@@ -12593,7 +12595,7 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                             let _ = shapeCount
                             let curDescAddr = shapeTableBase + curTableIdxRaw * shapeDescSize
                             let curHdr = Shape.header curDescAddr
-                            let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
+                            let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                             let mutable found = 0L
                             let mutable scanBlk = curHdr
                             let mutable scanJ = 0L
@@ -12634,13 +12636,13 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                         hash
                                     else
                                         hash ^^^ ((descriptorFlags + 1L) * 1099511628211L) ^^^ 0x51D7348D2B3BL
-                                let hasProtoSlot = int64 (Shape.flagsPtr curHdr |> deref) &&& 1L
+                                let hasProtoSlot = (int64 (Shape.flagsPtr curHdr |> deref) &&& 0x7FFFFFFFL) &&& 1L
                                 let expectedSlotIdx = curPropCount + hasProtoSlot
                                 let cachedChildIdx = shape_transition_lookup curTableIdxRaw descriptorTransitionHash
                                 let mutable cachedLiveForWrite = 0L
                                 if cachedChildIdx >= 0L && cachedChildIdx < shapeCount then
                                     let childHdr = Shape.header (shapeTableBase + cachedChildIdx * shapeDescSize)
-                                    let childPropCount = int64 (Shape.propCountPtr childHdr |> deref)
+                                    let childPropCount = (int64 (Shape.propCountPtr childHdr |> deref) &&& 0x7FFFFFFFL)
                                     if childPropCount = curPropCount + 1L then
                                         let mutable childBlk = childHdr
                                         let mutable childJ = curPropCount
@@ -12787,7 +12789,7 @@ let createObjDeleteOwnByNameFastBuiltin (ctxAddr: int64) : Builtin =
                             let curShapeId = int64 (load32i(targetAbs + 4L))
                             let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize
                             let curHdr = Shape.header curDescAddr
-                            let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
+                            let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                             let mutable result = int64 jsTrue
                             let mutable doneScan = false
                             let mutable blk = curHdr
@@ -12983,7 +12985,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                         let curShapeId = int64 (load32i(absPtr + 4L))
                         let curTableIdx = curShapeId >>> 8
                         let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
-                        let curPropCount = int64 (load32i(curBlk0 + propCountFieldOffset))
+                        let curPropCount = (int64 (load32i(curBlk0 + propCountFieldOffset)) &&& 0x7FFFFFFFL)
                         // Read flags from SlotIndex upper bits (chain-aware)
                         // Check slot value for deleted sentinel (tag 7 = 0b111)
                         let rec scanProps (blk: int64) (bj: int64) (j: int64) : int64 =
@@ -13254,7 +13256,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                 let curShapeId = int64 (JsObject.shapeId targetHdr)
                 let curTableIdx = curShapeId >>> 8
                 let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
-                let curPropCount = int64 (Shape.propCountPtr (Shape.header curBlk0) |> deref)
+                let curPropCount = (int64 (Shape.propCountPtr (Shape.header curBlk0) |> deref) &&& 0x7FFFFFFFL)
 
                 let mutable foundFlags = -1L
                 let mutable foundValue = 3L
@@ -13849,7 +13851,7 @@ let createJsObjectDescriptorBuiltins
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
                 let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
-                let curPropCount = int64 (load32i(curBlk0 + propCountFieldOffset))
+                let curPropCount = (int64 (load32i(curBlk0 + propCountFieldOffset)) &&& 0x7FFFFFFFL)
                 let mutable foundValue = missingSlot
                 let mutable found = 0L
                 let mutable blk = curBlk0
@@ -13912,7 +13914,7 @@ let createJsObjectDescriptorBuiltins
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
                 let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
-                let curPropCount = int64 (load32i(curBlk0 + propCountFieldOffset))
+                let curPropCount = (int64 (load32i(curBlk0 + propCountFieldOffset)) &&& 0x7FFFFFFFL)
                 let mutable foundFlags = -1L
                 let mutable found = 0L
                 let mutable blk = curBlk0
@@ -13978,7 +13980,7 @@ let createJsObjectDescriptorBuiltins
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
                 let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
-                let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset))
+                let curPropCount = (int64 (load32i(curDescAddr + propCountFieldOffset)) &&& 0x7FFFFFFFL)
                 let mutable hasProp = false
                 let mutable scanBlk = curDescAddr
                 let mutable scanBj = 0L
@@ -14076,7 +14078,7 @@ let createJsObjectDescriptorBuiltins
                 else rawAbsPtr
             let curShapeId = int64 (load32i(absPtr + 4L))
             let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize
-            let propCount = int64 (load32i(curDescAddr + propCountFieldOffset))
+            let propCount = (int64 (load32i(curDescAddr + propCountFieldOffset)) &&& 0x7FFFFFFFL)
             if propCount > 0L then
                 let targetIndex = propCount - 1L
                 let mutable blk = curDescAddr
@@ -16986,7 +16988,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
             let absPtr = if actualObj <> 0L then actualObj + QMarkers.heapBase() else 0L
             if absPtr <> 0L then
                 let descHdr = objectDescBase absPtr
-                let propCount = int64 (load32i(descHdr + propCountOffset))
+                let propCount = (int64 (load32i(descHdr + propCountOffset)) &&& 0x7FFFFFFFL)
                 let mutable blk0 = descHdr
                 let mutable j0 = 0L
                 let mutable i0 = 0L
@@ -17049,7 +17051,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
             let absPtr = resolveOrdinaryObject obj
             if absPtr <> 0L then
                 let descHdr = objectDescBase absPtr
-                let propCount = int64 (load32i(descHdr + propCountOffset))
+                let propCount = (int64 (load32i(descHdr + propCountOffset)) &&& 0x7FFFFFFFL)
                 let mutable blk0 = descHdr
                 let mutable bj0 = 0L
                 let mutable i0 = 0L
@@ -17116,7 +17118,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
             let absPtr = resolveOrdinaryObject obj
             if absPtr <> 0L then
                 let descHdr = objectDescBase absPtr
-                let propCount = int64 (load32i(descHdr + propCountOffset))
+                let propCount = (int64 (load32i(descHdr + propCountOffset)) &&& 0x7FFFFFFFL)
                 let mutable blk0 = descHdr
                 let mutable bj0 = 0L
                 let mutable i0 = 0L
@@ -17234,7 +17236,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
                     let actualAbsPtr = resolveOrdinaryObject obj
                     if actualAbsPtr <> 0L then
                         let descHdr = objectDescBase actualAbsPtr
-                        let propCount = int64 (load32i(descHdr + propCountOffset))
+                        let propCount = (int64 (load32i(descHdr + propCountOffset)) &&& 0x7FFFFFFFL)
                         let mutable blk1 = descHdr
                         let mutable bj1 = 0L
                         let mutable i1 = 0L
@@ -17499,7 +17501,7 @@ let createObjPreventExtensionsBuiltin (ctxAddr: int64) : Builtin =
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
                 let curHdr = Shape.header (shapeTableBase + curTableIdx * shapeDescSize)
-                let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
+                let curPropCount = (int64 (Shape.propCountPtr curHdr |> deref) &&& 0x7FFFFFFFL)
 
                 // Clone shape and set NON_EXTENSIBLE flag (bit 2)
                 let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
@@ -17510,7 +17512,7 @@ let createObjPreventExtensionsBuiltin (ctxAddr: int64) : Builtin =
 
                 Shape.propCountPtr newHdr *<- (Shape.propCountPtr curHdr |> deref)
                 Shape.objectSizePtr newHdr *<- (Shape.objectSizePtr curHdr |> deref)
-                let oldFlags = int64 (Shape.flagsPtr curHdr |> deref)
+                let oldFlags = (int64 (Shape.flagsPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                 Shape.flagsPtr newHdr *<- int32 (oldFlags ||| 4L)
                 Shape.validityCellIdxPtr newHdr *<- 0
 
@@ -17578,7 +17580,7 @@ let createObjIsExtensibleBuiltin (ctxAddr: int64) : Builtin =
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
                 let curHdr = Shape.header (shapeTableBase + curTableIdx * shapeDescSize)
-                let flags = int64 (Shape.flagsPtr curHdr |> deref)
+                let flags = (int64 (Shape.flagsPtr curHdr |> deref) &&& 0x7FFFFFFFL)
                 if (flags &&& 4L) <> 0L then
                     int64 (mkSmi 0)  // non-extensible
                 else
@@ -17625,8 +17627,7 @@ let createLookupPropertyDirectBuiltin (ctxAddr: int64) : Builtin =
 
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
             let shapeDescAddr = shapeTableBase + shapeId * shapeDescSize
-            let propCount = int64 (load32i(shapeDescAddr + propCountOffset))
-
+            let propCount = (int64 (load32i(shapeDescAddr + propCountOffset)) &&& 0x7FFFFFFFL)
             // Chain-aware scan. Return the raw SlotIndex word so accessors
             // are not mistaken for deleted data slots when the payload is 7.
             let rec scanDescs (blk: int64) (bj: int64) (i: int64) : int64 =
@@ -17722,8 +17723,7 @@ let createHasOwnPropertyLookupBuiltin (ctxAddr: int64) : Builtin =
                     let shapeId = int64 (load32i(absPtr + 4L))
                     let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                     let shapeDescAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
-                    let propCount = int64 (load32i(shapeDescAddr + propCountOffset))
-
+                    let propCount = (int64 (load32i(shapeDescAddr + propCountOffset)) &&& 0x7FFFFFFFL)
                     let rec scanDescs (blk: int64) (bj: int64) (i: int64) : int64 =
                         if i < propCount then
                             if bj >= maxPB then
@@ -18232,7 +18232,7 @@ let createJsInstanceOfBuiltin (ctxAddr: int64) : Builtin =
                                 extend32 (int64 ((slot .*-> fun s -> s.Value) |> deref))
                             else
                                 int64 jsUndefined
-                        let propCount = int64 (load32i descHdr)
+                        let propCount = (int64 (load32i descHdr) &&& 0x7FFFFFFFL)
                         let mutable found = 0L
                         let mutable foundValue = int64 jsUndefined
                         let mutable blk = descHdr
@@ -18415,7 +18415,7 @@ let createObjDefineOwnDataByNameBuiltin (ctxAddr: int64) : Builtin =
                 let curShapeId = int64 (load32i(rawAbsPtr + 4L))
                 let curDescAddr = shapeTableBase + ((curShapeId >>> 8) * shapeDescSize)
                 let curDescHdr = Shape.header curDescAddr
-                let curPropCount = int64 (load32i curDescAddr)
+                let curPropCount = (int64 (load32i curDescAddr) &&& 0x7FFFFFFFL)
                 let rec scanExisting (blk: Ptr<NativeShapeHeader>) (bj: int64) (j: int64) : int64 =
                     if j < curPropCount then
                         if bj >= int64 Sizes.ShapePropsPerBlock then
@@ -18640,7 +18640,7 @@ let createJsObjectOwnValueByKeyBuiltin (ctxAddr: int64) (invokeAccessorGetterAdd
                         let shapeId = int64 (load32i(absObj + 4L))
                         let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                         let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
-                        let propCount = int64 (load32i(descHdr + propCountFieldOffset))
+                        let propCount = (int64 (load32i(descHdr + propCountFieldOffset)) &&& 0x7FFFFFFFL)
                         let mutable blk = descHdr
                         let mutable bj = 0L
                         let mutable i = 0L
