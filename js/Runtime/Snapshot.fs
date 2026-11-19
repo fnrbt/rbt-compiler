@@ -152,6 +152,7 @@ let private computeSnapshotKey () : byte[] =
     use sha = SHA256.Create()
     use ms = new MemoryStream()
     let binId = binaryIdentity ()
+    phaseProbe "snapshot.key.binary-identity"
     ms.Write(binId, 0, binId.Length)
     // The image's references depend on where old space starts.
     let geometry =
@@ -848,6 +849,7 @@ type LoadedSnapshot = {
 /// the running engine's (another build, or another heap geometry).
 /// Caller should catch and fall back to the slow init path.
 let load (path: string) : LoadedSnapshot =
+    phaseProbe "snapshot.load.start"
     use fs = File.OpenRead(path)
     use r = new BinaryReader(fs)
     // Header
@@ -1040,9 +1042,11 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
     if readU32 r <> VERSION then invalid "version mismatch"
     readI64 r |> ignore // creation time
     let savedKey = r.ReadBytes(32)
+    phaseProbe "snapshot.validate.header"
     if savedKey.Length <> 32
        || not (System.Linq.Enumerable.SequenceEqual(savedKey, computeSnapshotKey ())) then
         invalid "build or heap-geometry key mismatch"
+    phaseProbe "snapshot.validate.key"
 
     let segments =
         Array.init (count 16L) (fun _ ->

@@ -713,10 +713,12 @@ let ensureJitInitialized() =
     match globalTestJit with
     | Some jit -> jit
     | None ->
+        Js.Runtime.Snapshot.phaseProbe "runtime.enter"
         // The whole initialization is a no-collection scope: the managed bootstrap
         // (ObjectDef) keeps the objects it creates in F# locals between its calls
         // into JIT code. See Builtins.withNoCollection.
         Js.Runtime.Builtins.withNoCollection "runtime initialization" (fun () ->
+        Js.Runtime.Snapshot.phaseProbe "runtime.no-collection-scope"
         let sw = System.Diagnostics.Stopwatch.StartNew()
         // Try to load a snapshot first.  Explicit JS_SNAPSHOT_LOAD wins;
         // otherwise an automatic repo-local cache is used unless
