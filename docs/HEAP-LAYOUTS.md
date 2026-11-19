@@ -30,7 +30,14 @@ magic and the count field:
 | 12 | 9 | `[hdr][..][flags][count][cap][buckets]` | fixed | 4 | per-object dynamic map | record |
 | 13 | 10 / 0x42 | `[hdr: count 16][rootMask:32][fields...]` | count | by mask (32 bits; all if 0xFFFFFFFF) | F# record, tuple, cons, DU case, **F# array** | record (and slots for arrays) |
 | 14 | 11 / 0x42 | `[hdr: len 16][0][bytes...]` | len | none | F# `byte[]` | bytes |
+| 15 | 10 / 0x45 | as #13; field 0 weak, last field the collector's link | count | fields 1..n-2 by mask; field 0 weak | weak-key record (`HeapRecordKind.WeakKeyRecord`): the entries of the identity table behind `PhysicalHash` | record |
 | - | 7 | `[7][forwarded]` | of the original | 1 | forwarding during GC | collector-private |
+
+A weak-key record (#15) does not keep the referent of its first field alive. A collection that scans one (its own
+walk, or a dirty card that holds the field) links it into the weak chain through its last field (perf slot 180); once
+everything live is copied, the collector replaces a first field that points into a condemned space by the copy, or by 0
+when the referent was not reached. The verifier checks the field as an ordinary slot afterwards. `JS_GC_WEAK=0` traces
+it as a strong field (for comparison).
 
 Outside the JS heap (native tables carried by the runtime image): shape blocks (`NativeShapeHeader` + descriptors, 1 KB),
 hidden shapes and transitions, accessor-setter overflow. Shared F# records that are also JS objects are layout #3: their

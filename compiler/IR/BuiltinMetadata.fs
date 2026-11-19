@@ -97,7 +97,7 @@ let private tryPackBuiltinFacts (name: string) =
     | false, _ -> None
 
 /// How a heap record holds its operands (docs/HEAP-LAYOUTS.md). Each form has its own heap tag
-/// (Js.QuoteLang.TypedPtr.Offsets); the collector knows all three.
+/// (Js.QuoteLang.TypedPtr.Offsets); the collector knows all four.
 type HeapRecordKind =
     /// A record: 32-bit fields, traced or raw as the root mask says (at most 65,533 fields).
     | RecordSlots
@@ -105,6 +105,11 @@ type HeapRecordKind =
     | SlotsBlock
     /// A bytes block: one element of this many bytes per operand, never traced; 32-bit length.
     | BytesBlock of elementWidth: int
+    /// A weak-key record: a record (root mask as above) whose FIRST field is a weak reference and
+    /// whose LAST field is the collector's (raw). The referent of the first field is not kept alive by
+    /// it; after a collection in which the referent died the field holds 0. The first operand is still
+    /// a reference while the record is being built. (An identity table drops its dead keys with it.)
+    | WeakKeyRecord
 
 /// What a pack says about a constructor that allocates a heap record.
 type PackHeapRecord = {

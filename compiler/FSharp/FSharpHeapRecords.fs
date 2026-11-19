@@ -32,6 +32,7 @@ let recognize (name: string) : PackHeapRecord option =
             | _ -> SlotsBlock
         Some { Domain = FSharpSemantics; Kind = kind }
     elif isPackedAggregateConstructorName name then Some { Domain = FSharpSemantics; Kind = RecordSlots }
+    elif hasPrefix "fsharp_weak_record_new:" name then Some { Domain = FSharpSemantics; Kind = WeakKeyRecord }
     elif name = "fsharp_byte_array_new" then Some { Domain = FSharpSemantics; Kind = BytesBlock 1 }
     else None
 

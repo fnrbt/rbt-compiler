@@ -777,6 +777,7 @@ let private canRemoveDeadHeapRecord (record: HeapRecord) =
     | BuiltinMetadata.BytesBlock _ -> true
     | BuiltinMetadata.SlotsBlock -> false
     | BuiltinMetadata.RecordSlots -> record.RootMask = Some 0L
+    | BuiltinMetadata.WeakKeyRecord -> false
 
 let private atomMentionsVReg target = function
     | Lit _ -> false

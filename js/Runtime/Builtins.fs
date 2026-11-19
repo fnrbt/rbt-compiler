@@ -238,7 +238,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 180
+let private builtinPerfSlotCount = 184
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -476,6 +476,20 @@ let gcArraySlotsScannedSlot = 178
 // everything and gives the evacuated old space back (under JS_GC_POISON=2 it is inaccessible).
 // Use it with JS_GC_STRESS, which decides how often there is a collection at all.
 let gcStressFullSlot = 179
+// Weak-key records (BuiltinMetadata.WeakKeyRecord). Slot 180: the head of the records a collection
+// found, linked through their last field (heap offsets, 0 ends it); the collector empties it before
+// it returns. Slots 181 and 182 count the weak records found and the keys cleared (diagnostics).
+let gcWeakChainSlot = 180
+let gcWeakFoundSlot = 181
+let gcWeakClearedSlot = 182
+// JS_GC_WEAK=0 (slot 183): weak keys are traced as strong references (for comparison).
+let gcWeakOffSlot = 183
+do
+    if System.Environment.GetEnvironmentVariable "JS_GC_WEAK" = "0" then
+        Marshal.WriteInt64(builtinPerfBuf + nativeint (gcWeakOffSlot * 8), 1L)
+let gcWeakCounts () : int64 * int64 =
+    Marshal.ReadInt64(builtinPerfBuf + nativeint (gcWeakFoundSlot * 8)),
+    Marshal.ReadInt64(builtinPerfBuf + nativeint (gcWeakClearedSlot * 8))
 do
     match System.Environment.GetEnvironmentVariable "JS_GC_STRESS_FULL" with
     | null | "" | "0" -> ()
@@ -2704,6 +2718,11 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcFullCountAddr = builtinPerfAddr gcFullCountSlot
     let gcArraySlotsScannedAddr = builtinPerfAddr gcArraySlotsScannedSlot
     let rawPayloadMagic = Js.QuoteLang.TypedPtr.Offsets.RawPayloadMagic
+    let weakRecordMagic = Js.QuoteLang.TypedPtr.Offsets.WeakRecordMagic
+    let gcWeakChainAddr = builtinPerfAddr gcWeakChainSlot
+    let gcWeakFoundAddr = builtinPerfAddr gcWeakFoundSlot
+    let gcWeakClearedAddr = builtinPerfAddr gcWeakClearedSlot
+    let gcWeakOffAddr = builtinPerfAddr gcWeakOffSlot
     let gcPrefetchAhead = 2048L
     let oldCurBaseOffset = Js.IR.RuntimeContextLayout.GcOldCurBase
     let oldSpaceSizeOffset = Js.IR.RuntimeContextLayout.GcOldSpaceSize
@@ -2993,6 +3012,29 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 elif tag = bytesBlockTag then
                     // A bytes block: never traced.
                     ()
+                elif tag = fsharpAggregateTag && magic = weakRecordMagic then
+                    // A weak-key record: the fields between the first and the last as the root mask
+                    // says; the first (weak) is not traced. A collection links the record into the
+                    // weak chain (through its last field, which is the collector's) and settles the
+                    // key once everything live is copied; the verifier checks the key as a slot, since
+                    // by then it is a live reference or 0. Only the clip that holds the key links it, so
+                    // a record over two dirty cards is linked once.
+                    let fieldCount = if slotCount > 0L then slotCount - 1L else 0L
+                    let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
+                    let dataStart = scanPtr + fsharpAggregateDataOff
+                    let mutable fieldIndex = 1L
+                    while fieldIndex < fieldCount - 1L do
+                        let slotAddr = dataStart + fieldIndex * 4L
+                        if ((rootMask >>> int fieldIndex) &&& 1L) <> 0L && slotAddr >= clipLo && slotAddr < clipHi then
+                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
+                        fieldIndex <- fieldIndex + 1L
+                    if fieldCount >= 2L && dataStart >= clipLo && dataStart < clipHi then
+                        if mode = 0L && load64i gcWeakOffAddr = 0L then
+                            store32i (dataStart + (fieldCount - 1L) * 4L) (int32 (load64i gcWeakChainAddr)) |> ignore
+                            store64i gcWeakChainAddr (scanPtr - heapBase) |> ignore
+                            store64i gcWeakFoundAddr (load64i gcWeakFoundAddr + 1L) |> ignore
+                        else
+                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd dataStart
                 elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
                     let mutable scanCount = 0L
@@ -3425,6 +3467,25 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 oldScanPtr <- oldScanPtr + objSize
 
             if pauseRecord <> 0L then gcPauseStamp (pauseRecord + 16L)
+            // Weak keys, now that everything live has been copied: a key in a condemned space was
+            // either reached (its forwarding marker gives the copy) or it died (the key becomes 0).
+            // A key outside the condemned spaces did not move. Before the verifier, which checks it.
+            let mutable weakRef = load64i gcWeakChainAddr
+            store64i gcWeakChainAddr 0L |> ignore
+            while weakRef <> 0L do
+                let weakAbs = weakRef + heapBase
+                let weakFields = ((int64 (load32i weakAbs) >>> 16) &&& 0xFFFFL) - 1L
+                let keyAddr = weakAbs + fsharpAggregateDataOff
+                let key = int64 (load32i keyAddr)
+                if key <> 0L && (key &&& 7L) = 0L then
+                    let keyAbs = key + heapBase
+                    if (keyAbs >= c0Lo && keyAbs < c0Hi) || (keyAbs >= c1Lo && keyAbs < c1Hi) then
+                        if load8i keyAbs = forwardMarker then
+                            store32i keyAddr (load32i (keyAbs + 4L)) |> ignore
+                        else
+                            store32i keyAddr 0 |> ignore
+                            store64i gcWeakClearedAddr (load64i gcWeakClearedAddr + 1L) |> ignore
+                weakRef <- int64 (load32i (keyAddr + (weakFields - 1L) * 4L))
             if load64i gcVerifyAddr <> 0L && (load64i gcCountAddr % load64i gcVerifyAddr) = 0L then
                 let verifyEnd = load64i oldAllocPtrAddr
                 let mutable verifyCard = oldCurBase

@@ -502,6 +502,11 @@ module Offsets =
     /// The largest block, in bytes after the 8-byte header: a heap reference is 32 bits.
     let MaxBlockPayloadBytes = 0x7FFFFFF0L
     let FSharpAggregateMagic = 0x42L
+    // A weak-key record (BuiltinMetadata.WeakKeyRecord): the record layout with this magic. Its first
+    // field is weak: the collector does not keep the referent alive, and when the referent dies the
+    // field reads 0 after the collection. Its last field is raw and belongs to the collector (the link
+    // of the records it found during one collection, cleared or updated after the copy is done).
+    let WeakRecordMagic = 0x45L
     let FSharpAggregateMeta = int64 (Marshal.OffsetOf<FSharpAggregateHeader>("Meta"))
     let FSharpAggregateData = int64 (Marshal.SizeOf<FSharpAggregateHeader>())
     let HeapRecordData = FSharpAggregateData
