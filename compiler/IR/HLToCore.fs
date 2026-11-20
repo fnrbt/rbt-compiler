@@ -29,9 +29,8 @@ type FreshGen() =
         counter <- counter + 1
         Ident.gen (prefix + "_" + string counter)
     member _.FreshSourceLike(v: Ident) : Ident =
-        let fresh = (Ident.name v, sourceCounter)
+        let fresh = Ident.renamed v (Ident.name v) sourceCounter
         sourceCounter <- sourceCounter + 1
-        Js.IR.Types.IdentKinds.inheritKind v fresh
         fresh
     member _.Lookup(name: Ident) =
         match Map.tryFind name renames with

@@ -13,7 +13,7 @@ type private Env = Map<Ident, Ident list>
 type private FreshGen(startNs: int) =
     let mutable nextNs = startNs
     member _.FreshSourceLike(v: Ident) : Ident =
-        let fresh = (Ident.name v, nextNs)
+        let fresh = Ident.renamed v (Ident.name v) nextNs
         nextNs <- nextNs + 1
         fresh
 

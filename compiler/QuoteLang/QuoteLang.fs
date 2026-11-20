@@ -198,6 +198,10 @@ let toAbsolute (offset: Val) : int64 = 0L
 /// Convert absolute pointer to heap offset: abs - heapBase
 let toOffset (absPtr: int64) : Val = 0
 
+/// The heap reference of the object at absolute address `absPtr` (absPtr - heapBase), held in a
+/// 64-bit variable: the compiler states it a reference.
+let heapRef (absPtr: int64) : int64 = 0L
+
 // ============================================================================
 // High-level Str module: JS string operations
 // Layout: [tag:4=1][length:4][bytes...]

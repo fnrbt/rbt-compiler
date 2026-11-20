@@ -131,6 +131,13 @@ type private FreshGen() =
     member _.FreshCapturable(prefix: string) : C.Var =
         counter <- counter + 1
         Ident.src (prefix + "_sib" + string counter)
+    /// A compiler-generated variable that holds a heap object this pass allocates or loads (a
+    /// closure, a box): it states a reference.
+    member this.FreshRef(prefix: string) : C.Var =
+        this.Fresh prefix |> Ident.withKind Js.IR.Types.ValueKind.Ref
+    /// A capturable variable (FreshCapturable) that holds a closure: it states a reference.
+    member this.FreshCapturableRef(prefix: string) : C.Var =
+        this.FreshCapturable prefix |> Ident.withKind Js.IR.Types.ValueKind.Ref
 
 // ============================================================================
 // Free variable analysis
@@ -1577,7 +1584,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
             let m = ctx.ClosureVars
             match ctx.CurrentFunc, ctx.IsEscaping with
             | Some name, true ->
-                let selfRef = ctx.Gen.Fresh(Ident.name name + "_self")
+                let selfRef = ctx.Gen.FreshRef(Ident.name name + "_self")
                 // Use the closure box to get the canonical self closure, not envIdent.
                 // When called from a sibling, envIdent is the CALLER's closure (shared layout)
                 // not the callee's own closure object. The box holds the correct identity.
@@ -1618,7 +1625,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
             else
             let siblingInfo =
                 neededSiblingCaptures |> List.map (fun (name, captures) ->
-                    let closVar = ctx.Gen.FreshCapturable(Ident.name name + "_sib")
+                    let closVar = ctx.Gen.FreshCapturableRef(Ident.name name + "_sib")
                     // Prefer loading from sibling closure box (preserves identity) over
                     // creating a fresh EMakeClosure (which produces a different object
                     // whose .prototype lacks methods set on the original).
@@ -2027,7 +2034,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         // Allocate boxes for mutable captured variables
         let newBoxedVars =
             needsBoxing |> Set.fold (fun acc v ->
-                let boxName = gen.Fresh(Ident.name v + "_box")
+                let boxName = gen.FreshRef(Ident.name v + "_box")
                 // Record in BoxAccum so sibling TLetRec groups (via TSeqTerm) see this boxing
                 ctx.BoxAccum.[v] <- boxName
                 // Record globally so the end-of-convert validation covers vars boxed
@@ -2039,7 +2046,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         // Build closure variables only for functions that need closure conversion
         let closureVarMap =
             closureFuns |> List.map (fun f ->
-                (f.Name, gen.FreshCapturable(Ident.name f.Name + "_clos"))) |> Map.ofList
+                (f.Name, gen.FreshCapturableRef(Ident.name f.Name + "_clos"))) |> Map.ofList
 
         // Allocate boxes for each escaping function's closure so siblings (both escaping
         // and non-escaping) can share the SAME closure object identity (not fresh copies).
@@ -2054,7 +2061,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     not (Set.isEmpty refs))
             if hasEscapingSiblingRef then
                 closureFuns |> List.map (fun f ->
-                    (f.Name, gen.Fresh(Ident.name f.Name + "_closbox"))) |> Map.ofList
+                    (f.Name, gen.FreshRef(Ident.name f.Name + "_closbox"))) |> Map.ofList
             else Map.empty
 
         // All escaping functions in the group share the same env layout (union of free vars).
