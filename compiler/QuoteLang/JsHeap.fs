@@ -162,7 +162,7 @@ module RuntimeContextSlot =
     let symbolCoercionThrower = 61L
     /// Symbol.prototype.toString as installed: String(symbol) calls it.
     let symbolDescriptiveString = 62L
-    // 63: RuntimeContextLayout.ReferenceParameterMarkSlot (written by the backend).
+    // 63: unused.
 
 /// Indices into the realm-intrinsics array (RuntimeContextSlot.iteratorIntrinsics).
 module IteratorIntrinsic =

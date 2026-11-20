@@ -131,12 +131,6 @@ let CardSummaryShift = 21
 [<Literal>]
 let RuntimeContextHeapSlotCount = 64L
 
-/// The generic heap slot QuoteLang functions store their reference-typed parameters
-/// into at entry (QuoteLang/Compile.fs, "Reference parameters of local functions").
-/// Nothing reads it; the store is what tells the backend the value is a reference.
-[<Literal>]
-let ReferenceParameterMarkSlot = 63L
-
 /// A traced embedder-owned value in the reserved context tail.
 /// Retained until the owning world is reset; existing field offsets stay unchanged.
 [<Literal>]
