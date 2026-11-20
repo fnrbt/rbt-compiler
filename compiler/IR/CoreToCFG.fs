@@ -622,14 +622,33 @@ type FunctionBindings = {
 }
 
 let rec private collectFunctionBindings (t: C.Term) (found: FunctionBindings) : unit =
-    let stmt (s: C.Stmt) =
-        match s with
-        | C.SLet(v, (C.EMakeClosure(f, caps) as e)) ->
-            found.BoundTo.[v] <- e
+    // The captures of every closure the term makes, wherever it makes one.
+    let rec captures (e: C.Expr) =
+        match e with
+        | C.EMakeClosure(f, caps) ->
             if not (found.ClosureCaptures.ContainsKey f) then found.ClosureCaptures.[f] <- caps
-        | C.SLet(v, (C.EVar _ | C.EAllocBox _ | C.ELoadBox _ as e)) -> found.BoundTo.[v] <- e
+            List.iter captures caps
+        | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args)
+        | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) -> captures f; List.iter captures args
+        | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+        | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) -> List.iter captures args
+        | C.ELoad(_, _, e) | C.EAllocBox e | C.ELoadBox e | C.EJsPropGet(e, _) | C.EICGet(e, _, _) -> captures e
+        | C.EJsPropGetDyn(a, b) -> captures a; captures b
+        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
+        | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> ()
+    let stmt (s: C.Stmt) =
+        (match s with
+         | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> captures e
+         | C.SStore(_, a, b) | C.SJsPropSet(a, _, b) | C.SStoreBox(a, b) -> captures a; captures b
+         | C.SJsPropSetDyn(a, b, c) -> captures a; captures b; captures c)
+        match s with
+        | C.SLet(v, (C.EMakeClosure _ | C.EVar _ | C.EAllocBox _ | C.ELoadBox _ as e)) -> found.BoundTo.[v] <- e
         | C.SStoreBox(C.EVar b, e) -> found.BoundTo.[b] <- C.EAllocBox e
         | _ -> ()
+    match t with
+    | C.THalt e -> captures e
+    | C.TIfTaggedBool(c, _, _) | C.TIfRawBool(c, _, _) -> captures c
+    | _ -> ()
     match t with
     | C.TSeq(stmts, term) -> List.iter stmt stmts; collectFunctionBindings term found
     | C.TSeqTerm(t1, t2) -> collectFunctionBindings t1 found; collectFunctionBindings t2 found
@@ -650,20 +669,26 @@ let private functionBindingsOf (t: C.Term) : FunctionBindings =
 
 /// The function `callee` calls, when the program says which. `owner` is the function whose body
 /// the call is in (its environment slots are its closures' captures).
-let private functionOf (bindings: FunctionBindings) (owner: Ident option) (callee: C.Expr) : Ident option =
+let private functionOf (bindings: FunctionBindings) (extraCaptures: Map<Ident, Ident list>) (owner: Ident option) (callee: C.Expr) : Ident option =
     let rec go depth e =
         if depth > 16 then None
         else
             match e with
             | C.EFuncAddr f | C.EMakeClosure(f, _) -> Some f
-            | C.EVar v | C.ELoadBox(C.EVar v) ->
+            | C.EVar v ->
                 match bindings.BoundTo.TryGetValue v with
                 | true, bound -> go (depth + 1) bound
                 | false, _ -> None
-            | C.EAllocBox inner -> go (depth + 1) inner
+            | C.EAllocBox inner | C.ELoadBox inner -> go (depth + 1) inner
             | C.EEnvGet slot ->
-                match owner |> Option.bind (fun f -> match bindings.ClosureCaptures.TryGetValue f with | true, caps -> Some caps | _ -> None) with
-                | Some caps when slot < caps.Length -> go (depth + 1) caps.[slot]
+                // The environment of the owner's closures: their captures, then the extra captures
+                // CoreToCFG appends (ClosureExtraCaptures).
+                let environment =
+                    owner |> Option.map (fun f ->
+                        (match bindings.ClosureCaptures.TryGetValue f with | true, caps -> caps | _ -> [])
+                        @ (Map.tryFind f extraCaptures |> Option.defaultValue [] |> List.map C.EVar))
+                match environment with
+                | Some env when slot < env.Length -> go (depth + 1) env.[slot]
                 | _ -> None
             | _ -> None
     go 0 callee
@@ -844,7 +869,8 @@ let private callResultTemp (ctx: ConvertCtx) (e: C.Expr) : Ident option =
     match e with
     | C.ECall(callee, _) | C.ERuntimeCall(callee, _) | C.EPlainClosureCall(callee, _)
     | C.EInternalClosureCall(callee, _) ->
-        functionOf ctx.FunctionBindings ctx.CurrentFunction callee |> Option.map (renamedVar ctx.Gen)
+        functionOf ctx.FunctionBindings ctx.ClosureExtraCaptures ctx.CurrentFunction callee
+        |> Option.map (renamedVar ctx.Gen)
     | _ -> None
 
 let rec exprToAtom (ctx: ConvertCtx) (e: C.Expr) : Atom =
@@ -1028,7 +1054,13 @@ let emitStmt (ctx: ConvertCtx) (s: C.Stmt) : unit =
     let bb = ctx.Builder
     match s with
     | C.SLet(name, expr) ->
-        emitExprAsStmt ctx name expr
+        match Ident.kind name, callResultTemp ctx expr with
+        | ValueNone, Some t ->
+            // A binder that states nothing, of a call of a known function: the call's result goes
+            // to a temporary stating what the function returns, which the binder then holds.
+            emitExprAsStmt ctx t expr
+            bb.Emit(SLet([name], EAtom(AVar t)))
+        | _ -> emitExprAsStmt ctx name expr
     | C.SSet(name, expr) ->
         let v =
             match expr with
@@ -1427,6 +1459,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let info = Map.find f.Name lambdaLiftedMap
             let captures = info.Captures
             let renamedBody = prefixLocalVars ctx.Gen (Set.ofList captures) f.Body
+            // Its renamed variables say what they are bound to as the originals did.
+            collectFunctionBindings renamedBody ctx.FunctionBindings
             let innerBb = BlockBuilder(ctx.Gen)
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
@@ -1622,6 +1656,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     if Map.containsKey v paramRename then acc  // param already renamed
                     else Map.add v (renamedVar ctx.Gen v) acc) paramRename
                 let renamedBody = if Map.isEmpty localRename then f.Body else renameTerm localRename f.Body
+                collectFunctionBindings renamedBody ctx.FunctionBindings
                 let result = convertTerm bodyCtx renamedBody
                 bb.Emit(SSet(info.RetValVar, result))
                 bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
