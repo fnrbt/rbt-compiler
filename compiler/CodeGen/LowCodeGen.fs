@@ -9265,6 +9265,8 @@ let private kindCheckMode =
         | "2" -> 2
         | _ -> 1)
 
+do LowIR.recordRegisterNames <- (kindCheckMode.Value >= 2)
+
 let private kindVerifyEnabled =
     lazy (
         kindCheckMode.Value > 0
@@ -9350,8 +9352,7 @@ let private checkKindsAgainstInference (funcName: string) (pars: VReg list) (ctx
             (fun node bodyFree ->
                 match node with
                 | Call(_, f, _, _) when Map.tryFind f ctx.FunctionMaySafepoints = Some false -> None
-                | Call(v, _, _, _) | CallIndirect(v, _, _, _) | CallDirect(v, _, _, _)
-                | JsCall(v, _, _, _, _) | JsCallIndirect(v, _, _, _, _) ->
+                | Call(v, _, _, _) | CallIndirect(v, _, _, _) | CallDirect(v, _, _, _) ->
                     Some (Set.remove v bodyFree |> Set.toArray)
                 | _ -> None)
             ctx.LabelLiveIns

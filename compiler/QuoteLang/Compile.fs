@@ -208,6 +208,13 @@ let private withVarKind (var: Var) (id: Ident.Ident) : Ident.Ident =
 /// the kind its F# type states.
 let parameterIdent (var: Var) : Ident.Ident = withVarKind var (Ident.gen var.Name)
 
+/// The identifier of a builtin named `name` whose body has F# type `resultType`, carrying the kind
+/// of what calls of it return.
+let builtinNameIdent (name: string) (resultType: System.Type) : Ident.Ident =
+    match valueKindOfType resultType with
+    | Some kind -> Ident.genStated name kind
+    | None -> Ident.gen name
+
 let private bindVar (env: TypeEnv) (var: Var) (typ: TrackedType) =
     let id = withVarKind var (freshIdent var.Name)
     { env with
@@ -740,6 +747,12 @@ let private defineMethodPropertyExpr target name value =
     HL.Seq(
         defineDataPropertyWithFlagsExpr target name value (intLit 5L),
         target)
+
+/// The result of `callIndirectN` (an int64 by the marker's type: a caller that holds a JS value from
+/// it says so with `Val (int32 ..)`), bound to an identifier stated an integer.
+let private indirectCallResult (call: HL.Expr) =
+    let r = freshIdent "__calli" |> Ident.withKind ValueKind.Int
+    HL.Let([r], call, HL.Var r)
 
 /// `value`, a JS value the compiler computes (an immediate, a Smi, a number), bound to an identifier
 /// stated a JS value: whatever it joins with or flows into holds a JS value.
@@ -1420,14 +1433,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireTypedPointerMemory mi.Name
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
-        (HL.RuntimeCall(funcPtrImp, [arg1Imp]), TInt64, env'')
+        (indirectCallResult (HL.RuntimeCall(funcPtrImp, [arg1Imp])), TInt64, env'')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr]) when mi.Name = "callIndirect2" ->
         requireTypedPointerMemory mi.Name
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
-        (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp]), TInt64, env''')
+        (indirectCallResult (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp])), TInt64, env''')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr]) when mi.Name = "callIndirect3" ->
         requireTypedPointerMemory mi.Name
@@ -1435,7 +1448,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
         let (arg3Imp, _, env'''') = compileExpr env''' arg3Expr
-        (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp]), TInt64, env'''')
+        (indirectCallResult (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp])), TInt64, env'''')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr; arg4Expr]) when mi.Name = "callIndirect4" ->
         requireTypedPointerMemory mi.Name
@@ -1444,7 +1457,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
         let (arg3Imp, _, env'''') = compileExpr env''' arg3Expr
         let (arg4Imp, _, env''''') = compileExpr env'''' arg4Expr
-        (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp; arg4Imp]), TInt64, env''''')
+        (indirectCallResult (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp; arg4Imp])), TInt64, env''''')
 
     // sizeOf<T>
     | Call(None, mi, []) when mi.Name = "sizeOf" ->

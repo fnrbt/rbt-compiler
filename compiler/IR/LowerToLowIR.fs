@@ -1411,7 +1411,7 @@ let lowerProgramWithOptimizationContract
         ctx.NextVReg <- List.length f.Params
         preRegisterHandlerConts ctx f.Body
         let body = lower ctx f.Body
-        if Low.diagnosticRegisterNamesEnabled.Value then
+        if Low.recordRegisterNames then
             Low.recordDiagnosticRegisterNames fNameLabel [ for kv in ctx.Vars -> kv.Value.Id, Ident.toLabel kv.Key ]
         { Low.Name = fNameLabel
           Low.Params = paramRegs

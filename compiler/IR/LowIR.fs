@@ -319,10 +319,9 @@ let nodeRegisters (e: Expr) (visit: VReg -> unit) =
     | ThrowWithUnwind(ctx, value) -> atom ctx; atom value
 
 /// Every register named anywhere in `expr`, in no particular order.
-/// Diagnostics only (JS_GC_KIND_CHECK=2): the source identifier each register of a function was
-/// bound to, so the kind checker can name what it reports. Nothing reads it to compile.
-let diagnosticRegisterNamesEnabled =
-    lazy (System.Environment.GetEnvironmentVariable("JS_GC_KIND_CHECK") = "2")
+/// Diagnostics only (set by the kind checker of LowCodeGen): the source identifier each register
+/// of a function was bound to, so the checker can name what it reports. Nothing reads it to compile.
+let mutable recordRegisterNames = false
 let private diagnosticRegisterNames =
     System.Collections.Concurrent.ConcurrentDictionary<string, Map<int, string>>()
 let recordDiagnosticRegisterNames (func: string) (names: (int * string) list) =

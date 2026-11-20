@@ -252,7 +252,8 @@ let getMethodInfo (expr: Expr) : MethodInfo =
 // ============================================================================
 
 /// Pending builtin definitions to be batch-compiled
-let private pendingBuiltins = ResizeArray<string * Js.IR.Ident.Ident list * HL.Expr * MethodInfo option * QLang.BuiltinMode option>()
+/// Pending builtins: name, (its identifier, carrying what calls return; its parameters), body, ...
+let private pendingBuiltins = ResizeArray<string * (Js.IR.Ident.Ident * Js.IR.Ident.Ident list) * HL.Expr * MethodInfo option * QLang.BuiltinMode option>()
 
 let resetForTesting () =
     builtinsByMethod.Clear()
@@ -367,8 +368,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
                let (name, _, _, _, _) = pendingBuiltins.[i]
                if seen.[name] = i then yield pendingBuiltins.[i] |]
     let nameSet = deduped |> Array.map (fun (name, _, _, _, _) -> name) |> Set.ofArray
-    let letrecBindings = deduped |> Array.map (fun (name, pars, body, _, _) ->
-        let genName = Js.IR.Ident.gen name
+    let letrecBindings = deduped |> Array.map (fun (_, (genName, pars), body, _, _) ->
         // A registered builtin is entered with the internal direct convention:
         // every parameter, a receiver included, is an ordinary positional one.
         let genPars = HL.Params.plain pars
@@ -420,7 +420,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
             labelOffsets.Count
             (Js.IR.Backend.current()).Name
             (System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(code)).Substring(0, 16))
-    for (name, pars, _, mi, mode) in deduped do
+    for (name, (_, pars), _, mi, mode) in deduped do
         let labelName = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
         let offset =
             match Map.tryFind labelName labelOffsets with
@@ -492,7 +492,7 @@ let private registerBuiltinGroupCompiledAs (compileMode: QLang.BuiltinMode optio
                 name
                 parameters.Length
                 sw.ElapsedMilliseconds
-        pendingBuiltins.Add((name, parameters, stmt, None, mode))
+        pendingBuiltins.Add((name, (QLang.builtinNameIdent name body.Type, parameters), stmt, None, mode))
 
 let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quotation: Expr) =
     registerBuiltinGroupCompiledAs mode mode quotation
@@ -538,7 +538,7 @@ let registerBuiltinWithMode (mode: QLang.BuiltinMode option) (marker: Expr) (imp
             name
             parameters.Length
             sw.ElapsedMilliseconds
-    pendingBuiltins.Add((name, parameters, hlBody, Some mi, mode))
+    pendingBuiltins.Add((name, (QLang.builtinNameIdent name body.Type, parameters), hlBody, Some mi, mode))
     // Register with QuoteLang compiler for builtin call recognition
     QLang.registerBuiltinMethod mi
 
@@ -570,7 +570,7 @@ let private defineWithMode (mode: QLang.BuiltinMode option) (name: string) (quot
             name
             parameters.Length
             sw.ElapsedMilliseconds
-    pendingBuiltins.Add((name, parameters, hlBody, None, mode))
+    pendingBuiltins.Add((name, (QLang.builtinNameIdent name body.Type, parameters), hlBody, None, mode))
 
 let define (name: string) (quotation: Expr<_>) =
     defineWithMode None name quotation

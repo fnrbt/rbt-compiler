@@ -50,6 +50,8 @@ let shape_transition_record (parentShapeIdx: int64) (nameHash: int64) (childShap
 /// type states: QLang.parameterIdent)
 type Builtin = {
     Name: string
+    /// The builtin's identifier, carrying the kind of what calls of it return
+    NameId: Js.IR.Ident.Ident
     Parameters: Js.IR.Ident.Ident list
     Body: HL.Expr  // IR fragment (will be inlined and then CPS-transformed with context)
     Mode: QLang.BuiltinMode option
@@ -83,14 +85,14 @@ let defineBuiltin (name: string) (quotation: Expr) : Builtin =
     // Use consolidated QuoteLang compiler with TypedPtr support
     let impBody = QLang.compileTypedQuotationOnCompilerStack name body
     logQuoteCompile "Builtins" "raw" name parameters.Length sw.ElapsedMilliseconds
-    { Name = name; Parameters = parameters; Body = impBody; Mode = None }
+    { Name = name; NameId = QLang.builtinNameIdent name body.Type; Parameters = parameters; Body = impBody; Mode = None }
 
 let defineLowLevelBuiltin (name: string) (quotation: Expr) : Builtin =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let (parameters, body) = extractParams quotation
     let impBody = QLang.compileBuiltinQuotationOnCompilerStack QLang.LowLevelNoGc name body
     logQuoteCompile "Builtins" "low-no-gc" name parameters.Length sw.ElapsedMilliseconds
-    { Name = name; Parameters = parameters; Body = impBody; Mode = Some QLang.LowLevelNoGc }
+    { Name = name; NameId = QLang.builtinNameIdent name body.Type; Parameters = parameters; Body = impBody; Mode = Some QLang.LowLevelNoGc }
 
 /// Extract sibling let-bound function definitions from a quotation group.
 /// The terminal expression is ignored; all collected functions are returned.
@@ -126,7 +128,7 @@ let defineBuiltins (quotation: Expr) : Builtin list =
               FuncFreeVars = funcFreeVars }
         let (stmt, _) = QLang.compileStmtWithCtxOnCompilerStack name ctx body
         logQuoteCompile "Builtins" "group" name parameters.Length sw.ElapsedMilliseconds
-        { Name = name; Parameters = parameters; Body = stmt; Mode = None })
+        { Name = name; NameId = QLang.builtinNameIdent name body.Type; Parameters = parameters; Body = stmt; Mode = None })
 
 // ============================================================================
 // Lightweight builtin perf counters
@@ -16895,7 +16897,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
             let arr = Arr.create 0L
             int64 (Arr.finish arr)
 
-        let resolveOrdinaryObjectBits (obj: int64) =
+        let resolveOrdinaryObjectBits (obj: int64) : Val =
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
                 let mutable absPtr = obj + QMarkers.heapBase()
@@ -16914,18 +16916,18 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
                             let fwdA = int64 (load32i(actualAbsPtr + 4L))
                             actualAbsPtr <- fwdA + QMarkers.heapBase()
                             actualFwdTag <- int64 (load32int actualAbsPtr) &&& 0xFFL
-                        if load8i actualAbsPtr = 2L then heapRef actualAbsPtr else 0L
-                    else 0L
+                        if load8i actualAbsPtr = 2L then toOffset actualAbsPtr else Val 0
+                    else Val 0
                 elif heapTag = 2L then
-                    heapRef absPtr
+                    toOffset absPtr
                 else
-                    0L
+                    Val 0
             else
-                0L
+                Val 0
 
         let resolveOrdinaryObject (obj: int64) =
             let liveObj = resolveOrdinaryObjectBits obj
-            if liveObj <> 0L then liveObj + QMarkers.heapBase() else 0L
+            if int32 liveObj <> 0 then toAbsolute liveObj else 0L
 
         let objectDescBase (absPtr: int64) =
             let shapeId = int64 (load32i(absPtr + 4L))
@@ -16982,7 +16984,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
 
         let obj_keys (obj: int64) =
             let actualObj = resolveOrdinaryObjectBits obj
-            let absPtr = if actualObj <> 0L then actualObj + QMarkers.heapBase() else 0L
+            let absPtr = if int32 actualObj <> 0 then toAbsolute actualObj else 0L
             if absPtr <> 0L then
                 let descHdr = objectDescBase absPtr
                 let propCount = int64 (Shape.propCountPtr (Shape.header descHdr) |> deref)
@@ -17008,7 +17010,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
                         keyCount <- keyCount + 1L
                     j0 <- j0 + 1L
                     i0 <- i0 + 1L
-                let mapCount = objDynMapLiveCount (Val (int32 actualObj))
+                let mapCount = objDynMapLiveCount actualObj
                 let arr = Arr.create (keyCount + mapCount)
                 let arrVal = Arr.finish arr
                 let mutable blk = descHdr
@@ -17036,7 +17038,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
                     i <- i + 1L
                 let mutable mki = 0L
                 while mki < mapCount do
-                    Arr.set arr ki (Val (int32 (objDynMapEntryAt (Val (int32 actualObj)) mki 0L)))
+                    Arr.set arr ki (Val (int32 (objDynMapEntryAt actualObj mki 0L)))
                     ki <- ki + 1L
                     mki <- mki + 1L
                 Arr.setLength arr ki
@@ -17877,6 +17879,7 @@ let createReflectHasBuiltin () : Builtin =
     let prop = Js.IR.Ident.genStated "prop" ValueKind.Value
     {
         Name = "reflect_has"
+        NameId = Js.IR.Ident.genStated "reflect_has" Js.IR.Types.ValueKind.Value
         Parameters = [ target; prop ]
         Body = jsBuiltin "js_in" [ HL.Var prop; HL.Var target ]
         Mode = None
@@ -17888,6 +17891,7 @@ let createReflectSetBuiltin () : Builtin =
     let value = Js.IR.Ident.genStated "value" ValueKind.Value
     {
         Name = "reflect_set"
+        NameId = Js.IR.Ident.genStated "reflect_set" Js.IR.Types.ValueKind.Value
         Parameters = [ target; prop; value ]
         Body =
             HL.Seq(
@@ -17902,6 +17906,7 @@ let createReflectDefinePropertyBuiltin () : Builtin =
     let desc = Js.IR.Ident.genStated "desc" ValueKind.Value
     {
         Name = "reflect_define_property"
+        NameId = Js.IR.Ident.genStated "reflect_define_property" Js.IR.Types.ValueKind.Value
         Parameters = [ target; prop; desc ]
         Body =
             HL.Seq(
@@ -17993,6 +17998,7 @@ let createReflectSetPrototypeOfBuiltin () : Builtin =
     let proto = Js.IR.Ident.genStated "proto" ValueKind.Value
     {
         Name = "reflect_set_prototype_of"
+        NameId = Js.IR.Ident.genStated "reflect_set_prototype_of" Js.IR.Types.ValueKind.Value
         Parameters = [ target; proto ]
         Body =
             HL.Seq(
@@ -18005,6 +18011,7 @@ let createReflectIsExtensibleBuiltin () : Builtin =
     let target = Js.IR.Ident.gen "target"
     {
         Name = "reflect_is_extensible"
+        NameId = Js.IR.Ident.genStated "reflect_is_extensible" Js.IR.Types.ValueKind.Value
         Parameters = [ target ]
         Body =
             jsBuiltin
@@ -18017,6 +18024,7 @@ let createReflectPreventExtensionsBuiltin () : Builtin =
     let target = Js.IR.Ident.gen "target"
     {
         Name = "reflect_prevent_extensions"
+        NameId = Js.IR.Ident.genStated "reflect_prevent_extensions" Js.IR.Types.ValueKind.Value
         Parameters = [ target ]
         Body =
             HL.Seq(
@@ -18167,6 +18175,7 @@ let createReflectConstructBuiltin () : Builtin =
     let newTarget = Js.IR.Ident.genStated "newTarget" ValueKind.Value
     {
         Name = "reflect_construct"
+        NameId = Js.IR.Ident.genStated "reflect_construct" Js.IR.Types.ValueKind.Value
         Parameters = [ target; argsArray; newTarget ]
         Body = jsBuiltin "js_construct_apply" [ HL.Var target; HL.Var argsArray; HL.Var newTarget ]
         Mode = None
