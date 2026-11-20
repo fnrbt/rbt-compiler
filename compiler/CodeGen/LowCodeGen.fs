@@ -8197,7 +8197,7 @@ let genFrameInit (_ctx: AllocCtx) (_initialStackOffset: int) (_frameSize: int) :
 // check verifies each function's kinds before it is compiled (LowIR.verifyKinds: one kind
 // per register number, no pending register, joins consistent) and, after it is compiled,
 // the uses that need a reference: the object operand of a heap load or store
-// (`[R14 + ptr + offset]`), `x + heapBase`, an argument a builtin declares a heap
+// (`[R14 + ptr + offset]`), `x + heapBase`, a copy into a register stated a JS value, an argument a builtin declares a heap
 // reference (BuiltinMetadata.builtinRootArgMask), an argument of a call of a function of
 // the program whose parameter is a root. A register stated Int / RawAddr / Float in such a
 // use that is live across a safepoint is a kind error: the collector does not update it,
@@ -8301,6 +8301,9 @@ let private referenceUses (functionsByName: Map<string, FunDef>) (body: Expr) =
                 let mask = BuiltinMetadata.builtinRootArgMask name args.Length
                 args |> List.iteri (fun i a -> if mask.[i] then need ("argument of " + name) a)
             | _ -> ()
+        // A copy into a register stated a JS value (a `Val` of an integer variable): the source
+        // holds what the copy holds.
+        | LetAtom(v, (Vreg _ as src), _) when isRootReg v -> need "copied into a JS value" src
         | LetHeapLoad(_, _, ptr, _, _) -> need "heap load" ptr
         | HeapStore(_, ptr, _, _, _) -> need "heap store" ptr
         | Call(_, f, args, _) -> needByParams f args
