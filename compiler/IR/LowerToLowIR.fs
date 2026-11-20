@@ -1398,8 +1398,6 @@ let lowerProgramWithOptimizationContract
         let directCallAbi =
             (directCallFuncs.Contains(f.Name)
                 || (hasEnvParam && not hasThisParam))
-        let declaredReferences =
-            if callConvention then Set.empty else BuiltinMetadata.referenceParametersOf fNameLabel
         let paramRegs =
             f.Params |> List.mapi (fun i p ->
                 let v =
@@ -1407,13 +1405,14 @@ let lowerProgramWithOptimizationContract
                     | ValueSome kind -> Low.VReg.stated i kind
                     | ValueNone when f.Conv.HasEnv && i = FunConv.envIndex f.Conv -> Low.VReg.stated i ValueKind.Ref
                     | ValueNone when callConvention && not directCallAbi -> Low.VReg.stated i ValueKind.Value
-                    | ValueNone when declaredReferences.Contains i -> Low.VReg.stated i ValueKind.Value
                     | ValueNone -> Low.VReg.assumed i ValueKind.Int
                 ctx.Vars.[p] <- v
                 v)
         ctx.NextVReg <- List.length f.Params
         preRegisterHandlerConts ctx f.Body
         let body = lower ctx f.Body
+        if Low.recordRegisterNames then
+            Low.recordDiagnosticRegisterNames fNameLabel [ for kv in ctx.Vars -> kv.Value.Id, Ident.toLabel kv.Key ]
         { Low.Name = fNameLabel
           Low.Params = paramRegs
           Low.ThisParam = hasThisParam

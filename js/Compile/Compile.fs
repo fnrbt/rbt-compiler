@@ -4001,7 +4001,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     // The intrinsic body is Expr - wrap in a LetRec function and compile
     // Slow path signature: (obj, propHash, icDataAddr) -> value
     let prog : HL.Module = {
-        Main = HL.LetRec([(Id.gen "ic_slow_get", HL.Params.plain (intrinsic.Parameters |> List.map Id.gen), None, intrinsic.Body)],
+        Main = HL.LetRec([(intrinsic.NameId, HL.Params.plain intrinsic.Parameters, None, intrinsic.Body)],
                          HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
@@ -4029,7 +4029,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let backend = X64Backend() :> IBackend
     let intrinsic = createObjSetPropBuiltin ctxAddr
     let prog : HL.Module = {
-        Main = HL.LetRec([(Id.gen "obj_set_prop", HL.Params.plain (intrinsic.Parameters |> List.map Id.gen), None, intrinsic.Body)],
+        Main = HL.LetRec([(intrinsic.NameId, HL.Params.plain intrinsic.Parameters, None, intrinsic.Body)],
                          HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
@@ -4057,7 +4057,7 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let backend = X64Backend() :> IBackend
     let prog : HL.Module = {
-        Main = HL.LetRec([(Id.gen builtin.Name, HL.Params.plain (builtin.Parameters |> List.map Id.gen), None, builtin.Body)],
+        Main = HL.LetRec([(builtin.NameId, HL.Params.plain (builtin.Parameters), None, builtin.Body)],
                          HL.Return [HL.Const 0L])
     }
     let tProg = sw.ElapsedMilliseconds
@@ -4104,7 +4104,7 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
     let backend = X64Backend() :> IBackend
     let nameSet = builtins |> List.map (fun (b, _) -> b.Name) |> Set.ofList
     let letrecBindings = builtins |> List.map (fun (b, _) ->
-        (Id.gen b.Name, HL.Params.plain (b.Parameters |> List.map Id.gen), None, Js.Runtime.BuiltinRegistry.rewriteBatchBuiltinReferencesPublic nameSet b.Body))
+        (b.NameId, HL.Params.plain (b.Parameters), None, Js.Runtime.BuiltinRegistry.rewriteBatchBuiltinReferencesPublic nameSet b.Body))
     let prog : HL.Module = {
         Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
     }

@@ -175,15 +175,15 @@ let private emptyTypeEnv = {
 
 /// The value kind of a variable of this F# type, when the type says it (the kind its identifier carries).
 /// A JS value is a tagged word; bool / char / 8- and 16-bit integers are raw integers; float is raw
-/// f64 bits. In the GC-managed mode a JS value is always a JsHeap.Value, so an int64 or an int32 is
-/// an integer; in the raw-memory modes they say nothing: the int64-style runtime code keeps
-/// references in int64 variables, and Val (a 32-bit JS value slot) is an int32.
+/// f64 bits; a QuoteLang `Val` (the 32-bit form of a JS value) is a JS value. In the GC-managed mode
+/// a JS value is always a JsHeap.Value, so an int64 or an int32 is an integer; in the raw-memory
+/// modes they say nothing yet: the int64-style runtime code keeps references in int64 variables.
 let private valueKindOfType (ty: System.Type) : ValueKind option =
-    if (ty = typeof<int64> || ty = typeof<int32> || ty = typeof<uint32> || ty = typeof<uint64>)
-       && (currentOptions()).MemoryAccess = GcManagedOnly then
+    if ty = typeof<int64> || ty = typeof<int32> || ty = typeof<uint32> || ty = typeof<uint64> then
         Some ValueKind.Int
     elif ty = typeof<Js.QuoteLang.JsHeap.Value>
        || ty = typeof<Js.QuoteLang.JsHeap.Name>
+       || ty = typeof<Js.QuoteLang.QuoteLang.Val>
        || FSharpType.IsFunction ty
        || (ty.IsGenericType
            && (ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.JsClass.Class<_>>
@@ -203,6 +203,17 @@ let private withVarKind (var: Var) (id: Ident.Ident) : Ident.Ident =
     match valueKindOfType var.Type with
     | Some kind -> Ident.withKind kind id
     | None -> id
+
+/// The identifier of a builtin's parameter `var` (referenced by its name in the body), carrying
+/// the kind its F# type states.
+let parameterIdent (var: Var) : Ident.Ident = withVarKind var (Ident.gen var.Name)
+
+/// The identifier of a builtin named `name` whose body has F# type `resultType`, carrying the kind
+/// of what calls of it return.
+let builtinNameIdent (name: string) (resultType: System.Type) : Ident.Ident =
+    match valueKindOfType resultType with
+    | Some kind -> Ident.genStated name kind
+    | None -> Ident.gen name
 
 let private bindVar (env: TypeEnv) (var: Var) (typ: TrackedType) =
     let id = withVarKind var (freshIdent var.Name)
@@ -737,6 +748,18 @@ let private defineMethodPropertyExpr target name value =
         defineDataPropertyWithFlagsExpr target name value (intLit 5L),
         target)
 
+/// The result of `callIndirectN` (an int64 by the marker's type: a caller that holds a JS value from
+/// it says so with `Val (int32 ..)`), bound to an identifier stated an integer.
+let private indirectCallResult (call: HL.Expr) =
+    let r = freshIdent "__calli" |> Ident.withKind ValueKind.Int
+    HL.Let([r], call, HL.Var r)
+
+/// `value`, a JS value the compiler computes (an immediate, a Smi, a number), bound to an identifier
+/// stated a JS value: whatever it joins with or flows into holds a JS value.
+let private statedJsValue (value: HL.Expr) =
+    let v = freshIdent "__js_value" |> Ident.withKind ValueKind.Value
+    HL.Let([v], value, HL.Var v)
+
 let private bindExpr name value body =
     let id = freshIdent name
     HL.Let([id], value, body (HL.Var id))
@@ -1097,7 +1120,7 @@ let private typeToTracked (ty: System.Type) : TrackedType =
     elif ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.TypedPtr.Arr<_>> then
         let elemType = ty.GetGenericArguments().[0]
         TArrayPtr (typeToLayout elemType)
-    elif ty = typeof<int32> || ty = typeof<int> then TInt32
+    elif ty = typeof<int32> || ty = typeof<int> || ty = typeof<Js.QuoteLang.QuoteLang.Val> then TInt32
     elif ty = typeof<int64> then TInt64
     elif ty = typeof<Js.QuoteLang.JsArgs.Args> then TJsArgs
     else TInt64
@@ -1226,6 +1249,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         | :? int32 as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
         | :? uint64 as n -> (HL.Lit(HL.LInt (int64 n)), TInt64, env)
         | :? uint32 as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
+        | :? Js.QuoteLang.Val as v -> (HL.Lit(HL.LInt (int64 (int32 v))), TInt32, env)
         | :? bool as b -> (HL.Lit(HL.LInt (if b then 1L else 0L)), TInt64, env)
         | :? char as c -> (HL.Lit(HL.LInt (int64 c)), TInt64, env)
         | :? string as s -> (HL.Lit(HL.LString s), TInt64, env)
@@ -1322,10 +1346,17 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W16, LoadKind.ofWidth W16, addrImp), TInt64, env')
 
+    // load32i: a 32-bit JS value slot (QuoteLang.Val)
     | Call(None, mi, [addrExpr]) when mi.Name = "load32i" ->
         requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
-        (HL.Load(W32, LoadKind.ofWidth W32, addrImp), TInt64, env')
+        (HL.Load(W32, LoadKind.stated ValueKind.Value, addrImp), TInt64, env')
+
+    // load32int: a 32-bit integer (not a JS value)
+    | Call(None, mi, [addrExpr]) when mi.Name = "load32int" ->
+        requireRawMemory mi.Name
+        let (addrImp, _, env') = compileExpr env addrExpr
+        (HL.Load(W32, LoadKind.stated ValueKind.Int, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load64i" ->
         requireRawMemory mi.Name
@@ -1402,14 +1433,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireTypedPointerMemory mi.Name
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
-        (HL.RuntimeCall(funcPtrImp, [arg1Imp]), TInt64, env'')
+        (indirectCallResult (HL.RuntimeCall(funcPtrImp, [arg1Imp])), TInt64, env'')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr]) when mi.Name = "callIndirect2" ->
         requireTypedPointerMemory mi.Name
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
-        (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp]), TInt64, env''')
+        (indirectCallResult (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp])), TInt64, env''')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr]) when mi.Name = "callIndirect3" ->
         requireTypedPointerMemory mi.Name
@@ -1417,7 +1448,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
         let (arg3Imp, _, env'''') = compileExpr env''' arg3Expr
-        (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp]), TInt64, env'''')
+        (indirectCallResult (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp])), TInt64, env'''')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr; arg4Expr]) when mi.Name = "callIndirect4" ->
         requireTypedPointerMemory mi.Name
@@ -1426,7 +1457,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
         let (arg3Imp, _, env'''') = compileExpr env''' arg3Expr
         let (arg4Imp, _, env''''') = compileExpr env'''' arg4Expr
-        (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp; arg4Imp]), TInt64, env''''')
+        (indirectCallResult (HL.RuntimeCall(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp; arg4Imp])), TInt64, env''''')
 
     // sizeOf<T>
     | Call(None, mi, []) when mi.Name = "sizeOf" ->
@@ -1469,6 +1500,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         match value with
         | :? int64 as v -> (HL.Lit (HL.LInt v), TInt64, env)
         | :? int32 as v -> (HL.Lit (HL.LInt (int64 v)), TInt32, env)
+        | :? Js.QuoteLang.Val as v -> (HL.Lit (HL.LInt (int64 (int32 v))), TInt32, env)
         | _ -> failwithf "Unsupported static property type: %A = %A" propInfo.PropertyType value
 
     // Struct field access: obj.Field
@@ -1711,6 +1743,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 let (argImp, _argType, env') = compileExpr env arg
                 let (funcImp, _, env'') = compileExpr env' func
                 (HL.PlainClosureCall(funcImp, [argImp]), TInt64, env'')
+
+    // Val bits: the 32-bit word `bits` is a JS value (QuoteLang.Val); bound to an identifier stated so
+    | NewObject(ctor, [arg]) when ctor.DeclaringType = typeof<Js.QuoteLang.QuoteLang.Val> ->
+        let (argImp, _, env') = compileExpr env arg
+        let v = freshIdent "__val" |> Ident.withKind ValueKind.Value
+        (HL.Let([v], argImp, HL.Var v), TInt32, env')
 
     // int64: 'T -> int64 (type conversion)
     | Call(None, mi, [arg]) when mi.Name = "ToInt64" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<int64>) ->
@@ -2190,22 +2228,22 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // ========================================================================
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "undefined" ->
-        (HL.Lit HL.LUndefined, TInt64, env)
+        (statedJsValue (HL.Lit HL.LUndefined), TInt64, env)
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "null_" ->
-        (HL.Lit HL.LNull, TInt64, env)
+        (statedJsValue (HL.Lit HL.LNull), TInt64, env)
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "bool" ->
         let (valueImp, _, env') = compileExpr env valueExpr
-        (boolValueExpr valueImp, TInt64, env')
+        (statedJsValue (boolValueExpr valueImp), TInt64, env')
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "int" ->
         let (valueImp, _, env') = compileExpr env valueExpr
-        (mkSmiExpr valueImp, TInt64, env')
+        (statedJsValue (mkSmiExpr valueImp), TInt64, env')
 
     | Call(None, mi, [bitsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberFromFloat64Bits" ->
         let (bitsImp, _, env') = compileExpr env bitsExpr
-        (jsNumberFromFloat64BitsExpr bitsImp, TInt64, env')
+        (statedJsValue (jsNumberFromFloat64BitsExpr bitsImp), TInt64, env')
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "intValue" ->
         let (valueImp, _, env') = compileExpr env valueExpr

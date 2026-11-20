@@ -319,6 +319,18 @@ let nodeRegisters (e: Expr) (visit: VReg -> unit) =
     | ThrowWithUnwind(ctx, value) -> atom ctx; atom value
 
 /// Every register named anywhere in `expr`, in no particular order.
+/// Diagnostics only (set by the kind checker of LowCodeGen): the source identifier each register
+/// of a function was bound to, so the checker can name what it reports. Nothing reads it to compile.
+let mutable recordRegisterNames = false
+let private diagnosticRegisterNames =
+    System.Collections.Concurrent.ConcurrentDictionary<string, Map<int, string>>()
+let recordDiagnosticRegisterNames (func: string) (names: (int * string) list) =
+    diagnosticRegisterNames.[func] <- Map.ofList names
+let diagnosticRegisterName (func: string) (id: int) : string =
+    match diagnosticRegisterNames.TryGetValue func with
+    | true, m -> (match Map.tryFind id m with Some n -> n | None -> "?")
+    | _ -> "?"
+
 let iterRegisters (visit: VReg -> unit) (expr: Expr) =
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push expr

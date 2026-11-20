@@ -252,7 +252,8 @@ let getMethodInfo (expr: Expr) : MethodInfo =
 // ============================================================================
 
 /// Pending builtin definitions to be batch-compiled
-let private pendingBuiltins = ResizeArray<string * string list * HL.Expr * MethodInfo option * QLang.BuiltinMode option>()
+/// Pending builtins: name, (its identifier, carrying what calls return; its parameters), body, ...
+let private pendingBuiltins = ResizeArray<string * (Js.IR.Ident.Ident * Js.IR.Ident.Ident list) * HL.Expr * MethodInfo option * QLang.BuiltinMode option>()
 
 let resetForTesting () =
     builtinsByMethod.Clear()
@@ -367,11 +368,10 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
                let (name, _, _, _, _) = pendingBuiltins.[i]
                if seen.[name] = i then yield pendingBuiltins.[i] |]
     let nameSet = deduped |> Array.map (fun (name, _, _, _, _) -> name) |> Set.ofArray
-    let letrecBindings = deduped |> Array.map (fun (name, pars, body, _, _) ->
-        let genName = Js.IR.Ident.gen name
+    let letrecBindings = deduped |> Array.map (fun (_, (genName, pars), body, _, _) ->
         // A registered builtin is entered with the internal direct convention:
         // every parameter, a receiver included, is an ordinary positional one.
-        let genPars = HL.Params.plain (pars |> List.map Js.IR.Ident.gen)
+        let genPars = HL.Params.plain pars
         (genName, genPars, None, rewriteBatchBuiltinReferences nameSet body)) |> Array.toList
     let hlModule: HL.Module = {
         Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
@@ -420,7 +420,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
             labelOffsets.Count
             (Js.IR.Backend.current()).Name
             (System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(code)).Substring(0, 16))
-    for (name, pars, _, mi, mode) in deduped do
+    for (name, (_, pars), _, mi, mode) in deduped do
         let labelName = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
         let offset =
             match Map.tryFind labelName labelOffsets with
@@ -434,11 +434,12 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     eprintfn "[builtins] compiled %d builtins in %dms" deduped.Length sw.ElapsedMilliseconds
     pendingBuiltins.Clear()
 
-/// Extract parameters and body from a quotation
-let private extractParams (expr: Expr) : string list * Expr =
+/// Extract parameters and body from a quotation: each parameter's identifier carries the kind its
+/// F# type states (QLang.parameterIdent).
+let private extractParams (expr: Expr) : Js.IR.Ident.Ident list * Expr =
     let rec go acc e =
         match e with
-        | Lambda(v, body) -> go (v.Name :: acc) body
+        | Lambda(v, body) -> go (QLang.parameterIdent v :: acc) body
         | _ -> (List.rev acc, e)
     go [] expr
 
@@ -466,9 +467,9 @@ let private registerBuiltinGroupCompiledAs (compileMode: QLang.BuiltinMode optio
     for (name, lambdaExpr) in defs do
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let (parameters, body) = extractParams lambdaExpr
-        let paramIds = parameters |> List.map (fun p -> p, Js.IR.Ident.gen p)
+        let paramIds = parameters |> List.map (fun p -> Js.IR.Ident.name p, p)
         let paramEnv : QLang.TypeEnv =
-            { Types = parameters |> List.map (fun p -> p, QLang.TInt64) |> Map.ofList
+            { Types = parameters |> List.map (fun p -> Js.IR.Ident.name p, QLang.TInt64) |> Map.ofList
               VarIds = Map.empty
               NameIds = paramIds |> Map.ofList }
         let ctx: QLang.CompileCtx =
@@ -491,7 +492,7 @@ let private registerBuiltinGroupCompiledAs (compileMode: QLang.BuiltinMode optio
                 name
                 parameters.Length
                 sw.ElapsedMilliseconds
-        pendingBuiltins.Add((name, parameters, stmt, None, mode))
+        pendingBuiltins.Add((name, (QLang.builtinNameIdent name body.Type, parameters), stmt, None, mode))
 
 let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quotation: Expr) =
     registerBuiltinGroupCompiledAs mode mode quotation
@@ -537,7 +538,7 @@ let registerBuiltinWithMode (mode: QLang.BuiltinMode option) (marker: Expr) (imp
             name
             parameters.Length
             sw.ElapsedMilliseconds
-    pendingBuiltins.Add((name, parameters, hlBody, Some mi, mode))
+    pendingBuiltins.Add((name, (QLang.builtinNameIdent name body.Type, parameters), hlBody, Some mi, mode))
     // Register with QuoteLang compiler for builtin call recognition
     QLang.registerBuiltinMethod mi
 
@@ -569,7 +570,7 @@ let private defineWithMode (mode: QLang.BuiltinMode option) (name: string) (quot
             name
             parameters.Length
             sw.ElapsedMilliseconds
-    pendingBuiltins.Add((name, parameters, hlBody, None, mode))
+    pendingBuiltins.Add((name, (QLang.builtinNameIdent name body.Type, parameters), hlBody, None, mode))
 
 let define (name: string) (quotation: Expr<_>) =
     defineWithMode None name quotation
@@ -753,8 +754,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "microtask_enqueue" <@ fun (closure: Val) ->
             let nodeAbs = Arr.create NodeSlots.Count
             Arr.set nodeAbs NodeSlots.Callback closure
-            Arr.set nodeAbs NodeSlots.Args 0
-            Arr.set nodeAbs NodeSlots.Next 0
+            Arr.set nodeAbs NodeSlots.Args (Val 0)
+            Arr.set nodeAbs NodeSlots.Next (Val 0)
             let node = Arr.finish nodeAbs
             let ctx = contextBase()
             let tailNode = load64i (ctx + QueueOffsets.Tail)
@@ -762,7 +763,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
                 store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
             else
-                Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
+                Arr.set (Arr.open_ (Val (int32 tailNode))) NodeSlots.Next node
                 store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
             3  // undefined
         @>
@@ -779,8 +780,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Strict equality same-value check: returns 5 (true) unless value is NaN.
         // NaN === NaN must return false per JS spec.
         define "strict_eq_same" <@ fun (v: Val) ->
-            let tag = v &&& 7
-            if tag = 0 && v <> 0 then
+            let tag = int32 v &&& 7
+            if tag = 0 && int32 v <> 0 then
                 let abs = toAbsolute v
                 let ht = int64 (JsString.tag (JsString.header abs))  // heap tag byte
                 if ht = 0L then  // HeapTag.Number
@@ -800,20 +801,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             /// A Smi or a heap number (the bits of a negative number, -0 among them, are a
             /// negative int64, so "bits or -1" cannot tell a number from anything else).
             let isNumericValue (v: Val) =
-                let tag = v &&& 7
+                let tag = int32 v &&& 7
                 if tag = 1 then 1L
-                elif tag = 0 && v <> 0 then
+                elif tag = 0 && int32 v <> 0 then
                     if int64 (JsString.tag (JsString.header (toAbsolute v))) = 0L then 1L else 0L
                 else 0L
 
             let numericBits (v: Val) =
-                if (v &&& 7) = 1 then FloatI.fromInt (int64 (decodeSmi v))
+                if (int32 v &&& 7) = 1 then FloatI.fromInt (int64 (decodeSmi v))
                 else JsNumber.bits (JsNumber.header (toAbsolute v))
 
             let strict_eq_slow (a: Val) (b: Val) =
                 if a = b then
-                    let tagA = a &&& 7
-                    if tagA = 0 && a <> 0 then
+                    let tagA = int32 a &&& 7
+                    if tagA = 0 && int32 a <> 0 then
                         let mutable absA = toAbsolute a
                         let mutable objTag0 = int64 (JsString.tag (JsString.header absA))
                         while objTag0 = 7L do
@@ -829,8 +830,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         else 5
                     else 5
                 else
-                    let tagA = a &&& 7
-                    let tagB = b &&& 7
+                    let tagA = int32 a &&& 7
+                    let tagB = int32 b &&& 7
                     if tagA <> tagB then
                         if (tagA &&& 0b110) = 0b100 && (tagB &&& 0b110) = 0b100 then 4
                         else 4
@@ -920,8 +921,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "loose_eq" <@ fun (a: Val) (b: Val) ->
             if a = b then
                 // Same bit pattern: true unless NaN
-                let tag = a &&& 7
-                if tag = 0 && a <> 0 then
+                let tag = int32 a &&& 7
+                if tag = 0 && int32 a <> 0 then
                     let abs = toAbsolute a
                     let ht = int64 (JsString.tag (JsString.header abs))  // heap tag byte
                     if ht = 0L then  // HeapTag.Number
@@ -933,8 +934,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else 5
                 else 5
             else
-                let tagA = a &&& 7
-                let tagB = b &&& 7
+                let tagA = int32 a &&& 7
+                let tagB = int32 b &&& 7
                 // null == undefined (and vice versa)
                 // null=2, undefined=3, so (tag & ~1) = 2 for both
                 let aIsNullish = (tagA ||| 1) = 3  // tag is 2 or 3
@@ -943,18 +944,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif aIsNullish || bIsNullish then 4  // null/undefined != anything else
                 else
                     // Convert booleans to Smi: false(4)→Smi(0)=1, true(5)→Smi(1)=9
-                    let a2 = if tagA = 4 then 1 elif tagA = 5 then 9 else a
-                    let b2 = if tagB = 4 then 1 elif tagB = 5 then 9 else b
+                    let a2 = if tagA = 4 then Val 1 elif tagA = 5 then Val 9 else a
+                    let b2 = if tagB = 4 then Val 1 elif tagB = 5 then Val 9 else b
                     if a2 = b2 then 5
                     else
-                        let tagA2 = a2 &&& 7
-                        let tagB2 = b2 &&& 7
+                        let tagA2 = int32 a2 &&& 7
+                        let tagB2 = int32 b2 &&& 7
                         // Both Smi → already compared above, must be different
                         if tagA2 = 1 && tagB2 = 1 then 4
                         else
                             // Determine heap types for each side (if heap pointer)
-                            let htA = if tagA2 = 0 && a2 <> 0 then int64 (JsString.tag (JsString.header (toAbsolute a2))) else -1L
-                            let htB = if tagB2 = 0 && b2 <> 0 then int64 (JsString.tag (JsString.header (toAbsolute b2))) else -1L
+                            let htA = if tagA2 = 0 && int32 a2 <> 0 then int64 (JsString.tag (JsString.header (toAbsolute a2))) else -1L
+                            let htB = if tagB2 = 0 && int32 b2 <> 0 then int64 (JsString.tag (JsString.header (toAbsolute b2))) else -1L
                             // HeapNum(0) vs HeapNum(0)
                             if htA = 0L && htB = 0L then
                                 let bitsA = JsNumber.bits (JsNumber.header (toAbsolute a2))
@@ -968,13 +969,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             // HeapNum vs Smi
                             elif htA = 0L && tagB2 = 1 then
                                 let bitsA = JsNumber.bits (JsNumber.header (toAbsolute a2))
-                                let bitsB = FloatI.fromInt (b2 >>> 3)
+                                let bitsB = FloatI.fromInt (int32 b2 >>> 3)
                                 if bitsA = bitsB then 5
                                 elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
                                 else 4
                             // Smi vs HeapNum
                             elif tagA2 = 1 && htB = 0L then
-                                let bitsA = FloatI.fromInt (a2 >>> 3)
+                                let bitsA = FloatI.fromInt (int32 a2 >>> 3)
                                 let bitsB = JsNumber.bits (JsNumber.header (toAbsolute b2))
                                 if bitsA = bitsB then 5
                                 elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
@@ -992,7 +993,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     else i <- i + len + 1L
                                 if i > len then i <- i - len - 1L
                                 if i >= len then
-                                    if 1 = b2 then 5 else 4  // "" → 0, compare Smi(0)=1 with b2
+                                    if Val 1 = b2 then 5 else 4  // "" → 0, compare Smi(0)=1 with b2
                                 else
                                     if Str.get s i = 45L then neg <- 1L; i <- i + 1L
                                     elif Str.get s i = 43L then i <- i + 1L
@@ -1029,7 +1030,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     else i <- i + len + 1L
                                 if i > len then i <- i - len - 1L
                                 if i >= len then
-                                    if a2 = 1 then 5 else 4  // "" → 0
+                                    if a2 = Val 1 then 5 else 4  // "" → 0
                                 else
                                     if Str.get s i = 45L then neg <- 1L; i <- i + 1L
                                     elif Str.get s i = 43L then i <- i + 1L
@@ -1157,7 +1158,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // Allocate small array with Smi-encoded length
-        define "small_arr_alloc" <@ fun (len: int32) ->
+        define "small_arr_alloc" <@ fun (len: Val) ->
             let rawLen = int64 (decodeSmi len)
             // Arr.create writes the length and the capacity (do NOT re-write +4: for a large array it is
             // the raw Length field, see arr_alloc).
@@ -1167,7 +1168,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // explicit undefined elements.
             let mutable i = 0L
             while i < rawLen do
-                Arr.set a i 7
+                Arr.set a i (Val 7)
                 i <- i + 1L
             Arr.finish a
         @>
@@ -1185,7 +1186,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Allocate array (same as small for now)
-        define "arr_alloc" <@ fun (len: int32) ->
+        define "arr_alloc" <@ fun (len: Val) ->
             let rawLen = int64 (decodeSmi len)
             // Arr.create writes the full header (companion for small arrays;
             // length + capacity for large). Do NOT re-write +4 here: for a large
@@ -1196,7 +1197,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // explicit undefined elements.
             let mutable i = 0L
             while i < rawLen do
-                Arr.set a i 7
+                Arr.set a i (Val 7)
                 i <- i + 1L
             Arr.finish a
         @>
@@ -1204,13 +1205,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Allocate an empty array with reserved inline capacity. The current
         // small-array layout has no capacity field, so reserve by finishing with
         // the requested length, then reset the visible length to zero.
-        define "arr_alloc_empty_capacity" <@ fun (cap: int32) ->
+        define "arr_alloc_empty_capacity" <@ fun (cap: Val) ->
             let rawCap = int64 (decodeSmi cap)
             let a = Arr.create rawCap
-            store32i (a + 4L) (mkSmi (int32 rawCap)) |> ignore
+            store32i (a + 4L) (int32 (mkSmi (int32 rawCap))) |> ignore
             let mutable i = 0L
             while i < rawCap do
-                Arr.set a i 7
+                Arr.set a i (Val 7)
                 i <- i + 1L
             let result = Arr.finish a
             Arr.setLength a 0L
@@ -1218,11 +1219,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Get element from array (idx is Smi-encoded)
-        define "arr_get" <@ fun (arr: Val) (idx: int32) ->
+        define "arr_get" <@ fun (arr: Val) (idx: Val) ->
             let index =
-                let tag = idx &&& 7
+                let tag = int32 idx &&& 7
                 if tag = 1 then int64 (decodeSmi idx)
-                elif tag = 0 && idx <> 0 then
+                elif tag = 0 && int32 idx <> 0 then
                     let absIdx = toAbsolute idx
                     if load8i absIdx = 0L then
                         let bits = Num.bits absIdx
@@ -1242,54 +1243,54 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if sign = 1L then -intPart else intPart
                     else 0L
                 else 0L
-            if index < 0L then 3
+            if index < 0L then Val 3
             else
                 let a = Arr.open_ arr
                 let len = Arr.length a
                 if index < len then
                     // Arr.get discriminates small ArrayData vs large LargeArrayData.
-                    let mutable value = int32 (Arr.get a index)
-                    if value = 7 then
-                        value <- 3
-                    elif value &&& 7 = 0 && value <> 0 then
+                    let mutable value = Arr.get a index
+                    if value = Val 7 then
+                        value <- Val 3
+                    elif int32 value &&& 7 = 0 && int32 value <> 0 then
                         let mutable absValue = toAbsolute value
                         let mutable heapTag = load8i absValue
                         while heapTag = 7L do
-                            value <- JsForwarding.forwarded (JsForwarding.header absValue)
+                            value <- (JsForwarding.forwarded (JsForwarding.header absValue))
                             absValue <- toAbsolute value
                             heapTag <- load8i absValue
                     value
                 else
-                    3
+                    Val 3
         @>
 
         // Get element from array when the caller already has a decoded integer index.
         define "arr_get_index" <@ fun (arr: Val) (index: int64) ->
-            if index < 0L then 3
+            if index < 0L then Val 3
             else
                 let a = Arr.open_ arr
                 let len = Arr.length a
                 if index < len then
-                    let mutable value = int32 (Arr.get a index)
-                    if value = 7 then
-                        value <- 3
-                    elif value &&& 7 = 0 && value <> 0 then
+                    let mutable value = Arr.get a index
+                    if value = Val 7 then
+                        value <- Val 3
+                    elif int32 value &&& 7 = 0 && int32 value <> 0 then
                         let mutable absValue = toAbsolute value
                         let mutable heapTag = load8i absValue
                         while heapTag = 7L do
-                            value <- JsForwarding.forwarded (JsForwarding.header absValue)
+                            value <- (JsForwarding.forwarded (JsForwarding.header absValue))
                             absValue <- toAbsolute value
                             heapTag <- load8i absValue
                     value
                 else
-                    3
+                    Val 3
         @>
 
         // Own-index presence for sparse arrays. Holes/deleted elements use slot
         // value 7; explicit JS undefined is slot value 3 and is present.
-        define "arr_has_index" <@ fun (arr: Val) (idx: int32) ->
+        define "arr_has_index" <@ fun (arr: Val) (idx: Val) ->
             let index =
-                let tag = idx &&& 7
+                let tag = int32 idx &&& 7
                 if tag = 1 then int64 (decodeSmi idx)
                 else -1L
             if index < 0L then
@@ -1315,12 +1316,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Set element in array (idx is Smi-encoded)
         // If idx extends past current length, update length to idx+1.
-        define "arr_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
+        define "arr_set" <@ fun (arr: Val) (idx: Val) (value: Val) ->
             let a = Arr.open_ arr
             let i =
-                let tag = idx &&& 7
+                let tag = int32 idx &&& 7
                 if tag = 1 then int64 (decodeSmi idx)
-                elif tag = 0 && idx <> 0 then
+                elif tag = 0 && int32 idx <> 0 then
                     let absIdx = toAbsolute idx
                     if load8i absIdx = 0L then
                         let bits = Num.bits absIdx
@@ -1345,16 +1346,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if i < len then
                     // In-bounds write: safe, slot is already allocated
                     Arr.set a i value
-                elif ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = 0xFFFFL || (i + 1L) >= 0xFFFFL then
+                elif ((int64 (load32int a) >>> 16) &&& 0xFFFFL) = 0xFFFFL || (i + 1L) >= 0xFFFFL then
                     // Large layout (already large, or extending past the 16-bit small
                     // cap). Mirrors the push large path with hole-fill up to i.
-                    let aLarge = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let aLarge = ((int64 (load32int a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
                     let newLen = i + 1L
                     let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                     if aLarge && newLen <= curCap then
                         let mutable zi = len
                         while zi < i do
-                            Arr.set a zi 7
+                            Arr.set a zi (Val 7)
                             zi <- zi + 1L
                         Arr.set a i value
                         Arr.setLength a newLen
@@ -1365,13 +1366,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newCap = if c0 < 16L then 16L else c0
                         let newArr = Arr.create newCap
                         let oldArr = Arr.open_ arr
-                        let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
+                        let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
                         let mutable ci = 0L
                         while ci < len do
                             Arr.set newArr ci (Arr.get oldArr ci)
                             ci <- ci + 1L
                         while ci < i do
-                            Arr.set newArr ci 7
+                            Arr.set newArr ci (Val 7)
                             ci <- ci + 1L
                         Arr.set newArr i valueNow
                         Arr.setLength newArr newLen
@@ -1392,7 +1393,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let aligned = (pastEnd + 7L) &&& -8L
                     let allocEnd = load64i(contextBase() + allocEndOffset)
                     let storedCapRaw = load32i (a + 4L)
-                    let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
+                    let storedCap = if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
                     let cap = if storedCap > len then storedCap else len
                     let withinReservedCapacity = newLen <= cap
                     if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
@@ -1412,17 +1413,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         // Arr.create can trigger GC, so reopen the old array from its tagged
                         // root before reading or forwarding old contents.
                         let oldArr = Arr.open_ arr
-                        let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
-                        store32i (newArr + 4L) (mkSmi (int32 newCap)) |> ignore
+                        let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
+                        store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                         let mutable ci = 0L
                         while ci < len do
-                            store32i (newArr + 8L + ci * 4L) (load32i (oldArr + 8L + ci * 4L)) |> ignore
+                            store32i (newArr + 8L + ci * 4L) (int32 (load32i (oldArr + 8L + ci * 4L))) |> ignore
                             ci <- ci + 1L
                         // Zero gap between old length and new index with holes.
                         while ci < i do
                             store32i (newArr + 8L + ci * 4L) 7 |> ignore
                             ci <- ci + 1L
-                        store32i (newArr + 8L + i * 4L) valueNow |> ignore
+                        store32i (newArr + 8L + i * 4L) (int32 valueNow) |> ignore
                         Arr.setLength newArr newLen
                         let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
@@ -1450,14 +1451,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let ctxValueOff = Js.Runtime.Context.ContextOffsets.AccessorSetterValue
         define "arr_set_ctx" <@ fun () ->
             let ctx = contextBase()
-            let arr = int32 (load64i (ctx + ctxArrOff))
-            let idx = int32 (load64i (ctx + ctxIdxOff))
-            let value = int32 (load64i (ctx + ctxValueOff))
+            let arr = Val (int32 (load64i (ctx + ctxArrOff)))
+            let idx = Val (int32 (load64i (ctx + ctxIdxOff)))
+            let value = Val (int32 (load64i (ctx + ctxValueOff)))
             let a = Arr.open_ arr
             let i =
-                let tag = idx &&& 7
+                let tag = int32 idx &&& 7
                 if tag = 1 then int64 (decodeSmi idx)
-                elif tag = 0 && idx <> 0 then
+                elif tag = 0 && int32 idx <> 0 then
                     let absIdx = toAbsolute idx
                     if load8i absIdx = 0L then
                         let bits = Num.bits absIdx
@@ -1489,7 +1490,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let aligned = (pastEnd + 7L) &&& -8L
                     let allocEnd = load64i(contextBase() + allocEndOffset)
                     let storedCapRaw = load32i (a + 4L)
-                    let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
+                    let storedCap = if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
                     let cap = if storedCap > len then storedCap else len
                     let withinReservedCapacity = newLen <= cap
                     if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
@@ -1499,16 +1500,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newCap = if newLen < 4L then 8L elif newLen * 2L >= 0xFFFFL && newLen < 0xFFFFL then 0xFFFEL else newLen * 2L
                         let newArr = Arr.create newCap
                         let oldArr = Arr.open_ arr
-                        let valueNow = int32 (load64i (ctx + ctxValueOff))
-                        store32i (newArr + 4L) (mkSmi (int32 newCap)) |> ignore
+                        let valueNow = Val (int32 (load64i (ctx + ctxValueOff)))
+                        store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                         let mutable ci = 0L
                         while ci < len do
-                            store32i (newArr + 8L + ci * 4L) (load32i (oldArr + 8L + ci * 4L)) |> ignore
+                            store32i (newArr + 8L + ci * 4L) (int32 (load32i (oldArr + 8L + ci * 4L))) |> ignore
                             ci <- ci + 1L
                         while ci < i do
                             store32i (newArr + 8L + ci * 4L) 7 |> ignore
                             ci <- ci + 1L
-                        store32i (newArr + 8L + i * 4L) valueNow |> ignore
+                        store32i (newArr + 8L + i * 4L) (int32 valueNow) |> ignore
                         Arr.setLength newArr newLen
                         let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
@@ -1523,7 +1524,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         while zi < i do
                             store32i (a + 8L + zi * 4L) 7 |> ignore
                             zi <- zi + 1L
-                        let valueNow = int32 (load64i (ctx + ctxValueOff))
+                        let valueNow = Val (int32 (load64i (ctx + ctxValueOff)))
                         Arr.set a i valueNow
                         Arr.setLength a (i + 1L)
                         Arr.finish a |> ignore
@@ -1531,10 +1532,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Set array length
-        define "small_arr_set_len" <@ fun (arr: Val) (len: int32) ->
+        define "small_arr_set_len" <@ fun (arr: Val) (len: Val) ->
             let rawLen =
-                if (len &&& 7) = 1 then int64 (decodeSmi len)
-                elif (len &&& 7) = 0 && len <> 0 then
+                if (int32 len &&& 7) = 1 then int64 (decodeSmi len)
+                elif (int32 len &&& 7) = 0 && int32 len <> 0 then
                     let absLen = toAbsolute len
                     if load8i absLen = 0L then
                         let bits = Num.bits absLen
@@ -1561,7 +1562,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Push element to array (with collision detection)
         define "arr_push" <@ fun (arr: Val) (value: Val) ->
             let mutable arrLive = arr
-            if (arrLive &&& 7) = 0 && arrLive <> 0 then
+            if (int32 arrLive &&& 7) = 0 && int32 arrLive <> 0 then
                 let mutable arrAbs = int64 arrLive + heapBase()
                 let mutable arrTag = load8i arrAbs
                 while arrTag = 7L do
@@ -1569,7 +1570,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     arrAbs <- int64 arrLive + heapBase()
                     arrTag <- load8i arrAbs
             let mutable valueLive = value
-            if (valueLive &&& 7) = 0 && valueLive <> 0 then
+            if (int32 valueLive &&& 7) = 0 && int32 valueLive <> 0 then
                 let mutable valueAbs = int64 valueLive + heapBase()
                 let mutable valueTag = load8i valueAbs
                 while valueTag = 7L do
@@ -1581,7 +1582,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let newLen = oldLen + 1L
             // Large layout: already large (length-field sentinel set) OR pushing past
             // the 16-bit small cap (>= 65535; small holds 0..65534, 0xFFFF is the sentinel).
-            let aLarge = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+            let aLarge = ((int64 (load32int a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
@@ -1597,7 +1598,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newCap = if c0 < 16L then 16L else c0
                     let newArr = Arr.create newCap
                     let oldArr = Arr.open_ arrLive
-                    let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
+                    let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
                     let mutable ci = 0L
                     while ci < oldLen do
                         Arr.set newArr ci (Arr.get oldArr ci)
@@ -1620,7 +1621,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
             let storedCapRaw = load32i (a + 4L)
-            let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
+            let storedCap = if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
             let cap = if storedCap > oldLen then storedCap else oldLen
             let withinReservedCapacity = newLen <= cap
             if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
@@ -1633,8 +1634,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Arr.create can trigger GC, so reopen the old array from its tagged
                 // root before reading/copying any old contents.
                 let oldArr = Arr.open_ arrLive
-                let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
-                store32i (newArr + 4L) (mkSmi (int32 newCap)) |> ignore
+                let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
+                store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                 let mutable ci = 0L
                 while ci < oldLen do
                     Arr.set newArr ci (Arr.get oldArr ci)
@@ -1679,9 +1680,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newLen = oldLen - 1L
                 let value = Arr.get a newLen
                 Arr.setLength a newLen
-                if value = 7 then 3 else value
+                if int32 value = 7 then Val 3 else value
             else
-                3  // undefined
+                Val 3  // undefined
         @>
 
         // Get array length as Smi
@@ -1693,7 +1694,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Returns the raw 32-bit header value as Smi (contains tag + length)
         define "debug_arr_raw_len" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
-            let rawHeader = load32i a
+            let rawHeader = load32int a
             mkSmi rawHeader
         @>
 
@@ -1708,8 +1709,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Runtime-safe length: check heap tag, return array/string length as Smi
         // HeapTag: Number=0, String=1, Object=2, Function=3, Array=4
         define "runtime_length" <@ fun (v: Val) ->
-            let tag = v &&& 7
-            if tag = 0 && v <> 0 then
+            let tag = int32 v &&& 7
+            if tag = 0 && int32 v <> 0 then
                 let abs = Arr.open_ v  // same as v + heapBase
                 let ht = int32 (load8i abs)
                 if ht = 4 then
@@ -1718,8 +1719,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif ht = 1 then
                     // String (tag=1): length from header
                     mkSmi (int32 (Str.length abs))
-                else 3  // undefined
-            else 3  // undefined
+                else Val 3  // undefined
+            else Val 3  // undefined
         @>
 
         // =========================================================================
@@ -1732,7 +1733,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // The old array header is replaced with a forwarding pointer (tag=7).
         define "method_arr_push" <@ fun (arr: Val) (value: Val) ->
             let mutable arrLive = arr
-            if (arrLive &&& 7) = 0 && arrLive <> 0 then
+            if (int32 arrLive &&& 7) = 0 && int32 arrLive <> 0 then
                 let mutable arrAbs = int64 arrLive + heapBase()
                 let mutable arrTag = load8i arrAbs
                 while arrTag = 7L do
@@ -1740,7 +1741,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     arrAbs <- int64 arrLive + heapBase()
                     arrTag <- load8i arrAbs
             let mutable valueLive = value
-            if (valueLive &&& 7) = 0 && valueLive <> 0 then
+            if (int32 valueLive &&& 7) = 0 && int32 valueLive <> 0 then
                 let mutable valueAbs = int64 valueLive + heapBase()
                 let mutable valueTag = load8i valueAbs
                 while valueTag = 7L do
@@ -1752,7 +1753,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let newLen = oldLen + 1L
             // Large layout: already large (length-field sentinel set) OR pushing past
             // the 16-bit small cap (>= 65535; small holds 0..65534, 0xFFFF is the sentinel).
-            let aLarge = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+            let aLarge = ((int64 (load32int a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
@@ -1768,7 +1769,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newCap = if c0 < 16L then 16L else c0
                     let newArr = Arr.create newCap
                     let oldArr = Arr.open_ arrLive
-                    let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
+                    let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
                     let mutable ci = 0L
                     while ci < oldLen do
                         Arr.set newArr ci (Arr.get oldArr ci)
@@ -1791,7 +1792,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
             let storedCapRaw = load32i (a + 4L)
-            let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
+            let storedCap = if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
             let cap = if storedCap > oldLen then storedCap else oldLen
             let withinReservedCapacity = newLen <= cap
             if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
@@ -1804,8 +1805,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Arr.create can trigger GC, so reopen the old array from its tagged
                 // root before reading/copying any old contents.
                 let oldArr = Arr.open_ arrLive
-                let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
-                store32i (newArr + 4L) (mkSmi (int32 newCap)) |> ignore
+                let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
+                store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                 // Copy existing elements
                 let mutable ci = 0L
                 while ci < oldLen do
@@ -1839,8 +1840,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "method_arr_push_ctx" <@ fun () ->
             let ctx = contextBase()
-            let mutable arrLive = int32 (load64i (ctx + ctxArrOff))
-            if (arrLive &&& 7) = 0 && arrLive <> 0 then
+            let mutable arrLive = Val (int32 (load64i (ctx + ctxArrOff)))
+            if (int32 arrLive &&& 7) = 0 && int32 arrLive <> 0 then
                 let mutable arrAbs = int64 arrLive + heapBase()
                 let mutable arrTag = load8i arrAbs
                 while arrTag = 7L do
@@ -1848,8 +1849,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     arrAbs <- int64 arrLive + heapBase()
                     arrTag <- load8i arrAbs
                 store64i (ctx + ctxArrOff) (int64 arrLive) |> ignore
-            let mutable valueLive = int32 (load64i (ctx + ctxValueOff))
-            if (valueLive &&& 7) = 0 && valueLive <> 0 then
+            let mutable valueLive = Val (int32 (load64i (ctx + ctxValueOff)))
+            if (int32 valueLive &&& 7) = 0 && int32 valueLive <> 0 then
                 let mutable valueAbs = int64 valueLive + heapBase()
                 let mutable valueTag = load8i valueAbs
                 while valueTag = 7L do
@@ -1860,7 +1861,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let a = Arr.open_ arrLive
             let oldLen = Arr.length a
             let newLen = oldLen + 1L
-            let aLarge = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+            let aLarge = ((int64 (load32int a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
@@ -1875,7 +1876,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newCap = if c0 < 16L then 16L else c0
                     let newArr = Arr.create newCap
                     let oldArr = Arr.open_ arrLive
-                    let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
+                    let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
                     let mutable ci = 0L
                     while ci < oldLen do
                         Arr.set newArr ci (Arr.get oldArr ci)
@@ -1898,7 +1899,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
             let storedCapRaw = load32i (a + 4L)
-            let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
+            let storedCap = if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
             let cap = if storedCap > oldLen then storedCap else oldLen
             let withinReservedCapacity = newLen <= cap
             if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
@@ -1907,8 +1908,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newCap = if oldLen < 4L then 8L else oldLen * 2L
                 let newArr = Arr.create newCap
                 let oldArr = Arr.open_ arrLive
-                let valueNow = int32 (load64i (ctx + ctxValueOff))
-                store32i (newArr + 4L) (mkSmi (int32 newCap)) |> ignore
+                let valueNow = Val (int32 (load64i (ctx + ctxValueOff)))
+                store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                 let mutable ci = 0L
                 while ci < oldLen do
                     Arr.set newArr ci (Arr.get oldArr ci)
@@ -1946,9 +1947,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Arr.setLength discriminates small (packed bits 16-31) vs large
                 // (32-bit field); the manual packed write wrapped large lengths.
                 Arr.setLength a newLen
-                if value = 7 then 3 else value
+                if int32 value = 7 then Val 3 else value
             else
-                3  // undefined
+                Val 3  // undefined
         @>
 
         // shift: remove first element, shift remaining left, return removed
@@ -1960,15 +1961,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 for i = 0 to int oldLen - 2 do
                     Arr.set a (int64 i) (Arr.get a (int64 i + 1L))
                 Arr.setLength a (oldLen - 1L)
-                if first = 7 then 3 else first
+                if int32 first = 7 then Val 3 else first
             else
-                3  // undefined
+                Val 3  // undefined
         @>
 
         // unshift: insert at position 0, return new length as Smi
         define "method_arr_unshift" <@ fun (arr: Val) (value: Val) ->
             let mutable arrLive = arr
-            if (arrLive &&& 7) = 0 && arrLive <> 0 then
+            if (int32 arrLive &&& 7) = 0 && int32 arrLive <> 0 then
                 let mutable arrAbs = int64 arrLive + heapBase()
                 let mutable arrTag = load8i arrAbs
                 while arrTag = 7L do
@@ -1976,7 +1977,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     arrAbs <- int64 arrLive + heapBase()
                     arrTag <- load8i arrAbs
             let mutable valueLive = value
-            if (valueLive &&& 7) = 0 && valueLive <> 0 then
+            if (int32 valueLive &&& 7) = 0 && int32 valueLive <> 0 then
                 let mutable valueAbs = int64 valueLive + heapBase()
                 let mutable valueTag = load8i valueAbs
                 while valueTag = 7L do
@@ -1993,7 +1994,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
             let storedCapRaw = load32i (a + 4L)
-            let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
+            let storedCap = if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
             let cap = if storedCap > oldLen then storedCap else oldLen
             let withinReservedCapacity = newLen <= cap
             if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
@@ -2004,10 +2005,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store64i (contextBase() + plainCtxValueOff) (int64 valueLive) |> ignore
                 let newCap = if newLen < 4L then 8L else newLen * 2L
                 let newArr = Arr.create newCap
-                let arrNow = int32 (load64i (contextBase() + closureRoot0Off))
+                let arrNow = Val (int32 (load64i (contextBase() + closureRoot0Off)))
                 let oldArr = Arr.open_ arrNow
-                let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
-                store32i (newArr + 4L) (mkSmi (int32 newCap)) |> ignore
+                let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
+                store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                 // Copy existing elements shifted by 1
                 let mutable ci = 0L
                 while ci < oldLen do
@@ -2048,14 +2049,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_arr_indexOf" <@ fun (arr: Val) (elem: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
-            let elemTag = elem &&& 7
+            let elemTag = int32 elem &&& 7
             let mutable result = -1L
             let mutable i = 0L
             while i < len do
                 let v = Arr.get a i
                 if v = elem then
                     result <- i; i <- len  // found, break
-                elif elemTag = 0 && elem <> 0 && (v &&& 7) = 0 && v <> 0 then
+                elif elemTag = 0 && int32 elem <> 0 && (int32 v &&& 7) = 0 && int32 v <> 0 then
                     // Both heap: check if both strings
                     let htE = load8i (toAbsolute elem)
                     let htV = load8i (toAbsolute v)
@@ -2077,20 +2078,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // indexOf with fromIndex: find element starting at fromIndex
-        define "method_arr_indexOf_from" <@ fun (arr: Val) (elem: Val) (fromSmi: int32) ->
+        define "method_arr_indexOf_from" <@ fun (arr: Val) (elem: Val) (fromSmi: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let mutable start = int64 (decodeSmi fromSmi)
             if start < 0L then start <- len + start
             if start < 0L then start <- 0L
-            let elemTag = elem &&& 7
+            let elemTag = int32 elem &&& 7
             let mutable result = -1L
             let mutable i = start
             while i < len do
                 let v = Arr.get a i
                 if v = elem then
                     result <- i; i <- len
-                elif elemTag = 0 && elem <> 0 && (v &&& 7) = 0 && v <> 0 then
+                elif elemTag = 0 && int32 elem <> 0 && (int32 v &&& 7) = 0 && int32 v <> 0 then
                     let htE = load8i (toAbsolute elem)
                     let htV = load8i (toAbsolute v)
                     if htE = 1L && htV = 1L then
@@ -2114,13 +2115,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_arr_includes" <@ fun (arr: Val) (elem: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
-            let elemTag = elem &&& 7
+            let elemTag = int32 elem &&& 7
             let mutable found = 0L
             let mutable i = 0L
             while i < len do
                 let v = Arr.get a i
                 if v = elem then found <- 1L; i <- len
-                elif elemTag = 0 && elem <> 0 && (v &&& 7) = 0 && v <> 0 then
+                elif elemTag = 0 && int32 elem <> 0 && (int32 v &&& 7) = 0 && int32 v <> 0 then
                     let htE = load8i (toAbsolute elem)
                     let htV = load8i (toAbsolute v)
                     if htE = 1L && htV = 1L then
@@ -2157,7 +2158,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // slice: create new array from range [start, end), Smi-encoded
-        define "method_arr_slice" <@ fun (arr: Val) (startSmi: int32) (endSmi: int32) ->
+        define "method_arr_slice" <@ fun (arr: Val) (startSmi: Val) (endSmi: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let mutable startIdx = int64 (decodeSmi startSmi)
@@ -2179,13 +2180,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.concat: concatenate array with another array or scalar value
-        define "method_arr_concat" <@ fun (arr: Val) (other: int32) ->
+        define "method_arr_concat" <@ fun (arr: Val) (other: Val) ->
             let a1 = Arr.open_ arr
             let len1 = Arr.length a1
             let otherTag = int64 other &&& 7L
             // Check if other is a heap pointer to an array (heapTag 4, 5, or 7=forwarding)
             let isArr =
-                if otherTag = 0L && other <> 0 then
+                if otherTag = 0L && int32 other <> 0 then
                     // Follow forwarding pointers (tag 7) to find the real heap tag
                     let mutable absPtr = toAbsolute other
                     let mutable ht = load8i absPtr
@@ -2220,7 +2221,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.splice: remove deleteCount elements at start, return removed as new array
-        define "method_arr_splice" <@ fun (arr: Val) (startSmi: int32) (deleteCountSmi: int32) ->
+        define "method_arr_splice" <@ fun (arr: Val) (startSmi: Val) (deleteCountSmi: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let start = int64 (decodeSmi startSmi)
@@ -2255,7 +2256,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 while i < len - 1L do
                     let aVal = Arr.get a i
                     let bVal = Arr.get a (i + 1L)
-                    if aVal > bVal then
+                    if int32 aVal > int32 bVal then
                         Arr.set a i bVal
                         Arr.set a (i + 1L) aVal
                         swapped <- 1L
@@ -2269,9 +2270,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Check if a value is a JsArray (heap pointer with tag byte = 4)
         define "arr_is_array" <@ fun (value: Val) ->
-            let tag = value &&& 7
+            let tag = int32 value &&& 7
             if tag = 0 then
-                if value <> 0 then
+                if int32 value <> 0 then
                     let a = Arr.open_ value
                     let heapTag = load8i a
                     if heapTag = 4L then 5 else 4  // true/false
@@ -2280,7 +2281,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "normalize_heap_value" <@ fun (value: Val) ->
-            if (value &&& 7) = 0 && value <> 0 then
+            if (int32 value &&& 7) = 0 && int32 value <> 0 then
                 let mutable bits = value
                 let mutable abs = toAbsolute bits
                 let mutable heapTag = load8i abs
@@ -2295,9 +2296,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Check if a value is a RegExp object (heap tag 6)
         define "is_regex" <@ fun (value: Val) ->
-            let tag = value &&& 7
+            let tag = int32 value &&& 7
             if tag = 0 then
-                if value <> 0 then
+                if int32 value <> 0 then
                     let heapTag = load8i (toAbsolute value)
                     if heapTag = 6L then 5 else 4  // true/false
                 else 4
@@ -2308,9 +2309,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // whether to return constructor result or the created object.
         // Must follow forwarding pointers (tag=7) from array push reallocation.
         define "is_ctor_result" <@ fun (value: Val) ->
-            let tag = value &&& 7
+            let tag = int32 value &&& 7
             if tag = 0 then
-                if value <> 0 then
+                if int32 value <> 0 then
                     let mutable addr = toAbsolute value
                     let mutable heapTag = load8i addr
                     // Follow forwarding pointers (HeapTag 7 = forwarded)
@@ -2325,9 +2326,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Check if a RegExp has the global flag (flag bit 0)
         define "regex_is_global" <@ fun (value: Val) ->
-            let tag = value &&& 7
+            let tag = int32 value &&& 7
             if tag = 0 then
-                if value <> 0 then
+                if int32 value <> 0 then
                     let addr = toAbsolute value
                     let heapTag = load8i addr
                     if heapTag = 6L then
@@ -2340,9 +2341,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Get regex lastIndex as SMI
         define "regex_get_last_index" <@ fun (value: Val) ->
-            let tag = value &&& 7
+            let tag = int32 value &&& 7
             if tag = 0 then
-                if value <> 0 then
+                if int32 value <> 0 then
                     let addr = toAbsolute value
                     let heapTag = load8i addr
                     if heapTag = 6L then
@@ -2355,33 +2356,33 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Set regex lastIndex from SMI
         define "regex_set_last_index" <@ fun (reVal: Val) (idxVal: Val) ->
-            let tag = reVal &&& 7
+            let tag = int32 reVal &&& 7
             if tag = 0 then
-                if reVal <> 0 then
+                if int32 reVal <> 0 then
                     let addr = toAbsolute reVal
                     let heapTag = load8i addr
                     if heapTag = 6L then
-                        let idx = idxVal >>> 3  // untag SMI
+                        let idx = int32 idxVal >>> 3  // untag SMI
                         store32i (addr + 4L) (int32 idx) |> ignore
             3  // return undefined
         @>
 
         // Get regex source string (returns the stored source pattern)
         define "regex_get_source" <@ fun (value: Val) ->
-            let tag = value &&& 7
-            if tag = 0 && value <> 0 then
+            let tag = int32 value &&& 7
+            if tag = 0 && int32 value <> 0 then
                 let addr = toAbsolute value
                 let heapTag = load8i addr
                 if heapTag = 6L then
                     load32i (addr + 12L)  // sourceOffset (compressed ptr)
-                else 3  // undefined
-            else 3
+                else Val 3  // undefined
+            else Val 3
         @>
 
         // Get regex flags byte as SMI (bit 0=g, 1=i, 2=m, 3=s)
         define "regex_get_flags_bits" <@ fun (value: Val) ->
-            let tag = value &&& 7
-            if tag = 0 && value <> 0 then
+            let tag = int32 value &&& 7
+            if tag = 0 && int32 value <> 0 then
                 let addr = toAbsolute value
                 let heapTag = load8i addr
                 if heapTag = 6L then
@@ -2400,7 +2401,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable abs = toAbsolute value
                 let mutable heapTag = int64 (JsString.tag (JsString.header abs))
                 while heapTag = 7L do
-                    let fwd = JsForwarding.forwarded (JsForwarding.header abs)
+                    let fwd = (JsForwarding.forwarded (JsForwarding.header abs))
                     abs <- toAbsolute fwd
                     heapTag <- int64 (JsString.tag (JsString.header abs))
                 abs
@@ -2470,21 +2471,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     Str.open_ (Str.finish result)
 
             and valueToStringAbs (value: Val) (emptyNullish: bool) =
-                let tag = value &&& 7
+                let tag = int32 value &&& 7
                 if tag = 1 then
                     smiToStringAbs value
-                elif value = 3 || value = 2 then
+                elif int32 value = 3 || int32 value = 2 then
                     if emptyNullish then
                         Str.open_ (Str.literal "")
-                    elif value = 2 then
+                    elif int32 value = 2 then
                         Str.open_ (Str.literal "null")
                     else
                         Str.open_ (Str.literal "undefined")
-                elif value = 5 then
+                elif int32 value = 5 then
                     Str.open_ (Str.literal "true")
-                elif value = 4 then
+                elif int32 value = 4 then
                     Str.open_ (Str.literal "false")
-                elif tag = 0 && value <> 0 then
+                elif tag = 0 && int32 value <> 0 then
                     let absValue = resolveAbs value
                     let heapTag = int64 (JsString.tag (JsString.header absValue))
                     if heapTag = 1L then
@@ -2507,7 +2508,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else
                 let len = Arr.length arrAbs0
                 let sepText0 =
-                    if sep = 3 then
+                    if int32 sep = 3 then
                         Str.open_ (Str.literal ",")
                     else
                         valueToStringAbs sep false
@@ -2547,32 +2548,32 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // String bracket indexing: str[idx] where idx is a tagged Smi
         // Returns single-char string or undefined
-        define "str_get_index" <@ fun (str: Val) (idx: int32) ->
+        define "str_get_index" <@ fun (str: Val) (idx: Val) ->
             let s = Str.open_ str
             let len = Str.length s
-            let tag = idx &&& 7
+            let tag = int32 idx &&& 7
             let i = if tag = 1 then int64 (decodeSmi idx) else -1L
             if i >= 0L && i < len then
                 Str.char (Str.get s i)
             else
-                3  // undefined
+                Val 3  // undefined
         @>
 
         // at: return single-char string at signed index, or undefined
-        define "method_str_at" <@ fun (str: Val) (idx: int32) ->
+        define "method_str_at" <@ fun (str: Val) (idx: Val) ->
             let s = Str.open_ str
             let len = Str.length s
-            let tag = idx &&& 7
+            let tag = int32 idx &&& 7
             let mutable i = if tag = 1 then int64 (decodeSmi idx) else 0L
             if i < 0L then i <- len + i
             if i >= 0L && i < len then
                 Str.char (Str.get s i)
             else
-                3
+                Val 3
         @>
 
         // charAt: return single-char string at index
-        define "method_str_charAt" <@ fun (str: Val) (idx: int32) ->
+        define "method_str_charAt" <@ fun (str: Val) (idx: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let i = int64 (decodeSmi idx)
@@ -2583,7 +2584,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // charCodeAt: return char code as Smi, or NaN
-        define "method_str_charCodeAt" <@ fun (str: Val) (idx: int32) ->
+        define "method_str_charCodeAt" <@ fun (str: Val) (idx: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let i = int64 (decodeSmi idx)
@@ -2599,22 +2600,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // codePointAt(idx): same as charCodeAt for ASCII (single-byte encoding)
-        define "method_str_codePointAt" <@ fun (str: Val) (idx: int32) ->
+        define "method_str_codePointAt" <@ fun (str: Val) (idx: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let i = int64 (decodeSmi idx)
             if i >= 0L && i < len then
                 mkSmi (int32 (Str.get s i))
             else
-                3  // undefined
+                Val 3  // undefined
         @>
 
         // substring(start, end): extract substring with clamping and swap
-        define "method_str_substring" <@ fun (str: Val) (startIdx: int32) (endIdx: int32) ->
+        define "method_str_substring" <@ fun (str: Val) (startIdx: Val) (endIdx: Val) ->
             let s = Str.open_ str
             let len = Str.length s
-            let mutable s' = if (startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
-            let mutable e' = if (endIdx &&& 7) = 1 then int64 (decodeSmi endIdx) else len
+            let mutable s' = if (int32 startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
+            let mutable e' = if (int32 endIdx &&& 7) = 1 then int64 (decodeSmi endIdx) else len
             if s' < 0L then s' <- 0L
             if s' > len then s' <- len
             if e' < 0L then e' <- 0L
@@ -2627,11 +2628,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // substr(start, length): extract substring by start + length
-        define "method_str_substr" <@ fun (str: Val) (startIdx: int32) (lengthArg: int32) ->
+        define "method_str_substr" <@ fun (str: Val) (startIdx: Val) (lengthArg: Val) ->
             let s = Str.open_ str
             let len = Str.length s
-            let mutable start = if (startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
-            let reqLen = if (lengthArg &&& 7) = 1 then int64 (decodeSmi lengthArg) else len
+            let mutable start = if (int32 startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
+            let reqLen = if (int32 lengthArg &&& 7) = 1 then int64 (decodeSmi lengthArg) else len
             if start < 0L then start <- len + start
             if start < 0L then start <- 0L
             if start >= len || reqLen <= 0L then
@@ -2643,11 +2644,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // slice(start, end): extract with negative index support
-        define "method_str_slice" <@ fun (str: Val) (startIdx: int32) (endIdx: int32) ->
+        define "method_str_slice" <@ fun (str: Val) (startIdx: Val) (endIdx: Val) ->
             let s = Str.open_ str
             let len = Str.length s
-            let mutable start = if (startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
-            let mutable end_ = if (endIdx &&& 7) = 1 then int64 (decodeSmi endIdx) else len
+            let mutable start = if (int32 startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
+            let mutable end_ = if (int32 endIdx &&& 7) = 1 then int64 (decodeSmi endIdx) else len
             if start < 0L then start <- len + start
             if start < 0L then start <- 0L
             if start > len then start <- len
@@ -2660,11 +2661,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.sub s start (end_ - start)
         @>
 
-        defineLowLevel "method_str_indexOf" <@ fun (str: Val) (search: Val) (fromIdx: int32) ->
+        defineLowLevel "method_str_indexOf" <@ fun (str: Val) (search: Val) (fromIdx: Val) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             let mutable from' =
-                if (fromIdx &&& 7) = 1 then
+                if (int32 fromIdx &&& 7) = 1 then
                     int64 (decodeSmi fromIdx)
                 else
                     0L
@@ -2676,7 +2677,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "method_indexOf_one" <@ fun (receiver: Val) (search: Val) ->
             let mutable result = -1L
-            if (receiver &&& 7) = 0 && receiver <> 0 then
+            if (int32 receiver &&& 7) = 0 && int32 receiver <> 0 then
                 let mutable liveReceiver = receiver
                 let mutable addr = toAbsolute liveReceiver
                 let mutable heapTag = load8i addr
@@ -2691,13 +2692,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif heapTag = 4L then
                     let a = Arr.open_ liveReceiver
                     let len = Arr.length a
-                    let searchTag = search &&& 7
+                    let searchTag = int32 search &&& 7
                     let mutable i = 0L
                     while i < len && result < 0L do
                         let v = Arr.get a i
                         if v = search then
                             result <- i
-                        elif searchTag = 0 && search <> 0 && (v &&& 7) = 0 && v <> 0 then
+                        elif searchTag = 0 && int32 search <> 0 && (int32 v &&& 7) = 0 && int32 v <> 0 then
                             let htSearch = load8i (toAbsolute search)
                             let htV = load8i (toAbsolute v)
                             if htSearch = 1L && htV = 1L then
@@ -2788,7 +2789,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.sub s 0L end'
         @>
 
-        defineLowLevel "method_str_startsWith" <@ fun (str: Val) (prefix: int32) ->
+        defineLowLevel "method_str_startsWith" <@ fun (str: Val) (prefix: Val) ->
             let s = Str.open_ str
             let p = Str.open_ prefix
             let len = Str.length s
@@ -2802,7 +2803,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if ok <> 0L then 5 else 4
         @>
 
-        defineLowLevel "method_str_endsWith" <@ fun (str: Val) (suffix: int32) ->
+        defineLowLevel "method_str_endsWith" <@ fun (str: Val) (suffix: Val) ->
             let s = Str.open_ str
             let sf = Str.open_ suffix
             let len = Str.length s
@@ -2823,7 +2824,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if Str.find s sr 0L >= 0L then 5 else 4
         @>
 
-        define "method_str_repeat" <@ fun (str: Val) (count: int32) ->
+        define "method_str_repeat" <@ fun (str: Val) (count: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let n = int64 (decodeSmi count)
@@ -2839,7 +2840,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // padStart and padEnd (StringRuntime), which appended one piece at a time: quadratic in
         // the result, and in a small heap a collection per append once it outgrew the nursery.
         // The caller checks the length (a Smi, at most the longest string) and a non-empty fill.
-        define "str_repeat_fill" <@ fun (fill: Val) (count: int32) ->
+        define "str_repeat_fill" <@ fun (fill: Val) (count: Val) ->
             let n = int64 (decodeSmi count)
             let out = Str.create n
             // Str.create can collect: open the fill after it.
@@ -2855,7 +2856,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish out
         @>
 
-        define "method_str_padStart" <@ fun (str: Val) (targetLen: int32) (fillStr: int32) ->
+        define "method_str_padStart" <@ fun (str: Val) (targetLen: Val) (fillStr: Val) ->
             let s = Str.open_ str
             let f = Str.open_ fillStr
             let len = Str.length s
@@ -2876,7 +2877,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        define "method_str_padEnd" <@ fun (str: Val) (targetLen: int32) (fillStr: int32) ->
+        define "method_str_padEnd" <@ fun (str: Val) (targetLen: Val) (fillStr: Val) ->
             let s = Str.open_ str
             let f = Str.open_ fillStr
             let len = Str.length s
@@ -2897,7 +2898,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        define "method_str_replace" <@ fun (str: Val) (search: Val) (replacement: int32) ->
+        define "method_str_replace" <@ fun (str: Val) (search: Val) (replacement: Val) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             let r = Str.open_ replacement
@@ -2919,9 +2920,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "method_str_split" <@ fun (str: Val) (sep: Val) ->
             let s = Str.open_ str
-            let sepTag = sep &&& 7
+            let sepTag = int32 sep &&& 7
             let isRegex =
-                if sepTag = 0 && sep <> 0 then
+                if sepTag = 0 && int32 sep <> 0 then
                     let absP = toAbsolute sep
                     load8i absP = 6L
                 else false
@@ -2938,14 +2939,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable matchesDone = 0L
                 let mutable searching1 = 1L
                 while searching1 = 1L && (maxMatches < 0L || matchesDone < maxMatches) do
-                    let result = regex_exec_from reOff (int32 str) (int32 (pos <<< 3))
-                    if result = 2 then searching1 <- 0L
+                    let result = regex_exec_from reOff (Val (int32 str)) (int32 (pos <<< 3))
+                    if int32 result = 2 then searching1 <- 0L
                     else
                         totalElems <- totalElems + 1L + int64 numGroups
                         let matchArr = Arr.open_ result
                         let matchedStr = Arr.get matchArr 0L
-                        if matchedStr <> 3 then
-                            let mLen = Str.length (Str.open_ (int32 matchedStr))
+                        if int32 matchedStr <> 3 then
+                            let mLen = Str.length (Str.open_ (Val (int32 matchedStr)))
                             pos <- pos + mLen
                             if mLen = 0L then pos <- pos + 1L
                         else pos <- pos + 1L
@@ -2960,12 +2961,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 matchesDone <- 0L
                 let mutable searching2 = 1L
                 while searching2 = 1L && (maxMatches < 0L || matchesDone < maxMatches) do
-                    let result = regex_exec_from reOff (int32 str) (int32 (pos <<< 3))
-                    if result = 2 then searching2 <- 0L
+                    let result = regex_exec_from reOff (Val (int32 str)) (int32 (pos <<< 3))
+                    if int32 result = 2 then searching2 <- 0L
                     else
                         let matchArr = Arr.open_ result
                         let matchedStr = Arr.get matchArr 0L
-                        let matchText = if matchedStr <> 3 then Str.open_ (int32 matchedStr) else 0L
+                        let matchText = if int32 matchedStr <> 3 then Str.open_ (Val (int32 matchedStr)) else 0L
                         let mLen = if matchText <> 0L then Str.length matchText else 0L
                         let matchPos = if mLen > 0L then Str.find s matchText pos else pos
                         let prefixLen = if matchPos >= 0L then matchPos - pos else 0L
@@ -3077,7 +3078,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let curArr = Arr.open_ newArrOff
                 let mutable fill = arrIdx
                 while fill < len do
-                    Arr.set curArr fill 7
+                    Arr.set curArr fill (Val 7)
                     fill <- fill + 1L
                 Arr.setLength curArr arrIdx
                 Arr.finish curArr
@@ -3167,20 +3168,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.open_ (Str.finish ns)
 
             let js_add_array_elem_to_string (elem: Val) =
-                let elemTag = elem &&& 7
+                let elemTag = int32 elem &&& 7
                 if elemTag = 1 then
                     js_add_smi_to_string elem
-                elif elem = 3 || elem = 2 then
+                elif int32 elem = 3 || int32 elem = 2 then
                     Str.open_ (Str.literal "")
-                elif elem = 5 then
+                elif int32 elem = 5 then
                     Str.open_ (Str.literal "true")
-                elif elem = 4 then
+                elif int32 elem = 4 then
                     Str.open_ (Str.literal "false")
-                elif elemTag = 0 && elem <> 0 then
+                elif elemTag = 0 && int32 elem <> 0 then
                     let mutable absElem = toAbsolute elem
                     let mutable elemHeapTag = int64 (JsString.tag (JsString.header absElem))
                     while elemHeapTag = 7L do
-                        let fwd = JsForwarding.forwarded (JsForwarding.header absElem)
+                        let fwd = (JsForwarding.forwarded (JsForwarding.header absElem))
                         absElem <- toAbsolute fwd
                         elemHeapTag <- int64 (JsString.tag (JsString.header absElem))
                     if elemHeapTag = 0L then
@@ -3196,7 +3197,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable absArr = toAbsolute arrayValue
                 let mutable arrHeapTag = int64 (JsString.tag (JsString.header absArr))
                 while arrHeapTag = 7L do
-                    let fwd = JsForwarding.forwarded (JsForwarding.header absArr)
+                    let fwd = (JsForwarding.forwarded (JsForwarding.header absArr))
                     absArr <- toAbsolute fwd
                     arrHeapTag <- int64 (JsString.tag (JsString.header absArr))
                 let arrLen = Arr.length absArr
@@ -3224,12 +3225,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     Str.open_ (Str.finish result)
 
             let js_add_value_to_string (value: Val) =
-                let tag = value &&& 7
-                if tag = 0 && value <> 0 then
+                let tag = int32 value &&& 7
+                if tag = 0 && int32 value <> 0 then
                     let mutable absValue = toAbsolute value
                     let mutable heapTag = int64 (JsString.tag (JsString.header absValue))
                     while heapTag = 7L do
-                        let fwd = JsForwarding.forwarded (JsForwarding.header absValue)
+                        let fwd = (JsForwarding.forwarded (JsForwarding.header absValue))
                         absValue <- toAbsolute fwd
                         heapTag <- int64 (JsString.tag (JsString.header absValue))
                     if heapTag = 1L then
@@ -3244,74 +3245,74 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         Str.open_ (Str.literal "[object Object]")
                 elif tag = 1 then
                     js_add_smi_to_string value
-                elif value = 5 then
+                elif int32 value = 5 then
                     Str.open_ (Str.literal "true")
-                elif value = 4 then
+                elif int32 value = 4 then
                     Str.open_ (Str.literal "false")
-                elif value = 2 then
+                elif int32 value = 2 then
                     Str.open_ (Str.literal "null")
-                elif value = 3 then
+                elif int32 value = 3 then
                     Str.open_ (Str.literal "undefined")
                 else
                     Str.open_ (Str.literal "undefined")
 
             let js_add_slow (a: Val) (b: Val) =
-                let tagA = a &&& 7
-                let tagB = b &&& 7
+                let tagA = int32 a &&& 7
+                let tagB = int32 b &&& 7
                 let mutable absA = 0L
                 let mutable htA = -1L
                 let mutable absB = 0L
                 let mutable htB = -1L
                 let mutable isStrA = 0L
                 let mutable isStrB = 0L
-                if tagA = 0 && a <> 0 then
+                if tagA = 0 && int32 a <> 0 then
                     absA <- toAbsolute a
                     htA <- int64 (JsString.tag (JsString.header absA))
                     while htA = 7L do
-                        let fwdA = JsForwarding.forwarded (JsForwarding.header absA)
+                        let fwdA = (JsForwarding.forwarded (JsForwarding.header absA))
                         absA <- toAbsolute fwdA
                         htA <- int64 (JsString.tag (JsString.header absA))
                     if htA <> 0L then isStrA <- 1L
-                if tagB = 0 && b <> 0 then
+                if tagB = 0 && int32 b <> 0 then
                     absB <- toAbsolute b
                     htB <- int64 (JsString.tag (JsString.header absB))
                     while htB = 7L do
-                        let fwdB = JsForwarding.forwarded (JsForwarding.header absB)
+                        let fwdB = (JsForwarding.forwarded (JsForwarding.header absB))
                         absB <- toAbsolute fwdB
                         htB <- int64 (JsString.tag (JsString.header absB))
                     if htB <> 0L then isStrB <- 1L
                 if isStrA = 1L || isStrB = 1L then
                     let strA =
-                        if tagA = 0 && a <> 0 then
+                        if tagA = 0 && int32 a <> 0 then
                             if htA = 1L then absA
                             elif htA = 0L then numToStr absA
                             else js_add_value_to_string a
                         elif tagA = 1 then
                             js_add_smi_to_string a
-                        elif a = 5 then
+                        elif int32 a = 5 then
                             Str.open_ (Str.literal "true")
-                        elif a = 4 then
+                        elif int32 a = 4 then
                             Str.open_ (Str.literal "false")
-                        elif a = 2 then
+                        elif int32 a = 2 then
                             Str.open_ (Str.literal "null")
-                        elif a = 3 then
+                        elif int32 a = 3 then
                             Str.open_ (Str.literal "undefined")
                         else
                             Str.open_ (Str.literal "undefined")
                     let strB =
-                        if tagB = 0 && b <> 0 then
+                        if tagB = 0 && int32 b <> 0 then
                             if htB = 1L then absB
                             elif htB = 0L then numToStr absB
                             else js_add_value_to_string b
                         elif tagB = 1 then
                             js_add_smi_to_string b
-                        elif b = 5 then
+                        elif int32 b = 5 then
                             Str.open_ (Str.literal "true")
-                        elif b = 4 then
+                        elif int32 b = 4 then
                             Str.open_ (Str.literal "false")
-                        elif b = 2 then
+                        elif int32 b = 2 then
                             Str.open_ (Str.literal "null")
-                        elif b = 3 then
+                        elif int32 b = 3 then
                             Str.open_ (Str.literal "undefined")
                         else
                             Str.open_ (Str.literal "undefined")
@@ -3326,21 +3327,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let mutable fb = 0L
                     if tagA = 1 then
                         fa <- FloatI.fromInt (int64 (decodeSmi a))
-                    elif tagA = 0 && a <> 0 then
+                    elif tagA = 0 && int32 a <> 0 then
                         fa <- JsNumber.bits (JsNumber.header absA)
-                    elif a = 5 then
+                    elif int32 a = 5 then
                         fa <- FloatI.fromInt 1L
-                    elif a = 4 || a = 2 then
+                    elif int32 a = 4 || int32 a = 2 then
                         fa <- FloatI.fromInt 0L
                     else
                         fa <- 0x7FF8000000000000L
                     if tagB = 1 then
                         fb <- FloatI.fromInt (int64 (decodeSmi b))
-                    elif tagB = 0 && b <> 0 then
+                    elif tagB = 0 && int32 b <> 0 then
                         fb <- JsNumber.bits (JsNumber.header absB)
-                    elif b = 5 then
+                    elif int32 b = 5 then
                         fb <- FloatI.fromInt 1L
-                    elif b = 4 || b = 2 then
+                    elif int32 b = 4 || int32 b = 2 then
                         fb <- FloatI.fromInt 0L
                     else
                         fb <- 0x7FF8000000000000L
@@ -3359,12 +3360,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Smi → fromInt, heap float → read bits, heap string → parse, bool/null → 0/1, undefined → NaN
 
         define "js_sub_slow" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
-            let tagB = b &&& 7
+            let tagA = int32 a &&& 7
+            let tagB = int32 b &&& 7
             let mutable fa = 0L
             let mutable fb = 0L
             if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then fa <- Num.bits absA
@@ -3388,11 +3389,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
                         else fa <- 0x7FF8000000000000L  // NaN
                 else fa <- 0x7FF8000000000000L  // object/array → NaN
-            elif a = 5 then fa <- FloatI.fromInt 1L
-            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+            elif int32 a = 5 then fa <- FloatI.fromInt 1L
+            elif int32 a = 4 || int32 a = 2 then fa <- FloatI.fromInt 0L
             else fa <- 0x7FF8000000000000L  // undefined → NaN
             if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then fb <- Num.bits absB
@@ -3415,8 +3416,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
                         else fb <- 0x7FF8000000000000L
                 else fb <- 0x7FF8000000000000L
-            elif b = 5 then fb <- FloatI.fromInt 1L
-            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+            elif int32 b = 5 then fb <- FloatI.fromInt 1L
+            elif int32 b = 4 || int32 b = 2 then fb <- FloatI.fromInt 0L
             else fb <- 0x7FF8000000000000L
             // Try Smi result first
             let resultBits = FloatI.sub fa fb
@@ -3428,12 +3429,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_mul_slow" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
-            let tagB = b &&& 7
+            let tagA = int32 a &&& 7
+            let tagB = int32 b &&& 7
             let mutable fa = 0L
             let mutable fb = 0L
             if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then fa <- Num.bits absA
@@ -3456,11 +3457,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
                         else fa <- 0x7FF8000000000000L
                 else fa <- 0x7FF8000000000000L
-            elif a = 5 then fa <- FloatI.fromInt 1L
-            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+            elif int32 a = 5 then fa <- FloatI.fromInt 1L
+            elif int32 a = 4 || int32 a = 2 then fa <- FloatI.fromInt 0L
             else fa <- 0x7FF8000000000000L
             if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then fb <- Num.bits absB
@@ -3483,8 +3484,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
                         else fb <- 0x7FF8000000000000L
                 else fb <- 0x7FF8000000000000L
-            elif b = 5 then fb <- FloatI.fromInt 1L
-            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+            elif int32 b = 5 then fb <- FloatI.fromInt 1L
+            elif int32 b = 4 || int32 b = 2 then fb <- FloatI.fromInt 0L
             else fb <- 0x7FF8000000000000L
             let resultBits = FloatI.mul fa fb
             let ri = FloatI.toInt resultBits
@@ -3495,10 +3496,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_div_slow" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
-            let tagB = b &&& 7
+            let tagA = int32 a &&& 7
+            let tagB = int32 b &&& 7
             let mutable fast = 0L
-            let mutable fastResult = 3L
+            let mutable fastResult = Val 3
             if tagA = 1 && tagB = 1 then
                 let ai = int64 (decodeSmi a)
                 let bi = int64 (decodeSmi b)
@@ -3514,7 +3515,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable fa = 0L
                 let mutable fb = 0L
                 if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
-                elif tagA = 0 && a <> 0 then
+                elif tagA = 0 && int32 a <> 0 then
                     let absA = toAbsolute a
                     let htA = load8i absA
                     if htA = 0L then fa <- Num.bits absA
@@ -3537,11 +3538,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
                             else fa <- 0x7FF8000000000000L
                     else fa <- 0x7FF8000000000000L
-                elif a = 5 then fa <- FloatI.fromInt 1L
-                elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+                elif int32 a = 5 then fa <- FloatI.fromInt 1L
+                elif int32 a = 4 || int32 a = 2 then fa <- FloatI.fromInt 0L
                 else fa <- 0x7FF8000000000000L
                 if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
-                elif tagB = 0 && b <> 0 then
+                elif tagB = 0 && int32 b <> 0 then
                     let absB = toAbsolute b
                     let htB = load8i absB
                     if htB = 0L then fb <- Num.bits absB
@@ -3564,19 +3565,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
                             else fb <- 0x7FF8000000000000L
                     else fb <- 0x7FF8000000000000L
-                elif b = 5 then fb <- FloatI.fromInt 1L
-                elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+                elif int32 b = 5 then fb <- FloatI.fromInt 1L
+                elif int32 b = 4 || int32 b = 2 then fb <- FloatI.fromInt 0L
                 else fb <- 0x7FF8000000000000L
                 Num.create (FloatI.div fa fb)
         @>
 
         define "js_mod_slow" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
-            let tagB = b &&& 7
+            let tagA = int32 a &&& 7
+            let tagB = int32 b &&& 7
             let mutable fa = 0L
             let mutable fb = 0L
             if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then fa <- Num.bits absA
@@ -3599,11 +3600,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
                         else fa <- 0x7FF8000000000000L
                 else fa <- 0x7FF8000000000000L
-            elif a = 5 then fa <- FloatI.fromInt 1L
-            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+            elif int32 a = 5 then fa <- FloatI.fromInt 1L
+            elif int32 a = 4 || int32 a = 2 then fa <- FloatI.fromInt 0L
             else fa <- 0x7FF8000000000000L
             if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then fb <- Num.bits absB
@@ -3626,8 +3627,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
                         else fb <- 0x7FF8000000000000L
                 else fb <- 0x7FF8000000000000L
-            elif b = 5 then fb <- FloatI.fromInt 1L
-            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+            elif int32 b = 5 then fb <- FloatI.fromInt 1L
+            elif int32 b = 4 || int32 b = 2 then fb <- FloatI.fromInt 0L
             else fb <- 0x7FF8000000000000L
             // a % b = a - trunc(a/b) * b
             let quotient = FloatI.div fa fb
@@ -3644,7 +3645,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Num.create resultBits
         @>
 
-        define "num_from_f64_bits" <@ fun (bits: Val) ->
+        define "num_from_f64_bits" <@ fun (bits: int64) ->
             let n = FloatI.toInt bits
             if FloatI.fromInt n = bits && n >= -268435456L && n <= 268435455L then
                 mkSmi (int32 n)
@@ -3655,12 +3656,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Relational comparison slow path: converts both to Number, returns difference as heap float
         // Caller uses sign to determine <, >, <=, >= result
         define "js_relcmp" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
-            let tagB = b &&& 7
+            let tagA = int32 a &&& 7
+            let tagB = int32 b &&& 7
             let mutable fa = 0L
             let mutable fb = 0L
             if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then fa <- Num.bits absA
@@ -3694,11 +3695,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if i = len && len = 0L then fa <- FloatI.fromInt 0L
                         else fa <- 0x7FF8000000000000L
                 else fa <- 0x7FF8000000000000L
-            elif a = 5 then fa <- FloatI.fromInt 1L
-            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+            elif int32 a = 5 then fa <- FloatI.fromInt 1L
+            elif int32 a = 4 || int32 a = 2 then fa <- FloatI.fromInt 0L
             else fa <- 0x7FF8000000000000L
             if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then fb <- Num.bits absB
@@ -3732,8 +3733,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if i = len && len = 0L then fb <- FloatI.fromInt 0L
                         else fb <- 0x7FF8000000000000L
                 else fb <- 0x7FF8000000000000L
-            elif b = 5 then fb <- FloatI.fromInt 1L
-            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+            elif int32 b = 5 then fb <- FloatI.fromInt 1L
+            elif int32 b = 4 || int32 b = 2 then fb <- FloatI.fromInt 0L
             else fb <- 0x7FF8000000000000L
             Num.create (FloatI.sub fa fb)
         @>
@@ -3856,14 +3857,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Reached through the cell at JsHeap.numFormatCellAddress + 8.
         define "num_format" <@ fun (num: Val) (mode: Val) (arg: Val) ->
             let bits =
-                if num &&& 7 = 1 then
+                if int32 num &&& 7 = 1 then
                     FloatI.fromInt (int64 (decodeSmi num))
-                elif num &&& 7 = 0 && num <> 0 then
+                elif int32 num &&& 7 = 0 && int32 num <> 0 then
                     let mutable absVal = toAbsolute num
                     let mutable heapTag = load8i absVal
                     while heapTag = 7L do
                         let fwdOfs = load32i (absVal + 4L)
-                        absVal <- toAbsolute (int32 fwdOfs)
+                        absVal <- toAbsolute (Val (int32 fwdOfs))
                         heapTag <- load8i absVal
                     if heapTag = 0L then Num.bits absVal else 0x7FF8000000000000L
                 else
@@ -3883,7 +3884,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // String.fromCharCode: create 1-char string from Smi char code
-        define "str_fromCharCode" <@ fun (code: int32) ->
+        define "str_fromCharCode" <@ fun (code: Val) ->
             Str.char (int64 (decodeSmi code))
         @>
 
@@ -4025,11 +4026,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // integers reach the managed formatting core through `num_to_str` (which touches
         // no heap value); nothing else here calls managed code.
         define "to_string" <@ fun (value: Val) ->
-            if value = 5 then Str.literal "true"
-            elif value = 4 then Str.literal "false"
-            elif value = 2 then Str.literal "null"
-            elif value = 3 then Str.literal "undefined"
-            elif value &&& 7 = 1 then
+            if int32 value = 5 then Str.literal "true"
+            elif int32 value = 4 then Str.literal "false"
+            elif int32 value = 2 then Str.literal "null"
+            elif int32 value = 3 then Str.literal "undefined"
+            elif int32 value &&& 7 = 1 then
                 // Smi integer - convert to decimal string
                 let num = int64 (decodeSmi value)
                 let isNeg = num < 0L
@@ -4053,21 +4054,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         pos <- pos - 1L
                 if isNeg then Str.set newStr 0L 45L  // '-'
                 Str.finish newStr
-            elif value &&& 7 = 6 then
+            elif int32 value &&& 7 = 6 then
                 // Symbol → internal key string "@@N"
-                let id = value >>> 3
+                let id = int32 value >>> 3
                 if id = 1 then Str.literal "@@1"
                 elif id = 2 then Str.literal "@@2"
                 elif id = 3 then Str.literal "@@3"
                 elif id = 4 then Str.literal "@@4"
                 else Str.literal "@@0"
-            elif value &&& 7 = 0 && value <> 0 then
+            elif int32 value &&& 7 = 0 && int32 value <> 0 then
                 // Follow forwarding pointers (tag=7 means relocated object)
                 let mutable absVal = toAbsolute value
                 let mutable heapTag = load8i absVal
                 while heapTag = 7L do
                     let fwdOfs = load32i(absVal + 4L)
-                    absVal <- toAbsolute (int32 fwdOfs)
+                    absVal <- toAbsolute (Val (int32 fwdOfs))
                     heapTag <- load8i absVal
                 let value = toOffset absVal
                 if heapTag = 1L then
@@ -4110,7 +4111,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     while li < len do
                         if li > 0L then total <- total + 1L
                         let elem = Arr.get a0 li
-                        let elemTag = elem &&& 7
+                        let elemTag = int32 elem &&& 7
                         if elemTag = 1 then
                             let mutable n = int64 (decodeSmi elem)
                             if n = 0L then total <- total + 1L
@@ -4123,7 +4124,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     n <- n / 10L
                         elif elemTag = 5 then total <- total + 4L
                         elif elemTag = 4 then total <- total + 5L
-                        elif elemTag = 0 && elem <> 0 then
+                        elif elemTag = 0 && int32 elem <> 0 then
                             let absElem = toAbsolute elem
                             let elemHeapTag = load8i absElem
                             if elemHeapTag = 1L then total <- total + Str.length absElem
@@ -4139,7 +4140,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             Str.set strAddr writePos 44L  // ','
                             writePos <- writePos + 1L
                         let elem = Arr.get a i
-                        let elemTag = elem &&& 7
+                        let elemTag = int32 elem &&& 7
                         if elemTag = 1 then
                             let raw = int64 (decodeSmi elem)
                             if raw = 0L then
@@ -4174,7 +4175,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             Str.set strAddr writePos 108L; writePos <- writePos + 1L
                             Str.set strAddr writePos 115L; writePos <- writePos + 1L
                             Str.set strAddr writePos 101L; writePos <- writePos + 1L
-                        elif elemTag = 0 && elem <> 0 then
+                        elif elemTag = 0 && int32 elem <> 0 then
                             let absElem = toAbsolute elem
                             let elemHeapTag = load8i absElem
                             if elemHeapTag = 1L then
@@ -4208,11 +4209,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Get 3-bit tag: 0=heap, 1=Smi, 2=null, 3=undefined, 4=false, 5=true, 6=symbol
-        define "value_tag" <@ fun (value: Val) -> mkSmi (value &&& 7) @>
+        define "value_tag" <@ fun (value: Val) -> mkSmi (int32 value &&& 7) @>
 
         // Get heap tag byte: 0=HeapNumber, 1=String, 2=Object, 3=Function, 4=Array, 5=Symbol
         define "heap_tag" <@ fun (value: Val) ->
-            if value &&& 7 = 0 && value <> 0 then
+            if int32 value &&& 7 = 0 && int32 value <> 0 then
                 mkSmi (int32 (load8i (toAbsolute value)))
             else mkSmi 0
         @>
@@ -4220,8 +4221,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // JS logical NOT with proper falsy semantics
         // Falsy: false(4), null(2), undefined(3), Smi 0(1), empty string, NaN
         define "js_not" <@ fun (value: Val) ->
-            if value = 0 || value = 1 || value = 2 || value = 3 || value = 4 then 5  // true: immediate falsy (raw 0, Smi 0, null, undefined, false)
-            elif value &&& 7 = 0 && value <> 0 then
+            if int32 value = 0 || int32 value = 1 || int32 value = 2 || int32 value = 3 || int32 value = 4 then 5  // true: immediate falsy (raw 0, Smi 0, null, undefined, false)
+            elif int32 value &&& 7 = 0 && int32 value <> 0 then
                 let absVal = toAbsolute value
                 let heapTag = load8i absVal
                 if heapTag = 1L then
@@ -4239,14 +4240,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // typeof: returns type name string for a value
         define "typeof_to_str" <@ fun (value: Val) ->
-            let tag = value &&& 7
+            let tag = int32 value &&& 7
             if tag = 1 then Str.literal "number"          // Smi
             elif tag = 2 then Str.literal "object"         // null (JS quirk)
             elif tag = 3 then Str.literal "undefined"      // undefined
             elif tag = 4 then Str.literal "boolean"        // false
             elif tag = 5 then Str.literal "boolean"        // true
             elif tag = 6 then Str.literal "symbol"         // symbol
-            elif tag = 0 && value <> 0 then
+            elif tag = 0 && int32 value <> 0 then
                 let mutable absV = toAbsolute value
                 let mutable heapTag = load8i absV
                 while heapTag = 7L do
@@ -4269,8 +4270,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable i = 0L
             while i < len do
                 let elem = Arr.get a i
-                let elemTag = elem &&& 7
-                if elemTag = 0 && elem <> 0 then
+                let elemTag = int32 elem &&& 7
+                if elemTag = 0 && int32 elem <> 0 then
                     let heapTag = load8i (toAbsolute elem)
                     if heapTag = 4L then
                         totalLen <- totalLen + Arr.length (Arr.open_ elem)
@@ -4285,8 +4286,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable j = 0L
             while j < len do
                 let elem = Arr.get a j
-                let elemTag = elem &&& 7
-                if elemTag = 0 && elem <> 0 then
+                let elemTag = int32 elem &&& 7
+                if elemTag = 0 && int32 elem <> 0 then
                     let heapTag = load8i (toAbsolute elem)
                     if heapTag = 4L then
                         let inner = Arr.open_ elem
@@ -4311,9 +4312,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         define "number_isNaN" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then 4  // Smi is never NaN -> false
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
@@ -4326,9 +4327,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "number_isFinite" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then 5  // Smi is always finite -> true
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
@@ -4340,9 +4341,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "number_isInteger" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then 5  // Smi is always integer -> true
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
@@ -4369,22 +4370,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "number_to_int_raw" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 int64 (decodeSmi x)
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then FloatI.toInt (Num.bits absX)
                 else 0L
-            elif x = 5 then 1L
+            elif int32 x = 5 then 1L
             else 0L
         @>
 
         define "number_isSafeInteger" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then 5  // Smi range is inside Number.MAX_SAFE_INTEGER.
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then
@@ -4407,9 +4408,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // parseInt: parse string to integer, return as Smi
         define "parseInt" <@ fun (str: Val) ->
-            let tag = str &&& 7
+            let tag = int32 str &&& 7
             if tag = 1 then str  // already Smi
-            elif tag = 0 && str <> 0 then
+            elif tag = 0 && int32 str <> 0 then
                 let s = Str.open_ str
                 let len = Str.length s
                 let mutable result = 0L
@@ -4477,10 +4478,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // parseInt with explicit radix (2-36)
-        define "parseInt_radix" <@ fun (str: Val) (radix: int32) ->
-            let tag = str &&& 7
+        define "parseInt_radix" <@ fun (str: Val) (radix: Val) ->
+            let tag = int32 str &&& 7
             if tag = 1 then str  // already Smi
-            elif tag = 0 && str <> 0 then
+            elif tag = 0 && int32 str <> 0 then
                 let s = Str.open_ str
                 let len = Str.length s
                 let mutable result = 0L
@@ -4498,7 +4499,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if Str.get s i = 45L then neg <- 1L; i <- i + 1L
                     elif Str.get s i = 43L then i <- i + 1L
                 // Determine radix
-                let radixTag = radix &&& 7
+                let radixTag = int32 radix &&& 7
                 let r = if radixTag = 1 then int64 (decodeSmi radix) else 10L
                 // Skip 0x prefix for radix 16
                 if r = 16L && i + 1L < len then
@@ -4530,9 +4531,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Number: convert value to number as Smi (identity for Smi, parse strings)
         define "to_number" <@ fun (value: Val) ->
-            let tag = value &&& 7
+            let tag = int32 value &&& 7
             if tag = 1 then value  // Already Smi
-            elif tag = 0 && value <> 0 then
+            elif tag = 0 && int32 value <> 0 then
                 let abs = toAbsolute value
                 let ht = int64 (JsString.tag (JsString.header abs))  // heap tag byte
                 if ht = 1L then  // HeapTag.String
@@ -4551,7 +4552,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             i <- i + len + 1L
                     if i > len then i <- i - len - 1L
                     // Check for empty string (or all whitespace)
-                    if i >= len then 1  // Smi(0)
+                    if i >= len then Val 1  // Smi(0)
                     else
                         if Str.get s i = 45L then  // '-'
                             neg <- 1L
@@ -4686,28 +4687,28 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     // Array: convert to primitive first
                     // [] → "" → 0; [1] → "1" → 1; [1,2] → "1,2" → NaN
                     let arrLen = (int64 (load32i abs)) >>> 16
-                    if arrLen = 0L then 1  // [] → 0 (Smi)
+                    if arrLen = 0L then Val 1  // [] → 0 (Smi)
                     elif arrLen = 1L then
                         // Single element: convert that element to number
                         let elem = int64 (load32i(abs + 8L))
                         let elemTag = elem &&& 7L
-                        if elemTag = 1L then int32 elem  // already SMI
+                        if elemTag = 1L then Val (int32 elem)  // already SMI
                         elif elemTag = 0L && elem <> 0L then
-                            let elemHt = load8i (toAbsolute (int32 elem))
-                            if elemHt = 0L then int32 elem  // heap number passthrough
+                            let elemHt = load8i (toAbsolute (Val (int32 elem)))
+                            if elemHt = 0L then Val (int32 elem)  // heap number passthrough
                             elif elemHt = 1L then
                                 // String element: recurse by calling self pattern
                                 // For simplicity, just return NaN for non-trivial cases
                                 Num.create 0x7FF8000000000000L
                             else Num.create 0x7FF8000000000000L
-                        elif elem = 2L then 1  // [null] → 0
+                        elif elem = 2L then Val 1  // [null] → 0
                         elif elem = 3L then Num.create 0x7FF8000000000000L  // [undefined] → NaN
                         else Num.create 0x7FF8000000000000L
                     else Num.create 0x7FF8000000000000L  // multi-element → NaN
                 else Num.create 0x7FF8000000000000L  // object/function → NaN
-            elif tag = 4 then 1  // false → 0
+            elif tag = 4 then Val 1  // false → 0
             elif tag = 5 then mkSmi 1  // true → 1
-            elif value = 2 then 1  // null → 0
+            elif int32 value = 2 then Val 1  // null → 0
             else Num.create 0x7FF8000000000000L  // undefined → NaN
         @>
 
@@ -4750,7 +4751,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let regexTraceProbeCountAddr = regexCompileTraceProbeCountAddr
         let regexTraceMaxBytecodeLenAddr = regexCompileTraceMaxBytecodeLenAddr
         let regexTraceFailedCountAddr = regexCompileTraceFailedCountAddr
-        define "regex_compile" <@ fun (patternOff: int32) (flagsOff: int32) ->
+        define "regex_compile" <@ fun (patternOff: Val) (flagsOff: Val) ->
             let patStr = Str.open_ patternOff
             let patLen = Str.length patStr
             let flagStr = Str.open_ flagsOff
@@ -5844,7 +5845,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store8i (regexpAddr + 3L) (groupCount >>> 8) |> ignore      // numGroups hi
             store32i (regexpAddr + 4L) 0 |> ignore     // lastIndex = 0
             store32i (regexpAddr + 8L) (int32 bcLen) |> ignore   // bytecodeLen
-            store32i (regexpAddr + 12L) (toOffset patStr) |> ignore  // sourceOffset (as compressed ptr)
+            store32i (regexpAddr + 12L) (int32 (toOffset patStr)) |> ignore  // sourceOffset (as compressed ptr)
             // The expando slot after the bytecode: the RegExp's own properties
             // (internal_prop_set), 0 until the first one is written.
             let expandoSlot = (bpos + 7L) &&& ~~~7L
@@ -5877,7 +5878,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Shared regex VM: runs bytecode, returns 1L on match, 0L on no-match.
         // On match, capsBase[0] = group 0 start, capsBase[4] = group 0 end, etc.
-        define "regexVmRun" <@ fun (bcBase: int64) (bcLen: int64) (strOff: int32) (flags: int64) (startSp: int64) (numSlots: int64) (capsBase: int64) (stackBase: int64) ->
+        define "regexVmRun" <@ fun (bcBase: int64) (bcLen: int64) (strOff: Val) (flags: int64) (startSp: int64) (numSlots: int64) (capsBase: int64) (stackBase: int64) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
             let entrySize = 8L + numSlots * 4L
@@ -5934,7 +5935,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i (entry + 4L) (int32 sp) |> ignore
                             let mutable j = 0L
                             while j < numSlots do
-                                store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
+                                store32i (entry + 8L + j * 4L) (int32 (load32i (capsBase + j * 4L))) |> ignore
                                 j <- j + 1L
                             stackTop <- stackTop + 1L
                         pc <- pc + 3L
@@ -5957,7 +5958,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if assertIsNeg = 0L then
                                 let mutable ri = 0L
                                 while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (stackBase + assertEntry * entrySize + 8L + ri * 4L)) |> ignore
+                                    store32i (capsBase + ri * 4L) (int32 (load32i (stackBase + assertEntry * entrySize + 8L + ri * 4L))) |> ignore
                                     ri <- ri + 1L
                                 sp <- assertSavedSp
                                 stackTop <- assertEntry
@@ -5965,7 +5966,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             else
                                 let mutable ri = 0L
                                 while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (stackBase + assertEntry * entrySize + 8L + ri * 4L)) |> ignore
+                                    store32i (capsBase + ri * 4L) (int32 (load32i (stackBase + assertEntry * entrySize + 8L + ri * 4L))) |> ignore
                                     ri <- ri + 1L
                                 sp <- assertSavedSp
                                 stackTop <- assertEntry
@@ -5975,7 +5976,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     pc <- int64 (load32i entry2); sp <- int64 (load32i (entry2 + 4L))
                                     let mutable ri2 = 0L
                                     while ri2 < numSlots do
-                                        store32i (capsBase + ri2 * 4L) (load32i (entry2 + 8L + ri2 * 4L)) |> ignore
+                                        store32i (capsBase + ri2 * 4L) (int32 (load32i (entry2 + 8L + ri2 * 4L))) |> ignore
                                         ri2 <- ri2 + 1L
                                 else running <- 0L
                         else
@@ -6012,7 +6013,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i (entry + 4L) (int32 sp) |> ignore
                             let mutable j = 0L
                             while j < numSlots do
-                                store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
+                                store32i (entry + 8L + j * 4L) (int32 (load32i (capsBase + j * 4L))) |> ignore
                                 j <- j + 1L
                             stackTop <- stackTop + 1L
                         pc <- t1
@@ -6175,7 +6176,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         sp <- int64 (load32i (entry + 4L))
                         let mutable ri = 0L
                         while ri < numSlots do
-                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                            store32i (capsBase + ri * 4L) (int32 (load32i (entry + 8L + ri * 4L))) |> ignore
                             ri <- ri + 1L
                     else
                         running <- 0L
@@ -6188,21 +6189,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Returns match array or null (2L).
         // Capture positions (-1 = unset) are read from the scratch area through its layout
         // (RegexCapture): integers, never roots.
-        define "regex_exec_from" <@ fun (reOff: int32) (strOff: int32) (fromPos: int32) ->
+        define "regex_exec_from" <@ fun (reOff: Val) (strOff: Val) (fromPos: int32) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L) &&& 127L
             if flags &&& 128L <> 0L then
-                2
+                Val 2
             else
                 let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
-                let bcLen = int64 (load32i (re + 8L))
+                let bcLen = int64 (load32int (re + 8L))
                 let bcBase = re + 16L
                 let numSlots = (numGroups + 1L) * 2L
                 let entrySize = 8L + numSlots * 4L
 
-                let mutable resultVal = 2  // null
+                let mutable resultVal = Val 2  // null
                 let mutable tryPos = int64 (fromPos >>> 3)  // untag SMI
                 let mutable searching = 1L
                 let maxDepth = regexMaxDepth
@@ -6233,28 +6234,28 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if gs >= 0L && ge >= 0L && ge >= gs then
                                 Arr.set resultArr gi (Str.sub s gs (ge - gs))
                             else
-                                Arr.set resultArr gi 3  // undefined
+                                Arr.set resultArr gi (Val 3)  // undefined
                             gi <- gi + 1L
                         if flags &&& 1L <> 0L then
-                            let endPos = load32i (capsBase + 4L)
+                            let endPos = load32int (capsBase + 4L)
                             store32i (re + 4L) endPos |> ignore
                         resultVal <- toOffset resultArr
                         searching <- 0L
                     else
                         tryPos <- tryPos + 1L
 
-                if neededScratch > scratchSize then 2 else resultVal
+                if neededScratch > scratchSize then Val 2 else resultVal
         @>
 
         // __regex_test: RegExp offset -> string offset -> tagged bool (5=true, 4=false)
-        define "regex_test" <@ fun (reOff: int32) (strOff: int32) ->
+        define "regex_test" <@ fun (reOff: Val) (strOff: Val) ->
             let sLen = Str.length (Str.open_ strOff)
             let re = toAbsolute reOff
             let flags = load8i (re + 1L) &&& 127L
             if flags &&& 128L <> 0L then
                 4
             else
-                let bcLen = int64 (load32i (re + 8L))
+                let bcLen = int64 (load32int (re + 8L))
                 let bcBase = re + 16L
                 let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
                 let numSlots = (numGroups + 1L) * 2L
@@ -6286,7 +6287,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if matched = 1L then
                         found <- 1L
                         if flags &&& 1L <> 0L then
-                            let endPos = load32i (capsBase + 4L)
+                            let endPos = load32int (capsBase + 4L)
                             store32i (re + 4L) endPos |> ignore
                     if found = 0L then tryPos <- tryPos + 1L
 
@@ -6296,11 +6297,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // __str_search_re: string offset -> RegExp offset -> Smi index of match or Smi(-1)
-        define "str_search_re" <@ fun (strOff: int32) (reOff: int32) ->
+        define "str_search_re" <@ fun (strOff: Val) (reOff: Val) ->
             let sLen = Str.length (Str.open_ strOff)
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
@@ -6333,12 +6334,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // __str_match_re: string offset -> RegExp offset -> result array or null
         // Non-global: returns first match array (like exec). Global: returns array of all match strings.
-        define "str_match_re" <@ fun (strOff: int32) (reOff: int32) ->
+        define "str_match_re" <@ fun (strOff: Val) (reOff: Val) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
@@ -6350,7 +6351,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             if isGlobal = 0L then
-                let mutable resultVal = 2  // null
+                let mutable resultVal = Val 2  // null
                 let mutable tryPos = 0L
                 let mutable searching = 1L
                 while searching = 1L && tryPos <= sLen && neededScratch <= scratchSize do
@@ -6373,7 +6374,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let ge = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.End) |> deref)
                             if gs >= 0L && ge >= 0L && ge >= gs then
                                 Arr.set resultArr gi (Str.sub s gs (ge - gs))
-                            else Arr.set resultArr gi 3
+                            else Arr.set resultArr gi (Val 3)
                             gi <- gi + 1L
                         resultVal <- toOffset resultArr
                         searching <- 0L
@@ -6409,7 +6410,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         else tryPos <- me + 1L
                     else tryPos <- tryPos + 1L
 
-                if matchCount = 0L then 2  // null
+                if matchCount = 0L then Val 2  // null
                 else
                     let resultArr = Arr.create matchCount
                     allocPtrSet (resultArr + ((8L + matchCount * 4L + 7L) &&& (~~~7L))) |> ignore
@@ -6424,12 +6425,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // __regex_match_all: string offset -> RegExp offset -> array of match arrays.
         // Each match array contains group 0 followed by capture groups.
-        define "regex_match_all" <@ fun (strOff: int32) (reOff: int32) ->
+        define "regex_match_all" <@ fun (strOff: Val) (reOff: Val) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
@@ -6458,7 +6459,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let dst = capsStoreBase + matchCount * numSlots * 4L
                     let mutable si = 0L
                     while si < numSlots do
-                        store32i (dst + si * 4L) (load32i (capsBase + si * 4L)) |> ignore
+                        store32i (dst + si * 4L) (int32 (load32i (capsBase + si * 4L))) |> ignore
                         si <- si + 1L
                     let ms = int64 (load32i capsBase)
                     let me = int64 ((ptr<RegexCapture> capsBase .*-> fun c -> c.End) |> deref)
@@ -6485,7 +6486,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if gs >= 0L && ge >= 0L && ge >= gs then
                         Arr.set matchArr gi (Str.sub s gs (ge - gs))
                     else
-                        Arr.set matchArr gi 3
+                        Arr.set matchArr gi (Val 3)
                     gi <- gi + 1L
                 Arr.set resultArr mi (toOffset matchArr)
                 mi <- mi + 1L
@@ -6493,12 +6494,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // __str_replace_re: string offset -> RegExp offset -> replacement string offset -> result string offset
-        define "str_replace_re" <@ fun (strOff: int32) (reOff: int32) (replOff: int32) ->
+        define "str_replace_re" <@ fun (strOff: Val) (reOff: Val) (replOff: Val) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
 
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
@@ -6581,12 +6582,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // __regex_find_all_pos: string offset -> RegExp offset -> flat Smi array [start0,end0,start1,end1,...]
         // Returns an array of match positions for use by Prelude replace-with-function.
-        define "regex_find_all_pos" <@ fun (strOff: int32) (reOff: int32) ->
+        define "regex_find_all_pos" <@ fun (strOff: Val) (reOff: Val) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
 
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
@@ -6636,8 +6637,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             while mi < matchCount do
                 let ms = int64 ((ptr<RegexCapture> (posBase + mi * 8L) .*-> fun c -> c.Start) |> deref)
                 let me = int64 ((ptr<RegexCapture> (posBase + mi * 8L) .*-> fun c -> c.End) |> deref)
-                Arr.set resultArr (mi * 2L) (int32 (ms * 2L + 1L))  // Smi encoding
-                Arr.set resultArr (mi * 2L + 1L) (int32 (me * 2L + 1L))  // Smi encoding
+                Arr.set resultArr (mi * 2L) (Val (int32 (ms * 2L + 1L)))  // Smi encoding
+                Arr.set resultArr (mi * 2L + 1L) (Val (int32 (me * 2L + 1L)))  // Smi encoding
                 mi <- mi + 1L
             toOffset resultArr
         @>
@@ -6696,12 +6697,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.abs: clear sign bit for HeapNumber, negate-if-negative for Smi
         define "math_abs" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 // Smi: decode, abs, re-encode
                 let n = decodeSmi x
                 if n < 0 then mkSmi (0 - n) else x
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
@@ -6718,9 +6719,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Smi → identity (already integer)
         // HeapNumber → IEEE 754 bit manipulation
         define "math_floor" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then x  // Smi is already integer
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
@@ -6762,9 +6763,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.ceil: round towards positive infinity
         define "math_ceil" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then x  // Smi is already integer
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
@@ -6798,9 +6799,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.round: round to nearest integer (ties to +Infinity)
         define "math_round" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then x  // Smi is already integer
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
@@ -6847,11 +6848,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.sqrt: square root via SSE sqrtsd
         define "math_sqrt" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.sqrt (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.sqrt (Num.bits absX))
@@ -6861,11 +6862,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.sin
         define "math_sin" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.sin (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.sin (Num.bits absX))
@@ -6875,11 +6876,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.cos
         define "math_cos" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.cos (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.cos (Num.bits absX))
@@ -6889,11 +6890,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.tan
         define "math_tan" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.tan (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.tan (Num.bits absX))
@@ -6903,11 +6904,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.log (natural)
         define "math_log" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.log (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.log (Num.bits absX))
@@ -6917,11 +6918,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.log2
         define "math_log2" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.log2 (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.log2 (Num.bits absX))
@@ -6931,11 +6932,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.log10
         define "math_log10" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.log10 (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.log10 (Num.bits absX))
@@ -6945,11 +6946,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.exp
         define "math_exp" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.exp (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.exp (Num.bits absX))
@@ -6959,11 +6960,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.cbrt
         define "math_cbrt" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.cbrt (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.cbrt (Num.bits absX))
@@ -6973,17 +6974,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.pow (binary)
         define "math_pow" <@ fun (x: Val) (y: Val) ->
-            let xTag = x &&& 7
-            let yTag = y &&& 7
+            let xTag = int32 x &&& 7
+            let yTag = int32 y &&& 7
             let xBits =
                 if xTag = 1 then FloatI.fromInt (decodeSmi x)
-                elif xTag = 0 && x <> 0 then
+                elif xTag = 0 && int32 x <> 0 then
                     let absX = toAbsolute x
                     if load8i absX = 0L then Num.bits absX else 0L
                 else 0L
             let yBits =
                 if yTag = 1 then FloatI.fromInt (decodeSmi y)
-                elif yTag = 0 && y <> 0 then
+                elif yTag = 0 && int32 y <> 0 then
                     let absY = toAbsolute y
                     if load8i absY = 0L then Num.bits absY else 0L
                 else 0L
@@ -6992,17 +6993,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.atan2 (binary)
         define "math_atan2" <@ fun (y: Val) (x: Val) ->
-            let yTag = y &&& 7
-            let xTag = x &&& 7
+            let yTag = int32 y &&& 7
+            let xTag = int32 x &&& 7
             let yBits =
                 if yTag = 1 then FloatI.fromInt (decodeSmi y)
-                elif yTag = 0 && y <> 0 then
+                elif yTag = 0 && int32 y <> 0 then
                     let absY = toAbsolute y
                     if load8i absY = 0L then Num.bits absY else 0L
                 else 0L
             let xBits =
                 if xTag = 1 then FloatI.fromInt (decodeSmi x)
-                elif xTag = 0 && x <> 0 then
+                elif xTag = 0 && int32 x <> 0 then
                     let absX = toAbsolute x
                     if load8i absX = 0L then Num.bits absX else 0L
                 else 0L
@@ -7011,17 +7012,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.hypot (binary)
         define "math_hypot" <@ fun (a: Val) (b: Val) ->
-            let aTag = a &&& 7
-            let bTag = b &&& 7
+            let aTag = int32 a &&& 7
+            let bTag = int32 b &&& 7
             let aBits =
                 if aTag = 1 then FloatI.fromInt (decodeSmi a)
-                elif aTag = 0 && a <> 0 then
+                elif aTag = 0 && int32 a <> 0 then
                     let absA = toAbsolute a
                     if load8i absA = 0L then Num.bits absA else 0L
                 else 0L
             let bBits =
                 if bTag = 1 then FloatI.fromInt (decodeSmi b)
-                elif bTag = 0 && b <> 0 then
+                elif bTag = 0 && int32 b <> 0 then
                     let absB = toAbsolute b
                     if load8i absB = 0L then Num.bits absB else 0L
                 else 0L
@@ -7030,11 +7031,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.asin (unary)
         define "math_asin" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.asin (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.asin (Num.bits absX))
@@ -7044,11 +7045,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.acos (unary)
         define "math_acos" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.acos (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.acos (Num.bits absX))
@@ -7058,11 +7059,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.atan (unary)
         define "math_atan" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.atan (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.atan (Num.bits absX))
@@ -7072,11 +7073,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.sinh (unary)
         define "math_sinh" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.sinh (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.sinh (Num.bits absX))
@@ -7086,11 +7087,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.cosh (unary)
         define "math_cosh" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.cosh (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.cosh (Num.bits absX))
@@ -7100,11 +7101,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.tanh (unary)
         define "math_tanh" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.tanh (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.tanh (Num.bits absX))
@@ -7114,11 +7115,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.log1p (unary)
         define "math_log1p" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.log1p (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.log1p (Num.bits absX))
@@ -7128,11 +7129,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.expm1 (unary)
         define "math_expm1" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.expm1 (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.expm1 (Num.bits absX))
@@ -7142,11 +7143,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.asinh (unary)
         define "math_asinh" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.asinh (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.asinh (Num.bits absX))
@@ -7156,11 +7157,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.acosh (unary)
         define "math_acosh" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.acosh (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.acosh (Num.bits absX))
@@ -7170,11 +7171,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.atanh (unary)
         define "math_atanh" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             if tag = 1 then
                 let n = decodeSmi x
                 Num.create (FloatI.atanh (FloatI.fromInt n))
-            elif tag = 0 && x <> 0 then
+            elif tag = 0 && int32 x <> 0 then
                 let absX = toAbsolute x
                 if load8i absX = 0L then
                     Num.create (FloatI.atanh (Num.bits absX))
@@ -7184,10 +7185,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.clz32 — count leading zeros of 32-bit integer
         define "math_clz32" <@ fun (x: Val) ->
-            let tag = x &&& 7
+            let tag = int32 x &&& 7
             let n =
                 if tag = 1 then decodeSmi x
-                elif tag = 0 && x <> 0 then
+                elif tag = 0 && int32 x <> 0 then
                     let absX = toAbsolute x
                     if load8i absX = 0L then int32 (FloatI.toInt (Num.bits absX)) else 0
                 else 0
@@ -7207,17 +7208,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.imul — 32-bit integer multiply
         define "math_imul" <@ fun (a: Val) (b: Val) ->
-            let aTag = a &&& 7
-            let bTag = b &&& 7
+            let aTag = int32 a &&& 7
+            let bTag = int32 b &&& 7
             let aVal =
                 if aTag = 1 then decodeSmi a
-                elif aTag = 0 && a <> 0 then
+                elif aTag = 0 && int32 a <> 0 then
                     let absA = toAbsolute a
                     if load8i absA = 0L then int32 (FloatI.toInt (Num.bits absA)) else 0
                 else 0
             let bVal =
                 if bTag = 1 then decodeSmi b
-                elif bTag = 0 && b <> 0 then
+                elif bTag = 0 && int32 b <> 0 then
                     let absB = toAbsolute b
                     if load8i absB = 0L then int32 (FloatI.toInt (Num.bits absB)) else 0
                 else 0
@@ -7247,7 +7248,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Object.prototype.toString: return "[object Type]" string literal
         define "method_obj_toString" <@ fun (obj: Val) ->
             let normalizeHeapBitsLocal (bits: Val) =
-                if (bits &&& 7) <> 0 || bits = 0 then
+                if (int32 bits &&& 7) <> 0 || int32 bits = 0 then
                     bits
                 else
                     let mutable abs = toAbsolute bits
@@ -7256,9 +7257,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let fwd = load32i (abs + 4L)
                         abs <- toAbsolute fwd
                         heapTag <- load8i abs
-                    int32 (heapRef abs)
+                    Val (int32 (heapRef abs))
             let heapTagOf (bits: Val) =
-                if (bits &&& 7) <> 0 || bits = 0 then
+                if (int32 bits &&& 7) <> 0 || int32 bits = 0 then
                     -1L
                 else
                     let mutable abs = toAbsolute bits
@@ -7273,9 +7274,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let propsRef = int64 (JsObject.propsRef objHdr)
                 if propsRef <> 0L && (propsRef &&& 7L) = 0L then
                     let slot = JsObject.slotPtr objHdr idx
-                    (slot .*-> fun s -> s.Value) |> deref
+                    Val ((slot .*-> fun s -> s.Value) |> deref)
                 else
-                    3
+                    Val 3
             let objSlot (abs: int64) (idx: int64) =
                 normalizeHeapBitsLocal (objSlotRaw abs idx)
             let hiddenShapeSlotIndex (shapeId: int64) (targetSlotId: int64) =
@@ -7294,39 +7295,39 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let objHdr = JsObject.header abs
                 let hiddenRefSlot = JsObject.hiddenStorageSlot objHdr
                 let hiddenRef0 = (hiddenRefSlot .*-> fun slot -> slot.Value) |> deref
-                let hiddenRef = normalizeHeapBitsLocal hiddenRef0
-                if hiddenRef <> hiddenRef0 then
-                    (hiddenRefSlot .*-> fun slot -> slot.Value) *<- hiddenRef
-                if slotId <= 0L || hiddenRef = 0 || (hiddenRef &&& 7) <> 0 then
-                    3
+                let hiddenRef = normalizeHeapBitsLocal (Val hiddenRef0)
+                if int32 hiddenRef <> hiddenRef0 then
+                    (hiddenRefSlot .*-> fun slot -> slot.Value) *<- int32 hiddenRef
+                if slotId <= 0L || int32 hiddenRef = 0 || (int32 hiddenRef &&& 7) <> 0 then
+                    Val 3
                 else
                     let hiddenAbs = toAbsolute hiddenRef
                     let storageHdr = JsObject.header hiddenAbs
                     let storageTag = int64 (JsObject.packed storageHdr &&& 0xFF)
                     if storageTag <> 2L then
-                        3
+                        Val 3
                     else
                         let denseIndex = hiddenShapeSlotIndex (int64 (JsObject.shapeId storageHdr)) slotId
                         if denseIndex < 0L || denseIndex >= JsObject.publicSlotCapacity storageHdr then
-                            3
+                            Val 3
                         else
                             let valueSlot = JsObject.slotPtr storageHdr denseIndex
                             let value0 = (valueSlot .*-> fun slot -> slot.Value) |> deref
-                            let value = normalizeHeapBitsLocal value0
-                            if value <> value0 then
-                                (valueSlot .*-> fun slot -> slot.Value) *<- value
+                            let value = normalizeHeapBitsLocal (Val value0)
+                            if int32 value <> value0 then
+                                (valueSlot .*-> fun slot -> slot.Value) *<- int32 value
                             value
             let typedArrayTag (abs: int64) =
                 let elemBytesBits = hiddenSlotValue abs typedArrayBytesPerElementHiddenSlot
-                if (elemBytesBits &&& 7) <> 1 then
-                    0
+                if (int32 elemBytesBits &&& 7) <> 1 then
+                    Val 0
                 else
-                    let elemBytes = elemBytesBits >>> 3
+                    let elemBytes = int32 elemBytesBits >>> 3
                     if elemBytes <> 1 && elemBytes <> 2 && elemBytes <> 4 && elemBytes <> 8 then
-                        0
+                        Val 0
                     else
                         let tagBits = hiddenSlotValue abs typedArrayToStringTagHiddenSlot
-                        if heapTagOf tagBits = 1L then tagBits else 0
+                        if heapTagOf tagBits = 1L then tagBits else Val 0
             let arrayBufferTag (abs: int64) =
                 let dataBits = hiddenSlotValue abs arrayBufferDataHiddenSlot
                 if heapTagOf dataBits = 4L then
@@ -7335,36 +7336,36 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let hostChainBits = hiddenSlotValue abs arrayBufferHostChainHiddenSlot
                     let hostOffsetBits = hiddenSlotValue abs arrayBufferHostOffsetHiddenSlot
                     let hostLengthBits = hiddenSlotValue abs arrayBufferHostLengthHiddenSlot
-                    if (hostChainBits &&& 7) = 1 && (hostChainBits >>> 3) > 0
-                       && (hostOffsetBits &&& 7) = 1
-                       && (hostLengthBits &&& 7) = 1 then
+                    if (int32 hostChainBits &&& 7) = 1 && (int32 hostChainBits >>> 3) > 0
+                       && (int32 hostOffsetBits &&& 7) = 1
+                       && (int32 hostLengthBits &&& 7) = 1 then
                         Str.literal "[object ArrayBuffer]"
                     else
-                        0
+                        Val 0
             let objectTag (abs: int64) =
                 let typedTag = typedArrayTag abs
-                if typedTag <> 0 then
+                if int32 typedTag <> 0 then
                     typedTag
                 else
                     let arrayBufferTagBits = arrayBufferTag abs
-                    if arrayBufferTagBits <> 0 then
+                    if int32 arrayBufferTagBits <> 0 then
                         arrayBufferTagBits
                     else
                         let viewBufferBits = objSlot abs 1L
                         let viewByteLengthBits = objSlotRaw abs 3L
                         let viewTagBits = objSlot abs 4L
-                        if heapTagOf viewBufferBits = 2L && (viewByteLengthBits &&& 7) = 1 && heapTagOf viewTagBits = 1L then
+                        if heapTagOf viewBufferBits = 2L && (int32 viewByteLengthBits &&& 7) = 1 && heapTagOf viewTagBits = 1L then
                             viewTagBits
                         else
                             Str.literal "[object Object]"
-            let tag = obj &&& 7
+            let tag = int32 obj &&& 7
             if tag = 1 then Str.literal "[object Number]"
             elif tag = 2 then Str.literal "[object Null]"
             elif tag = 3 then Str.literal "[object Undefined]"
             elif tag = 4 then Str.literal "[object Boolean]"
             elif tag = 5 then Str.literal "[object Boolean]"
             elif tag = 6 then Str.literal "[object Symbol]"
-            elif tag = 0 && obj <> 0 then
+            elif tag = 0 && int32 obj <> 0 then
                 let mutable abs = toAbsolute obj
                 let mutable heapTag = load8i abs
                 while heapTag = 7L do
@@ -7397,8 +7398,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Create a well-known symbol immediate: (id << 3) | 6
         define "symbol_wellknown" <@ fun (id: Val) ->
-            let rawId = id >>> 3  // decode Smi
-            (rawId <<< 3) ||| 6
+            let rawId = int32 id >>> 3  // decode Smi
+            (int32 rawId <<< 3) ||| 6
         @>
 
         define "symbol_publish_context" <@ fun (ctor: Val) (proto: Val) (iterator: Val) (toPrimitive: Val) (toStringTag: Val) (hasInstance: Val) ->
@@ -7439,17 +7440,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Convert a symbol to an internal property key string
         // Well-known symbols (tag 6) map to "@@N" where N is the symbol ID
         define "symbol_to_key" <@ fun (sym: Val) ->
-            let tag = sym &&& 7
+            let tag = int32 sym &&& 7
             if tag = 6 then
                 // Well-known symbol immediate: id = sym >>> 3
-                let id = sym >>> 3
+                let id = int32 sym >>> 3
                 // Build "@@N" string: '@', '@', then digit(s)
                 if id = 1 then Str.literal "@@1"
                 elif id = 2 then Str.literal "@@2"
                 elif id = 3 then Str.literal "@@3"
                 elif id = 4 then Str.literal "@@4"
                 else Str.literal "@@0"
-            elif tag = 0 && sym <> 0 then
+            elif tag = 0 && int32 sym <> 0 then
                 // Heap-allocated symbol: "@@s<id>", the id assigned by symbol_alloc (last
                 // slot of the symbol's property array). Anything else that is not a symbol
                 // (a string key) is passed through unchanged.
@@ -7522,7 +7523,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let typedArrayBytesPerElementHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
             let typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
             let normalizeHeapBitsLocal (bits: Val) =
-                if (bits &&& 7) <> 0 || bits = 0 then
+                if (int32 bits &&& 7) <> 0 || int32 bits = 0 then
                     bits
                 else
                     let mutable abs = toAbsolute bits
@@ -7531,9 +7532,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let fwd = load32i (abs + 4L)
                         abs <- toAbsolute fwd
                         heapTag <- load8i abs
-                    int32 (heapRef abs)
+                    Val (int32 (heapRef abs))
             let heapTagOf (bits: Val) =
-                if (bits &&& 7) <> 0 || bits = 0 then
+                if (int32 bits &&& 7) <> 0 || int32 bits = 0 then
                     -1L
                 else
                     let mutable abs = toAbsolute bits
@@ -7548,9 +7549,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let propsRef = int64 (JsObject.propsRef objHdr)
                 if propsRef <> 0L && (propsRef &&& 7L) = 0L then
                     let slot = JsObject.slotPtr objHdr idx
-                    (slot .*-> fun s -> s.Value) |> deref
+                    Val ((slot .*-> fun s -> s.Value) |> deref)
                 else
-                    3
+                    Val 3
             let objSlot (abs: int64) (idx: int64) =
                 normalizeHeapBitsLocal (objSlotRaw abs idx)
             let hiddenShapeSlotIndex (shapeId: int64) (targetSlotId: int64) =
@@ -7569,39 +7570,39 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let objHdr = JsObject.header abs
                 let hiddenRefSlot = JsObject.hiddenStorageSlot objHdr
                 let hiddenRef0 = (hiddenRefSlot .*-> fun slot -> slot.Value) |> deref
-                let hiddenRef = normalizeHeapBitsLocal hiddenRef0
-                if hiddenRef <> hiddenRef0 then
-                    (hiddenRefSlot .*-> fun slot -> slot.Value) *<- hiddenRef
-                if slotId <= 0L || hiddenRef = 0 || (hiddenRef &&& 7) <> 0 then
-                    3
+                let hiddenRef = normalizeHeapBitsLocal (Val hiddenRef0)
+                if int32 hiddenRef <> hiddenRef0 then
+                    (hiddenRefSlot .*-> fun slot -> slot.Value) *<- int32 hiddenRef
+                if slotId <= 0L || int32 hiddenRef = 0 || (int32 hiddenRef &&& 7) <> 0 then
+                    Val 3
                 else
                     let hiddenAbs = toAbsolute hiddenRef
                     let storageHdr = JsObject.header hiddenAbs
                     let storageTag = int64 (JsObject.packed storageHdr &&& 0xFF)
                     if storageTag <> 2L then
-                        3
+                        Val 3
                     else
                         let denseIndex = hiddenShapeSlotIndex (int64 (JsObject.shapeId storageHdr)) slotId
                         if denseIndex < 0L || denseIndex >= JsObject.publicSlotCapacity storageHdr then
-                            3
+                            Val 3
                         else
                             let valueSlot = JsObject.slotPtr storageHdr denseIndex
                             let value0 = (valueSlot .*-> fun slot -> slot.Value) |> deref
-                            let value = normalizeHeapBitsLocal value0
-                            if value <> value0 then
-                                (valueSlot .*-> fun slot -> slot.Value) *<- value
+                            let value = normalizeHeapBitsLocal (Val value0)
+                            if int32 value <> value0 then
+                                (valueSlot .*-> fun slot -> slot.Value) *<- int32 value
                             value
             let typedArrayTag (abs: int64) =
                 let elemBytesBits = hiddenSlotValue abs typedArrayBytesPerElementHiddenSlot
-                if (elemBytesBits &&& 7) <> 1 then
-                    0
+                if (int32 elemBytesBits &&& 7) <> 1 then
+                    Val 0
                 else
-                    let elemBytes = elemBytesBits >>> 3
+                    let elemBytes = int32 elemBytesBits >>> 3
                     if elemBytes <> 1 && elemBytes <> 2 && elemBytes <> 4 && elemBytes <> 8 then
-                        0
+                        Val 0
                     else
                         let tagBits = hiddenSlotValue abs typedArrayToStringTagHiddenSlot
-                        if heapTagOf tagBits = 1L then tagBits else 0
+                        if heapTagOf tagBits = 1L then tagBits else Val 0
             let arrayBufferTag (abs: int64) =
                 let dataBits = hiddenSlotValue abs arrayBufferDataHiddenSlot
                 if heapTagOf dataBits = 4L then
@@ -7610,43 +7611,43 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let hostChainBits = hiddenSlotValue abs arrayBufferHostChainHiddenSlot
                     let hostOffsetBits = hiddenSlotValue abs arrayBufferHostOffsetHiddenSlot
                     let hostLengthBits = hiddenSlotValue abs arrayBufferHostLengthHiddenSlot
-                    if (hostChainBits &&& 7) = 1 && (hostChainBits >>> 3) > 0
-                       && (hostOffsetBits &&& 7) = 1
-                       && (hostLengthBits &&& 7) = 1 then
+                    if (int32 hostChainBits &&& 7) = 1 && (int32 hostChainBits >>> 3) > 0
+                       && (int32 hostOffsetBits &&& 7) = 1
+                       && (int32 hostLengthBits &&& 7) = 1 then
                         Str.literal "[object ArrayBuffer]"
                     else
-                        0
+                        Val 0
             let dataViewTag (abs: int64) =
                 let bufferBits = objSlot abs 1L
                 let byteLengthBits = objSlotRaw abs 3L
                 let tagBits = objSlot abs 4L
-                if heapTagOf bufferBits = 2L && (byteLengthBits &&& 7) = 1 && heapTagOf tagBits = 1L then
+                if heapTagOf bufferBits = 2L && (int32 byteLengthBits &&& 7) = 1 && heapTagOf tagBits = 1L then
                     tagBits
                 else
-                    0
-            let tag = value &&& 7
+                    Val 0
+            let tag = int32 value &&& 7
             if tag = 1 then Str.literal "[object Number]"      // Smi
             elif tag = 2 then Str.literal "[object Null]"       // null
             elif tag = 3 then Str.literal "[object Undefined]"  // undefined
             elif tag = 4 then Str.literal "[object Boolean]"    // false
             elif tag = 5 then Str.literal "[object Boolean]"    // true
             elif tag = 6 then Str.literal "[object Symbol]"     // Symbol immediate
-            elif tag = 0 && value <> 0 then
+            elif tag = 0 && int32 value <> 0 then
                 let heapTag = load8i (toAbsolute value)
                 if heapTag = 0L then Str.literal "[object Number]"    // HeapNumber
                 elif heapTag = 1L then Str.literal "[object String]"  // String
                 elif heapTag = 2L then
                     let abs = toAbsolute value
                     let typedTag = typedArrayTag abs
-                    if typedTag <> 0 then
+                    if int32 typedTag <> 0 then
                         typedTag
                     else
                         let bufferTag = arrayBufferTag abs
-                        if bufferTag <> 0 then
+                        if int32 bufferTag <> 0 then
                             bufferTag
                         else
                             let viewTag = dataViewTag abs
-                            if viewTag <> 0 then viewTag else Str.literal "[object Object]"
+                            if int32 viewTag <> 0 then viewTag else Str.literal "[object Object]"
                 elif heapTag = 3L then Str.literal "[object Function]" // Function
                 elif heapTag = 4L then Str.literal "[object Array]"   // Array
                 elif heapTag = 6L then Str.literal "[object RegExp]"  // RegExp
@@ -7665,8 +7666,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let bufBase = load64i (ctx + 176L)    // ConsoleOutputBase
             let mutable pos = load64i (ctx + 184L)  // ConsoleOutputPos
             let bufSize = 65536L
-            let tag = str &&& 7
-            if tag = 0 && str <> 0 then
+            let tag = int32 str &&& 7
+            if tag = 0 && int32 str <> 0 then
                 let s = Str.open_ str
                 let len = Str.length s
                 let mutable i = 0L
@@ -7689,7 +7690,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let bufBase = load64i (ctx + 176L)
             let mutable pos = load64i (ctx + 184L)
             let bufSize = 65536L
-            let tag = value &&& 7
+            let tag = int32 value &&& 7
             if tag = 1 then
                 // Smi: write decimal number
                 let raw = int64 (decodeSmi value)
@@ -7748,7 +7749,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     store8i (bufBase + pos) c |> ignore
                     pos <- pos + 1L
                     j <- j + 1L
-            elif tag = 0 && value <> 0 then
+            elif tag = 0 && int32 value <> 0 then
                 // Heap object: check for string
                 let absV = toAbsolute value
                 let heapTag = load8i absV
@@ -7839,9 +7840,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store32i (propsAddr + zi) 0 |> ignore
                 zi <- zi + 4L
             // props[0] = [[Prototype]]
-            let protoTag = proto &&& 7
-            if protoTag = 0 && proto <> 0 then
-                store32i (propsAddr + 4L) proto |> ignore
+            let protoTag = int32 proto &&& 7
+            if protoTag = 0 && int32 proto <> 0 then
+                store32i (propsAddr + 4L) (int32 proto) |> ignore
             else
                 store32i (propsAddr + 4L) 2 |> ignore  // null
             allocPtrSet objEnd |> ignore
@@ -8024,7 +8025,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "closure_create_env" <@ fun (funcIdxSmi: Val) (companionSmi: Val) (nameVal: Val) (capsArr: Val) ->
             store64i (contextBase() + plainCtxValueOff) (int64 capsArr) |> ignore
-            let caps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
+            let caps = Arr.open_ (Val (int32 (load64i (contextBase() + plainCtxValueOff))))
             let capCount = Arr.length caps
             let slotCount = 3L + capCount
             let objAddr0 = allocPtr()
@@ -8043,10 +8044,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store32i (objAddr + 4L) (int32 funcIdxSmi) |> ignore
             store32i (objAddr + 8L) (int32 companionSmi) |> ignore
             store32i (objAddr + 12L) (int32 nameVal) |> ignore
-            let liveCaps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
+            let liveCaps = Arr.open_ (Val (int32 (load64i (contextBase() + plainCtxValueOff))))
             let mutable i = 0L
             while i < capCount do
-                store32i (objAddr + 16L + i * 4L) (load32i (liveCaps + 8L + i * 4L)) |> ignore
+                store32i (objAddr + 16L + i * 4L) (int32 (load32i (liveCaps + 8L + i * 4L))) |> ignore
                 i <- i + 1L
             allocPtrSet objEnd |> ignore
             toOffset objAddr
@@ -8076,11 +8077,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // debug_slot0_raw: read raw slot 0 of a heap object
         define "debug_slot0_raw" <@ fun (obj: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 load32i (toAbsolute obj + 8L)
             else
-                0
+                Val 0
         @>
 
         // symbol_alloc: allocate a Symbol object (heapTag=5, same shape system as objects)
@@ -8172,11 +8173,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 zi <- zi + 8L
             // Fill proxy slots
             store32i (objAddr + 8L) 2 |> ignore     // slot 0: __proto__ = null
-            store32i (objAddr + 12L) target |> ignore // slot 1: target
-            store32i (objAddr + 16L) handler |> ignore // slot 2: handler
-            store32i (objAddr + 20L) getTrap |> ignore // slot 3: handler.get trap
-            store32i (objAddr + 24L) setTrap |> ignore // slot 4: handler.set trap
-            store32i (objAddr + 28L) hasTrap |> ignore // slot 5: handler.has trap
+            store32i (objAddr + 12L) (int32 target) |> ignore // slot 1: target
+            store32i (objAddr + 16L) (int32 handler) |> ignore // slot 2: handler
+            store32i (objAddr + 20L) (int32 getTrap) |> ignore // slot 3: handler.get trap
+            store32i (objAddr + 24L) (int32 setTrap) |> ignore // slot 4: handler.set trap
+            store32i (objAddr + 28L) (int32 hasTrap) |> ignore // slot 5: handler.has trap
             // slot 6 (deleteTrap) set separately via proxy_set_delete_trap
             allocPtrSet objEnd |> ignore
             toOffset objAddr
@@ -8211,11 +8212,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store64i (objAddr + zi) 0L |> ignore
                 zi <- zi + 8L
             store32i (objAddr + 8L) 2 |> ignore
-            store32i (objAddr + 12L) target |> ignore
-            store32i (objAddr + 16L) handler |> ignore
-            store32i (objAddr + 20L) getTrap |> ignore
-            store32i (objAddr + 24L) setTrap |> ignore
-            store32i (objAddr + 28L) hasTrap |> ignore
+            store32i (objAddr + 12L) (int32 target) |> ignore
+            store32i (objAddr + 16L) (int32 handler) |> ignore
+            store32i (objAddr + 20L) (int32 getTrap) |> ignore
+            store32i (objAddr + 24L) (int32 setTrap) |> ignore
+            store32i (objAddr + 28L) (int32 hasTrap) |> ignore
             allocPtrSet objEnd |> ignore
             toOffset objAddr
         @>
@@ -8229,30 +8230,30 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let pciPropKeyOff = Js.Runtime.Context.ContextOffsets.ProxyPropKey
         let pciReceiverOff = Js.Runtime.Context.ContextOffsets.ProxyReceiver
         define "proxy_check_in" <@ fun (obj: Val) (propKey: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
                         // It's a Proxy — get hasTrap (slot 5)
-                        let hasTrap = int64 (load32i(absObj + 28L))
-                        if hasTrap <> 3 && (hasTrap &&& 7L) = 0L && hasTrap <> 0L then
+                        let hasTrap = load32i(absObj + 28L)
+                        if int32 hasTrap <> 3 && (int32 hasTrap &&& 7) = 0 && int32 hasTrap <> 0 then
                             // Set up trampoline context
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
-                            store64i(ctxP + pciGetterFnOff) hasTrap |> ignore
-                            store64i(ctxP + pciThisObjOff) handler |> ignore
-                            store64i(ctxP + pciTargetOff) target |> ignore
-                            store64i(ctxP + pciPropKeyOff) propKey |> ignore
-                            store64i(ctxP + pciReceiverOff) obj |> ignore
-                            0x7  // accessor sentinel
-                        else 3  // no hasTrap
-                    else 3  // not proxy shape
-                else 3  // not object
-            else 3  // not heap pointer
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
+                            store64i(ctxP + pciGetterFnOff) (int64 hasTrap) |> ignore
+                            store64i(ctxP + pciThisObjOff) (int64 handler) |> ignore
+                            store64i(ctxP + pciTargetOff) (int64 target) |> ignore
+                            store64i(ctxP + pciPropKeyOff) (int64 propKey) |> ignore
+                            store64i(ctxP + pciReceiverOff) (int64 obj) |> ignore
+                            Val 0x7  // accessor sentinel
+                        else Val 3  // no hasTrap
+                    else Val 3  // not proxy shape
+                else Val 3  // not object
+            else Val 3  // not heap pointer
         @>
 
         let pcgGetterFnOff = Js.Runtime.Context.ContextOffsets.AccessorGetterFn
@@ -8261,43 +8262,43 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let pcgPropKeyOff = Js.Runtime.Context.ContextOffsets.ProxyPropKey
         let pcgReceiverOff = Js.Runtime.Context.ContextOffsets.ProxyReceiver
         define "proxy_check_get" <@ fun (obj: Val) (propKey: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let getTrap = int64 (load32i(absObj + 20L))
-                        if getTrap <> 3 && (getTrap &&& 7L) = 0L && getTrap <> 0L then
+                        let getTrap = load32i(absObj + 20L)
+                        if int32 getTrap <> 3 && (int32 getTrap &&& 7) = 0 && int32 getTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
-                            store64i(ctxP + pcgGetterFnOff) getTrap |> ignore
-                            store64i(ctxP + pcgThisObjOff) handler |> ignore
-                            store64i(ctxP + pcgTargetOff) target |> ignore
-                            store64i(ctxP + pcgPropKeyOff) propKey |> ignore
-                            store64i(ctxP + pcgReceiverOff) obj |> ignore
-                            0x7
-                        else 3
-                    else 3
-                else 3
-            else 3
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
+                            store64i(ctxP + pcgGetterFnOff) (int64 getTrap) |> ignore
+                            store64i(ctxP + pcgThisObjOff) (int64 handler) |> ignore
+                            store64i(ctxP + pcgTargetOff) (int64 target) |> ignore
+                            store64i(ctxP + pcgPropKeyOff) (int64 propKey) |> ignore
+                            store64i(ctxP + pcgReceiverOff) (int64 obj) |> ignore
+                            Val 0x7
+                        else Val 3
+                    else Val 3
+                else Val 3
+            else Val 3
         @>
 
         define "proxy_prepare_get_call" <@ fun (obj: Val) (propKey: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let getTrap = int64 (load32i(absObj + 20L))
-                        if getTrap <> 3 && (getTrap &&& 7L) = 0L && getTrap <> 0L then
+                        let getTrap = load32i(absObj + 20L)
+                        if int32 getTrap <> 3 && (int32 getTrap &&& 7) = 0 && int32 getTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
                             let args0 = allocPtr()
                             let package0 = args0 + 24L
                             let end0 = package0 + 24L
@@ -8322,25 +8323,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i (package + 16L) (int32 (toOffset args)) |> ignore
                             allocPtrSet endAddr |> ignore
                             toOffset package
-                        else 3
-                    else 3
-                else 3
-            else 3
+                        else Val 3
+                    else Val 3
+                else Val 3
+            else Val 3
         @>
 
         define "proxy_prepare_set_call" <@ fun (obj: Val) (propKey: Val) (value: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let setTrap = int64 (load32i(absObj + 24L))
-                        if setTrap <> 3 && (setTrap &&& 7L) = 0L && setTrap <> 0L then
+                        let setTrap = load32i(absObj + 24L)
+                        if int32 setTrap <> 3 && (int32 setTrap &&& 7) = 0 && int32 setTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
                             let args0 = allocPtr()
                             let package0 = args0 + 24L
                             let end0 = package0 + 24L
@@ -8366,25 +8367,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i (package + 16L) (int32 (toOffset args)) |> ignore
                             allocPtrSet endAddr |> ignore
                             toOffset package
-                        else 3
-                    else 3
-                else 3
-            else 3
+                        else Val 3
+                    else Val 3
+                else Val 3
+            else Val 3
         @>
 
         define "proxy_prepare_has_call" <@ fun (obj: Val) (propKey: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let hasTrap = int64 (load32i(absObj + 28L))
-                        if hasTrap <> 3 && (hasTrap &&& 7L) = 0L && hasTrap <> 0L then
+                        let hasTrap = load32i(absObj + 28L)
+                        if int32 hasTrap <> 3 && (int32 hasTrap &&& 7) = 0 && int32 hasTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
                             let args0 = allocPtr()
                             let package0 = args0 + 16L
                             let end0 = package0 + 24L
@@ -8408,10 +8409,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i (package + 16L) (int32 (toOffset args)) |> ignore
                             allocPtrSet endAddr |> ignore
                             toOffset package
-                        else 3
-                    else 3
-                else 3
-            else 3
+                        else Val 3
+                    else Val 3
+                else Val 3
+            else Val 3
         @>
 
         let pcsSetterFnOff = Js.Runtime.Context.ContextOffsets.AccessorSetterFn
@@ -8421,37 +8422,37 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let pcsPropKeyOff = Js.Runtime.Context.ContextOffsets.ProxyPropKey
         let pcsReceiverOff = Js.Runtime.Context.ContextOffsets.ProxyReceiver
         define "proxy_check_set" <@ fun (obj: Val) (propKey: Val) (value: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let setTrap = int64 (load32i(absObj + 24L))
-                        if setTrap <> 3 && (setTrap &&& 7L) = 0L && setTrap <> 0L then
+                        let setTrap = load32i(absObj + 24L)
+                        if int32 setTrap <> 3 && (int32 setTrap &&& 7) = 0 && int32 setTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
-                            store64i(ctxP + pcsSetterFnOff) setTrap |> ignore
-                            store64i(ctxP + pcsThisObjOff) handler |> ignore
-                            store64i(ctxP + pcsValueOff) value |> ignore
-                            store64i(ctxP + pcsTargetOff) target |> ignore
-                            store64i(ctxP + pcsPropKeyOff) propKey |> ignore
-                            store64i(ctxP + pcsReceiverOff) obj |> ignore
-                            0x7
-                        else 3
-                    else 3
-                else 3
-            else 3
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
+                            store64i(ctxP + pcsSetterFnOff) (int64 setTrap) |> ignore
+                            store64i(ctxP + pcsThisObjOff) (int64 handler) |> ignore
+                            store64i(ctxP + pcsValueOff) (int64 value) |> ignore
+                            store64i(ctxP + pcsTargetOff) (int64 target) |> ignore
+                            store64i(ctxP + pcsPropKeyOff) (int64 propKey) |> ignore
+                            store64i(ctxP + pcsReceiverOff) (int64 obj) |> ignore
+                            Val 0x7
+                        else Val 3
+                    else Val 3
+                else Val 3
+            else Val 3
         @>
 
         // proxy_set_delete_trap: set slot 6 (deleteProperty trap) on a proxy object
         define "proxy_set_delete_trap" <@ fun (proxy: Val) (deleteTrap: Val) ->
-            let tag = proxy &&& 7
-            if tag = 0 && proxy <> 0 then
+            let tag = int32 proxy &&& 7
+            if tag = 0 && int32 proxy <> 0 then
                 let absObj = toAbsolute proxy
-                store32i (absObj + 32L) deleteTrap |> ignore  // slot 6
+                store32i (absObj + 32L) (int32 deleteTrap) |> ignore  // slot 6
             else ()
             3 // return undefined
         @>
@@ -8459,50 +8460,50 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // proxy_get_delete_trap: check if obj is a Proxy, return delete trap or undefined
         let proxyShapeId3 = int32 (Js.Object.Shape.registry.ProxyShape.Id)
         define "proxy_get_delete_trap" <@ fun (obj: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId3 then
                         let deleteTrap = load32i(absObj + 32L) // slot 6
                         deleteTrap
-                    else 3
-                else 3
-            else 3
+                    else Val 3
+                else Val 3
+            else Val 3
         @>
 
         // proxy_get_target: get the target (slot 1) from a proxy object
         let proxyShapeId4 = int32 (Js.Object.Shape.registry.ProxyShape.Id)
         define "proxy_get_target" <@ fun (obj: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId4 then
                         load32i(absObj + 12L) // slot 1: target
-                    else 3
-                else 3
-            else 3
+                    else Val 3
+                else Val 3
+            else Val 3
         @>
 
         // proxy_get_handler: get the handler (slot 2) from a proxy object, or undefined
         let proxyShapeId5 = int32 (Js.Object.Shape.registry.ProxyShape.Id)
         define "proxy_get_handler" <@ fun (obj: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2 then
-                    let shapeId = load32i (absObj + 4L)
+                    let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId5 then
                         load32i(absObj + 16L) // slot 2: handler
-                    else 3
-                else 3
-            else 3
+                    else Val 3
+                else Val 3
+            else Val 3
         @>
 
         // obj_get_prototype: read __proto__ from slot 0
@@ -8554,7 +8555,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let largeArrayMapRefOffset = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
         define "array_iter_pristine" <@ fun (value: Val) ->
             let mutable result = 0L
-            if (value &&& 7) = 0 && value <> 0 then
+            if (int32 value &&& 7) = 0 && int32 value <> 0 then
                 let mutable absArr = toAbsolute value
                 let mutable arrTag = load8i absArr
                 while arrTag = 7L do
@@ -8572,12 +8573,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         while which < 2L && ok = 1L do
                             ok <- 0L
                             let holder =
-                                if which = 0L then int32 (load64i(ctx + arrayProtoOffset2))
-                                else int32 (load64i(ctx + pristineIteratorProtoOffset))
+                                if which = 0L then Val (int32 (load64i(ctx + arrayProtoOffset2)))
+                                else Val (int32 (load64i(ctx + pristineIteratorProtoOffset)))
                             let expected =
                                 if which = 0L then int32 (load64i(ctx + pristineIteratorFnOffset))
                                 else int32 (load64i(ctx + pristineIteratorNextOffset))
-                            if (holder &&& 7) = 0 && holder <> 0 && expected <> 0 then
+                            if (int32 holder &&& 7) = 0 && int32 holder <> 0 && expected <> 0 then
                                 let absHolder = toAbsolute holder
                                 if load8i absHolder = 2L then
                                     let cell = pristineCacheAddr + which * 16L
@@ -8660,7 +8661,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         pi <- pi + 1L
                 found
             let mutable result = 0L
-            if (value &&& 7) = 0 && value <> 0 then
+            if (int32 value &&& 7) = 0 && int32 value <> 0 then
                 let mutable absArr = toAbsolute value
                 let mutable arrTag = load8i absArr
                 while arrTag = 7L do
@@ -8673,11 +8674,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         else int64 (load32i(absArr + 4L))
                     if companion = 0L || (companion &&& 7L) <> 0L then
                         let ctx = contextBase()
-                        let arrayProto = int32 (load64i(ctx + arrayProtoOffset2))
-                        let objectProto = int32 (load64i(ctx + objectProtoOffset2))
-                        let intrinsics = int32 (load64i(ctx + concatIntrinsicsOffset))
-                        if (arrayProto &&& 7) = 0 && arrayProto <> 0 && (objectProto &&& 7) = 0 && objectProto <> 0
-                           && (intrinsics &&& 7) = 0 && intrinsics <> 0 then
+                        let arrayProto = Val (int32 (load64i(ctx + arrayProtoOffset2)))
+                        let objectProto = Val (int32 (load64i(ctx + objectProtoOffset2)))
+                        let intrinsics = Val (int32 (load64i(ctx + concatIntrinsicsOffset)))
+                        if (int32 arrayProto &&& 7) = 0 && int32 arrayProto <> 0 && (int32 objectProto &&& 7) = 0 && int32 objectProto <> 0
+                           && (int32 intrinsics &&& 7) = 0 && int32 intrinsics <> 0 then
                             let absAP = toAbsolute arrayProto
                             let absOP = toAbsolute objectProto
                             let absIntr = toAbsolute intrinsics
@@ -8696,7 +8697,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         let symbol = Arr.get absIntr concatSpreadableIndex
                                         let mutable keyHash = 0L
                                         let mutable haveKey = 0L
-                                        if (symbol &&& 7) = 0 && symbol <> 0 && load8i (toAbsolute symbol) = 5L then
+                                        if (int32 symbol &&& 7) = 0 && int32 symbol <> 0 && load8i (toAbsolute symbol) = 5L then
                                             let id = (int64 (load32i (toAbsolute (load32i (toAbsolute symbol + 8L)) + 64L))) >>> 3
                                             let mutable h = ~~~0x340d631b7bdddcdaL
                                             h <- (h ^^^ 0x40L) * 0x100000001b3L
@@ -8725,7 +8726,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if ctorSlot >= 0L && load64i (concatCacheAddr + 24L) = 1L then
                                         let expected = Arr.get absIntr concatArrayCtorIndex
                                         let apProps = int64 (JsObject.propsRef apHdr)
-                                        if expected <> 0 && (expected &&& 7) = 0 && apProps <> 0L && (apProps &&& 7L) = 0L then
+                                        if int32 expected <> 0 && (int32 expected &&& 7) = 0 && apProps <> 0L && (apProps &&& 7L) = 0L then
                                             let current = ((JsObject.slotPtr apHdr ctorSlot) .*-> fun s -> s.Value) |> deref
                                             // Array.prototype still inherits from Object.prototype
                                             // (slot 0 when the shape has a prototype slot).
@@ -8734,7 +8735,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                             let apProto =
                                                 if (apFlags &&& 1L) <> 0L then ((JsObject.slotPtr apHdr 0L) .*-> fun s -> s.Value) |> deref
                                                 else 0
-                                            if current = expected && (apProto = 0 || apProto = objectProto) then result <- 1L
+                                            if current = int32 expected && (apProto = 0 || apProto = int32 objectProto) then result <- 1L
             result
         @>
 
@@ -8776,14 +8777,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     pi <- pi + 1L
                 ok
             let mutable result = 0L
-            if (target &&& 7) = 0 && target <> 0 then
+            if (int32 target &&& 7) = 0 && int32 target <> 0 then
                 let mutable absT = toAbsolute target
                 while load8i absT = 7L do
                     absT <- toAbsolute (load32i(absT + 4L))
                 let ctx = contextBase()
-                let objectProto = int32 (load64i(ctx + objectProtoOffset2))
+                let objectProto = Val (int32 (load64i(ctx + objectProtoOffset2)))
                 if ((int64 (load32i absT)) &&& 0xFFFFL) = 0x4202L
-                   && (objectProto &&& 7) = 0 && objectProto <> 0 && load8i (toAbsolute objectProto) = 2L then
+                   && (int32 objectProto &&& 7) = 0 && int32 objectProto <> 0 && load8i (toAbsolute objectProto) = 2L then
                     let absOP = toAbsolute objectProto
                     let tHdr = JsObject.header absT
                     let opHdr = JsObject.header absOP
@@ -8792,7 +8793,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let tMapPlain =
                         if tMap = 0L then 1L
                         elif (tMap &&& 7L) <> 0L then 0L
-                        elif load32i (tMap + heapBase() + dynMapFlagsOffset) = 0 then 1L
+                        elif load32i (tMap + heapBase() + dynMapFlagsOffset) = Val 0 then 1L
                         else 0L
                     if opMap = 0L && tMapPlain = 1L then
                         let tShape = int64 (load32i(absT + 4L))
@@ -8813,13 +8814,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if (tFlags &&& 1L) <> 0L && tProps <> 0L && (tProps &&& 7L) = 0L then
                                     ((JsObject.slotPtr tHdr 0L) .*-> fun s -> s.Value) |> deref
                                 else 0
-                            if tProto = 0 || tProto = objectProto then result <- 1L
+                            if tProto = 0 || tProto = int32 objectProto then result <- 1L
             result
         @>
 
         define "obj_assign_source_plain" <@ fun (source: Val) ->
             let mutable result = 0L
-            if (source &&& 7) = 0 && source <> 0 then
+            if (int32 source &&& 7) = 0 && int32 source <> 0 then
                 let mutable absS = toAbsolute source
                 while load8i absS = 7L do
                     absS <- toAbsolute (load32i(absS + 4L))
@@ -8847,7 +8848,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if ((rawSlot >>> 16) &&& 0x18L) <> 0L then ok <- 0L
                                 else
                                     let nameStr = load32i(pd + descNameStrOffset2)
-                                    if nameStr = 0 || (nameStr &&& 7) <> 0 then ok <- 0L
+                                    if int32 nameStr = 0 || (int32 nameStr &&& 7) <> 0 then ok <- 0L
                                     else
                                         let name = toAbsolute nameStr
                                         if load8i name <> 1L then ok <- 0L
@@ -8875,9 +8876,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // function [@16 target, @24 bound args]; 0x43 is a runtime function whose
         // call-metadata word @16 carries the length.
         let fnMetaTableBase = Js.Runtime.FuncTable.metaBaseAddress
-        define "fn_meta" <@ fun (fn: Val) (which: Val) (key: Val) ->
+        define "fn_meta" <@ fun (fn: Val) (which: int32) (key: Val) ->
             let fnAbsOf (bits: Val) =
-                if (bits &&& 7) <> 0 || bits = 0 then 0L
+                if (int32 bits &&& 7) <> 0 || int32 bits = 0 then 0L
                 else
                     let mutable a = toAbsolute bits
                     let mutable t = load8i a
@@ -8889,8 +8890,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let packed = int64 (load32i a)
                 ((packed >>> 8) &&& 0xFFL) = 0x42L
                 && ((packed >>> 16) &&& 0xFFFFL) >= 6L
-                && load32i(a + 8L) = 1
-                && load32i(a + 12L) = 3
+                && load32i(a + 8L) = Val 1
+                && load32i(a + 12L) = Val 3
                 && fnAbsOf (load32i(a + 16L)) <> 0L
             // The function a (possibly nested) bound function finally calls.
             let baseAbsOf (bits: Val) =
@@ -8909,24 +8910,24 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 depth
             // Heap ref of the name string in the header, or 0.
             let headerNameOf (a: int64) =
-                if a = 0L then 0
+                if a = 0L then Val 0
                 else
                     let n = load32i(a + 12L)
-                    if (n &&& 7) = 0 && n <> 0 then
+                    if (int32 n &&& 7) = 0 && int32 n <> 0 then
                         let mutable na = toAbsolute n
                         let mutable nt = load8i na
                         while nt = 7L do
                             na <- toAbsolute (load32i(na + 4L))
                             nt <- load8i na
-                        if nt = 1L then toOffset na else 0
-                    else 0
+                        if nt = 1L then toOffset na else Val 0
+                    else Val 0
             let lengthOf (bits: Val) =
                 let mutable a = fnAbsOf bits
                 let mutable boundArgs = 0L
                 let mutable guard = 0L
                 while a <> 0L && guard < 64L && isBoundAbs a do
                     let args = load32i(a + 24L)
-                    if (args &&& 7) = 0 && args <> 0 && load8i (toAbsolute args) = 4L then
+                    if (int32 args &&& 7) = 0 && int32 args <> 0 && load8i (toAbsolute args) = 4L then
                         boundArgs <- boundArgs + Arr.length (Arr.open_ args)
                     a <- fnAbsOf (load32i(a + 16L))
                     guard <- guard + 1L
@@ -8946,9 +8947,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let nameOf (bits: Val) =
                 let depth = boundDepthOf bits
                 let baseName0 = headerNameOf (baseAbsOf bits)
-                if depth = 0L && baseName0 <> 0 then baseName0
+                if depth = 0L && int32 baseName0 <> 0 then baseName0
                 else
-                    let baseLen = if baseName0 = 0 then 0L else Str.length (Str.open_ baseName0)
+                    let baseLen = if int32 baseName0 = 0 then 0L else Str.length (Str.open_ baseName0)
                     let out = Str.create (depth * 6L + baseLen)
                     let mutable w = 0L
                     let mutable d = 0L
@@ -8963,7 +8964,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         d <- d + 1L
                     // Re-derive the name after the allocation.
                     let baseName = headerNameOf (baseAbsOf bits)
-                    if baseName <> 0 then
+                    if int32 baseName <> 0 then
                         let src = Str.open_ baseName
                         let mutable i = 0L
                         while i < baseLen do
@@ -8973,8 +8974,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // "function <name>() { [native code] }"
             let nativeTextOf (bits: Val) (withName: int64) =
                 let tailRef = Str.literal "() { [native code] }"
-                let name0 = if withName <> 0L then headerNameOf (fnAbsOf bits) else 0
-                let nameLen = if name0 = 0 then 0L else Str.length (Str.open_ name0)
+                let name0 = if withName <> 0L then headerNameOf (fnAbsOf bits) else Val 0
+                let nameLen = if int32 name0 = 0 then 0L else Str.length (Str.open_ name0)
                 let out = Str.create (9L + nameLen + 20L)
                 Str.set out 0L 0x66L
                 Str.set out 1L 0x75L
@@ -8985,8 +8986,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.set out 6L 0x6FL
                 Str.set out 7L 0x6EL
                 Str.set out 8L 0x20L
-                let name = if withName <> 0L then headerNameOf (fnAbsOf bits) else 0
-                if name <> 0 then
+                let name = if withName <> 0L then headerNameOf (fnAbsOf bits) else Val 0
+                if int32 name <> 0 then
                     let src = Str.open_ name
                     let mutable i = 0L
                     while i < nameLen do
@@ -9000,7 +9001,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish out
             let textOf (bits: Val) =
                 let a = fnAbsOf bits
-                if a = 0L then 3
+                if a = 0L then Val 3
                 elif isBoundAbs a then nativeTextOf bits 0L
                 else
                     let packed = int64 (load32i a)
@@ -9022,7 +9023,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         nativeTextOf bits 1L
             // 1 = "name", 2 = "length", 0 = anything else.
             let keyKind (k: Val) =
-                if (k &&& 7) <> 0 || k = 0 then 0L
+                if (int32 k &&& 7) <> 0 || int32 k = 0 then 0L
                 else
                     let mutable ka = toAbsolute k
                     let mutable kt = load8i ka
@@ -9036,13 +9037,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         elif n = 6L && Str.get ka 0L = 0x6CL && Str.get ka 1L = 0x65L && Str.get ka 2L = 0x6EL && Str.get ka 3L = 0x67L && Str.get ka 4L = 0x74L && Str.get ka 5L = 0x68L then 2L
                         else 0L
             if fnAbsOf fn = 0L then
-                (if which = 3 then mkSmi (-1) elif which = 4 then 7 else 3)
+                (if which = 3 then mkSmi (-1) elif which = 4 then Val 7 else Val 3)
             elif which = 0 then nameOf fn
             elif which = 1 then mkSmi (int32 (lengthOf fn))
             elif which = 2 then textOf fn
             else
                 let kind = keyKind key
-                if kind = 0L then (if which = 3 then mkSmi (-1) else 7)
+                if kind = 0L then (if which = 3 then mkSmi (-1) else Val 7)
                 elif which = 3 then mkSmi 4
                 elif kind = 1L then nameOf fn
                 else mkSmi (int32 (lengthOf fn))
@@ -9054,13 +9055,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // word @16 of a 0x43 function: nothing else reads them; bit 0, has-env, is
         // kept). Used once, when the runtime is installed (FunctionMetaRuntime).
         define "fn_meta_set" <@ fun (triple: Val) ->
-            if (triple &&& 7) = 0 && triple <> 0 && load8i (toAbsolute triple) = 4L then
+            if (int32 triple &&& 7) = 0 && int32 triple <> 0 && load8i (toAbsolute triple) = 4L then
                 let arr = Arr.open_ triple
                 if Arr.length arr >= 3L then
                     let fn = Arr.get arr 0L
                     let name = Arr.get arr 1L
                     let len = Arr.get arr 2L
-                    if (fn &&& 7) = 0 && fn <> 0 then
+                    if (int32 fn &&& 7) = 0 && int32 fn <> 0 then
                         let mutable a = toAbsolute fn
                         let mutable t = load8i a
                         while t = 7L do
@@ -9069,12 +9070,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if t = 3L then
                             let packed = int64 (load32i a)
                             let magic = (packed >>> 8) &&& 0xFFL
-                            let isBound = magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) >= 6L && load32i(a + 8L) = 1
-                            if not isBound && (name &&& 7) = 0 && name <> 0 then
+                            let isBound = magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) >= 6L && load32i(a + 8L) = Val 1
+                            if not isBound && (int32 name &&& 7) = 0 && int32 name <> 0 then
                                 writeBarrier (ptr<JsArrayHeader> a) (int64 name)
-                                store32i (a + 12L) name |> ignore
+                                store32i (a + 12L) (int32 name) |> ignore
                             let meta = (int64 (load32i(a + 16L))) &&& 0xFFFFFFFFL
-                            if magic = 0x43L && (meta &&& 7L) = 1L && (meta &&& 0x80000000L) <> 0L && (len &&& 7) = 1 then
+                            if magic = 0x43L && (meta &&& 7L) = 1L && (meta &&& 0x80000000L) <> 0L && (int32 len &&& 7) = 1 then
                                 let payload = ((0x100000000L - meta + 1L) >>> 3) - 1L
                                 let newPayload = ((int64 len >>> 3) <<< 1) ||| (payload &&& 1L)
                                 store32i (a + 16L) (int32 (((-(newPayload + 1L)) <<< 3) ||| 1L)) |> ignore
@@ -9082,8 +9083,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "obj_get_prototype" <@ fun (obj: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
@@ -9106,7 +9107,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif heapTag = 3L then
                     let companionRaw = load32i(absObj + 8L)
                     let mutable storedProto = 0
-                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                    if int32 companionRaw <> 0 && (int32 companionRaw &&& 7) = 0 then
                         let mutable compAbs = toAbsolute companionRaw
                         let mutable compTag = load8i compAbs
                         while compTag = 7L do
@@ -9159,8 +9160,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Function constructors store their constructor [[Prototype]] in the function companion
         // side table so it does not collide with the public `.prototype` instance object.
         define "obj_set_prototype" <@ fun (obj: Val) (proto: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let mutable absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
@@ -9169,10 +9170,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
                     let curFlags = int64 (Shape.flagsPtr (Shape.header curDescAddr) |> deref)
                     if (curFlags &&& 1L) <> 0L then
-                        store32i (absObj + 8L) proto |> ignore
+                        store32i (absObj + 8L) (int32 proto) |> ignore
                     else
                         let curPropCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
-                        let curGcSlotCount = int64 (load32i absObj) >>> 16
+                        let curGcSlotCount = int64 (load32int absObj) >>> 16
                         let curValueCap = if curGcSlotCount > 1L then curGcSlotCount - 2L else 0L
                         if curPropCount >= curValueCap then
                             let newValueCap = if curValueCap * 2L > curPropCount + 1L then curValueCap * 2L else curPropCount + 17L
@@ -9182,7 +9183,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let newAbs = allocBytes newObjSize
                             let mutable copyI = 0L
                             while copyI < oldObjSize do
-                                store32i(newAbs + copyI) (load32i(absObj + copyI)) |> ignore
+                                store32i(newAbs + copyI) (int32 (load32i(absObj + copyI))) |> ignore
                                 copyI <- copyI + 4L
                             while copyI < newObjSize do
                                 store32i(newAbs + copyI) 0 |> ignore
@@ -9192,15 +9193,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let oldOff = toOffset absObj
                             let newOff = toOffset newAbs
                             store32i absObj 7 |> ignore
-                            store32i(absObj + 4L) newOff |> ignore
+                            store32i(absObj + 4L) (int32 newOff) |> ignore
                             if load32i(contextBase() + globalThisOffset2) = oldOff then
-                                store32i(contextBase() + globalThisOffset2) newOff |> ignore
+                                store32i(contextBase() + globalThisOffset2) (int32 newOff) |> ignore
                             absObj <- newAbs
                         let mutable shiftI = curPropCount
                         while shiftI > 0L do
-                            store32i(absObj + 8L + shiftI * 4L) (load32i(absObj + 8L + (shiftI - 1L) * 4L)) |> ignore
+                            store32i(absObj + 8L + shiftI * 4L) (int32 (load32i(absObj + 8L + (shiftI - 1L) * 4L))) |> ignore
                             shiftI <- shiftI - 1L
-                        store32i (absObj + 8L) proto |> ignore
+                        store32i (absObj + 8L) (int32 proto) |> ignore
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                         store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
                         let newShapeId = (newShapeCounter <<< 8) ||| 2L
@@ -9239,8 +9240,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let rawSlot = int64 (load32i(srcD + descSlotIndexOffset2))
                             let shiftedSlot = (rawSlot &&& 0xFFFF0000L) ||| ((rawSlot &&& 0xFFFFL) + 1L)
                             store32i(dstD + descSlotIndexOffset2) (int32 shiftedSlot) |> ignore
-                            store32i(dstD + descNameStrOffset2) (load32i(srcD + descNameStrOffset2)) |> ignore
-                            store32i(dstD + descNameSymbolOffset2) (load32i(srcD + descNameSymbolOffset2)) |> ignore
+                            store32i(dstD + descNameStrOffset2) (int32 (load32i(srcD + descNameStrOffset2))) |> ignore
+                            store32i(dstD + descNameSymbolOffset2) (int32 (load32i(srcD + descNameSymbolOffset2))) |> ignore
                             srcJ <- srcJ + 1L
                             dstJ <- dstJ + 1L
                             copyDescI <- copyDescI + 1L
@@ -9255,8 +9256,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Wrappers for Object static methods. Native method adapters pass the
         // receiver as the first argument, so these explicitly ignore `_this`.
         define "js_object_get_prototype" <@ fun (_this: Val) (obj: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let mutable absObj = toAbsolute obj
                 let mutable heapTag0 = load8i absObj
                 while heapTag0 = 7L do
@@ -9284,7 +9285,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif heapTag = 3L then
                     let companionRaw = load32i(absObj + 8L)
                     let mutable storedProto = 0
-                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                    if int32 companionRaw <> 0 && (int32 companionRaw &&& 7) = 0 then
                         let mutable compAbs = toAbsolute companionRaw
                         let mutable compTag = load8i compAbs
                         while compTag = 7L do
@@ -9332,8 +9333,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_object_set_prototype" <@ fun (_this: Val) (obj: Val) (proto: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let mutable absObj = toAbsolute obj
                 let mutable heapTag0 = load8i absObj
                 while heapTag0 = 7L do
@@ -9347,10 +9348,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
                     let curFlags = int64 (Shape.flagsPtr (Shape.header curDescAddr) |> deref)
                     if (curFlags &&& 1L) <> 0L then
-                        store32i (absObj + 8L) proto |> ignore
+                        store32i (absObj + 8L) (int32 proto) |> ignore
                     else
                         let curPropCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
-                        let curGcSlotCount = int64 (load32i absObj) >>> 16
+                        let curGcSlotCount = int64 (load32int absObj) >>> 16
                         let curValueCap = if curGcSlotCount > 1L then curGcSlotCount - 2L else 0L
                         if curPropCount >= curValueCap then
                             let newValueCap = if curValueCap * 2L > curPropCount + 1L then curValueCap * 2L else curPropCount + 17L
@@ -9360,7 +9361,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let newAbs = allocBytes newObjSize
                             let mutable copyI = 0L
                             while copyI < oldObjSize do
-                                store32i(newAbs + copyI) (load32i(absObj + copyI)) |> ignore
+                                store32i(newAbs + copyI) (int32 (load32i(absObj + copyI))) |> ignore
                                 copyI <- copyI + 4L
                             while copyI < newObjSize do
                                 store32i(newAbs + copyI) 0 |> ignore
@@ -9370,15 +9371,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let oldOff = toOffset absObj
                             let newOff = toOffset newAbs
                             store32i absObj 7 |> ignore
-                            store32i(absObj + 4L) newOff |> ignore
+                            store32i(absObj + 4L) (int32 newOff) |> ignore
                             if load32i(contextBase() + globalThisOffset2) = oldOff then
-                                store32i(contextBase() + globalThisOffset2) newOff |> ignore
+                                store32i(contextBase() + globalThisOffset2) (int32 newOff) |> ignore
                             absObj <- newAbs
                         let mutable shiftI = curPropCount
                         while shiftI > 0L do
-                            store32i(absObj + 8L + shiftI * 4L) (load32i(absObj + 8L + (shiftI - 1L) * 4L)) |> ignore
+                            store32i(absObj + 8L + shiftI * 4L) (int32 (load32i(absObj + 8L + (shiftI - 1L) * 4L))) |> ignore
                             shiftI <- shiftI - 1L
-                        store32i (absObj + 8L) proto |> ignore
+                        store32i (absObj + 8L) (int32 proto) |> ignore
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                         store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
                         let newShapeId = (newShapeCounter <<< 8) ||| 2L
@@ -9417,8 +9418,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let rawSlot = int64 (load32i(srcD + descSlotIndexOffset2))
                             let shiftedSlot = (rawSlot &&& 0xFFFF0000L) ||| ((rawSlot &&& 0xFFFFL) + 1L)
                             store32i(dstD + descSlotIndexOffset2) (int32 shiftedSlot) |> ignore
-                            store32i(dstD + descNameStrOffset2) (load32i(srcD + descNameStrOffset2)) |> ignore
-                            store32i(dstD + descNameSymbolOffset2) (load32i(srcD + descNameSymbolOffset2)) |> ignore
+                            store32i(dstD + descNameStrOffset2) (int32 (load32i(srcD + descNameStrOffset2))) |> ignore
+                            store32i(dstD + descNameSymbolOffset2) (int32 (load32i(srcD + descNameSymbolOffset2))) |> ignore
                             srcJ <- srcJ + 1L
                             dstJ <- dstJ + 1L
                             copyDescI <- copyDescI + 1L
@@ -9428,12 +9429,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let mutable companionRaw = load32i(absObj + 8L)
                     let mutable companionAbs = 0L
                     let mutable companionOk = 0L
-                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                    if int32 companionRaw <> 0 && (int32 companionRaw &&& 7) = 0 then
                         companionAbs <- toAbsolute companionRaw
                         let mutable companionTag = load8i companionAbs
                         while companionTag = 7L do
                             companionRaw <- load32i(companionAbs + 4L)
-                            store32i(absObj + 8L) companionRaw |> ignore
+                            store32i(absObj + 8L) (int32 companionRaw) |> ignore
                             companionAbs <- toAbsolute companionRaw
                             companionTag <- load8i companionAbs
                         if companionTag = 2L then companionOk <- 1L
@@ -9447,7 +9448,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store64i(companionAbs + zi) 0L |> ignore
                             zi <- zi + 8L
                         companionRaw <- toOffset companionAbs
-                        store32i(absObj + 8L) companionRaw |> ignore
+                        store32i(absObj + 8L) (int32 companionRaw) |> ignore
                         allocPtrSet companionEnd |> ignore
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let curShapeId = int64 (load32i(companionAbs + 4L))
@@ -9468,7 +9469,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             bj <- bj + 1L
                             pi <- pi + 1L
                     if foundSlot >= 0L then
-                        store32i(companionAbs + 8L + foundSlot * 4L) proto |> ignore
+                        store32i(companionAbs + 8L + foundSlot * 4L) (int32 proto) |> ignore
                     else
                         let curFlags = int64 (Shape.flagsPtr (Shape.header curDescAddr) |> deref)
                         let hasProtoSlot = curFlags &&& 1L
@@ -9491,17 +9492,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let srcD = curDescAddr + shapeHeaderSize2 + ci * propDescSize2
                             let dstD = newDescAddr + shapeHeaderSize2 + ci * propDescSize2
                             store64i(dstD + descNameHashOffset2) (load64i(srcD + descNameHashOffset2)) |> ignore
-                            store32i(dstD + descSlotIndexOffset2) (load32i(srcD + descSlotIndexOffset2)) |> ignore
-                            store32i(dstD + descNameStrOffset2) (load32i(srcD + descNameStrOffset2)) |> ignore
-                            store32i(dstD + descNameSymbolOffset2) (load32i(srcD + descNameSymbolOffset2)) |> ignore
+                            store32i(dstD + descSlotIndexOffset2) (int32 (load32i(srcD + descSlotIndexOffset2))) |> ignore
+                            store32i(dstD + descNameStrOffset2) (int32 (load32i(srcD + descNameStrOffset2))) |> ignore
+                            store32i(dstD + descNameSymbolOffset2) (int32 (load32i(srcD + descNameSymbolOffset2))) |> ignore
                             ci <- ci + 1L
                         let newPropDesc = newDescAddr + shapeHeaderSize2 + curPropCount * propDescSize2
                         store64i(newPropDesc + descNameHashOffset2) protoHash2 |> ignore
                         store32i(newPropDesc + descSlotIndexOffset2) (int32 newSlotIdx) |> ignore
-                        store32i(newPropDesc + descNameStrOffset2) (Str.literal "__proto__") |> ignore
+                        store32i(newPropDesc + descNameStrOffset2) (int32 (Str.literal "__proto__")) |> ignore
                         store32i(newPropDesc + descNameSymbolOffset2) 0 |> ignore
                         store32i(companionAbs + 4L) (int32 newShapeId) |> ignore
-                        store32i(companionAbs + 8L + newSlotIdx * 4L) proto |> ignore
+                        store32i(companionAbs + 8L + newSlotIdx * 4L) (int32 proto) |> ignore
                     obj
                 else
                     obj
@@ -9510,8 +9511,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_object_get_prototype_static" <@ fun (obj: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let mutable absObj = toAbsolute obj
                 let mutable heapTag0 = load8i absObj
                 while heapTag0 = 7L do
@@ -9539,7 +9540,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif heapTag = 3L then
                     let companionRaw = load32i(absObj + 8L)
                     let mutable storedProto = 0
-                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                    if int32 companionRaw <> 0 && (int32 companionRaw &&& 7) = 0 then
                         let mutable compAbs = toAbsolute companionRaw
                         let mutable compTag = load8i compAbs
                         while compTag = 7L do
@@ -9587,8 +9588,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_object_set_prototype_static" <@ fun (obj: Val) (proto: Val) ->
-            let tag = obj &&& 7
-            if tag = 0 && obj <> 0 then
+            let tag = int32 obj &&& 7
+            if tag = 0 && int32 obj <> 0 then
                 let mutable absObj = toAbsolute obj
                 let mutable heapTag0 = load8i absObj
                 while heapTag0 = 7L do
@@ -9608,7 +9609,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let propsHdr = JsObject.propsArray objHdr
                             writeBarrier propsHdr (int64 proto)
                             let protoSlot = JsObject.slotPtr objHdr 0L
-                            (protoSlot .*-> fun s -> s.Value) *<- proto
+                            (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                     else
                         let curPropCount = int64 (Shape.propCountPtr curDescHdr |> deref)
                         let oldPropsRef = int64 (JsObject.propsRef objHdr)
@@ -9634,7 +9635,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 slotI <- slotI + 1L
                         writeBarrier newPropsHdr (int64 proto)
                         let protoSlot = newSlots .@. 0L
-                        (protoSlot .*-> fun s -> s.Value) *<- proto
+                        (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                         JsObject.propsRefPtr objHdr *<- int32 (toOffset newPropsAbs)
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                         store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
@@ -9685,12 +9686,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let mutable companionRaw = load32i(absObj + 8L)
                     let mutable companionAbs = 0L
                     let mutable companionOk = 0L
-                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                    if int32 companionRaw <> 0 && (int32 companionRaw &&& 7) = 0 then
                         companionAbs <- toAbsolute companionRaw
                         let mutable companionTag = load8i companionAbs
                         while companionTag = 7L do
                             companionRaw <- load32i(companionAbs + 4L)
-                            store32i(absObj + 8L) companionRaw |> ignore
+                            store32i(absObj + 8L) (int32 companionRaw) |> ignore
                             companionAbs <- toAbsolute companionRaw
                             companionTag <- load8i companionAbs
                         if companionTag = 2L then companionOk <- 1L
@@ -9712,7 +9713,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             (slot .*-> fun s -> s.Value) *<- 0
                             zi <- zi + 1L
                         companionRaw <- toOffset companionAbs
-                        store32i(absObj + 8L) companionRaw |> ignore
+                        store32i(absObj + 8L) (int32 companionRaw) |> ignore
                         allocPtrSet companionEnd |> ignore
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let compHdr = JsObject.header companionAbs
@@ -9737,7 +9738,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let propsHdr = JsObject.propsArray compHdr
                         writeBarrier propsHdr (int64 proto)
                         let protoSlot = JsObject.slotPtr compHdr foundSlot
-                        (protoSlot .*-> fun s -> s.Value) *<- proto
+                        (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                     else
                         let curFlags = int64 (Shape.flagsPtr curDescHdr |> deref)
                         let hasProtoSlot = curFlags &&& 1L
@@ -9826,13 +9827,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newPropDesc = Shape.propPtr dstBlk dstJ
                         ShapeProp.nameHashPtr newPropDesc *<- protoHash2
                         ShapeProp.slotIndexPtr newPropDesc *<- int32 newSlotIdx
-                        ShapeProp.nameStrPtr newPropDesc *<- Str.literal "__proto__"
+                        ShapeProp.nameStrPtr newPropDesc *<- int32 (Str.literal "__proto__")
                         ShapeProp.nameSymbolPtr newPropDesc *<- 0
                         (compHdr .*-> fun h -> h.ShapeId) *<- int32 newShapeId
                         let propsHdr = JsObject.propsArray compHdr
                         writeBarrier propsHdr (int64 proto)
                         let protoSlot = JsObject.slotPtr compHdr newSlotIdx
-                        (protoSlot .*-> fun s -> s.Value) *<- proto
+                        (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                     obj
                 else
                     obj
@@ -9842,23 +9843,23 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         defineBuiltins <@
             let resolveOrdinaryObject (obj: Val) =
-                let tag = obj &&& 7
-                if tag = 0 && obj <> 0 then
+                let tag = int32 obj &&& 7
+                if tag = 0 && int32 obj <> 0 then
                     let mutable absObj = toAbsolute obj
-                    let mutable hdrTag = int64 (load32i absObj) &&& 0xFFL
+                    let mutable hdrTag = int64 (load32int absObj) &&& 0xFFL
                     while hdrTag = 7L do
                         let fwd = load32i(absObj + 4L)
                         absObj <- toAbsolute fwd
-                        hdrTag <- int64 (load32i absObj) &&& 0xFFL
+                        hdrTag <- int64 (load32int absObj) &&& 0xFFL
                     if hdrTag = 3L then
                         let companionRaw = load32i(absObj + 8L)
-                        if (companionRaw &&& 7) = 0 && companionRaw <> 0 then
+                        if (int32 companionRaw &&& 7) = 0 && int32 companionRaw <> 0 then
                             let mutable companionAbs = toAbsolute companionRaw
-                            let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
                             while companionTag = 7L do
                                 let fwd = load32i(companionAbs + 4L)
                                 companionAbs <- toAbsolute fwd
-                                companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
                             if companionTag = 2L then companionAbs else 0L
                         else
                             0L
@@ -9877,9 +9878,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     shapeTableBase + curTableIdx * shapeDescSize2
 
             let hashNameValue (nameStr: Val) =
-                let keyTag = nameStr &&& 7
-                if keyTag = 0 && nameStr <> 0 then
-                    let s = Str.open_ (int32 nameStr)
+                let keyTag = int32 nameStr &&& 7
+                if keyTag = 0 && int32 nameStr <> 0 then
+                    let s = Str.open_ (Val (int32 nameStr))
                     let strLen = Str.length s
                     let mutable hashI = 0L
                     let mutable hash = ~~~0x340d631b7bdddcdaL
@@ -9951,7 +9952,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let js_object_has_own (_this: Val) (obj: Val) (nameStr: Val) =
                 let absObj = resolveOrdinaryObject obj
                 let hash = hashNameValue nameStr
-                if absObj <> 0L && (hash >= 0L || ((nameStr &&& 7) = 0 && nameStr <> 0)) then
+                if absObj <> 0L && (hash >= 0L || ((int32 nameStr &&& 7) = 0 && int32 nameStr <> 0)) then
                     let curBlk0 = objectShapeHeaderAddr absObj
                     let curPropCount = int64 (Shape.propCountPtr (Shape.header curBlk0) |> deref)
                     let mutable found = 4L
@@ -9966,9 +9967,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let h = load64i(desc + descNameHashOffset2)
                         let descName = load32i(desc + descNameStrOffset2)
                         let mutable nameMatches = false
-                        if (descName &&& 7) = 0 && descName <> 0 && (nameStr &&& 7) = 0 && nameStr <> 0 then
-                            let left = Str.open_ (int32 descName)
-                            let right = Str.open_ (int32 nameStr)
+                        if (int32 descName &&& 7) = 0 && int32 descName <> 0 && (int32 nameStr &&& 7) = 0 && int32 nameStr <> 0 then
+                            let left = Str.open_ (Val (int32 descName))
+                            let right = Str.open_ (Val (int32 nameStr))
                             let len = Str.length left
                             if len = Str.length right then
                                 nameMatches <- true
@@ -9989,12 +9990,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         bj <- bj + 1L
                         j <- j + 1L
                     // A function's intrinsic `name` / `length` are own properties too.
-                    if found = 4L && (obj &&& 7) = 0 && obj <> 0 && (load8i (toAbsolute obj) = 3L || load8i (toAbsolute obj) = 7L)
+                    if found = 4L && (int32 obj &&& 7) = 0 && int32 obj <> 0 && (load8i (toAbsolute obj) = 3L || load8i (toAbsolute obj) = 7L)
                        && callIndirect3 (load64i Js.QuoteLang.JsHeap.fnMetaCellAddress) (int64 obj) 3L (int64 nameStr) <> int64 (mkSmi (-1)) then
                         5L
                     else
                         found
-                elif (obj &&& 7) = 0 && obj <> 0 && (load8i (toAbsolute obj) = 3L || load8i (toAbsolute obj) = 7L)
+                elif (int32 obj &&& 7) = 0 && int32 obj <> 0 && (load8i (toAbsolute obj) = 3L || load8i (toAbsolute obj) = 7L)
                      && callIndirect3 (load64i Js.QuoteLang.JsHeap.fnMetaCellAddress) (int64 obj) 3L (int64 nameStr) <> int64 (mkSmi (-1)) then
                     5
                 else
@@ -10005,38 +10006,38 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         defineBuiltins <@
             let resolveFreezeSealTarget (obj: Val) =
-                let tag = obj &&& 7
-                if tag = 0 && obj <> 0 then
+                let tag = int32 obj &&& 7
+                if tag = 0 && int32 obj <> 0 then
                     let mutable rawAbsPtr = toAbsolute obj
-                    let mutable headerTag0 = int64 (load32i rawAbsPtr) &&& 0xFFL
+                    let mutable headerTag0 = int64 (load32int rawAbsPtr) &&& 0xFFL
                     while headerTag0 = 7L do
                         let fwd0 = load32i(rawAbsPtr + 4L)
                         rawAbsPtr <- toAbsolute fwd0
-                        headerTag0 <- int64 (load32i rawAbsPtr) &&& 0xFFL
+                        headerTag0 <- int64 (load32int rawAbsPtr) &&& 0xFFL
                     if headerTag0 = 2L || headerTag0 = 5L then
                         rawAbsPtr
                     elif headerTag0 = 3L then
                         let companionRaw = load32i(rawAbsPtr + 8L)
-                        if (companionRaw &&& 7) = 0 && companionRaw <> 0 then
+                        if (int32 companionRaw &&& 7) = 0 && int32 companionRaw <> 0 then
                             let mutable companionAbs = toAbsolute companionRaw
-                            let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
                             while companionTag = 7L do
                                 let fwd = load32i(companionAbs + 4L)
-                                store32i(rawAbsPtr + 8L) fwd |> ignore
+                                store32i(rawAbsPtr + 8L) (int32 fwd) |> ignore
                                 companionAbs <- toAbsolute fwd
-                                companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
                             if companionTag = 2L then companionAbs else 0L
                         else 0L
                     elif headerTag0 = 4L then
                         let companionRaw = load32i(rawAbsPtr + 4L)
-                        if (companionRaw &&& 7) = 0 && companionRaw <> 0 then
+                        if (int32 companionRaw &&& 7) = 0 && int32 companionRaw <> 0 then
                             let mutable companionAbs = toAbsolute companionRaw
-                            let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
                             while companionTag = 7L do
                                 let fwd = load32i(companionAbs + 4L)
-                                store32i(rawAbsPtr + 4L) fwd |> ignore
+                                store32i(rawAbsPtr + 4L) (int32 fwd) |> ignore
                                 companionAbs <- toAbsolute fwd
-                                companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
                             if companionTag = 2L then companionAbs else 0L
                         else 0L
                     else 0L
@@ -10092,7 +10093,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let si = rawSI &&& 0xFFFFL
                     let slotVal = int64 (load32i(absPtr + 8L + si * 4L))
                     let nameStrV = ShapeProp.nameStrPtr srcDesc |> deref
-                    let nsAbs = toAbsolute nameStrV
+                    let nsAbs = toAbsolute (Val nameStrV)
                     let c0 = load16i(nsAbs + 4L)
                     let isSymbol =
                         if c0 = 0x40L then
@@ -10142,7 +10143,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let si = rawSI &&& 0xFFFFL
                     let slotVal = int64 (load32i(absPtr + 8L + si * 4L))
                     let nameStrV = ShapeProp.nameStrPtr desc |> deref
-                    let nsAbs = toAbsolute nameStrV
+                    let nsAbs = toAbsolute (Val nameStrV)
                     let c0 = load16i(nsAbs + 4L)
                     let isSymbol =
                         if c0 = 0x40L then
@@ -10241,10 +10242,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Note: inline helper can't be used in quotations, so conversion is expanded in each builtin
 
         define "js_bitand" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
+            let tagA = int32 a &&& 7
             let mutable ia = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
@@ -10263,11 +10264,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
                             else iA <- lenA + 1L
                         if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
-            elif a = 5 then ia <- 1L
-            let tagB = b &&& 7
+            elif int32 a = 5 then ia <- 1L
+            let tagB = int32 b &&& 7
             let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
@@ -10286,7 +10287,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
                             else iB <- lenB + 1L
                         if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
-            elif b = 5 then ib <- 1L
+            elif int32 b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let ib32 = (ib <<< 32) >>> 32
             let result = ia32 &&& ib32
@@ -10297,10 +10298,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_bitor" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
+            let tagA = int32 a &&& 7
             let mutable ia = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
@@ -10319,11 +10320,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
                             else iA <- lenA + 1L
                         if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
-            elif a = 5 then ia <- 1L
-            let tagB = b &&& 7
+            elif int32 a = 5 then ia <- 1L
+            let tagB = int32 b &&& 7
             let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
@@ -10342,7 +10343,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
                             else iB <- lenB + 1L
                         if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
-            elif b = 5 then ib <- 1L
+            elif int32 b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let ib32 = (ib <<< 32) >>> 32
             let result = ia32 ||| ib32
@@ -10353,10 +10354,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_bitxor" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
+            let tagA = int32 a &&& 7
             let mutable ia = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
@@ -10375,11 +10376,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
                             else iA <- lenA + 1L
                         if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
-            elif a = 5 then ia <- 1L
-            let tagB = b &&& 7
+            elif int32 a = 5 then ia <- 1L
+            let tagB = int32 b &&& 7
             let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
@@ -10398,7 +10399,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
                             else iB <- lenB + 1L
                         if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
-            elif b = 5 then ib <- 1L
+            elif int32 b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let ib32 = (ib <<< 32) >>> 32
             let result = ia32 ^^^ ib32
@@ -10409,10 +10410,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_bitnot" <@ fun (a: Val) ->
-            let tagA = a &&& 7
+            let tagA = int32 a &&& 7
             let mutable ia = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
@@ -10431,7 +10432,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
                             else iA <- lenA + 1L
                         if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
-            elif a = 5 then ia <- 1L
+            elif int32 a = 5 then ia <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let result = ia32 ^^^ -1L
             // Sign-extend result from 32 bits
@@ -10443,10 +10444,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_shl" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
+            let tagA = int32 a &&& 7
             let mutable ia = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
@@ -10465,11 +10466,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
                             else iA <- lenA + 1L
                         if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
-            elif a = 5 then ia <- 1L
-            let tagB = b &&& 7
+            elif int32 a = 5 then ia <- 1L
+            let tagB = int32 b &&& 7
             let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
@@ -10488,7 +10489,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
                             else iB <- lenB + 1L
                         if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
-            elif b = 5 then ib <- 1L
+            elif int32 b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let shifted = ia32 <<< int (ib &&& 31L)
             let result = (shifted <<< 32) >>> 32
@@ -10499,10 +10500,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_shr" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
+            let tagA = int32 a &&& 7
             let mutable ia = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
@@ -10521,11 +10522,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
                             else iA <- lenA + 1L
                         if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
-            elif a = 5 then ia <- 1L
-            let tagB = b &&& 7
+            elif int32 a = 5 then ia <- 1L
+            let tagB = int32 b &&& 7
             let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
@@ -10544,7 +10545,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
                             else iB <- lenB + 1L
                         if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
-            elif b = 5 then ib <- 1L
+            elif int32 b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let result = ia32 >>> int (ib &&& 31L)
             if result >= -268435456L && result <= 268435455L then
@@ -10554,10 +10555,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_ushr" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
+            let tagA = int32 a &&& 7
             let mutable ia = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then
+            elif tagA = 0 && int32 a <> 0 then
                 let absA = toAbsolute a
                 let htA = load8i absA
                 if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
@@ -10576,11 +10577,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
                             else iA <- lenA + 1L
                         if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
-            elif a = 5 then ia <- 1L
-            let tagB = b &&& 7
+            elif int32 a = 5 then ia <- 1L
+            let tagB = int32 b &&& 7
             let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then
+            elif tagB = 0 && int32 b <> 0 then
                 let absB = toAbsolute b
                 let htB = load8i absB
                 if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
@@ -10599,7 +10600,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
                             else iB <- lenB + 1L
                         if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
-            elif b = 5 then ib <- 1L
+            elif int32 b = 5 then ib <- 1L
             // ToUint32: mask to unsigned 32-bit
             let ua = ia &&& 0xFFFFFFFFL
             let result = ua >>> int (ib &&& 31L)
@@ -10644,7 +10645,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
         define "num_toString_radix" <@ fun (num: Val) (radix: Val) ->
             let r = int64 (decodeSmi radix)
-            let tag = num &&& 7
+            let tag = int32 num &&& 7
             if tag = 1 then
                 // Smi: convert integer to string in given radix
                 let raw = int64 (decodeSmi num)
@@ -10674,11 +10675,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
             else
                 // Not a Smi: fractions, large values, NaN and the infinities.
-                int32 (callIndirect3
+                Val (int32 (callIndirect3
                         (load64i (Js.QuoteLang.JsHeap.numFormatCellAddress + 8L))
                         (int64 num)
                         (int64 (mkSmi 1))  // JsHeap.NumFormatMode.radix
-                        (int64 radix))
+                        (int64 radix)))
         @>
 
         // Register extra builtins (SpecBuiltins etc.) into same batch

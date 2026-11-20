@@ -38,7 +38,7 @@ let private defineAll () =
         let array = Arr.create length
         let mutable i = 0L
         while i < length do
-            Arr.set array i 7
+            Arr.set array i (Val 7)
             i <- i + 1L
         Arr.finish array
     @>
@@ -50,13 +50,13 @@ let private defineAll () =
         let fsharp_resize_array_get_index (arr: int64) (index: int64) =
             if index < 0L then 3L
             else
-                let a = Arr.open_ (int32 arr)
+                let a = Arr.open_ (Val (int32 arr))
                 let len = Arr.length a
                 if index < len then
-                    let mutable value = int32 (Arr.get a index)
-                    if value = 7 then
-                        value <- 3
-                    elif value &&& 7 = 0 && value <> 0 then
+                    let mutable value = Arr.get a index
+                    if int32 value = 7 then
+                        value <- Val 3
+                    elif int32 value &&& 7 = 0 && int32 value <> 0 then
                         let mutable absValue = toAbsolute value
                         let mutable heapTag = load8i absValue
                         while heapTag = 7L do
@@ -82,15 +82,15 @@ let private defineAll () =
     // elements at +8. The length comes Smi-encoded (arr_alloc's ABI). The checked allocators
     // collect, zero-fill, use old space for a block the nursery cannot take and throw the
     // RangeError for a negative length.
-    define "fsharp_array_alloc_root" <@ fun (len: int32) ->
+    define "fsharp_array_alloc_root" <@ fun (len: Val) ->
         heap_slots_alloc (int64 (decodeSmi len))
     @>
 
-    define "fsharp_array_alloc_raw" <@ fun (len: int32) ->
+    define "fsharp_array_alloc_raw" <@ fun (len: Val) ->
         heap_bytes_alloc (int64 (decodeSmi len)) 4L
     @>
 
-    define "fsharp_byte_array_alloc" <@ fun (len: int32) ->
+    define "fsharp_byte_array_alloc" <@ fun (len: Val) ->
         heap_bytes_alloc (int64 (decodeSmi len)) 1L
     @>
 
@@ -99,17 +99,17 @@ let private defineAll () =
     let blockLengthOff = Js.QuoteLang.TypedPtr.Offsets.BlockLength
     let blockDataOff = Js.QuoteLang.TypedPtr.Offsets.BlockData
 
-    define "fsharp_array_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
-        if arr <> 0 then
+    define "fsharp_array_set" <@ fun (arr: Val) (idx: Val) (value: Val) ->
+        if int32 arr <> 0 then
             let mutable a = toAbsolute arr
             while load8i a = 7L do
                 a <- toAbsolute (load32i (a + 4L))
             let tag = load8i a
-            if (tag = slotsBlockTag || tag = bytesBlockTag) && (idx &&& 7) = 1 then
+            if (tag = slotsBlockTag || tag = bytesBlockTag) && (int32 idx &&& 7) = 1 then
                 let i = int64 (decodeSmi idx)
-                let length = (int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL
+                let length = (int64 (load32int (a + blockLengthOff))) &&& 0xFFFFFFFFL
                 if i >= 0L && i < length then
-                    store32i (a + blockDataOff + i * 4L) value |> ignore
+                    store32i (a + blockDataOff + i * 4L) (int32 value) |> ignore
         0
     @>
 
@@ -138,13 +138,13 @@ let private defineAll () =
                 let mutable i = 0L
                 while i < len do
                     let elem = Arr.get arrAbs i
-                    if (elem &&& 7) = 1 then
+                    if (int32 elem &&& 7) = 1 then
                         totalLen <- totalLen + 1L
-                    elif elem = 4 then
+                    elif int32 elem = 4 then
                         totalLen <- totalLen + 5L
-                    elif elem = 5 then
+                    elif int32 elem = 5 then
                         totalLen <- totalLen + 4L
-                    elif (elem &&& 7) = 0 && elem <> 0 then
+                    elif (int32 elem &&& 7) = 0 && elem <> (Val 0) then
                         let mutable e = toAbsolute elem
                         while int64 (JsString.tag (JsString.header e)) = 7L do
                             e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
@@ -161,23 +161,23 @@ let private defineAll () =
                 let mutable j = 0L
                 while j < len do
                     let elem = Arr.get a j
-                    if (elem &&& 7) = 1 then
+                    if (int32 elem &&& 7) = 1 then
                         Str.set result pos (int64 (decodeSmi elem))
                         pos <- pos + 1L
-                    elif elem = 4 then
+                    elif int32 elem = 4 then
                         Str.set result pos 102L
                         Str.set result (pos + 1L) 97L
                         Str.set result (pos + 2L) 108L
                         Str.set result (pos + 3L) 115L
                         Str.set result (pos + 4L) 101L
                         pos <- pos + 5L
-                    elif elem = 5 then
+                    elif int32 elem = 5 then
                         Str.set result pos 116L
                         Str.set result (pos + 1L) 114L
                         Str.set result (pos + 2L) 117L
                         Str.set result (pos + 3L) 101L
                         pos <- pos + 4L
-                    elif (elem &&& 7) = 0 && elem <> 0 then
+                    elif (int32 elem &&& 7) = 0 && elem <> (Val 0) then
                         let mutable e = toAbsolute elem
                         while int64 (JsString.tag (JsString.header e)) = 7L do
                             e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
@@ -196,7 +196,7 @@ let private defineAll () =
     // anything else counts as empty here. `char_at` takes an index inside the text.
     defineBuiltinsNoGc <@
         let fsharp_string_builder_length (arr: int64) =
-            let mutable a = toAbsolute (int32 arr)
+            let mutable a = toAbsolute (Val (int32 arr))
             while int64 (JsString.tag (JsString.header a)) = 7L do
                 a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
             if int64 (JsString.tag (JsString.header a)) <> 4L then 0L
@@ -206,9 +206,9 @@ let private defineAll () =
                 let mutable i = 0L
                 while i < len do
                     let elem = Arr.get a i
-                    if (elem &&& 7) = 1 then
+                    if (int32 elem &&& 7) = 1 then
                         total <- total + 1L
-                    elif (elem &&& 7) = 0 && elem <> 0 then
+                    elif (int32 elem &&& 7) = 0 && elem <> (Val 0) then
                         let mutable e = toAbsolute elem
                         while int64 (JsString.tag (JsString.header e)) = 7L do
                             e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
@@ -221,7 +221,7 @@ let private defineAll () =
 
     defineBuiltinsNoGc <@
         let fsharp_string_builder_char_at (arr: int64) (index: int64) =
-            let mutable a = toAbsolute (int32 arr)
+            let mutable a = toAbsolute (Val (int32 arr))
             while int64 (JsString.tag (JsString.header a)) = 7L do
                 a <- toAbsolute (JsForwarding.forwarded (JsForwarding.header a))
             let mutable result = 0L
@@ -231,13 +231,13 @@ let private defineAll () =
                 let mutable i = 0L
                 while i < len do
                     let elem = Arr.get a i
-                    if (elem &&& 7) = 1 then
+                    if (int32 elem &&& 7) = 1 then
                         if rest = 0L then
                             result <- int64 (decodeSmi elem)
                             i <- len
                         else
                             rest <- rest - 1L
-                    elif (elem &&& 7) = 0 && elem <> 0 then
+                    elif (int32 elem &&& 7) = 0 && elem <> (Val 0) then
                         let mutable e = toAbsolute elem
                         while int64 (JsString.tag (JsString.header e)) = 7L do
                             e <- toAbsolute (JsForwarding.forwarded (JsForwarding.header e))
@@ -267,7 +267,7 @@ let private defineAll () =
             let src = toAbsolute arr
             let mutable i = 0L
             while i < len do
-                Str.set result i (int64 (load32i (src + blockDataOff + i * 4L)) &&& 0xFFFFL)
+                Str.set result i (int64 (load32int (src + blockDataOff + i * 4L)) &&& 0xFFFFL)
                 i <- i + 1L
             Str.finish result
     @>
@@ -556,7 +556,7 @@ let private defineAll () =
                 k <- k + 1L
             if lastNonZero < 0L then
                 // Zero: .NET keeps the sign.
-                if neg = 0L && (value &&& 7) = 0 && value <> 0 && ((Num.bits (toAbsolute value) >>> 63) &&& 1L) = 1L then
+                if neg = 0L && (int32 value &&& 7) = 0 && value <> (Val 0) && ((Num.bits (toAbsolute value) >>> 63) &&& 1L) = 1L then
                     Str.literal "-0"
                 else
                     text
@@ -633,10 +633,10 @@ let private defineAll () =
     @>
 
     define "fsharp_int64_parse_raw" <@ fun (value: Val) ->
-        let tag = value &&& 7
-        if tag = 1 then
+        let tag = int32 value &&& 7
+        if int32 tag = 1 then
             int64 (decodeSmi value)
-        elif tag = 0 && value <> 0 then
+        elif int32 tag = 0 && int32 value <> 0 then
             let s = Str.open_ value
             let len = Str.length s
             let mutable i = 0L
@@ -684,10 +684,10 @@ let private defineAll () =
     @>
 
     define "fsharp_int64_parse_ok_raw" <@ fun (value: Val) ->
-        let tag = value &&& 7
-        if tag = 1 then
+        let tag = int32 value &&& 7
+        if int32 tag = 1 then
             1L
-        elif tag = 0 && value <> 0 then
+        elif int32 tag = 0 && int32 value <> 0 then
             let s = Str.open_ value
             let len = Str.length s
             let mutable i = 0L
@@ -739,10 +739,10 @@ let private defineAll () =
     @>
 
     define "fsharp_int64_parse_radix_raw" <@ fun (value: Val) (radix: int64) ->
-        let tag = value &&& 7
-        if tag = 1 then
+        let tag = int32 value &&& 7
+        if int32 tag = 1 then
             int64 (decodeSmi value)
-        elif tag = 0 && value <> 0 && radix >= 2L && radix <= 36L then
+        elif int32 tag = 0 && int32 value <> 0 && radix >= 2L && radix <= 36L then
             let s = Str.open_ value
             let len = Str.length s
             let mutable i = 0L
@@ -798,10 +798,10 @@ let private defineAll () =
     @>
 
     define "fsharp_int64_parse_radix_ok_raw" <@ fun (value: Val) (radix: int64) ->
-        let tag = value &&& 7
-        if tag = 1 then
+        let tag = int32 value &&& 7
+        if int32 tag = 1 then
             1L
-        elif tag = 0 && value <> 0 && radix >= 2L && radix <= 36L then
+        elif int32 tag = 0 && int32 value <> 0 && radix >= 2L && radix <= 36L then
             let s = Str.open_ value
             let len = Str.length s
             let mutable i = 0L
@@ -863,10 +863,10 @@ let private defineAll () =
     @>
 
     define "fsharp_uint64_parse_ok_raw" <@ fun (value: Val) ->
-        let tag = value &&& 7
-        if tag = 1 then
+        let tag = int32 value &&& 7
+        if int32 tag = 1 then
             1L
-        elif tag = 0 && value <> 0 then
+        elif int32 tag = 0 && int32 value <> 0 then
             let s = Str.open_ value
             let len = Str.length s
             let mutable i = 0L
@@ -916,10 +916,10 @@ let private defineAll () =
     @>
 
     define "fsharp_uint64_parse_radix_ok_raw" <@ fun (value: Val) (radix: int64) ->
-        let tag = value &&& 7
-        if tag = 1 then
+        let tag = int32 value &&& 7
+        if int32 tag = 1 then
             1L
-        elif tag = 0 && value <> 0 && radix >= 2L && radix <= 36L then
+        elif int32 tag = 0 && int32 value <> 0 && radix >= 2L && radix <= 36L then
             let s = Str.open_ value
             let len = Str.length s
             let mutable i = 0L
@@ -984,10 +984,10 @@ let private defineAll () =
     @>
 
     define "fsharp_float_unbox_raw" <@ fun (x: Val) ->
-        let tag = x &&& 7
-        if tag = 1 then
+        let tag = int32 x &&& 7
+        if int32 tag = 1 then
             FloatI.fromInt (int64 (decodeSmi x))
-        elif tag = 0 && x <> 0 then
+        elif int32 tag = 0 && int32 x <> 0 then
             let absX = toAbsolute x
             let heapTag = load8i absX
             if heapTag = 0L then Num.bits absX
@@ -998,10 +998,10 @@ let private defineAll () =
 
     define "fsharp_float_from_value_raw" <@ fun (value: Val) ->
         let nan = 0x7FF8000000000000L
-        let tag = value &&& 7
-        if tag = 1 then
+        let tag = int32 value &&& 7
+        if int32 tag = 1 then
             FloatI.fromInt (int64 (decodeSmi value))
-        elif tag = 0 && value <> 0 then
+        elif int32 tag = 0 && int32 value <> 0 then
             let absValue = toAbsolute value
             let heapTag = load8i absValue
             if heapTag = 0L then
@@ -1138,10 +1138,10 @@ let private defineAll () =
     @>
 
     define "fsharp_float_parse_ok_raw" <@ fun (value: Val) ->
-        let tag = value &&& 7
-        if tag = 1 then
+        let tag = int32 value &&& 7
+        if int32 tag = 1 then
             1L
-        elif tag = 0 && value <> 0 then
+        elif int32 tag = 0 && int32 value <> 0 then
             let absValue = toAbsolute value
             let heapTag = load8i absValue
             if heapTag = 0L then
@@ -1239,25 +1239,25 @@ let private defineAll () =
     define "fsharp_float_arith" <@ fun (op: int64) (a: Val) (b: Val) ->
         let mutable fa = 0x7FF8000000000000L
         let mutable fb = 0x7FF8000000000000L
-        let tagA = a &&& 7
-        let tagB = b &&& 7
-        if tagA = 1 then
+        let tagA = int32 a &&& 7
+        let tagB = int32 b &&& 7
+        if int32 tagA = 1 then
             fa <- FloatI.fromInt (int64 (decodeSmi a))
-        elif tagA = 0 && a <> 0 then
+        elif int32 tagA = 0 && int32 a <> 0 then
             let absA = toAbsolute a
             if load8i absA = 0L then fa <- Num.bits absA
-        elif a = 5 then
+        elif int32 a = 5 then
             fa <- FloatI.fromInt 1L
-        elif a = 0 || a = 4 || a = 2 then
+        elif int32 a = 0 || int32 a = 4 || int32 a = 2 then
             fa <- FloatI.fromInt 0L
-        if tagB = 1 then
+        if int32 tagB = 1 then
             fb <- FloatI.fromInt (int64 (decodeSmi b))
-        elif tagB = 0 && b <> 0 then
+        elif int32 tagB = 0 && int32 b <> 0 then
             let absB = toAbsolute b
             if load8i absB = 0L then fb <- Num.bits absB
-        elif b = 5 then
+        elif int32 b = 5 then
             fb <- FloatI.fromInt 1L
-        elif b = 0 || b = 4 || b = 2 then
+        elif int32 b = 0 || int32 b = 4 || int32 b = 2 then
             fb <- FloatI.fromInt 0L
         let resultBits =
             if op = 0L then FloatI.add fa fb
@@ -1278,25 +1278,25 @@ let private defineAll () =
     define "fsharp_float_compare_raw" <@ fun (op: int64) (a: Val) (b: Val) ->
         let mutable fa = 0x7FF8000000000000L
         let mutable fb = 0x7FF8000000000000L
-        let tagA = a &&& 7
-        let tagB = b &&& 7
-        if tagA = 1 then
+        let tagA = int32 a &&& 7
+        let tagB = int32 b &&& 7
+        if int32 tagA = 1 then
             fa <- FloatI.fromInt (int64 (decodeSmi a))
-        elif tagA = 0 && a <> 0 then
+        elif int32 tagA = 0 && int32 a <> 0 then
             let absA = toAbsolute a
             if load8i absA = 0L then fa <- Num.bits absA
-        elif a = 5 then
+        elif int32 a = 5 then
             fa <- FloatI.fromInt 1L
-        elif a = 0 || a = 4 || a = 2 then
+        elif int32 a = 0 || int32 a = 4 || int32 a = 2 then
             fa <- FloatI.fromInt 0L
-        if tagB = 1 then
+        if int32 tagB = 1 then
             fb <- FloatI.fromInt (int64 (decodeSmi b))
-        elif tagB = 0 && b <> 0 then
+        elif int32 tagB = 0 && int32 b <> 0 then
             let absB = toAbsolute b
             if load8i absB = 0L then fb <- Num.bits absB
-        elif b = 5 then
+        elif int32 b = 5 then
             fb <- FloatI.fromInt 1L
-        elif b = 0 || b = 4 || b = 2 then
+        elif int32 b = 0 || int32 b = 4 || int32 b = 2 then
             fb <- FloatI.fromInt 0L
         let expA = (fa >>> 52) &&& 0x7FFL
         let manA = fa &&& 0x000FFFFFFFFFFFFFL
@@ -1363,7 +1363,7 @@ let private defineAll () =
         let fsharp_ucd_copy_to_byte_array (target: Val) (targetOff: int64) (sourceOff: int64) (count: int64) =
             let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
             let dataLength = fsharp_ucd_data_length 0L
-            if target <> 0 then
+            if int32 target <> 0 then
                 let targetBase = toAbsolute target
                 let targetLength = (int64 (load32i (targetBase + blockLengthOff))) &&& 0xFFFFFFFFL
                 let mutable i = 0L
@@ -1659,7 +1659,7 @@ let private defineAll () =
             let a = toAbsolute result
             let mutable i = 0L
             while i < pLen do
-                store32i (a + blockDataOff + i * 4L) (load32i (ucdBase + poolOff + (pOff + i) * 4L)) |> ignore
+                store32i (a + blockDataOff + i * 4L) (int32 (load32i (ucdBase + poolOff + (pOff + i) * 4L))) |> ignore
                 i <- i + 1L
             result
 
@@ -1671,7 +1671,7 @@ let private defineAll () =
             let poolOff = entriesOff + count * 8L
             let mutable lo = 0L
             let mutable hi = count - 1L
-            let mutable result = 0
+            let mutable result = Val 0
             while lo <= hi do
                 let mid = lo + (hi - lo) / 2L
                 let entryOff = entriesOff + mid * 8L
@@ -1685,7 +1685,7 @@ let private defineAll () =
                     lo <- mid + 1L
                 else
                     hi <- mid - 1L
-            if result = 0 then fsharp_ucd_empty_int_array 0L else result
+            if int32 result = 0 then fsharp_ucd_empty_int_array 0L else result
 
         let fsharp_ucd_canonical_decomposition (codePoint: int64) =
             fsharp_ucd_lookup_decomposition 1347240772L codePoint
@@ -2065,7 +2065,7 @@ let private defineAll () =
                 let mutable found = 0L
                 while found = 0L && k < count do
                     let mutable e = load32i (a + blockDataOff + k * 4L)
-                    if (e &&& 7) = 0 && e <> 0 then
+                    if (int32 e &&& 7) = 0 && e <> (Val 0) then
                         let mutable ea = toAbsolute e
                         while load8i ea = 7L do
                             e <- JsForwarding.forwarded (JsForwarding.header ea)
@@ -2104,12 +2104,12 @@ let private defineAll () =
                     let q = fsharp_dotnet_split_next str seps mode curr
                     if q < 0L then go <- 0L
                     else
-                        if out <> 0 then
+                        if int32 out <> 0 then
                             let piece = Str.sub (Str.open_ str) curr (q - curr)
                             Arr.set (Arr.open_ out) entries piece
                         entries <- entries + 1L
                         curr <- q + fsharp_dotnet_split_sep_at str seps mode q
-                if out <> 0 then
+                if int32 out <> 0 then
                     let piece = Str.sub (Str.open_ str) curr (len - curr)
                     Arr.set (Arr.open_ out) entries piece
                 entries <- entries + 1L
@@ -2127,7 +2127,7 @@ let private defineAll () =
                             a <- fsharp_dotnet_trim_bound str a b 0L
                             b <- fsharp_dotnet_trim_bound str a b 1L
                         if b > a || removeEmpty = 0L then
-                            if out <> 0 then
+                            if int32 out <> 0 then
                                 let piece = Str.sub (Str.open_ str) a (b - a)
                                 Arr.set (Arr.open_ out) entries piece
                             entries <- entries + 1L
@@ -2154,7 +2154,7 @@ let private defineAll () =
                     a <- fsharp_dotnet_trim_bound str a b 0L
                     b <- fsharp_dotnet_trim_bound str a b 1L
                 if b > a || removeEmpty = 0L then
-                    if out <> 0 then
+                    if int32 out <> 0 then
                         let piece = Str.sub (Str.open_ str) a (b - a)
                         Arr.set (Arr.open_ out) entries piece
                     entries <- entries + 1L
@@ -2169,7 +2169,7 @@ let private defineAll () =
             let mutable cnt = count
             let mutable single = 0L
             if mode = 1L then
-                if seps = 0 then mode <- 3L
+                if int32 seps = 0 then mode <- 3L
                 else
                     let mutable arr = seps
                     let mutable a = toAbsolute arr
@@ -2178,10 +2178,10 @@ let private defineAll () =
                         a <- toAbsolute arr
                     if ((int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL) <= 0L then mode <- 3L
             elif mode = 2L then
-                if seps = 0 then mode <- 3L
+                if int32 seps = 0 then mode <- 3L
                 elif Str.length (Str.open_ seps) = 0L then mode <- 3L
             if cnt <= 1L || len = 0L then single <- 1L
-            elif mode = 0L && seps = 0 then
+            elif mode = 0L && int32 seps = 0 then
                 cnt <- 1L
                 single <- 1L
             elif mode = 0L && Str.length (Str.open_ seps) = 0L then
@@ -2205,7 +2205,7 @@ let private defineAll () =
                     Arr.set (Arr.open_ arr) 0L piece
                     Arr.finish (Arr.open_ arr)
             else
-                let n = fsharp_dotnet_split_pass str seps mode cnt options 0
+                let n = fsharp_dotnet_split_pass str seps mode cnt options (Val 0)
                 let arr = toOffset (Arr.create n)
                 fsharp_dotnet_split_pass str seps mode cnt options arr |> ignore
                 Arr.finish (Arr.open_ arr)
@@ -2234,7 +2234,7 @@ let private defineAll () =
 
         let fsharp_float_parse_dotnet_raw (value: Val) (styles: int64) =
             let bad = 0x7FF0000000000BADL
-            if (value &&& 7) <> 0 || value = 0 then bad
+            if (int32 value &&& 7) <> 0 || value = Val 0 then bad
             elif load8i (toAbsolute value) <> 1L then bad
             else
             let s = Str.open_ value
