@@ -49,6 +49,7 @@ type TrackedType =
     | TInt16
     | TInt8
     | TPtr                           // Untyped pointer
+    | TFieldPtr of ValueKind         // Pointer to a primitive layout field of the kind its layout declares
     | TStructPtr of StructLayout     // Pointer to struct
     | TArrayPtr of LayoutType        // Pointer to array elements (full type info)
     | TJsVal                         // JsVal discriminated union
@@ -174,10 +175,14 @@ let private emptyTypeEnv = {
 
 /// The value kind of a variable of this F# type, when the type says it (Js.IR.Types.IdentKinds).
 /// A JS value is a tagged word; bool / char / 8- and 16-bit integers are raw integers; float is raw
-/// f64 bits. An int64 or an int32 says nothing: the int64-style runtime code keeps references in
-/// int64 variables, and Val (a 32-bit JS value slot) is an int32.
+/// f64 bits. In the GC-managed mode a JS value is always a JsHeap.Value, so an int64 or an int32 is
+/// an integer; in the raw-memory modes they say nothing: the int64-style runtime code keeps
+/// references in int64 variables, and Val (a 32-bit JS value slot) is an int32.
 let private valueKindOfType (ty: System.Type) : ValueKind option =
-    if ty = typeof<Js.QuoteLang.JsHeap.Value>
+    if (ty = typeof<int64> || ty = typeof<int32> || ty = typeof<uint32> || ty = typeof<uint64>)
+       && (currentOptions()).MemoryAccess = GcManagedOnly then
+        Some ValueKind.Int
+    elif ty = typeof<Js.QuoteLang.JsHeap.Value>
        || ty = typeof<Js.QuoteLang.JsHeap.Name>
        || FSharpType.IsFunction ty
        || (ty.IsGenericType
@@ -498,6 +503,13 @@ let private jsStringAllocExpr (len: HL.Expr) =
 let private jsStringLengthFromHeaderExpr (header: HL.Expr) =
     HL.Op(IShrU W64, [header; intLit 8L])
 
+/// The heap reference of the object at address `addr` (`addr - heapBase`). It is bound to an
+/// identifier stated a reference (IdentKinds), so the register holding it is a root by its kind.
+let private heapRefOfAddress (addr: HL.Expr) =
+    let r = freshIdent "__heap_ref"
+    IdentKinds.declare r ValueKind.Ref
+    HL.Let([r], HL.Op(ISub W64, [addr; runtimeBuiltin "HeapBase" []]), HL.Var r)
+
 let private stringFromCodeUnitExpr (code: HL.Expr) =
     let v = freshIdent "__js_string_char"
     let charRef = HL.Var v
@@ -505,7 +517,7 @@ let private stringFromCodeUnitExpr (code: HL.Expr) =
     let storeHeader = HL.Store(W32, charRef, HL.Lit(HL.LInt header))
     let storeCodeUnit = HL.Store(W16, HL.Op(IAdd W64, [charRef; intLit 4L]), code)
     let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [charRef; intLit 8L])]
-    let offset = HL.Op(ISub W64, [charRef; runtimeBuiltin "HeapBase" []])
+    let offset = heapRefOfAddress charRef
     HL.Let([v], runtimeBuiltin "AllocPtr" [], HL.Seq(storeHeader, HL.Seq(storeCodeUnit, HL.Seq(bump, offset))))
 
 let private boolValueExpr (value: HL.Expr) =
@@ -529,7 +541,7 @@ let private jsRuntimeStringLiteralExpr (s: string) =
         ]
     let alignedSize = (4 + len * 2 + 7) &&& ~~~7
     let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [stringRef; intLit (int64 alignedSize)])]
-    let offset = HL.Op(ISub W64, [stringRef; runtimeBuiltin "HeapBase" []])
+    let offset = heapRefOfAddress stringRef
     let body = (stores @ [bump; offset]) |> List.rev |> List.reduce (fun acc stmt -> HL.Seq(stmt, acc))
     HL.Let([stringId], runtimeBuiltin "AllocPtr" [], body)
 
@@ -1016,6 +1028,64 @@ let private inferWidth (a: TrackedType) (b: TrackedType) : Width =
 let private resultType (w: Width) : TrackedType =
     match w with W32 -> TInt32 | _ -> TInt64
 
+/// The kind an expression's value is stated to have: a load's stated kind, an identifier's
+/// declared kind (IdentKinds).
+let rec private statedKindOf (e: HL.Expr) : ValueKind option =
+    match e with
+    | HL.Load(_, LoadKind(kind, KindSource.Stated), _) -> Some kind
+    | HL.Var id -> IdentKinds.tryFind id
+    | HL.Let(_, _, body) | HL.Seq(_, body) -> statedKindOf body
+    | _ -> None
+
+/// `converted`, a width conversion of `source`, bound to an identifier of the kind `source` is
+/// stated to have: a conversion between integer widths does not change what a value is.
+let private keepKind (source: HL.Expr) (converted: HL.Expr) : HL.Expr =
+    match statedKindOf source with
+    | Some kind ->
+        let t = freshIdent "__conv"
+        IdentKinds.declare t kind
+        HL.Let([t], converted, HL.Var t)
+    | None -> converted
+
+/// A field of a layout, by name.
+let private fieldOf (layout: StructLayout) (fieldName: string) : StructField =
+    match findField layout fieldName with
+    | Some field -> field
+    | None -> failwithf "Field '%s' not found in struct '%s'" fieldName layout.Name
+
+/// A read of the packed header word (offset 0) of a heap object: an integer (tag, magic, a length).
+let private headerWordLoad (addr: HL.Expr) =
+    HL.Load(W32, LoadKind.stated ValueKind.Int, addr)
+
+/// The type of a pointer to `field`: a struct field's layout, or a primitive field of the kind its
+/// layout declares (StructField.Kind).
+let private fieldPointerType (field: StructField) : TrackedType =
+    match field.Type with
+    | Struct s -> TStructPtr s
+    | Prim _ -> TFieldPtr field.Kind
+    | _ -> TPtr
+
+/// The kind of a load of a `pointee` through a pointer of type `ptrType`: a primitive field states
+/// the kind its layout declares, a one-field struct its field's; else the width's convention.
+let private pointeeLoadKind (ptrType: TrackedType) (pointee: LayoutType) (width: Width) : LoadKind =
+    match ptrType, pointee with
+    | TFieldPtr kind, Prim _ -> LoadKind.stated kind
+    | _, Struct { Fields = [ { Type = Prim _; Kind = kind } ] } -> LoadKind.stated kind
+    | _ -> LoadKind.ofWidth width
+
+/// A load of `field` of `layout` at `addr`: the field's width, the kind its layout declares.
+let private fieldLoad (layout: StructLayout) (fieldName: string) (addr: HL.Expr) =
+    match findField layout fieldName with
+    | Some field ->
+        let width =
+            match layoutSize field.Type with
+            | 1 -> W8
+            | 2 -> W16
+            | 4 -> W32
+            | _ -> W64
+        HL.Load(width, LoadKind.stated field.Kind, addr)
+    | None -> failwithf "Field '%s' not found in struct '%s'" fieldName layout.Name
+
 /// Map F# System.Type to TrackedType
 /// Set below (Raw captures): checks an anonymous function compiled as a closure value.
 let mutable private anonymousClosureRawCaptureCheck : Expr -> unit = fun _ -> ()
@@ -1420,10 +1490,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                                 | 8 -> W64
                                 | _ -> W64
                 if field.Offset = 0 then
-                    (HL.Load(loadWidth, LoadKind.ofWidth loadWidth, objImp), TInt64, env')
+                    (HL.Load(loadWidth, LoadKind.stated field.Kind, objImp), TInt64, env')
                 else
                     let ptrWithOffset = HL.Op(IAdd W64, [objImp; HL.Lit (HL.LInt (int64 field.Offset))])
-                    (HL.Load(loadWidth, LoadKind.ofWidth loadWidth, ptrWithOffset), TInt64, env')
+                    (HL.Load(loadWidth, LoadKind.stated field.Kind, ptrWithOffset), TInt64, env')
             | None ->
                 failwithf "Field '%s' not found in struct '%s'" fieldName layout.Name
         | _ ->
@@ -1453,12 +1523,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             if elemSize = 1 then
                 // No multiplication needed
                 let addr = HL.Op(IAdd W64, [arrImp; idxImp])
-                (HL.Load(loadWidth, LoadKind.ofWidth loadWidth, addr), TInt64, env'')
+                (HL.Load(loadWidth, pointeeLoadKind TPtr elemLayout loadWidth, addr), TInt64, env'')
             else
                 // Multiply index by element size
                 let scaledIdx = HL.Op(IMul W64, [idxImp; HL.Lit (HL.LInt (int64 elemSize))])
                 let addr = HL.Op(IAdd W64, [arrImp; scaledIdx])
-                (HL.Load(loadWidth, LoadKind.ofWidth loadWidth, addr), TInt64, env'')
+                (HL.Load(loadWidth, pointeeLoadKind TPtr elemLayout loadWidth, addr), TInt64, env'')
         | _ ->
             // Fall back to stack-allocated array access
             (sourceNeutralBuiltin "ArrayGet" [arrImp; idxImp], TInt64, env'')
@@ -1654,7 +1724,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             // Sign extend 32-bit to 64-bit: (x << 32) >> 32 (arithmetic shift)
             let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 32L)])
             let extended = HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 32L)])
-            (extended, TInt64, env')
+            (keepKind argImp extended, TInt64, env')
         | TInt8 ->
             // Sign extend 8-bit to 64-bit: (x << 56) >> 56
             let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 56L)])
@@ -1670,12 +1740,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (argImp, argType, env') = compileExpr env arg
         // Sign-extend from 32 to 64 bits: shift left 32, arithmetic shift right 32
         let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 32L)])
-        (HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 32L)]), TInt32, env')
+        (keepKind argImp (HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 32L)])), TInt32, env')
 
     // uint32: 'T -> uint32 (type conversion; stored with W32 width)
     | Call(None, mi, [arg]) when mi.Name = "ToUInt32" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<uint32>) ->
         let (argImp, _, env') = compileExpr env arg
-        (HL.Op(IAnd W64, [argImp; HL.Lit (HL.LInt 0xFFFFFFFFL)]), TInt32, env')
+        (keepKind argImp (HL.Op(IAnd W64, [argImp; HL.Lit (HL.LInt 0xFFFFFFFFL)])), TInt32, env')
 
     // ========================================================================
     // Typed pointer functions (from TypedPtr module)
@@ -1701,7 +1771,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                          | 2 -> TInt16
                          | 4 -> TInt32
                          | _ -> TInt64
-        (HL.Load(loadWidth, LoadKind.ofWidth loadWidth, ptrImp), resultType, env')
+        (HL.Load(loadWidth, pointeeLoadKind ptrType elemLayout loadWidth, ptrImp), resultType, env')
 
     // fieldPtr: ('T -> 'F) -> Ptr<'T> -> Ptr<'F> (get pointer to struct field)
     // Also matches: p .*-> (fun x -> x.Field) (op_DotMultiplyMinusGreater)
@@ -1722,11 +1792,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let offset = field.Offset
             let ptr = if offset = 0 then ptrImp
                       else HL.Op(IAdd W64, [ptrImp; HL.Lit (HL.LInt (int64 offset))])
-            // Result type is pointer to field type
-            let resultType = match field.Type with
-                             | Struct s -> TStructPtr s
-                             | _ -> TPtr
-            (ptr, resultType, env')
+            (ptr, fieldPointerType field, env')
         | None -> failwithf "Field '%s' not found in struct '%s'" fieldName structLayout.Name
 
     // p .*-> f (infix operator version - args are swapped)
@@ -1747,11 +1813,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let offset = field.Offset
             let ptr = if offset = 0 then ptrImp
                       else HL.Op(IAdd W64, [ptrImp; HL.Lit (HL.LInt (int64 offset))])
-            // Result type is pointer to field type
-            let resultType = match field.Type with
-                             | Struct s -> TStructPtr s
-                             | _ -> TPtr
-            (ptr, resultType, env')
+            (ptr, fieldPointerType field, env')
         | None -> failwithf "Field '%s' not found in struct '%s'" fieldName structLayout.Name
 
     // elemPtr: Arr<'T> -> int64 -> Ptr<'T> (get pointer to array element)
@@ -2029,11 +2091,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let ptr =
                 if field.Offset = 0 then ptrImp
                 else HL.Op(IAdd W64, [ptrImp; HL.Lit(HL.LInt(int64 field.Offset))])
-            let resultType =
-                match field.Type with
-                | Struct s -> TStructPtr s
-                | _ -> TPtr
-            (ptr, resultType, env')
+            (ptr, fieldPointerType field, env')
         | None ->
             failwithf "Field '%s' not found in struct '%s'" fieldName structLayout.Name
 
@@ -4304,7 +4362,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let propsRefAddr =
             if propsOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
-        let propsAbs = jsHeapAbsExpr (HL.Load(W32, LoadKind.ofWidth W32, propsRefAddr))
+        let propsAbs = jsHeapAbsExpr (fieldLoad layout "Props" propsRefAddr)
         let slotsAddr =
             HL.Op(
                 IAdd W64,
@@ -4321,7 +4379,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let addr =
                 if field.Offset = 0 then hdrImp
                 else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 field.Offset))])
-            (HL.Load(W32, LoadKind.ofWidth W32, addr), TInt32, env')
+            (HL.Load(W32, LoadKind.stated field.Kind, addr), TInt32, env')
         | None -> failwith "ShapeId field not found on JsObjectHeader"
 
     // JsObject.packed: Ptr<JsObjectHeader> -> int32
@@ -4334,14 +4392,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let addr =
                 if field.Offset = 0 then hdrImp
                 else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 field.Offset))])
-            (HL.Load(W32, LoadKind.ofWidth W32, addr), TInt32, env')
+            (HL.Load(W32, LoadKind.stated field.Kind, addr), TInt32, env')
         | None -> failwith "Packed field not found on JsObjectHeader"
 
     // JsObject.gcSlotCount: Ptr<JsObjectHeader> -> int64
     | Call(None, mi, [hdrExpr]) when mi.Name = "gcSlotCount" && mi.DeclaringType.Name = "JsObject" ->
         requireTypedPointerMemory "JsObject.gcSlotCount"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let packed = zext32To64 (HL.Load(W32, LoadKind.ofWidth W32, hdrImp))
+        let packed = zext32To64 (fieldLoad (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>) "Packed" hdrImp)
         (HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)]), TInt64, env')
 
     // JsObject.valueSlotCount is legacy; public data slots now live in Props.
@@ -4356,8 +4414,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let propsRefAddr =
             if propsOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
-        let propsRef = HL.Load(W32, LoadKind.ofWidth W32, propsRefAddr)
-        let propsPacked = zext32To64 (HL.Load(W32, LoadKind.ofWidth W32, jsHeapAbsExpr propsRef))
+        let propsRef = fieldLoad layout "Props" propsRefAddr
+        let propsPacked = zext32To64 (fieldLoad (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>) "Packed" (jsHeapAbsExpr propsRef))
         (HL.IfRawBool(
             HL.Op(ICmp(W64, Eq), [zext32To64 propsRef; HL.Lit(HL.LInt 0L)]),
             HL.Lit(HL.LInt 0L),
@@ -4377,8 +4435,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let propsRefAddr =
             if propsOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
-        let propsRef = HL.Load(W32, LoadKind.ofWidth W32, propsRefAddr)
-        let propsPacked = zext32To64 (HL.Load(W32, LoadKind.ofWidth W32, jsHeapAbsExpr propsRef))
+        let propsRef = fieldLoad layout "Props" propsRefAddr
+        let propsPacked = zext32To64 (fieldLoad (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>) "Packed" (jsHeapAbsExpr propsRef))
         (HL.IfRawBool(
             HL.Op(ICmp(W64, Eq), [zext32To64 propsRef; HL.Lit(HL.LInt 0L)]),
             HL.Lit(HL.LInt 0L),
@@ -4398,7 +4456,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let addr =
             if propsOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
-        (addr, TPtr, env')
+        (addr, TFieldPtr (fieldOf layout "Props").Kind, env')
 
     // JsObject.propsRef: Ptr<JsObjectHeader> -> int32
     | Call(None, mi, [hdrExpr]) when mi.Name = "propsRef" && mi.DeclaringType.Name = "JsObject" ->
@@ -4412,7 +4470,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let addr =
             if propsOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
-        (HL.Load(W32, LoadKind.ofWidth W32, addr), TInt32, env')
+        (fieldLoad layout "Props" addr, TInt32, env')
 
     // JsObject.propsArray: Ptr<JsObjectHeader> -> Ptr<JsPropsArrayHeader>
     | Call(None, mi, [hdrExpr]) when mi.Name = "propsArray" && mi.DeclaringType.Name = "JsObject" ->
@@ -4426,7 +4484,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let addr =
             if propsOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
-        (jsHeapAbsExpr (HL.Load(W32, LoadKind.ofWidth W32, addr)), TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>), env')
+        (jsHeapAbsExpr (fieldLoad layout "Props" addr), TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>), env')
 
     // JsObject.dynMapSlot: Ptr<JsObjectHeader> -> Ptr<JsObjectSlot>
     | Call(None, mi, [hdrExpr]) when mi.Name = "dynMapSlot" && mi.DeclaringType.Name = "JsObject" ->
@@ -4469,7 +4527,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let propsRefAddr =
             if propsOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
-        let propsAbs = jsHeapAbsExpr (HL.Load(W32, LoadKind.ofWidth W32, propsRefAddr))
+        let propsAbs = jsHeapAbsExpr (fieldLoad layout "Props" propsRefAddr)
         let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>)
         let elemSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)
         let baseAddr =
@@ -4502,7 +4560,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let addr =
             if packedOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt packedOff)])
-        (HL.Load(W32, LoadKind.ofWidth W32, addr), TInt32, env')
+        (fieldLoad layout "Packed" addr, TInt32, env')
 
     // JsPropsArray.capacity: Ptr<JsPropsArrayHeader> -> int64
     | Call(None, mi, [hdrExpr]) when mi.Name = "capacity" && mi.DeclaringType.Name = "JsPropsArray" ->
@@ -4516,7 +4574,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let packedAddr =
             if packedOff = 0L then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt packedOff)])
-        let packed = zext32To64 (HL.Load(W32, LoadKind.ofWidth W32, packedAddr))
+        let packed = zext32To64 (fieldLoad layout "Packed" packedAddr)
         (HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)]), TInt64, env')
 
     // JsPropsArray.slotPtr: Ptr<JsPropsArrayHeader> -> int64 -> Ptr<JsObjectSlot>
@@ -4579,7 +4637,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsArray" ->
         requireTypedPointerMemory "JsArray.length"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let headerWord = HL.Load(W32, LoadKind.ofWidth W32, hdrImp)  // Packed header at offset 0
+        let headerWord = headerWordLoad hdrImp  // Packed header at offset 0
         (HL.Op(IShrU W64, [headerWord; HL.Lit (HL.LInt 16L)]), TInt32, env')
 
     // JsArray.setLength: Ptr<JsArrayHeader> -> int32 -> unit (update bits 16-31 of packed header)
@@ -4588,7 +4646,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (lenImp, _, env'') = compileExpr env' lenExpr
         // Read current header, clear length bits, OR in new length
-        let curHeader = HL.Load(W32, LoadKind.ofWidth W32, hdrImp)
+        let curHeader = headerWordLoad hdrImp
         let cleared = HL.Op(IAnd W64, [curHeader; HL.Lit (HL.LInt 0xFFFFL)])
         let shiftedLen = HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])
         let newHeader = HL.Op(IOr W64, [cleared; shiftedLen])
@@ -4630,7 +4688,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsString" ->
         requireTypedPointerMemory "JsString.length"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let headerWord = HL.Load(W32, LoadKind.ofWidth W32, hdrImp)  // Packed header at offset 0
+        let headerWord = headerWordLoad hdrImp  // Packed header at offset 0
         (HL.Op(IShrU W64, [headerWord; HL.Lit (HL.LInt 8L)]), TInt32, env')
 
     // JsNumber.header: int64 -> Ptr<JsNumberHeader>
@@ -4688,7 +4746,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let fieldAddr =
             if field.Offset = 0 then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 field.Offset))])
-        (HL.Load(W32, LoadKind.ofWidth W32, fieldAddr), TInt32, env')
+        (HL.Load(W32, LoadKind.stated field.Kind, fieldAddr), TInt32, env')
 
     // ========================================================================
     // Let expressions (for struct temporaries from deref)
@@ -4763,7 +4821,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                                  | 1 -> TInt8
                                  | 4 -> TInt32
                                  | _ -> TInt64
-                (HL.Load(loadWidth, LoadKind.ofWidth loadWidth, addr), resultType, env)
+                (HL.Load(loadWidth, LoadKind.stated field.Kind, addr), resultType, env)
             | None -> failwithf "Field '%s' not found in struct '%s'" fi.Name structLayout.Name
         | _ ->
             // Variable not a struct pointer - just load the field value
@@ -4805,7 +4863,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         let retTy = typeToTracked mi.ReturnType
-        (HL.Op(ISub W64, [argImp; runtimeBuiltin "HeapBase" []]), retTy, env')
+        (heapRefOfAddress argImp, retTy, env')
+
+    // heapRef: (absPtr: int64) -> int64 = absPtr - heapBase, a reference
+    | Call(None, mi, [arg]) when mi.Name = "heapRef" ->
+        requireRawMemory mi.Name
+        let (argImp, _, env') = compileExpr env arg
+        (heapRefOfAddress argImp, TInt64, env')
 
     // signExtend32: int64 -> int64 = (x << 32) >> 32
     | Call(None, mi, [arg]) when mi.Name = "signExtend32" ->
@@ -4834,7 +4898,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // Str.length: int64 -> int64 (bits 8-31 of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Str" ->
         let (argImp, _, env') = compileExpr env arg
-        (jsStringLengthFromHeaderExpr (HL.Load(W32, LoadKind.ofWidth W32, argImp)), TInt64, env')
+        (jsStringLengthFromHeaderExpr (headerWordLoad argImp), TInt64, env')
 
     // Str.get: int64 → int64 → int64 (load16 at offset 4 + i*2)
     | Call(None, mi, [sExpr; iExpr]) when mi.Name = "get" && mi.DeclaringType.Name = "Str" ->
@@ -4873,13 +4937,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [sExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Str" ->
         let (sImp, _, env') = compileExpr env sExpr
         // len = load32(s) >>> 8; total = 4 + len*2; aligned = (total+7) & ~7; allocPtrSet(s+aligned); s - heapBase
-        let len = jsStringLengthFromHeaderExpr (HL.Load(W32, LoadKind.ofWidth W32, sImp))
+        let len = jsStringLengthFromHeaderExpr (headerWordLoad sImp)
         let byteLen = HL.Op(IShl W64, [len; HL.Lit (HL.LInt 1L)])
         let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteLen])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         // (AllocPtrSet ignores the end of a string in old space.)
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [sImp; aligned])]
-        let offset = HL.Op(ISub W64, [sImp; runtimeBuiltin "HeapBase" []])
+        let offset = heapRefOfAddress sImp
         (HL.Seq(bump, offset), TInt64, env')
 
     // Str.copy: dst dstOff src srcOff len → unit (W16 copy loop, 2-byte stride)
@@ -4921,7 +4985,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         ]
         let alignedSize = (4 + len * 2 + 7) &&& ~~~7
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt (int64 alignedSize))])]
-        let offset = HL.Op(ISub W64, [HL.Var (Ident.gen v); runtimeBuiltin "HeapBase" []])
+        let offset = heapRefOfAddress (HL.Var (Ident.gen v))
         let allStmts = stores @ [bump; offset]
         let seqAll = allStmts |> List.rev |> List.reduce (fun acc s -> HL.Seq(s, acc))
         (HL.Let([Ident.gen v], runtimeBuiltin "AllocPtr" [], seqAll), TInt64, env)
@@ -4948,12 +5012,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                     HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Lit (HL.LInt 1L)])),
                         HL.Continue 0)),
                 HL.Break(0, []))
-        let readLen = jsStringLengthFromHeaderExpr (HL.Load(W32, LoadKind.ofWidth W32, HL.Var (Ident.gen v)))
+        let readLen = jsStringLengthFromHeaderExpr (headerWordLoad (HL.Var (Ident.gen v)))
         let byteLen = HL.Op(IShl W64, [readLen; HL.Lit (HL.LInt 1L)])
         let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteLen])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [HL.Var (Ident.gen v); aligned])]
-        let offset = HL.Op(ISub W64, [HL.Var (Ident.gen v); runtimeBuiltin "HeapBase" []])
+        let offset = heapRefOfAddress (HL.Var (Ident.gen v))
         // header = tag(1) | (len << 8)
         // Allocated like Str.create: a short string is written at the allocation
         // pointer inside the nursery reserve; a long one is allocated with its size
@@ -5021,8 +5085,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                                 HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); lit 1L])),
                                     HL.Continue 0))))),
                 HL.Break(0, []))
-        let sLen = HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, sImp); lit 8L])
-        let srLen = HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, searchImp); lit 8L])
+        let sLen = HL.Op(IShrU W64, [headerWordLoad sImp; lit 8L])
+        let srLen = HL.Op(IShrU W64, [headerWordLoad searchImp; lit 8L])
         (HL.Let([Ident.gen foundVar], lit -1L,
             HL.Let([Ident.gen iVar], fromImp,
                 HL.Let([Ident.gen kVar], lit 0L,
@@ -5039,7 +5103,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let storeHeader = HL.Store(W32, HL.Var (Ident.gen v), HL.Lit (HL.LInt header))
         let storeCodeUnit = HL.Store(W16, HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 4L)]), codeImp)
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 8L)])]  // 4+2 aligned to 8
-        let offset = HL.Op(ISub W64, [HL.Var (Ident.gen v); runtimeBuiltin "HeapBase" []])
+        let offset = heapRefOfAddress (HL.Var (Ident.gen v))
         (HL.Let([Ident.gen v], runtimeBuiltin "AllocPtr" [],
             HL.Seq(storeHeader, HL.Seq(storeCodeUnit, HL.Seq(bump, offset)))), TInt64, env')
 
@@ -5166,7 +5230,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 HL.Seq(
                     HL.Set(Ident.gen absVar,
                         HL.Op(IAdd W64, [
-                            zext32To64 (HL.Load(W32, LoadKind.ofWidth W32, HL.Op(IAdd W64, [HL.Var (Ident.gen absVar); HL.Lit(HL.LInt 4L)])));
+                            zext32To64 (fieldLoad (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsForwardingHeader>) "Forwarded" (HL.Op(IAdd W64, [HL.Var (Ident.gen absVar); HL.Lit(HL.LInt 4L)])));
                             runtimeBuiltin "HeapBase" []])),
                     HL.Continue 0),
                 HL.Break(0, []))
@@ -5180,7 +5244,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (argImp, _, env') = compileExpr env arg
         let aVar = Ident.gen "__arrlen_a"
         let aRef = HL.Var aVar
-        let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
+        let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
         let largeLen = arrayIntLoad (HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
         let result =
             HL.Let([aVar], argImp,
@@ -5197,13 +5261,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let iId = freshIdent "__arr_get_i"
         let aRef = HL.Var aId
         let iRef = HL.Var iId
-        let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
+        let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
         let elemBase =
             HL.IfRawBool(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.ArrayData))
         let addr = HL.Op(IAdd W64, [aRef; HL.Op(IAdd W64, [elemBase; HL.Op(IMul W64, [iRef; HL.Lit (HL.LInt 4L)])])])
-        (HL.Let([aId], aImp, HL.Let([iId], iImp, HL.Load(W32, LoadKind.ofWidth W32, addr))), TInt64, env'')
+        (HL.Let([aId], aImp, HL.Let([iId], iImp, fieldLoad (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>) "Value" addr)), TInt64, env'')
 
     // Arr.set: int64 → int64 → int64 → unit (store32 at offset 8 + i*4)
     | Call(None, mi, [aExpr; iExpr; vExpr]) when mi.Name = "set" && mi.DeclaringType.Name = "Arr" ->
@@ -5216,7 +5280,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let aRef = HL.Var aId
         let iRef = HL.Var iId
         let vRef = HL.Var vId
-        let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
+        let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
         let elemBase =
             HL.IfRawBool(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData),
@@ -5250,11 +5314,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         // Small layout: length in header bits 16-31. Large layout (sentinel set):
         // length is the full 32-bit field at LargeArrayLength (+4). Discriminate on
         // the current layout; promotion (small->large) is handled by push.
-        let oldLow = HL.Op(IAnd W64, [HL.Load(W32, LoadKind.ofWidth W32, aRef); HL.Lit (HL.LInt 0xFFFFL)])
+        let oldLow = HL.Op(IAnd W64, [headerWordLoad aRef; HL.Lit (HL.LInt 0xFFFFL)])
         let smallHeader = HL.Op(IOr W64, [oldLow; HL.Op(IShl W64, [nRef; HL.Lit (HL.LInt 16L)])])
         let smallStore = HL.Store(W32, aRef, smallHeader)
         let largeStore = HL.Store(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), arrayIntField nRef)
-        let curSmallLen = HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, aRef); HL.Lit (HL.LInt 16L)])
+        let curSmallLen = HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)])
         (HL.Let([aVar], aImp,
             HL.Let([nVar], nImp,
                 HL.IfRawBool(HL.Op(ICmp(W64, Eq), [curSmallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
@@ -5318,10 +5382,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let curVar = Ident.gen "__arrfin_cur"
         let aRef = HL.Var aVar
         let sentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-        let smallLen16 = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
+        let smallLen16 = HL.Op(IAnd W64, [HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
         let isLarge = HL.Op(ICmp(W64, Eq), [smallLen16; HL.Lit (HL.LInt sentinel)])
         // Small layout: len in bits 16-31, capacity (smi) @+4, elements @+8.
-        let len = HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, aRef); HL.Lit (HL.LInt 16L)])
+        let len = HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)])
         let capRaw = HL.Load(W32, LoadKind.ofWidth W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt 4L)]))
         let capValue = HL.Op(IShr W64, [capRaw; HL.Lit (HL.LInt 3L)])
         let hasCap = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [capRaw; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt 1L)])
@@ -5342,7 +5406,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             HL.IfRawBool(HL.Op(ICmp(W64, Gt), [newEnd; HL.Var curVar]),
                 runtimeBuiltin "AllocPtrSet" [newEnd],
                 HL.Lit(HL.LInt 0L)))
-        let offset = HL.Op(ISub W64, [aRef; runtimeBuiltin "HeapBase" []])
+        let offset = heapRefOfAddress aRef
         (HL.Let([aVar], aImp, HL.Seq(bump, offset)), TInt64, env')
 
     // Arr.copy: dst dstIdx src srcIdx len → unit (element copy loop, 32-bit elements)
@@ -5365,12 +5429,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         // Each side's element base is ArrayData (small) or LargeArrayData
         // (large), per its own sentinel.
         let baseOf (r: HL.Expr) =
-            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, r); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)]); HL.Lit (HL.LInt sentinel)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Op(IShrU W64, [headerWordLoad r; HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)]); HL.Lit (HL.LInt sentinel)]),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.ArrayData))
         let srcAddr = HL.Op(IAdd W64, [srcRef; HL.Op(IAdd W64, [HL.Var (Ident.gen sBaseVar); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 4L)])])])
         let dstAddr = HL.Op(IAdd W64, [dstRef; HL.Op(IAdd W64, [HL.Var (Ident.gen dBaseVar); HL.Op(IMul W64, [HL.Op(IAdd W64, [dstIdxImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 4L)])])])
-        let copyOne = HL.Store(W32, dstAddr, HL.Load(W32, LoadKind.ofWidth W32, srcAddr))
+        let copyOne = HL.Store(W32, dstAddr, fieldLoad (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>) "Value" srcAddr)
         let loopBody =
             HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen iVar); HL.Var (Ident.gen endVar)]),
                 HL.Seq(copyOne,
@@ -5396,7 +5460,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let storeHeader = HL.Store(W32, HL.Var (Ident.gen v), HL.Lit (HL.LInt 0x4200L))  // uniform header: tag=0, magic=0x42, slotCount=0
         let storeBits = HL.Store(W64, HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 4L)]), bitsImp)
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 16L)])]
-        let offset = HL.Op(ISub W64, [HL.Var (Ident.gen v); runtimeBuiltin "HeapBase" []])
+        let offset = heapRefOfAddress (HL.Var (Ident.gen v))
         (HL.Let([Ident.gen v], runtimeBuiltin "AllocPtr" [],
             HL.Seq(storeHeader, HL.Seq(storeBits, HL.Seq(bump, offset)))), TInt64, env')
 
@@ -5512,7 +5576,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             // The function's declared result kind: its body's F# type.
             match valueKindOfType funcBody.Type with
             | Some kind -> IdentKinds.declareResult (Map.find var functionIds) kind
-            | None -> ()
+            | None -> IdentKinds.declareResultUnknown (Map.find var functionIds)
             let envForBody, hlParams = bindFunctionParams envWithFunctions var params_
             let (bodyImp, _, _) = compileExpr envForBody funcBody
             // A JS-callable function's parameters are roots by convention.

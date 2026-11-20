@@ -34,7 +34,17 @@ and StructField = {
     Name: string
     Type: LayoutType
     Offset: int
+    /// What the field holds, as the layout declares it (`TaggedValueAttribute`): a read of it states this kind.
+    Kind: Js.IR.Types.ValueKind
 }
+
+/// Declares a layout field that holds a tagged value word (a Smi, a constant or a compressed heap
+/// reference): a read of it states ValueKind.Value. Every other integer field of a layout holds an
+/// integer (a header word, a count, flags, a hash, a shape id, a native address) and a read of it
+/// states ValueKind.Int; a float field states ValueKind.Float.
+[<AttributeUsage(AttributeTargets.Field ||| AttributeTargets.Property, AllowMultiple = false)>]
+type TaggedValueAttribute() =
+    inherit Attribute()
 
 /// Get size of a primitive type
 let primSize = function
@@ -69,16 +79,16 @@ let alignTo offset alignment =
     if rem = 0 then offset else offset + (alignment - rem)
 
 /// Compute struct layout from field types (C-style sequential layout)
-let computeLayout (name: string) (fields: (string * LayoutType) list) : StructLayout =
+let computeLayout (name: string) (fields: (string * LayoutType * Js.IR.Types.ValueKind) list) : StructLayout =
     let mutable offset = 0
     let mutable maxAlign = 1
 
     let layoutFields =
-        fields |> List.map (fun (fname, ftype) ->
+        fields |> List.map (fun (fname, ftype, kind) ->
             let align = layoutAlignment ftype
             maxAlign <- max maxAlign align
             offset <- alignTo offset align
-            let field = { Name = fname; Type = ftype; Offset = offset }
+            let field = { Name = fname; Type = ftype; Offset = offset; Kind = kind }
             offset <- offset + layoutSize ftype
             field)
 
@@ -126,17 +136,27 @@ let rec typeToLayout (t: Type) : LayoutType =
     else
         failwithf "Unsupported type for layout: %s" t.FullName
 
+/// The kind a layout declares for a field of type `t` (TaggedValueAttribute).
+and private fieldKind (declaresValue: bool) (t: Type) : Js.IR.Types.ValueKind =
+    if declaresValue then Js.IR.Types.ValueKind.Value
+    elif t = typeof<float> || t = typeof<float32> then Js.IR.Types.ValueKind.Float
+    else Js.IR.Types.ValueKind.Int
+
 /// Get struct layout from .NET type (cached)
 and getStructLayout (t: Type) : StructLayout =
     layoutCache.GetOrAdd(t, fun t ->
         let fields =
             if FSharpType.IsRecord t then
                 FSharpType.GetRecordFields t
-                |> Array.map (fun pi -> (pi.Name, typeToLayout pi.PropertyType))
+                |> Array.map (fun pi ->
+                    let declared = pi.IsDefined(typeof<TaggedValueAttribute>, false)
+                    (pi.Name, typeToLayout pi.PropertyType, fieldKind declared pi.PropertyType))
                 |> Array.toList
             else
                 t.GetFields(BindingFlags.Public ||| BindingFlags.Instance)
-                |> Array.map (fun fi -> (fi.Name, typeToLayout fi.FieldType))
+                |> Array.map (fun fi ->
+                    let declared = fi.IsDefined(typeof<TaggedValueAttribute>, false)
+                    (fi.Name, typeToLayout fi.FieldType, fieldKind declared fi.FieldType))
                 |> Array.toList
         computeLayout t.Name fields)
 

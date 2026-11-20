@@ -35,7 +35,7 @@ type PropHash = int64
 type PropDescriptor =
     val mutable NameHash: int64    // Property name hash (8 bytes)
     val mutable SlotIndex: int32   // Slot index within object (4 bytes)
-    val mutable NameStr: int32     // Tagged string value for property name (4 bytes)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable NameStr: int32     // Tagged string value for property name (4 bytes)
     val mutable NameSymbol: int32  // Interned property name symbol (4 bytes; 0 = unknown)
     val mutable Padding: int32     // Keep descriptor size 8-byte aligned
 
@@ -159,8 +159,8 @@ type RuntimeContext =
     //   [8:8]  = Handler address (catch block code)
     //   [16:8] = Saved RBP (frame to restore on catch)
     // Microtask queue (for promises)
-    val mutable MicrotaskQueueHead: int64     // [120:8] Head of microtask queue (first node)
-    val mutable MicrotaskQueueTail: int64     // [128:8] Tail of microtask queue (last node)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable MicrotaskQueueHead: int64     // [120:8] Head of microtask queue (first node)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable MicrotaskQueueTail: int64     // [128:8] Tail of microtask queue (last node)
     // Global object
     val mutable GlobalThis: int32             // [136:4] globalThis heap offset (tagged Val)
     val mutable GlobalThisPad: int32          // [140:4] Padding for alignment
@@ -168,40 +168,40 @@ type RuntimeContext =
     val mutable ValidityCellBase: int64       // [144:8] Base address of validity cell array
     val mutable NextValidityCell: int64       // [152:8] Next byte offset to allocate (starts at 4)
     // Function prototype for method dispatch on closures
-    val mutable FunctionProtoAddr: int64      // [160:8] Compressed pointer to Function.prototype object (0 = not set)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable FunctionProtoAddr: int64      // [160:8] Compressed pointer to Function.prototype object (0 = not set)
     // GC: entry point RBP (top of JIT stack for GC stack scanning)
     val mutable EntryRBP: int64              // [168:8] RBP from main entry (top of JIT stack)
     // Console output buffer (shared with host for stdout/browser console)
     val mutable ConsoleOutputBase: int64      // [176:8] Base address of console output buffer
     val mutable ConsoleOutputPos: int64       // [184:8] Current write position in buffer
     // Exception value (written by ThrowWithUnwind and lexical throw, read by handler)
-    val mutable ExceptionValue: int64        // [192:8] Current exception value
+    [<Js.IR.StructLayout.TaggedValue>] val mutable ExceptionValue: int64        // [192:8] Current exception value
     // Primitive prototype addresses (for method dispatch on strings, numbers, booleans)
-    val mutable StringProtoAddr: int64       // [200:8] Compressed pointer to String.prototype object
-    val mutable NumberProtoAddr: int64       // [208:8] Compressed pointer to Number.prototype object
-    val mutable BooleanProtoAddr: int64      // [216:8] Compressed pointer to Boolean.prototype object
-    val mutable ArrayProtoAddr: int64        // [224:8] Compressed pointer to Array.prototype object
+    [<Js.IR.StructLayout.TaggedValue>] val mutable StringProtoAddr: int64       // [200:8] Compressed pointer to String.prototype object
+    [<Js.IR.StructLayout.TaggedValue>] val mutable NumberProtoAddr: int64       // [208:8] Compressed pointer to Number.prototype object
+    [<Js.IR.StructLayout.TaggedValue>] val mutable BooleanProtoAddr: int64      // [216:8] Compressed pointer to Boolean.prototype object
+    [<Js.IR.StructLayout.TaggedValue>] val mutable ArrayProtoAddr: int64        // [224:8] Compressed pointer to Array.prototype object
     // Prebuilt TypeError objects (allocated by JS prelude, loaded by throw stub)
-    val mutable TypeErrorNullValue: int64       // [232:8] "Cannot read properties of null"
-    val mutable TypeErrorUndefinedValue: int64  // [240:8] "Cannot read properties of undefined"
-    val mutable ObjectProtoAddr: int64          // [248:8] Compressed pointer to Object.prototype object
+    [<Js.IR.StructLayout.TaggedValue>] val mutable TypeErrorNullValue: int64       // [232:8] "Cannot read properties of null"
+    [<Js.IR.StructLayout.TaggedValue>] val mutable TypeErrorUndefinedValue: int64  // [240:8] "Cannot read properties of undefined"
+    [<Js.IR.StructLayout.TaggedValue>] val mutable ObjectProtoAddr: int64          // [248:8] Compressed pointer to Object.prototype object
     // Accessor (getter/setter) communication fields
-    val mutable AccessorGetterFn: int64        // [256:8] Getter function (heap offset) for accessor sentinel
-    val mutable AccessorThisObj: int64         // [264:8] This object (heap offset) for accessor sentinel
+    [<Js.IR.StructLayout.TaggedValue>] val mutable AccessorGetterFn: int64        // [256:8] Getter function (heap offset) for accessor sentinel
+    [<Js.IR.StructLayout.TaggedValue>] val mutable AccessorThisObj: int64         // [264:8] This object (heap offset) for accessor sentinel
     // RegExp prototype
-    val mutable RegExpProtoAddr: int64         // [272:8] Compressed pointer to RegExp.prototype object
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RegExpProtoAddr: int64         // [272:8] Compressed pointer to RegExp.prototype object
     // Accessor setter communication fields
-    val mutable AccessorSetterFn: int64        // [280:8] Setter function (heap offset) for accessor sentinel
-    val mutable AccessorSetterThisObj: int64   // [288:8] This object (heap offset) for setter accessor
-    val mutable AccessorSetterValue: int64     // [296:8] Value to pass to setter function
+    [<Js.IR.StructLayout.TaggedValue>] val mutable AccessorSetterFn: int64        // [280:8] Setter function (heap offset) for accessor sentinel
+    [<Js.IR.StructLayout.TaggedValue>] val mutable AccessorSetterThisObj: int64   // [288:8] This object (heap offset) for setter accessor
+    [<Js.IR.StructLayout.TaggedValue>] val mutable AccessorSetterValue: int64     // [296:8] Value to pass to setter function
     // Proxy dispatch fields
-    val mutable ProxyTarget: int64             // [304:8] Proxy target object (0 = not in proxy dispatch)
-    val mutable ProxyPropKey: int64            // [312:8] Property name string for proxy trap call
-    val mutable ProxyReceiver: int64           // [320:8] Proxy receiver (the proxy itself)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable ProxyTarget: int64             // [304:8] Proxy target object (0 = not in proxy dispatch)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable ProxyPropKey: int64            // [312:8] Property name string for proxy trap call
+    [<Js.IR.StructLayout.TaggedValue>] val mutable ProxyReceiver: int64           // [320:8] Proxy receiver (the proxy itself)
     // Unicode Character Database (pinned pointer to ucd.dat bytes)
     val mutable UcdBaseAddr: int64             // [328:8] Base address of pinned UCD blob
     // Retired compatibility slot; number formatting is JIT-owned.
-    val mutable NumToStrFuncPtr: int64         // [336:8] Reserved
+    [<Js.IR.StructLayout.TaggedValue>] val mutable NumToStrFuncPtr: int64         // [336:8] Reserved
     // UCD trie table offsets (relative to UcdBaseAddr)
     val mutable UcdCoreOff: int64              // [344:8] CORE table offset
     val mutable UcdBprpOff: int64              // [352:8] BPRP table offset
@@ -218,16 +218,16 @@ type RuntimeContext =
     val mutable RegexScratchBase: int64        // [408:8] Base address of regex scratch buffer
     val mutable RegexScratchSize: int64        // [416:8] Size of regex scratch buffer in bytes
     val mutable CurrentBaselineFtIdx: int64    // [424:8] Current baseline function table index (-1 = main/unknown)
-    val mutable BridgeSymbolScriptStarted: int64 // [432:8] Bridge-private symbol/value slot
-    val mutable BridgeSymbolCeUp: int64          // [440:8] Bridge-private symbol/value slot
-    val mutable BridgeSymbolHostHandle: int64    // [448:8] Bridge-private symbol/value slot
-    val mutable BridgeSymbolAttrStore: int64     // [456:8] Bridge-private symbol/value slot
+    [<Js.IR.StructLayout.TaggedValue>] val mutable BridgeSymbolScriptStarted: int64 // [432:8] Bridge-private symbol/value slot
+    [<Js.IR.StructLayout.TaggedValue>] val mutable BridgeSymbolCeUp: int64          // [440:8] Bridge-private symbol/value slot
+    [<Js.IR.StructLayout.TaggedValue>] val mutable BridgeSymbolHostHandle: int64    // [448:8] Bridge-private symbol/value slot
+    [<Js.IR.StructLayout.TaggedValue>] val mutable BridgeSymbolAttrStore: int64     // [456:8] Bridge-private symbol/value slot
     val mutable SymbolCtorAddr: int64            // [464:8] Active Symbol constructor
-    val mutable SymbolProtoAddr: int64           // [472:8] Active Symbol.prototype
-    val mutable SymbolIteratorValue: int64       // [480:8] Active Symbol.iterator value
-    val mutable SymbolToPrimitiveValue: int64    // [488:8] Active Symbol.toPrimitive value
-    val mutable SymbolToStringTagValue: int64    // [496:8] Active Symbol.toStringTag value
-    val mutable SymbolHasInstanceValue: int64    // [504:8] Active Symbol.hasInstance value
+    [<Js.IR.StructLayout.TaggedValue>] val mutable SymbolProtoAddr: int64           // [472:8] Active Symbol.prototype
+    [<Js.IR.StructLayout.TaggedValue>] val mutable SymbolIteratorValue: int64       // [480:8] Active Symbol.iterator value
+    [<Js.IR.StructLayout.TaggedValue>] val mutable SymbolToPrimitiveValue: int64    // [488:8] Active Symbol.toPrimitive value
+    [<Js.IR.StructLayout.TaggedValue>] val mutable SymbolToStringTagValue: int64    // [496:8] Active Symbol.toStringTag value
+    [<Js.IR.StructLayout.TaggedValue>] val mutable SymbolHasInstanceValue: int64    // [504:8] Active Symbol.hasInstance value
     val mutable NameTableBase: int64             // [512:8] Native NameEntry table base
     val mutable NameTableCount: int64            // [520:8] Number of allocated name symbols
     val mutable NameTableCapacity: int64         // [528:8] Allocated NameEntry capacity
@@ -241,13 +241,13 @@ type RuntimeContext =
     val mutable Unused592: int64                  // [592:8] unused
     val mutable JsonParseNext: int64              // [600:8] next input offset from JSON parser helpers
     val mutable JsonParseSourceSlot: int64        // [608:8] native root slot for active JSON source string
-    val mutable FetchResponseFactory: int64       // [616:8] bridge-private function value for fetch response construction
-    val mutable FetchCompleteHandler: int64       // [624:8] bridge-private function value for fetch/XHR completion dispatch
-    val mutable WsDispatchHandler: int64          // [632:8] bridge-private function value for WebSocket event dispatch
-    val mutable RuntimeScratchRoot0: int64        // [640:8] transient JIT runtime root
-    val mutable RuntimeScratchRoot1: int64        // [648:8] transient JIT runtime root
-    val mutable RuntimeScratchRoot2: int64        // [656:8] transient JIT runtime root
-    val mutable RuntimeScratchRoot3: int64        // [664:8] transient JIT runtime root
+    [<Js.IR.StructLayout.TaggedValue>] val mutable FetchResponseFactory: int64       // [616:8] bridge-private function value for fetch response construction
+    [<Js.IR.StructLayout.TaggedValue>] val mutable FetchCompleteHandler: int64       // [624:8] bridge-private function value for fetch/XHR completion dispatch
+    [<Js.IR.StructLayout.TaggedValue>] val mutable WsDispatchHandler: int64          // [632:8] bridge-private function value for WebSocket event dispatch
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RuntimeScratchRoot0: int64        // [640:8] transient JIT runtime root
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RuntimeScratchRoot1: int64        // [648:8] transient JIT runtime root
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RuntimeScratchRoot2: int64        // [656:8] transient JIT runtime root
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RuntimeScratchRoot3: int64        // [664:8] transient JIT runtime root
     val mutable PropertyLookupFound: int64        // [672:8] last property lookup found bit
     // Native shape transition side table. Shape descriptors can use their full
     // block for properties/overflow links, so transitions must live separately.
@@ -256,9 +256,9 @@ type RuntimeContext =
     val mutable ShapeTransitionEntriesBase: int64 // [696:8] dense ShapeTransitionEntry array
     val mutable ShapeTransitionEntryCapacity: int64 // [704:8] entry capacity
     val mutable ShapeTransitionCount: int64       // [712:8] used entry count
-    val mutable TypedArraySetFn: int64            // [720:8] shared TypedArray.prototype.set function
-    val mutable TypedArraySubarrayFn: int64       // [728:8] shared TypedArray.prototype.subarray function
-    val mutable TypedArraySliceFn: int64          // [736:8] shared TypedArray.prototype.slice function
+    [<Js.IR.StructLayout.TaggedValue>] val mutable TypedArraySetFn: int64            // [720:8] shared TypedArray.prototype.set function
+    [<Js.IR.StructLayout.TaggedValue>] val mutable TypedArraySubarrayFn: int64       // [728:8] shared TypedArray.prototype.subarray function
+    [<Js.IR.StructLayout.TaggedValue>] val mutable TypedArraySliceFn: int64          // [736:8] shared TypedArray.prototype.slice function
     // Hidden-shape tables for object-attached engine-private hidden slots.
     val mutable HiddenShapeTransitionBucketsBase: int64 // [744:8] hidden-shape transition bucket heads
     val mutable HiddenShapeTransitionCount: int64  // [752:8] used hidden-shape transition count
@@ -267,14 +267,14 @@ type RuntimeContext =
     val mutable HiddenShapeCount: int64            // [776:8] used hidden shape count
     val mutable HiddenSlotICEntriesBase: int64     // [784:8] hidden-slot monomorphic IC entries
     val mutable HiddenSlotICEntryCapacity: int64   // [792:8] hidden-slot monomorphic IC capacity
-    val mutable RuntimeScratchRoot4: int64         // [800:8] transient JIT runtime root
-    val mutable RuntimeScratchRoot5: int64         // [808:8] transient JIT runtime root
-    val mutable RuntimeScratchRoot6: int64         // [816:8] transient JIT runtime root
-    val mutable DomNodeForHandleFunction: int64    // [824:8] bridge-private DOM handle wrapper
-    val mutable DomHostHandleOfFunction: int64     // [832:8] bridge-private DOM host-handle getter
-    val mutable DomScriptDidLoadHandler: int64     // [840:8] bridge-private script load callback
-    val mutable TimerRunForFunction: int64         // [848:8] bridge-private event-loop runner
-    val mutable WebRtcDispatchHandler: int64       // [856:8] bridge-private function value for WebRTC event dispatch
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RuntimeScratchRoot4: int64         // [800:8] transient JIT runtime root
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RuntimeScratchRoot5: int64         // [808:8] transient JIT runtime root
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RuntimeScratchRoot6: int64         // [816:8] transient JIT runtime root
+    [<Js.IR.StructLayout.TaggedValue>] val mutable DomNodeForHandleFunction: int64    // [824:8] bridge-private DOM handle wrapper
+    [<Js.IR.StructLayout.TaggedValue>] val mutable DomHostHandleOfFunction: int64     // [832:8] bridge-private DOM host-handle getter
+    [<Js.IR.StructLayout.TaggedValue>] val mutable DomScriptDidLoadHandler: int64     // [840:8] bridge-private script load callback
+    [<Js.IR.StructLayout.TaggedValue>] val mutable TimerRunForFunction: int64         // [848:8] bridge-private event-loop runner
+    [<Js.IR.StructLayout.TaggedValue>] val mutable WebRtcDispatchHandler: int64       // [856:8] bridge-private function value for WebRTC event dispatch
     // Engine-private overflow for accessor setters that do not fit in hidden slots.
     val mutable AccessorSetterOverflowBucketsBase: int64 // [864:8] int64 bucket heads
     val mutable AccessorSetterOverflowBucketCapacity: int64 // [872:8] power-of-two bucket count
@@ -844,7 +844,7 @@ type PolyICData =
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type NamedICData =
     val mutable Payload: PolyICData
-    val mutable NameStr: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable NameStr: int32
     val mutable NameMagic: int32
     val mutable PropHash: int64
 

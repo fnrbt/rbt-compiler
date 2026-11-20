@@ -141,12 +141,12 @@ type Arr<'T> with
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsArrayHeader =
     val mutable Packed: uint32      // [tag:8|magic:8|length:16]
-    val mutable Companion: int32    // Companion/expando pointer
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Companion: int32    // Companion/expando pointer
 
 /// JS Array element (compressed pointer)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsArrayElem =
-    val mutable Value: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Value: int32
 
 /// Large array (heap tag 4, discriminated by packed bits 16-31 == 0xFFFF sentinel):
 /// flat layout [packed:4][length:4 full-32-bit][capacity:4][mapRef:4][elements...].
@@ -157,7 +157,7 @@ type JsLargeArrayHeader =
     val mutable Packed: uint32      // [tag:8|magic:8|0xFFFF sentinel]
     val mutable Length: int32       // full 32-bit element count
     val mutable Capacity: int32     // element capacity
-    val mutable MapRef: int32       // per-object dynamic-map ref (0 = none); GC-traced
+    [<Js.IR.StructLayout.TaggedValue>] val mutable MapRef: int32       // per-object dynamic-map ref (0 = none); GC-traced
 
 /// JS Object: FIXED 20-byte struct [packed:4][shapeId:4][props*:4][dynMap*:4][hidden*:4].
 /// Named-prop VALUES live out-of-line in the JsPropsArray that Props points to (slot 0 = proto
@@ -167,14 +167,14 @@ type JsLargeArrayHeader =
 type JsObjectHeader =
     val mutable Packed: int32
     val mutable ShapeId: int32
-    val mutable Props: int32     // -> JsPropsArray (compressed offset; 0 = no props)
-    val mutable DynMap: int32    // -> per-object dynamic-key map (0 = none)
-    val mutable Hidden: int32    // -> hidden-storage companion (0 = none)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Props: int32     // -> JsPropsArray (compressed offset; 0 = no props)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable DynMap: int32    // -> per-object dynamic-key map (0 = none)
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Hidden: int32    // -> hidden-storage companion (0 = none)
 
 /// JS Object slot (compressed pointer)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsObjectSlot =
-    val mutable Value: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Value: int32
 
 /// Out-of-line property values store: [packed:4 = tag:8|magic:8|capacity:16][slot0][slot1]...
 /// Heap tag = PropsArrayTag (8). Indexed by the shape's slot index. Reallocated on growth.
@@ -189,11 +189,11 @@ type JsPropsArrayHeader =
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsDynMapHeader =
     val mutable Packed: uint32
-    val mutable Reserved0: int32
-    val mutable Reserved1: int32
-    val mutable CountSmi: int32
-    val mutable CapacitySmi: int32
-    val mutable Buckets: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Reserved0: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Reserved1: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable CountSmi: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable CapacitySmi: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Buckets: int32
 
 /// One open-addressing slot of a dyn-map buckets array. Key=0 is an empty slot,
 /// Value=7 (deleted sentinel) is a tombstone. Both are heap refs (GC-forwarded).
@@ -203,8 +203,8 @@ type JsDynMapHeader =
 /// dynmap-perf-rework memory.
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsDynMapEntry =
-    val mutable Key: int32
-    val mutable Value: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Key: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Value: int32
 
 /// JS Function header: [packed:4 = tag:8|magic:8|gcSlotCount:16]
 /// followed by [funcIdx][companion][name][captures...].
@@ -212,8 +212,8 @@ type JsDynMapEntry =
 type JsFunctionHeader =
     val mutable Packed: int32
     val mutable FuncIdx: int32
-    val mutable Companion: int32
-    val mutable Name: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Companion: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Name: int32
 
 /// JS String header: [packed:4 = tag:8|magic:8|length:16]
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
@@ -248,7 +248,7 @@ type FSharpAggregateHeader =
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsForwardingHeader =
     val mutable Tag: int32
-    val mutable Forwarded: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Forwarded: int32
 
 /// Native shape header: [propCount:4][objectSize:4][flags:4][validityCellIdx:4]
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
@@ -263,7 +263,7 @@ type NativeShapeHeader =
 type NativePropDescriptor =
     val mutable NameHash: int64
     val mutable SlotIndex: int32
-    val mutable NameStr: int32
+    [<Js.IR.StructLayout.TaggedValue>] val mutable NameStr: int32
     val mutable NameSymbol: int32
     val mutable Padding: int32
 
@@ -285,7 +285,7 @@ type ArgumentsHeader =
 /// Arguments element (full 64-bit JsVal)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
 type ArgumentsElem =
-    val mutable Value: int64
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Value: int64
 
 /// Object header with full 64-bit shape (for runtime use)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
@@ -295,7 +295,7 @@ type RuntimeObjectHeader =
 /// Object slot with full 64-bit value
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
 type RuntimeSlot =
-    val mutable Value: int64
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Value: int64
 
 /// Engine-private hidden slot shape entry. Hidden shapes are stored out of the
 /// JS heap; storage objects keep only the compact hidden shape id.

@@ -186,9 +186,13 @@ type LoadKind = LoadKind of ValueKind * KindSource
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
 module LoadKind =
     /// A load whose creator states nothing: by the width's convention, a 32-bit load holds a
-    /// tagged value, a 64/16/8-bit one an integer (assumed).
+    /// tagged value and a 64-bit one an integer (assumed); an 8- or 16-bit load holds an integer
+    /// (stated: no reference is that narrow).
     let ofWidth (w: Width) =
-        LoadKind((if w = W32 then ValueKind.Value else ValueKind.Int), KindSource.Assumed)
+        match w with
+        | W8 | W16 -> LoadKind(ValueKind.Int, KindSource.Stated)
+        | W32 -> LoadKind(ValueKind.Value, KindSource.Assumed)
+        | W64 -> LoadKind(ValueKind.Int, KindSource.Assumed)
     /// A load of a field whose layout declares its kind.
     let stated (kind: ValueKind) = LoadKind(kind, KindSource.Stated)
 
@@ -229,6 +233,13 @@ module IdentKinds =
                     conflictingResults.Add id |> ignore
                 | true, _ -> ()
                 | false, _ -> results.[id] <- kind)
+
+    /// The function `id` returns values whose kind its front-end cannot state: no function of
+    /// that identifier has a result kind (identifiers of local functions repeat across units).
+    let declareResultUnknown (id: Js.IR.Ident.Ident) =
+        lock results (fun () ->
+            results.Remove id |> ignore
+            conflictingResults.Add id |> ignore)
 
     let tryResult (id: Js.IR.Ident.Ident) : ValueKind option =
         lock results (fun () ->
