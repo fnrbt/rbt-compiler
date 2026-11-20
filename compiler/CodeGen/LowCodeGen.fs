@@ -160,12 +160,39 @@ type SafepointRootTable =
             | _ -> None
         | None -> None
 
+/// JS_GC_ROOTS_BY_USE=1: roots from the usage inference alone, ignoring stated kinds (comparison only).
+let private rootsByUse =
+    lazy (System.Environment.GetEnvironmentVariable("JS_GC_ROOTS_BY_USE") = "1")
+
+/// The root decision a register's stated kind makes: a stated Value / Ref is a root, a stated
+/// Int / RawAddr / Float never is. None for an assumed kind: the usage inference decides (until
+/// stage 3 removes it).
+let private statedRoot (v: VReg) : bool voption =
+    if v.Source = KindSource.Stated && not rootsByUse.Value then ValueSome(ValueKind.isRoot v.Kind)
+    else ValueNone
+
+/// Root classification of the registers being compiled. Whatever a binding site infers, a
+/// register whose kind is stated is classified by its kind (statedRoot).
+type RootKindTable() =
+    let table = System.Collections.Generic.Dictionary<VReg, bool>()
+    member _.Item
+        with get (v: VReg) = table.[v]
+        and set (v: VReg) (inferred: bool) =
+            table.[v] <- (match statedRoot v with ValueSome r -> r | ValueNone -> inferred)
+    member _.TryGetValue(v: VReg, [<System.Runtime.InteropServices.Out>] value: byref<bool>) = table.TryGetValue(v, &value)
+    member _.ContainsKey(v: VReg) = table.ContainsKey v
+    member _.Remove(v: VReg) = table.Remove v
+    interface System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<VReg, bool>> with
+        member _.GetEnumerator() = (table :> System.Collections.Generic.IEnumerable<_>).GetEnumerator()
+    interface System.Collections.IEnumerable with
+        member _.GetEnumerator() = (table :> System.Collections.IEnumerable).GetEnumerator()
+
 type AllocCtx = {
     mutable FreeRegs: Reg list
     mutable FreeStackSlots: int list
     VRegLoc: System.Collections.Generic.Dictionary<VReg, Location>
     VRegBindCounts: System.Collections.Generic.Dictionary<VReg, int>
-    RootKinds: System.Collections.Generic.Dictionary<VReg, bool>
+    RootKinds: RootKindTable
     KnownAllocPtrs: System.Collections.Generic.HashSet<VReg>
     KnownFreshHeapRefs: System.Collections.Generic.HashSet<VReg>
     GcHomes: System.Collections.Generic.Dictionary<VReg, int>
@@ -347,6 +374,8 @@ let mutable private diagGcStackMapMaxRootSlots = 0
 let mutable private diagGcStackMapMaxBitmapWords = 0
 let mutable private currentCompileFuncName = ""
 let mutable private currentRootTraceFilter : string option = None
+/// JS_DEBUG_VREG_MAP_FUNC, read at each compile.
+let private vregMapFuncSetting () = System.Environment.GetEnvironmentVariable("JS_DEBUG_VREG_MAP_FUNC")
 /// JS_GC_ROOT_TRACE_FUNC, read at each compile.
 let private rootTraceFuncSetting () = System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC")
 
@@ -1631,18 +1660,10 @@ type private ContextLoadResolver() =
 let private externalBuiltinParamRoots =
     System.Collections.Generic.Dictionary<string, bool array>(System.StringComparer.Ordinal)
 
-/// Reference parameters DECLARED by the runtime, by builtin (or local helper) name.
-/// The body of a function shows that a parameter is a reference when it
-/// dereferences it or stores it into an object; a parameter that is only passed
-/// on - through an indirect call, or to a builtin that is compiled later - shows
-/// nothing, and its type is int64 like everything else. Those are declared
-/// (js/Runtime/Builtins.fs, `referenceParameterDeclarations`); the lint
-/// ([gc-unrooted-lint], JS_GC_RAWPTR_LINT=1) lists the candidates.
-let private declaredBuiltinParamRoots =
-    System.Collections.Generic.Dictionary<string, Set<int>>(System.StringComparer.Ordinal)
-
+/// Reference parameters DECLARED by the runtime (BuiltinMetadata.declareReferenceParameters):
+/// lowering states them as Value parameters; the usage inference starts from them.
 let declareBuiltinReferenceParams (name: string) (indexes: int list) =
-    declaredBuiltinParamRoots.[name] <- Set.ofList indexes
+    BuiltinMetadata.declareReferenceParameters name indexes
 
 /// Offsets of the context fields that hold a JS value (the collector scans and
 /// updates them). A 64-bit load of one is a JS value like a 32-bit load from an
@@ -1652,9 +1673,7 @@ let private contextRootSlotOffsets = System.Collections.Generic.HashSet<int64>()
 let declareContextRootSlots (offsets: int64 list) =
     for o in offsets do contextRootSlotOffsets.Add o |> ignore
 
-let private builtinNameOfFunction (name: string) =
-    let i = name.LastIndexOf '$'
-    if i > 0 && i < name.Length - 1 && name.Substring(i + 1) |> Seq.forall System.Char.IsDigit then name.Substring(0, i) else name
+let private builtinNameOfFunction (name: string) = BuiltinMetadata.builtinNameOfFunction name
 
 type private FunctionRootInfo = {
     FunctionParamRoots: Map<string, bool array>
@@ -1739,9 +1758,7 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
         let declared =
             if jsCallConvention then Set.empty
             else
-                match declaredBuiltinParamRoots.TryGetValue (builtinNameOfFunction func.Name) with
-                | true, indexes -> indexes
-                | false, _ -> Set.empty
+                BuiltinMetadata.referenceParametersOf func.Name
         Array.init func.Params.Length (fun i -> rootByConvention || Set.contains i declared)
 
     let cloneMask (mask: bool array) = Array.copy mask
@@ -1796,6 +1813,14 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
         (match Map.tryFind (match funcOpt with Some func -> func.Name | None -> "<main>") knownRefs with
          | Some refs -> for v in refs do certain.Add v |> ignore
          | None -> ())
+        // Stated kinds: a stated root is a certain JS value; a stated non-root is never one,
+        // and no use makes it a root.
+        LowIR.iterRegisters (fun v ->
+            match statedRoot v with
+            | ValueSome true -> certain.Add v |> ignore; vregRoots.[v] <- true
+            | ValueSome false -> vregRoots.[v] <- false
+            | ValueNone -> ()) expr
+        let addCertain (v: VReg) = statedRoot v <> ValueSome false && certain.Add v
         let observedParamRoots = System.Collections.Generic.Dictionary<string, bool array>()
         let atomRoot =
             function
@@ -1805,7 +1830,8 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
                 | true, isRoot -> isRoot
                 | false, _ -> not (Set.contains vr assigned)
 
-        let assign v isRoot =
+        let assign (v: VReg) isRoot =
+            let isRoot = match statedRoot v with ValueSome r -> r | ValueNone -> isRoot
             match vregRoots.TryGetValue v with
             | true, old ->
                 let merged = old || isRoot
@@ -1877,7 +1903,7 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
             match expr with
             | LetAtom(v, atom, body) ->
                 let changed = assign v (atomRoot atom)
-                let certainChanged = (match atom with Vreg a when certain.Contains a -> certain.Add v | _ -> false)
+                let certainChanged = (match atom with Vreg a when certain.Contains a -> addCertain v | _ -> false)
                 scan body || changed || certainChanged
             | LetPrim(v, prim, args, body) ->
                 let argsChanged = markPrimitiveRequiredArgs prim args
@@ -1893,7 +1919,7 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
             | LetLoad(v, width, _, body)
             | LetHeapLoad(v, width, _, _, body) ->
                 let changed = assign v (width = W32)
-                let certainChanged = width = W32 && certain.Add v
+                let certainChanged = width = W32 && addCertain v
                 scan body || changed || certainChanged
             | LetICGet(v, _, _, _, body) ->
                 let changed = assign v true
@@ -1911,7 +1937,7 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
                 recordCallParamRoots name args
                 let isRoot = callReturnRoot name
                 let changed = assign v isRoot
-                let certainChanged = isRoot && Map.containsKey name functionsByName && certain.Add v
+                let certainChanged = isRoot && Map.containsKey name functionsByName && addCertain v
                 scan body || changed || argsChanged || certainChanged
             | CallIndirect(v, _, _, body)
             | CallDirect(v, _, _, body)
@@ -1983,7 +2009,7 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
                     for (par, arg) in List.zip (List.truncate args.Length pars) (List.truncate pars.Length args) do
                         match arg with
                         | Vreg a when certain.Contains a ->
-                            if certain.Add par then anyChanged <- true
+                            if addCertain par then anyChanged <- true
                             if assign par true then anyChanged <- true
                         | _ -> ()
                     anyChanged
@@ -4020,6 +4046,10 @@ let private computeRawIntegerVRegs (pars: VReg list) (expr: Expr) : System.Colle
     if System.Environment.GetEnvironmentVariable "JS_GC_RAWINT" <> "0" then
         for v in defined do
             if not (jsUsed.Contains v) then raw.Add v |> ignore
+    // A register stated a root is never taken for a raw integer; one stated a non-root always is.
+    raw.RemoveWhere(fun v -> statedRoot v = ValueSome true) |> ignore
+    for p in pars do if statedRoot p = ValueSome false then raw.Add p |> ignore
+    LowIR.iterRegisters (fun v -> if statedRoot v = ValueSome false then raw.Add v |> ignore) expr
     raw
 
 /// `gc_addr_to_ref a`: the heap reference of the object at address `a` if the
@@ -9349,7 +9379,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts func.Body
-        RootKinds = System.Collections.Generic.Dictionary()
+        RootKinds = RootKindTable()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
@@ -9635,7 +9665,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 FreeStackSlots = []
                 VRegLoc = System.Collections.Generic.Dictionary()
                 VRegBindCounts = computeVRegBindCounts func.Body
-                RootKinds = System.Collections.Generic.Dictionary()
+                RootKinds = RootKindTable()
                 KnownAllocPtrs = System.Collections.Generic.HashSet()
                 KnownFreshHeapRefs = System.Collections.Generic.HashSet()
                 GcHomes = System.Collections.Generic.Dictionary()
@@ -9719,7 +9749,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts prog.Main
-        RootKinds = System.Collections.Generic.Dictionary()
+        RootKinds = RootKindTable()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
@@ -11315,7 +11345,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             FreeStackSlots = []
             VRegLoc = System.Collections.Generic.Dictionary()
             VRegBindCounts = vregBindCounts
-            RootKinds = System.Collections.Generic.Dictionary()
+            RootKinds = RootKindTable()
             KnownAllocPtrs = System.Collections.Generic.HashSet()
             KnownFreshHeapRefs = System.Collections.Generic.HashSet()
             GcHomes = System.Collections.Generic.Dictionary()
@@ -11397,7 +11427,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             eprintfn "  flattenS calls=%d fallbacks=%d" (diagFlattenSCalls-flatBefore) (diagFlattenSFallback-flatFallBefore)
         // Step 3: compute frame size
         let frameSize = computeFrameSize ctx initialStackOffset
-        match System.Environment.GetEnvironmentVariable("JS_DEBUG_VREG_MAP_FUNC") with
+        match vregMapFuncSetting () with
         | null | "" -> ()
         | target when target = func.Name ->
             let entries =
@@ -11463,7 +11493,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts prog.Main
-        RootKinds = System.Collections.Generic.Dictionary()
+        RootKinds = RootKindTable()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
@@ -11506,7 +11536,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     currentCompileFuncName <- ""
     let tMainCompile = swMain.ElapsedMilliseconds
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset
-    match System.Environment.GetEnvironmentVariable("JS_DEBUG_VREG_MAP_FUNC") with
+    match vregMapFuncSetting () with
     | "<main>" ->
         let entries =
             mainCtx.VRegLoc

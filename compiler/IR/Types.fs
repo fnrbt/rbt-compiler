@@ -202,6 +202,26 @@ module IdentKinds =
             | true, kind -> Some kind
             | false, _ -> None)
 
+    let private results = System.Collections.Generic.Dictionary<Js.IR.Ident.Ident, ValueKind>()
+    let private conflictingResults = System.Collections.Generic.HashSet<Js.IR.Ident.Ident>()
+
+    /// The function `id` returns values of this kind (the front-end's declared result type).
+    let declareResult (id: Js.IR.Ident.Ident) (kind: ValueKind) =
+        lock results (fun () ->
+            if not (conflictingResults.Contains id) then
+                match results.TryGetValue id with
+                | true, old when old <> kind ->
+                    results.Remove id |> ignore
+                    conflictingResults.Add id |> ignore
+                | true, _ -> ()
+                | false, _ -> results.[id] <- kind)
+
+    let tryResult (id: Js.IR.Ident.Ident) : ValueKind option =
+        lock results (fun () ->
+            match results.TryGetValue id with
+            | true, kind -> Some kind
+            | false, _ -> None)
+
     /// `fresh` renames `old`: it has the same kind.
     let inheritKind (old: Js.IR.Ident.Ident) (fresh: Js.IR.Ident.Ident) =
         match tryFind old with

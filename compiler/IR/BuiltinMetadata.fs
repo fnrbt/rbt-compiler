@@ -855,6 +855,27 @@ let resultValueKind (name: string) : ValueKind option =
         | ResultIsNonRoot -> Some ValueKind.Int
         | ResultRootUnknown -> None
 
+/// The builtin a compiled function implements: its name without a "$<n>" suffix.
+let builtinNameOfFunction (name: string) =
+    let i = name.LastIndexOf '$'
+    if i > 0 && i < name.Length - 1 && name.Substring(i + 1) |> Seq.forall Char.IsDigit then name.Substring(0, i) else name
+
+/// Parameters a runtime builtin DECLARES to hold JS values, by builtin name (the runtime's
+/// referenceParameterDeclarations): a parameter only passed on shows nothing in the body, and
+/// its F# type is int64 like everything else. Lowering states them as Value parameters.
+let private declaredReferenceParameters =
+    Collections.Generic.Dictionary<string, Set<int>>(StringComparer.Ordinal)
+
+let declareReferenceParameters (name: string) (indexes: int list) =
+    lock declaredReferenceParameters (fun () -> declaredReferenceParameters.[name] <- Set.ofList indexes)
+
+/// The declared reference parameters of the function `functionName` (a builtin or its local helper).
+let referenceParametersOf (functionName: string) : Set<int> =
+    lock declaredReferenceParameters (fun () ->
+        match declaredReferenceParameters.TryGetValue (builtinNameOfFunction functionName) with
+        | true, indexes -> indexes
+        | false, _ -> Set.empty)
+
 let semanticDomain (name: string) =
     match name with
     | _ when packBuiltinFacts.Count > 0 && packBuiltinFacts.ContainsKey name -> packBuiltinFacts.[name].Domain
