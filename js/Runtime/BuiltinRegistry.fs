@@ -471,7 +471,8 @@ let private registerBuiltinGroupCompiledAs (compileMode: QLang.BuiltinMode optio
         let paramEnv : QLang.TypeEnv =
             { Types = parameters |> List.map (fun p -> Js.IR.Ident.name p, QLang.TInt64) |> Map.ofList
               VarIds = Map.empty
-              NameIds = paramIds |> Map.ofList }
+              NameIds = paramIds |> Map.ofList
+              Functions = Set.empty }
         let ctx: QLang.CompileCtx =
             { TypeEnv = paramEnv
               LocalFuncs = localFuncNames

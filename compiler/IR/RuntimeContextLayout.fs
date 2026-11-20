@@ -169,9 +169,9 @@ let setContextAddress (address: int64) = contextAddress <- address
 let loadKindAt (offset: int64) : LoadKind =
     let isRoot = lock rootSlotOffsets (fun () -> rootSlotOffsets.Contains offset)
     if isRoot then LoadKind.stated ValueKind.Value
-    else LoadKind.ofWidth W64
+    else LoadKind.stated ValueKind.Int
 
 /// The kind of a 64-bit load of absolute address `address`: a context field's, when it is one.
 let loadKindAtAddress (address: int64) : LoadKind =
-    if contextAddress = 0L then LoadKind.ofWidth W64
+    if contextAddress = 0L then LoadKind.stated ValueKind.Int
     else loadKindAt (address - contextAddress)

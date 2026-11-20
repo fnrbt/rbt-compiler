@@ -609,7 +609,7 @@ let private isFloatIntrinsic = function
 /// tagged value.
 let primResult (id: int) (prim: Primop) : VReg =
     match prim with
-    | LowOp _ -> VReg.assumed id ValueKind.Int
+    | LowOp _ -> VReg.stated id ValueKind.Int
     | LowIntrinsic intr -> VReg.stated id (if isFloatIntrinsic intr then ValueKind.Float else ValueKind.Int)
     | LowBuiltin _
     | LowSemanticBuiltin _ ->

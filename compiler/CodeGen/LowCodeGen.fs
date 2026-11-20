@@ -4592,7 +4592,7 @@ let private rematerializeAddressesInBody
                     if rawPtrLintMode.Value = 2 then
                         failwithf "raw heap address with no known base object is live across a safepoint (%s) in %s" kind funcName
                 // The offset of an interior address from its object, and the object's reference.
-                let offs = interiors |> Seq.map (fun (d, b) -> d, b, VReg.assumed (fresh ()) ValueKind.Int) |> List.ofSeq
+                let offs = interiors |> Seq.map (fun (d, b) -> d, b, VReg.stated (fresh ()) ValueKind.Int) |> List.ofSeq
                 let refs = objects |> Seq.map (fun o -> o, VReg.stated (fresh ()) ValueKind.Ref) |> List.ofSeq
                 let before (rest: Expr) =
                     let withRefs =
@@ -9329,8 +9329,32 @@ let private describeDefinitions (pars: VReg list) (body: Expr) =
         for c in snd (LowIR.exprStep e) do work.Push c
     found
 
+let private unstatedCensus =
+    lazy (System.Environment.GetEnvironmentVariable("JS_GC_UNSTATED_CENSUS") = "1")
+let private unstatedTotals = System.Collections.Generic.Dictionary<string, int * string>(System.StringComparer.Ordinal)
+let mutable private unstatedHooked = false
+let private censusUnstated (funcName: string) (pars: VReg list) (body: Expr) =
+    if not unstatedHooked then
+        unstatedHooked <- true
+        System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
+            for kv in unstatedTotals |> Seq.sortByDescending (fun kv -> fst kv.Value) do
+                eprintfn "[gc-unstated] %6d %s  e.g. %s" (fst kv.Value) kv.Key (snd kv.Value))
+    let defs = lazy (describeDefinitions pars body)
+    let seen = System.Collections.Generic.HashSet<int>()
+    let visit (v: VReg) =
+        if v.Source <> KindSource.Stated && seen.Add v.Id then
+            let d = match defs.Value.TryGetValue v with | true, d -> d | _ -> "?"
+            let norm = System.Text.RegularExpressions.Regex.Replace(d, "v[0-9]+|-?[0-9]+", "#")
+            let key = sprintf "%A/%s %s" v.Source (ValueKind.name v.Kind) norm
+            match unstatedTotals.TryGetValue key with
+            | true, (n, ex) -> unstatedTotals.[key] <- (n + 1, ex)
+            | _ -> unstatedTotals.[key] <- (1, funcName)
+    List.iter visit pars
+    LowIR.iterRegisters visit body
+
 /// Verify the kinds of a function (LowIR.verifyKinds), when the check or JS_GC_VERIFY is on.
 let private verifyFunctionKinds (funcName: string) (pars: VReg list) (body: Expr) =
+    if unstatedCensus.Value then censusUnstated funcName pars body
     if kindVerifyEnabled.Value then
         hookKindCheckSummary ()
         for error in LowIR.verifyKinds funcName pars body do
@@ -9390,6 +9414,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let func = { func with Body = LowIR.normalizeSemanticBuiltins func.Body }
     currentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
     currentCompileFuncName <- func.Name
+    verifyFunctionKinds func.Name func.Params func.Body
     let initialStackOffset = Frame.firstInternalSpillSlot
     let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
     let labelLiveIns = computeLabelLiveIns func.Body

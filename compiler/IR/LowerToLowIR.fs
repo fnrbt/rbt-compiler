@@ -347,7 +347,7 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
                     let v =
                         match Ident.kind p with
                         | ValueSome kind -> Low.VReg.stated id kind
-                        | ValueNone -> Low.VReg.assumed id ValueKind.Value
+                        | ValueNone -> Low.VReg.stated id ValueKind.Value
                     ctx.Vars.[p] <- v
                     v)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
@@ -461,10 +461,10 @@ let lowerValues (ctx: LowerCtx) (vs: LValue list) : Low.Atom list =
 /// linear lowerings) and captured by the returned wrapper, which the frame
 /// machinery invokes with the fully-lowered continuation.
 let private coercibleReadWrapper (ctx: LowerCtx) (objAtom: Low.Atom) : (Low.Expr -> Low.Expr) =
-    let tagReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
-    let maskedReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
-    let isNullishReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
-    let isNullReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+    let tagReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+    let maskedReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+    let isNullishReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+    let isNullReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
     let errNullReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
     let errUndefReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
     // The runtime context lives just below the heap base: field f is at
@@ -830,9 +830,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         let vreg = bindVar ctx var (fun id -> Low.primResult id prim')
                         frames.Add(fun b -> Low.LetPrim(vreg, prim', largs, b))
                         cur <- body
-                | LLetLoad(var, width, LoadKind(kind, source), ptr, body) ->
-                    // The kind the load's creator stated (a layout field), else the width's convention.
-                    let vreg = bindVar ctx var (fun id -> Low.VReg(id, kind, source))
+                | LLetLoad(var, width, LoadKind kind, ptr, body) ->
+                    // The kind the load's creator stated.
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id kind)
                     let ptrAtom = lowerValue ctx ptr
                     frames.Add(fun b -> Low.LetLoad(vreg, width, ptrAtom, b)); cur <- body
                 | LStore(width, ptr, value, body) ->
@@ -1009,7 +1009,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LCallIndirect(var, addr, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id ValueKind.Value)
+                    // A JS-convention callee returns a JS value; any other's result the binder states.
+                    let vreg =
+                        bindVar ctx var (fun id ->
+                            if ctx.JsCallConvention then Low.VReg.stated id ValueKind.Value
+                            else Low.VReg.assumed id ValueKind.Value)
                     let addrAtom = lowerValue ctx addr
                     let argAtoms = lowerValues ctx args
                     if ctx.JsCallConvention then
@@ -1049,9 +1053,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                     let closureAtom = lowerValue ctx closure
                     let argAtoms = lowerValues ctx args
-                    let fIdxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
-                    let idxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
-                    let entryAddrReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                    let fIdxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                    let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                    let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let funcTableBase = funcTableBaseAddr
                     let thisArg, restArgs =
@@ -1071,9 +1075,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id ValueKind.Value)
                     let closureAtom = lowerValue ctx closure
                     let argAtoms = lowerValues ctx args
-                    let fIdxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
-                    let idxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
-                    let entryAddrReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                    let fIdxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                    let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                    let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let funcTableBase = funcTableBaseAddr
                     let callBody b =
@@ -1123,7 +1127,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             elif ctx.CatchHandlerConts.Contains(nameLabel) then
                                 if not (ctx.LoopConts.ContainsKey(name)) then
                                     let labelName = "join_" + nameLabel
-                                    let regs = pars |> List.map (fun p -> bindVar ctx p (fun id -> Low.VReg.assumed id ValueKind.Value))
+                                    let regs = pars |> List.map (fun p -> bindVar ctx p (fun id -> Low.VReg.stated id ValueKind.Value))
                                     ctx.LoopConts.[name] <- (labelName, regs)
                                     ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
                                 ctx.LoopConts.[name]
@@ -1209,9 +1213,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         let closureAtom = lowerValue ctx (LVar cont)
                         let argAtoms = args |> List.map (lowerValue ctx)
                         let resultReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
-                        let fIdxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
-                        let idxReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
-                        let entryAddrReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Int)
+                        let fIdxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                        let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                        let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                         let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                         let funcTableBase = funcTableBaseAddr
                         let callBody =
@@ -1257,7 +1261,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         | (_, pars, h) :: _ ->
                             if not (List.isEmpty pars) then
                                 let p = List.head pars
-                                let exnReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
+                                let exnReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
                                 ctx.Vars.[p] <- exnReg
                             push ctx h finish
                         | [] -> finish (Low.Return(Low.Lit 0L))

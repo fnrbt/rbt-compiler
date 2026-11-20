@@ -847,7 +847,7 @@ let resultValueKind (name: string) : ValueKind option =
     match name with
     | "heap_ref_from_abs_ptr" | "gc_addr_to_ref" | "heap_slots_alloc" | "heap_bytes_alloc" ->
         Some ValueKind.Ref
-    | "AllocPtr" | "AllocBytes" | "HeapBase" | "CtxPtr" | "gc_ref_to_addr" | "heap_abs_from_ref" ->
+    | "AllocPtr" | "AllocPtrSet" | "AllocBytes" | "HeapBase" | "CtxPtr" | "gc_ref_to_addr" | "heap_abs_from_ref" ->
         Some ValueKind.RawAddr
     | _ ->
         match resultRootKind name with

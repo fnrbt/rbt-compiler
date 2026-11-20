@@ -344,39 +344,39 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     | Wasm.I32Load memArg ->
         let addr, ctx1 = pop ctx
         let ea = memAddr ctx memArg addr
-        id, push ctx1 (HL.Load(W32, LoadKind.ofWidth W32, ea))
+        id, push ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, ea))
 
     | Wasm.I64Load memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W64, LoadKind.ofWidth W64, memAddr ctx memArg addr))
+        id, push ctx1 (HL.Load(W64, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.F32Load memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W32, LoadKind.ofWidth W32, memAddr ctx memArg addr))
+        id, push ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.F64Load memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W64, LoadKind.ofWidth W64, memAddr ctx memArg addr))
+        id, push ctx1 (HL.Load(W64, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I32Load8S memArg | Wasm.I32Load8U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W8, LoadKind.ofWidth W8, memAddr ctx memArg addr))
+        id, push ctx1 (HL.Load(W8, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I32Load16S memArg | Wasm.I32Load16U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W16, LoadKind.ofWidth W16, memAddr ctx memArg addr))
+        id, push ctx1 (HL.Load(W16, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I64Load8S memArg | Wasm.I64Load8U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W8, LoadKind.ofWidth W8, memAddr ctx memArg addr))
+        id, push ctx1 (HL.Load(W8, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I64Load16S memArg | Wasm.I64Load16U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W16, LoadKind.ofWidth W16, memAddr ctx memArg addr))
+        id, push ctx1 (HL.Load(W16, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I64Load32S memArg | Wasm.I64Load32U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W32, LoadKind.ofWidth W32, memAddr ctx memArg addr))
+        id, push ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I32Store memArg ->
         let value, ctx1 = pop ctx
@@ -599,7 +599,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
 
         // Load function address from table: func_table[tableIdx * 8]
         let offset = HL.Op(IMul W64, [tableIdx; HL.Const 8L])
-        let addr = HL.Load(W64, LoadKind.ofWidth W64, HL.PtrAdd(ctx.FuncTable, offset))
+        let addr = HL.Load(W64, LoadKind.stated ValueKind.Int, HL.PtrAdd(ctx.FuncTable, offset))
 
         // Indirect call with mem_base as first arg
         let callExpr = HL.WasmCall(addr, ctx.MemBase :: args)
@@ -1134,7 +1134,7 @@ let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : 
             match imp.Desc with Wasm.ImportFunc _ -> true | _ -> false) |> List.length
 
     let memBase = HL.Const memPtr
-    let funcIdxExpr = HL.Load(W64, LoadKind.ofWidth W64, HL.Const argsPtr)
+    let funcIdxExpr = HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Const argsPtr)
 
     // Build dispatch chain: check funcIdx against each exported function
     let dispatch =
@@ -1160,7 +1160,7 @@ let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : 
             // Load args from buffer: slot i+1 for param i
             let paramArgs =
                 [for i in 0..funcType.Params.Length-1 ->
-                     HL.Load(W64, LoadKind.ofWidth W64, HL.Const(argsPtr + int64((i+1)*8)))]
+                     HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Const(argsPtr + int64((i+1)*8)))]
             let args = memBase :: paramArgs
             let call = HL.Return [HL.WasmCall(HL.Var funcName, args)]
             HL.IfRawBool(HL.Op(ICmp(W64, Eq), [funcIdxExpr; HL.Const (int64 exportedIdx)]),
