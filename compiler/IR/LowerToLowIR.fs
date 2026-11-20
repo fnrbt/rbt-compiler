@@ -963,7 +963,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     frames.Add(fun b -> coercible (Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b))); cur <- body
                 | LCall(var, func, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id ValueKind.Value)
+                    // The callee's declared result kind (IdentKinds.declareResult), else unknown.
+                    let vreg =
+                        bindVar ctx var (fun id ->
+                            match IdentKinds.tryResult func with
+                            | Some kind -> Low.VReg.stated id kind
+                            | None -> Low.VReg.assumed id ValueKind.Value)
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
                     let calleeHasThis =
@@ -1377,6 +1382,8 @@ let lowerProgramWithOptimizationContract
         let directCallAbi =
             (directCallFuncs.Contains(f.Name)
                 || (hasEnvParam && not hasThisParam))
+        let declaredReferences =
+            if callConvention then Set.empty else BuiltinMetadata.referenceParametersOf fNameLabel
         let paramRegs =
             f.Params |> List.mapi (fun i p ->
                 let v =
@@ -1384,6 +1391,7 @@ let lowerProgramWithOptimizationContract
                     | Some kind -> Low.VReg.stated i kind
                     | None when f.Conv.HasEnv && i = FunConv.envIndex f.Conv -> Low.VReg.stated i ValueKind.Ref
                     | None when callConvention && not directCallAbi -> Low.VReg.stated i ValueKind.Value
+                    | None when declaredReferences.Contains i -> Low.VReg.stated i ValueKind.Value
                     | None -> Low.VReg.assumed i ValueKind.Int
                 ctx.Vars.[p] <- v
                 v)

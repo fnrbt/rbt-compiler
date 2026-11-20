@@ -5486,6 +5486,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 | Lambda(p, b) -> extractLambda (p :: acc) b
                 | _ -> (List.rev acc, e)
             let (params_, funcBody) = extractLambda [] expr
+            // The function's declared result kind: its body's F# type.
+            match valueKindOfType funcBody.Type with
+            | Some kind -> IdentKinds.declareResult (Map.find var functionIds) kind
+            | None -> ()
             let envForBody, hlParams = bindFunctionParams envWithFunctions var params_
             let (bodyImp, _, _) = compileExpr envForBody funcBody
             // A JS-callable function's parameters are roots by convention.
