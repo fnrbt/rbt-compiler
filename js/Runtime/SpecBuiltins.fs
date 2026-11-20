@@ -70,13 +70,13 @@ let allocNumber (bits: int64) : Val =
 
 // Hash values for typeof result strings (will be resolved to actual string pointers)
 module TypeofStrings =
-    let mutable numberPtr: Val = 0
-    let mutable stringPtr: Val = 0
-    let mutable booleanPtr: Val = 0
-    let mutable undefinedPtr: Val = 0
-    let mutable objectPtr: Val = 0
-    let mutable functionPtr: Val = 0
-    let mutable symbolPtr: Val = 0
+    let mutable numberPtr: Val = Val 0
+    let mutable stringPtr: Val = Val 0
+    let mutable booleanPtr: Val = Val 0
+    let mutable undefinedPtr: Val = Val 0
+    let mutable objectPtr: Val = Val 0
+    let mutable functionPtr: Val = Val 0
+    let mutable symbolPtr: Val = Val 0
 
 // ============================================================================
 // Heap tag constants (as int64 for QuoteLang)
@@ -184,10 +184,10 @@ let register () =
         <@ strictEqual @>
         <@ fun (a: Val) (b: Val) ->
             let numericBitsOrInvalid (v: Val) =
-                let tag = v &&& int32 Tag.Mask
+                let tag = int32 v &&& int32 Tag.Mask
                 if tag = int32 Tag.Smi then
                     FloatI.fromInt (int64 (decodeSmi v))
-                elif tag = int32 Tag.Heap && v <> 0 then
+                elif tag = int32 Tag.Heap && int32 v <> 0 then
                     let mutable abs = toAbsolute v
                     let mutable objTag0 = int64 (JsString.tag (JsString.header abs))
                     while objTag0 = HeapTagI64.Forwarded do
@@ -204,7 +204,7 @@ let register () =
             // Fast path: reference/bit equality (handles most primitives)
             if a = b then
                 // But need to check for NaN === NaN case (should be false)
-                let tagA = a &&& int32 Tag.Mask
+                let tagA = int32 a &&& int32 Tag.Mask
                 if tagA = int32 Tag.Heap then
                     // Convert offset to absolute for heap access
                     let mutable absA = toAbsolute a
@@ -225,8 +225,8 @@ let register () =
                     else int32 Tag.True
                 else int32 Tag.True
             else
-                let tagA = a &&& int32 Tag.Mask
-                let tagB = b &&& int32 Tag.Mask
+                let tagA = int32 a &&& int32 Tag.Mask
+                let tagB = int32 b &&& int32 Tag.Mask
                 // Different tags means different types
                 if tagA <> tagB then
                     let bitsA = numericBitsOrInvalid a
@@ -320,7 +320,7 @@ let register () =
     registerBuiltin
         <@ typeofOp @>
         <@ fun (x: Val) ->
-            let tag = x &&& int32 Tag.Mask
+            let tag = int32 x &&& int32 Tag.Mask
             if tag = int32 Tag.Null then
                 // typeof null === "object" (historical quirk)
                 TypeofStrings.objectPtr
@@ -368,7 +368,7 @@ let register () =
     registerBuiltin
         <@ toBoolean @>
         <@ fun (x: Val) ->
-            let tag = x &&& int32 Tag.Mask
+            let tag = int32 x &&& int32 Tag.Mask
             if tag = int32 Tag.Null || tag = int32 Tag.Undefined then
                 int32 Tag.False
             elif tag = int32 Tag.False then
@@ -376,7 +376,7 @@ let register () =
             elif tag = int32 Tag.True then
                 int32 Tag.True
             elif tag = int32 Tag.Smi then
-                if (x >>> 3) = 0 then int32 Tag.False else int32 Tag.True
+                if (int32 x >>> 3) = 0 then int32 Tag.False else int32 Tag.True
             elif tag = int32 Tag.Heap then
                 // Convert offset to absolute for heap access
                 let absX = toAbsolute x
@@ -420,7 +420,7 @@ let register () =
         <@ jsAdd @>
         <@ fun (a: Val) (b: Val) ->
             // Smi + Smi: (a-1) + b preserves tag
-            a + b - 1
+            Val (int32 a + int32 b - 1)
         @>
 
     // =========================================================================
@@ -431,7 +431,7 @@ let register () =
         <@ jsSub @>
         <@ fun (a: Val) (b: Val) ->
             // Smi - Smi: a - b + 1 preserves tag
-            a - b + 1
+            Val (int32 a - int32 b + 1)
         @>
 
     // =========================================================================
@@ -446,8 +446,8 @@ let register () =
         <@ jsLessThan @>
         <@ fun (a: Val) (b: Val) ->
             let nanBits = 0x7FF8000000000000L
-            let tagA = a &&& int32 Tag.Mask
-            let tagB = b &&& int32 Tag.Mask
+            let tagA = int32 a &&& int32 Tag.Mask
+            let tagB = int32 b &&& int32 Tag.Mask
             let mutable absA = 0L
             let mutable absB = 0L
             let mutable objTagA = -1L
@@ -456,7 +456,7 @@ let register () =
             let mutable bitsB = nanBits
             if tagA = int32 Tag.Smi then
                 bitsA <- FloatI.fromInt (int64 (decodeSmi a))
-            elif tagA = int32 Tag.Heap && a <> 0 then
+            elif tagA = int32 Tag.Heap && int32 a <> 0 then
                 absA <- toAbsolute a
                 objTagA <- int64 (JsString.tag (JsString.header absA))
                 while objTagA = HeapTagI64.Forwarded do
@@ -466,13 +466,13 @@ let register () =
                     objTagA <- int64 (JsString.tag (JsString.header absA))
                 if objTagA = HeapTagI64.Number then
                     bitsA <- JsNumber.bits (JsNumber.header absA)
-            elif a = int32 Tag.True then
+            elif int32 a = int32 Tag.True then
                 bitsA <- FloatI.fromInt 1L
-            elif a = int32 Tag.False || a = int32 Tag.Null then
+            elif int32 a = int32 Tag.False || int32 a = int32 Tag.Null then
                 bitsA <- FloatI.fromInt 0L
             if tagB = int32 Tag.Smi then
                 bitsB <- FloatI.fromInt (int64 (decodeSmi b))
-            elif tagB = int32 Tag.Heap && b <> 0 then
+            elif tagB = int32 Tag.Heap && int32 b <> 0 then
                 absB <- toAbsolute b
                 objTagB <- int64 (JsString.tag (JsString.header absB))
                 while objTagB = HeapTagI64.Forwarded do
@@ -482,9 +482,9 @@ let register () =
                     objTagB <- int64 (JsString.tag (JsString.header absB))
                 if objTagB = HeapTagI64.Number then
                     bitsB <- JsNumber.bits (JsNumber.header absB)
-            elif b = int32 Tag.True then
+            elif int32 b = int32 Tag.True then
                 bitsB <- FloatI.fromInt 1L
-            elif b = int32 Tag.False || b = int32 Tag.Null then
+            elif int32 b = int32 Tag.False || int32 b = int32 Tag.Null then
                 bitsB <- FloatI.fromInt 0L
             if objTagA = HeapTagI64.String && objTagB = HeapTagI64.String then
                 let lenA = Str.length absA
@@ -527,8 +527,8 @@ let register () =
         <@ jsLessOrEqual @>
         <@ fun (a: Val) (b: Val) ->
             let nanBits = 0x7FF8000000000000L
-            let tagA = a &&& int32 Tag.Mask
-            let tagB = b &&& int32 Tag.Mask
+            let tagA = int32 a &&& int32 Tag.Mask
+            let tagB = int32 b &&& int32 Tag.Mask
             let mutable absA = 0L
             let mutable absB = 0L
             let mutable objTagA = -1L
@@ -537,7 +537,7 @@ let register () =
             let mutable bitsB = nanBits
             if tagA = int32 Tag.Smi then
                 bitsA <- FloatI.fromInt (int64 (decodeSmi a))
-            elif tagA = int32 Tag.Heap && a <> 0 then
+            elif tagA = int32 Tag.Heap && int32 a <> 0 then
                 absA <- toAbsolute a
                 objTagA <- int64 (JsString.tag (JsString.header absA))
                 while objTagA = HeapTagI64.Forwarded do
@@ -547,13 +547,13 @@ let register () =
                     objTagA <- int64 (JsString.tag (JsString.header absA))
                 if objTagA = HeapTagI64.Number then
                     bitsA <- JsNumber.bits (JsNumber.header absA)
-            elif a = int32 Tag.True then
+            elif int32 a = int32 Tag.True then
                 bitsA <- FloatI.fromInt 1L
-            elif a = int32 Tag.False || a = int32 Tag.Null then
+            elif int32 a = int32 Tag.False || int32 a = int32 Tag.Null then
                 bitsA <- FloatI.fromInt 0L
             if tagB = int32 Tag.Smi then
                 bitsB <- FloatI.fromInt (int64 (decodeSmi b))
-            elif tagB = int32 Tag.Heap && b <> 0 then
+            elif tagB = int32 Tag.Heap && int32 b <> 0 then
                 absB <- toAbsolute b
                 objTagB <- int64 (JsString.tag (JsString.header absB))
                 while objTagB = HeapTagI64.Forwarded do
@@ -563,9 +563,9 @@ let register () =
                     objTagB <- int64 (JsString.tag (JsString.header absB))
                 if objTagB = HeapTagI64.Number then
                     bitsB <- JsNumber.bits (JsNumber.header absB)
-            elif b = int32 Tag.True then
+            elif int32 b = int32 Tag.True then
                 bitsB <- FloatI.fromInt 1L
-            elif b = int32 Tag.False || b = int32 Tag.Null then
+            elif int32 b = int32 Tag.False || int32 b = int32 Tag.Null then
                 bitsB <- FloatI.fromInt 0L
             if objTagA = HeapTagI64.String && objTagB = HeapTagI64.String then
                 let lenA = Str.length absA
@@ -704,10 +704,10 @@ let register () =
 
 /// Initialize typeof string pointers (call after heap is ready)
 let initTypeofStrings (heap: Js.Runtime.Heap.Heap) =
-    TypeofStrings.numberPtr <- int32 (heap.AllocPermanentStringValue("number").Bits)
-    TypeofStrings.stringPtr <- int32 (heap.AllocPermanentStringValue("string").Bits)
-    TypeofStrings.booleanPtr <- int32 (heap.AllocPermanentStringValue("boolean").Bits)
-    TypeofStrings.undefinedPtr <- int32 (heap.AllocPermanentStringValue("undefined").Bits)
-    TypeofStrings.objectPtr <- int32 (heap.AllocPermanentStringValue("object").Bits)
-    TypeofStrings.functionPtr <- int32 (heap.AllocPermanentStringValue("function").Bits)
-    TypeofStrings.symbolPtr <- int32 (heap.AllocPermanentStringValue("symbol").Bits)
+    TypeofStrings.numberPtr <- Val (int32 (heap.AllocPermanentStringValue("number").Bits))
+    TypeofStrings.stringPtr <- Val (int32 (heap.AllocPermanentStringValue("string").Bits))
+    TypeofStrings.booleanPtr <- Val (int32 (heap.AllocPermanentStringValue("boolean").Bits))
+    TypeofStrings.undefinedPtr <- Val (int32 (heap.AllocPermanentStringValue("undefined").Bits))
+    TypeofStrings.objectPtr <- Val (int32 (heap.AllocPermanentStringValue("object").Bits))
+    TypeofStrings.functionPtr <- Val (int32 (heap.AllocPermanentStringValue("function").Bits))
+    TypeofStrings.symbolPtr <- Val (int32 (heap.AllocPermanentStringValue("symbol").Bits))

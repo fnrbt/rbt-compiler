@@ -175,13 +175,17 @@ let private statedRoot (v: VReg) : bool voption =
 /// register whose kind is stated is classified by its kind (statedRoot).
 type RootKindTable() =
     let table = System.Collections.Generic.Dictionary<VReg, bool>()
+    /// What the usage inference said for each register (the kind checker compares it with the kind).
+    let inferredTable = System.Collections.Generic.Dictionary<VReg, bool>()
     member _.Item
         with get (v: VReg) = table.[v]
         and set (v: VReg) (inferred: bool) =
+            inferredTable.[v] <- inferred
             table.[v] <- (match statedRoot v with ValueSome r -> r | ValueNone -> inferred)
+    member _.Inferred(v: VReg) = match inferredTable.TryGetValue v with | true, r -> r | _ -> table.[v]
     member _.TryGetValue(v: VReg, [<System.Runtime.InteropServices.Out>] value: byref<bool>) = table.TryGetValue(v, &value)
     member _.ContainsKey(v: VReg) = table.ContainsKey v
-    member _.Remove(v: VReg) = table.Remove v
+    member _.Remove(v: VReg) = inferredTable.Remove v |> ignore; table.Remove v
     interface System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<VReg, bool>> with
         member _.GetEnumerator() = (table :> System.Collections.Generic.IEnumerable<_>).GetEnumerator()
     interface System.Collections.IEnumerable with
@@ -9349,7 +9353,7 @@ let private checkKindsAgainstInference (funcName: string) (pars: VReg list) (ctx
         kindCheckRegisters <- kindCheckRegisters + 1
         if live.Contains v then
             kindCheckLive <- kindCheckLive + 1
-            let inferred = kv.Value && not (ctx.RawIntegerVRegs.Contains v)
+            let inferred = ctx.RootKinds.Inferred v && not (ctx.RawIntegerVRegs.Contains v)
             match kinds.TryGetValue v with
             | true, k when ValueKind.isRoot k.Kind <> inferred ->
                 let cls = (if inferred then "kind-int" else "kind-root") + (if k.Source = KindSource.Stated then "/stated" else "/assumed")

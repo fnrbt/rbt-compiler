@@ -34,6 +34,7 @@
     <Compile Include="IR\LowerToLowIR.fs" />
 
     <!-- Shared heap layout definitions used by CodeGen and QuoteLang -->
+    <Compile Include="QuoteLang\Val.fs" />
     <Compile Include="QuoteLang\TypedPtr.fs" />
 
     <!-- CodeGen: HighLang → machine code -->

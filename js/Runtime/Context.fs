@@ -10,8 +10,9 @@ open Js.QuoteLang.TypedPtr
 // Type Aliases for Clarity
 // ============================================================================
 
-/// Tagged JS value (Smi or heap pointer, 32-bit with 3-bit tag)
-type Val = int32
+/// Tagged JS value (Smi or heap pointer, 32-bit with 3-bit tag): QuoteLang's `Val`, one type for
+/// the runtime's quotations and the managed code that handles the same values.
+type Val = Js.QuoteLang.QuoteLang.Val
 
 /// Raw untagged pointer (absolute address, stays 64-bit)
 type Ptr = int64

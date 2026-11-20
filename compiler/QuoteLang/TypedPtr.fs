@@ -592,8 +592,8 @@ module JsObject =
     /// Read/write the Props compressed-offset field itself.
     let inline propsRefPtr (hdr: Ptr<JsObjectHeader>) : Ptr<int32> =
         hdr .*-> fun h -> h.Props
-    let inline propsRef (hdr: Ptr<JsObjectHeader>) : int32 =
-        (hdr .*-> fun h -> h.Props) |> deref
+    let inline propsRef (hdr: Ptr<JsObjectHeader>) : Val =
+        Val ((hdr .*-> fun h -> h.Props) |> deref)
 
     /// Resolve the out-of-line props array (caller ensures Props <> 0).
     let inline propsArray (hdr: Ptr<JsObjectHeader>) : Ptr<JsPropsArrayHeader> =
@@ -601,7 +601,7 @@ module JsObject =
 
     /// Public property capacity = the props array's capacity (0 if no array).
     let inline publicSlotCapacity (hdr: Ptr<JsObjectHeader>) : int64 =
-        if propsRef hdr = 0 then 0L else JsPropsArray.capacity (propsArray hdr)
+        if int32 (propsRef hdr) = 0 then 0L else JsPropsArray.capacity (propsArray hdr)
 
     /// Per-object dynamic-property map reference (0 = none). Fixed header field.
     let inline dynMapSlot (hdr: Ptr<JsObjectHeader>) : Ptr<JsObjectSlot> =
@@ -709,8 +709,8 @@ module JsForwarding =
     let inline header (p: int64) : Ptr<JsForwardingHeader> = ptr p
 
     /// Read forwarded compressed heap value.
-    let inline forwarded (hdr: Ptr<JsForwardingHeader>) : int32 =
-        (hdr .*-> fun h -> h.Forwarded) |> deref
+    let inline forwarded (hdr: Ptr<JsForwardingHeader>) : Val =
+        Val ((hdr .*-> fun h -> h.Forwarded) |> deref)
 
 /// Native shape table accessors.
 module Shape =

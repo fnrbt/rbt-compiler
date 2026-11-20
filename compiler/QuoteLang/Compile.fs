@@ -175,15 +175,16 @@ let private emptyTypeEnv = {
 
 /// The value kind of a variable of this F# type, when the type says it (the kind its identifier carries).
 /// A JS value is a tagged word; bool / char / 8- and 16-bit integers are raw integers; float is raw
-/// f64 bits. In the GC-managed mode a JS value is always a JsHeap.Value, so an int64 or an int32 is
-/// an integer; in the raw-memory modes they say nothing: the int64-style runtime code keeps
-/// references in int64 variables, and Val (a 32-bit JS value slot) is an int32.
+/// f64 bits; a QuoteLang `Val` (the 32-bit form of a JS value) is a JS value. In the GC-managed mode
+/// a JS value is always a JsHeap.Value, so an int64 or an int32 is an integer; in the raw-memory
+/// modes they say nothing yet: the int64-style runtime code keeps references in int64 variables.
 let private valueKindOfType (ty: System.Type) : ValueKind option =
     if (ty = typeof<int64> || ty = typeof<int32> || ty = typeof<uint32> || ty = typeof<uint64>)
        && (currentOptions()).MemoryAccess = GcManagedOnly then
         Some ValueKind.Int
     elif ty = typeof<Js.QuoteLang.JsHeap.Value>
        || ty = typeof<Js.QuoteLang.JsHeap.Name>
+       || ty = typeof<Js.QuoteLang.QuoteLang.Val>
        || FSharpType.IsFunction ty
        || (ty.IsGenericType
            && (ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.JsClass.Class<_>>
@@ -203,6 +204,10 @@ let private withVarKind (var: Var) (id: Ident.Ident) : Ident.Ident =
     match valueKindOfType var.Type with
     | Some kind -> Ident.withKind kind id
     | None -> id
+
+/// The identifier of a builtin's parameter `var` (referenced by its name in the body), carrying
+/// the kind its F# type states.
+let parameterIdent (var: Var) : Ident.Ident = withVarKind var (Ident.gen var.Name)
 
 let private bindVar (env: TypeEnv) (var: Var) (typ: TrackedType) =
     let id = withVarKind var (freshIdent var.Name)
@@ -1097,7 +1102,7 @@ let private typeToTracked (ty: System.Type) : TrackedType =
     elif ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.TypedPtr.Arr<_>> then
         let elemType = ty.GetGenericArguments().[0]
         TArrayPtr (typeToLayout elemType)
-    elif ty = typeof<int32> || ty = typeof<int> then TInt32
+    elif ty = typeof<int32> || ty = typeof<int> || ty = typeof<Js.QuoteLang.QuoteLang.Val> then TInt32
     elif ty = typeof<int64> then TInt64
     elif ty = typeof<Js.QuoteLang.JsArgs.Args> then TJsArgs
     else TInt64
@@ -1226,6 +1231,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         | :? int32 as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
         | :? uint64 as n -> (HL.Lit(HL.LInt (int64 n)), TInt64, env)
         | :? uint32 as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
+        | :? Js.QuoteLang.Val as v -> (HL.Lit(HL.LInt (int64 (int32 v))), TInt32, env)
         | :? bool as b -> (HL.Lit(HL.LInt (if b then 1L else 0L)), TInt64, env)
         | :? char as c -> (HL.Lit(HL.LInt (int64 c)), TInt64, env)
         | :? string as s -> (HL.Lit(HL.LString s), TInt64, env)
@@ -1322,10 +1328,17 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W16, LoadKind.ofWidth W16, addrImp), TInt64, env')
 
+    // load32i: a 32-bit JS value slot (QuoteLang.Val)
     | Call(None, mi, [addrExpr]) when mi.Name = "load32i" ->
         requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
-        (HL.Load(W32, LoadKind.ofWidth W32, addrImp), TInt64, env')
+        (HL.Load(W32, LoadKind.stated ValueKind.Value, addrImp), TInt64, env')
+
+    // load32int: a 32-bit integer (not a JS value)
+    | Call(None, mi, [addrExpr]) when mi.Name = "load32int" ->
+        requireRawMemory mi.Name
+        let (addrImp, _, env') = compileExpr env addrExpr
+        (HL.Load(W32, LoadKind.stated ValueKind.Int, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load64i" ->
         requireRawMemory mi.Name
@@ -1469,6 +1482,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         match value with
         | :? int64 as v -> (HL.Lit (HL.LInt v), TInt64, env)
         | :? int32 as v -> (HL.Lit (HL.LInt (int64 v)), TInt32, env)
+        | :? Js.QuoteLang.Val as v -> (HL.Lit (HL.LInt (int64 (int32 v))), TInt32, env)
         | _ -> failwithf "Unsupported static property type: %A = %A" propInfo.PropertyType value
 
     // Struct field access: obj.Field
@@ -1711,6 +1725,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 let (argImp, _argType, env') = compileExpr env arg
                 let (funcImp, _, env'') = compileExpr env' func
                 (HL.PlainClosureCall(funcImp, [argImp]), TInt64, env'')
+
+    // Val bits: the 32-bit word `bits` is a JS value (QuoteLang.Val); bound to an identifier stated so
+    | NewObject(ctor, [arg]) when ctor.DeclaringType = typeof<Js.QuoteLang.QuoteLang.Val> ->
+        let (argImp, _, env') = compileExpr env arg
+        let v = freshIdent "__val" |> Ident.withKind ValueKind.Value
+        (HL.Let([v], argImp, HL.Var v), TInt32, env')
 
     // int64: 'T -> int64 (type conversion)
     | Call(None, mi, [arg]) when mi.Name = "ToInt64" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<int64>) ->
