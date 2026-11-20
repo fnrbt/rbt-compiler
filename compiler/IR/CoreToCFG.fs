@@ -757,6 +757,9 @@ type ConvertCtx = {
     FuncRenames: Map<Ident, Ident>
     /// Track all function names already used as code labels to detect collisions
     UsedFuncNames: System.Collections.Generic.HashSet<Ident>
+    /// The function of each variable bound to a closure (`v = EMakeClosure(f, ..)`): a call
+    /// through `v` returns what `f` returns.
+    ClosureFunctions: System.Collections.Generic.Dictionary<Ident, Ident>
 }
 
 /// Resolve a function name through the rename map
@@ -787,8 +790,16 @@ let rec exprToAtom (ctx: ConvertCtx) (e: C.Expr) : Atom =
     | C.EUndefined -> AUndefined
     | C.EVar v -> AVar v
     | _ ->
-        // Complex expression: evaluate to a temp
-        let r = bb.FreshVar("r")
+        // Complex expression: evaluate to a temp. The result of a call of a known function is a
+        // renaming of the function's name (which states what calls of it return).
+        let r =
+            match e with
+            | C.ECall(C.EFuncAddr f, _) | C.ERuntimeCall(C.EFuncAddr f, _) | C.EPlainClosureCall(C.EFuncAddr f, _)
+            | C.EInternalClosureCall(C.EMakeClosure(f, _), _) ->
+                renamedVar ctx.Gen f
+            | C.EInternalClosureCall(C.EVar c, _) when ctx.ClosureFunctions.ContainsKey c ->
+                renamedVar ctx.Gen ctx.ClosureFunctions.[c]
+            | _ -> bb.FreshVar("r")
         emitExprAsStmt ctx r e
         AVar r
 
@@ -939,6 +950,7 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
             match Map.tryFind f ctx.ClosureExtraCaptures with
             | Some extraCaps -> extraCaps |> List.map (fun c -> AVar c)
             | None -> []
+        ctx.ClosureFunctions.[r] <- f
         bb.Emit(SLet([r], EMakeClosure(resolveFunc ctx f, capAtoms @ extraCapAtoms)))
     | C.EEnvGet slot ->
         bb.Emit(SLet([r], EEnvGet slot))
@@ -959,10 +971,20 @@ let emitStmt (ctx: ConvertCtx) (s: C.Stmt) : unit =
     | C.SLet(name, expr) ->
         emitExprAsStmt ctx name expr
     | C.SSet(name, expr) ->
-        let v = exprToAtom ctx expr
+        let v =
+            match expr with
+            | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ -> exprToAtom ctx expr
+            | _ ->
+                // The value assigned to `name`, computed into a renaming of it (it holds what
+                // `name` holds).
+                let t = renamedVar ctx.Gen name
+                emitExprAsStmt ctx t expr
+                AVar t
         bb.Emit(SSet(name, v))
     | C.SDo expr ->
-        let r = bb.FreshVar("_do")
+        // The result of an expression evaluated for its effects: nothing reads it (Int: a
+        // register no one reads is in no stack map whatever it holds).
+        let r = bb.FreshVar("_do") |> Ident.withKind ValueKind.Int
         emitExprAsStmt ctx r expr
     | C.SStore(w, ptr, value) ->
         let p = exprToAtom ctx ptr
@@ -1350,6 +1372,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
                 Gen = ctx.Gen
+                ClosureFunctions = ctx.ClosureFunctions
                 Builder = innerBb
                 CtrlStack = []
                 TryStack = []
@@ -1396,6 +1419,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
                 Gen = ctx.Gen
+                ClosureFunctions = ctx.ClosureFunctions
                 Builder = innerBb
                 CtrlStack = []
                 TryStack = []
@@ -1452,6 +1476,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize + i)))
             let innerCtx = {
                 Gen = ctx.Gen
+                ClosureFunctions = ctx.ClosureFunctions
                 Builder = innerBb
                 CtrlStack = []
                 TryStack = []
@@ -1503,8 +1528,11 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     let info = {
                         EntryBlock = bb.NewBlock()
                         DispatchBlock = bb.NewBlock()
-                        RetAddrVar = bb.FreshVar(fName + "_ra")
-                        RetValVar = bb.FreshVar(fName + "_rv")
+                        // The call site's number, and what the function returns (its name states it).
+                        RetAddrVar = bb.FreshVar(fName + "_ra") |> Ident.withKind ValueKind.Int
+                        RetValVar =
+                            let rv = bb.FreshVar(fName + "_rv")
+                            Ident.renamed f.Name (Ident.name rv) (Ident.ns rv)
                         Params = freshParams
                         CallSites = ResizeArray()
                     }
@@ -1556,7 +1584,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                         | [(_, cont)] ->
                             bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
                         | (id, cont) :: rest ->
-                            let cmpVar = bb.FreshVar("_racmp")
+                            let cmpVar = bb.FreshVar("_racmp") |> Ident.withKind ValueKind.Int
                             bb.Emit(SLet([cmpVar], EOp(ICmp(W64, Eq), [AVar info.RetAddrVar; AInt id])))
                             let nextBlock = bb.NewBlock()
                             bb.FinishAndStartBlock(TIfRawBool(AVar cmpVar, cont, nextBlock), nextBlock)
@@ -1604,7 +1632,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 if payload.IsEmpty then AInt 0L
                 else exprToAtom ctx (List.head payload)
             // Store exception value to context field for handler to read
-            bb.Emit(SSemanticBuiltin(Ident.gen "_exn_store", HighLang.semanticBuiltinRef RuntimeSemantics "store_exn_value", [payloadVal]))
+            bb.Emit(SSemanticBuiltin(Ident.genStated "_exn_store" ValueKind.Int, HighLang.semanticBuiltinRef RuntimeSemantics "store_exn_value", [payloadVal]))
             // Pop catch frame before jumping to handler (lexical throw bypasses ThrowWithUnwind)
             bb.Emit(SPopCatch)
             bb.FinishAndStartBlock(TGoto tryInfo.HandlerBlock, bb.NewBlock())
@@ -1624,6 +1652,7 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
     let entryId = bb.CurrentBlockId
     let ctx = {
         Gen = gen
+        ClosureFunctions = System.Collections.Generic.Dictionary()
         Builder = bb
         CtrlStack = []
         TryStack = []
@@ -1654,6 +1683,7 @@ let convert (m: C.Module) : CoreModule =
     let bb = BlockBuilder(gen)
     let ctx = {
         Gen = gen
+        ClosureFunctions = System.Collections.Generic.Dictionary()
         Builder = bb
         CtrlStack = []
         TryStack = []

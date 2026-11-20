@@ -1383,7 +1383,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let oldHeader = int64 (load32i oldArr)
                         store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                         let newOffset = int32 (heapRef newArr)
-                        writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                         store32i (oldArr + 4L) newOffset |> ignore
                 else
                     // Extension write: check for collision like method_arr_push
@@ -1432,7 +1431,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let oldHeader = int64 (load32i oldArr)
                         store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                         let newOffset = int32 (heapRef newArr)
-                        writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                         store32i (oldArr + 4L) newOffset |> ignore
                     else
                         // No collision: write in place
@@ -1518,7 +1516,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let oldHeader = int64 (load32i oldArr)
                         store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                         let newOffset = int32 (heapRef newArr)
-                        writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                         store32i (oldArr + 4L) newOffset |> ignore
                     else
                         let mutable zi = len
@@ -1587,7 +1584,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
-                    writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                     Arr.set a oldLen valueLive
                     Arr.setLength a newLen
                     mkSmi (int32 newLen)
@@ -1612,7 +1608,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let oldHeader = int64 (load32i oldArr)
                     store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                     let newOffset = int32 (heapRef newArr)
-                    writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                     store32i (oldArr + 4L) newOffset |> ignore
                     mkSmi (int32 newLen)
             else
@@ -1650,11 +1645,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let oldHeader = int64 (load32i oldArr)
                 store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                 let newOffset = int32 (heapRef newArr)
-                writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                 store32i (oldArr + 4L) newOffset |> ignore
             else
                 // No collision: write in place
-                writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
                 Arr.finish a |> ignore
@@ -1758,7 +1751,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
-                    writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                     Arr.set a oldLen valueLive
                     Arr.setLength a newLen
                     mkSmi (int32 newLen)
@@ -1783,7 +1775,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let oldHeader = int64 (load32i oldArr)
                     store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                     let newOffset = int32 (heapRef newArr)
-                    writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                     store32i (oldArr + 4L) newOffset |> ignore
                     mkSmi (int32 newLen)
             else
@@ -1825,12 +1816,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let oldHeader = int64 (load32i oldArr)
                 store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                 let newOffset = int32 (heapRef newArr)
-                writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                 store32i (oldArr + 4L) newOffset |> ignore
                 mkSmi (int32 newLen)
             else
                 // No collision: write in place (array is at allocation frontier)
-                writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
                 Arr.finish a |> ignore
@@ -1866,7 +1855,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
-                    writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                     Arr.set a oldLen valueLive
                     Arr.setLength a newLen
                     mkSmi (int32 newLen)
@@ -1890,7 +1878,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let oldHeader = int64 (load32i oldArr)
                     store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                     let newOffset = int32 (heapRef newArr)
-                    writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                     store32i (oldArr + 4L) newOffset |> ignore
                     mkSmi (int32 newLen)
             else
@@ -1924,12 +1911,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let oldHeader = int64 (load32i oldArr)
                 store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                 let newOffset = int32 (heapRef newArr)
-                writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                 store32i (oldArr + 4L) newOffset |> ignore
                 store64i (ctx + ctxArrOff) (int64 newOffset) |> ignore
                 mkSmi (int32 newLen)
             else
-                writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
                 Arr.finish a |> ignore
@@ -2027,7 +2012,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let oldHeader = int64 (load32i oldArr)
                 store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                 let newOffset = int32 (heapRef newArr)
-                writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                 store32i (oldArr + 4L) newOffset |> ignore
                 mkSmi (int32 newLen)
             else
@@ -8134,7 +8118,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let proto = load64i (contextBase() + symbolProtoAddrOffset)
             let protoSlot = slots .@. 0L
             if proto <> 0L then
-                writeBarrier protoSlot proto
                 (protoSlot .*-> fun s -> s.Value) *<- int32 proto
             else
                 (protoSlot .*-> fun s -> s.Value) *<- 2
@@ -9073,7 +9056,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let magic = (packed >>> 8) &&& 0xFFL
                             let isBound = magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) >= 6L && load32i(a + 8L) = Val 1
                             if not isBound && (int32 name &&& 7) = 0 && int32 name <> 0 then
-                                writeBarrier (ptr<JsArrayHeader> a) (int64 name)
                                 store32i (a + 12L) (int32 name) |> ignore
                             let meta = (int64 (load32i(a + 16L))) &&& 0xFFFFFFFFL
                             if magic = 0x43L && (meta &&& 7L) = 1L && (meta &&& 0x80000000L) <> 0L && (int32 len &&& 7) = 1 then
@@ -9608,7 +9590,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let propsRef = int64 (JsObject.propsRef objHdr)
                         if propsRef <> 0L && (propsRef &&& 7L) = 0L then
                             let propsHdr = JsObject.propsArray objHdr
-                            writeBarrier propsHdr (int64 proto)
                             let protoSlot = JsObject.slotPtr objHdr 0L
                             (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                     else
@@ -9634,7 +9615,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let dstSlot = newSlots .@. (slotI + 1L)
                                 (dstSlot .*-> fun s -> s.Value) *<- ((srcSlot .*-> fun s -> s.Value) |> deref)
                                 slotI <- slotI + 1L
-                        writeBarrier newPropsHdr (int64 proto)
                         let protoSlot = newSlots .@. 0L
                         (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                         JsObject.propsRefPtr objHdr *<- int32 (toOffset newPropsAbs)
@@ -9737,7 +9717,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             pi <- pi + 1L
                     if foundSlot >= 0L then
                         let propsHdr = JsObject.propsArray compHdr
-                        writeBarrier propsHdr (int64 proto)
                         let protoSlot = JsObject.slotPtr compHdr foundSlot
                         (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                     else
@@ -9832,7 +9811,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         ShapeProp.nameSymbolPtr newPropDesc *<- 0
                         (compHdr .*-> fun h -> h.ShapeId) *<- int32 newShapeId
                         let propsHdr = JsObject.propsArray compHdr
-                        writeBarrier propsHdr (int64 proto)
                         let protoSlot = JsObject.slotPtr compHdr newSlotIdx
                         (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                     obj

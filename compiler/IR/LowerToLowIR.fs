@@ -940,7 +940,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     let valAtom = lowerValue ctx value
                     let setPrim = Low.javaScriptLowBuiltin "obj_set_by_val"
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.primResult id setPrim), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
+                    // The set returns the value written (a JS value), which nothing reads.
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsPropGetDyn(var, obj, key, body) ->
                     clearLinearPrimCse cse
                     let getPrim = Low.javaScriptLowBuiltin "js_get_by_val"
@@ -955,7 +956,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
                     let setPrim = Low.javaScriptLowBuiltin "js_set_by_val"
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.primResult id setPrim), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
+                    // The set returns the value written (a JS value), which nothing reads.
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsNewArray(var, elems, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
@@ -975,12 +977,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     frames.Add(fun b -> coercible (Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b))); cur <- body
                 | LCall(var, func, args, body) ->
                     clearLinearPrimCse cse
-                    // The callee's stated result kind (the kind its definition's name carries), else unknown.
+                    // The callee's result kind: what its definition's name states (a function of
+                    // this program, or one of another unit named by its defining identifier).
                     let vreg =
                         bindVar ctx var (fun id ->
-                            match ctx.FuncResultKinds.TryGetValue func with
-                            | true, kind -> Low.VReg.stated id kind
-                            | false, _ -> Low.VReg.assumed id ValueKind.Value)
+                            match ctx.FuncResultKinds.TryGetValue func, Ident.kind func with
+                            | (true, kind), _ | (false, _), ValueSome kind -> Low.VReg.stated id kind
+                            | (false, _), ValueNone -> Low.VReg.assumed id ValueKind.Value)
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
                     let calleeHasThis =

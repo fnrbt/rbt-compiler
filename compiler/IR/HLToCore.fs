@@ -746,7 +746,8 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
 and convertTry (gen: FreshGen) (body: HL.Expr)
                (catches: (int * Ident list * HL.Expr) list)
                (catchAll: HL.Expr option) : C.Term =
-    let exnVar = gen.Fresh("_exn")
+    // The thrown value: a JS value (a tagged value or a reference).
+    let exnVar = gen.Fresh("_exn") |> Ident.withKind ValueKind.Value
     let bodyTerm = convertTerm gen body
     let catches' =
         catches
@@ -768,7 +769,7 @@ and convertTry (gen: FreshGen) (body: HL.Expr)
         | [], Some handler ->
             handler
         | _ ->
-            let tagVar = gen.Fresh("exn_tag")
+            let tagVar = gen.Fresh("exn_tag") |> Ident.withKind ValueKind.Int
             let tagStmt = C.SLet(tagVar, C.ESemanticBuiltin(HL.semanticBuiltinRef RuntimeSemantics "get_exn_tag", []))
             wrapStmts [tagStmt] (convertCatchChain gen catches' catchAll' tagVar)
     let tryTerm = C.TTry(bodyTerm, exnVar, handlerTerm)
