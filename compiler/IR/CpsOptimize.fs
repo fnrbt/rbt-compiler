@@ -913,15 +913,8 @@ let private pruneContinuationParams (program: CpsProgram) =
     paramsRemoved,
     argsRemoved
 
-/// The substitution of a continuation's arguments for its parameters. A parameter that goes away
-/// leaves its stated kind to the variable that replaces it (IdentKinds.inheritKind): they hold
-/// the same value.
 let private tryBuildSubstitution pars args =
     if List.length pars = List.length args then
-        for (p, a) in List.zip pars args do
-            match a with
-            | CpsVar v -> Js.IR.Types.IdentKinds.inheritKind p v
-            | CpsConst _ -> ()
         Some(List.zip pars args |> Map.ofList)
     else
         None

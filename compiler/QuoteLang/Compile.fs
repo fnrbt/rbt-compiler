@@ -173,7 +173,7 @@ let private emptyTypeEnv = {
     NameIds = Map.empty
 }
 
-/// The value kind of a variable of this F# type, when the type says it (Js.IR.Types.IdentKinds).
+/// The value kind of a variable of this F# type, when the type says it (the kind its identifier carries).
 /// A JS value is a tagged word; bool / char / 8- and 16-bit integers are raw integers; float is raw
 /// f64 bits. In the GC-managed mode a JS value is always a JsHeap.Value, so an int64 or an int32 is
 /// an integer; in the raw-memory modes they say nothing: the int64-style runtime code keeps
@@ -198,22 +198,22 @@ let private valueKindOfType (ty: System.Type) : ValueKind option =
     else
         None
 
-let private declareVarKind (var: Var) (id: Ident.Ident) =
+/// `id` carrying the kind `var`'s F# type states, if it states one.
+let private withVarKind (var: Var) (id: Ident.Ident) : Ident.Ident =
     match valueKindOfType var.Type with
-    | Some kind -> IdentKinds.declare id kind
-    | None -> ()
+    | Some kind -> Ident.withKind kind id
+    | None -> id
 
 let private bindVar (env: TypeEnv) (var: Var) (typ: TrackedType) =
-    let id = freshIdent var.Name
-    declareVarKind var id
+    let id = withVarKind var (freshIdent var.Name)
     { env with
         Types = Map.add var.Name typ env.Types
         VarIds = Map.add var id env.VarIds
         NameIds = Map.add var.Name id env.NameIds },
     id
 
+/// Bind `var` to `id` as given (its creator chose the kind `id` carries).
 let private bindVarWithId (env: TypeEnv) (var: Var) (typ: TrackedType) (id: Ident.Ident) =
-    declareVarKind var id
     { env with
         Types = Map.add var.Name typ env.Types
         VarIds = Map.add var id env.VarIds
@@ -320,7 +320,7 @@ let private bindFunctionParams (env: TypeEnv) (funcVar: Var) (parameters: Var li
     if jsCallableFunctions.Value.Contains funcVar then
         match parameters with
         | receiver :: rest when receiver.Type = typeof<Js.QuoteLang.JsHeap.Value> ->
-            let receiverId = Ident.gen "this"
+            let receiverId = withVarKind receiver (Ident.gen "this")
             let envWithReceiver = bindVarWithId env receiver TInt64 receiverId
             let envForBody, restIds =
                 rest |> List.fold (fun (curEnv, ids) p ->
@@ -504,10 +504,9 @@ let private jsStringLengthFromHeaderExpr (header: HL.Expr) =
     HL.Op(IShrU W64, [header; intLit 8L])
 
 /// The heap reference of the object at address `addr` (`addr - heapBase`). It is bound to an
-/// identifier stated a reference (IdentKinds), so the register holding it is a root by its kind.
+/// identifier stated a reference, so the register holding it is a root by its kind.
 let private heapRefOfAddress (addr: HL.Expr) =
-    let r = freshIdent "__heap_ref"
-    IdentKinds.declare r ValueKind.Ref
+    let r = freshIdent "__heap_ref" |> Ident.withKind ValueKind.Ref
     HL.Let([r], HL.Op(ISub W64, [addr; runtimeBuiltin "HeapBase" []]), HL.Var r)
 
 let private stringFromCodeUnitExpr (code: HL.Expr) =
@@ -1029,11 +1028,11 @@ let private resultType (w: Width) : TrackedType =
     match w with W32 -> TInt32 | _ -> TInt64
 
 /// The kind an expression's value is stated to have: a load's stated kind, an identifier's
-/// declared kind (IdentKinds).
+/// stated kind.
 let rec private statedKindOf (e: HL.Expr) : ValueKind option =
     match e with
     | HL.Load(_, LoadKind(kind, KindSource.Stated), _) -> Some kind
-    | HL.Var id -> IdentKinds.tryFind id
+    | HL.Var id -> match Ident.kind id with ValueSome kind -> Some kind | ValueNone -> None
     | HL.Let(_, _, body) | HL.Seq(_, body) -> statedKindOf body
     | _ -> None
 
@@ -1042,8 +1041,7 @@ let rec private statedKindOf (e: HL.Expr) : ValueKind option =
 let private keepKind (source: HL.Expr) (converted: HL.Expr) : HL.Expr =
     match statedKindOf source with
     | Some kind ->
-        let t = freshIdent "__conv"
-        IdentKinds.declare t kind
+        let t = freshIdent "__conv" |> Ident.withKind kind
         HL.Let([t], converted, HL.Var t)
     | None -> converted
 
@@ -5560,23 +5558,24 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // LetRecursive: let rec f x = ... and g y = ... in body
     // ========================================================================
     | LetRecursive(bindings, body) ->
+        // Each binding should be a lambda: var = fun params -> body
+        let rec extractLambda acc e =
+            match e with
+            | Lambda(p, b) -> extractLambda (p :: acc) b
+            | _ -> (List.rev acc, e)
         let envWithFunctions, functionIds =
             bindings
-            |> List.fold (fun (curEnv, ids) (var, _) ->
-                let functionId = Ident.gen var.Name
+            |> List.fold (fun (curEnv, ids) (var, expr) ->
+                // The function's name carries its result kind: its body's F# type.
+                let (_, funcBody) = extractLambda [] expr
+                let functionId =
+                    match valueKindOfType funcBody.Type with
+                    | Some kind -> Ident.genStated var.Name kind
+                    | None -> Ident.gen var.Name
                 (bindVarWithId curEnv var TInt64 functionId, Map.add var functionId ids)
             ) (env, Map.empty)
         let hlBindings = bindings |> List.map (fun (var, expr) ->
-            // Each binding should be a lambda: var = fun params -> body
-            let rec extractLambda acc e =
-                match e with
-                | Lambda(p, b) -> extractLambda (p :: acc) b
-                | _ -> (List.rev acc, e)
             let (params_, funcBody) = extractLambda [] expr
-            // The function's declared result kind: its body's F# type.
-            match valueKindOfType funcBody.Type with
-            | Some kind -> IdentKinds.declareResult (Map.find var functionIds) kind
-            | None -> IdentKinds.declareResultUnknown (Map.find var functionIds)
             let envForBody, hlParams = bindFunctionParams envWithFunctions var params_
             let (bodyImp, _, _) = compileExpr envForBody funcBody
             // A JS-callable function's parameters are roots by convention.

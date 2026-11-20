@@ -140,6 +140,9 @@ type LowerCtx = {
     /// without an explicit this parameter still need a dummy this slot so their
     /// first real argument is not consumed as `this`.
     FuncThisParams: System.Collections.Generic.Dictionary<Ident, bool>
+    /// What calls of each function of the program return, as its definition states (the kind
+    /// its name carries).
+    FuncResultKinds: System.Collections.Generic.Dictionary<Ident, ValueKind>
     /// Direct-call target env-param metadata. Runtime closure values encode this
     /// bit so generic fn_apply can decide whether the closure itself is an env arg.
     FuncEnvParams: System.Collections.Generic.Dictionary<Ident, bool>
@@ -342,9 +345,9 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
                     let id = ctx.NextVReg
                     ctx.NextVReg <- ctx.NextVReg + 1
                     let v =
-                        match IdentKinds.tryFind p with
-                        | Some kind -> Low.VReg.stated id kind
-                        | None -> Low.VReg.assumed id ValueKind.Value
+                        match Ident.kind p with
+                        | ValueSome kind -> Low.VReg.stated id kind
+                        | ValueNone -> Low.VReg.assumed id ValueKind.Value
                     ctx.Vars.[p] <- v
                     v)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
@@ -397,7 +400,7 @@ let getVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
         let nearVars =
             ctx.Vars.Keys
             |> Seq.map Ident.toLabel
-            |> Seq.filter (fun v -> v.StartsWith(fst name))
+            |> Seq.filter (fun v -> v.StartsWith(Ident.name name))
             |> Seq.sort
             |> Seq.truncate 10
             |> Seq.toList
@@ -406,25 +409,25 @@ let getVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
                 "Variable '%s' used but not defined in func '%s' (ident=(%s,%d))"
                 (Ident.toLabel name)
                 ctx.FuncName
-                (fst name)
-                (snd name)
+                (Ident.name name)
+                (Ident.ns name)
         else
             failwithf
                 "Variable '%s' used but not defined in func '%s' (ident=(%s,%d)); similar vars in scope: %A"
                 (Ident.toLabel name)
                 ctx.FuncName
-                (fst name)
-                (snd name)
+                (Ident.name name)
+                (Ident.ns name)
                 nearVars
 
 /// A fresh register for `name`: of the kind the front-end stated for the identifier
-/// (IdentKinds), else of the kind `make` gives it.
+/// (the kind the binder carries), else of the kind `make` gives it.
 let bindVar (ctx: LowerCtx) (name: Ident) (make: int -> Low.VReg) : Low.VReg =
     let id = freshNumber ctx
     let v =
-        match IdentKinds.tryFind name with
-        | Some kind -> Low.VReg.stated id kind
-        | None -> make id
+        match Ident.kind name with
+        | ValueSome kind -> Low.VReg.stated id kind
+        | ValueNone -> make id
     ctx.Vars.[name] <- v
     v
 
@@ -751,8 +754,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     // alias a kind the source's register does not have (a typed binding of an
                     // untyped temporary): then it is a register of its own, of the stated kind.
                     let src = getVar ctx source
-                    match IdentKinds.tryFind var with
-                    | Some kind when kind <> src.Kind || src.Source <> KindSource.Stated ->
+                    match Ident.kind var with
+                    | ValueSome kind when kind <> src.Kind || src.Source <> KindSource.Stated ->
                         let vreg = bindVar ctx var (fun id -> Low.VReg.stated id kind)
                         frames.Add(fun b -> Low.LetAtom(vreg, Low.Vreg src, b))
                     | _ -> ctx.Vars.[var] <- src
@@ -972,12 +975,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     frames.Add(fun b -> coercible (Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b))); cur <- body
                 | LCall(var, func, args, body) ->
                     clearLinearPrimCse cse
-                    // The callee's declared result kind (IdentKinds.declareResult), else unknown.
+                    // The callee's stated result kind (the kind its definition's name carries), else unknown.
                     let vreg =
                         bindVar ctx var (fun id ->
-                            match IdentKinds.tryResult func with
-                            | Some kind -> Low.VReg.stated id kind
-                            | None -> Low.VReg.assumed id ValueKind.Value)
+                            match ctx.FuncResultKinds.TryGetValue func with
+                            | true, kind -> Low.VReg.stated id kind
+                            | false, _ -> Low.VReg.assumed id ValueKind.Value)
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
                     let calleeHasThis =
@@ -1151,6 +1154,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
                         JsCallConvention = ctx.JsCallConvention
                         FuncThisParams = ctx.FuncThisParams
+                        FuncResultKinds = ctx.FuncResultKinds
                         FuncEnvParams = ctx.FuncEnvParams
                         DirectCallFuncs = ctx.DirectCallFuncs
                         HasEnvParam = contHasEnvParam
@@ -1170,10 +1174,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let contParams =
                         pars |> List.mapi (fun i p ->
                             let v =
-                                match IdentKinds.tryFind p with
-                                | Some kind -> Low.VReg.stated i kind
-                                | None when contHasEnvParam && i = 0 -> Low.VReg.stated i ValueKind.Ref
-                                | None -> Low.VReg.assumed i ValueKind.Value
+                                match Ident.kind p with
+                                | ValueSome kind -> Low.VReg.stated i kind
+                                | ValueNone when contHasEnvParam && i = 0 -> Low.VReg.stated i ValueKind.Ref
+                                | ValueNone -> Low.VReg.assumed i ValueKind.Value
                             contCtx.Vars.[p] <- v
                             v)
                     contCtx.NextVReg <- List.length pars
@@ -1316,6 +1320,7 @@ let lowerProgramWithOptimizationContract
     // Build function name map for function.name support
     funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     let funcThisParams = System.Collections.Generic.Dictionary<Ident, bool>()
+    let funcResultKinds = System.Collections.Generic.Dictionary<Ident, ValueKind>()
     let funcEnvParams = System.Collections.Generic.Dictionary<Ident, bool>()
     let directCallFuncs =
         if jsCallConvention then computeDirectCallAbiCandidates prog
@@ -1327,6 +1332,9 @@ let lowerProgramWithOptimizationContract
     for f in prog.Functions do
         let hasThis, hasEnv = f.Conv.HasThis, f.Conv.HasEnv
         funcThisParams.[f.Name] <- hasThis
+        match Ident.kind f.Name with
+        | ValueSome kind -> funcResultKinds.[f.Name] <- kind
+        | ValueNone -> ()
         funcEnvParams.[f.Name] <- hasEnv
         if containsEnvGetL f.Body && not hasEnv then
             let msg =
@@ -1347,9 +1355,7 @@ let lowerProgramWithOptimizationContract
             match explicitFunctionNames.TryGetValue(fLabel) with
             | true, n -> n
             | false, _ ->
-                match f.Name with
-                | (n, 0) -> n
-                | _ -> ""
+                if Ident.isSource f.Name then Ident.name f.Name else ""
         funcJsNames.[f.Name] <- jsName
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
@@ -1367,6 +1373,7 @@ let lowerProgramWithOptimizationContract
             ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
             JsCallConvention = jsCallConvention
             FuncThisParams = funcThisParams
+            FuncResultKinds = funcResultKinds
             FuncEnvParams = funcEnvParams
             DirectCallFuncs = directCallFuncs
             HasEnvParam = false
@@ -1387,7 +1394,7 @@ let lowerProgramWithOptimizationContract
         // Parameter i is register i (the receiver, when there is one, is register 0: the codegen
         // prologue loads it from [RBP+16], the others from [RBP+32+]). A JS-convention function's
         // parameters are tagged values and the env of a closure-converted one is its closure; the
-        // front-end states the others (IdentKinds) or nothing is known.
+        // front-end states the others (on the parameter's identifier) or nothing is known.
         let directCallAbi =
             (directCallFuncs.Contains(f.Name)
                 || (hasEnvParam && not hasThisParam))
@@ -1396,12 +1403,12 @@ let lowerProgramWithOptimizationContract
         let paramRegs =
             f.Params |> List.mapi (fun i p ->
                 let v =
-                    match IdentKinds.tryFind p with
-                    | Some kind -> Low.VReg.stated i kind
-                    | None when f.Conv.HasEnv && i = FunConv.envIndex f.Conv -> Low.VReg.stated i ValueKind.Ref
-                    | None when callConvention && not directCallAbi -> Low.VReg.stated i ValueKind.Value
-                    | None when declaredReferences.Contains i -> Low.VReg.stated i ValueKind.Value
-                    | None -> Low.VReg.assumed i ValueKind.Int
+                    match Ident.kind p with
+                    | ValueSome kind -> Low.VReg.stated i kind
+                    | ValueNone when f.Conv.HasEnv && i = FunConv.envIndex f.Conv -> Low.VReg.stated i ValueKind.Ref
+                    | ValueNone when callConvention && not directCallAbi -> Low.VReg.stated i ValueKind.Value
+                    | ValueNone when declaredReferences.Contains i -> Low.VReg.stated i ValueKind.Value
+                    | ValueNone -> Low.VReg.assumed i ValueKind.Int
                 ctx.Vars.[p] <- v
                 v)
         ctx.NextVReg <- List.length f.Params
@@ -1425,6 +1432,7 @@ let lowerProgramWithOptimizationContract
         ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
         JsCallConvention = jsCallConvention
         FuncThisParams = funcThisParams
+        FuncResultKinds = funcResultKinds
         FuncEnvParams = funcEnvParams
         DirectCallFuncs = directCallFuncs
         HasEnvParam = false

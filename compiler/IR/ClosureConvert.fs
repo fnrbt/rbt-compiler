@@ -132,16 +132,12 @@ type private FreshGen() =
         counter <- counter + 1
         Ident.src (prefix + "_sib" + string counter)
     /// A compiler-generated variable that holds a heap object this pass allocates or loads (a
-    /// closure, a box): it states a reference (IdentKinds).
+    /// closure, a box): it states a reference.
     member this.FreshRef(prefix: string) : C.Var =
-        let v = this.Fresh prefix
-        Js.IR.Types.IdentKinds.declare v Js.IR.Types.ValueKind.Ref
-        v
+        this.Fresh prefix |> Ident.withKind Js.IR.Types.ValueKind.Ref
     /// A capturable variable (FreshCapturable) that holds a closure: it states a reference.
     member this.FreshCapturableRef(prefix: string) : C.Var =
-        let v = this.FreshCapturable prefix
-        Js.IR.Types.IdentKinds.declare v Js.IR.Types.ValueKind.Ref
-        v
+        this.FreshCapturable prefix |> Ident.withKind Js.IR.Types.ValueKind.Ref
 
 // ============================================================================
 // Free variable analysis

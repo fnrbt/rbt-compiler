@@ -400,11 +400,10 @@ let rec private renameTerm (m: Map<Ident, Ident>) (t: C.Term) : C.Term =
     | C.TTry(body, exnVar, handler) -> C.TTry(rt body, rv exnVar, renameTerm (Map.add exnVar (rv exnVar) m) handler)
     | C.TThrow(tag, payload) -> C.TThrow(tag, List.map re payload)
 
-/// A fresh variable renaming `v`: it holds what `v` holds (IdentKinds.inheritKind).
+/// A fresh variable renaming `v`: it holds what `v` holds.
 let private renamedVar (gen: FreshGen) (v: Ident) : Ident =
     let fresh = gen.FreshVar(Ident.name v)
-    Js.IR.Types.IdentKinds.inheritKind v fresh
-    fresh
+    Ident.renamed v (Ident.name fresh) (Ident.ns fresh)
 
 /// Prefix all locally-defined variables in a function body to avoid name collisions
 /// when multiple inline dispatch bodies share the same CFG.
@@ -768,7 +767,8 @@ let private resolveFunc (ctx: ConvertCtx) (name: Ident) =
 let private uniqueFuncLabel (ctx: ConvertCtx) (name: Ident) : Ident =
     if ctx.UsedFuncNames.Add(name) then name  // first use — no collision
     else  // collision — generate unique name
-        let unique = ctx.Gen.FreshVar(Ident.name name + "$u")
+        let fresh = ctx.Gen.FreshVar(Ident.name name + "$u")
+        let unique = Ident.renamed name (Ident.name fresh) (Ident.ns fresh)
         ctx.UsedFuncNames.Add(unique) |> ignore
         unique
 
@@ -1497,8 +1497,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     let freshParams =
                         f.Params |> List.map (fun p ->
                             let fresh = bb.FreshVar(fName + "_p_" + Ident.name p)
-                            Js.IR.Types.IdentKinds.inheritKind p fresh
-                            fresh)
+                            Ident.renamed p (Ident.name fresh) (Ident.ns fresh))
                     let renameMap = List.zip f.Params freshParams |> Map.ofList
                     paramRenameMap.[f.Name] <- renameMap
                     let info = {

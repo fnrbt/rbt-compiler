@@ -7,8 +7,8 @@
 
   <ItemGroup>
     <!-- IR: Shared intermediate representations -->
-    <Compile Include="IR\Ident.fs" />
     <Compile Include="IR\Types.fs" />
+    <Compile Include="IR\Ident.fs" />
     <Compile Include="IR\StructLayout.fs" />
     <Compile Include="IR\SemanticDomains.fs" />
     <Compile Include="IR\BuiltinMetadata.fs" />

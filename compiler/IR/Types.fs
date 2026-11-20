@@ -196,63 +196,6 @@ module LoadKind =
     /// A load of a field whose layout declares its kind.
     let stated (kind: ValueKind) = LoadKind(kind, KindSource.Stated)
 
-/// Kinds a front-end states for the identifiers it binds (a QuoteLang variable of a known F#
-/// type), read by the lowering to LowIR when it gives the identifier a register. Passes that
-/// rename an identifier carry its kind over (`inheritKind`). An identifier stated with two
-/// different kinds has none.
-module IdentKinds =
-    let private table = System.Collections.Generic.Dictionary<Js.IR.Ident.Ident, ValueKind>()
-    let private conflicting = System.Collections.Generic.HashSet<Js.IR.Ident.Ident>()
-
-    let declare (id: Js.IR.Ident.Ident) (kind: ValueKind) =
-        lock table (fun () ->
-            if not (conflicting.Contains id) then
-                match table.TryGetValue id with
-                | true, old when old <> kind ->
-                    table.Remove id |> ignore
-                    conflicting.Add id |> ignore
-                | true, _ -> ()
-                | false, _ -> table.[id] <- kind)
-
-    let tryFind (id: Js.IR.Ident.Ident) : ValueKind option =
-        lock table (fun () ->
-            match table.TryGetValue id with
-            | true, kind -> Some kind
-            | false, _ -> None)
-
-    let private results = System.Collections.Generic.Dictionary<Js.IR.Ident.Ident, ValueKind>()
-    let private conflictingResults = System.Collections.Generic.HashSet<Js.IR.Ident.Ident>()
-
-    /// The function `id` returns values of this kind (the front-end's declared result type).
-    let declareResult (id: Js.IR.Ident.Ident) (kind: ValueKind) =
-        lock results (fun () ->
-            if not (conflictingResults.Contains id) then
-                match results.TryGetValue id with
-                | true, old when old <> kind ->
-                    results.Remove id |> ignore
-                    conflictingResults.Add id |> ignore
-                | true, _ -> ()
-                | false, _ -> results.[id] <- kind)
-
-    /// The function `id` returns values whose kind its front-end cannot state: no function of
-    /// that identifier has a result kind (identifiers of local functions repeat across units).
-    let declareResultUnknown (id: Js.IR.Ident.Ident) =
-        lock results (fun () ->
-            results.Remove id |> ignore
-            conflictingResults.Add id |> ignore)
-
-    let tryResult (id: Js.IR.Ident.Ident) : ValueKind option =
-        lock results (fun () ->
-            match results.TryGetValue id with
-            | true, kind -> Some kind
-            | false, _ -> None)
-
-    /// `fresh` renames `old`: it has the same kind.
-    let inheritKind (old: Js.IR.Ident.Ident) (fresh: Js.IR.Ident.Ident) =
-        match tryFind old with
-        | Some kind -> declare fresh kind
-        | None -> ()
-
 /// Builtin = string (open set, just function calls)
 /// For runtime helpers that don't need compiler reasoning
 type Builtin = string
