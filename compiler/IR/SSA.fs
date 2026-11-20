@@ -198,6 +198,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let freshSSA (v: Var) =
         counter <- counter + 1
         let n = Ident.gen (Ident.name v + "_phi" + string counter)
+        Js.IR.Types.IdentKinds.inheritKind v n
         n
 
     // Collect all variables that have definitions (SLet or SSet)
@@ -262,6 +263,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
     let freshSSA (v: Var) =
         counter <- counter + 1
         let n = Ident.gen (Ident.name v + "_" + string counter)
+        Js.IR.Types.IdentKinds.inheritKind v n
         n
 
     // Per-variable stack of current SSA name

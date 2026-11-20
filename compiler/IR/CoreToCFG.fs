@@ -400,6 +400,12 @@ let rec private renameTerm (m: Map<Ident, Ident>) (t: C.Term) : C.Term =
     | C.TTry(body, exnVar, handler) -> C.TTry(rt body, rv exnVar, renameTerm (Map.add exnVar (rv exnVar) m) handler)
     | C.TThrow(tag, payload) -> C.TThrow(tag, List.map re payload)
 
+/// A fresh variable renaming `v`: it holds what `v` holds (IdentKinds.inheritKind).
+let private renamedVar (gen: FreshGen) (v: Ident) : Ident =
+    let fresh = gen.FreshVar(Ident.name v)
+    Js.IR.Types.IdentKinds.inheritKind v fresh
+    fresh
+
 /// Prefix all locally-defined variables in a function body to avoid name collisions
 /// when multiple inline dispatch bodies share the same CFG.
 /// `excludeVars` are variables that must NOT be renamed (e.g., capture variables that
@@ -408,7 +414,7 @@ let private prefixLocalVars (gen: FreshGen) (excludeVars: Set<Ident>) (body: C.T
     let locals = Set.difference (collectSLetVarsTerm body) excludeVars
     if Set.isEmpty locals then body
     else
-        let m = locals |> Set.fold (fun acc v -> Map.add v (gen.FreshVar(Ident.name v)) acc) Map.empty
+        let m = locals |> Set.fold (fun acc v -> Map.add v (renamedVar gen v) acc) Map.empty
         renameTerm m body
 
 /// Find the maximum EEnvGet slot index used in a Core.Expr (-1 if none)
@@ -1488,7 +1494,11 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let bindingInfos =
                 capturableInline |> List.map (fun f ->
                     let fName = Ident.name f.Name
-                    let freshParams = f.Params |> List.map (fun p -> bb.FreshVar(fName + "_p_" + Ident.name p))
+                    let freshParams =
+                        f.Params |> List.map (fun p ->
+                            let fresh = bb.FreshVar(fName + "_p_" + Ident.name p)
+                            Js.IR.Types.IdentKinds.inheritKind p fresh
+                            fresh)
                     let renameMap = List.zip f.Params freshParams |> Map.ofList
                     paramRenameMap.[f.Name] <- renameMap
                     let info = {
@@ -1521,7 +1531,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 let localVars = collectSLetVarsTerm f.Body
                 let localRename = localVars |> Set.fold (fun acc v ->
                     if Map.containsKey v paramRename then acc  // param already renamed
-                    else Map.add v (ctx.Gen.FreshVar(Ident.name v)) acc) paramRename
+                    else Map.add v (renamedVar ctx.Gen v) acc) paramRename
                 let renamedBody = if Map.isEmpty localRename then f.Body else renameTerm localRename f.Body
                 let result = convertTerm bodyCtx renamedBody
                 bb.Emit(SSet(info.RetValVar, result))

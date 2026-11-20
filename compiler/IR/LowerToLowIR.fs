@@ -747,7 +747,15 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             while keepGoing do
                 match cur with
                 | LLetVal(var, LVar source, body) ->
-                    ctx.Vars.[var] <- getVar ctx source
+                    // An alias shares its source's register - unless the front-end states the
+                    // alias a kind the source's register does not have (a typed binding of an
+                    // untyped temporary): then it is a register of its own, of the stated kind.
+                    let src = getVar ctx source
+                    match IdentKinds.tryFind var with
+                    | Some kind when kind <> src.Kind || src.Source <> KindSource.Stated ->
+                        let vreg = bindVar ctx var (fun id -> Low.VReg.stated id kind)
+                        frames.Add(fun b -> Low.LetAtom(vreg, Low.Vreg src, b))
+                    | _ -> ctx.Vars.[var] <- src
                     cur <- body
                 | LLetVal(var, value, body) ->
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Int)
