@@ -27,7 +27,7 @@ let private tryChainBody (e: LExpr) : LExpr option =
     match e with
     | LLetVal(_, _, body)
     | LLetPrim(_, _, _, body)
-    | LLetLoad(_, _, _, body)
+    | LLetLoad(_, _, _, _, body)
     | LStore(_, _, _, body)
     | LLetAllocBox(_, _, body)
     | LLetLoadBox(_, _, body)
@@ -57,7 +57,7 @@ let private withChainBody (node: LExpr) (body: LExpr) : LExpr =
     match node with
     | LLetVal(v, value, _) -> LLetVal(v, value, body)
     | LLetPrim(v, prim, args, _) -> LLetPrim(v, prim, args, body)
-    | LLetLoad(v, width, ptr, _) -> LLetLoad(v, width, ptr, body)
+    | LLetLoad(v, width, kind, ptr, _) -> LLetLoad(v, width, kind, ptr, body)
     | LStore(width, ptr, value, _) -> LStore(width, ptr, value, body)
     | LLetAllocBox(v, initial, _) -> LLetAllocBox(v, initial, body)
     | LLetLoadBox(v, box, _) -> LLetLoadBox(v, box, body)
@@ -178,7 +178,7 @@ let private exprMentionsAliases (aliases: Set<_>) (expr: LExpr) : bool =
                 | LLetPrim(var, _, args, body) ->
                     next (Set.remove var aliases) body
                     many args
-                | LLetLoad(var, _, ptr, body) ->
+                | LLetLoad(var, _, _, ptr, body) ->
                     next (Set.remove var aliases) body
                     valueUsesAny aliases ptr
                 | LStore(_, ptr, value, body) ->
@@ -369,7 +369,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 expr <- body
                             | None ->
                                 if Set.contains var aliases || valuesUseAny aliases args then going <- false else expr <- body
-                    | LLetLoad(var, _, ptr, body) ->
+                    | LLetLoad(var, _, _, ptr, body) ->
                         if Set.contains var aliases || valueUsesAny aliases ptr then going <- false else expr <- body
                     | LStore(_, ptr, value, body) ->
                         if valueUsesAny aliases ptr || valueUsesAny aliases value then going <- false else expr <- body
@@ -459,7 +459,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             | None ->
                                 keep (fun b -> LLetPrim(var, prim, args, b)) body
                     | LLetVal(_, _, body)
-                    | LLetLoad(_, _, _, body)
+                    | LLetLoad(_, _, _, _, body)
                     | LStore(_, _, _, body)
                     | LLetAllocBox(_, _, body)
                     | LLetLoadBox(_, _, body)

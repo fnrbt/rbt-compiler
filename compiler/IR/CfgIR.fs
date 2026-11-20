@@ -39,7 +39,7 @@ type Expr =
     | EAtom of Atom
     | EOp of Op * Atom list
     | EJsOp of JsOp * Atom list
-    | ELoad of Width * Atom
+    | ELoad of Width * LoadKind * Atom
     | EJsPropGet of Atom * string
     | EJsPropGetDyn of Atom * Atom
     | EJsNewArray of Atom list
@@ -150,7 +150,7 @@ let prettyExpr (e: Expr) : string =
     | EAtom a -> prettyAtom a
     | EOp(op, args) -> sprintf "%A(%s)" op (atoms args)
     | EJsOp(op, args) -> sprintf "%A(%s)" op (atoms args)
-    | ELoad(w, ptr) -> sprintf "load[%A](%s)" w (prettyAtom ptr)
+    | ELoad(w, _, ptr) -> sprintf "load[%A](%s)" w (prettyAtom ptr)
     | EJsPropGet(obj, prop) -> sprintf "%s.%s" (prettyAtom obj) prop
     | EJsPropGetDyn(obj, key) -> sprintf "%s[%s]" (prettyAtom obj) (prettyAtom key)
     | EJsNewArray elems -> sprintf "[%s]" (atoms elems)

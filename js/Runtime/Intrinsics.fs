@@ -200,7 +200,7 @@ let buildCreateArgumentsObject () : string list * Expr =
 
     let body = seqList [
         // allocPtr = load64(ctxPtr)
-        Assign("allocPtr", Load(W64, Var "ctxPtr"))
+        Assign("allocPtr", Load(W64, LoadKind.ofWidth W64, Var "ctxPtr"))
 
         // size = 16 + argCount * 8
         Assign("size", Op(IAdd W64, [Const 16L; Op(IMul W64, [Var "argCount"; Const 8L])]))
@@ -234,7 +234,7 @@ let buildCreateArgumentsObject () : string list * Expr =
                 // dstPtr = objPtr + 16 + i * 8
                 Assign("dstPtr", PtrAdd(Var "objPtr", Op(IAdd W64, [Const 16L; Op(IMul W64, [Var "i"; Const 8L])])))
                 // value = load64(srcPtr)
-                Assign("value", Load(W64, Var "srcPtr"))
+                Assign("value", Load(W64, LoadKind.ofWidth W64, Var "srcPtr"))
                 // store64(dstPtr, value)
                 Assign("_", Store(W64, Var "dstPtr", Var "value"))
                 // i = i + 1
@@ -257,7 +257,7 @@ let buildArgumentsLength () : string list * Expr =
         // ptr = argsObj & ~1 (clear tag)
         Assign("ptr", Op(IAnd W64, [Var "argsObj"; Const -2L]))
         // length = load64(ptr + 8)
-        Assign("length", Load(W64, PtrAdd(Var "ptr", Const 8L)))
+        Assign("length", Load(W64, LoadKind.ofWidth W64, PtrAdd(Var "ptr", Const 8L)))
         // Return as Smi (length << 1)
         Return [Op(IShl W64, [Var "length"; Const 1L])]
     ]
@@ -276,7 +276,7 @@ let buildArgumentsGet () : string list * Expr =
         // elemPtr = ptr + 16 + idx * 8
         Assign("elemPtr", PtrAdd(Var "ptr", Op(IAdd W64, [Const 16L; Op(IMul W64, [Var "idx"; Const 8L])])))
         // Return load64(elemPtr)
-        Return [Load(W64, Var "elemPtr")]
+        Return [Load(W64, LoadKind.ofWidth W64, Var "elemPtr")]
     ]
     (paramNames, body)
 

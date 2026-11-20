@@ -103,8 +103,8 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.Return(List.map (go allowRewrite inLoop) values)
         | HL.Op(op, args) ->
             HL.Op(op, List.map (go allowRewrite inLoop) args)
-        | HL.Load(width, ptr) ->
-            HL.Load(width, go allowRewrite inLoop ptr)
+        | HL.Load(width, lk, ptr) ->
+            HL.Load(width, lk, go allowRewrite inLoop ptr)
         | HL.Store(width, ptr, value) ->
             HL.Store(width, go allowRewrite inLoop ptr, go allowRewrite inLoop value)
         | HL.JsOp(op, args) ->

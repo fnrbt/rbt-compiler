@@ -184,6 +184,7 @@ let private jumpTargetIndex (frames: Frame list) (jump: Stmt) =
 let private runtimeContextSlotValue (slot: int64) =
     HL.Load(
         Js.IR.Types.W32,
+        Js.IR.Types.LoadKind(Js.IR.Types.ValueKind.Value, Js.IR.Types.KindSource.Assumed),
         HL.Op(
             Js.IR.Types.IAdd Js.IR.Types.W64,
             [ HL.CtxPtr

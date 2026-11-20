@@ -88,7 +88,7 @@ let rec private freeVarsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun a e -> freeVarsExpr e a) acc
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr acc
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr acc
     | C.EJsPropGet(obj, _) -> freeVarsExpr obj acc
     | C.EJsPropGetDyn(obj, key) -> freeVarsExpr key (freeVarsExpr obj acc)
     | C.EFuncAddr _ | C.EEnvGet _ -> acc
@@ -215,7 +215,7 @@ let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> 
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectFuncAddrsExpr ptr acc
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectFuncAddrsExpr ptr acc
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectFuncAddrsExpr obj acc
     | C.EJsPropGetDyn(obj, key) -> collectFuncAddrsExpr key (collectFuncAddrsExpr obj acc)
     | C.EMakeClosure(name, caps) -> caps |> List.fold (fun a e -> collectFuncAddrsExpr e a) (Set.add name acc)
@@ -346,7 +346,7 @@ let rec private renameExpr (m: Map<Ident, Ident>) (e: C.Expr) : C.Expr =
     | C.EFuncAddr _ | C.EEnvGet _ -> e
     | C.EPrim(op, args) -> C.EPrim(op, List.map re args)
     | C.EJsPrim(op, args) -> C.EJsPrim(op, List.map re args)
-    | C.ELoad(w, ptr) -> C.ELoad(w, re ptr)
+    | C.ELoad(w, k, ptr) -> C.ELoad(w, k, re ptr)
     | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
     | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
     | C.EJsNewArray elems -> C.EJsNewArray(List.map re elems)
@@ -420,7 +420,7 @@ let rec private maxEnvGetExpr (e: C.Expr) : int =
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun a x -> max a (maxEnvGetExpr x)) -1
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxEnvGetExpr ptr
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxEnvGetExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> maxEnvGetExpr obj
     | C.EJsPropGetDyn(obj, key) -> max (maxEnvGetExpr obj) (maxEnvGetExpr key)
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a x -> max a (maxEnvGetExpr x)) -1
@@ -464,7 +464,7 @@ let rec private maxMakeClosureCapsExpr (names: Set<Ident>) (e: C.Expr) : int =
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun a x -> max a (maxMakeClosureCapsExpr names x)) 0
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxMakeClosureCapsExpr names ptr
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxMakeClosureCapsExpr names ptr
     | _ -> 0
 let private maxMakeClosureCapsStmt (names: Set<Ident>) (s: C.Stmt) : int =
     match s with
@@ -518,7 +518,7 @@ let private formatCoreExpr (e: C.Expr) : string =
     | C.EPrim(_, args) -> sprintf "EPrim(%d args)" args.Length
     | C.EJsPrim(_, args) -> sprintf "EJsPrim(%d args)" args.Length
     | C.EJsNewArray elems -> sprintf "EJsNewArray(%d elems)" elems.Length
-    | C.ELoad(_, _) -> "ELoad"
+    | C.ELoad(_, _, _) -> "ELoad"
     | C.EAllocBox _ -> "EAllocBox"
     | C.ELoadBox _ -> "ELoadBox"
     | C.EJsPropGetDyn(_, _) -> "EJsPropGetDyn"
@@ -572,7 +572,7 @@ let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Id
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun a x -> collectClosureTargetsExpr x a) acc
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectClosureTargetsExpr ptr acc
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectClosureTargetsExpr ptr acc
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectClosureTargetsExpr obj acc
     | C.EJsPropGetDyn(obj, key) -> collectClosureTargetsExpr key (collectClosureTargetsExpr obj acc)
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
@@ -634,7 +634,7 @@ let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun a x -> collectDirectCallsExpr x a) acc
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectDirectCallsExpr ptr acc
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectDirectCallsExpr ptr acc
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectDirectCallsExpr obj acc
     | C.EJsPropGetDyn(obj, key) -> collectDirectCallsExpr key (collectDirectCallsExpr obj acc)
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a x -> collectDirectCallsExpr x a) acc
@@ -798,9 +798,9 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
     | C.EJsPrim(op, args) ->
         let argAtoms = args |> List.map (exprToAtom ctx)
         bb.Emit(SLet([r], EJsOp(op, argAtoms)))
-    | C.ELoad(w, ptr) ->
+    | C.ELoad(w, k, ptr) ->
         let p = exprToAtom ctx ptr
-        bb.Emit(SLet([r], ELoad(w, p)))
+        bb.Emit(SLet([r], ELoad(w, k, p)))
     | C.EJsPropGet(obj, prop) ->
         let o = exprToAtom ctx obj
         bb.Emit(SLet([r], EJsPropGet(o, prop)))

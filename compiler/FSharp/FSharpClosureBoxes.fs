@@ -80,7 +80,7 @@ let rec private collectRawFloatExpr (seeds: System.Collections.Generic.HashSet<C
     | C.EFuncAddr _ | C.EEnvGet _ -> ()
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args | C.EBuiltin(_, args) ->
         args |> List.iter (collectRawFloatExpr seeds)
-    | C.ELoad(_, p) | C.EAllocBox p | C.ELoadBox p -> collectRawFloatExpr seeds p
+    | C.ELoad(_, _, p) | C.EAllocBox p | C.ELoadBox p -> collectRawFloatExpr seeds p
     | C.EJsPropGet(o, _) | C.EICGet(o, _, _) -> collectRawFloatExpr seeds o
     | C.EJsPropGetDyn(o, k) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k
     | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args)

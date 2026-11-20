@@ -79,7 +79,7 @@ type LExpr =
     | LLetPrim of var: Ident * prim: LPrim * args: LValue list * body: LExpr
 
     // Memory operations
-    | LLetLoad of var: Ident * width: Js.IR.Types.Width * ptr: LValue * body: LExpr
+    | LLetLoad of var: Ident * width: Js.IR.Types.Width * kind: Js.IR.Types.LoadKind * ptr: LValue * body: LExpr
     | LStore of width: Js.IR.Types.Width * ptr: LValue * value: LValue * body: LExpr
 
     // Box operations (will lower to memory)
@@ -182,7 +182,7 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
         match cur with
         | LLetVal(var, value, body) -> cur <- step (Some var) (freeValue value) body
         | LLetPrim(var, _, args, body) -> cur <- step (Some var) (freeValues args) body
-        | LLetLoad(var, _, ptr, body) -> cur <- step (Some var) (freeValue ptr) body
+        | LLetLoad(var, _, _, ptr, body) -> cur <- step (Some var) (freeValue ptr) body
         | LStore(_, ptr, value, body) -> cur <- step None (Set.union (freeValue ptr) (freeValue value)) body
         | LLetAllocBox(var, initial, body) -> cur <- step (Some var) (freeValue initial) body
         | LLetLoadBox(var, box, body) -> cur <- step (Some var) (freeValue box) body
@@ -236,7 +236,7 @@ let rec private containsEnvGet (e: LExpr) : bool =
         | LLetEnvGet _ -> result <- Some true
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, body)
+        | LLetLoad(_, _, _, _, body)
         | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body)
         | LLetLoadBox(_, _, body)
@@ -283,7 +283,7 @@ let private readsClosureEnv (expr: LExpr) : bool =
             work.Push(body)
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, body)
+        | LLetLoad(_, _, _, _, body)
         | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body)
         | LLetLoadBox(_, _, body)
@@ -430,9 +430,9 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 let largs = linearizeValues args
                 curStack <- (fun result -> LLetPrim(var, linearizePrim prim, largs, result)) :: curStack
                 curExpr <- body
-            | CpsLetLoad(var, width, ptr, body) ->
+            | CpsLetLoad(var, width, kind, ptr, body) ->
                 let lptr = linearizeValue ptr
-                curStack <- (fun result -> LLetLoad(var, width, lptr, result)) :: curStack
+                curStack <- (fun result -> LLetLoad(var, width, kind, lptr, result)) :: curStack
                 curExpr <- body
             | CpsStore(width, ptr, value, body) ->
                 let lptr = linearizeValue ptr
@@ -696,7 +696,7 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%shalt %s" indent (prettyValue v)
     | LStore(width, ptr, value, body) ->
         sprintf "%sstore[%A] %s <- %s\n%s" indent width (prettyValue ptr) (prettyValue value) (prettyExpr indent body)
-    | LLetLoad(x, width, ptr, body) ->
+    | LLetLoad(x, width, _, ptr, body) ->
         sprintf "%slet %s = load[%A] %s\n%s" indent (Ident.toLabel x) width (prettyValue ptr) (prettyExpr indent body)
     | LLetAllocBox(x, init, body) ->
         sprintf "%slet %s = allocbox(%s)\n%s" indent (Ident.toLabel x) (prettyValue init) (prettyExpr indent body)
