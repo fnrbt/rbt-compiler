@@ -179,8 +179,7 @@ let private emptyTypeEnv = {
 /// a JS value is always a JsHeap.Value, so an int64 or an int32 is an integer; in the raw-memory
 /// modes they say nothing yet: the int64-style runtime code keeps references in int64 variables.
 let private valueKindOfType (ty: System.Type) : ValueKind option =
-    if (ty = typeof<int64> || ty = typeof<int32> || ty = typeof<uint32> || ty = typeof<uint64>)
-       && (currentOptions()).MemoryAccess = GcManagedOnly then
+    if ty = typeof<int64> || ty = typeof<int32> || ty = typeof<uint32> || ty = typeof<uint64> then
         Some ValueKind.Int
     elif ty = typeof<Js.QuoteLang.JsHeap.Value>
        || ty = typeof<Js.QuoteLang.JsHeap.Name>
@@ -741,6 +740,12 @@ let private defineMethodPropertyExpr target name value =
     HL.Seq(
         defineDataPropertyWithFlagsExpr target name value (intLit 5L),
         target)
+
+/// `value`, a JS value the compiler computes (an immediate, a Smi, a number), bound to an identifier
+/// stated a JS value: whatever it joins with or flows into holds a JS value.
+let private statedJsValue (value: HL.Expr) =
+    let v = freshIdent "__js_value" |> Ident.withKind ValueKind.Value
+    HL.Let([v], value, HL.Var v)
 
 let private bindExpr name value body =
     let id = freshIdent name
@@ -2210,22 +2215,22 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // ========================================================================
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "undefined" ->
-        (HL.Lit HL.LUndefined, TInt64, env)
+        (statedJsValue (HL.Lit HL.LUndefined), TInt64, env)
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "null_" ->
-        (HL.Lit HL.LNull, TInt64, env)
+        (statedJsValue (HL.Lit HL.LNull), TInt64, env)
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "bool" ->
         let (valueImp, _, env') = compileExpr env valueExpr
-        (boolValueExpr valueImp, TInt64, env')
+        (statedJsValue (boolValueExpr valueImp), TInt64, env')
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "int" ->
         let (valueImp, _, env') = compileExpr env valueExpr
-        (mkSmiExpr valueImp, TInt64, env')
+        (statedJsValue (mkSmiExpr valueImp), TInt64, env')
 
     | Call(None, mi, [bitsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberFromFloat64Bits" ->
         let (bitsImp, _, env') = compileExpr env bitsExpr
-        (jsNumberFromFloat64BitsExpr bitsImp, TInt64, env')
+        (statedJsValue (jsNumberFromFloat64BitsExpr bitsImp), TInt64, env')
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "intValue" ->
         let (valueImp, _, env') = compileExpr env valueExpr

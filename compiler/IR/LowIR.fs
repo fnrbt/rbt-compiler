@@ -319,6 +319,19 @@ let nodeRegisters (e: Expr) (visit: VReg -> unit) =
     | ThrowWithUnwind(ctx, value) -> atom ctx; atom value
 
 /// Every register named anywhere in `expr`, in no particular order.
+/// Diagnostics only (JS_GC_KIND_CHECK=2): the source identifier each register of a function was
+/// bound to, so the kind checker can name what it reports. Nothing reads it to compile.
+let diagnosticRegisterNamesEnabled =
+    lazy (System.Environment.GetEnvironmentVariable("JS_GC_KIND_CHECK") = "2")
+let private diagnosticRegisterNames =
+    System.Collections.Concurrent.ConcurrentDictionary<string, Map<int, string>>()
+let recordDiagnosticRegisterNames (func: string) (names: (int * string) list) =
+    diagnosticRegisterNames.[func] <- Map.ofList names
+let diagnosticRegisterName (func: string) (id: int) : string =
+    match diagnosticRegisterNames.TryGetValue func with
+    | true, m -> (match Map.tryFind id m with Some n -> n | None -> "?")
+    | _ -> "?"
+
 let iterRegisters (visit: VReg -> unit) (expr: Expr) =
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push expr

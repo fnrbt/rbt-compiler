@@ -1666,11 +1666,6 @@ type private ContextLoadResolver() =
 let private externalBuiltinParamRoots =
     System.Collections.Generic.Dictionary<string, bool array>(System.StringComparer.Ordinal)
 
-/// Reference parameters DECLARED by the runtime (BuiltinMetadata.declareReferenceParameters):
-/// lowering states them as Value parameters; the usage inference starts from them.
-let declareBuiltinReferenceParams (name: string) (indexes: int list) =
-    BuiltinMetadata.declareReferenceParameters name indexes
-
 /// Offsets of the context fields that hold a JS value (the collector scans and
 /// updates them). A 64-bit load of one is a JS value like a 32-bit load from an
 /// object, and is rooted the same way - the hand-written builtins park a value in
@@ -1762,11 +1757,13 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
 
     let initialParamRoots (func: FunDef) =
         let rootByConvention = jsCallConvention && not func.DirectCallAbi
-        let declared =
-            if jsCallConvention then Set.empty
-            else
-                BuiltinMetadata.referenceParametersOf func.Name
-        Array.init func.Params.Length (fun i -> rootByConvention || Set.contains i declared)
+        // A parameter stated a JS value (its F# type) is a reference parameter (not with
+        // JS_GC_ROOTS_BY_USE: then only the uses decide).
+        func.Params
+        |> List.map (fun p ->
+            rootByConvention
+            || (not rootsByUse.Value && p.Source = KindSource.Stated && ValueKind.isRoot p.Kind))
+        |> Array.ofList
 
     let cloneMask (mask: bool array) = Array.copy mask
 
@@ -9347,6 +9344,19 @@ let private checkKindsAgainstInference (funcName: string) (pars: VReg list) (ctx
     let live = System.Collections.Generic.HashSet<VReg>()
     for e in ctx.AllocSafepointRoots.Entries do for v in e do live.Add v |> ignore
     for e in ctx.JsCallSafepointRoots.Entries do for v in e do live.Add v |> ignore
+    // Registers live across a call of a function or an address (any callee may collect).
+    let acrossCalls =
+        computeSafepointRoots
+            (fun node bodyFree ->
+                match node with
+                | Call(_, f, _, _) when Map.tryFind f ctx.FunctionMaySafepoints = Some false -> None
+                | Call(v, _, _, _) | CallIndirect(v, _, _, _) | CallDirect(v, _, _, _)
+                | JsCall(v, _, _, _, _) | JsCallIndirect(v, _, _, _, _) ->
+                    Some (Set.remove v bodyFree |> Set.toArray)
+                | _ -> None)
+            ctx.LabelLiveIns
+            body
+    for (_, e) in acrossCalls do for v in e do live.Add v |> ignore
     let disagreements = ResizeArray<VReg * string * bool>()
     for kv in ctx.RootKinds do
         let v = kv.Key
@@ -9367,8 +9377,9 @@ let private checkKindsAgainstInference (funcName: string) (pars: VReg list) (ctx
         if kindCheckMode.Value >= 2 then
             let defs = describeDefinitions pars body
             for (k, cls, inferred) in disagreements do
-                eprintfn "[gc-kind-check]   %s v%d kind=%s inferred=%s def=%s"
+                eprintfn "[gc-kind-check]   %s v%d kind=%s inferred=%s name=%s def=%s"
                     cls k.Id (ValueKind.name k.Kind) (if inferred then "root" else "non-root")
+                    (LowIR.diagnosticRegisterName funcName k.Id)
                     (match defs.TryGetValue k with | true, d -> d | _ -> "?")
 
 /// Compile a standalone function with internal calling convention

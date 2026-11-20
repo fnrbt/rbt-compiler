@@ -6198,7 +6198,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Val 2
             else
                 let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
-                let bcLen = int64 (load32i (re + 8L))
+                let bcLen = int64 (load32int (re + 8L))
                 let bcBase = re + 16L
                 let numSlots = (numGroups + 1L) * 2L
                 let entrySize = 8L + numSlots * 4L
@@ -6255,7 +6255,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if flags &&& 128L <> 0L then
                 4
             else
-                let bcLen = int64 (load32i (re + 8L))
+                let bcLen = int64 (load32int (re + 8L))
                 let bcBase = re + 16L
                 let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
                 let numSlots = (numGroups + 1L) * 2L
@@ -6301,7 +6301,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sLen = Str.length (Str.open_ strOff)
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
@@ -6339,7 +6339,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
@@ -6430,7 +6430,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
@@ -6499,7 +6499,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
 
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
@@ -6587,7 +6587,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
+            let bcLen = int64 (load32int (re + 8L))
             let bcBase = re + 16L
 
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
@@ -8238,15 +8238,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
                         // It's a Proxy — get hasTrap (slot 5)
-                        let hasTrap = int64 (load32i(absObj + 28L))
-                        if hasTrap <> 3 && (hasTrap &&& 7L) = 0L && hasTrap <> 0L then
+                        let hasTrap = load32i(absObj + 28L)
+                        if int32 hasTrap <> 3 && (int32 hasTrap &&& 7) = 0 && int32 hasTrap <> 0 then
                             // Set up trampoline context
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
-                            store64i(ctxP + pciGetterFnOff) hasTrap |> ignore
-                            store64i(ctxP + pciThisObjOff) handler |> ignore
-                            store64i(ctxP + pciTargetOff) target |> ignore
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
+                            store64i(ctxP + pciGetterFnOff) (int64 hasTrap) |> ignore
+                            store64i(ctxP + pciThisObjOff) (int64 handler) |> ignore
+                            store64i(ctxP + pciTargetOff) (int64 target) |> ignore
                             store64i(ctxP + pciPropKeyOff) (int64 propKey) |> ignore
                             store64i(ctxP + pciReceiverOff) (int64 obj) |> ignore
                             Val 0x7  // accessor sentinel
@@ -8269,14 +8269,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 2 then
                     let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let getTrap = int64 (load32i(absObj + 20L))
-                        if getTrap <> 3 && (getTrap &&& 7L) = 0L && getTrap <> 0L then
+                        let getTrap = load32i(absObj + 20L)
+                        if int32 getTrap <> 3 && (int32 getTrap &&& 7) = 0 && int32 getTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
-                            store64i(ctxP + pcgGetterFnOff) getTrap |> ignore
-                            store64i(ctxP + pcgThisObjOff) handler |> ignore
-                            store64i(ctxP + pcgTargetOff) target |> ignore
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
+                            store64i(ctxP + pcgGetterFnOff) (int64 getTrap) |> ignore
+                            store64i(ctxP + pcgThisObjOff) (int64 handler) |> ignore
+                            store64i(ctxP + pcgTargetOff) (int64 target) |> ignore
                             store64i(ctxP + pcgPropKeyOff) (int64 propKey) |> ignore
                             store64i(ctxP + pcgReceiverOff) (int64 obj) |> ignore
                             Val 0x7
@@ -8294,11 +8294,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 2 then
                     let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let getTrap = int64 (load32i(absObj + 20L))
-                        if getTrap <> 3 && (getTrap &&& 7L) = 0L && getTrap <> 0L then
+                        let getTrap = load32i(absObj + 20L)
+                        if int32 getTrap <> 3 && (int32 getTrap &&& 7) = 0 && int32 getTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
                             let args0 = allocPtr()
                             let package0 = args0 + 24L
                             let end0 = package0 + 24L
@@ -8337,11 +8337,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 2 then
                     let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let setTrap = int64 (load32i(absObj + 24L))
-                        if setTrap <> 3 && (setTrap &&& 7L) = 0L && setTrap <> 0L then
+                        let setTrap = load32i(absObj + 24L)
+                        if int32 setTrap <> 3 && (int32 setTrap &&& 7) = 0 && int32 setTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
                             let args0 = allocPtr()
                             let package0 = args0 + 24L
                             let end0 = package0 + 24L
@@ -8381,11 +8381,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 2 then
                     let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let hasTrap = int64 (load32i(absObj + 28L))
-                        if hasTrap <> 3 && (hasTrap &&& 7L) = 0L && hasTrap <> 0L then
+                        let hasTrap = load32i(absObj + 28L)
+                        if int32 hasTrap <> 3 && (int32 hasTrap &&& 7) = 0 && int32 hasTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
                             let args0 = allocPtr()
                             let package0 = args0 + 16L
                             let end0 = package0 + 24L
@@ -8429,15 +8429,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 2 then
                     let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId2 then
-                        let setTrap = int64 (load32i(absObj + 24L))
-                        if setTrap <> 3 && (setTrap &&& 7L) = 0L && setTrap <> 0L then
+                        let setTrap = load32i(absObj + 24L)
+                        if int32 setTrap <> 3 && (int32 setTrap &&& 7) = 0 && int32 setTrap <> 0 then
                             let ctxP = contextBase()
-                            let target = int64 (load32i(absObj + 12L))
-                            let handler = int64 (load32i(absObj + 16L))
-                            store64i(ctxP + pcsSetterFnOff) setTrap |> ignore
-                            store64i(ctxP + pcsThisObjOff) handler |> ignore
+                            let target = load32i(absObj + 12L)
+                            let handler = load32i(absObj + 16L)
+                            store64i(ctxP + pcsSetterFnOff) (int64 setTrap) |> ignore
+                            store64i(ctxP + pcsThisObjOff) (int64 handler) |> ignore
                             store64i(ctxP + pcsValueOff) (int64 value) |> ignore
-                            store64i(ctxP + pcsTargetOff) target |> ignore
+                            store64i(ctxP + pcsTargetOff) (int64 target) |> ignore
                             store64i(ctxP + pcsPropKeyOff) (int64 propKey) |> ignore
                             store64i(ctxP + pcsReceiverOff) (int64 obj) |> ignore
                             Val 0x7
