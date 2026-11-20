@@ -455,14 +455,20 @@ let private jsStringHeaderConst (len: int) =
 let private jsStringHeaderExpr (len: HL.Expr) =
     HL.Op(IOr W64, [intLit 1L; HL.Op(IShl W64, [len; intLit 8L])])
 
-/// A 32-bit integer field of an array header (the large layout's length and capacity), read
-/// or written masked. A bare 32-bit load, or a value stored by a 32-bit store, may be a
+/// A value written to a 32-bit integer field of an array header (the large layout's length
+/// and capacity), masked; reads state the field's kind instead (arrayIntLoad). The value stored
+/// by a 32-bit store, whose own kind is not stated, may be a
 /// reference for the GC root analysis (LowCodeGen, references by use), and a length that is a
 /// multiple of 8 held across a collection was then "updated" as a heap offset: JSON.stringify
 /// of 11,000 strings joined past the end of its parts in the 4 MB heap. A masked value is an
 /// integer (an `and` with a constant mask cannot be the operand's reference).
 let private arrayIntField (value: HL.Expr) =
     HL.Op(IAnd W64, [value; HL.Lit (HL.LInt 0x7FFFFFFFL)])
+
+/// A read of a 32-bit integer field of an array header (the large layout's length and
+/// capacity): the layout states the field an integer, so the load does (no mask).
+let private arrayIntLoad (address: HL.Expr) =
+    HL.Load(W32, LoadKind.stated ValueKind.Int, address)
 
 /// The block of a new string of `len` code units (Str.create, Str.sub). A short one is
 /// written at the allocation pointer, inside the nursery reserve (Context.nurseryReserveBytes,
@@ -539,7 +545,24 @@ let private ctxAddrExpr (offset: int64) =
     HL.Op(IAdd W64, [runtimeBuiltin "CtxPtr" []; intLit offset])
 
 let private loadCtx64Expr (offset: int64) =
-    HL.Load(W64, LoadKind.ofWidth W64, ctxAddrExpr offset)
+    HL.Load(W64, Js.IR.RuntimeContextLayout.loadKindAt offset, ctxAddrExpr offset)
+
+/// The address an expression of literals and additions denotes.
+let rec private constantAddress (e: HL.Expr) : int64 option =
+    match e with
+    | HL.Lit(HL.LInt n) -> Some n
+    | HL.Op(IAdd W64, [a; b]) ->
+        match constantAddress a, constantAddress b with
+        | Some x, Some y -> Some(x + y)
+        | _ -> None
+    | _ -> None
+
+/// The kind of a 64-bit load of `addr`: a context field at a literal address has the kind the
+/// context layout declares for it.
+let private load64Kind (addr: HL.Expr) =
+    match constantAddress addr with
+    | Some address -> Js.IR.RuntimeContextLayout.loadKindAtAddress address
+    | None -> LoadKind.ofWidth W64
 
 // ---------------------------------------------------------------------------
 // Reference parameters of local functions
@@ -1239,7 +1262,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [addrExpr]) when mi.Name = "load64i" ->
         requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
-        (HL.Load(W64, LoadKind.ofWidth W64, addrImp), TInt64, env')
+        (HL.Load(W64, load64Kind addrImp, addrImp), TInt64, env')
 
     // Ignore - evaluate for side effects, return unit (0)
     | Call(None, mi, [arg]) when mi.Name = "Ignore" ->
@@ -5158,7 +5181,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let aVar = Ident.gen "__arrlen_a"
         let aRef = HL.Var aVar
         let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
-        let largeLen = arrayIntField (HL.Load(W32, LoadKind.ofWidth W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)])))
+        let largeLen = arrayIntLoad (HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
         let result =
             HL.Let([aVar], argImp,
                 HL.IfRawBool(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
@@ -5307,8 +5330,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let smallTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
         // Large layout: len32 @+4, capacity (raw) @+8, map ref @+12,
         // elements at LargeArrayData.
-        let largeLen = arrayIntField (HL.Load(W32, LoadKind.ofWidth W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)])))
-        let largeCap = arrayIntField (HL.Load(W32, LoadKind.ofWidth W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)])))
+        let largeLen = arrayIntLoad (HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
+        let largeCap = arrayIntLoad (HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]))
         let largeReserve = HL.IfRawBool(HL.Op(ICmp(W64, Gt), [largeCap; largeLen]), largeCap, largeLen)
         let largeTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData); HL.Op(IMul W64, [largeReserve; HL.Lit (HL.LInt 4L)])])
         let total = HL.IfRawBool(isLarge, largeTotal, smallTotal)

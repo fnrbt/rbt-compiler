@@ -1593,7 +1593,9 @@ let private classifyPrimResult (_ctx: AllocCtx) (primop: Primop) : bool =
 let mutable private runtimeContextAddress = 0L
 /// The absolute address of the runtime context that compiled code reads through
 /// literal addresses (the JS engine's; 0 = none, e.g. the F# compiler).
-let setRuntimeContextAddress (addr: int64) = runtimeContextAddress <- addr
+let setRuntimeContextAddress (addr: int64) =
+    runtimeContextAddress <- addr
+    RuntimeContextLayout.setContextAddress addr
 /// Disposing a JIT unmaps its code, but these compile-time call targets outlive
 /// that JIT. Clear them before loading/compiling another world so new code cannot
 /// call a stale address that the next executable mapping may have reused.
@@ -1671,6 +1673,7 @@ let declareBuiltinReferenceParams (name: string) (indexes: int list) =
 /// a scratch slot, load it back and keep using the loaded copy across later calls.
 let private contextRootSlotOffsets = System.Collections.Generic.HashSet<int64>()
 let declareContextRootSlots (offsets: int64 list) =
+    RuntimeContextLayout.declareRootSlots offsets
     for o in offsets do contextRootSlotOffsets.Add o |> ignore
 
 let private builtinNameOfFunction (name: string) = BuiltinMetadata.builtinNameOfFunction name

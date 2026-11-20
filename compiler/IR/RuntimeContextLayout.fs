@@ -1,5 +1,7 @@
 module Js.IR.RuntimeContextLayout
 
+open Js.IR.Types
+
 [<Literal>]
 let ContextSize = 1488
 
@@ -146,3 +148,30 @@ let EmbedderStateRoot = 1472L
 /// from the runtime image starts without it, and checkpoints carry it with the context bytes.
 [<Literal>]
 let EmbedderModuleRoot = 1480L
+
+// ---------------------------------------------------------------------------
+// Field kinds. The runtime declares which 64-bit context fields hold a JS value
+// (the collector scans and updates them: Builtins.contextRootSlotNames); a load of
+// one of them states Value at its creation. The other fields hold integers and raw
+// addresses but are not declared field by field: a load of one keeps the width's
+// convention.
+// ---------------------------------------------------------------------------
+let private rootSlotOffsets = System.Collections.Generic.HashSet<int64>()
+let mutable private contextAddress = 0L
+
+let declareRootSlots (offsets: int64 list) =
+    lock rootSlotOffsets (fun () -> for o in offsets do rootSlotOffsets.Add o |> ignore)
+
+/// Where the context lives in this process (runtime code reads its fields through literal addresses).
+let setContextAddress (address: int64) = contextAddress <- address
+
+/// The kind of a 64-bit load of the context field at `offset`.
+let loadKindAt (offset: int64) : LoadKind =
+    let isRoot = lock rootSlotOffsets (fun () -> rootSlotOffsets.Contains offset)
+    if isRoot then LoadKind.stated ValueKind.Value
+    else LoadKind.ofWidth W64
+
+/// The kind of a 64-bit load of absolute address `address`: a context field's, when it is one.
+let loadKindAtAddress (address: int64) : LoadKind =
+    if contextAddress = 0L then LoadKind.ofWidth W64
+    else loadKindAt (address - contextAddress)
