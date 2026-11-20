@@ -6817,7 +6817,7 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                             (Js.Runtime.Builtins.noCollectionScopeLabel ())
                     | 7L -> "heap verifier: the walk of old space reached a word that is no object header"
                     | 9L -> "heap verifier: a root points into the nursery evacuated by the previous collection"
-                    | 10L -> "heap verifier: a root holds a reference-shaped value (tag 0) that is no object start: an integer or an address in a register or slot stated a JS value"
+                    | 10L -> "heap verifier: a stack-map root holds a reference-shaped value (tag 0) that is no object start: an integer or an address in a register stated a JS value"
                     | 8L -> "heap verifier: an object being promoted holds a reference into the nursery evacuated by the previous collection"
                     | 6L -> "heap verifier: an old object holds a reference into the evacuated nursery"
                     | _ -> "unknown reason"
@@ -6830,6 +6830,8 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                     let at = Js.Runtime.Builtins.gcExhaustedObject ()
                     eprintfn "  allocation pointer 0x%X (heap offset 0x%X), nursery from 0x%X" at (at - int64 heap.HeapBase)
                         (Js.Runtime.Context.readCtx64 (int ContextOffsets.YoungFromBase) - int64 heap.HeapBase)
+                if reason = 10L then
+                    eprintfn "  the stack map's function was at 0x%X (the return address of the callee frame visited before it)" obj
                 if reason = 9L || reason = 10L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     eprintfn "  root at 0x%X holds 0x%X (root frame chain head 0x%X)" slot value

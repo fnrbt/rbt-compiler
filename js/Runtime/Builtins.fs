@@ -2860,6 +2860,21 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
                 if newVal <> oldVal then store32i slotAddr (int32 newVal) |> ignore
 
+            // JS_GC_VERIFY: a slot of a stack map holds a register stated a JS value, so a value
+            // that is a reference (tag 0) into the nursery or old space must start an object (reason
+            // 10: an integer or an address in a register stated a JS value).
+            let rec gcVerifyStackMapRoot (heapBase: int64) (calleeRbp: int64) (slotAddr: int64) =
+                let value = load64i slotAddr
+                if load64i gcVerifyAddr <> 0L && value > 0L && (value &&& 7L) = 0L
+                   && value + heapBase < load64i (ctxAddr + oldGenEndOffset)
+                   && not (gcIsValidForwardableHeader (int64 (load32int (value + heapBase)))) then
+                    // Where the function of the stack map was: the return address of the frame of
+                    // the root frame visited before (a callee's), when there is one.
+                    store64i gcExhaustedObjectAddr (if calleeRbp = 0L then 0L else load64i (calleeRbp + 8L)) |> ignore
+                    store64i gcVerifySlotAddr slotAddr |> ignore
+                    store64i gcVerifyValueAddr value |> ignore
+                    gc_heap_exhausted 10L |> ignore
+
             let rec gcRewriteRoot64 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
                 let oldVal = load64i slotAddr
                 // JS_GC_VERIFY: a root that points into the nursery evacuated by the previous
@@ -2874,16 +2889,6 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         store64i gcVerifySlotAddr slotAddr |> ignore
                         store64i gcVerifyValueAddr oldVal |> ignore
                         gc_heap_exhausted 9L |> ignore
-                // JS_GC_VERIFY: a root holds a JS value, so one that is a reference (tag 0) into
-                // the nursery or old space is the start of an object (reason 10: a register or
-                // slot stated a JS value holds an integer or an address).
-                if load64i gcVerifyAddr <> 0L && oldVal <> 0L && (oldVal &&& 7L) = 0L
-                   && oldVal > 0L && oldVal + heapBase < load64i (ctxAddr + oldGenEndOffset)
-                   && not (gcIsValidForwardableHeader (int64 (load32int (oldVal + heapBase)))) then
-                    store64i gcExhaustedObjectAddr 0L |> ignore
-                    store64i gcVerifySlotAddr slotAddr |> ignore
-                    store64i gcVerifyValueAddr oldVal |> ignore
-                    gc_heap_exhausted 10L |> ignore
                 let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
                 if newVal <> oldVal then store64i slotAddr newVal |> ignore
 
@@ -3238,6 +3243,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 accessorSetterOverflowIdx <- accessorSetterOverflowIdx + 1L
 
             let mutable rootFrame = load64i (ctxAddr + gcRootSpillBaseOffset)
+            // The frame of the root frame visited before (a callee's): its return address lies in
+            // the function whose stack map comes next (the verifier reports it).
+            let mutable newerFrameRbp = 0L
             while rootFrame <> 0L do
                 let prevFrame = load64i rootFrame
                 let rootCount = load64i (rootFrame + 8L)
@@ -3254,10 +3262,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         while bit < 64L do
                             let slotIndex = wi * 64L + bit
                             if slotIndex < slotCount && (word &&& mask) <> 0L then
+                                gcVerifyStackMapRoot heapBase newerFrameRbp (frameRbp + baseOffset - slotIndex * 8L)
                                 gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + baseOffset - slotIndex * 8L)
                             mask <- mask <<< 1
                             bit <- bit + 1L
                         wi <- wi + 1L
+                    newerFrameRbp <- frameRbp
                 elif rootCount = -2L then
                     // Argument-area frame (LowCodeGen pushGcArgsAreaRootFrame, the
                     // builtin adapters): the JS frame at frameRbp re-reads what its
