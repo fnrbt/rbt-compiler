@@ -46,7 +46,7 @@ let rec private maxNsExpr (e: C.Expr) : int =
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args)
     | C.ECall(_, args) | C.ERuntimeCall(_, args) | C.EJsCall(_, args) | C.EJsClosureCall(_, args) | C.EInternalClosureCall(_, args) | C.EPlainClosureCall(_, args) | C.EMakeClosure(_, args) ->
         maxExprs args
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr
     | C.EJsPropGet(ptr, _) | C.EICGet(ptr, _, _) -> maxNsExpr ptr
     | C.EJsPropGetDyn(obj, key) ->
         max (maxNsExpr obj) (maxNsExpr key)
@@ -90,7 +90,7 @@ let rec private rewriteExpr (gen: FreshGen) (env: Env) (e: C.Expr) : C.Expr =
     | C.EVar v -> C.EVar(lookup env v)
     | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteExpr gen env))
     | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteExpr gen env))
-    | C.ELoad(w, ptr) -> C.ELoad(w, rewriteExpr gen env ptr)
+    | C.ELoad(w, k, ptr) -> C.ELoad(w, k, rewriteExpr gen env ptr)
     | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteExpr gen env obj, prop)
     | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteExpr gen env obj, rewriteExpr gen env key)
     | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteExpr gen env))

@@ -204,7 +204,7 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LAppCont(name, _) -> name = contName
     | LLetVal(_, _, body) -> containsAppCont contName body
     | LLetPrim(_, _, _, body) -> containsAppCont contName body
-    | LLetLoad(_, _, _, body) -> containsAppCont contName body
+    | LLetLoad(_, _, _, _, body) -> containsAppCont contName body
     | LStore(_, _, _, body) -> containsAppCont contName body
     | LLetAllocBox(_, _, body) -> containsAppCont contName body
     | LLetLoadBox(_, _, body) -> containsAppCont contName body
@@ -240,7 +240,7 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
     match e with
     | LAppCont(name, _) -> if name = contName then 1 else 0
     | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-    | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+    | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
     | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
     | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
     | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
@@ -268,7 +268,7 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
     match e with
     | LAppCont(name, _) -> if name = contName then 1 else 0
     | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-    | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+    | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
     | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
     | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
     | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
@@ -301,7 +301,7 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
             handlers.Add(Ident.toLabel handler) |> ignore
             scan body
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
         | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
@@ -352,7 +352,7 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
             scan contBody
             scan body
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
         | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
@@ -538,7 +538,7 @@ let private containsEnvGetL (expr: LExpr) : bool =
         match work.Pop() with
         | LLetEnvGet _ -> found <- true
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
         | LLetMakeClosure(_, _, _, body) | LLetJsPropGet(_, _, _, body)
         | LJsPropSet(_, _, _, body) | LLetJsPropGetDyn(_, _, _, body)
@@ -579,7 +579,7 @@ let private collectAddressTakenFunctions (prog: LProgram) =
             taken.Add(funcName) |> ignore
             walk body
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
         | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
@@ -623,7 +623,7 @@ let private collectDirectCallArgCounts (prog: LProgram) =
             add funcName args.Length
             walk body
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
         | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
@@ -662,7 +662,7 @@ let private containsArgsAreaBuiltin (expr: LExpr) =
             | LLetPrim(_, LinearBuiltinName "js_args_base", [], _) ->
                 found <- true
             | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-            | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+            | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
             | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
             | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
             | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
@@ -819,8 +819,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         let vreg = bindVar ctx var (fun id -> Low.primResult id prim')
                         frames.Add(fun b -> Low.LetPrim(vreg, prim', largs, b))
                         cur <- body
-                | LLetLoad(var, width, ptr, body) ->
-                    let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id (if width = W32 then ValueKind.Value else ValueKind.Int))
+                | LLetLoad(var, width, LoadKind(kind, source), ptr, body) ->
+                    // The kind the load's creator stated (a layout field), else the width's convention.
+                    let vreg = bindVar ctx var (fun id -> Low.VReg(id, kind, source))
                     let ptrAtom = lowerValue ctx ptr
                     frames.Add(fun b -> Low.LetLoad(vreg, width, ptrAtom, b)); cur <- body
                 | LStore(width, ptr, value, body) ->
@@ -1450,7 +1451,7 @@ let lowerProgramWithOptimizationContract
             mainSize <- mainSize + 1
             match countStack.Pop() with
             | Linearity.LLetVal(_, _, body) | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetLoad(_, _, _, body) | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetLoad(_, _, _, _, body) | Linearity.LStore(_, _, _, body)
             | Linearity.LLetAllocBox(_, _, body) | Linearity.LLetLoadBox(_, _, body) | Linearity.LStoreBox(_, _, body)
             | Linearity.LLetMakeClosure(_, _, _, body) | Linearity.LLetEnvGet(_, _, _, body)
             | Linearity.LLetJsPropGet(_, _, _, body) | Linearity.LJsPropSet(_, _, _, body)

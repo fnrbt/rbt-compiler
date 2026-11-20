@@ -160,7 +160,7 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
             valueUses name value || (v <> name && go body)
         | CpsLetPrim(v, _, args, body) ->
             valuesUse name args || (v <> name && go body)
-        | CpsLetLoad(v, _, ptr, body) ->
+        | CpsLetLoad(v, _, _, ptr, body) ->
             valueUses name ptr || (v <> name && go body)
         | CpsStore(_, ptr, value, body) ->
             valueUses name ptr || valueUses name value || go body
@@ -244,7 +244,7 @@ let measureExpr (expr: CpsExpr) : ProgramMetrics =
             work.Push contBody
         | CpsLetVal(_, _, body)
         | CpsLetPrim(_, _, _, body)
-        | CpsLetLoad(_, _, _, body)
+        | CpsLetLoad(_, _, _, _, body)
         | CpsStore(_, _, _, body)
         | CpsLetAllocBox(_, _, body)
         | CpsLetLoadBox(_, _, body)
@@ -344,7 +344,7 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
         | CpsLetPrim(v, _, args, body) ->
             markValues args
             withInactive v (fun () -> go body)
-        | CpsLetLoad(v, _, ptr, body) ->
+        | CpsLetLoad(v, _, _, ptr, body) ->
             markValue ptr
             withInactive v (fun () -> go body)
         | CpsStore(_, ptr, value, body) ->
@@ -456,9 +456,9 @@ let private tryRewriteAdminCont name pars kind contBody body adminSafe =
     | OneShot, [p], CpsLetPrim(v, prim, args, CpsAppCont(k, [CpsVar arg]))
         when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetPrim(v, prim, args, contBody))
-    | OneShot, [p], CpsLetLoad(v, width, ptr, CpsAppCont(k, [CpsVar arg]))
+    | OneShot, [p], CpsLetLoad(v, width, kind, ptr, CpsAppCont(k, [CpsVar arg]))
         when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetLoad(v, width, ptr, contBody))
+        Some(CpsLetLoad(v, width, kind, ptr, contBody))
     | OneShot, [p], CpsLetAllocBox(v, initial, CpsAppCont(k, [CpsVar arg]))
         when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetAllocBox(v, initial, contBody))
@@ -509,7 +509,7 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
         match e with
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, ptr, body) -> CpsLetLoad(v, width, ptr, go body)
+        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
         | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
         | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
         | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
@@ -596,7 +596,7 @@ let private collectContinuationFacts (program: CpsProgram) =
             collectDefs body
         | CpsLetVal(_, _, body)
         | CpsLetPrim(_, _, _, body)
-        | CpsLetLoad(_, _, _, body)
+        | CpsLetLoad(_, _, _, _, body)
         | CpsStore(_, _, _, body)
         | CpsLetAllocBox(_, _, body)
         | CpsLetLoadBox(_, _, body)
@@ -660,7 +660,7 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsLetPrim(_, _, args, body) ->
             markValues args
             collectUnsafe body
-        | CpsLetLoad(_, _, ptr, body) ->
+        | CpsLetLoad(_, _, _, ptr, body) ->
             markValue ptr
             collectUnsafe body
         | CpsStore(_, ptr, value, body) ->
@@ -766,7 +766,7 @@ let private collectContinuationFacts (program: CpsProgram) =
             collectDirectCalls body
         | CpsLetVal(_, _, body)
         | CpsLetPrim(_, _, _, body)
-        | CpsLetLoad(_, _, _, body)
+        | CpsLetLoad(_, _, _, _, body)
         | CpsStore(_, _, _, body)
         | CpsLetAllocBox(_, _, body)
         | CpsLetLoadBox(_, _, body)
@@ -858,7 +858,7 @@ let private pruneContinuationParams (program: CpsProgram) =
         match e with
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, ptr, body) -> CpsLetLoad(v, width, ptr, go body)
+        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
         | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
         | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
         | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
@@ -942,8 +942,8 @@ let private substituteExpr subst expr =
                 CpsLetVal(v, substituteValue subst value, go (removeSubst v subst) body)
             | CpsLetPrim(v, prim, args, body) ->
                 CpsLetPrim(v, prim, args |> List.map (substituteValue subst), go (removeSubst v subst) body)
-            | CpsLetLoad(v, width, ptr, body) ->
-                CpsLetLoad(v, width, substituteValue subst ptr, go (removeSubst v subst) body)
+            | CpsLetLoad(v, width, kind, ptr, body) ->
+                CpsLetLoad(v, width, kind, substituteValue subst ptr, go (removeSubst v subst) body)
             | CpsStore(width, ptr, value, body) ->
                 CpsStore(width, substituteValue subst ptr, substituteValue subst value, go subst body)
             | CpsLetAllocBox(v, initial, body) ->
@@ -1030,7 +1030,7 @@ let private collectValueUseCounts (program: CpsProgram) =
         | CpsLetPrim(_, _, args, body) ->
             addValues args
             go body
-        | CpsLetLoad(_, _, ptr, body) ->
+        | CpsLetLoad(_, _, _, ptr, body) ->
             addValue ptr
             go body
         | CpsStore(_, ptr, value, body) ->
@@ -1152,7 +1152,7 @@ let private forwardJumpContinuations (program: CpsProgram) =
                 e
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, retarget name pars target targetArgs body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, retarget name pars target targetArgs body)
-        | CpsLetLoad(v, width, ptr, body) -> CpsLetLoad(v, width, ptr, retarget name pars target targetArgs body)
+        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, retarget name pars target targetArgs body)
         | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, retarget name pars target targetArgs body)
         | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, retarget name pars target targetArgs body)
         | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, retarget name pars target targetArgs body)
@@ -1216,7 +1216,7 @@ let private forwardJumpContinuations (program: CpsProgram) =
                 CpsLetCont(name, pars, kind, contBody', body')
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, ptr, body) -> CpsLetLoad(v, width, ptr, go body)
+        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
         | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
         | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
         | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
@@ -1272,7 +1272,7 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
                 None
         | CpsLetVal(v, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetVal(v, value, body'))
         | CpsLetPrim(v, prim, args, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetPrim(v, prim, args, body'))
-        | CpsLetLoad(v, width, ptr, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetLoad(v, width, ptr, body'))
+        | CpsLetLoad(v, width, kind, ptr, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetLoad(v, width, kind, ptr, body'))
         | CpsStore(width, ptr, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsStore(width, ptr, value, body'))
         | CpsLetAllocBox(v, initial, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetAllocBox(v, initial, body'))
         | CpsLetLoadBox(v, box, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetLoadBox(v, box, body'))
@@ -1364,7 +1364,7 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
                 CpsLetCont(name, pars, kind, contBody', body')
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, ptr, body) -> CpsLetLoad(v, width, ptr, go body)
+        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
         | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
         | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
         | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
@@ -1464,9 +1464,9 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsLetPrim(v, prim, args, body) ->
             let count, body' = replaceCalls name pars contBody body
             count, CpsLetPrim(v, prim, args, body')
-        | CpsLetLoad(v, width, ptr, body) ->
+        | CpsLetLoad(v, width, kind, ptr, body) ->
             let count, body' = replaceCalls name pars contBody body
-            count, CpsLetLoad(v, width, ptr, body')
+            count, CpsLetLoad(v, width, kind, ptr, body')
         | CpsStore(width, ptr, value, body) ->
             let count, body' = replaceCalls name pars contBody body
             count, CpsStore(width, ptr, value, body')
@@ -1589,7 +1589,7 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
                 CpsLetCont(name, pars, kind, contBody', body')
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, ptr, body) -> CpsLetLoad(v, width, ptr, go body)
+        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
         | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
         | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
         | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
@@ -1644,7 +1644,7 @@ let private removeUnusedContinuations (program: CpsProgram) =
                 CpsLetCont(name, pars, kind, go contBody, body')
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, ptr, body) -> CpsLetLoad(v, width, ptr, go body)
+        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
         | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
         | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
         | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
@@ -1752,9 +1752,9 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
         | CpsLetPrim(v, prim, args, body) ->
             let args' = args |> List.map (substituteValue subst)
             one (removeSubst v subst) body (fun b -> CpsLetPrim(v, prim, args', b))
-        | CpsLetLoad(v, width, ptr, body) ->
+        | CpsLetLoad(v, width, kind, ptr, body) ->
             let ptr' = substituteValue subst ptr
-            one (removeSubst v subst) body (fun b -> CpsLetLoad(v, width, ptr', b))
+            one (removeSubst v subst) body (fun b -> CpsLetLoad(v, width, kind, ptr', b))
         | CpsStore(width, ptr, value, body) ->
             let ptr', value' = substituteValue subst ptr, substituteValue subst value
             one subst body (fun b -> CpsStore(width, ptr', value', b))

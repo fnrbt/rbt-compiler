@@ -77,7 +77,7 @@ let rec private maxNs (e: HL.Expr) : int =
     | HL.Op(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
     | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
         maxExprs args
-    | HL.Load(_, ptr) -> maxNs ptr
+    | HL.Load(_, _, ptr) -> maxNs ptr
     | HL.Store(_, ptr, v) -> max (maxNs ptr) (maxNs v)
     | HL.JsPropGet(obj, _) | HL.ICGet(obj, _, _) -> maxNs obj
     | HL.JsPropSet(obj, _, v) -> max (maxNs obj) (maxNs v)
@@ -158,7 +158,7 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
     | HL.Continue _ -> e
     | HL.Return vs -> HL.Return(vs |> List.map (rewrite gen env))
     | HL.Op(op, args) -> HL.Op(op, args |> List.map (rewrite gen env))
-    | HL.Load(w, ptr) -> HL.Load(w, rewrite gen env ptr)
+    | HL.Load(w, k, ptr) -> HL.Load(w, k, rewrite gen env ptr)
     | HL.Store(w, ptr, v) -> HL.Store(w, rewrite gen env ptr, rewrite gen env v)
     | HL.JsOp(op, args) -> HL.JsOp(op, args |> List.map (rewrite gen env))
     | HL.JsPropGet(obj, prop) -> HL.JsPropGet(rewrite gen env obj, prop)

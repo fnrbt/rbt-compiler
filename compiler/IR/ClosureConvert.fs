@@ -164,7 +164,7 @@ let rec private freeVarsExpr (e: C.Expr) : Set<C.Var> =
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun acc a -> Set.union acc (freeVarsExpr a)) Set.empty
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> freeVarsExpr obj
     | C.EJsPropGetDyn(obj, key) -> Set.union (freeVarsExpr obj) (freeVarsExpr key)
     | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
@@ -178,7 +178,7 @@ let rec private containsEnvGetExpr (e: C.Expr) : bool =
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.exists containsEnvGetExpr
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> containsEnvGetExpr ptr
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> containsEnvGetExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> containsEnvGetExpr obj
     | C.EJsPropGetDyn(obj, key) -> containsEnvGetExpr obj || containsEnvGetExpr key
     | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
@@ -450,7 +450,7 @@ let rec private escapingAddrsExpr (e: C.Expr) : Set<Ident> =
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) Set.empty
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> escapingAddrsExpr ptr
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> escapingAddrsExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> escapingAddrsExpr obj
     | C.EJsPropGetDyn(obj, key) -> Set.union (escapingAddrsExpr obj) (escapingAddrsExpr key)
     | C.ECall(f, args) ->
@@ -531,7 +531,7 @@ let rec private nonTailCallAddrsExpr (e: C.Expr) : Set<Ident> =
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> nonTailCallAddrsExpr ptr
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> nonTailCallAddrsExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> nonTailCallAddrsExpr obj
     | C.EJsPropGetDyn(obj, key) -> Set.union (nonTailCallAddrsExpr obj) (nonTailCallAddrsExpr key)
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun acc e -> Set.union acc (nonTailCallAddrsExpr e)) Set.empty
@@ -592,7 +592,7 @@ let rec private allFuncAddrsExpr (e: C.Expr) : Set<Ident> =
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
         args |> List.fold (fun acc a -> Set.union acc (allFuncAddrsExpr a)) Set.empty
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> allFuncAddrsExpr ptr
+    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> allFuncAddrsExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> allFuncAddrsExpr obj
     | C.EJsPropGetDyn(obj, key) -> Set.union (allFuncAddrsExpr obj) (allFuncAddrsExpr key)
     | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
@@ -798,7 +798,7 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
             | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
             | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) | C.EMakeClosure(_, args) ->
                 args |> List.iter (validateExpr boxedSet false)
-            | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> validateExpr boxedSet false ptr
+            | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> validateExpr boxedSet false ptr
             | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> validateExpr boxedSet false obj
             | C.EJsPropGetDyn(obj, key) ->
                 validateExpr boxedSet false obj
@@ -920,7 +920,7 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
     | C.EEnvGet _ -> e
     | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteExpr ctx))
     | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteExpr ctx))
-    | C.ELoad(w, ptr) -> C.ELoad(w, rewriteExpr ctx ptr)
+    | C.ELoad(w, k, ptr) -> C.ELoad(w, k, rewriteExpr ctx ptr)
     | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteExpr ctx obj, prop)
     | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteExpr ctx obj, rewriteExpr ctx key)
     | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteExpr ctx))
@@ -1065,7 +1065,7 @@ let rec private rewriteSelfOnlyExpr (selfName: Ident) (selfConv: FunConv) (e: C.
     | C.EFuncAddr name when name = selfName -> C.EVar envIdent
     | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
     | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.ELoad(w, ptr) -> C.ELoad(w, rewriteSelfOnlyExpr selfName selfConv ptr)
+    | C.ELoad(w, k, ptr) -> C.ELoad(w, k, rewriteSelfOnlyExpr selfName selfConv ptr)
     | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteSelfOnlyExpr selfName selfConv obj, prop)
     | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteSelfOnlyExpr selfName selfConv obj, rewriteSelfOnlyExpr selfName selfConv key)
     | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteSelfOnlyExpr selfName selfConv))
@@ -1136,7 +1136,7 @@ let rec private preSibExpr (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (e: C.Expr) 
     | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, List.map r args)
     | C.EIntrinsic(i, args) -> C.EIntrinsic(i, List.map r args)
     | C.EJsNewArray elems -> C.EJsNewArray(List.map r elems)
-    | C.ELoad(w, p) -> C.ELoad(w, r p)
+    | C.ELoad(w, k, p) -> C.ELoad(w, k, r p)
     | C.EJsPropGet(o, p) -> C.EJsPropGet(r o, p)
     | C.EJsPropGetDyn(o, k) -> C.EJsPropGetDyn(r o, r k)
     | C.EICGet(o, h, ic) -> C.EICGet(r o, h, ic)
@@ -2193,7 +2193,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         | C.EFuncAddr name when name = f.Name -> C.EVar envIdent
                         | C.EPrim(op, args) -> C.EPrim(op, args |> List.map rewriteFastExpr)
                         | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map rewriteFastExpr)
-                        | C.ELoad(w, ptr) -> C.ELoad(w, rewriteFastExpr ptr)
+                        | C.ELoad(w, k, ptr) -> C.ELoad(w, k, rewriteFastExpr ptr)
                         | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteFastExpr obj, prop)
                         | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteFastExpr obj, rewriteFastExpr key)
                         | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map rewriteFastExpr)

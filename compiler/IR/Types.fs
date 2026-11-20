@@ -178,6 +178,20 @@ module ValueKind =
         | _, ValueKind.RawAddr -> ValueKind.RawAddr, false
         | _ -> ValueKind.Int, false
 
+/// The kind of the value a load reads, as the load's creator states it (a layout field's
+/// declared kind), carried by the load node down to the LowIR register it binds.
+[<Struct>]
+type LoadKind = LoadKind of ValueKind * KindSource
+
+[<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
+module LoadKind =
+    /// A load whose creator states nothing: by the width's convention, a 32-bit load holds a
+    /// tagged value, a 64/16/8-bit one an integer (assumed).
+    let ofWidth (w: Width) =
+        LoadKind((if w = W32 then ValueKind.Value else ValueKind.Int), KindSource.Assumed)
+    /// A load of a field whose layout declares its kind.
+    let stated (kind: ValueKind) = LoadKind(kind, KindSource.Stated)
+
 /// Kinds a front-end states for the identifiers it binds (a QuoteLang variable of a known F#
 /// type), read by the lowering to LowIR when it gives the identifier a register. Passes that
 /// rename an identifier carry its kind over (`inheritKind`). An identifier stated with two

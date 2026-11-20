@@ -59,7 +59,7 @@ let private exprVars = function
     | EJsOp(_, args)
     | EJsNewArray args
     | EMakeClosure(_, args) -> atomsVars args
-    | ELoad(_, ptr)
+    | ELoad(_, _, ptr)
     | EJsPropGet(ptr, _)
     | EICGet(ptr, _, _)
     | EAllocBox ptr
@@ -299,7 +299,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         | EAtom a -> EAtom(renameAtom a)
         | EOp(op, args) -> EOp(op, args |> List.map renameAtom)
         | EJsOp(op, args) -> EJsOp(op, args |> List.map renameAtom)
-        | ELoad(w, a) -> ELoad(w, renameAtom a)
+        | ELoad(w, k, a) -> ELoad(w, k, renameAtom a)
         | EJsPropGet(a, p) -> EJsPropGet(renameAtom a, p)
         | EJsPropGetDyn(a, b) -> EJsPropGetDyn(renameAtom a, renameAtom b)
         | EJsNewArray args -> EJsNewArray(args |> List.map renameAtom)

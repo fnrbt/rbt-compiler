@@ -92,7 +92,7 @@ type Expr =
 
     // Low-level ops
     | Op of Op * Expr list                     // width-explicit (IAdd W64)
-    | Load of Width * Expr
+    | Load of Width * LoadKind * Expr
     | Store of Width * Expr * Expr             // ptr, value; returns value
 
     // JS ops (compiler can reason about semantics)
@@ -421,7 +421,7 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
     | SemanticBuiltin(_, args)
     | Intrinsic(_, args) ->
         args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg)
-    | Load(_, ptr) -> ["ptr", ptr]
+    | Load(_, _, ptr) -> ["ptr", ptr]
     | Store(_, ptr, value) -> ["ptr", ptr; "value", value]
     | JsPropGet(obj, _) | ICGet(obj, _, _) -> ["obj", obj]
     | JsPropSet(obj, _, value) -> ["obj", obj; "value", value]
@@ -466,7 +466,7 @@ let semanticNodeName = function
     | Continue _ -> "Continue"
     | Return _ -> "Return"
     | Op(op, _) -> sprintf "Op(%A)" op
-    | Load(width, _) -> sprintf "Load(%A)" width
+    | Load(width, _, _) -> sprintf "Load(%A)" width
     | Store(width, _, _) -> sprintf "Store(%A)" width
     | JsOp(op, _) -> sprintf "JsOp(%A)" op
     | JsPropGet(_, prop) -> sprintf "JsPropGet(%s)" prop
@@ -631,7 +631,7 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "return (%s)" (vs |> List.map prettyPrint |> String.concat ", ")
     | Op(op, args) ->
         sprintf "%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
-    | Load(w, ptr) ->
+    | Load(w, _, ptr) ->
         sprintf "load%A(%s)" w (prettyPrint ptr)
     | Store(w, ptr, v) ->
         sprintf "store%A(%s, %s)" w (prettyPrint ptr) (prettyPrint v)
@@ -692,7 +692,7 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
     | Continue _ -> Set.empty
     | Return vs -> vs |> List.map modifiedVars |> Set.unionMany
     | Op(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | Load(_, ptr) -> modifiedVars ptr
+    | Load(_, _, ptr) -> modifiedVars ptr
     | Store(_, ptr, v) -> Set.union (modifiedVars ptr) (modifiedVars v)
     | JsOp(_, args) -> args |> List.map modifiedVars |> Set.unionMany
     | JsPropGet(obj, _) -> modifiedVars obj
@@ -766,7 +766,7 @@ let freeVars (expr: Expr) : Set<Ident> =
         | Continue _ -> ()
         | Op(_, args) | JsOp(_, args) | SemanticBuiltin(_, args) | Intrinsic(_, args) ->
             for a in args do work.Push(a, bound)
-        | Load(_, ptr) ->
+        | Load(_, _, ptr) ->
             work.Push(ptr, bound)
         | Store(_, ptr, v) ->
             work.Push(v, bound)

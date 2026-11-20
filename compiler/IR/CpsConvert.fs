@@ -62,7 +62,7 @@ type CpsExpr =
     | CpsLetPrim of var: Ident * prim: CpsPrim * args: CpsValue list * body: CpsExpr
 
     // Memory operations
-    | CpsLetLoad of var: Ident * width: Width * ptr: CpsValue * body: CpsExpr
+    | CpsLetLoad of var: Ident * width: Width * kind: LoadKind * ptr: CpsValue * body: CpsExpr
     | CpsStore of width: Width * ptr: CpsValue * value: CpsValue * body: CpsExpr
 
     // Box operations
@@ -182,7 +182,7 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%stry {\n%s%s} %s%s" indent (prettyExpr i body) indent (String.concat "" catchStr) catchAllStr
     | CpsThrow(tag, payload) ->
         sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
-    | CpsLetLoad(x, w, ptr, body) ->
+    | CpsLetLoad(x, w, _, ptr, body) ->
         sprintf "%slet %s = load[%A] %s\n%s" indent (Ident.toLabel x) w (prettyValue ptr) (prettyExpr indent body)
     | CpsStore(w, ptr, v, body) ->
         sprintf "%sstore[%A] %s <- %s\n%s" indent w (prettyValue ptr) (prettyValue v) (prettyExpr indent body)

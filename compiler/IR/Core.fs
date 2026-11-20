@@ -19,7 +19,7 @@ type Expr =
     | EVar of Var
     | EPrim of Op * Expr list
     | EJsPrim of JsOp * Expr list
-    | ELoad of Width * Expr
+    | ELoad of Width * LoadKind * Expr
     | EJsPropGet of Expr * string
     | EJsPropGetDyn of Expr * Expr
     | EJsNewArray of Expr list
@@ -113,7 +113,7 @@ let rec prettyExpr (e: Expr) : string =
     | EVar v -> Ident.toLabel v
     | EPrim(op, args) -> sprintf "%A(%s)" op (exprs args)
     | EJsPrim(op, args) -> sprintf "%A(%s)" op (exprs args)
-    | ELoad(w, ptr) -> sprintf "load[%A](%s)" w (prettyExpr ptr)
+    | ELoad(w, _, ptr) -> sprintf "load[%A](%s)" w (prettyExpr ptr)
     | EJsPropGet(obj, prop) -> sprintf "%s.%s" (prettyExpr obj) prop
     | EJsPropGetDyn(obj, key) -> sprintf "%s[%s]" (prettyExpr obj) (prettyExpr key)
     | EJsNewArray elems -> sprintf "[%s]" (exprs elems)

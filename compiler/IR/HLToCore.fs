@@ -111,7 +111,7 @@ let rec isSimple (e: HL.Expr) : bool =
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> isSimple func && args |> List.forall isSimple
-    | HL.Load(_, ptr) -> isSimple ptr
+    | HL.Load(_, _, ptr) -> isSimple ptr
     | HL.JsPropGet(obj, _) -> isSimple obj
     | HL.JsPropGetDyn(obj, key) -> isSimple obj && isSimple key
     | HL.ICGet(obj, _, _) -> isSimple obj
@@ -179,9 +179,9 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.JsOp(op, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.JsOp(op, args'))
-    | HL.Load(w, ptr) ->
+    | HL.Load(w, k, ptr) ->
         let ptr', binds = liftArg gen ptr
-        wrapBinds binds (HL.Load(w, ptr'))
+        wrapBinds binds (HL.Load(w, k, ptr'))
     | HL.JsPropGet(obj, prop) ->
         let obj', binds = liftArg gen obj
         wrapBinds binds (HL.JsPropGet(obj', prop))
@@ -305,9 +305,9 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     | HL.JsOp(op, args) ->
         let ss, es = argsOf gen args
         ss, C.EJsPrim(op, es)
-    | HL.Load(w, ptr) ->
+    | HL.Load(w, k, ptr) ->
         let ss, e = exprOf gen ptr
-        ss, C.ELoad(w, e)
+        ss, C.ELoad(w, k, e)
     | HL.JsPropGet(obj, prop) ->
         let ss, o = exprOf gen obj
         ss, C.EJsPropGet(o, prop)

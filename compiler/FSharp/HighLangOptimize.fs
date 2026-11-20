@@ -181,7 +181,7 @@ and private computeFreeVars expr =
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> Set.union (freeVars func) (many args)
-    | HL.Load(_, ptr) -> freeVars ptr
+    | HL.Load(_, _, ptr) -> freeVars ptr
     | HL.Store(_, ptr, value) -> Set.union (freeVars ptr) (freeVars value)
     | HL.JsPropGet(obj, _) -> freeVars obj
     | HL.JsPropSet(obj, _, value) -> Set.union (freeVars obj) (freeVars value)
@@ -204,7 +204,7 @@ let rec private isPure expr =
     | HL.JsOp(_, args)
     | Ops.FSharpOp(_, args)
     | HL.Intrinsic(_, args) -> List.forall isPure args
-    | HL.Load(_, ptr) -> isPure ptr
+    | HL.Load(_, _, ptr) -> isPure ptr
     | HL.Lambda _ -> true
     | _ -> false
 
@@ -238,7 +238,7 @@ let rec private nodeCount expr =
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> 1 + nodeCount func + many args
-    | HL.Load(_, ptr) -> 1 + nodeCount ptr
+    | HL.Load(_, _, ptr) -> 1 + nodeCount ptr
     | HL.Store(_, ptr, value) -> 1 + nodeCount ptr + nodeCount value
     | HL.JsPropGet(obj, _) -> 1 + nodeCount obj
     | HL.JsPropSet(obj, _, value) -> 1 + nodeCount obj + nodeCount value
@@ -278,7 +278,7 @@ let rec private hasHeavyControl expr =
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> hasHeavyControl func || (args |> List.exists hasHeavyControl)
-    | HL.Load(_, ptr) -> hasHeavyControl ptr
+    | HL.Load(_, _, ptr) -> hasHeavyControl ptr
     | HL.Store(_, ptr, value) -> hasHeavyControl ptr || hasHeavyControl value
     | HL.JsPropGet(obj, _) -> hasHeavyControl obj
     | HL.JsPropSet(obj, _, value) -> hasHeavyControl obj || hasHeavyControl value
@@ -310,7 +310,7 @@ let rec private modifiedVars expr =
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> Set.union (modifiedVars func) (many args)
-    | HL.Load(_, ptr) -> modifiedVars ptr
+    | HL.Load(_, _, ptr) -> modifiedVars ptr
     | HL.Store(_, ptr, value) -> Set.union (modifiedVars ptr) (modifiedVars value)
     | HL.JsPropGet(obj, _) -> modifiedVars obj
     | HL.JsPropSet(obj, _, value) -> Set.union (modifiedVars obj) (modifiedVars value)
@@ -365,7 +365,7 @@ let rec private boundVars expr =
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> Set.union (boundVars func) (many args)
-    | HL.Load(_, ptr) -> boundVars ptr
+    | HL.Load(_, _, ptr) -> boundVars ptr
     | HL.Store(_, ptr, value) -> Set.union (boundVars ptr) (boundVars value)
     | HL.JsPropGet(obj, _) -> boundVars obj
     | HL.JsPropSet(obj, _, value) -> Set.union (boundVars obj) (boundVars value)
@@ -432,7 +432,7 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
         | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
         | HL.Return values -> HL.Return(List.map go values)
         | HL.Op(op, args) -> HL.Op(op, List.map go args)
-        | HL.Load(w, ptr) -> HL.Load(w, go ptr)
+        | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
         | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
         | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
         | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
@@ -528,7 +528,7 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
     | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
-    | HL.Load(w, ptr) -> HL.Load(w, go ptr)
+    | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
     | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
@@ -629,7 +629,7 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
     | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
-    | HL.Load(w, ptr) -> HL.Load(w, go ptr)
+    | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
     | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
@@ -806,7 +806,7 @@ let rec private optimizeExprPass expr =
             | IMul W64, [x; HL.Lit(HL.LInt 1L)]
             | IMul W64, [HL.Lit(HL.LInt 1L); x] -> x
             | _ -> HL.Op(op, args')
-    | HL.Load(w, ptr) -> HL.Load(w, go ptr)
+    | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
     | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
@@ -903,7 +903,7 @@ let rec private orderOperands (expr: HL.Expr) : HL.Expr =
     | HL.Return values -> node values HL.Return
     | HL.Op(op, args) -> node args (fun args' -> HL.Op(op, args'))
     | HL.JsOp(op, args) -> node args (fun args' -> HL.JsOp(op, args'))
-    | HL.Load(w, ptr) -> HL.Load(w, go ptr)
+    | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
     | HL.Store(w, ptr, value) -> node [ ptr; value ] (function [ p; v ] -> HL.Store(w, p, v) | _ -> expr)
     | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
     | HL.JsPropSet(obj, prop, value) -> node [ obj; value ] (function [ o; v ] -> HL.JsPropSet(o, prop, v) | _ -> expr)

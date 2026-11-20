@@ -107,9 +107,9 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         | EJsOp(op, args) ->
             let k = callGen.Fresh("K_stmt")
             CpsLetCont(k, [v], OneShot, contBody, CpsLetPrim(v, CpsJsOp op, atomsToValues args, CpsAppCont(k, [CpsVar v])))
-        | ELoad(w, ptr) ->
+        | ELoad(w, lk, ptr) ->
             let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetLoad(v, w, atomToValue ptr, CpsAppCont(k, [CpsVar v])))
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetLoad(v, w, lk, atomToValue ptr, CpsAppCont(k, [CpsVar v])))
         | EJsPropGet(obj, prop) ->
             let k = callGen.Fresh("K_stmt")
             CpsLetCont(k, [v], OneShot, contBody, CpsLetJsPropGet(v, atomToValue obj, prop, CpsAppCont(k, [CpsVar v])))
@@ -248,7 +248,7 @@ let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ide
                 worklist.Push(contBody)
                 cur <- body
             | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
-            | CpsLetLoad(_, _, _, body) | CpsStore(_, _, _, body)
+            | CpsLetLoad(_, _, _, _, body) | CpsStore(_, _, _, body)
             | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
             | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
             | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
@@ -285,7 +285,7 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
             | CpsLetCont(_, _, _, contBody, body) ->
                 worklist.Push(contBody); cur <- body
             | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
-            | CpsLetLoad(_, _, _, body) | CpsStore(_, _, _, body)
+            | CpsLetLoad(_, _, _, _, body) | CpsStore(_, _, _, body)
             | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
             | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
             | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
@@ -331,7 +331,7 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
                                 local <- Set.add n local
                                 wl.Push(cb); cur <- b
                             | CpsLetVal(_, _, b) | CpsLetPrim(_, _, _, b)
-                            | CpsLetLoad(_, _, _, b) | CpsStore(_, _, _, b)
+                            | CpsLetLoad(_, _, _, _, b) | CpsStore(_, _, _, b)
                             | CpsLetAllocBox(_, _, b) | CpsLetLoadBox(_, _, b) | CpsStoreBox(_, _, b)
                             | CpsLetMakeClosure(_, _, _, b) | CpsLetEnvGet(_, _, b)
                             | CpsLetJsPropGet(_, _, _, b) | CpsJsPropSet(_, _, _, b)
@@ -376,7 +376,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
             cur <- body
         | CpsLetVal(v, value, body) -> frames.Add(fun b -> CpsLetVal(v, value, b)); cur <- body
         | CpsLetPrim(v, p, args, body) -> frames.Add(fun b -> CpsLetPrim(v, p, args, b)); cur <- body
-        | CpsLetLoad(v, w, ptr, body) -> frames.Add(fun b -> CpsLetLoad(v, w, ptr, b)); cur <- body
+        | CpsLetLoad(v, w, kind, ptr, body) -> frames.Add(fun b -> CpsLetLoad(v, w, kind, ptr, b)); cur <- body
         | CpsStore(w, ptr, value, body) -> frames.Add(fun b -> CpsStore(w, ptr, value, b)); cur <- body
         | CpsLetAllocBox(v, init, body) -> frames.Add(fun b -> CpsLetAllocBox(v, init, b)); cur <- body
         | CpsLetLoadBox(v, bx, body) -> frames.Add(fun b -> CpsLetLoadBox(v, bx, b)); cur <- body
