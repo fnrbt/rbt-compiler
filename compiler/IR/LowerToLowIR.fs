@@ -143,6 +143,8 @@ type LowerCtx = {
     /// What calls of each function of the program return, as its definition states (the kind
     /// its name carries).
     FuncResultKinds: System.Collections.Generic.Dictionary<Ident, ValueKind>
+    /// What the function being lowered returns (its name's kind), when stated.
+    ResultKind: ValueKind voption
     /// Direct-call target env-param metadata. Runtime closure values encode this
     /// bit so generic fn_apply can decide whether the closure itself is an env arg.
     FuncEnvParams: System.Collections.Generic.Dictionary<Ident, bool>
@@ -383,7 +385,13 @@ let freshNumber (ctx: LowerCtx) : int =
     ctx.NextVReg <- ctx.NextVReg + 1
     v
 
-/// A fresh register; `make` gives it its kind (Low.VReg.stated / assumed / pending, Low.primResult).
+/// A register the program states no kind for: an error. Every front-end and pass states the kind
+/// of what it creates (on the binder, or by the form of the node), and a guess would make an
+/// integer a root or leave a reference unrooted.
+let unstated (ctx: LowerCtx) (what: string) (_id: int) : Low.VReg =
+    failwithf "LowerToLowIR: %s in %s has no stated kind" what ctx.FuncName
+
+/// A fresh register; `make` gives it its kind (Low.VReg.stated / pending, Low.primResult).
 let fresh (ctx: LowerCtx) (make: int -> Low.VReg) : Low.VReg =
     make (freshNumber ctx)
 
@@ -983,7 +991,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         bindVar ctx var (fun id ->
                             match ctx.FuncResultKinds.TryGetValue func, Ident.kind func with
                             | (true, kind), _ | (false, _), ValueSome kind -> Low.VReg.stated id kind
-                            | (false, _), ValueNone -> Low.VReg.assumed id ValueKind.Value)
+                            | (false, _), ValueNone -> unstated ctx (sprintf "the result of the call of %s bound to %s" (Ident.toLabel func) (Ident.toLabel var)) id)
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
                     let calleeHasThis =
@@ -1016,7 +1024,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg =
                         bindVar ctx var (fun id ->
                             if ctx.JsCallConvention then Low.VReg.stated id ValueKind.Value
-                            else Low.VReg.assumed id ValueKind.Value)
+                            else unstated ctx (sprintf "the result of an indirect call bound to %s" (Ident.toLabel var)) id)
                     let addrAtom = lowerValue ctx addr
                     let argAtoms = lowerValues ctx args
                     if ctx.JsCallConvention then
@@ -1075,7 +1083,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LInternalClosureCall(var, closure, args, body) ->
                     clearLinearPrimCse cse
-                    let vreg = bindVar ctx var (fun id -> Low.VReg.assumed id ValueKind.Value)
+                    let vreg = bindVar ctx var (unstated ctx (sprintf "the result of a closure call bound to %s" (Ident.toLabel var)))
                     let closureAtom = lowerValue ctx closure
                     let argAtoms = lowerValues ctx args
                     let fIdxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
@@ -1162,6 +1170,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         JsCallConvention = ctx.JsCallConvention
                         FuncThisParams = ctx.FuncThisParams
                         FuncResultKinds = ctx.FuncResultKinds
+                        ResultKind = ctx.ResultKind
                         FuncEnvParams = ctx.FuncEnvParams
                         DirectCallFuncs = ctx.DirectCallFuncs
                         HasEnvParam = contHasEnvParam
@@ -1184,7 +1193,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 match Ident.kind p with
                                 | ValueSome kind -> Low.VReg.stated i kind
                                 | ValueNone when contHasEnvParam && i = 0 -> Low.VReg.stated i ValueKind.Ref
-                                | ValueNone -> Low.VReg.assumed i ValueKind.Value
+                                | ValueNone -> unstated ctx (sprintf "parameter %s of continuation %s" (Ident.toLabel p) nameLabel) i
                             contCtx.Vars.[p] <- v
                             v)
                     contCtx.NextVReg <- List.length pars
@@ -1215,7 +1224,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     | true, _ ->
                         let closureAtom = lowerValue ctx (LVar cont)
                         let argAtoms = args |> List.map (lowerValue ctx)
-                        let resultReg = fresh ctx (fun id -> Low.VReg.assumed id ValueKind.Value)
+                        // Returned at once: what the function returns.
+                        let resultReg =
+                            fresh ctx (fun id ->
+                                match ctx.ResultKind with
+                                | ValueSome kind -> Low.VReg.stated id kind
+                                | ValueNone -> unstated ctx (sprintf "the result of continuation %s" (Ident.toLabel cont)) id)
                         let fIdxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
                         let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
                         let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
@@ -1381,6 +1395,7 @@ let lowerProgramWithOptimizationContract
             JsCallConvention = jsCallConvention
             FuncThisParams = funcThisParams
             FuncResultKinds = funcResultKinds
+            ResultKind = Ident.kind f.Name
             FuncEnvParams = funcEnvParams
             DirectCallFuncs = directCallFuncs
             HasEnvParam = false
@@ -1412,7 +1427,7 @@ let lowerProgramWithOptimizationContract
                     | ValueSome kind -> Low.VReg.stated i kind
                     | ValueNone when f.Conv.HasEnv && i = FunConv.envIndex f.Conv -> Low.VReg.stated i ValueKind.Ref
                     | ValueNone when callConvention && not directCallAbi -> Low.VReg.stated i ValueKind.Value
-                    | ValueNone -> Low.VReg.assumed i ValueKind.Int
+                    | ValueNone -> unstated ctx (sprintf "parameter %s" (Ident.toLabel p)) i
                 ctx.Vars.[p] <- v
                 v)
         ctx.NextVReg <- List.length f.Params
@@ -1439,6 +1454,7 @@ let lowerProgramWithOptimizationContract
         JsCallConvention = jsCallConvention
         FuncThisParams = funcThisParams
         FuncResultKinds = funcResultKinds
+        ResultKind = ValueNone
         FuncEnvParams = funcEnvParams
         DirectCallFuncs = directCallFuncs
         HasEnvParam = false

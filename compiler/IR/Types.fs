@@ -140,15 +140,12 @@ type ValueKind =
     | Float
 
 /// Where a register's kind comes from.
-///   Stated   its creator knows it (a front-end type, the node form, builtin metadata, a convention)
-///   Assumed  its creator could not tell; the form's convention gives it (a 32-bit load holds a
-///            tagged value, a sized operation an integer, a call of unknown result a tagged value)
+///   Stated   its creator states it (a front-end type, the node form, builtin metadata, a convention)
 ///   Pending  a join parameter whose kind is the join of what flows into it, computed where the
 ///            label is built (LowIR.resolvePendingKinds); none is left in a finished function
 [<RequireQualifiedAccess; Struct>]
 type KindSource =
     | Stated
-    | Assumed
     | Pending
 
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]

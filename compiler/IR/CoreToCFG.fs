@@ -611,6 +611,63 @@ let rec private collectClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) : Set<Id
         vs |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
 
+/// What the program says about the variables that may name a function: what each is bound to (a
+/// function's own name - a function captured by another is called through its name as a
+/// variable -, a closure `EMakeClosure(f, ..)`, a copy, a box of one, a load from such a box), and
+/// the captures of each function's closures (slot i of its environment holds capture i).
+/// `functionOf` follows these to the function's defining name, which states what a call returns.
+type FunctionBindings = {
+    BoundTo: System.Collections.Generic.Dictionary<Ident, C.Expr>
+    ClosureCaptures: System.Collections.Generic.Dictionary<Ident, C.Expr list>
+}
+
+let rec private collectFunctionBindings (t: C.Term) (found: FunctionBindings) : unit =
+    let stmt (s: C.Stmt) =
+        match s with
+        | C.SLet(v, (C.EMakeClosure(f, caps) as e)) ->
+            found.BoundTo.[v] <- e
+            if not (found.ClosureCaptures.ContainsKey f) then found.ClosureCaptures.[f] <- caps
+        | C.SLet(v, (C.EVar _ | C.EAllocBox _ | C.ELoadBox _ as e)) -> found.BoundTo.[v] <- e
+        | C.SStoreBox(C.EVar b, e) -> found.BoundTo.[b] <- C.EAllocBox e
+        | _ -> ()
+    match t with
+    | C.TSeq(stmts, term) -> List.iter stmt stmts; collectFunctionBindings term found
+    | C.TSeqTerm(t1, t2) -> collectFunctionBindings t1 found; collectFunctionBindings t2 found
+    | C.TIfTaggedBool(_, a, b) | C.TIfRawBool(_, a, b) | C.TTry(a, _, b) ->
+        collectFunctionBindings a found; collectFunctionBindings b found
+    | C.TBlock b | C.TLoop b -> collectFunctionBindings b found
+    | C.TLetRec(fs, b) ->
+        for f in fs do
+            found.BoundTo.[f.Name] <- C.EFuncAddr f.Name
+            collectFunctionBindings f.Body found
+        collectFunctionBindings b found
+    | C.THalt _ | C.TReturn _ | C.TBreak _ | C.TContinue _ | C.TThrow _ -> ()
+
+let private functionBindingsOf (t: C.Term) : FunctionBindings =
+    let found = { BoundTo = System.Collections.Generic.Dictionary(); ClosureCaptures = System.Collections.Generic.Dictionary() }
+    collectFunctionBindings t found
+    found
+
+/// The function `callee` calls, when the program says which. `owner` is the function whose body
+/// the call is in (its environment slots are its closures' captures).
+let private functionOf (bindings: FunctionBindings) (owner: Ident option) (callee: C.Expr) : Ident option =
+    let rec go depth e =
+        if depth > 16 then None
+        else
+            match e with
+            | C.EFuncAddr f | C.EMakeClosure(f, _) -> Some f
+            | C.EVar v | C.ELoadBox(C.EVar v) ->
+                match bindings.BoundTo.TryGetValue v with
+                | true, bound -> go (depth + 1) bound
+                | false, _ -> None
+            | C.EAllocBox inner -> go (depth + 1) inner
+            | C.EEnvGet slot ->
+                match owner |> Option.bind (fun f -> match bindings.ClosureCaptures.TryGetValue f with | true, caps -> Some caps | _ -> None) with
+                | Some caps when slot < caps.Length -> go (depth + 1) caps.[slot]
+                | _ -> None
+            | _ -> None
+    go 0 callee
+
 let rec private collectShallowClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
     match t with
     | C.THalt e -> collectClosureTargetsExpr e acc
@@ -757,9 +814,10 @@ type ConvertCtx = {
     FuncRenames: Map<Ident, Ident>
     /// Track all function names already used as code labels to detect collisions
     UsedFuncNames: System.Collections.Generic.HashSet<Ident>
-    /// The function of each variable bound to a closure (`v = EMakeClosure(f, ..)`): a call
-    /// through `v` returns what `f` returns.
-    ClosureFunctions: System.Collections.Generic.Dictionary<Ident, Ident>
+    /// What the program says about the variables that name functions (collectFunctionBindings).
+    FunctionBindings: FunctionBindings
+    /// The function being converted (None: main).
+    CurrentFunction: Ident option
 }
 
 /// Resolve a function name through the rename map
@@ -779,6 +837,16 @@ let private uniqueFuncLabel (ctx: ConvertCtx) (name: Ident) : Ident =
 // Core.Expr → CfgIR.Atom
 // ============================================================================
 
+/// The temporary for the result of `e` when it is a call of a known function (by name, through a
+/// closure of it, or through a variable that names it): a renaming of the function's name, which
+/// states what calls of it return.
+let private callResultTemp (ctx: ConvertCtx) (e: C.Expr) : Ident option =
+    match e with
+    | C.ECall(callee, _) | C.ERuntimeCall(callee, _) | C.EPlainClosureCall(callee, _)
+    | C.EInternalClosureCall(callee, _) ->
+        functionOf ctx.FunctionBindings ctx.CurrentFunction callee |> Option.map (renamedVar ctx.Gen)
+    | _ -> None
+
 let rec exprToAtom (ctx: ConvertCtx) (e: C.Expr) : Atom =
     let bb = ctx.Builder
     match e with
@@ -790,16 +858,8 @@ let rec exprToAtom (ctx: ConvertCtx) (e: C.Expr) : Atom =
     | C.EUndefined -> AUndefined
     | C.EVar v -> AVar v
     | _ ->
-        // Complex expression: evaluate to a temp. The result of a call of a known function is a
-        // renaming of the function's name (which states what calls of it return).
-        let r =
-            match e with
-            | C.ECall(C.EFuncAddr f, _) | C.ERuntimeCall(C.EFuncAddr f, _) | C.EPlainClosureCall(C.EFuncAddr f, _)
-            | C.EInternalClosureCall(C.EMakeClosure(f, _), _) ->
-                renamedVar ctx.Gen f
-            | C.EInternalClosureCall(C.EVar c, _) when ctx.ClosureFunctions.ContainsKey c ->
-                renamedVar ctx.Gen ctx.ClosureFunctions.[c]
-            | _ -> bb.FreshVar("r")
+        // Complex expression: evaluate to a temp.
+        let r = defaultArg (callResultTemp ctx e) (bb.FreshVar("r"))
         emitExprAsStmt ctx r e
         AVar r
 
@@ -950,7 +1010,6 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
             match Map.tryFind f ctx.ClosureExtraCaptures with
             | Some extraCaps -> extraCaps |> List.map (fun c -> AVar c)
             | None -> []
-        ctx.ClosureFunctions.[r] <- f
         bb.Emit(SLet([r], EMakeClosure(resolveFunc ctx f, capAtoms @ extraCapAtoms)))
     | C.EEnvGet slot ->
         bb.Emit(SLet([r], EEnvGet slot))
@@ -975,9 +1034,9 @@ let emitStmt (ctx: ConvertCtx) (s: C.Stmt) : unit =
             match expr with
             | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ -> exprToAtom ctx expr
             | _ ->
-                // The value assigned to `name`, computed into a renaming of it (it holds what
-                // `name` holds).
-                let t = renamedVar ctx.Gen name
+                // The value assigned to `name`, computed into a temporary: the call's own (above),
+                // else a renaming of `name` (it holds what `name` holds).
+                let t = defaultArg (callResultTemp ctx expr) (renamedVar ctx.Gen name)
                 emitExprAsStmt ctx t expr
                 AVar t
         bb.Emit(SSet(name, v))
@@ -1372,7 +1431,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
                 Gen = ctx.Gen
-                ClosureFunctions = ctx.ClosureFunctions
+                FunctionBindings = ctx.FunctionBindings
+                CurrentFunction = Some f.Name
                 Builder = innerBb
                 CtrlStack = []
                 TryStack = []
@@ -1419,7 +1479,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
                 Gen = ctx.Gen
-                ClosureFunctions = ctx.ClosureFunctions
+                FunctionBindings = ctx.FunctionBindings
+                CurrentFunction = Some f.Name
                 Builder = innerBb
                 CtrlStack = []
                 TryStack = []
@@ -1476,7 +1537,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize + i)))
             let innerCtx = {
                 Gen = ctx.Gen
-                ClosureFunctions = ctx.ClosureFunctions
+                FunctionBindings = ctx.FunctionBindings
+                CurrentFunction = Some f.Name
                 Builder = innerBb
                 CtrlStack = []
                 TryStack = []
@@ -1652,7 +1714,8 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
     let entryId = bb.CurrentBlockId
     let ctx = {
         Gen = gen
-        ClosureFunctions = System.Collections.Generic.Dictionary()
+        FunctionBindings = functionBindingsOf f.Body
+        CurrentFunction = Some f.Name
         Builder = bb
         CtrlStack = []
         TryStack = []
@@ -1683,7 +1746,8 @@ let convert (m: C.Module) : CoreModule =
     let bb = BlockBuilder(gen)
     let ctx = {
         Gen = gen
-        ClosureFunctions = System.Collections.Generic.Dictionary()
+        FunctionBindings = functionBindingsOf m.Main
+        CurrentFunction = None
         Builder = bb
         CtrlStack = []
         TryStack = []

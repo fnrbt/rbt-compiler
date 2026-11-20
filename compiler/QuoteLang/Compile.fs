@@ -213,6 +213,13 @@ let private valueKindOfType (ty: System.Type) : ValueKind option =
              && (ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.TypedPtr.Ptr<_>>
                  || ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.TypedPtr.Arr<_>>)) then
         Some ValueKind.RawAddr
+    // An opaque host handle (a single-case union over an int64: HostBuffer.Chain, HostDom.NodeHandle, ...)
+    // is an integer id.
+    elif FSharpType.IsUnion(ty, true)
+         && (let cases = FSharpType.GetUnionCases(ty, true)
+             cases.Length = 1
+             && (let fields = cases.[0].GetFields() in fields.Length = 1 && fields.[0].PropertyType = typeof<int64>)) then
+        Some ValueKind.Int
     // F# records and tuples are heap records (NewRecord).
     elif not ty.IsValueType && (FSharpType.IsRecord ty || FSharpType.IsTuple ty) then
         Some ValueKind.Ref
@@ -455,13 +462,15 @@ let private sharedAbiBuiltin name args =
 let private runtimeBuiltin name args =
     HL.runtimeBuiltin name args
 
+/// A call of a host builtin: the host ABI passes and returns tagged values (Smis, handles), so
+/// its result is bound to an identifier stated a JS value.
 let private hostBuiltin name args =
     match name with
     | "microtask_checkpoint"
     | "microtask_enqueue" ->
-        runtimeBuiltin name args
+        statedJsValue (runtimeBuiltin name args)
     | _ ->
-        sharedAbiBuiltin name args
+        statedJsValue (sharedAbiBuiltin name args)
 
 let private registeredBuiltin name args =
     match Js.IR.BuiltinMetadata.semanticDomain name with
@@ -3862,7 +3871,7 @@ and private compileExprNode (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // ========================================================================
 
     | Call(None, mi, []) when isModuleCall "HostClock" mi && mi.Name = "nowMs" ->
-        (statedJsValue (hostBuiltin "runtime_host_now_ms" []) |> decodeSmiExpr, TInt64, env)
+        (hostBuiltin "runtime_host_now_ms" [] |> decodeSmiExpr, TInt64, env)
 
     // ========================================================================
     // HostDate module: primitive wall-clock reads
@@ -3891,17 +3900,17 @@ and private compileExprNode (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     | Call(None, mi, [idExpr]) when isModuleCall "HostTestReport" mi && mi.Name = "beginProgramResult" ->
         let (idImp, _, env') = compileExpr env idExpr
-        (statedJsValue (hostBuiltin "program_result_begin" [mkSmiExpr idImp]) |> decodeSmiExpr, TInt64, env')
+        (hostBuiltin "program_result_begin" [mkSmiExpr idImp] |> decodeSmiExpr, TInt64, env')
 
     | Call(None, mi, [idExpr; codeUnitExpr]) when isModuleCall "HostTestReport" mi && mi.Name = "writeProgramResultCodeUnit" ->
         let (idImp, _, env') = compileExpr env idExpr
         let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
-        (statedJsValue (hostBuiltin "program_result_code_unit" [mkSmiExpr idImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
+        (hostBuiltin "program_result_code_unit" [mkSmiExpr idImp; mkSmiExpr codeUnitImp] |> decodeSmiExpr, TInt64, env'')
 
     | Call(None, mi, [idExpr; passedExpr]) when isModuleCall "HostTestReport" mi && mi.Name = "commitProgramResult" ->
         let (idImp, _, env') = compileExpr env idExpr
         let (passedImp, _, env'') = compileExpr env' passedExpr
-        (statedJsValue (hostBuiltin "program_result_commit" [mkSmiExpr idImp; mkSmiExpr passedImp]) |> decodeSmiExpr, TInt64, env'')
+        (hostBuiltin "program_result_commit" [mkSmiExpr idImp; mkSmiExpr passedImp] |> decodeSmiExpr, TInt64, env'')
 
     // ========================================================================
     // JsObjectDef module: no-managed-involvement object/prototype definitions
