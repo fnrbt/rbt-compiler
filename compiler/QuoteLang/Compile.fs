@@ -172,8 +172,35 @@ let private emptyTypeEnv = {
     NameIds = Map.empty
 }
 
+/// The value kind of a variable of this F# type, when the type says it (Js.IR.Types.IdentKinds).
+/// A JS value is a tagged word; bool / char / 8- and 16-bit integers are raw integers; float is raw
+/// f64 bits. An int64 or an int32 says nothing: the int64-style runtime code keeps references in
+/// int64 variables, and Val (a 32-bit JS value slot) is an int32.
+let private valueKindOfType (ty: System.Type) : ValueKind option =
+    if ty = typeof<Js.QuoteLang.JsHeap.Value>
+       || ty = typeof<Js.QuoteLang.JsHeap.Name>
+       || FSharpType.IsFunction ty
+       || (ty.IsGenericType
+           && (ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.JsClass.Class<_>>
+               || ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.JsClass.Prototype<_>>)) then
+        Some ValueKind.Value
+    elif ty = typeof<int16> || ty = typeof<uint16>
+         || ty = typeof<byte> || ty = typeof<sbyte> || ty = typeof<bool> || ty = typeof<char>
+         || ty = typeof<unit> then
+        Some ValueKind.Int
+    elif ty = typeof<float> || ty = typeof<float32> then
+        Some ValueKind.Float
+    else
+        None
+
+let private declareVarKind (var: Var) (id: Ident.Ident) =
+    match valueKindOfType var.Type with
+    | Some kind -> IdentKinds.declare id kind
+    | None -> ()
+
 let private bindVar (env: TypeEnv) (var: Var) (typ: TrackedType) =
     let id = freshIdent var.Name
+    declareVarKind var id
     { env with
         Types = Map.add var.Name typ env.Types
         VarIds = Map.add var id env.VarIds
@@ -181,6 +208,7 @@ let private bindVar (env: TypeEnv) (var: Var) (typ: TrackedType) =
     id
 
 let private bindVarWithId (env: TypeEnv) (var: Var) (typ: TrackedType) (id: Ident.Ident) =
+    declareVarKind var id
     { env with
         Types = Map.add var.Name typ env.Types
         VarIds = Map.add var id env.VarIds

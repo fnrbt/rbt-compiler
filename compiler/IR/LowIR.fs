@@ -6,8 +6,47 @@ open Js.IR.Types
 open Js.IR.Ident
 open Js.IR.SemanticDomains
 
-/// Virtual register
-type VReg = int
+/// Virtual register: its number and the kind of value it holds, as its creator states it
+/// (Types.ValueKind, Types.KindSource). The kind is part of the register: every constructor
+/// takes one, and a pass that renumbers or copies a register carries it.
+///
+/// Equality, hashing and ordering are by number alone: a register is identified by its number,
+/// and within a function every occurrence of a number carries the same kind (verifyKinds checks
+/// it), so a register looked up with a kind differing from its definition's is a bug the
+/// verifier reports rather than a silently distinct key.
+[<Struct; CustomEquality; CustomComparison>]
+type VReg =
+    val Id: int
+    val Kind: ValueKind
+    val Source: KindSource
+    new(id, kind, source) = { Id = id; Kind = kind; Source = source }
+    override this.Equals(other: obj) =
+        match other with
+        | :? VReg as v -> v.Id = this.Id
+        | _ -> false
+    override this.GetHashCode() = this.Id
+    override this.ToString() = "v" + string this.Id
+    interface System.IEquatable<VReg> with
+        member this.Equals(v: VReg) = v.Id = this.Id
+    interface System.IComparable<VReg> with
+        member this.CompareTo(v: VReg) = compare this.Id v.Id
+    interface System.IComparable with
+        member this.CompareTo(other: obj) =
+            match other with
+            | :? VReg as v -> compare this.Id v.Id
+            | _ -> invalidArg "other" "not a VReg"
+
+[<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
+module VReg =
+    /// A register whose kind its creator knows.
+    let stated (id: int) (kind: ValueKind) = VReg(id, kind, KindSource.Stated)
+    /// A register whose kind its creator could not tell (the form's convention).
+    let assumed (id: int) (kind: ValueKind) = VReg(id, kind, KindSource.Assumed)
+    /// A join parameter whose kind is resolved where its label is built (resolvePendingKinds).
+    let pending (id: int) = VReg(id, ValueKind.Value, KindSource.Pending)
+    /// A register numbered `id` holding what `like` holds (a renumbered or copied register).
+    let like (id: int) (like: VReg) = VReg(id, like.Kind, like.Source)
+    let isPending (v: VReg) = v.Source = KindSource.Pending
 
 /// Atom - source operands
 type Atom =
@@ -187,7 +226,8 @@ type Expr =
 /// Function definition
 type FunDef = {
     Name: string
-    Params: int  // Number of parameters (including __this if ThisParam=true, and env if EnvParam=true)
+    /// The parameter registers, numbered 0, 1, ... (including __this if ThisParam=true, and env if EnvParam=true)
+    Params: VReg list
     ThisParam: bool  // If true, param 0 = this from JsCall [RBP+16]; params 1+ from [RBP+32+]
     EnvParam: bool   // If true, param 1 = closure env from [RBP+32]; user params from [RBP+40+]
     DirectCallAbi: bool  // If true under JsCallConvention, params are loaded from direct-call stack slots.
@@ -200,80 +240,103 @@ type Program = {
     Main: Expr
 }
 
-let private atomMaxVReg = function
-    | Lit _ -> -1
-    | Vreg v -> v
+/// The register a node binds (if it binds one) and the expressions control goes on with.
+let exprStep (e: Expr) : VReg voption * Expr list =
+    match e with
+    | LetAtom(v, _, b) | LetPrim(v, _, _, b) | LetLoad(v, _, _, b) | LetHeapLoad(v, _, _, _, b)
+    | LetPtrAdd(v, _, _, b) | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgsBase(v, b)
+    | LetArgCount(v, b) | LetICGet(v, _, _, _, b) | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
+    | Call(v, _, _, b) | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b) | JsCall(v, _, _, _, b)
+    | JsCallIndirect(v, _, _, _, b) -> ValueSome v, [b]
+    | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
+    | Label(_, b) -> ValueNone, [b]
+    | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b) | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) ->
+        ValueNone, [a; b]
+    | MultiLabel blocks -> ValueNone, blocks |> List.map (fun (_, _, b) -> b)
+    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ValueNone, []
 
-let private atomsMaxVReg atoms =
-    atoms |> List.fold (fun acc atom -> max acc (atomMaxVReg atom)) -1
+/// The node rebuilt with `reg` applied to every register it names (binders, operands, label
+/// parameters, loop variables) and `child` to every expression it continues with.
+let mapNode (reg: VReg -> VReg) (child: Expr -> Expr) (e: Expr) : Expr =
+    let atom = function Lit n -> Lit n | Vreg v -> Vreg(reg v)
+    let atoms = List.map atom
+    match e with
+    | LetAtom(v, a, b) -> LetAtom(reg v, atom a, child b)
+    | LetPrim(v, p, args, b) -> LetPrim(reg v, p, atoms args, child b)
+    | CaseTaggedBool(c, t, f) -> CaseTaggedBool(atom c, child t, child f)
+    | CaseRawBool(c, t, f) -> CaseRawBool(atom c, child t, child f)
+    | Return a -> Return(atom a)
+    | Label(name, b) -> Label(name, child b)
+    | Goto _ -> e
+    | GotoArgs(name, args) -> GotoArgs(name, atoms args)
+    | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, b) -> name, List.map reg pars, child b))
+    | Loop(vars, inits, cond, b, after) -> Loop(List.map reg vars, atoms inits, atom cond, child b, child after)
+    | Call(v, f, args, b) -> Call(reg v, f, atoms args, child b)
+    | CallIndirect(v, addr, args, b) -> CallIndirect(reg v, atom addr, atoms args, child b)
+    | CallDirect(v, addr, args, b) -> CallDirect(reg v, addr, atoms args, child b)
+    | JsCall(v, f, t, args, b) -> JsCall(reg v, f, atom t, atoms args, child b)
+    | JsCallIndirect(v, addr, t, args, b) -> JsCallIndirect(reg v, atom addr, atom t, atoms args, child b)
+    | LetAllocPtr(v, b) -> LetAllocPtr(reg v, child b)
+    | SetAllocPtr(a, b) -> SetAllocPtr(atom a, child b)
+    | LetLoad(v, w, ptr, b) -> LetLoad(reg v, w, atom ptr, child b)
+    | Store(w, ptr, value, b) -> Store(w, atom ptr, atom value, child b)
+    | LetPtrAdd(v, ptr, off, b) -> LetPtrAdd(reg v, atom ptr, atom off, child b)
+    | LetHeapLoad(v, w, ptr, off, b) -> LetHeapLoad(reg v, w, atom ptr, off, child b)
+    | HeapStore(w, ptr, off, value, b) -> HeapStore(w, atom ptr, off, atom value, child b)
+    | LetICGet(v, obj, hash, ic, b) -> LetICGet(reg v, atom obj, hash, ic, child b)
+    | LetFuncAddr(v, f, b) -> LetFuncAddr(reg v, f, child b)
+    | LetArgCount(v, b) -> LetArgCount(reg v, child b)
+    | LetArgsBase(v, b) -> LetArgsBase(reg v, child b)
+    | Throw(label, value) -> Throw(label, atom value)
+    | PushCatchFrame(ctx, handler, b, after) -> PushCatchFrame(atom ctx, handler, child b, child after)
+    | PushCatch(handler, b) -> PushCatch(handler, child b)
+    | PopCatch b -> PopCatch(child b)
+    | ThrowWithUnwind(ctx, value) -> ThrowWithUnwind(atom ctx, atom value)
+    | LetJsNewArray(v, elems, b) -> LetJsNewArray(reg v, atoms elems, child b)
+    | LetHeapRecord(v, r, elems, b) -> LetHeapRecord(reg v, r, atoms elems, child b)
 
-let rec private exprMaxVReg expr =
-    match expr with
-    | LetAtom(v, atom, body) ->
-        max v (max (atomMaxVReg atom) (exprMaxVReg body))
-    | LetPrim(v, _, args, body) ->
-        max v (max (atomsMaxVReg args) (exprMaxVReg body))
-    | CaseTaggedBool(cond, thn, els)
-    | CaseRawBool(cond, thn, els) ->
-        max (atomMaxVReg cond) (max (exprMaxVReg thn) (exprMaxVReg els))
-    | Return atom ->
-        atomMaxVReg atom
-    | Label(_, body) ->
-        exprMaxVReg body
-    | Goto _ ->
-        -1
-    | GotoArgs(_, args) ->
-        atomsMaxVReg args
-    | MultiLabel blocks ->
-        blocks
-        |> List.fold (fun acc (_, pars, body) -> max acc (max (List.fold max -1 pars) (exprMaxVReg body))) -1
-    | Loop(loopVars, initValues, condition, body, after) ->
-        max (List.fold max -1 loopVars) (max (atomsMaxVReg initValues) (max (atomMaxVReg condition) (max (exprMaxVReg body) (exprMaxVReg after))))
-    | Call(v, _, args, body)
-    | CallDirect(v, _, args, body) ->
-        max v (max (atomsMaxVReg args) (exprMaxVReg body))
-    | CallIndirect(v, addr, args, body) ->
-        max v (max (atomMaxVReg addr) (max (atomsMaxVReg args) (exprMaxVReg body)))
-    | JsCall(v, _, thisArg, args, body) ->
-        max v (max (atomMaxVReg thisArg) (max (atomsMaxVReg args) (exprMaxVReg body)))
-    | JsCallIndirect(v, addr, thisArg, args, body) ->
-        max v (max (atomMaxVReg addr) (max (atomMaxVReg thisArg) (max (atomsMaxVReg args) (exprMaxVReg body))))
-    | LetAllocPtr(v, body)
-    | LetFuncAddr(v, _, body)
-    | LetArgCount(v, body)
-    | LetArgsBase(v, body) ->
-        max v (exprMaxVReg body)
-    | SetAllocPtr(atom, body) ->
-        max (atomMaxVReg atom) (exprMaxVReg body)
-    | LetLoad(v, _, ptr, body) ->
-        max v (max (atomMaxVReg ptr) (exprMaxVReg body))
-    | Store(_, ptr, value, body) ->
-        max (atomMaxVReg ptr) (max (atomMaxVReg value) (exprMaxVReg body))
-    | LetPtrAdd(v, ptr, offset, body) ->
-        max v (max (atomMaxVReg ptr) (max (atomMaxVReg offset) (exprMaxVReg body)))
-    | LetHeapLoad(v, _, ptr, _, body) ->
-        max v (max (atomMaxVReg ptr) (exprMaxVReg body))
-    | HeapStore(_, ptr, _, value, body) ->
-        max (atomMaxVReg ptr) (max (atomMaxVReg value) (exprMaxVReg body))
-    | LetICGet(v, obj, _, _, body) ->
-        max v (max (atomMaxVReg obj) (exprMaxVReg body))
-    | Throw(_, value) ->
-        atomMaxVReg value
-    | PushCatchFrame(ctxAddr, _, body, afterBody) ->
-        max (atomMaxVReg ctxAddr) (max (exprMaxVReg body) (exprMaxVReg afterBody))
-    | PushCatch(_, body)
-    | PopCatch body ->
-        exprMaxVReg body
-    | ThrowWithUnwind(ctxAddr, value) ->
-        max (atomMaxVReg ctxAddr) (atomMaxVReg value)
-    | LetJsNewArray(v, elems, body)
-    | LetHeapRecord(v, _, elems, body) ->
-        max v (max (atomsMaxVReg elems) (exprMaxVReg body))
+/// Every register a node names, binders and operands (not those of the expressions it continues with).
+let nodeRegisters (e: Expr) (visit: VReg -> unit) =
+    let atom = function Lit _ -> () | Vreg v -> visit v
+    let atoms = List.iter atom
+    match e with
+    | LetAtom(v, a, _) -> visit v; atom a
+    | LetPrim(v, _, args, _) | Call(v, _, args, _) | CallDirect(v, _, args, _)
+    | LetJsNewArray(v, args, _) | LetHeapRecord(v, _, args, _) -> visit v; atoms args
+    | CaseTaggedBool(c, _, _) | CaseRawBool(c, _, _) | Return c | SetAllocPtr(c, _) | Throw(_, c) -> atom c
+    | Label _ | Goto _ | PushCatch _ | PopCatch _ -> ()
+    | GotoArgs(_, args) -> atoms args
+    | MultiLabel blocks -> for (_, pars, _) in blocks do List.iter visit pars
+    | Loop(vars, inits, cond, _, _) -> List.iter visit vars; atoms inits; atom cond
+    | CallIndirect(v, addr, args, _) -> visit v; atom addr; atoms args
+    | JsCall(v, _, t, args, _) -> visit v; atom t; atoms args
+    | JsCallIndirect(v, addr, t, args, _) -> visit v; atom addr; atom t; atoms args
+    | LetAllocPtr(v, _) | LetFuncAddr(v, _, _) | LetArgCount(v, _) | LetArgsBase(v, _) -> visit v
+    | LetLoad(v, _, ptr, _) | LetHeapLoad(v, _, ptr, _, _) | LetICGet(v, ptr, _, _, _) -> visit v; atom ptr
+    | Store(_, ptr, value, _) | HeapStore(_, ptr, _, value, _) -> atom ptr; atom value
+    | LetPtrAdd(v, ptr, off, _) -> visit v; atom ptr; atom off
+    | PushCatchFrame(ctx, _, _, _) -> atom ctx
+    | ThrowWithUnwind(ctx, value) -> atom ctx; atom value
+
+/// Every register named anywhere in `expr`, in no particular order.
+let iterRegisters (visit: VReg -> unit) (expr: Expr) =
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    while work.Count > 0 do
+        let e = work.Pop()
+        nodeRegisters e visit
+        for c in snd (exprStep e) do work.Push c
+
+let exprMaxVReg expr =
+    let mutable m = -1
+    iterRegisters (fun v -> if v.Id > m then m <- v.Id) expr
+    m
 
 let lowerGotoArgsToAssignments (expr: Expr) : Expr =
     let mutable nextVReg = exprMaxVReg expr + 1
-    let fresh () =
-        let v = nextVReg
+    /// A temporary holding what `src` holds.
+    let freshLike (src: VReg) =
+        let v = VReg.like nextVReg src
         nextVReg <- nextVReg + 1
         v
 
@@ -291,7 +354,7 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
                 args
                 |> List.map (function
                     | Vreg src when destinationSet.Contains src ->
-                        let temp = fresh()
+                        let temp = freshLike src
                         Some(temp, Vreg src), Vreg temp
                     | atom ->
                         None, atom)
@@ -309,45 +372,13 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
 
     let rec go labelParams expr =
         match expr with
-        | LetAtom(v, atom, body) -> LetAtom(v, atom, go labelParams body)
-        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go labelParams body)
-        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go labelParams thn, go labelParams els)
-        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go labelParams thn, go labelParams els)
-        | Return _ -> expr
-        | Label(name, body) -> Label(name, go labelParams body)
-        | Goto _ -> expr
         | GotoArgs(label, args) -> buildJump labelParams label args
         | MultiLabel blocks ->
             let labelParams' =
                 blocks
                 |> List.fold (fun acc (name, pars, _) -> Map.add name pars acc) labelParams
             MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go labelParams' body))
-        | Loop(loopVars, initValues, condition, body, after) ->
-            Loop(loopVars, initValues, condition, go labelParams body, go labelParams after)
-        | Call(v, func, args, body) -> Call(v, func, args, go labelParams body)
-        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go labelParams body)
-        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go labelParams body)
-        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go labelParams body)
-        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go labelParams body)
-        | LetAllocPtr(v, body) -> LetAllocPtr(v, go labelParams body)
-        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go labelParams body)
-        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go labelParams body)
-        | Store(width, ptr, value, body) -> Store(width, ptr, value, go labelParams body)
-        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go labelParams body)
-        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go labelParams body)
-        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go labelParams body)
-        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go labelParams body)
-        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go labelParams body)
-        | LetArgCount(v, body) -> LetArgCount(v, go labelParams body)
-        | LetArgsBase(v, body) -> LetArgsBase(v, go labelParams body)
-        | Throw _ -> expr
-        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-            PushCatchFrame(ctxAddr, handlerLabel, go labelParams body, go labelParams afterBody)
-        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go labelParams body)
-        | PopCatch body -> PopCatch(go labelParams body)
-        | ThrowWithUnwind _ -> expr
-        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go labelParams body)
-        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go labelParams body)
+        | _ -> mapNode id (go labelParams) expr
 
     go Map.empty expr
 
@@ -460,12 +491,9 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
-        | JsCall(_, _, _, _, body)
-        | JsCallIndirect(_, _, _, _, body)
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             current <- body
             bodyCount <- bodyCount + 1
@@ -504,6 +532,12 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | Throw _
         | ThrowWithUnwind _ ->
             resume ()
+        | other ->
+            match exprStep other with
+            | _, [body] ->
+                current <- body
+                bodyCount <- bodyCount + 1
+            | _ -> resume ()
     List.ofSeq errors
 
 let requireSemanticBuiltinDomains context expr =
@@ -519,42 +553,8 @@ let normalizeSemanticBuiltins (expr: Expr) : Expr =
     let expr = requireSemanticBuiltinDomains "normalizeSemanticBuiltins" expr
     let rec go expr =
         match expr with
-        | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
         | LetPrim(v, prim, args, body) -> LetPrim(v, normalizeSemanticPrimop prim, args, go body)
-        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-        | Return _ -> expr
-        | Label(name, body) -> Label(name, go body)
-        | Goto _ -> expr
-        | GotoArgs _ -> expr
-        | MultiLabel blocks ->
-            MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
-        | Loop(loopVars, initValues, condition, body, after) ->
-            Loop(loopVars, initValues, condition, go body, go after)
-        | Call(v, func, args, body) -> Call(v, func, args, go body)
-        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
-        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
-        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
-        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-        | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
-        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
-        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
-        | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
-        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
-        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
-        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
-        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
-        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetArgCount(v, body) -> LetArgCount(v, go body)
-        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
-        | Throw _ -> expr
-        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-            PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
-        | PopCatch body -> PopCatch(go body)
-        | ThrowWithUnwind _ -> expr
-        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
+        | _ -> mapNode id go expr
 
     go expr
 
@@ -563,3 +563,177 @@ let normalizeSemanticBuiltinProgram (program: Program) : Program =
         program.Functions
         |> List.map (fun f -> { f with Body = normalizeSemanticBuiltins f.Body })
       Main = normalizeSemanticBuiltins program.Main }
+
+// ============================================================================
+// Value kinds
+// ============================================================================
+
+let private isFloatIntrinsic = function
+    | FloatSqrt | FloatSin | FloatCos | FloatTan
+    | FloatLog | FloatLog2 | FloatLog10 | FloatExp
+    | FloatCbrt | FloatPow | FloatAtan2 | FloatHypot
+    | FloatAsin | FloatAcos | FloatAtan
+    | FloatSinh | FloatCosh | FloatTanh
+    | FloatLog1p | FloatExpm1
+    | FloatAsinh | FloatAcosh | FloatAtanh
+    | FloatFromInt
+    | FloatAdd | FloatSub | FloatMul | FloatDiv
+    | FloatCeil | FloatFloor | FloatTrunc | FloatNearest
+    | FloatMin | FloatMax
+    | Float32Add | Float32Sub | Float32Mul | Float32Div
+    | Float32Sqrt
+    | Float32FromInt
+    | Float32Ceil | Float32Floor | Float32Trunc | Float32Nearest
+    | Float32Min | Float32Max
+    | Float32ToFloat64 | Float64ToFloat32 -> true
+    | MemBarrier
+    | FloatToInt | FloatCmp | Float32ToInt | Float32Cmp
+    | IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _ -> false
+
+/// The register `id` bound to the result of `prim`, with the kind the primitive's form and the
+/// builtin metadata state: a sized operation an integer (assumed: on tagged Smis it is a tagged
+/// value), an intrinsic an integer or float bits, a heap record a reference, a builtin its declared
+/// result kind (a tagged value, assumed, when nothing is declared), a source-language operation a
+/// tagged value.
+let primResult (id: int) (prim: Primop) : VReg =
+    match prim with
+    | LowOp _ -> VReg.assumed id ValueKind.Int
+    | LowIntrinsic intr -> VReg.stated id (if isFloatIntrinsic intr then ValueKind.Float else ValueKind.Int)
+    | LowBuiltin _
+    | LowSemanticBuiltin _ ->
+        match primopBuiltinName prim with
+        | Some name when isHeapRecordConstructorName name -> VReg.stated id ValueKind.Ref
+        | Some name ->
+            match BuiltinMetadata.resultValueKind name with
+            | Some kind -> VReg.stated id kind
+            | None -> VReg.assumed id ValueKind.Value
+        | None -> VReg.assumed id ValueKind.Value
+    | _ -> VReg.stated id ValueKind.Value
+
+/// The kind of a join of incoming registers: ValueKind.join, stated when every input is.
+let private joinRegisterKinds (a: VReg) (b: VReg) =
+    let kind, _ = ValueKind.join a.Kind b.Kind
+    let source =
+        if a.Source = KindSource.Stated && b.Source = KindSource.Stated then KindSource.Stated
+        else KindSource.Assumed
+    kind, source
+
+/// Resolve the pending registers of `expr` - the parameters of the labels built in it, and copies
+/// of them - to the join of what flows into them: their assignments (`LetAtom`) and the arguments
+/// of the jumps to their labels (`GotoArgs`), iterated to a fixpoint over the label's own jumps.
+/// A literal contributes nothing; a register only literals flow into is a stated integer (a tagged
+/// constant or a permanent-space offset: never a reference the collector moves). Called where a
+/// producer builds a label, on the expression that holds the label and every jump to it.
+let resolvePendingKinds (expr: Expr) : Expr =
+    let incoming = System.Collections.Generic.Dictionary<int, ResizeArray<Atom>>()
+    let addIncoming (v: VReg) a =
+        if VReg.isPending v then
+            match incoming.TryGetValue v.Id with
+            | true, l -> l.Add a
+            | false, _ -> let l = ResizeArray() in l.Add a; incoming.[v.Id] <- l
+    let labelParams = System.Collections.Generic.Dictionary<string, VReg list>(System.StringComparer.Ordinal)
+    let gotos = ResizeArray<string * Atom list>()
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    while work.Count > 0 do
+        let e = work.Pop()
+        match e with
+        | LetAtom(v, a, _) -> addIncoming v a
+        | MultiLabel blocks ->
+            for (name, pars, _) in blocks do
+                if not pars.IsEmpty then labelParams.[name] <- pars
+                for p in pars do
+                    if VReg.isPending p && not (incoming.ContainsKey p.Id) then incoming.[p.Id] <- ResizeArray()
+        | Loop(vars, inits, _, _, _) -> List.iter2 addIncoming vars inits
+        | GotoArgs(name, args) -> gotos.Add((name, args))
+        | _ -> ()
+        for c in snd (exprStep e) do work.Push c
+    for (name, args) in gotos do
+        match labelParams.TryGetValue name with
+        | true, pars ->
+            for (p, a) in List.zip (List.truncate args.Length pars) (List.truncate pars.Length args) do
+                addIncoming p a
+        | false, _ -> ()
+    if incoming.Count = 0 then expr
+    else
+        let resolved = System.Collections.Generic.Dictionary<int, VReg>()
+        let mutable changed = true
+        let mutable rounds = 0
+        while changed && rounds < 100 do
+            changed <- false
+            rounds <- rounds + 1
+            for kv in incoming do
+                let mutable acc : VReg voption = ValueNone
+                for a in kv.Value do
+                    let src =
+                        match a with
+                        | Lit _ -> ValueNone
+                        | Vreg s when VReg.isPending s ->
+                            match resolved.TryGetValue s.Id with
+                            | true, r -> ValueSome r
+                            | false, _ -> ValueNone
+                        | Vreg s -> ValueSome s
+                    match src, acc with
+                    | ValueSome s, ValueNone -> acc <- ValueSome(VReg(kv.Key, s.Kind, s.Source))
+                    | ValueSome s, ValueSome cur ->
+                        let kind, source = joinRegisterKinds cur s
+                        acc <- ValueSome(VReg(kv.Key, kind, source))
+                    | ValueNone, _ -> ()
+                match acc with
+                | ValueSome r ->
+                    match resolved.TryGetValue kv.Key with
+                    | true, old when old.Kind = r.Kind && old.Source = r.Source -> ()
+                    | _ -> resolved.[kv.Key] <- r; changed <- true
+                | ValueNone -> ()
+        for kv in incoming do
+            if not (resolved.ContainsKey kv.Key) then resolved.[kv.Key] <- VReg.stated kv.Key ValueKind.Int
+        let reg (v: VReg) =
+            if VReg.isPending v then
+                match resolved.TryGetValue v.Id with
+                | true, r -> r
+                | false, _ -> v
+            else v
+        let rec rewrite e = mapNode reg rewrite e
+        rewrite expr
+
+/// Kind errors of a function: a register number with two kinds, a register left pending, and a
+/// join whose incoming kinds conflict (a root kind meeting a non-root kind) or are not covered by
+/// the parameter's kind. Empty when the kinds are consistent.
+let verifyKinds (name: string) (pars: VReg list) (body: Expr) : string list =
+    let errors = ResizeArray<string>()
+    let seen = System.Collections.Generic.Dictionary<int, VReg>()
+    let note (v: VReg) =
+        match seen.TryGetValue v.Id with
+        | true, first when first.Kind <> v.Kind || first.Source <> v.Source ->
+            if errors.Count < 20 then
+                errors.Add(sprintf "%s: v%d is %s/%A and %s/%A" name v.Id (ValueKind.name first.Kind) first.Source (ValueKind.name v.Kind) v.Source)
+        | true, _ -> ()
+        | false, _ ->
+            seen.[v.Id] <- v
+            if VReg.isPending v then errors.Add(sprintf "%s: v%d is still pending" name v.Id)
+    List.iter note pars
+    iterRegisters note body
+    let labelParams = System.Collections.Generic.Dictionary<string, VReg list>(System.StringComparer.Ordinal)
+    let checkInto (p: VReg) (a: Atom) =
+        match a with
+        | Vreg s ->
+            let kind, conflict = ValueKind.join p.Kind s.Kind
+            if (conflict || kind <> p.Kind) && errors.Count < 20 then
+                errors.Add(sprintf "%s: v%d (%s) receives v%d (%s)" name p.Id (ValueKind.name p.Kind) s.Id (ValueKind.name s.Kind))
+        | Lit _ -> ()
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push body
+    let gotos = ResizeArray<string * Atom list>()
+    while work.Count > 0 do
+        let e = work.Pop()
+        match e with
+        | MultiLabel blocks -> for (n, pars, _) in blocks do if not pars.IsEmpty then labelParams.[n] <- pars
+        | GotoArgs(n, args) -> gotos.Add((n, args))
+        | Loop(vars, inits, _, _, _) -> List.iter2 checkInto vars inits
+        | _ -> ()
+        for c in snd (exprStep e) do work.Push c
+    for (n, args) in gotos do
+        match labelParams.TryGetValue n with
+        | true, pars -> for (p, a) in List.zip (List.truncate args.Length pars) (List.truncate pars.Length args) do checkInto p a
+        | false, _ -> ()
+    List.ofSeq errors

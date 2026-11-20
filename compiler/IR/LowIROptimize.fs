@@ -2586,73 +2586,6 @@ let rec private exprSize expr =
     | ThrowWithUnwind _ ->
         1
 
-let rec private exprMaxVReg expr =
-    let atomMax = function
-        | Lit _ -> -1
-        | Vreg v -> v
-    let atomsMax atoms =
-        atoms |> List.fold (fun acc atom -> max acc (atomMax atom)) -1
-    match expr with
-    | LetAtom(v, atom, body) ->
-        max v (max (atomMax atom) (exprMaxVReg body))
-    | LetPrim(v, _, args, body) ->
-        max v (max (atomsMax args) (exprMaxVReg body))
-    | LetLoad(v, _, ptr, body) ->
-        max v (max (atomMax ptr) (exprMaxVReg body))
-    | Store(_, ptr, value, body) ->
-        max (atomMax ptr) (max (atomMax value) (exprMaxVReg body))
-    | LetPtrAdd(v, ptr, offset, body) ->
-        max v (max (atomMax ptr) (max (atomMax offset) (exprMaxVReg body)))
-    | LetHeapLoad(v, _, ptr, _, body) ->
-        max v (max (atomMax ptr) (exprMaxVReg body))
-    | HeapStore(_, ptr, _, value, body) ->
-        max (atomMax ptr) (max (atomMax value) (exprMaxVReg body))
-    | LetAllocPtr(v, body)
-    | LetFuncAddr(v, _, body)
-    | LetArgCount(v, body)
-    | LetArgsBase(v, body) ->
-        max v (exprMaxVReg body)
-    | SetAllocPtr(atom, body) ->
-        max (atomMax atom) (exprMaxVReg body)
-    | LetICGet(v, obj, _, _, body) ->
-        max v (max (atomMax obj) (exprMaxVReg body))
-    | Call(v, _, args, body)
-    | CallDirect(v, _, args, body) ->
-        max v (max (atomsMax args) (exprMaxVReg body))
-    | CallIndirect(v, addr, args, body) ->
-        max v (max (atomMax addr) (max (atomsMax args) (exprMaxVReg body)))
-    | JsCall(v, _, thisArg, args, body) ->
-        max v (max (atomMax thisArg) (max (atomsMax args) (exprMaxVReg body)))
-    | JsCallIndirect(v, addr, thisArg, args, body) ->
-        max v (max (atomMax addr) (max (atomMax thisArg) (max (atomsMax args) (exprMaxVReg body))))
-    | CaseTaggedBool(cond, thn, els)
-    | CaseRawBool(cond, thn, els) ->
-        max (atomMax cond) (max (exprMaxVReg thn) (exprMaxVReg els))
-    | Return atom ->
-        atomMax atom
-    | Goto _ ->
-        -1
-    | GotoArgs(_, args) ->
-        atomsMax args
-    | Label(_, body)
-    | PushCatch(_, body)
-    | PopCatch body ->
-        exprMaxVReg body
-    | MultiLabel blocks ->
-        blocks |> List.fold (fun acc (_, pars, body) -> max acc (max (List.fold max -1 pars) (exprMaxVReg body))) -1
-    | Loop(loopVars, initValues, condition, body, after) ->
-        max (List.fold max -1 loopVars) (max (atomsMax initValues) (max (atomMax condition) (max (exprMaxVReg body) (exprMaxVReg after))))
-    | Throw(_, value) ->
-        atomMax value
-    | PushCatchFrame(ctxAddr, _, body, afterBody) ->
-        max (atomMax ctxAddr) (max (exprMaxVReg body) (exprMaxVReg afterBody))
-    | ThrowWithUnwind(ctxAddr, value) ->
-        max (atomMax ctxAddr) (atomMax value)
-    | LetJsNewArray(v, elems, body) ->
-        max v (max (atomsMax elems) (exprMaxVReg body))
-    | LetHeapRecord(v, _, elems, body) ->
-        max v (max (atomsMax elems) (exprMaxVReg body))
-
 let rec private pureInlineableBody expr =
     match expr with
     | LetAtom(_, _, body) ->
@@ -2712,7 +2645,7 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 else
                     allowSimpleOpenWorld && simpleDirectInlineableBody f.Body
             if f.DirectCallAbi
-               && f.Params <= 4
+               && f.Params.Length <= 4
                && not (contract.IsPinnedFunction f.Name)
                && not (contract.IsPinnedRuntimeContract f.Name)
                && exprSize f.Body <= inlineThreshold
@@ -2725,10 +2658,10 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
         program, emptyStats
     else
         let mutable inlined = 0L
-        let inlineBody (next: unit -> VReg) (callee: FunDef) (args: Atom list) (result: VReg) (cont: Expr) =
+        let inlineBody (next: unit -> int) (callee: FunDef) (args: Atom list) (result: VReg) (cont: Expr) =
             let subst = System.Collections.Generic.Dictionary<VReg, Atom>()
-            for i = 0 to callee.Params - 1 do
-                subst.[i] <- args.[i]
+            for p in callee.Params do
+                subst.[p] <- args.[p.Id]
             let substAtom atom =
                 match atom with
                 | Lit _ -> atom
@@ -2736,8 +2669,8 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                     match subst.TryGetValue v with
                     | true, replacement -> replacement
                     | false, _ -> atom
-            let bind v =
-                let v' = next()
+            let bind (v: VReg) =
+                let v' = VReg.like (next()) v
                 subst.[v] <- Vreg v'
                 v'
             let rec clone e =
@@ -2757,12 +2690,12 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 | _ ->
                     failwithf "non-inlineable body reached in LowIR direct-call inliner: %A" (e.GetType().Name)
             clone callee.Body
-        let rec rewriteExpr (next: unit -> VReg) expr =
+        let rec rewriteExpr (next: unit -> int) expr =
             match expr with
             | Call(v, func, args, body) ->
                 let body' = rewriteExpr next body
                 match inlineables.TryFind func with
-                | Some callee when args.Length = callee.Params ->
+                | Some callee when args.Length = callee.Params.Length ->
                     inlined <- inlined + 1L
                     inlineBody next callee args v body'
                 | _ ->

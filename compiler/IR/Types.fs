@@ -124,6 +124,90 @@ module HeapTag =
     [<Literal>]
     let BytesBlock = 13L
 
+/// What a value bound to a LowIR register is. A backend concept: the collector's root maps
+/// are to come from it, not from the name of anything.
+///   Value    a tagged value word: a Smi, a constant or a heap reference (the tag decides at run time)
+///   Ref      a value statically known to be a heap reference (a fresh allocation, a closure environment)
+///   Int      a raw integer (or raw boolean); never a root
+///   RawAddr  a derived heap or native address; never a root, re-derived across safepoints
+///   Float    raw f64 bits; never a root
+[<RequireQualifiedAccess; Struct>]
+type ValueKind =
+    | Value
+    | Ref
+    | Int
+    | RawAddr
+    | Float
+
+/// Where a register's kind comes from.
+///   Stated   its creator knows it (a front-end type, the node form, builtin metadata, a convention)
+///   Assumed  its creator could not tell; the form's convention gives it (a 32-bit load holds a
+///            tagged value, a sized operation an integer, a call of unknown result a tagged value)
+///   Pending  a join parameter whose kind is the join of what flows into it, computed where the
+///            label is built (LowIR.resolvePendingKinds); none is left in a finished function
+[<RequireQualifiedAccess; Struct>]
+type KindSource =
+    | Stated
+    | Assumed
+    | Pending
+
+[<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
+module ValueKind =
+    let isRoot = function
+        | ValueKind.Value | ValueKind.Ref -> true
+        | ValueKind.Int | ValueKind.RawAddr | ValueKind.Float -> false
+
+    let name = function
+        | ValueKind.Value -> "value"
+        | ValueKind.Ref -> "ref"
+        | ValueKind.Int -> "int"
+        | ValueKind.RawAddr -> "rawaddr"
+        | ValueKind.Float -> "float"
+
+    /// The kind of a join of two incoming kinds, and whether they conflict. Equal kinds join to
+    /// themselves; Ref and Value to Value (a reference is a tagged value); Int and RawAddr to RawAddr,
+    /// Int and Float to Int (none of them a root). A root kind meeting a non-root kind is a conflict:
+    /// the join is Value (rooting the integer is the safe side), and the verifier reports it.
+    let join (a: ValueKind) (b: ValueKind) : ValueKind * bool =
+        match a, b with
+        | x, y when x = y -> x, false
+        | (ValueKind.Value | ValueKind.Ref), (ValueKind.Value | ValueKind.Ref) -> ValueKind.Value, false
+        | (ValueKind.Value | ValueKind.Ref), _
+        | _, (ValueKind.Value | ValueKind.Ref) -> ValueKind.Value, true
+        | ValueKind.RawAddr, _
+        | _, ValueKind.RawAddr -> ValueKind.RawAddr, false
+        | _ -> ValueKind.Int, false
+
+/// Kinds a front-end states for the identifiers it binds (a QuoteLang variable of a known F#
+/// type), read by the lowering to LowIR when it gives the identifier a register. Passes that
+/// rename an identifier carry its kind over (`inheritKind`). An identifier stated with two
+/// different kinds has none.
+module IdentKinds =
+    let private table = System.Collections.Generic.Dictionary<Js.IR.Ident.Ident, ValueKind>()
+    let private conflicting = System.Collections.Generic.HashSet<Js.IR.Ident.Ident>()
+
+    let declare (id: Js.IR.Ident.Ident) (kind: ValueKind) =
+        lock table (fun () ->
+            if not (conflicting.Contains id) then
+                match table.TryGetValue id with
+                | true, old when old <> kind ->
+                    table.Remove id |> ignore
+                    conflicting.Add id |> ignore
+                | true, _ -> ()
+                | false, _ -> table.[id] <- kind)
+
+    let tryFind (id: Js.IR.Ident.Ident) : ValueKind option =
+        lock table (fun () ->
+            match table.TryGetValue id with
+            | true, kind -> Some kind
+            | false, _ -> None)
+
+    /// `fresh` renames `old`: it has the same kind.
+    let inheritKind (old: Js.IR.Ident.Ident) (fresh: Js.IR.Ident.Ident) =
+        match tryFind old with
+        | Some kind -> declare fresh kind
+        | None -> ()
+
 /// Builtin = string (open set, just function calls)
 /// For runtime helpers that don't need compiler reasoning
 type Builtin = string

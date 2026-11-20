@@ -16,6 +16,7 @@ type private FreshGen(startNs: int) =
     member _.FreshSourceLike(v: Ident) : Ident =
         let fresh = (Ident.name v, nextNs)
         nextNs <- nextNs + 1
+        Js.IR.Types.IdentKinds.inheritKind v fresh
         fresh
 
 let private lookup (env: Env) (v: Ident) : Ident =

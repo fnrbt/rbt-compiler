@@ -6,6 +6,7 @@ module Js.IR.BuiltinMetadata
 
 open System
 open Js.IR.SemanticDomains
+open Js.IR.Types
 
 type BuiltinResultRootKind =
     | ResultIsRoot
@@ -840,6 +841,19 @@ let resultRootKind (name: string) =
     | "js_array_length_value" -> ResultIsNonRoot
 
     | _ -> ResultRootUnknown
+
+/// The value kind of a builtin's result, when the metadata states one (None: unknown).
+let resultValueKind (name: string) : ValueKind option =
+    match name with
+    | "heap_ref_from_abs_ptr" | "gc_addr_to_ref" | "heap_slots_alloc" | "heap_bytes_alloc" ->
+        Some ValueKind.Ref
+    | "AllocPtr" | "AllocBytes" | "HeapBase" | "CtxPtr" | "gc_ref_to_addr" | "heap_abs_from_ref" ->
+        Some ValueKind.RawAddr
+    | _ ->
+        match resultRootKind name with
+        | ResultIsRoot -> Some ValueKind.Value
+        | ResultIsNonRoot -> Some ValueKind.Int
+        | ResultRootUnknown -> None
 
 let semanticDomain (name: string) =
     match name with

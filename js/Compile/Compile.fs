@@ -1875,7 +1875,7 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                     | Some f ->
                         let (calli, jscalli) = lowExprIndirectCallCounts f.Body
                         eprintfn "[lazy-callback] root=%s this=%b params=%d calli=%d jscalli=%d"
-                            root f.ThisParam f.Params calli jscalli
+                            root f.ThisParam f.Params.Length calli jscalli
                     | None -> ()
                     let closure = collectDeferredCompileClosure [rootLowName]
                     if not (Set.isEmpty closure) then
