@@ -1020,14 +1020,16 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LCallIndirect(var, addr, args, body) ->
                     clearLinearPrimCse cse
-                    // A JS-convention callee returns a JS value; any other's result the binder states.
+                    let callConvention = ctx.JsCallConvention
+                    // A callee of the JS call convention returns a JS value; any other's result the
+                    // binder states.
                     let vreg =
                         bindVar ctx var (fun id ->
-                            if ctx.JsCallConvention then Low.VReg.stated id ValueKind.Value
+                            if callConvention then Low.VReg.stated id ValueKind.Value
                             else unstated ctx (sprintf "the result of an indirect call bound to %s" (Ident.toLabel var)) id)
                     let addrAtom = lowerValue ctx addr
                     let argAtoms = lowerValues ctx args
-                    if ctx.JsCallConvention then
+                    if callConvention then
                         match argAtoms with
                         | thisAtom :: restArgAtoms -> frames.Add(fun b -> Low.JsCallIndirect(vreg, addrAtom, thisAtom, restArgAtoms, b))
                         | [] -> frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b))
