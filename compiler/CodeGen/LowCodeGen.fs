@@ -9265,7 +9265,6 @@ let private kindCheckMode =
         | "2" -> 2
         | _ -> 1)
 
-do LowIR.recordRegisterNames <- (kindCheckMode.Value >= 2)
 
 let private kindVerifyEnabled =
     lazy (
@@ -9329,8 +9328,15 @@ let private describeDefinitions (pars: VReg list) (body: Expr) =
         for c in snd (LowIR.exprStep e) do work.Push c
     found
 
-let private unstatedCensus =
-    lazy (System.Environment.GetEnvironmentVariable("JS_GC_UNSTATED_CENSUS") = "1")
+/// JS_GC_UNSTATED_CENSUS=1: a summary of the registers without a stated kind at exit; =2 also
+/// one line per register, with its function.
+let private unstatedCensusMode =
+    lazy (match System.Environment.GetEnvironmentVariable("JS_GC_UNSTATED_CENSUS") with
+          | "1" -> 1
+          | "2" -> 2
+          | _ -> 0)
+let private unstatedCensus = lazy (unstatedCensusMode.Value > 0)
+do LowIR.recordRegisterNames <- (kindCheckMode.Value >= 2 || unstatedCensusMode.Value = 2)
 let private unstatedTotals = System.Collections.Generic.Dictionary<string, int * string>(System.StringComparer.Ordinal)
 let mutable private unstatedHooked = false
 let private censusUnstated (funcName: string) (pars: VReg list) (body: Expr) =
@@ -9346,6 +9352,9 @@ let private censusUnstated (funcName: string) (pars: VReg list) (body: Expr) =
             let d = match defs.Value.TryGetValue v with | true, d -> d | _ -> "?"
             let norm = System.Text.RegularExpressions.Regex.Replace(d, "v[0-9]+|-?[0-9]+", "#")
             let key = sprintf "%A/%s %s" v.Source (ValueKind.name v.Kind) norm
+            if unstatedCensusMode.Value = 2 then
+                eprintfn "[gc-unstated-reg] func=%s v%d %A/%s name=%s def=%s"
+                    funcName v.Id v.Source (ValueKind.name v.Kind) (LowIR.diagnosticRegisterName funcName v.Id) d
             match unstatedTotals.TryGetValue key with
             | true, (n, ex) -> unstatedTotals.[key] <- (n + 1, ex)
             | _ -> unstatedTotals.[key] <- (1, funcName)
