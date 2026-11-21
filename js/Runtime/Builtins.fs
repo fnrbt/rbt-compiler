@@ -106,6 +106,15 @@ let private extractBuiltinGroupDefs (expr: Expr) : (string * Expr) list =
         match e with
         | Patterns.Let(v, (Patterns.Lambda(_, _) as lambdaExpr), body) ->
             go ((v.Name, lambdaExpr) :: acc) body
+        | Patterns.LetRecursive(bindings, body) ->
+            let acc =
+                bindings
+                |> List.fold (fun collected (v, binding) ->
+                    match binding with
+                    | Patterns.Lambda(_, _) -> (v.Name, binding) :: collected
+                    | _ -> failwithf "Expected a lambda in recursive builtin group: %s" v.Name
+                ) acc
+            go acc body
         | _ ->
             List.rev acc
     go [] expr
@@ -1558,7 +1567,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let shapeFlags = int64 (load32int(shapeDescAddr + flagsOffset))
             let receiverProtoGuard =
                 if (shapeFlags &&& 1L) = 1L then load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L) else Val 0
-            if propHash = protoNameHash && (shapeFlags &&& 1L) = 1L then
+            if propHash = protoNameHash && (shapeFlags &&& 1L) = 1L && (shapeFlags &&& 2L) = 0L then
                 let protoVal = int64 (load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L))
                 cacheOwnData shapeIdRaw 8L
                 bumpCounter icSlowOwnShapeHitCounterAddr
@@ -10700,6 +10709,7 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
 /// JS `typeof` operator: returns an interned string for the type name.
 /// Output strings are allocated via Str.literal at compile time (interned).
 let createJsTypeofBuiltin () : Builtin =
+    let proxyShapeId = int64 Js.Object.Shape.registry.ProxyShape.Id
     let quot = <@
         fun (value: int64) ->
             let tag = value &&& 7L
@@ -10716,9 +10726,11 @@ let createJsTypeofBuiltin () : Builtin =
             elif tag = 0L && value <> 0L then
                 let mutable abs = toAbsolute (Val (int32 value))
                 let mutable heapTag = load8i abs
-                while heapTag = 7L do
-                    let fwd = int64 (load32i (abs + 4L))
-                    abs <- toAbsolute (Val (int32 fwd))
+                while heapTag = 7L || (heapTag = 2L && int64 (load32i(abs + 4L)) = proxyShapeId) do
+                    if heapTag = 7L then
+                        abs <- toAbsolute (load32i (abs + 4L))
+                    else
+                        abs <- toAbsolute (load32i (abs + 12L))
                     heapTag <- load8i abs
                 if heapTag = 0L then Str.literal "number"
                 elif heapTag = 1L then Str.literal "string"
@@ -10730,11 +10742,48 @@ let createJsTypeofBuiltin () : Builtin =
     @>
     defineBuiltin "js_typeof" quot.Raw
 
+/// Proxy's public call entry throws; construction uses a private function stored
+/// in the constructor's GC-traced hidden slot.
+let createProxyConstructorCallBuiltin (fnApplyAddr: int64) : Builtin =
+    let typeErrorThrowerOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
+    let quot = <@
+        fun (_target: Val) (_handler: Val) ->
+            let thrower = load64i (contextBase() + typeErrorThrowerOffset)
+            callIndirect3 fnApplyAddr thrower (int64 (mkSmi 2)) (int64 jsUndefined) |> ignore
+            Val (int32 jsUndefined)
+    @>
+    defineBuiltin "js_proxy_constructor_call" quot.Raw
+
+/// Proxy construction stays in JIT-owned runtime code; its private JS-call
+/// adapter passes the target and handler as ordinary arguments.
+let createProxyConstructorBuiltin (proxyCreateAddr: int64) (fnApplyAddr: int64) : Builtin =
+    let typeErrorThrowerOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
+    let quot = <@
+        fun (target: Val) (handler: Val) ->
+            let isObject (value: Val) =
+                if int64 value = 0L || (int64 value &&& 7L) <> 0L then false
+                else
+                    let mutable abs = int64 value + QMarkers.heapBase()
+                    let mutable tag = load8i abs
+                    while tag = 7L do
+                        abs <- int64 (load32i(abs + 4L)) + QMarkers.heapBase()
+                        tag <- load8i abs
+                    tag = 2L || tag = 3L || tag = 4L || tag = 6L
+            if not (isObject target) || not (isObject handler) then
+                let thrower = load64i (contextBase() + typeErrorThrowerOffset)
+                callIndirect3 fnApplyAddr thrower (int64 (mkSmi 2)) (int64 jsUndefined) |> ignore
+            Val (int32 (callIndirect2 proxyCreateAddr (int64 target) (int64 handler)))
+    @>
+    defineBuiltin "js_proxy_constructor" quot.Raw
+
 let createBaselineNamedAccessBuiltins
     (objGetByNameAddr: int64)
     (objSetPropAddr: int64)
-    (proxyPrepareGetCallAddr: int64)
-    (proxyPrepareSetCallAddr: int64)
+    (proxyGetTargetAddr: int64)
+    (proxyGetHandlerAddr: int64)
+    (sameValueAddr: int64)
     (fnApplyAddr: int64)
     (invokeAccessorGetterAddr: int64)
     (invokeAccessorSetterAddr: int64)
@@ -10830,39 +10879,168 @@ let createBaselineNamedAccessBuiltins
                 arr_set (cell) ((mkSmi 1)) (value) |> ignore
                 2L
 
+        // Proxy lookup cannot use an ordinary shape or dyn-map IC. Resolve the
+        // handler on every access, including handler Proxies and nested targets.
+        let rec proxy_named_get (proxy: Val) (key: Val) (receiver: Val) (target: Val) : int64 =
+            let handler = Val (int32 (callIndirect1 proxyGetHandlerAddr (int64 proxy)))
+            let handlerTarget = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 handler)))
+            let trapValue =
+                if int64 handlerTarget <> 3L then
+                    Val (int32 (proxy_named_get handler (Str.literal "get") handler handlerTarget))
+                else
+                    let looked = callIndirect2 objGetByNameAddr (int64 handler) (int64 (Str.literal "get"))
+                    if looked = 7L then Val (int32 (callIndirect1 invokeAccessorGetterAddr looked))
+                    else Val (int32 looked)
+            if int64 trapValue = int64 jsUndefined || int64 trapValue = int64 jsNull then
+                let nextTarget = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 target)))
+                if int64 nextTarget <> 3L then proxy_named_get target key receiver nextTarget
+                else
+                    // The value-key accessor preserves symbols and numeric keys.
+                    // Its accessor sentinel carries the target as this; replace
+                    // it with the Proxy receiver before invoking the getter.
+                    let looked = int64 (obj_get_by_val target key)
+                    if looked = 7L then
+                        store64i (contextBase() + int64 Js.Runtime.Context.ContextOffsets.AccessorThisObj) (int64 receiver) |> ignore
+                        callIndirect1 invokeAccessorGetterAddr looked
+                    else looked
+            else
+                let mutable candidate = trapValue
+                let mutable callable = false
+                let mutable searching = true
+                while searching do
+                    if int64 candidate = 0L || (int64 candidate &&& 7L) <> 0L then
+                        searching <- false
+                    else
+                        let mutable fnAbs = int64 candidate + QMarkers.heapBase()
+                        let mutable fnTag = load8i fnAbs
+                        while fnTag = 7L do
+                            fnAbs <- int64 (load32i(fnAbs + 4L)) + QMarkers.heapBase()
+                            fnTag <- load8i fnAbs
+                        if fnTag = 3L then
+                            callable <- true
+                            searching <- false
+                        elif fnTag = 2L then
+                            let wrapped = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 candidate)))
+                            if int64 wrapped = 3L then searching <- false
+                            else candidate <- wrapped
+                        else searching <- false
+                if not callable then
+                    let thrower = load64i (contextBase() + runtimeTypeErrorThrowerOffset)
+                    callIndirect3 fnApplyAddr thrower (int64 (mkSmi 2)) (int64 jsUndefined) |> ignore
+                let args = Arr.create 3L
+                Arr.set args 0L target
+                Arr.set args 1L key
+                Arr.set args 2L receiver
+                let returned = Val (int32 (callIndirect3 fnApplyAddr (int64 trapValue) (int64 handler) (int64 (Arr.finish args))))
+                // A non-configurable, non-writable own data property must be
+                // reported faithfully; an accessor without a getter is undefined.
+                // Transparent nested wrappers expose the ultimate target's
+                // own descriptor; never inspect a Proxy's private slots as an
+                // ordinary object.
+                let mutable descriptorTarget = target
+                let mutable nextDescriptorTarget = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 descriptorTarget)))
+                while int64 nextDescriptorTarget <> 3L do
+                    descriptorTarget <- nextDescriptorTarget
+                    nextDescriptorTarget <- Val (int32 (callIndirect1 proxyGetTargetAddr (int64 descriptorTarget)))
+                let flags = obj_get_prop_flags descriptorTarget key
+                if flags <> int64 (mkSmi (-1)) && ((flags >>> 3) &&& 4L) = 0L then
+                    let mutable descriptorAbs = int64 descriptorTarget + QMarkers.heapBase()
+                    while load8i descriptorAbs = 7L do
+                        descriptorAbs <- int64 (load32i(descriptorAbs + 4L)) + QMarkers.heapBase()
+                    let descriptorTag = load8i descriptorAbs
+                    // Generic descriptor storage is a JsObject or a function
+                    // companion, not an array/RegExp's unrelated payload.
+                    if descriptorTag = 2L || descriptorTag = 3L then
+                        let desc = js_object_get_own_property_descriptor (Val 3) descriptorTarget key
+                        if int64 desc <> 3L && int64 (obj_get_by_name desc (Str.literal "configurable")) = int64 jsFalse then
+                            let writable = obj_get_by_name desc (Str.literal "writable")
+                            let violates =
+                                if int64 writable = int64 jsFalse then
+                                    let actual = obj_get_by_name desc (Str.literal "value")
+                                    callIndirect2 sameValueAddr (int64 returned) (int64 actual) <> int64 jsTrue
+                                elif int64 writable = int64 jsUndefined then
+                                    int64 (obj_get_by_name desc (Str.literal "get")) = int64 jsUndefined && int64 returned <> int64 jsUndefined
+                                else false
+                            if violates then
+                                let thrower = load64i (contextBase() + runtimeTypeErrorThrowerOffset)
+                                callIndirect3 fnApplyAddr thrower (int64 (mkSmi 2)) (int64 jsUndefined) |> ignore
+                int64 returned
+
         let baseline_named_get (receiver: Val) (nameStr: Val) =
-            let proxyCall = callIndirect2 proxyPrepareGetCallAddr (int64 receiver) (int64 nameStr)
-            if proxyCall <> 3L then
-                let pkgAbs = proxyCall + QMarkers.heapBase()
-                let fn = int64 (load32i(pkgAbs + 8L))
-                let thisArg = int64 (load32i(pkgAbs + 12L))
-                let args = int64 (load32i(pkgAbs + 16L))
-                callIndirect3 fnApplyAddr fn thisArg args
+            let target = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 receiver)))
+            if int64 target <> 3L then proxy_named_get receiver nameStr receiver target
             else
                 let value = callIndirect2 objGetByNameAddr (int64 receiver) (int64 nameStr)
                 if value = 7L then callIndirect1 invokeAccessorGetterAddr value else value
 
         let js_get_by_val (receiver: Val) (key: Val) =
-            let value = obj_get_by_val (receiver) (key)
-            if int64 value = 7L then callIndirect1 invokeAccessorGetterAddr (int64 value) else (int64 value)
+            let target = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 receiver)))
+            if int64 target <> 3L then
+                let propKey =
+                    if (int64 key &&& 7L) = 6L then key
+                    elif (int64 key &&& 7L) = 0L && int64 key <> 0L then
+                        let mutable abs = int64 key + QMarkers.heapBase()
+                        let mutable ht = load8i abs
+                        while ht = 7L do
+                            abs <- int64 (load32i(abs + 4L)) + QMarkers.heapBase()
+                            ht <- load8i abs
+                        if ht = 1L || ht = 5L then key else to_string key
+                    else to_string key
+                proxy_named_get receiver propKey receiver target
+            else
+                let value = obj_get_by_val (receiver) (key)
+                if int64 value = 7L then callIndirect1 invokeAccessorGetterAddr (int64 value) else (int64 value)
+
+        let rec proxy_named_set (proxy: Val) (key: Val) (value: Val) (receiver: Val) (target: Val) : int64 =
+            let handler = Val (int32 (callIndirect1 proxyGetHandlerAddr (int64 proxy)))
+            let handlerTarget = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 handler)))
+            let trap =
+                if int64 handlerTarget <> 3L then
+                    Val (int32 (proxy_named_get handler (Str.literal "set") handler handlerTarget))
+                else
+                    let looked = callIndirect2 objGetByNameAddr (int64 handler) (int64 (Str.literal "set"))
+                    if looked = 7L then Val (int32 (callIndirect1 invokeAccessorGetterAddr looked))
+                    else Val (int32 looked)
+            if int64 trap = int64 jsUndefined || int64 trap = int64 jsNull then
+                let nextTarget = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 target)))
+                if int64 nextTarget <> 3L then proxy_named_set target key value receiver nextTarget |> ignore
+                else
+                    let result = obj_set_by_val target key value
+                    if int64 result = 7L then
+                        store64i (contextBase() + int64 Js.Runtime.Context.ContextOffsets.AccessorSetterThisObj) (int64 receiver) |> ignore
+                        callIndirect1 invokeAccessorSetterAddr (int64 result) |> ignore
+            else
+                let args = Arr.create 4L
+                Arr.set args 0L target
+                Arr.set args 1L key
+                Arr.set args 2L value
+                Arr.set args 3L receiver
+                callIndirect3 fnApplyAddr (int64 trap) (int64 handler) (int64 (Arr.finish args)) |> ignore
+            int64 value
 
         let js_set_by_val (receiver: Val) (key: Val) (value: Val) =
-            let result = obj_set_by_val (receiver) (key) (value)
-            if int64 result = 7L then callIndirect1 invokeAccessorSetterAddr (int64 result) |> ignore
-            (int64 value)
-
-        // Array-like indexed reads need the value-key lookup: it recognizes typed
-        // array elements after the ordinary named-property lookup misses.
-        let baseline_indexed_get (receiver: Val) (nameStr: Val) =
-            let proxyCall = callIndirect2 proxyPrepareGetCallAddr (int64 receiver) (int64 nameStr)
-            if proxyCall <> 3L then
-                let pkgAbs = proxyCall + QMarkers.heapBase()
-                let fn = int64 (load32i(pkgAbs + 8L))
-                let thisArg = int64 (load32i(pkgAbs + 12L))
-                let args = int64 (load32i(pkgAbs + 16L))
-                callIndirect3 fnApplyAddr fn thisArg args
+            let target = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 receiver)))
+            if int64 target <> 3L then
+                let propKey =
+                    if (int64 key &&& 7L) = 6L then key
+                    elif (int64 key &&& 7L) = 0L && int64 key <> 0L then
+                        let mutable abs = int64 key + QMarkers.heapBase()
+                        let mutable ht = load8i abs
+                        while ht = 7L do
+                            abs <- int64 (load32i(abs + 4L)) + QMarkers.heapBase()
+                            ht <- load8i abs
+                        if ht = 1L || ht = 5L then key else to_string key
+                    else to_string key
+                proxy_named_set receiver propKey value receiver target
             else
-                js_get_by_val receiver nameStr
+                let result = obj_set_by_val (receiver) (key) (value)
+                if int64 result = 7L then callIndirect1 invokeAccessorSetterAddr (int64 result) |> ignore
+                int64 value
+
+        // Array-like indexed reads need the value-key lookup for typed arrays.
+        // Proxies still use the same receiver-preserving dynamic trap dispatch.
+        let baseline_indexed_get (receiver: Val) (nameStr: Val) =
+            js_get_by_val receiver nameStr
 
         let baseline_named_set (receiver: Val) (nameStr: Val) (value: Val) =
             // `u.x = v` with u undefined or null is a TypeError (after the value was
@@ -10871,18 +11049,12 @@ let createBaselineNamedAccessBuiltins
                 let thrower = load64i (contextBase() + runtimeTypeErrorThrowerOffset)
                 if (thrower &&& 7L) = 0L && thrower <> 0L then
                     callIndirect3 fnApplyAddr thrower (int64 (mkSmi 1)) (int64 jsUndefined) |> ignore
-            let proxyCall = callIndirect3 proxyPrepareSetCallAddr (int64 receiver) (int64 nameStr) (int64 value)
-            if proxyCall <> 3L then
-                let pkgAbs = proxyCall + QMarkers.heapBase()
-                let fn = int64 (load32i(pkgAbs + 8L))
-                let thisArg = int64 (load32i(pkgAbs + 12L))
-                let args = int64 (load32i(pkgAbs + 16L))
-                callIndirect3 fnApplyAddr fn thisArg args |> ignore
-                (int64 value)
+            let target = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 receiver)))
+            if int64 target <> 3L then proxy_named_set receiver nameStr value receiver target
             else
                 let result = callIndirect3 objSetPropAddr (int64 receiver) (int64 nameStr) (int64 value)
                 if result = 7L then callIndirect1 invokeAccessorSetterAddr result |> ignore
-                (int64 value)
+                int64 value
 
         0L
     @>
@@ -11030,7 +11202,10 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let symbolCoercionThrowerOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
     let getByValOrig = origAddr "obj_get_by_val"
+    let jsGetByValAddr = origAddr "js_get_by_val"
+    let proxyGetTargetAddr = origAddr "proxy_get_target"
     let setByValOrig = origAddr "obj_set_by_val"
+    let jsSetByValAddr = origAddr "js_set_by_val"
     let inOrig = origAddr "js_in"
     let definePropertyOrig = origAddr "js_object_define_property"
     let deletePropertyOrig = origAddr "reflect_delete_property"
@@ -11308,16 +11483,18 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
         // (it used to be read and written as the key ""). The receiver and the value are
         // held across the conversion, which runs page code.
         let obj_get_by_val (obj: Val) (key: Val) =
-            if not (coerce_keyIsObject key) then callIndirect2 getByValOrig (int64 obj) (int64 key)
-            else
-                let k = coerce_toPropertyKey key
-                callIndirect2 getByValOrig (int64 obj) (int64 k)
+            let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
+            // Reflect.get and other runtime value-key calls share the same
+            // dynamic Proxy dispatch as baseline computed property reads.
+            let target = callIndirect1 proxyGetTargetAddr (int64 obj)
+            if target <> 3L then callIndirect2 jsGetByValAddr (int64 obj) (int64 k)
+            else callIndirect2 getByValOrig (int64 obj) (int64 k)
 
         let obj_set_by_val (obj: Val) (key: Val) (value: Val) =
-            if not (coerce_keyIsObject key) then callIndirect3 setByValOrig (int64 obj) (int64 key) (int64 value)
-            else
-                let k = coerce_toPropertyKey key
-                callIndirect3 setByValOrig (int64 obj) (int64 k) (int64 value)
+            let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
+            let target = callIndirect1 proxyGetTargetAddr (int64 obj)
+            if target <> 3L then callIndirect3 jsSetByValAddr (int64 obj) (int64 k) (int64 value)
+            else callIndirect3 setByValOrig (int64 obj) (int64 k) (int64 value)
 
         let js_in (key: Val) (obj: Val) =
             if not (coerce_keyIsObject key) then callIndirect2 inOrig (int64 key) (int64 obj)
@@ -11340,6 +11517,57 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 callIndirect4 definePropertyOrig (int64 thisArg) (int64 obj) (int64 k) (int64 desc)
 
         js_object_define_property
+    @>
+
+/// Proxy defaults are dispatched before the key-coercion wrappers are installed.
+/// The original operations receive the target, never the Proxy payload.
+let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (origAddr: string -> int64) : Builtin list =
+    let inOrig = origAddr "js_in"
+    let deleteOrig = origAddr "reflect_delete_property"
+    let getTargetAddr = origAddr "proxy_get_target"
+    let getHandlerAddr = origAddr "proxy_get_handler"
+    let notAddr = origAddr "js_not"
+    defineBuiltins <@
+        let proxy_default_trap (handler: Val) (name: Val) : Val =
+            let result = obj_get_by_name handler name
+            if int64 result = 7L then Val (int32 (callIndirect1 invokeGetterAddr 7L))
+            else result
+
+        let proxy_default_call (trap: Val) (handler: Val) (target: Val) (key: Val) =
+            let args = Arr.create 2L
+            Arr.set args 0L target
+            Arr.set args 1L key
+            let array = Arr.finish args
+            let answer = callIndirect3 fnApplyAddr (int64 trap) (int64 handler) (int64 array)
+            callIndirect1 notAddr (callIndirect1 notAddr answer)
+
+        let proxy_default_property (obj: Val) (key: Val) (trapName: Val) (ordinaryAddr: int64) (isDelete: int64) =
+            let mutable source = obj
+            let mutable finished = false
+            let mutable answer = int64 jsFalse
+            while not finished do
+                let target = Val (int32 (callIndirect1 getTargetAddr (int64 source)))
+                if int64 target = 3L then
+                    answer <-
+                        if isDelete <> 0L then callIndirect2 ordinaryAddr (int64 source) (int64 key)
+                        else callIndirect2 ordinaryAddr (int64 key) (int64 source)
+                    finished <- true
+                else
+                    let handler = Val (int32 (callIndirect1 getHandlerAddr (int64 source)))
+                    let trap = proxy_default_trap handler trapName
+                    if int64 trap = 3L || int64 trap = 2L then source <- target
+                    else
+                        answer <- proxy_default_call trap handler target key
+                        finished <- true
+            answer
+
+        let js_in (key: Val) (obj: Val) =
+            proxy_default_property obj key (Str.literal "has") inOrig 0L
+
+        let reflect_delete_property (obj: Val) (key: Val) =
+            proxy_default_property obj key (Str.literal "deleteProperty") deleteOrig 1L
+
+        reflect_delete_property
     @>
 
 /// OrdinaryOwnPropertyKeys: the ONE place that decides own-key order. Every
@@ -11368,6 +11596,7 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
     let dataDescriptorShapeId = int64 Js.Object.Shape.registry.DataDescriptorShape.Id
     let accessorDescriptorShapeId = int64 Js.Object.Shape.registry.AccessorDescriptorShape.Id
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let proxyShapeIdK = int64 Js.Object.Shape.registry.ProxyShape.Id
     let objDynMapRefOff = Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
     let largeArrayMapRefOff = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
 
@@ -11950,6 +12179,14 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
 
         /// Own keys of any value: dispatch on what kind of heap object `target` is.
         let ownkeys_core (target: Val) (mode: int64) =
+            let mutable target = target
+            let mutable unwrapping = true
+            while unwrapping && (int64 target) <> 0L && ((int64 target) &&& 7L) = 0L do
+                let abs = ownkeys_liveBits (int64 target) + QMarkers.heapBase()
+                if load8i abs = 2L && int64 (load32i(abs + 4L)) = proxyShapeIdK then
+                    target <- load32i(abs + 12L)
+                else
+                    unwrapping <- false
             let allKeys = mode &&& 1L
             let wantSymbols = (mode >>> 1) &&& 1L
             let tag = (int64 target) &&& 7L
@@ -12063,7 +12300,13 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
 
         /// [[Prototype]] of an object-like value, as for...in walks the chain.
         let ownkeys_protoOf (o: Val) : Val =
-            (obj_get_by_name o (Str.literal "__proto__"))
+            let mutable source = o
+            let mutable unwrapping = true
+            while unwrapping do
+                let target = proxy_get_target source
+                if int64 target = 3L then unwrapping <- false
+                else source <- target
+            obj_get_by_name source (Str.literal "__proto__")
 
         let ownkeys_isObjectLike (v: int64) =
             v <> 0L && v <> int64 jsUndefined && v <> int64 jsNull && (v &&& 7L) = 0L
@@ -12152,6 +12395,246 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
             ownkeys_core obj 3L
 
         obj_keys_enum_proto
+    @>
+
+/// The ordinary key enumerator unwraps Proxy defaults. These entry points also
+/// invoke an ownKeys trap when present, preserving the trap's order.
+let createProxyOwnKeysBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (origAddr: string -> int64) : Builtin list =
+    let getTargetAddr = origAddr "proxy_get_target"
+    let getHandlerAddr = origAddr "proxy_get_handler"
+    let keysAddr = origAddr "obj_keys"
+    let enumAddr = origAddr "obj_keys_enum"
+    let symbolsAddr = origAddr "obj_symbol_keys"
+    let symbolValuesAddr = origAddr "js_object_get_own_property_symbols"
+    let toNumberAddr = origAddr "to_number"
+    let isExtensibleAddr = origAddr "js_object_is_extensible"
+    let typeErrorThrowerOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
+    defineBuiltins <@
+        let proxy_own_keys_error () =
+            let thrower = load64i (contextBase() + typeErrorThrowerOffset)
+            callIndirect3 fnApplyAddr thrower (int64 (mkSmi 3)) (int64 jsUndefined) |> ignore
+
+        let proxy_own_keys_live (value: Val) =
+            let mutable bits = int64 value
+            if bits <> 0L && (bits &&& 7L) = 0L then
+                let mutable abs = bits + QMarkers.heapBase()
+                while load8i abs = 7L do
+                    bits <- int64 (load32i(abs + 4L))
+                    abs <- bits + QMarkers.heapBase()
+            bits
+
+        let proxy_own_keys_type (value: Val) =
+            let bits = proxy_own_keys_live value
+            if (bits &&& 7L) = 6L then 5L
+            elif bits = 0L || (bits &&& 7L) <> 0L then -1L
+            else load8i (bits + QMarkers.heapBase())
+
+        let proxy_own_keys_equal (left: Val) (right: Val) =
+            let a = proxy_own_keys_live left
+            let b = proxy_own_keys_live right
+            if a = b then true
+            elif proxy_own_keys_type left <> 1L || proxy_own_keys_type right <> 1L then false
+            else
+                let sa = Str.open_ (Val (int32 a))
+                let sb = Str.open_ (Val (int32 b))
+                let n = Str.length sa
+                if n <> Str.length sb then false
+                else
+                    let mutable same = true
+                    let mutable i = 0L
+                    while i < n && same do
+                        if Str.get sa i <> Str.get sb i then same <- false
+                        i <- i + 1L
+                    same
+
+        /// Materialize and validate the array-like result before consumers filter it.
+        /// Values, not raw array addresses, survive getter calls and GC.
+        let proxy_own_keys_normalize (target: Val) (trapResult: Val) =
+            let kind = proxy_own_keys_type trapResult
+            if kind <> 2L && kind <> 3L && kind <> 4L && kind <> 6L then proxy_own_keys_error()
+            let rawLength = obj_get_by_name trapResult (Str.literal "length")
+            let lengthValue =
+                if int64 rawLength = 7L then Val (int32 (callIndirect1 invokeGetterAddr 7L))
+                else rawLength
+            let number = Val (int32 (callIndirect1 toNumberAddr (int64 lengthValue)))
+            let numberKind = proxy_own_keys_type number
+            // Array indices are Smis and the array length/element address use
+            // 32-bit fields. Reject unrepresentable positive lengths *before*
+            // Float.toInt (which saturates on infinity) or Arr.create can wrap.
+            let maxIndexableLength = 268435455L
+            let length =
+                if ((int64 number) &&& 7L) = 1L then
+                    let n = ((int64 number) - 1L) / 8L
+                    if n > maxIndexableLength then
+                        proxy_own_keys_error()
+                        0L
+                    elif n > 0L then n else 0L
+                elif numberKind = 0L then
+                    let bits = Num.bits (proxy_own_keys_live number + QMarkers.heapBase())
+                    let magnitude = bits &&& 0x7FFFFFFFFFFFFFFFL
+                    let isNaN =
+                        (magnitude &&& 0x7FF0000000000000L) = 0x7FF0000000000000L &&
+                        (magnitude &&& 0x000FFFFFFFFFFFFFL) <> 0L
+                    if bits < 0L || isNaN then 0L
+                    elif magnitude >= 0x41B0000000000000L then
+                        proxy_own_keys_error()
+                        0L
+                    else FloatI.toInt bits
+                else 0L
+            let result = Arr.finish (Arr.create length)
+            let mutable i = 0L
+            while i < length do
+                let rawKey = obj_get_by_val trapResult (mkSmi (int32 i))
+                let key =
+                    if int64 rawKey = 7L then Val (int32 (callIndirect1 invokeGetterAddr 7L))
+                    else rawKey
+                let keyKind = proxy_own_keys_type key
+                if keyKind <> 1L && keyKind <> 5L then proxy_own_keys_error()
+                let mutable j = 0L
+                while j < i do
+                    if proxy_own_keys_equal (Arr.get (Arr.open_ result) j) key then proxy_own_keys_error()
+                    j <- j + 1L
+                Arr.set (Arr.open_ result) i key
+                i <- i + 1L
+            let mutable ultimateTarget = target
+            let mutable findingTarget = true
+            while findingTarget do
+                let next = proxy_get_target ultimateTarget
+                if int64 next = 3L then findingTarget <- false
+                else ultimateTarget <- next
+            let ordinaryTarget = proxy_own_keys_type ultimateTarget = 2L
+            let nonExtensible =
+                ordinaryTarget && callIndirect1 isExtensibleAddr (int64 target) = int64 jsFalse
+            // Only ordinary objects carry property shape flags. Arrays, functions
+            // and regexps require separate invariant plumbing.
+            let mutable group = 0L
+            while ordinaryTarget && group < 2L do
+                let targetKeys =
+                    if group = 0L then Val (int32 (callIndirect1 keysAddr (int64 target)))
+                    else Val (int32 (callIndirect1 symbolValuesAddr (int64 target)))
+                let count = Arr.length (Arr.open_ targetKeys)
+                let mutable ti = 0L
+                while ti < count do
+                    let targetKey = Arr.get (Arr.open_ targetKeys) ti
+                    let flags = obj_get_prop_flags target targetKey
+                    let required =
+                        nonExtensible ||
+                        (flags <> int64 (mkSmi (-1)) && ((flags >>> 3) &&& 4L) = 0L)
+                    if required then
+                        let mutable listed = false
+                        let mutable ri = 0L
+                        while ri < length && not listed do
+                            if proxy_own_keys_equal targetKey (Arr.get (Arr.open_ result) ri) then listed <- true
+                            ri <- ri + 1L
+                        if not listed then proxy_own_keys_error()
+                    ti <- ti + 1L
+                group <- group + 1L
+            if nonExtensible then
+                let mutable ri = 0L
+                while ri < length do
+                    let flags = obj_get_prop_flags target (Arr.get (Arr.open_ result) ri)
+                    if flags = int64 (mkSmi (-1)) then proxy_own_keys_error()
+                    ri <- ri + 1L
+            result
+
+        let proxy_own_keys_list (obj: Val) (mode: int64) =
+            let mutable source = obj
+            let mutable target = Val 3
+            let mutable handler = Val 3
+            let mutable trap = Val 3
+            let mutable searching = true
+            while searching do
+                target <- Val (int32 (callIndirect1 getTargetAddr (int64 source)))
+                if int64 target = 3L then searching <- false
+                else
+                    handler <- Val (int32 (callIndirect1 getHandlerAddr (int64 source)))
+                    let rawTrap = obj_get_by_name handler (Str.literal "ownKeys")
+                    trap <-
+                        if int64 rawTrap = 7L then Val (int32 (callIndirect1 invokeGetterAddr 7L))
+                        else rawTrap
+                    if int64 trap = 2L then trap <- Val 3
+                    if int64 trap = 3L then source <- target
+                    else searching <- false
+            if int64 trap = 3L then
+                if mode = 0L then callIndirect1 enumAddr (int64 source)
+                elif mode = 1L then callIndirect1 keysAddr (int64 source)
+                else callIndirect1 symbolsAddr (int64 source)
+            else
+                    let args = Arr.create 1L
+                    Arr.set args 0L target
+                    let trapKeys = proxy_own_keys_normalize target (Val (int32 (callIndirect3 fnApplyAddr (int64 trap) (int64 handler) (int64 (Arr.finish args)))))
+                    let count = Arr.length (Arr.open_ trapKeys)
+                    let result = Arr.finish (Arr.create count)
+                    let mutable written = 0L
+                    let mutable i = 0L
+                    while i < count do
+                        let key = Arr.get (Arr.open_ trapKeys) i
+                        let bits = int64 key
+                        let isSymbol =
+                            if (bits &&& 7L) = 6L then true
+                            elif (bits &&& 7L) <> 0L || bits = 0L then false
+                            else
+                                let mutable abs = bits + QMarkers.heapBase()
+                                while load8i abs = 7L do abs <- int64 (load32i(abs + 4L)) + QMarkers.heapBase()
+                                load8i abs = 5L
+                        let enumerable =
+                            if mode <> 0L then true
+                            else
+                                let flags = obj_get_prop_flags target key
+                                flags <> int64 (mkSmi (-1)) && (flags &&& 7L) = 1L && ((flags >>> 3) &&& 2L) <> 0L
+                        if enumerable && ((mode = 2L) = isSymbol) then
+                            Arr.set (Arr.open_ result) written key
+                            written <- written + 1L
+                        i <- i + 1L
+                    Arr.setLength (Arr.open_ result) written
+                    int64 result
+
+        let obj_keys (obj: Val) = proxy_own_keys_list obj 1L
+        let obj_keys_enum (obj: Val) = proxy_own_keys_list obj 0L
+        let obj_symbol_keys (obj: Val) = proxy_own_keys_list obj 2L
+
+        let proxy_own_keys_default (source: Val) =
+            let strings = Val (int32 (callIndirect1 keysAddr (int64 source)))
+            let symbols = Val (int32 (callIndirect1 symbolValuesAddr (int64 source)))
+            let n = Arr.length (Arr.open_ strings)
+            let m = Arr.length (Arr.open_ symbols)
+            let result = Arr.finish (Arr.create (n + m))
+            let mutable i = 0L
+            while i < n do
+                Arr.set (Arr.open_ result) i (Arr.get (Arr.open_ strings) i)
+                i <- i + 1L
+            let mutable j = 0L
+            while j < m do
+                Arr.set (Arr.open_ result) (n + j) (Arr.get (Arr.open_ symbols) j)
+                j <- j + 1L
+            int64 result
+
+        let reflect_own_keys (obj: Val) =
+            let mutable source = obj
+            let mutable target = Val 3
+            let mutable handler = Val 3
+            let mutable trap = Val 3
+            let mutable searching = true
+            while searching do
+                target <- Val (int32 (callIndirect1 getTargetAddr (int64 source)))
+                if int64 target = 3L then searching <- false
+                else
+                    handler <- Val (int32 (callIndirect1 getHandlerAddr (int64 source)))
+                    let rawTrap = obj_get_by_name handler (Str.literal "ownKeys")
+                    trap <-
+                        if int64 rawTrap = 7L then Val (int32 (callIndirect1 invokeGetterAddr 7L))
+                        else rawTrap
+                    if int64 trap = 2L then trap <- Val 3
+                    if int64 trap = 3L then source <- target
+                    else searching <- false
+            if int64 trap = 3L then proxy_own_keys_default source
+            else
+                let args = Arr.create 1L
+                Arr.set args 0L target
+                int64 (proxy_own_keys_normalize target (Val (int32 (callIndirect3 fnApplyAddr (int64 trap) (int64 handler) (int64 (Arr.finish args))))))
+
+        reflect_own_keys
     @>
 
 /// Object.getOwnPropertyNames: every own string key, in OrdinaryOwnPropertyKeys order.
@@ -12842,6 +13325,12 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (obj: Val) (nameStr: Val) ->
+            let mutable obj = obj
+            let mutable unwrapping = true
+            while unwrapping do
+                let target = proxy_get_target obj
+                if int64 target = 3L then unwrapping <- false
+                else obj <- target
             let normalizeHeapBits (bits: int64) =
                 if bits = 0L || (bits &&& 7L) <> 0L then bits
                 else
@@ -13095,6 +13584,12 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (_this: Val) (obj: Val) (rawKey: Val) ->
+            let mutable obj = obj
+            let mutable unwrapping = true
+            while unwrapping do
+                let target = proxy_get_target obj
+                if int64 target = 3L then unwrapping <- false
+                else obj <- target
             // Property key normalisation, as the computed read/write builtins do it: a symbol
             // (well-known immediate, tag 6, or a heap Symbol, heap tag 5) is stored under
             // its key string, and an integer key under its decimal string.
@@ -13402,6 +13897,13 @@ let createJsObjectDefinePropertyBuiltin
     let setterRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot4"))
     let quot = <@
         fun (_this: int64) (obj: Val) (rawKey: int64) (desc: Val) ->
+            let originalObj = obj
+            let mutable obj = obj
+            let mutable unwrapping = true
+            while unwrapping do
+                let target = proxy_get_target obj
+                if int64 target = 3L then unwrapping <- false
+                else obj <- target
             // Property key normalisation, as the computed read/write builtins do it: a symbol
             // (well-known immediate, tag 6, or a heap Symbol, heap tag 5) is stored under
             // its key string, and an integer key under its decimal string.
@@ -13487,7 +13989,7 @@ let createJsObjectDefinePropertyBuiltin
                 store64i (ctxAddr + targetRootOffset) 0L |> ignore
                 store64i (ctxAddr + nameRootOffset) 0L |> ignore
                 store64i (ctxAddr + descRootOffset) 0L |> ignore
-                arrayResult
+                int64 originalObj
             elif wellFormed then
                 store64i (ctxAddr + targetRootOffset) (int64 obj) |> ignore
                 store64i (ctxAddr + nameRootOffset) (int64 nameStr) |> ignore
@@ -13615,7 +14117,7 @@ let createJsObjectDefinePropertyBuiltin
                     store64i (ctxAddr + descRootOffset) 0L |> ignore
                     store64i (ctxAddr + valueRootOffset) 0L |> ignore
                     store64i (ctxAddr + setterRootOffset) 0L |> ignore
-                    resultObj
+                    int64 originalObj
                 else
                     let valueFlags =
                         callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "value"))
@@ -13713,7 +14215,7 @@ let createJsObjectDefinePropertyBuiltin
                     store64i (ctxAddr + descRootOffset) 0L |> ignore
                     store64i (ctxAddr + valueRootOffset) 0L |> ignore
                     store64i (ctxAddr + setterRootOffset) 0L |> ignore
-                    resultObj
+                    int64 originalObj
             else
                 (int64 obj)
     @>
@@ -17390,12 +17892,12 @@ let createJsObjectGetOwnPropertySymbolsBuiltin () : Builtin =
                 let len =
                     if (lenSmi &&& 7L) = 1L then lenSmi >>> 3
                     else 0L
-                let result = Arr.create len
+                let result = Arr.finish (Arr.create len)
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
                     let key = (arr_get_index keyStrs i)
                     let mutable sym = int32 jsUndefined
+                    if ((int64 key) &&& 7L) = 6L then sym <- int32 key
                     if ((int64 key) &&& 7L) = 0L && (int64 key) <> 0L then
                         let mutable keyBits = key
                         let mutable abs = (int64 keyBits) + QMarkers.heapBase()
@@ -17429,10 +17931,10 @@ let createJsObjectGetOwnPropertySymbolsBuiltin () : Builtin =
                                                 n <- n * 10L + d
                                             j <- j + 1L
                                         sym <- int32 ((n <<< 3) ||| 6L)
-                    Arr.set result i (Val sym)
+                    Arr.set (Arr.open_ result) i (Val sym)
                     i <- i + 1L
-                Arr.setLength result len
-                int64 (Arr.finish result)
+                Arr.setLength (Arr.open_ result) len
+                int64 result
     @>
     defineBuiltin "js_object_get_own_property_symbols" quot.Raw
 
@@ -17452,8 +17954,22 @@ let createObjPreventExtensionsBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (obj: int64) ->
+            let mutable target = Val (int32 obj)
+            let mutable unwrapping = true
+            while unwrapping do
+                let next = proxy_get_target target
+                if int64 next = 3L then unwrapping <- false
+                else target <- next
+            let obj = int64 target
             let tag = obj &&& 7L
+            let mutable objectTag = -1L
             if tag = 0L && obj <> 0L then
+                let mutable abs = obj + QMarkers.heapBase()
+                objectTag <- load8i abs
+                while objectTag = 7L do
+                    abs <- int64 (load32i(abs + 4L)) + QMarkers.heapBase()
+                    objectTag <- load8i abs
+            if objectTag = 2L then
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 let mutable absPtr = obj + QMarkers.heapBase()
                 let mutable hdrTag = int64 (load32int absPtr) &&& 0xFFL
@@ -17531,8 +18047,22 @@ let createObjIsExtensibleBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (obj: int64) ->
+            let mutable target = Val (int32 obj)
+            let mutable unwrapping = true
+            while unwrapping do
+                let next = proxy_get_target target
+                if int64 next = 3L then unwrapping <- false
+                else target <- next
+            let obj = int64 target
             let tag = obj &&& 7L
+            let mutable objectTag = -1L
             if tag = 0L && obj <> 0L then
+                let mutable abs = obj + QMarkers.heapBase()
+                objectTag <- load8i abs
+                while objectTag = 7L do
+                    abs <- int64 (load32i(abs + 4L)) + QMarkers.heapBase()
+                    objectTag <- load8i abs
+            if objectTag = 2L then
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 let mutable absPtr = obj + QMarkers.heapBase()
                 let mutable hdrTag = int64 (load32int absPtr) &&& 0xFFL
@@ -17651,6 +18181,12 @@ let createHasOwnPropertyLookupBuiltin (ctxAddr: int64) : Builtin =
     let hasOwnLookupShapeScanStepsCounterAddr = hasOwnLookupShapeScanStepsAddr
     let quot = <@
         fun (obj: Val) (propHash: int64) ->
+            let mutable obj = obj
+            let mutable unwrapping = true
+            while unwrapping do
+                let target = proxy_get_target obj
+                if int64 target = 3L then unwrapping <- false
+                else obj <- target
             let countersOn = load64i perfEnabledAddr <> 0L
             let bumpCounter (counterAddr: int64) =
                 if countersOn then
@@ -17980,7 +18516,7 @@ let createReflectIsExtensibleBuiltin () : Builtin =
         Body =
             jsBuiltin
                 "js_object_is_extensible"
-                [ HL.Lit(HL.LInt(int64 jsUndefined)); HL.Var target ]
+                [ HL.Var target ]
         Mode = None
     }
 
@@ -17994,12 +18530,13 @@ let createReflectPreventExtensionsBuiltin () : Builtin =
             HL.Seq(
                 jsBuiltin
                     "js_object_prevent_extensions"
-                    [ HL.Lit(HL.LInt(int64 jsUndefined)); HL.Var target ],
+                    [ HL.Var target ],
                 HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }
 
-let createJsConstructApplyBuiltin (fnApplyAddr: int64) : Builtin =
+let createJsConstructApplyBuiltin (fnApplyAddr: int64) (baselineNamedGetAddr: int64) (hiddenSlotGetAddr: int64) : Builtin =
+    let proxyShapeId = int64 Js.Object.Shape.registry.ProxyShape.Id
     let quot = <@
         fun (target: int64) (argsArray: int64) (newTarget: Val) ->
             let normalizeHeapBits (bits: int64) =
@@ -18112,23 +18649,37 @@ let createJsConstructApplyBuiltin (fnApplyAddr: int64) : Builtin =
                 else Val (int32 (normalizeHeapBits (int64 newTarget)))
 
             let mutable guard = 0L
-            while guard < 16L && isBoundFunction (int64 actualTarget) do
-                let boundFn = actualTarget
-                let innerTarget = Val (int32 (boundTarget (int64 boundFn)))
-                actualArgs <- concatArrays (Val (int32 (boundArgs (int64 boundFn)))) actualArgs
-                if (int64 actualNewTarget) = (int64 boundFn) then
-                    actualNewTarget <- innerTarget
-                actualTarget <- innerTarget
+            let mutable resolving = true
+            while guard < 16L && resolving do
+                let targetLive = normalizeHeapBits (int64 actualTarget)
+                let targetAbs = targetLive + QMarkers.heapBase()
+                if targetLive <> 0L && (targetLive &&& 7L) = 0L &&
+                   load8i targetAbs = 2L && int64 (load32i(targetAbs + 4L)) = proxyShapeId then
+                    actualTarget <- load32i(targetAbs + 12L)
+                elif isBoundFunction (int64 actualTarget) then
+                    let boundFn = actualTarget
+                    let innerTarget = Val (int32 (boundTarget (int64 boundFn)))
+                    actualArgs <- concatArrays (Val (int32 (boundArgs (int64 boundFn)))) actualArgs
+                    if (int64 actualNewTarget) = (int64 boundFn) then
+                        actualNewTarget <- innerTarget
+                    actualTarget <- innerTarget
+                else
+                    resolving <- false
                 guard <- guard + 1L
 
             let prototypeName = Str.literal "prototype"
-            let proto = (obj_get_by_name actualNewTarget prototypeName)
+            let proto = Val (int32 (callIndirect2 baselineNamedGetAddr (int64 actualNewTarget) (int64 prototypeName)))
             let thisObj =
                 if isObjectLike (int64 proto) then
                     obj_create proto
                 else
                     obj_create_default 0L
-            let result = callIndirect3 fnApplyAddr (int64 actualTarget) (int64 thisObj) (int64 actualArgs)
+            let constructImpl =
+                Val (int32 (callIndirect2 hiddenSlotGetAddr (int64 actualTarget) Js.QuoteLang.JsHeap.HiddenSlot.constructImplementation))
+            let invokedTarget =
+                if int64 constructImpl = int64 jsUndefined then actualTarget
+                else constructImpl
+            let result = callIndirect3 fnApplyAddr (int64 invokedTarget) (int64 thisObj) (int64 actualArgs)
             if isObjectLike result then result else (int64 thisObj)
     @>
     defineBuiltin "js_construct_apply" quot.Raw
@@ -18553,7 +19104,7 @@ let createJsArrayGetIndexBuiltin () : Builtin =
 /// (Object.values / entries, JSON.stringify, host option bags). An accessor property is
 /// READ: its getter runs with the object as `this` (`invokeAccessorGetterAddr` is the
 /// trampoline that calls the getter the generic lookup just stashed).
-let createJsObjectOwnValueByKeyBuiltin (ctxAddr: int64) (invokeAccessorGetterAddr: int64) : Builtin =
+let createJsObjectOwnValueByKeyBuiltin (ctxAddr: int64) (invokeAccessorGetterAddr: int64) (jsGetByValAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
     let shapeDescSize = int64 ShapeDescriptorSize
@@ -18565,6 +19116,7 @@ let createJsObjectOwnValueByKeyBuiltin (ctxAddr: int64) (invokeAccessorGetterAdd
 
     let quot = <@
         fun (obj: Val) (key: int64) ->
+            let isProxy = int64 (proxy_get_target obj) <> 3L
             let normalizeHeapBits (bits: int64) =
                 if bits = 0L || (bits &&& 7L) <> 0L then bits
                 else
@@ -18578,7 +19130,9 @@ let createJsObjectOwnValueByKeyBuiltin (ctxAddr: int64) (invokeAccessorGetterAdd
                     live
 
             let liveKey = normalizeHeapBits key
-            if ((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && (liveKey &&& 7L) = 0L && liveKey <> 0L then
+            if isProxy then
+                callIndirect2 jsGetByValAddr (int64 obj) key
+            elif ((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && (liveKey &&& 7L) = 0L && liveKey <> 0L then
                 let mutable keyAbs = liveKey + QMarkers.heapBase()
                 let mutable keyTag = int64 (load32int keyAbs) &&& 0xFFL
                 while keyTag = 7L do

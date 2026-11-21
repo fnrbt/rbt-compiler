@@ -85,6 +85,7 @@ let mutable private setPropertyFlagsThunk: Compile.CompiledFuncWithHeap option =
 let mutable private setAccessorSetterThunk: Compile.CompiledFuncWithHeap option = None
 let mutable private createObjectThunk: Compile.CompiledFuncWithHeap option = None
 let mutable private setPrototypeThunk: Compile.CompiledFuncWithHeap option = None
+let mutable private setConstructImplementationThunk: Compile.CompiledFuncWithHeap option = None
 
 let private syncHeapFromContext () =
     let jitAllocPtr = Marshal.ReadInt64(Context.contextPtr)
@@ -215,6 +216,24 @@ let private getSetPrototypeThunk (jit: Js.Asm.Jit.JitCompiler) =
         let thunk = compileObjectDefThunk jit "objectdef-set-prototype" quotation
         setPrototypeThunk <- Some thunk
         thunk
+let private getSetConstructImplementationThunk (jit: Js.Asm.Jit.JitCompiler) =
+    match setConstructImplementationThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            <@
+                let target = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
+                let implementation = Js.QuoteLang.JsHeap.runtimeScratchRoot1()
+                Js.QuoteLang.JsHeap.hiddenSet
+                    target
+                    Js.QuoteLang.JsHeap.HiddenSlot.constructImplementation
+                    implementation
+                |> ignore
+                Js.QuoteLang.JsHeap.undefined()
+            @>
+        let thunk = compileObjectDefThunk jit "objectdef-set-construct-implementation" quotation
+        setConstructImplementationThunk <- Some thunk
+        thunk
 
 let private clearRuntimeScratchRoots () =
     writeCtx64 (int ContextOffsets.RuntimeScratchRoot0) 0L
@@ -319,6 +338,9 @@ let private createObjectViaJit (protoBits: int64) =
 let private setPrototypeBits (objBits: int64) (protoBits: int64) =
     let thunk = getSetPrototypeThunk (requireActiveObjectDefJit ())
     runObjectDefThunk "objectdef-set-prototype" thunk [| objBits; protoBits |] |> ignore
+let private setConstructImplementation (ctorBits: int64) (implementationBits: int64) =
+    let thunk = getSetConstructImplementationThunk (requireActiveObjectDefJit ())
+    runObjectDefThunk "objectdef-set-construct-implementation" thunk [| ctorBits; implementationBits |] |> ignore
 
 let private defineObjectInternal (spec: ObjectSpec) =
     syncHeapFromContext ()
@@ -1733,10 +1755,12 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     if dbg then eprintfn "[objectdef-bootstrap] after-json"
 
     let proxyCtor =
-        let ctorBits = defineBuiltinFunctionValue2 jit "js_proxy_constructor_placeholder"
+        let ctorBits = defineBuiltinFunctionValue2 jit "js_proxy_constructor_call"
+        let constructBits = defineBuiltinFunctionValue2 jit "js_proxy_constructor"
+        setConstructImplementation ctorBits constructBits
         let protoBits =
             defineObjectRaw {
-                DebugName = Some "Proxy.prototype.placeholder"
+                DebugName = Some "Proxy.prototype"
                 Prototype = Some objectProto
                 SlotCapacity = Some 8
                 Properties = []
@@ -1762,8 +1786,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     ignore (defineBuiltinFunctionProperty3 jit reflectObj "set" PropertyFlags.method_ "reflect_set")
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "has" PropertyFlags.method_ "reflect_has")
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "deleteProperty" PropertyFlags.method_ "reflect_delete_property")
-    // Every own string key, enumerable or not (symbol keys are not included yet).
-    ignore (defineBuiltinFunctionProperty1 jit reflectObj "ownKeys" PropertyFlags.method_ "obj_keys")
+    ignore (defineBuiltinFunctionProperty1 jit reflectObj "ownKeys" PropertyFlags.method_ "reflect_own_keys")
     ignore (defineBuiltinFunctionProperty3 jit reflectObj "apply" PropertyFlags.method_ "fn_apply")
     ignore (defineBuiltinFunctionProperty3 jit reflectObj "construct" PropertyFlags.method_ "reflect_construct")
     ignore (defineBuiltinFunctionProperty1 jit reflectObj "getPrototypeOf" PropertyFlags.method_ "js_object_get_prototype_static")

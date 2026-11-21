@@ -8125,20 +8125,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             toOffset objAddr
         @>
 
-        // proxy_create: allocate a Proxy object with PROXY shape
-        // Slots: [0]=null(proto), [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap, [6]=deleteTrap
+        // Private inline Proxy layout; ordinary object fields must not be read
+        // from it. Eight traced words cover the delete trap at +32.
+        // Slots: [0]=null, [1]=target, [2]=handler, [3..6]=legacy traps.
         let proxyShapeId = int32 (Js.Object.Shape.registry.ProxyShape.Id)
 
-        // Bootstrap currently exposes Proxy as a target-returning placeholder.
-        // Keep that compatibility behavior in JIT-owned code instead of a managed
-        // callback or source-compiled constructor.
-        define "js_proxy_constructor_placeholder" <@ fun (target: Val) (_handler: Val) ->
-            target
-        @>
-
-        define "proxy_create" <@ fun (target: Val) (handler: Val) (getTrap: Val) (setTrap: Val) (hasTrap: Val) ->
+        define "proxy_create" <@ fun (target: Val) (handler: Val) ->
             let objAddr0 = allocPtr()
-            let objEnd0 = objAddr0 + 32L
+            let objEnd0 = objAddr0 + 40L
             let allocEnd0 = load64i(contextBase() + allocEndOffset)
             let objAddr =
                 if objEnd0 > allocEnd0 then
@@ -8146,64 +8140,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     allocPtr()
                 else
                     objAddr0
-            let objEnd = objAddr + 32L
-            // Header: heapTag=2 (Object), magic=0x42, slotCount=6
-            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (6L <<< 16))) |> ignore
-            store32i (objAddr + 4L) proxyShapeId |> ignore  // proxy shape (PROXY flag)
-            // Zero-initialize all slots
-            let mutable zi = 8L
-            while zi < 32L do
-                store64i (objAddr + zi) 0L |> ignore
-                zi <- zi + 8L
-            // Fill proxy slots
-            store32i (objAddr + 8L) 2 |> ignore     // slot 0: __proto__ = null
-            store32i (objAddr + 12L) (int32 target) |> ignore // slot 1: target
-            store32i (objAddr + 16L) (int32 handler) |> ignore // slot 2: handler
-            store32i (objAddr + 20L) (int32 getTrap) |> ignore // slot 3: handler.get trap
-            store32i (objAddr + 24L) (int32 setTrap) |> ignore // slot 4: handler.set trap
-            store32i (objAddr + 28L) (int32 hasTrap) |> ignore // slot 5: handler.has trap
-            // slot 6 (deleteTrap) set separately via proxy_set_delete_trap
+            let objEnd = objAddr + 40L
+            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (8L <<< 16))) |> ignore
+            store32i (objAddr + 4L) proxyShapeId |> ignore
+            store32i (objAddr + 8L) 2 |> ignore
+            store32i (objAddr + 12L) (int32 target) |> ignore
+            store32i (objAddr + 16L) (int32 handler) |> ignore
+            store32i (objAddr + 20L) 3 |> ignore
+            store32i (objAddr + 24L) 3 |> ignore
+            store32i (objAddr + 28L) 3 |> ignore
+            store32i (objAddr + 32L) 3 |> ignore
+            store32i (objAddr + 36L) 0 |> ignore
             allocPtrSet objEnd |> ignore
             toOffset objAddr
         @>
 
-        let proxyCtxTargetOff = Js.Runtime.Context.ContextOffsets.AccessorGetterFn
-        let proxyCtxHandlerOff = Js.Runtime.Context.ContextOffsets.AccessorThisObj
-        let proxyCtxGetOff = Js.Runtime.Context.ContextOffsets.AccessorSetterValue
-        let proxyCtxSetOff = Js.Runtime.Context.ContextOffsets.ProxyPropKey
-        let proxyCtxHasOff = Js.Runtime.Context.ContextOffsets.ProxyReceiver
-        define "proxy_create_from_context" <@ fun () ->
-            let ctxP = contextBase()
-            let target = load32i(ctxP + proxyCtxTargetOff)
-            let handler = load32i(ctxP + proxyCtxHandlerOff)
-            let getTrap = load32i(ctxP + proxyCtxGetOff)
-            let setTrap = load32i(ctxP + proxyCtxSetOff)
-            let hasTrap = load32i(ctxP + proxyCtxHasOff)
-            let objAddr0 = allocPtr()
-            let objEnd0 = objAddr0 + 32L
-            let allocEnd0 = load64i(ctxP + allocEndOffset)
-            let objAddr =
-                if objEnd0 > allocEnd0 then
-                    allocPtrSet objEnd0 |> ignore
-                    allocPtr()
-                else
-                    objAddr0
-            let objEnd = objAddr + 32L
-            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (6L <<< 16))) |> ignore
-            store32i (objAddr + 4L) proxyShapeId |> ignore
-            let mutable zi = 8L
-            while zi < 32L do
-                store64i (objAddr + zi) 0L |> ignore
-                zi <- zi + 8L
-            store32i (objAddr + 8L) 2 |> ignore
-            store32i (objAddr + 12L) (int32 target) |> ignore
-            store32i (objAddr + 16L) (int32 handler) |> ignore
-            store32i (objAddr + 20L) (int32 getTrap) |> ignore
-            store32i (objAddr + 24L) (int32 setTrap) |> ignore
-            store32i (objAddr + 28L) (int32 hasTrap) |> ignore
-            allocPtrSet objEnd |> ignore
-            toOffset objAddr
-        @>
 
         // proxy_check_in: check if obj is a Proxy and set up hasTrap for invoke_accessor_getter
         // Returns 0x7 (accessor sentinel) if Proxy with hasTrap, else 3 (undefined)
@@ -8463,8 +8414,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "proxy_get_target" <@ fun (obj: Val) ->
             let tag = int32 obj &&& 7
             if tag = 0 && int32 obj <> 0 then
-                let absObj = toAbsolute obj
-                let heapTag = load8i absObj
+                let mutable absObj = toAbsolute obj
+                let mutable heapTag = load8i absObj
+                while heapTag = 7 do
+                    absObj <- toAbsolute (load32i(absObj + 4L))
+                    heapTag <- load8i absObj
                 if heapTag = 2 then
                     let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId4 then
@@ -8479,8 +8433,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "proxy_get_handler" <@ fun (obj: Val) ->
             let tag = int32 obj &&& 7
             if tag = 0 && int32 obj <> 0 then
-                let absObj = toAbsolute obj
-                let heapTag = load8i absObj
+                let mutable absObj = toAbsolute obj
+                let mutable heapTag = load8i absObj
+                while heapTag = 7 do
+                    absObj <- toAbsolute (load32i(absObj + 4L))
+                    heapTag <- load8i absObj
                 if heapTag = 2 then
                     let shapeId = load32int (absObj + 4L)
                     if shapeId = proxyShapeId5 then
@@ -9820,6 +9777,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 obj
         @>
 
+        let proxyShapeIdForObjectOps = int32 Js.Object.Shape.registry.ProxyShape.Id
         defineBuiltins <@
             let resolveOrdinaryObject (obj: Val) =
                 let tag = int32 obj &&& 7
@@ -9830,6 +9788,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let fwd = load32i(absObj + 4L)
                         absObj <- toAbsolute fwd
                         hdrTag <- int64 (load32int absObj) &&& 0xFFL
+                    // A Proxy's +4 is its special shape and its remaining slots are
+                    // target/handler payload, not ordinary property storage.
+                    while hdrTag = 2L && int32 (load32i(absObj + 4L)) = proxyShapeIdForObjectOps do
+                        let target = load32i(absObj + 12L)
+                        if int32 target = 0 || (int32 target &&& 7) <> 0 then
+                            hdrTag <- -1L
+                        else
+                            absObj <- toAbsolute target
+                            hdrTag <- int64 (load32int absObj) &&& 0xFFL
+                            while hdrTag = 7L do
+                                absObj <- toAbsolute (load32i(absObj + 4L))
+                                hdrTag <- int64 (load32int absObj) &&& 0xFFL
                     if hdrTag = 3L then
                         let companionRaw = load32i(absObj + 8L)
                         if (int32 companionRaw &&& 7) = 0 && int32 companionRaw <> 0 then

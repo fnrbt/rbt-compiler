@@ -3624,6 +3624,12 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneNonOrdinaryHeapPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)          // RCX = shape ID (also kills tag=7 case)
+    // Proxy objects use a private inline layout, not the ordinary object's
+    // props/dyn-map slots. Always resolve them through the semantic runtime
+    // helper; neither shape hits nor trap results may enter this IC.
+    buf.Emit(X64.cmpImm32 Reg.RCX (int Js.Object.Shape.registry.ProxyShape.Id))
+    buf.Emit(X64.jeRel32 0)
+    let jeProxySemanticReadPatch = buf.Position - 4
 
     // --- Polymorphic own-data IC search. Entry0 may also hold the conservative
     // inherited-property cache; entries 1-3 are own-data only.
@@ -3941,6 +3947,18 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     let namedSlowDoneJump = buf.Position
     buf.Emit(X64.jmpRel32 0)
+    let proxySlowPos = buf.Position
+    patchRel32 buf jeProxySemanticReadPatch proxySlowPos
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 8 2 "baseline_named_get"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let proxySlowDoneJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
 
     // Function receivers are common in Closure/Kevlar startup. Keep special
     // function fields on the exact helper path; other named reads use ic_slow_get
@@ -4071,6 +4089,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
     patchRel32 buf (functionSlowDoneJump + 1) afterSlowLookupPos
+    patchRel32 buf (proxySlowDoneJump + 1) afterSlowLookupPos
 
     // ic_slow_get returns 0x7 (Reserved2 tag) when it found an accessor; the
     // getter function + thisObj have been stashed in context state.  Invoke
@@ -4178,9 +4197,19 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     // functions/arrays/regexps have different layouts and must use slow path.
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    // Method calls keep the original receiver on the value stack, while
+    // guards inspect the current object if a collection forwarded it.
+    let methodFwdLoopPos = buf.Position
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
     buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
     buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RDX 7)
+    buf.Emit(X64.jneRel32 0)
+    let jneMethodNotForwardedPatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R8 4)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(X64.jmpRel32 (methodFwdLoopPos - (buf.Position + 5)))
+    patchRel32 buf jneMethodNotForwardedPatch buf.Position
     buf.Emit(X64.cmpImm32 Reg.RAX prototypeSymbol)
     buf.Emit(X64.jeRel32 0)
     let jePrototypeSkipCompanionICPatch = buf.Position - 4
@@ -4196,6 +4225,9 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneNonOrdinaryHeapPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+    buf.Emit(X64.cmpImm32 Reg.RCX (int Js.Object.Shape.registry.ProxyShape.Id))
+    buf.Emit(X64.jeRel32 0)
+    let jeProxySemanticMethodReadPatch = buf.Position - 4
 
     // --- Polymorphic own-data IC search. Entry0 may also be the conservative
     // inherited-property cache; entries 1-3 are own-data only.
@@ -4500,6 +4532,18 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     let namedSlowDoneJump = buf.Position
     buf.Emit(X64.jmpRel32 0)
+    let proxySlowPos = buf.Position
+    patchRel32 buf jeProxySemanticMethodReadPatch proxySlowPos
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 2 "baseline_named_get"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let proxySlowDoneJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
 
     // Function receivers are common in Closure/Kevlar startup. Keep special
     // function fields on the exact helper path; other named reads use ic_slow_get
@@ -4624,6 +4668,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
     patchRel32 buf (functionSlowDoneJump + 1) afterSlowLookupPos
+    patchRel32 buf (proxySlowDoneJump + 1) afterSlowLookupPos
 
     // Accessor sentinel handling.
     buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
@@ -5646,6 +5691,28 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(andImm32 Reg.RCX 0xFF)
     buf.Emit(X64.cmpImm32 Reg.RCX 1)
     jumpGenericGetIfNotEqual ()
+    // A Proxy cannot use the computed own-data cache. Route it through the
+    // value-key semantic helper, which resolves the current handler per read.
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(andImm32 Reg.R8 7)
+    buf.Emit(X64.testRegReg Reg.R8 Reg.R8)
+    jumpGenericGetIfNotEqual ()
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    let computedReceiverFwdPos = buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(andImm32 Reg.RCX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RCX 7)
+    buf.Emit(X64.jneRel32 0)
+    let jneComputedReceiverLivePatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R8 4)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(X64.jmpRel32 (computedReceiverFwdPos - (buf.Position + 5)))
+    patchRel32 buf jneComputedReceiverLivePatch buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R8 4)
+    buf.Emit(X64.cmpImm32 Reg.R8 (int Js.Object.Shape.registry.ProxyShape.Id))
+    buf.Emit(X64.jeRel32 0)
+    genericGetPatches.Add(buf.Position - 4)
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 16 3 "computed_string_dynmap_get_ic"
@@ -5657,7 +5724,8 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     let genericGetPos = buf.Position
     for p in genericGetPatches do patchRel32 buf p genericGetPos
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    // obj_get_by_val can collect (a character string, a number-to-string key): root the frame.
+    // The value-key runtime wrapper performs ToPropertyKey, and dispatches
+    // Proxy receivers without caching the returned trap value.
     emitRootedRawBuiltinCall buf 16 2 "obj_get_by_val"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitInvokeAccessorGetterIfNeeded buf 16
@@ -6836,8 +6904,22 @@ let private emitTypeofCodeFromRdi (buf: CodeBuffer) =
     buf.Emit(X64.jneRel32 0)
     let heapNotSymbolPatch = buf.Position - 4
     emitTypeofCodeReturn buf donePatches typeofSymbolCode
-
     patchRel32 buf heapNotSymbolPatch buf.Position
+    // A Proxy has object storage but is callable when its target is callable.
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    buf.Emit(X64.jneRel32 0)
+    let heapNotObjectPatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RDX 4)
+    buf.Emit(X64.cmpImm32 Reg.RCX (int Js.Object.Shape.registry.ProxyShape.Id))
+    buf.Emit(X64.jneRel32 0)
+    let notProxyPatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX 12)
+    buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+    buf.Emit(X64.jmpRel32 0)
+    patchRel32 buf (buf.Position - 4) heapLoopPos
+    patchRel32 buf notProxyPatch buf.Position
+    patchRel32 buf heapNotObjectPatch buf.Position
+
     buf.Emit(X64.movImm32 Reg.RAX (uint32 typeofObjectCode))
 
     let donePos = buf.Position

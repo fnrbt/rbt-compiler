@@ -5656,6 +5656,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // Closure layout: [tag:1=3][flags:1][reserved:2][funcId:4][capturedVars...]
     // funcId is a Smi at offset 4. Code addr is in FuncTable[idx].
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
+    let resolveCalleePos = buf.Position
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)          // RSI = fn heap offset
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)           // RSI = absolute closure address
     buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 (int ContextOffsets.OldGenEnd - ContextSize)) // R11 = end of the heap (old space lies above the nursery)
@@ -5681,6 +5682,20 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
     let notForwardedPos = buf.Position
     buf.PatchInt32(jneNotForwardedPos + 2, notForwardedPos - (jneNotForwardedPos + 6))
+    // Proxy callability is inherited from its target. Resolve the target before
+    // interpreting closure metadata; the Proxy's slots are not a closure.
+    buf.Emit([| 0x80uy; 0x3Euy; 0x02uy |])         // cmp byte ptr [rsi], 2
+    buf.Emit(X64.jneRel32 0)
+    let notObjectPos = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RSI 4)
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Object.Shape.registry.ProxyShape.Id))
+    buf.Emit(X64.jneRel32 0)
+    let notProxyPos = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RBX Reg.RSI 12)
+    buf.Emit(X64.jmpRel32 0)
+    patchRel32At buf (buf.Position - 4) resolveCalleePos
+    patchRel32At buf notProxyPos buf.Position
+    patchRel32At buf notObjectPos buf.Position
     // Accessor trampolines already follow forwarding chains and then trust the
     // funcId slot. Keep fn_apply consistent: non-callables are rejected by the
     // funcId/code-pointer checks below.
@@ -7193,7 +7208,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createICPopulateOwnDynMapKeyBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createICTrySetOwnDynMapKeyBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjSetByValBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createReflectHasBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectSetBuiltin()) 3 |> ignore
     compileSingleBuiltin jit (createReflectSetPrototypeOfBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectIsExtensibleBuiltin()) 1 |> ignore
@@ -7284,8 +7298,6 @@ let initializeIC (jit: JitCompiler) =
     let fnApplyAddr = compileFnApply jit
     compileFnApplyProtected jit fnApplyAddr |> ignore
     Js.IR.LowCodeGen.setFnApply fnApplyAddr
-    compileSingleBuiltin jit (createJsConstructApplyBuiltin fnApplyAddr) 3 |> ignore
-    compileSingleBuiltin jit (createReflectConstructBuiltin()) 3 |> ignore
     let methodArrPushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
     let arrayFromBuiltins = createJsArrayFromBuiltins fnApplyAddr methodArrPushAddr
     compileBatchBuiltins jit [
@@ -7294,19 +7306,32 @@ let initializeIC (jit: JitCompiler) =
     ]
     let invokeAccessorGetterAddr = compileInvokeAccessorGetter jit
     let invokeAccessorSetterAddr = compileInvokeAccessorSetter jit
+    compileBatchBuiltins jit [
+        for b in createProxyPropertyDefaultBuiltins fnApplyAddr invokeAccessorGetterAddr Js.Runtime.BuiltinRegistry.getAddress do
+            yield (b, List.length b.Parameters)
+    ]
+    compileBatchBuiltins jit [
+        for b in createProxyOwnKeysBuiltins fnApplyAddr invokeAccessorGetterAddr Js.Runtime.BuiltinRegistry.getAddress do
+            yield (b, List.length b.Parameters)
+    ]
+    compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 1 |> ignore
+    let proxyGetTargetAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_get_target"
+    let proxyGetHandlerAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_get_handler"
+    compileBatchBuiltins jit [
+        for b in createBaselineNamedAccessBuiltins objGetByNameAddr objSetPropAddr proxyGetTargetAddr proxyGetHandlerAddr (Js.Runtime.BuiltinRegistry.getAddress "js_same_value") fnApplyAddr invokeAccessorGetterAddr invokeAccessorSetterAddr do
+            yield (b, List.length b.Parameters)
+    ]
     // The value-reading enumeration builtins run getters, so they are compiled once the
     // accessor trampoline exists. They read their keys through obj_keys_enum.
-    compileSingleBuiltin jit (createJsObjectOwnValueByKeyBuiltin ctxAddr invokeAccessorGetterAddr) 2 |> ignore
+    compileSingleBuiltin jit (createJsObjectOwnValueByKeyBuiltin ctxAddr invokeAccessorGetterAddr (Js.Runtime.BuiltinRegistry.getAddress "js_get_by_val")) 2 |> ignore
     compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr invokeAccessorGetterAddr objSetPropAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsObjectAssignBuiltin ctxAddr objSetPropAddr invokeAccessorGetterAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr invokeAccessorGetterAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr invokeAccessorGetterAddr) 1 |> ignore
-    let proxyPrepareGetCallAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_prepare_get_call"
-    let proxyPrepareSetCallAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_prepare_set_call"
-    compileBatchBuiltins jit [
-        for b in createBaselineNamedAccessBuiltins objGetByNameAddr objSetPropAddr proxyPrepareGetCallAddr proxyPrepareSetCallAddr fnApplyAddr invokeAccessorGetterAddr invokeAccessorSetterAddr do
-            yield (b, List.length b.Parameters)
-    ]
+    compileSingleBuiltin jit (createProxyConstructorCallBuiltin fnApplyAddr) 2 |> ignore
+    compileSingleBuiltin jit (createProxyConstructorBuiltin (Js.Runtime.BuiltinRegistry.getAddress "proxy_create") fnApplyAddr) 2 |> ignore
+    compileSingleBuiltin jit (createJsConstructApplyBuiltin fnApplyAddr (Js.Runtime.BuiltinRegistry.getAddress "baseline_named_get") (Js.Runtime.BuiltinRegistry.getAddress "hidden_slot_get")) 3 |> ignore
+    compileSingleBuiltin jit (createReflectConstructBuiltin()) 3 |> ignore
     initEventLoopBoundary jit
     // Compile to_primitive_string (walks prototype chain, returns toString closure or 0)
     let toPrimStrAddr = compileSingleBuiltin jit (createToPrimitiveStringBuiltin ctxAddr) 1
@@ -7322,6 +7347,7 @@ let initializeIC (jit: JitCompiler) =
         for b in createCoercionBuiltins fnApplyAddr Js.Runtime.BuiltinRegistry.getAddress do
             yield (b, List.length b.Parameters)
     ]
+    compileSingleBuiltin jit (createReflectHasBuiltin()) 2 |> ignore
     // String(x) is ToString(x): compiled after the group so it reaches the coercing to_string.
     let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"
     compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr fnApplyAddr) 2 |> ignore

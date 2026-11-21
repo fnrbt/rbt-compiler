@@ -370,6 +370,8 @@ module HiddenSlot =
     /// Realm-owned classic-script lexical bindings. Lives on globalThis's
     /// traced hidden storage, never in its observable property namespace.
     let globalLexicalEnvironment = 207L
+    /// Private constructor implementation; not an observable function property.
+    let constructImplementation = 208L
     let animationTimeline = 12L
     let keyframeEffectKeyframes = 13L
     let keyframeEffectTiming = 14L
