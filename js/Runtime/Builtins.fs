@@ -247,7 +247,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 185
+let private builtinPerfSlotCount = 184
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -469,15 +469,6 @@ do
         match System.Int64.TryParse raw with
         | true, n when n > 0L -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcVerifyFlagSlot * 8), n)
         | _ -> failwithf "Invalid JS_GC_VERIFY value: %s (expected a collection count >= 1)" raw
-
-// JS_GC_VERIFY_ROOTS=1 (slot 184): the collector checks every stack-map root - a register stated a
-// JS value - that is a reference into the nursery or old space for an object start (reason 10).
-// Its own knob, not part of JS_GC_VERIFY: master already holds tag-0 values that start no object
-// in stack-map slots (0x3E98 in the first conformance case at a 16 KB interval).
-let gcVerifyRootsSlot = 184
-do
-    if System.Environment.GetEnvironmentVariable "JS_GC_VERIFY_ROOTS" = "1" then
-        Marshal.WriteInt64(builtinPerfBuf + nativeint (gcVerifyRootsSlot * 8), 1L)
 
 // A full collection: slot 176 asks for one (the collector clears it), slot 177 counts them.
 let gcForceFullSlot = 176
@@ -2647,7 +2638,6 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcPoisonAddr = builtinPerfAddr gcPoisonFlagSlot
     let gcExhaustedObjectAddr = builtinPerfAddr gcExhaustedObjectSlot
     let gcVerifyAddr = builtinPerfAddr gcVerifyFlagSlot
-    let gcVerifyRootsAddr = builtinPerfAddr gcVerifyRootsSlot
     let gcVerifySlotAddr = builtinPerfAddr gcVerifySlotSlot
     let gcVerifyValueAddr = builtinPerfAddr gcVerifyValueSlot
     let gcNoCollectAddr = builtinPerfAddr gcNoCollectDepthSlot
@@ -2870,18 +2860,31 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
                 if newVal <> oldVal then store32i slotAddr (int32 newVal) |> ignore
 
-            // JS_GC_VERIFY_ROOTS: a slot of a stack map holds a register stated a JS value, so a value
+            // JS_GC_VERIFY: a slot of a stack map holds a register stated a JS value, so a value
             // that is a reference (tag 0) into the nursery or old space must start an object (reason
             // 10: an integer or an address in a register stated a JS value). The nursery the previous
             // collection evacuated is left out: a root into it is stale (reason 9 checks it when the
             // evacuated nursery is not poisoned).
+            // An object this collection has already copied (reached from a root visited
+            // earlier: a context slot, the native root table, a deeper root frame holding the
+            // same reference) starts with the forwarding marker (tag 7, slot count 0, the new
+            // offset in the next word), which gcIsValidForwardableHeader does not accept: the
+            // root is an object start when the copy is.
+            let rec gcRootStartsObject (heapBase: int64) (value: int64) =
+                let header = int64 (load32int (value + heapBase))
+                if header = forwardMarker then
+                    let copy = (int64 (load32int (value + heapBase + 4L))) &&& 0xFFFFFFFFL
+                    copy <> 0L && (copy &&& 7L) = 0L
+                    && gcIsValidForwardableHeader (int64 (load32int (copy + heapBase)))
+                else gcIsValidForwardableHeader header
+
             let rec gcVerifyStackMapRoot (heapBase: int64) (calleeRbp: int64) (slotAddr: int64) =
                 let value = load64i slotAddr
                 let staleLo = load64i (ctxAddr + youngFromBaseOffset)
-                if load64i gcVerifyRootsAddr <> 0L && value > 0L && (value &&& 7L) = 0L
+                if load64i gcVerifyAddr <> 0L && value > 0L && (value &&& 7L) = 0L
                    && value + heapBase < load64i (ctxAddr + oldGenEndOffset)
                    && not (value + heapBase >= staleLo && value + heapBase < staleLo + load64i (ctxAddr + youngSizeOffset))
-                   && not (gcIsValidForwardableHeader (int64 (load32int (value + heapBase)))) then
+                   && not (gcRootStartsObject heapBase value) then
                     // Where the function of the stack map was: the return address of the frame of
                     // the root frame visited before (a callee's), when there is one.
                     store64i gcExhaustedObjectAddr (if calleeRbp = 0L then 0L else load64i (calleeRbp + 8L)) |> ignore

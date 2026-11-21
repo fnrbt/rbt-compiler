@@ -6832,6 +6832,34 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                         (Js.Runtime.Context.readCtx64 (int ContextOffsets.YoungFromBase) - int64 heap.HeapBase)
                 if reason = 10L then
                     eprintfn "  the stack map's function was at 0x%X (the return address of the callee frame visited before it)" obj
+                    // The root frame that holds the slot: its frame pointer, the frame's return
+                    // address and the words pushed below the root frame (the safepoint's call).
+                    let slot, _ = Js.Runtime.Builtins.gcVerifyFailure ()
+                    let rd (a: int64) = System.Runtime.InteropServices.Marshal.ReadInt64(nativeint a)
+                    let mutable rf = Js.Runtime.Context.readCtx64 (int ContextOffsets.GcRootSpillBase)
+                    let mutable depth = 0
+                    while rf <> 0L && depth < 64 do
+                        if rd (rf + 8L) = -1L then
+                            let fp = rd (rf + 16L)
+                            let baseOff = rd (rf + 24L)
+                            let count = rd (rf + 32L)
+                            let hi = fp + baseOff
+                            if slot <= hi && slot > hi - count * 8L then
+                                eprintfn "  root frame #%d at 0x%X: frame pointer 0x%X, base offset %d, %d slots, slot index %d (frame offset %d), frame return address 0x%X"
+                                    depth rf fp baseOff count ((hi - slot) / 8L) (slot - fp) (rd (fp + 8L))
+                                eprintfn "  words below the root frame: %s"
+                                    (String.concat " " [ for i in 1L .. 8L -> sprintf "0x%X" (rd (rf - i * 8L)) ])
+                        else
+                            eprintfn "  root frame #%d at 0x%X: kind %d" depth rf (rd (rf + 8L))
+                        rf <- rd rf
+                        depth <- depth + 1
+                    let _, value = Js.Runtime.Builtins.gcVerifyFailure ()
+                    let at = value + int64 heap.HeapBase
+                    eprintfn "  the value's first words: %08X %08X %08X %08X"
+                        (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint at))
+                        (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint (at + 4L)))
+                        (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint (at + 8L)))
+                        (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint (at + 12L)))
                 if reason = 9L || reason = 10L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     eprintfn "  root at 0x%X holds 0x%X (root frame chain head 0x%X)" slot value
