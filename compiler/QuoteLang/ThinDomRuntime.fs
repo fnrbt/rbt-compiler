@@ -5205,7 +5205,8 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
             let operation = JsHeap.get vmOperations (JsHeap.nameLiteral "imageState")
             if JsHeap.kind operation <> JsHeap.ValueKind.function_ then
                 JsHeap.throwValue (JsHeap.stringLiteral "Missing shared DOM operation: imageState") |> ignore
-            JsHeap.intValue (JsHeap.call1 operation vmOperations thisArg)
+            // The host sends a packed integer above the Smi range as an exact JS number.
+            Float.toInt (JsHeap.float64Bits (JsHeap.call1 operation vmOperations thisArg))
         else
             let direct = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.domNodeId
             if JsHeap.kind direct = JsHeap.ValueKind.number && JsHeap.intValue direct > 0L then
