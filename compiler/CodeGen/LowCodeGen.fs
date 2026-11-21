@@ -1262,46 +1262,67 @@ let private consumeCallSafepointStackMap (ctx: AllocCtx) (kind: string) =
 //   - a throw abandons the frames between the thrower and the handler together
 //     with the GC root frames they had pushed, and the context's root-frame chain
 //     still pointed at them: the next collection walked dead stack.
-// The saved registers are now a root frame of their own. Layout, from the try's
-// entry (higher addresses first):
-//     [saved allocatable registers, 7 words]            <- `base` = address of the first
+// The saved registers are a root frame of their own. A second bitmap frame,
+// when needed, covers live stack homes that the handler will read. Layout,
+// from the try's entry (higher addresses first):
+//     [saved allocatable registers, 7 words]            <- saved frame's base
 //     [pad, 1 word]
-//     [root frame, 7 words: prev, -1, base, 0, 7, 1, bitmap of the registers that
-//      held a root]                                      <- linked into GcRootSpillBase
+//     [saved-register root frame, 7 words]
+//     [optional stack-home root frame, variable size]
+//     [alignment pad, when needed]
+//     [saved-register frame RSP, 1 word]                 <- bookmark
 //     [catch frame, CatchFrame.size]
-// The collector updates the saved copies in place (bitmap frame, slot i at
-// base - 8*i); leaving the try - normally or through the handler - puts the chain
-// back to the frame's `prev`, i.e. to what it was at the try's entry.
+// The collector updates the saved copies and stack homes in place. Leaving
+// the try restores RSP from the bookmark, unlinks the saved-register frame
+// (which also drops the stack-home frame), and restores the seven registers.
 // ---------------------------------------------------------------------------
 
 let private catchRootFrameBytes = 56
 let private catchSavedRegsBytes = allocatableRegs.Length * 8
-/// Bit i: allocatableRegs.[i] holds a root at this point.
-let private catchSavedRegsRootBitmap (ctx: AllocCtx) : uint64 =
+/// Bit i: allocatableRegs.[i] holds a root live at the try's entry. VRegLoc
+/// also contains values from earlier bindings; those registers may now hold
+/// non-roots, so their kinds cannot determine the saved-register bitmap.
+let private catchSavedRegsRootBitmap (ctx: AllocCtx) (liveAtEntry: Set<VReg>) : uint64 =
     let mutable bits = 0UL
-    for kv in ctx.VRegLoc do
-        match kv.Value with
-        | InReg reg ->
-            if isRootReg kv.Key then
+    for vr in liveAtEntry do
+        if isRootReg vr then
+            match ctx.VRegLoc.TryGetValue vr with
+            | true, InReg reg ->
                 match List.tryFindIndex (fun r -> r = reg) allocatableRegs with
                 | Some i -> bits <- bits ||| (1UL <<< i)
                 | None -> ()
-        | Stack _ -> ()
+            | _ -> ()
     if shouldTraceGcRoots () then
         eprintfn "[gc-root-trace] func=%s kind=try-saved-regs bitmap=0x%X regs=%s"
             currentCompileFuncName bits
-            (ctx.VRegLoc
-             |> Seq.choose (fun kv ->
-                match kv.Value with
-                | InReg reg ->
-                    Some (sprintf "%O:%A:root=%b" kv.Key reg (isRootReg kv.Key))
-                | Stack _ -> None)
+            (liveAtEntry
+             |> Seq.choose (fun vr ->
+                match ctx.VRegLoc.TryGetValue vr with
+                | true, InReg reg ->
+                    Some (sprintf "%O:%A:root=%b" vr reg (isRootReg vr))
+                | _ -> None)
              |> String.concat " ")
     bits
 
-/// Save the allocatable registers and link the root frame that covers them.
-let private pushCatchSavedRegs (ctx: AllocCtx) : S list =
-    let bitmap = catchSavedRegsRootBitmap ctx
+/// Save the allocatable registers and link root frames for the saved copies
+/// and for stack homes needed by the handler. The bitmap of stack homes must
+/// come from the values live at try entry, not all historical VRegLoc entries.
+let private pushCatchSavedRegs (ctx: AllocCtx) (liveAtEntry: Set<VReg>) : S list =
+    let bitmap = catchSavedRegsRootBitmap ctx liveAtEntry
+    let stackRoots =
+        liveAtEntry
+        |> Seq.filter (fun vr ->
+            isRootReg vr &&
+            match ctx.VRegLoc.TryGetValue vr with
+            | true, Stack _ -> true
+            | _ -> false)
+        |> Seq.toArray
+    let stackMap = buildGcStackMap ctx stackRoots
+    let stackMap = { stackMap with ArgsArea = false }
+    let stackFrameBytes = gcBitmapOnlyFrameBytes stackMap
+    // The original saved-register frame plus catch frame is 16-byte aligned.
+    // Keep the bookmark and optional bitmap frame from changing that alignment.
+    let needsPad = (stackFrameBytes + 8) % 16 <> 0
     [ for reg in allocatableRegs do yield Instr(X64.push reg)
       yield Instr(X64.subImmBest Reg.RSP 8)
       // base = address of the first saved register
@@ -1315,12 +1336,19 @@ let private pushCatchSavedRegs (ctx: AllocCtx) : S list =
       yield pushImm64Best -1L
       yield loadContextField Reg.RDX Context.GcRootSpillBase
       yield Instr(X64.push Reg.RDX)
-      yield storeContextField Context.GcRootSpillBase Reg.RSP ]
+      yield storeContextField Context.GcRootSpillBase Reg.RSP
+      // Only the scratch register RDX is used by pushGcBitmapRootFrame;
+      // RAX keeps the saved-register frame's address until the bookmark.
+      yield Instr(X64.movRegReg Reg.RAX Reg.RSP)
+      if stackFrameBytes <> 0 then yield pushGcBitmapRootFrame stackMap
+      if needsPad then yield pushImm64Best 0L
+      yield Instr(X64.push Reg.RAX) ]
 
-/// RSP is at the try's root frame: restore the root-frame chain and drop the frame
-/// and the pad. RSP ends at the saved registers.
+/// RSP is at the bookmark: restore the saved-register frame, then restore the
+/// root-frame chain and drop that frame and its pad. RSP ends at saved registers.
 let private unlinkCatchRootFrame : S list =
-    [ Instr(movRegMem Reg.RDX Reg.RSP)
+    [ Instr(movRegMem Reg.RSP Reg.RSP)
+      Instr(movRegMem Reg.RDX Reg.RSP)
       storeContextField Context.GcRootSpillBase Reg.RDX
       Instr(X64.xorRegReg Reg.RDX Reg.RDX)
       storeContextField Context.GcRootSpillCount Reg.RDX
@@ -1863,7 +1891,9 @@ let rec private freeVRegsWithLabelsCached
                 atomUses value
             | PushCatchFrame(ctxAddr, _, body, afterBody) ->
                 Set.unionMany [atomUses ctxAddr; freeVRegsWithLabelsCached cache labelLiveIns body; freeVRegsWithLabelsCached cache labelLiveIns afterBody]
-            | PushCatch(_, b)
+            | PushCatch(handler, b) ->
+                Set.union (freeVRegsWithLabelsCached cache labelLiveIns b)
+                    (Map.tryFind handler labelLiveIns |> Option.defaultValue Set.empty)
             | PopCatch(b) ->
                 freeVRegsWithLabelsCached cache labelLiveIns b
             | ThrowWithUnwind(ctxAddr, value) ->
@@ -1941,7 +1971,9 @@ let rec private freeVRegsCached (ctx: AllocCtx) (expr: Expr) : Set<VReg> =
                 atomUses value
             | PushCatchFrame(ctxAddr, _, body, afterBody) ->
                 Set.unionMany [atomUses ctxAddr; freeVRegsCached ctx body; freeVRegsCached ctx afterBody]
-            | PushCatch(_, b)
+            | PushCatch(handler, b) ->
+                Set.union (freeVRegsCached ctx b)
+                    (Map.tryFind handler ctx.LabelLiveIns |> Option.defaultValue Set.empty)
             | PopCatch(b) ->
                 freeVRegsCached ctx b
             | ThrowWithUnwind(ctxAddr, value) ->
@@ -3108,10 +3140,16 @@ let private computeSafepointRoots
             | PushCatchFrame(ctxAddr, _, _, _) ->
                 let (afterFree, afterSafepoints) = popResult ()
                 let (bodyFree, bodySafepoints) = popResult ()
+                // Handler-only stack values live in the catch's own root frame,
+                // not in each body safepoint (where a register may be clobbered).
                 results.Push(
                     Set.unionMany [atomUses ctxAddr; bodyFree; afterFree],
                     mergeLists bodySafepoints afterSafepoints)
-            | PushCatch(_, _)
+            | PushCatch(handler, _) ->
+                let (bodyFree, bodySafepoints) = popResult ()
+                let handlerLive =
+                    Map.tryFind handler labelLiveIns |> Option.defaultValue Set.empty
+                results.Push(Set.union bodyFree handlerLive, bodySafepoints)
             | PopCatch(_) ->
                 let child = popResult ()
                 results.Push child
@@ -7831,7 +7869,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             let exnChainOffset = Context.ExceptionHandlerChain
-            let saveInstrs = pushCatchSavedRegs ctx
+            let liveAtEntry = Set.union (freeVRegsCached ctx body) (freeVRegsCached ctx afterBody)
+            let saveInstrs = pushCatchSavedRegs ctx liveAtEntry
             let restoreInstrs = allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
             // Ensure normal exits from the try body always pop the catch frame before leaving scope.
             let bodyLocalLabels = collectLabelsInExpr body
@@ -7873,7 +7912,10 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             // ThrowWithUnwind only restores RSP/RBP; all other regs are trashed.
             // The handler stub pops these to restore register state from before the try
             // (as updated by any collection inside it: "try / catch and the collector").
-            let saveInstrs = pushCatchSavedRegs ctx
+            let liveAtEntry =
+                Set.union (freeVRegsCached ctx body)
+                    (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue Set.empty)
+            let saveInstrs = pushCatchSavedRegs ctx liveAtEntry
             let restoreInstrs = allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
             acc.Add(LabelBlock [
                 ("pc_push", seqList (
@@ -10025,7 +10067,8 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let popBlock = jitNewBlock cfg
                     let handlerBlock = jitLabel cfg handlerLabel
                     let afterBlock = jitNewBlock cfg
-                    for s in pushCatchSavedRegs ctx do jitFlattenS cfg curBlock s |> ignore
+                    let liveAtEntry = Set.union (freeVRegsCached ctx body) (freeVRegsCached ctx afterBody)
+                    for s in pushCatchSavedRegs ctx liveAtEntry do jitFlattenS cfg curBlock s |> ignore
                     jitEmit cfg curBlock (CRaw (X64.subImmBest Reg.RSP CatchFrame.size))
                     jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
                     jitEmit cfg curBlock (CRaw (movMemReg Reg.RSP Reg.RDX))
@@ -10058,7 +10101,10 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let exnChainOffset = Context.ExceptionHandlerChain
                     let bodyBlock = jitNewBlock cfg
                     let stubBlock = jitNewBlock cfg
-                    for s in pushCatchSavedRegs ctx do jitFlattenS cfg curBlock s |> ignore
+                    let liveAtEntry =
+                        Set.union (freeVRegsCached ctx body)
+                            (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue Set.empty)
+                    for s in pushCatchSavedRegs ctx liveAtEntry do jitFlattenS cfg curBlock s |> ignore
                     jitEmit cfg curBlock (CRaw (X64.subImmBest Reg.RSP CatchFrame.size))
                     jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
                     jitEmit cfg curBlock (CRaw (movMemReg Reg.RSP Reg.RDX))
