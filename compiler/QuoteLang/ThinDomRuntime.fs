@@ -2138,25 +2138,29 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.classListOwner cl |> ignore
             cl
 
-    // Each CSSStyleDeclaration is a separate object; its proxy target strongly
-    // roots the owner node, rather than encoding an id in a hidden slot.
+    // A method read from a style Proxy receives the wrapper as `this`; private
+    // style data is on its ordinary target, never in the Proxy's handler slot.
+    let styleTarget (value: JsHeap.Value) =
+        let target = JsHeap.proxyTarget value
+        if isObjectLike target then target else value
     let styleNode (value: JsHeap.Value) =
-        if (vmMode = JsHeap.bool true) then JsHeap.hiddenGet value JsHeap.HiddenSlot.domOwnerNode
-        else value
+        let target = styleTarget value
+        if (vmMode = JsHeap.bool true) then JsHeap.hiddenGet target JsHeap.HiddenSlot.domOwnerNode
+        else target
     let thinStyleSetProperty (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) then
-            if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.styleComputed = JsHeap.bool true then
+            if JsHeap.hiddenGet (styleTarget thisArg) JsHeap.HiddenSlot.styleComputed = JsHeap.bool true then
                 JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Cannot modify computed style")) |> ignore
             else vmCall3 (JsHeap.nameLiteral "styleSet") (styleNode thisArg) (JsHeap.toString name) (JsHeap.toString value) |> ignore
-        else DomRing.push4 Layout.OP_SET_STYLE (idOf thisArg) (textChainId name) (textChainId value) |> ignore
+        else DomRing.push4 Layout.OP_SET_STYLE (idOf (styleNode thisArg)) (textChainId name) (textChainId value) |> ignore
         JsHeap.undefined ()
 
     let thinStyleGetPropertyValue (thisArg: JsHeap.Value) (name: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) then
-            if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.styleComputed = JsHeap.bool true then
+            if JsHeap.hiddenGet (styleTarget thisArg) JsHeap.HiddenSlot.styleComputed = JsHeap.bool true then
                 vmCall2 (JsHeap.nameLiteral "getComputedStyle") (styleNode thisArg) (JsHeap.toString name)
             else vmCall2 (JsHeap.nameLiteral "styleGet") (styleNode thisArg) (JsHeap.toString name)
-        else textFromChain (DomRing.styleGet (idOf thisArg) (textChainId name))
+        else textFromChain (DomRing.styleGet (idOf (styleNode thisArg)) (textChainId name))
 
     let thinStyleRemoveProperty (thisArg: JsHeap.Value) (name: JsHeap.Value) =
         let old = thinStyleGetPropertyValue thisArg name
@@ -2200,15 +2204,11 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                 |> JsObjectDef.value
             if (vmMode = JsHeap.bool true) then JsHeap.hiddenSet target JsHeap.HiddenSlot.domOwnerNode thisArg |> ignore
             else JsHeap.hiddenSet target JsHeap.HiddenSlot.domNodeId (JsHeap.int (idOf thisArg)) |> ignore
-            let proxy =
-                JsHeap.proxyCreate
-                    target
-                    (JsHeap.newObject ())
-                    (JsHeap.functionValue thinStyleGet (JsHeap.nameLiteral "ThinStyle.[[Get]]"))
-                    (JsHeap.functionValue thinStyleSet (JsHeap.nameLiteral "ThinStyle.[[Set]]"))
-                    (JsHeap.functionValue thinStyleHas (JsHeap.nameLiteral "ThinStyle.[[Has]]"))
-            if (vmMode = JsHeap.bool true) then JsHeap.hiddenSet proxy JsHeap.HiddenSlot.domOwnerNode thisArg |> ignore
-            else JsHeap.hiddenSet proxy JsHeap.HiddenSlot.domNodeId (JsHeap.int (idOf thisArg)) |> ignore
+            let handler = JsHeap.newObjectWithPrototype (JsHeap.null_ ())
+            JsHeap.set handler (JsHeap.nameLiteral "get") (JsHeap.functionValue thinStyleGet (JsHeap.nameLiteral "ThinStyle.[[Get]]")) |> ignore
+            JsHeap.set handler (JsHeap.nameLiteral "set") (JsHeap.functionValue thinStyleSet (JsHeap.nameLiteral "ThinStyle.[[Set]]")) |> ignore
+            JsHeap.set handler (JsHeap.nameLiteral "has") (JsHeap.functionValue thinStyleHas (JsHeap.nameLiteral "ThinStyle.[[Has]]")) |> ignore
+            let proxy = JsHeap.proxyCreate target handler
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.styleOwner proxy |> ignore
             proxy
 
@@ -2285,13 +2285,11 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             let target = JsHeap.newObject ()
             if (vmMode = JsHeap.bool true) then JsHeap.hiddenSet target JsHeap.HiddenSlot.domOwnerNode thisArg |> ignore
             else JsHeap.hiddenSet target JsHeap.HiddenSlot.domNodeId (JsHeap.int (idOf thisArg)) |> ignore
-            let proxy =
-                JsHeap.proxyCreate
-                    target
-                    (JsHeap.newObject ())
-                    (JsHeap.functionValue thinDatasetGet (JsHeap.nameLiteral "DOMStringMap.[[Get]]"))
-                    (JsHeap.functionValue thinDatasetSet (JsHeap.nameLiteral "DOMStringMap.[[Set]]"))
-                    (JsHeap.functionValue thinDatasetHas (JsHeap.nameLiteral "DOMStringMap.[[HasProperty]]"))
+            let handler = JsHeap.newObjectWithPrototype (JsHeap.null_ ())
+            JsHeap.set handler (JsHeap.nameLiteral "get") (JsHeap.functionValue thinDatasetGet (JsHeap.nameLiteral "DOMStringMap.[[Get]]")) |> ignore
+            JsHeap.set handler (JsHeap.nameLiteral "set") (JsHeap.functionValue thinDatasetSet (JsHeap.nameLiteral "DOMStringMap.[[Set]]")) |> ignore
+            JsHeap.set handler (JsHeap.nameLiteral "has") (JsHeap.functionValue thinDatasetHas (JsHeap.nameLiteral "DOMStringMap.[[HasProperty]]")) |> ignore
+            let proxy = JsHeap.proxyCreate target handler
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.datasetOwner proxy |> ignore
             proxy
 
@@ -3870,8 +3868,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsClass.defineClass<ThinIntersectionObserverEntryBrand, _> (JsHeap.nameLiteral "IntersectionObserverEntry") intersectionObserverEntryCtor objectPrototype
 
     let computedStyleGetPropertyValue (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-        let owner = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.styleOwner
-        if (vmMode = JsHeap.bool true) then vmCall2 (JsHeap.nameLiteral "getComputedStyle") (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.domOwnerNode) (JsHeap.toString name)
+        let owner = JsHeap.hiddenGet (styleTarget thisArg) JsHeap.HiddenSlot.styleOwner
+        if (vmMode = JsHeap.bool true) then vmCall2 (JsHeap.nameLiteral "getComputedStyle") (styleNode thisArg) (JsHeap.toString name)
         else
             let handle = if isObjectLike owner then handleOf owner else HostDom.nodeHandle 0L
             textFromChain (HostDom.getComputedStylePropertyChain handle (textChain name))
@@ -3890,13 +3888,11 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsHeap.hiddenSet style JsHeap.HiddenSlot.styleComputed (JsHeap.bool true) |> ignore
         if (vmMode = JsHeap.bool true) then
             JsHeap.hiddenSet style JsHeap.HiddenSlot.domOwnerNode element |> ignore
-            let proxy =
-                JsHeap.proxyCreate style (JsHeap.newObject())
-                    (JsHeap.functionValue thinStyleGet (JsHeap.nameLiteral "ComputedStyle.[[Get]]"))
-                    (JsHeap.functionValue thinStyleSet (JsHeap.nameLiteral "ComputedStyle.[[Set]]"))
-                    (JsHeap.functionValue thinStyleHas (JsHeap.nameLiteral "ComputedStyle.[[Has]]"))
-            JsHeap.hiddenSet proxy JsHeap.HiddenSlot.domOwnerNode element |> ignore
-            proxy
+            let handler = JsHeap.newObjectWithPrototype (JsHeap.null_ ())
+            JsHeap.set handler (JsHeap.nameLiteral "get") (JsHeap.functionValue thinStyleGet (JsHeap.nameLiteral "ComputedStyle.[[Get]]")) |> ignore
+            JsHeap.set handler (JsHeap.nameLiteral "set") (JsHeap.functionValue thinStyleSet (JsHeap.nameLiteral "ComputedStyle.[[Set]]")) |> ignore
+            JsHeap.set handler (JsHeap.nameLiteral "has") (JsHeap.functionValue thinStyleHas (JsHeap.nameLiteral "ComputedStyle.[[Has]]")) |> ignore
+            JsHeap.proxyCreate style handler
         else style
 
     let noop0 (_thisArg: JsHeap.Value) =

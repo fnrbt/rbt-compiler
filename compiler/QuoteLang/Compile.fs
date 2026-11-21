@@ -2673,13 +2673,10 @@ and private compileExprNode (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (prototypeImp, _, env') = compileExpr env prototypeExpr
         (jsBuiltin "obj_create" [prototypeImp], TInt64, env')
 
-    | Call(None, mi, [targetExpr; handlerExpr; getTrapExpr; setTrapExpr; hasTrapExpr]) when isModuleCall "JsHeap" mi && mi.Name = "proxyCreate" ->
+    | Call(None, mi, [targetExpr; handlerExpr]) when isModuleCall "JsHeap" mi && mi.Name = "proxyCreate" ->
         let (targetImp, _, env') = compileExpr env targetExpr
         let (handlerImp, _, env'') = compileExpr env' handlerExpr
-        let (getTrapImp, _, env''') = compileExpr env'' getTrapExpr
-        let (setTrapImp, _, env'''') = compileExpr env''' setTrapExpr
-        let (hasTrapImp, _, env''''') = compileExpr env'''' hasTrapExpr
-        (jsBuiltin "proxy_create" [targetImp; handlerImp; getTrapImp; setTrapImp; hasTrapImp], TInt64, env''''')
+        (jsBuiltin "proxy_create" [targetImp; handlerImp], TInt64, env'')
 
     | Call(None, mi, [objExpr]) when isModuleCall "JsHeap" mi && mi.Name = "proxyTarget" ->
         let (objImp, _, env') = compileExpr env objExpr
