@@ -2322,169 +2322,104 @@ let private registerNativeUndefinedBuiltin (jit: JitCompiler) (name: string) (ar
     Js.Runtime.BuiltinRegistry.registerByAddress name funcAddr arity
     funcAddr
 
-/// Register a JS-callable builtin whose managed callback returns an untagged
-/// int64. The generated stub tags that primitive as an Smi before returning to JS.
-let private registerManagedPrimitiveSmiResultBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
-    domNullaryDelegates <- callback :: domNullaryDelegates
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
-    let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(andImm32 Reg.RSP -16)
-    emitManagedCallbackTarget buf name callbackPtr
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.shlImm Reg.RAX 3)
-    buf.Emit(X64.orImm32 Reg.RAX 1)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.ret ())
-    registerPrimitiveGeneratedBuiltin jit name 0 (buf.ToArray()) |> ignore
+/// How the generated stub decodes one JS argument before calling managed code.
+[<RequireQualifiedAccess>]
+type HostArg =
+    /// A Smi, untagged (sar 3): the callback sees the plain integer.
+    | Smi
+    /// A heap reference: the callback sees the absolute native address (heap base +
+    /// the 32-bit offset), or 0 when the argument is not a reference (tag bits set)
+    /// or is the null offset.
+    | Ref
+    /// The bits as they are.
+    | Raw
 
-/// Register a JS-callable builtin that accepts one Smi, decodes it in generated
-/// code, and passes the untagged primitive integer to managed. Managed's return
-/// value is ignored and JS receives undefined.
-let private registerManagedPrimitiveSmiArgUnitBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-    domUnaryDelegates <- callback :: domUnaryDelegates
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
-    let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-    buf.Emit(X64.sarImm Reg.RDI 3)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(andImm32 Reg.RSP -16)
-    emitManagedCallbackTarget buf name callbackPtr
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.ret ())
-    registerPrimitiveGeneratedBuiltin jit name 1 (buf.ToArray()) |> ignore
+/// How the generated stub encodes the callback's int64 result for JS.
+[<RequireQualifiedAccess>]
+type HostResult =
+    /// Tagged as a Smi (shl 3; or 1).
+    | Smi
+    /// Ignored; JS receives undefined.
+    | Unit
+    /// Returned as it is.
+    | Raw
 
-/// Register a JS-callable builtin that accepts one Smi and returns one Smi,
-/// with both tag operations handled in generated code.
-let private registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-    domUnaryDelegates <- callback :: domUnaryDelegates
+let mutable private hostBuiltinDelegates: Delegate list = []
+
+/// The one generator of host builtin stubs: each argument is decoded by its kind, the
+/// managed callback (plain int64 parameters) is called, and its result is encoded by
+/// the result kind. Callbacks never see a tag.
+let private registerManagedHostBuiltinAddr
+    (jit: JitCompiler) (name: string) (args: HostArg list) (result: HostResult) (callback: Delegate)
+    : int64 =
+    hostBuiltinDelegates <- callback :: hostBuiltinDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-    buf.Emit(X64.sarImm Reg.RDI 3)
+    let heapBaseDisp = int ContextOffsets.HeapBase - ContextSize
+    let argRegs = [| Reg.RDI; Reg.RSI; Reg.RDX |]
+    args |> List.iteri (fun i kind ->
+        let dst = argRegs.[i]
+        buf.Emit(movRegMemDisp8 dst Reg.RBX (sbyte (16 + 8 * i)))
+        match kind with
+        | HostArg.Raw -> ()
+        | HostArg.Smi -> buf.Emit(X64.sarImm dst 3)
+        | HostArg.Ref ->
+            // dst = (tag = 0 && offset <> 0) ? heapBase + offset : 0, without branches.
+            buf.Emit(X64.xorRegReg Reg.R8 Reg.R8)
+            buf.Emit(movRegMemDisp32 Reg.R9 Reg.R14 heapBaseDisp)
+            buf.Emit(X64.movRegReg Reg.RAX dst)
+            buf.Emit(andImm32 Reg.RAX 7)
+            buf.Emit(X64.truncate32 dst)
+            buf.Emit(X64.cmovne dst Reg.R8)
+            buf.Emit(X64.addRegReg Reg.R9 dst)
+            buf.Emit(X64.testRegReg dst dst)
+            buf.Emit(X64.cmovne dst Reg.R9))
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
     emitManagedCallbackTarget buf name callbackPtr
     buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.shlImm Reg.RAX 3)
-    buf.Emit(X64.orImm32 Reg.RAX 1)
+    if result = HostResult.Smi then
+        buf.Emit(X64.shlImm Reg.RAX 3)
+        buf.Emit(X64.orImm32 Reg.RAX 1)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    if result = HostResult.Unit then
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    registerPrimitiveGeneratedBuiltin jit name 1 (buf.ToArray()) |> ignore
+    registerPrimitiveGeneratedBuiltin jit name args.Length (buf.ToArray())
+
+let registerManagedHostBuiltin
+    (jit: JitCompiler) (name: string) (args: HostArg list) (result: HostResult) (callback: Delegate)
+    : unit =
+    registerManagedHostBuiltinAddr jit name args result callback |> ignore
 
 /// Decode a primitive chain id before managed compilation and return the raw
 /// executable address. Neither side of this callback transports a JS value.
 let private registerManagedPrimitiveChainToCodeBuiltin (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-    domUnaryDelegates <- callback :: domUnaryDelegates
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
-    let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-    buf.Emit(X64.sarImm Reg.RDI 3)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(andImm32 Reg.RSP -16)
-    emitManagedCallbackTarget buf name callbackPtr
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.ret ())
-    registerPrimitiveGeneratedBuiltin jit name 1 (buf.ToArray())
-
-/// Register a JS-callable builtin that accepts two Smis and returns one Smi,
-/// with all tag operations handled in generated code.
-let private registerManagedPrimitiveSmiArgSmiResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
-    domBinaryDelegates <- callback :: domBinaryDelegates
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
-    let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-    buf.Emit(X64.sarImm Reg.RDI 3)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 24y)
-    buf.Emit(X64.sarImm Reg.RSI 3)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(andImm32 Reg.RSP -16)
-    emitManagedCallbackTarget buf name callbackPtr
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.shlImm Reg.RAX 3)
-    buf.Emit(X64.orImm32 Reg.RAX 1)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.ret ())
-    registerPrimitiveGeneratedBuiltin jit name 2 (buf.ToArray()) |> ignore
-
-/// Register a JS-callable builtin that accepts three Smis and returns one Smi,
-/// with all tag operations handled in generated code.
-let private registerManagedPrimitiveSmiArgSmiResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
-    domTernaryDelegates <- callback :: domTernaryDelegates
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
-    let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-    buf.Emit(X64.sarImm Reg.RDI 3)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 24y)
-    buf.Emit(X64.sarImm Reg.RSI 3)
-    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 32y)
-    buf.Emit(X64.sarImm Reg.RDX 3)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(andImm32 Reg.RSP -16)
-    emitManagedCallbackTarget buf name callbackPtr
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.shlImm Reg.RAX 3)
-    buf.Emit(X64.orImm32 Reg.RAX 1)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.ret ())
-    registerPrimitiveGeneratedBuiltin jit name 3 (buf.ToArray()) |> ignore
+    registerManagedHostBuiltinAddr jit name [ HostArg.Smi ] HostResult.Raw callback
 
 /// Register an explicit primitive-int32 boundary. The JIT call ABI still carries
 /// these values as JS immediates, but the generated adapter owns the tag
 /// conversion; managed callbacks only see primitive integer payloads.
 let registerManagedPrimitiveI32ResultBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
-    registerManagedPrimitiveSmiResultBuiltin0 jit name callback
+    registerManagedHostBuiltin jit name [] HostResult.Smi callback
 
 let registerManagedPrimitiveI32ArgUnitBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-    registerManagedPrimitiveSmiArgUnitBuiltin1 jit name callback
+    registerManagedHostBuiltin jit name [ HostArg.Smi ] HostResult.Unit callback
 
 let registerManagedPrimitiveI32ArgI32ResultBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-    registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit name callback
+    registerManagedHostBuiltin jit name [ HostArg.Smi ] HostResult.Smi callback
 
 let registerManagedPrimitiveI32ArgI32ResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
-    registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit name callback
+    registerManagedHostBuiltin jit name [ HostArg.Smi; HostArg.Smi ] HostResult.Smi callback
 
 let registerManagedPrimitiveI32ArgI32ResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
-    registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit name callback
+    registerManagedHostBuiltin jit name [ HostArg.Smi; HostArg.Smi; HostArg.Smi ] HostResult.Smi callback
 
 let registerDefaultSharedBufferPrimitiveBuiltins (jit: JitCompiler) =
     registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
