@@ -32,30 +32,32 @@ let facts : (string * PackBuiltinFacts) list =
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_html_decode" ]
       // Char.ToUpperInvariant / ToLowerInvariant above U+007F: a code point in, a code point out.
       group { fsharp with Result = ResultIsNonRoot } [ "fsharp_char_to_upper_dotnet"; "fsharp_char_to_lower_dotnet" ]
-      // The builtins named in the generic tables before the pack mechanism, with what those said.
-      group fsharp [
+      // A new array, a string, a boxed number (an integral one may be a Smi): a JS value.
+      group { fsharp with Result = ResultIsRoot } [
           "fsharp_array_alloc"
           "fsharp_array_alloc_raw"
           "fsharp_array_alloc_root"
           "fsharp_array_new"
-          "fsharp_array_wb"
           "fsharp_byte_array_alloc"
           "fsharp_byte_array_new"
           "fsharp_char_to_string"
           "fsharp_float_box_raw"
           "fsharp_int64_to_string"
+          "fsharp_resize_array_new" ]
+      // The builtins named in the generic tables before the pack mechanism, with what those said.
+      group fsharp [
+          "fsharp_array_wb"
           "fsharp_list_cons"
           "fsharp_ref_field_wb"
-          "fsharp_resize_array_new"
-          "fsharp_tuple_new"
+          "fsharp_tuple_new" ]
+      // The Unicode character database: a code point in, a property value (an integer) out ...
+      group { fsharp with Result = ResultIsNonRoot } [
           "fsharp_ucd_bidi_class"
           "fsharp_ucd_bidi_mirroring_glyph"
           "fsharp_ucd_bidi_paired_bracket"
           "fsharp_ucd_bidi_paired_bracket_type"
           "fsharp_ucd_canonical_combining_class"
           "fsharp_ucd_canonical_compose"
-          "fsharp_ucd_canonical_decomposition"
-          "fsharp_ucd_compatibility_decomposition"
           "fsharp_ucd_east_asian_width"
           "fsharp_ucd_general_category"
           "fsharp_ucd_grapheme_cluster_break"
@@ -97,7 +99,12 @@ let facts : (string * PackBuiltinFacts) list =
           "fsharp_ucd_simple_uppercase"
           "fsharp_ucd_vertical_orientation"
           "fsharp_ucd_word_break" ]
-      group { fsharp with RootArgs = RootArgsAt [0] } [
+      // ... or, for a decomposition, an array of code points.
+      group { fsharp with Result = ResultIsRoot } [
+          "fsharp_ucd_canonical_decomposition"
+          "fsharp_ucd_compatibility_decomposition" ]
+      // A string, or the element popped off a JS array: a JS value.
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsRoot } [
           "fsharp_array_backed_pop"
           "fsharp_float_to_string"
           "fsharp_string_builder_to_string"
@@ -107,7 +114,9 @@ let facts : (string * PackBuiltinFacts) list =
           "fsharp_string_trim"
           "fsharp_string_trim_end"
           "fsharp_string_trim_start" ]
-      group { fsharp with RootArgs = RootArgsAt [0]; LowIrCse = true } [
+      // An element of an array whose elements the collector scans (a raw-element array is read
+      // with the _raw getters), or of a JS array: a JS value.
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsRoot; LowIrCse = true } [
           "fsharp_array_get_index"
           "fsharp_resize_array_get_index" ]
       group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true } [
@@ -145,11 +154,17 @@ let facts : (string * PackBuiltinFacts) list =
           "fsharp_char_is_letter_ascii"
           "fsharp_char_is_letter_or_digit_ascii"
           "fsharp_char_is_whitespace_ascii" ]
-      group { fsharp with RootArgs = RootArgsAt [0]; LinearCse = true; LowIrCse = true } [
+      // The checked getters read a slot the collector scans and interpret what they load as a
+      // tagged value (they follow a forwarded reference): a JS value. A list's tail is a cons
+      // cell or the empty list's 0.
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsRoot; LinearCse = true; LowIrCse = true } [
           "fsharp_compact_field_get"
           "fsharp_list_head"
           "fsharp_list_tail"
-          "fsharp_private_immutable_field_get"
+          "fsharp_private_immutable_field_get" ]
+      // The unchecked getters load a slot as it is: what it holds - a reference, a raw integer, a
+      // half of a double - is for the reader to state.
+      group { fsharp with RootArgs = RootArgsAt [0]; LinearCse = true; LowIrCse = true } [
           "fsharp_private_immutable_field_get_raw"
           "fsharp_private_immutable_field_get_unchecked" ]
       group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LinearCse = true; LowIrCse = true } [
@@ -174,7 +189,8 @@ let facts : (string * PackBuiltinFacts) list =
           "fsharp_private_field_set_smi"
           "fsharp_resize_array_splice"
           "fsharp_ucd_copy_to_byte_array" ]
-      group { fsharp with RootArgs = RootArgsAt [1; 2] } [
+      // Float arithmetic on two tagged numbers: a tagged number.
+      group { fsharp with RootArgs = RootArgsAt [1; 2]; Result = ResultIsRoot } [
           "fsharp_float_arith" ]
       group { fsharp with RootArgs = RootArgsAt [1; 2]; Result = ResultIsNonRoot } [
           "fsharp_float_compare_raw" ]
@@ -210,7 +226,7 @@ let facts : (string * PackBuiltinFacts) list =
       group { fsharp with RootArgs = RootArgsAt [ 0; 1 ]; Result = ResultIsRoot } [ "fsharp_string_split_dotnet" ]
       // Double.Parse / TryParse: the string in, the double's bits (or the not-a-number mark) out.
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsNonRoot } [ "fsharp_float_parse_dotnet_raw" ]
-      group { fsharp with RootArgs = RootArgsAt [0; 1; 2] } [
+      group { fsharp with RootArgs = RootArgsAt [0; 1; 2]; Result = ResultIsRoot } [
           "fsharp_string_replace"
           "fsharp_string_split_parts"
           "fsharp_string_split_parts_remove_empty" ]

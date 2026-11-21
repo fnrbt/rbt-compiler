@@ -6752,6 +6752,7 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                             (Js.Runtime.Builtins.noCollectionScopeLabel ())
                     | 7L -> "heap verifier: the walk of old space reached a word that is no object header"
                     | 9L -> "heap verifier: a root points into the nursery evacuated by the previous collection"
+                    | 10L -> "heap verifier: a stack-map root holds a reference-shaped value (tag 0) that is no object start: an integer or an address in a register stated a JS value"
                     | 8L -> "heap verifier: an object being promoted holds a reference into the nursery evacuated by the previous collection"
                     | 6L -> "heap verifier: an old object holds a reference into the evacuated nursery"
                     | _ -> "unknown reason"
@@ -6764,7 +6765,37 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                     let at = Js.Runtime.Builtins.gcExhaustedObject ()
                     eprintfn "  allocation pointer 0x%X (heap offset 0x%X), nursery from 0x%X" at (at - int64 heap.HeapBase)
                         (Js.Runtime.Context.readCtx64 (int ContextOffsets.YoungFromBase) - int64 heap.HeapBase)
-                if reason = 9L then
+                if reason = 10L then
+                    eprintfn "  the stack map's function was at 0x%X (the return address of the callee frame visited before it)" obj
+                    // The root frame that holds the slot: its frame pointer, the frame's return
+                    // address and the words pushed below the root frame (the safepoint's call).
+                    let slot, _ = Js.Runtime.Builtins.gcVerifyFailure ()
+                    let rd (a: int64) = System.Runtime.InteropServices.Marshal.ReadInt64(nativeint a)
+                    let mutable rf = Js.Runtime.Context.readCtx64 (int ContextOffsets.GcRootSpillBase)
+                    let mutable depth = 0
+                    while rf <> 0L && depth < 64 do
+                        if rd (rf + 8L) = -1L then
+                            let fp = rd (rf + 16L)
+                            let baseOff = rd (rf + 24L)
+                            let count = rd (rf + 32L)
+                            let hi = fp + baseOff
+                            if slot <= hi && slot > hi - count * 8L then
+                                eprintfn "  root frame #%d at 0x%X: frame pointer 0x%X, base offset %d, %d slots, slot index %d (frame offset %d), frame return address 0x%X"
+                                    depth rf fp baseOff count ((hi - slot) / 8L) (slot - fp) (rd (fp + 8L))
+                                eprintfn "  words below the root frame: %s"
+                                    (String.concat " " [ for i in 1L .. 8L -> sprintf "0x%X" (rd (rf - i * 8L)) ])
+                        else
+                            eprintfn "  root frame #%d at 0x%X: kind %d" depth rf (rd (rf + 8L))
+                        rf <- rd rf
+                        depth <- depth + 1
+                    let _, value = Js.Runtime.Builtins.gcVerifyFailure ()
+                    let at = value + int64 heap.HeapBase
+                    eprintfn "  the value's first words: %08X %08X %08X %08X"
+                        (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint at))
+                        (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint (at + 4L)))
+                        (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint (at + 8L)))
+                        (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint (at + 12L)))
+                if reason = 9L || reason = 10L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     eprintfn "  root at 0x%X holds 0x%X (root frame chain head 0x%X)" slot value
                         (Js.Runtime.Context.readCtx64 (int ContextOffsets.GcRootSpillBase))

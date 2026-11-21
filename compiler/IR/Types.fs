@@ -140,15 +140,12 @@ type ValueKind =
     | Float
 
 /// Where a register's kind comes from.
-///   Stated   its creator knows it (a front-end type, the node form, builtin metadata, a convention)
-///   Assumed  its creator could not tell; the form's convention gives it (a 32-bit load holds a
-///            tagged value, a sized operation an integer, a call of unknown result a tagged value)
+///   Stated   its creator states it (a front-end type, the node form, builtin metadata, a convention)
 ///   Pending  a join parameter whose kind is the join of what flows into it, computed where the
 ///            label is built (LowIR.resolvePendingKinds); none is left in a finished function
 [<RequireQualifiedAccess; Struct>]
 type KindSource =
     | Stated
-    | Assumed
     | Pending
 
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
@@ -178,23 +175,16 @@ module ValueKind =
         | _, ValueKind.RawAddr -> ValueKind.RawAddr, false
         | _ -> ValueKind.Int, false
 
-/// The kind of the value a load reads, as the load's creator states it (a layout field's
-/// declared kind), carried by the load node down to the LowIR register it binds.
+/// The kind of the value a load reads, as the load's creator states it (a layout field's declared
+/// kind, the F# type of what a front-end reads), carried by the load node down to the LowIR
+/// register it binds. Every load states one: the width of a load says nothing about what it reads.
 [<Struct>]
-type LoadKind = LoadKind of ValueKind * KindSource
+type LoadKind = LoadKind of ValueKind
 
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
 module LoadKind =
-    /// A load whose creator states nothing: by the width's convention, a 32-bit load holds a
-    /// tagged value and a 64-bit one an integer (assumed); an 8- or 16-bit load holds an integer
-    /// (stated: no reference is that narrow).
-    let ofWidth (w: Width) =
-        match w with
-        | W8 | W16 -> LoadKind(ValueKind.Int, KindSource.Stated)
-        | W32 -> LoadKind(ValueKind.Value, KindSource.Assumed)
-        | W64 -> LoadKind(ValueKind.Int, KindSource.Assumed)
-    /// A load of a field whose layout declares its kind.
-    let stated (kind: ValueKind) = LoadKind(kind, KindSource.Stated)
+    /// A load of a value of this kind.
+    let stated (kind: ValueKind) = LoadKind kind
 
 /// Builtin = string (open set, just function calls)
 /// For runtime helpers that don't need compiler reasoning

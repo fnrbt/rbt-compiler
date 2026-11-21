@@ -131,12 +131,6 @@ let CardSummaryShift = 21
 [<Literal>]
 let RuntimeContextHeapSlotCount = 64L
 
-/// The generic heap slot QuoteLang functions store their reference-typed parameters
-/// into at entry (QuoteLang/Compile.fs, "Reference parameters of local functions").
-/// Nothing reads it; the store is what tells the backend the value is a reference.
-[<Literal>]
-let ReferenceParameterMarkSlot = 63L
-
 /// A traced embedder-owned value in the reserved context tail.
 /// Retained until the owning world is reset; existing field offsets stay unchanged.
 [<Literal>]
@@ -169,9 +163,9 @@ let setContextAddress (address: int64) = contextAddress <- address
 let loadKindAt (offset: int64) : LoadKind =
     let isRoot = lock rootSlotOffsets (fun () -> rootSlotOffsets.Contains offset)
     if isRoot then LoadKind.stated ValueKind.Value
-    else LoadKind.ofWidth W64
+    else LoadKind.stated ValueKind.Int
 
 /// The kind of a 64-bit load of absolute address `address`: a context field's, when it is one.
 let loadKindAtAddress (address: int64) : LoadKind =
-    if contextAddress = 0L then LoadKind.ofWidth W64
+    if contextAddress = 0L then LoadKind.stated ValueKind.Int
     else loadKindAt (address - contextAddress)

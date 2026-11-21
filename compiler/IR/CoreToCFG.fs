@@ -97,8 +97,8 @@ let rec private freeVarsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     | C.ERuntimeCall(f, args)
     | C.EJsCall(f, args)
     | C.EJsClosureCall(f, args)
-    | C.EInternalClosureCall(f, args)
-    | C.EPlainClosureCall(f, args) -> args |> List.fold (fun a e -> freeVarsExpr e a) (freeVarsExpr f acc)
+    | C.EInternalClosureCall(f, args, _)
+    | C.EPlainClosureCall(f, args, _) -> args |> List.fold (fun a e -> freeVarsExpr e a) (freeVarsExpr f acc)
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a e -> freeVarsExpr e a) acc
 
 /// Collect free variables in a Core.Stmt, returning (freeVars, definedVars)
@@ -210,7 +210,7 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
 let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     match e with
     | C.EFuncAddr name -> Set.add name acc
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
         args |> List.fold (fun a e -> collectFuncAddrsExpr e a) (collectFuncAddrsExpr f acc)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -355,8 +355,8 @@ let rec private renameExpr (m: Map<Ident, Ident>) (e: C.Expr) : C.Expr =
     | C.ERuntimeCall(f, args) -> C.ERuntimeCall(re f, List.map re args)
     | C.EJsCall(f, args) -> C.EJsCall(re f, List.map re args)
     | C.EJsClosureCall(f, args) -> C.EJsClosureCall(re f, List.map re args)
-    | C.EInternalClosureCall(f, args) -> C.EInternalClosureCall(re f, List.map re args)
-    | C.EPlainClosureCall(f, args) -> C.EPlainClosureCall(re f, List.map re args)
+    | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(re f, List.map re args, result)
+    | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(re f, List.map re args, result)
     | C.EBuiltin(name, args) -> C.EBuiltin(name, List.map re args)
     | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, List.map re args)
     | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, List.map re args)
@@ -420,7 +420,7 @@ let private prefixLocalVars (gen: FreshGen) (excludeVars: Set<Ident>) (body: C.T
 let rec private maxEnvGetExpr (e: C.Expr) : int =
     match e with
     | C.EEnvGet slot -> slot
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EPlainClosureCall(f, args) | C.EInternalClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EPlainClosureCall(f, args, _) | C.EInternalClosureCall(f, args, _) ->
         args |> List.fold (fun a x -> max a (maxEnvGetExpr x)) (maxEnvGetExpr f)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -464,7 +464,7 @@ let rec private maxMakeClosureCapsExpr (names: Set<Ident>) (e: C.Expr) : int =
     | C.EMakeClosure(name, caps) when Set.contains name names -> List.length caps
     | C.EMakeClosure(_, caps) ->
         caps |> List.fold (fun a c -> max a (maxMakeClosureCapsExpr names c)) 0
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
         args |> List.fold (fun a x -> max a (maxMakeClosureCapsExpr names x)) (maxMakeClosureCapsExpr names f)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -513,8 +513,8 @@ let private formatCoreExpr (e: C.Expr) : string =
     | C.EJsCall(C.EFuncAddr f, args) -> sprintf "EJsCall(EFuncAddr(%s),%d args)" (Ident.toLabel f) args.Length
     | C.EJsCall(_, args) -> sprintf "EJsCall(%d args)" args.Length
     | C.EJsClosureCall(_, args) -> sprintf "EJsClosureCall(%d args)" args.Length
-    | C.EInternalClosureCall(_, args) -> sprintf "EInternalClosureCall(%d args)" args.Length
-    | C.EPlainClosureCall(_, args) -> sprintf "EPlainClosureCall(%d args)" args.Length
+    | C.EInternalClosureCall(_, args, _) -> sprintf "EInternalClosureCall(%d args)" args.Length
+    | C.EPlainClosureCall(_, args, _) -> sprintf "EPlainClosureCall(%d args)" args.Length
     | C.EJsPropGet(_, p) -> sprintf "EJsPropGet(%s)" p
     | C.EICGet(_, _, _) -> "EICGet"
     | C.EBuiltin(name, args) -> sprintf "EBuiltin(%s,%d args)" name args.Length
@@ -572,7 +572,7 @@ let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Id
     match e with
     | C.EMakeClosure(name, caps) ->
         caps |> List.fold (fun a x -> collectClosureTargetsExpr x a) (Set.add name acc)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
         args |> List.fold (fun a x -> collectClosureTargetsExpr x a) (collectClosureTargetsExpr f acc)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -634,7 +634,7 @@ let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident
     | C.ERuntimeCall(C.EFuncAddr name, args)
     | C.EJsCall(C.EFuncAddr name, args) ->
         args |> List.fold (fun a x -> collectDirectCallsExpr x a) (Set.add name acc)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
         args |> List.fold (fun a x -> collectDirectCallsExpr x a) (collectDirectCallsExpr f acc)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -776,6 +776,16 @@ let private uniqueFuncLabel (ctx: ConvertCtx) (name: Ident) : Ident =
 // Core.Expr → CfgIR.Atom
 // ============================================================================
 
+/// The temporary for the result of `e` when the call states what it returns: a call of a function
+/// by name (a renaming of the name, which states what calls of it return), or a closure call whose
+/// node carries the called function's result kind (closure conversion puts it there).
+let private callResultTemp (ctx: ConvertCtx) (e: C.Expr) : Ident option =
+    match e with
+    | C.ECall(C.EFuncAddr f, _) | C.ERuntimeCall(C.EFuncAddr f, _) -> Some (renamedVar ctx.Gen f)
+    | C.EPlainClosureCall(_, _, ValueSome kind) | C.EInternalClosureCall(_, _, ValueSome kind) ->
+        Some (ctx.Builder.FreshVar "r" |> Ident.withKind kind)
+    | _ -> None
+
 let rec exprToAtom (ctx: ConvertCtx) (e: C.Expr) : Atom =
     let bb = ctx.Builder
     match e with
@@ -787,8 +797,8 @@ let rec exprToAtom (ctx: ConvertCtx) (e: C.Expr) : Atom =
     | C.EUndefined -> AUndefined
     | C.EVar v -> AVar v
     | _ ->
-        // Complex expression: evaluate to a temp
-        let r = bb.FreshVar("r")
+        // Complex expression: evaluate to a temp.
+        let r = defaultArg (callResultTemp ctx e) (bb.FreshVar("r"))
         emitExprAsStmt ctx r e
         AVar r
 
@@ -912,11 +922,11 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
         let c = exprToAtom ctx clo
         let argAtoms = args |> List.map (exprToAtom ctx)
         bb.Emit(SJsClosureCall(r, c, argAtoms))
-    | C.EInternalClosureCall(clo, args) ->
+    | C.EInternalClosureCall(clo, args, _) ->
         let c = exprToAtom ctx clo
         let argAtoms = args |> List.map (exprToAtom ctx)
         bb.Emit(SInternalClosureCall(r, c, argAtoms))
-    | C.EPlainClosureCall(clo, args) ->
+    | C.EPlainClosureCall(clo, args, _) ->
         let c = exprToAtom ctx clo
         let argAtoms = args |> List.map (exprToAtom ctx)
         bb.Emit(SInternalClosureCall(r, c, argAtoms))
@@ -957,12 +967,28 @@ let emitStmt (ctx: ConvertCtx) (s: C.Stmt) : unit =
     let bb = ctx.Builder
     match s with
     | C.SLet(name, expr) ->
-        emitExprAsStmt ctx name expr
+        match Ident.kind name, callResultTemp ctx expr with
+        | ValueNone, Some t ->
+            // A binder that states nothing, of a call of a known function: the call's result goes
+            // to a temporary stating what the function returns, which the binder then holds.
+            emitExprAsStmt ctx t expr
+            bb.Emit(SLet([name], EAtom(AVar t)))
+        | _ -> emitExprAsStmt ctx name expr
     | C.SSet(name, expr) ->
-        let v = exprToAtom ctx expr
+        let v =
+            match expr with
+            | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ -> exprToAtom ctx expr
+            | _ ->
+                // The value assigned to `name`, computed into a temporary: the call's own (above),
+                // else a renaming of `name` (it holds what `name` holds).
+                let t = defaultArg (callResultTemp ctx expr) (renamedVar ctx.Gen name)
+                emitExprAsStmt ctx t expr
+                AVar t
         bb.Emit(SSet(name, v))
     | C.SDo expr ->
-        let r = bb.FreshVar("_do")
+        // The result of an expression evaluated for its effects: nothing reads it (Int: a
+        // register no one reads is in no stack map whatever it holds).
+        let r = bb.FreshVar("_do") |> Ident.withKind ValueKind.Int
         emitExprAsStmt ctx r expr
     | C.SStore(w, ptr, value) ->
         let p = exprToAtom ctx ptr
@@ -1503,8 +1529,11 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     let info = {
                         EntryBlock = bb.NewBlock()
                         DispatchBlock = bb.NewBlock()
-                        RetAddrVar = bb.FreshVar(fName + "_ra")
-                        RetValVar = bb.FreshVar(fName + "_rv")
+                        // The call site's number, and what the function returns (its name states it).
+                        RetAddrVar = bb.FreshVar(fName + "_ra") |> Ident.withKind ValueKind.Int
+                        RetValVar =
+                            let rv = bb.FreshVar(fName + "_rv")
+                            Ident.renamed f.Name (Ident.name rv) (Ident.ns rv)
                         Params = freshParams
                         CallSites = ResizeArray()
                     }
@@ -1556,7 +1585,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                         | [(_, cont)] ->
                             bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
                         | (id, cont) :: rest ->
-                            let cmpVar = bb.FreshVar("_racmp")
+                            let cmpVar = bb.FreshVar("_racmp") |> Ident.withKind ValueKind.Int
                             bb.Emit(SLet([cmpVar], EOp(ICmp(W64, Eq), [AVar info.RetAddrVar; AInt id])))
                             let nextBlock = bb.NewBlock()
                             bb.FinishAndStartBlock(TIfRawBool(AVar cmpVar, cont, nextBlock), nextBlock)
@@ -1604,7 +1633,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 if payload.IsEmpty then AInt 0L
                 else exprToAtom ctx (List.head payload)
             // Store exception value to context field for handler to read
-            bb.Emit(SSemanticBuiltin(Ident.gen "_exn_store", HighLang.semanticBuiltinRef RuntimeSemantics "store_exn_value", [payloadVal]))
+            bb.Emit(SSemanticBuiltin(Ident.genStated "_exn_store" ValueKind.Int, HighLang.semanticBuiltinRef RuntimeSemantics "store_exn_value", [payloadVal]))
             // Pop catch frame before jumping to handler (lexical throw bypasses ThrowWithUnwind)
             bb.Emit(SPopCatch)
             bb.FinishAndStartBlock(TGoto tryInfo.HandlerBlock, bb.NewBlock())

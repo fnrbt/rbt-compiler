@@ -27,8 +27,13 @@ module HL = Js.IR.HighLang
 module QLang = Js.QuoteLang.Compile
 module FloatI = Js.QuoteLang.Float
 
+/// A call of the JS builtin `name` - each one the hand-built builtins below call returns a JS
+/// value -, bound to an identifier stating so.
+let mutable private jsBuiltinResults = 0
 let private jsBuiltin name args =
-    HL.javaScriptBuiltin name args
+    jsBuiltinResults <- jsBuiltinResults + 1
+    let result = Js.IR.Ident.genStated (sprintf "__%s_result_%d" name jsBuiltinResults) Js.IR.Types.ValueKind.Value
+    HL.Let([result], HL.javaScriptBuiltin name args, HL.Var result)
 
 /// Markers module
 module QMarkers = Js.QuoteLang.QuoteLang
@@ -121,7 +126,8 @@ let defineBuiltins (quotation: Expr) : Builtin list =
         let paramEnv : QLang.TypeEnv =
             { Types = parameters |> List.map (fun p -> Js.IR.Ident.name p, QLang.TInt64) |> Map.ofList
               VarIds = Map.empty
-              NameIds = paramIds |> Map.ofList }
+              NameIds = paramIds |> Map.ofList
+              Functions = Set.empty }
         let ctx: QLang.CompileCtx =
             { TypeEnv = paramEnv
               LocalFuncs = localFuncNames
@@ -1187,7 +1193,6 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             if pairIndex < cap * 2L then
                                 let buckets = Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
                                 let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> buckets) cap
-                                writeBarrier (ptr<JsArrayHeader> buckets) keyStr
                                 ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 keyStr
 
             let cacheOwnDynMap (shapeId: int64) (pairIndex: int64) (keyStr: int64) =
@@ -1889,7 +1894,6 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                                                                     if Str.get sk j <> Str.get s j then eq <- 0L
                                                                     j <- j + 1L
                                                         if eq = 1L then
-                                                            writeBarrier (ptr<JsArrayHeader> bucketsAbs) (int64 nameStr)
                                                             ((entries .@. bi) .*-> fun e -> e.Key) *<- int32 nameStr
                                                             pairIndex <- candidatePair
                                                 bi <- bi + 1L
@@ -2023,7 +2027,6 @@ let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                             else
                                                 let bucketsAbs = Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
                                                 let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
-                                                writeBarrier (ptr<JsArrayHeader> bucketsAbs) (int64 nameStr)
                                                 ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 nameStr
 
                                                 let payload = icData .*-> fun ic -> ic.Payload
@@ -2143,7 +2146,6 @@ let createICTrySetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                                     if flagsOk = 0L then
                                                         0L
                                                     else
-                                                        writeBarrier (ptr<JsArrayHeader> bucketsAbs) value
                                                         ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
                                                         1L
     @>
@@ -2296,7 +2298,6 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                 if not flagsOk then
                                                     0L
                                                 else
-                                                    writeBarrier (ptr<JsArrayHeader> bucketsAbs) liveKey
                                                     ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 liveKey
                                                     let icData = ptr<NamedICData> icDataAddr
                                                     let payload = icData .*-> fun ic -> ic.Payload
@@ -2453,7 +2454,6 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                             if flagsOk = 0L then
                                                                 0L
                                                             else
-                                                                writeBarrier (ptr<JsArrayHeader> bucketsAbs) value
                                                                 ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
                                                                 1L
     @>
@@ -2477,15 +2477,9 @@ let contextRootSlotNames : string list =
 do
     Js.IR.LowCodeGen.declareContextRootSlots
         (contextRootSlotNames |> List.map (fun name -> int64 (Marshal.OffsetOf<RuntimeContext>(name))))
-    // The generic heap slot in which QuoteLang local functions mark their reference
-    // parameters (RuntimeContextLayout.ReferenceParameterMarkSlot): a 64-bit store into
-    // it is a JS-value use. Only this one of the generic slots is declared: QuoteLang
-    // reads the others with 32-bit loads, and test-cps keeps "a 64-bit load of a
-    // generic slot is raw" as its control for that rule.
+    // The embedder's state and module roots (a 64-bit load of one states a JS value).
     Js.IR.LowCodeGen.declareContextRootSlots
-        [ Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
-          + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L
-          Js.IR.RuntimeContextLayout.EmbedderStateRoot
+        [ Js.IR.RuntimeContextLayout.EmbedderStateRoot
           Js.IR.RuntimeContextLayout.EmbedderModuleRoot ]
 
 /// `mprotect(addr, len, prot)` issued from JIT code (hand-assembled in
@@ -2866,6 +2860,38 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
                 if newVal <> oldVal then store32i slotAddr (int32 newVal) |> ignore
 
+            // JS_GC_VERIFY: a slot of a stack map holds a register stated a JS value, so a value
+            // that is a reference (tag 0) into the nursery or old space must start an object (reason
+            // 10: an integer or an address in a register stated a JS value). The nursery the previous
+            // collection evacuated is left out: a root into it is stale (reason 9 checks it when the
+            // evacuated nursery is not poisoned).
+            // An object this collection has already copied (reached from a root visited
+            // earlier: a context slot, the native root table, a deeper root frame holding the
+            // same reference) starts with the forwarding marker (tag 7, slot count 0, the new
+            // offset in the next word), which gcIsValidForwardableHeader does not accept: the
+            // root is an object start when the copy is.
+            let rec gcRootStartsObject (heapBase: int64) (value: int64) =
+                let header = int64 (load32int (value + heapBase))
+                if header = forwardMarker then
+                    let copy = (int64 (load32int (value + heapBase + 4L))) &&& 0xFFFFFFFFL
+                    copy <> 0L && (copy &&& 7L) = 0L
+                    && gcIsValidForwardableHeader (int64 (load32int (copy + heapBase)))
+                else gcIsValidForwardableHeader header
+
+            let rec gcVerifyStackMapRoot (heapBase: int64) (calleeRbp: int64) (slotAddr: int64) =
+                let value = load64i slotAddr
+                let staleLo = load64i (ctxAddr + youngFromBaseOffset)
+                if load64i gcVerifyAddr <> 0L && value > 0L && (value &&& 7L) = 0L
+                   && value + heapBase < load64i (ctxAddr + oldGenEndOffset)
+                   && not (value + heapBase >= staleLo && value + heapBase < staleLo + load64i (ctxAddr + youngSizeOffset))
+                   && not (gcRootStartsObject heapBase value) then
+                    // Where the function of the stack map was: the return address of the frame of
+                    // the root frame visited before (a callee's), when there is one.
+                    store64i gcExhaustedObjectAddr (if calleeRbp = 0L then 0L else load64i (calleeRbp + 8L)) |> ignore
+                    store64i gcVerifySlotAddr slotAddr |> ignore
+                    store64i gcVerifyValueAddr value |> ignore
+                    gc_heap_exhausted 10L |> ignore
+
             let rec gcRewriteRoot64 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
                 let oldVal = load64i slotAddr
                 // JS_GC_VERIFY: a root that points into the nursery evacuated by the previous
@@ -3234,6 +3260,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 accessorSetterOverflowIdx <- accessorSetterOverflowIdx + 1L
 
             let mutable rootFrame = load64i (ctxAddr + gcRootSpillBaseOffset)
+            // The frame of the root frame visited before (a callee's): its return address lies in
+            // the function whose stack map comes next (the verifier reports it).
+            let mutable newerFrameRbp = 0L
             while rootFrame <> 0L do
                 let prevFrame = load64i rootFrame
                 let rootCount = load64i (rootFrame + 8L)
@@ -3250,10 +3279,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         while bit < 64L do
                             let slotIndex = wi * 64L + bit
                             if slotIndex < slotCount && (word &&& mask) <> 0L then
+                                gcVerifyStackMapRoot heapBase newerFrameRbp (frameRbp + baseOffset - slotIndex * 8L)
                                 gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + baseOffset - slotIndex * 8L)
                             mask <- mask <<< 1
                             bit <- bit + 1L
                         wi <- wi + 1L
+                    newerFrameRbp <- frameRbp
                 elif rootCount = -2L then
                     // Argument-area frame (LowCodeGen pushGcArgsAreaRootFrame, the
                     // builtin adapters): the JS frame at frameRbp re-reads what its
@@ -4050,7 +4081,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         else
                             let cOff = obj_create (Val 2)
                             let arrHdr = ptr<JsArrayHeader> rawAbsPtr
-                            writeBarrier arrHdr (int64 cOff)
                             (arrHdr .*-> fun h -> h.Companion) *<- int32 cOff
                             cOff
                     // Hash property name
@@ -4217,7 +4247,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                 liveAbsPtr <- fwd + QMarkers.heapBase()
                                 liveHeaderTag <- int64 (load32int liveAbsPtr) &&& 0xFFL
                             let liveFnHdr = ptr<JsFunctionHeader> liveAbsPtr
-                            writeBarrier liveFnHdr (int64 companionObj)
                             (liveFnHdr .*-> fun f -> f.Companion) *<- int32 companionObj
                             companionObj
                         else
@@ -5991,7 +6020,6 @@ let createObjSetNamedObjectPropProtoWriteBuiltin (ctxAddr: int64) : Builtin =
                     let propsRef = int64 (JsObject.propsRef objHdr)
                     if propsRef <> 0L && (propsRef &&& 7L) = 0L then
                         let protoSlot = JsObject.slotPtr objHdr 0L
-                        writeBarrier protoSlot (int64 value)
                         (protoSlot .*-> fun s -> s.Value) *<- int32 value
                     let cellIdx = int64 (load32int(curDescAddr + validityCellIdxFieldOffset))
                     if cellIdx > 0L then
@@ -6842,7 +6870,6 @@ let createObjSetNamedObjectPropEnsureCapacityBuiltin (ctxAddr: int64) : Builtin 
                     store32i(newPropsAbs + 4L + i * 4L) (int32 (load32i(propsAbs + 4L + i * 4L))) |> ignore
                     i <- i + 1L
                 let objHdr = JsObject.header absPtr
-                writeBarrier objHdr (heapRef newPropsAbs)
                 JsObject.propsRefPtr objHdr *<- int32 (heapRef newPropsAbs)
             liveObjOff
     @>
@@ -7044,10 +7071,8 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                                     j <- j + 1L
                         if eq = 1L then
                             if k <> int64 canonicalNameStr then
-                                writeBarrier (ptr<JsArrayHeader> bucketsAbs) (int64 canonicalNameStr)
                                 ((entries .@. idx) .*-> fun e -> e.Key) *<- int32 canonicalNameStr
                             let oldValue = int64 (((entries .@. idx) .*-> fun e -> e.Value) |> deref)
-                            writeBarrier (ptr<JsArrayHeader> bucketsAbs) (int64 value)
                             ((entries .@. idx) .*-> fun e -> e.Value) *<- int32 value
                             if oldValue = 7L && int32 value <> 7 then
                                 liveCount <- liveCount + 1L
@@ -7153,9 +7178,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                                     else
                                         kidx <- (kidx + 1L) &&& newMask
                             bi <- bi + 1L
-                        writeBarrier dictHdr (heapRef newBucketsAbs)
                         (dictHdr .*-> fun h -> h.Buckets) *<- int32 (heapRef newBucketsAbs)
-                        writeBarrier dictHdr newFlagsRef
                         (dictHdr .*-> fun h -> h.Reserved1) *<- int32 newFlagsRef
                         flagsRef <- newFlagsRef
                         (dictHdr .*-> fun h -> h.CapacitySmi) *<- int32 ((newCap <<< 3) ||| 1L)
@@ -7169,8 +7192,6 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                     while placing = 1L do
                         probeCount <- probeCount + 1L
                         if int64 (((insEntries .@. idx2) .*-> fun e -> e.Key) |> deref) = 0L then
-                            writeBarrier (ptr<JsArrayHeader> bucketsAbs) (int64 nameCur)
-                            writeBarrier (ptr<JsArrayHeader> bucketsAbs) (int64 vCur)
                             ((insEntries .@. idx2) .*-> fun e -> e.Key) *<- int32 nameCur
                             ((insEntries .@. idx2) .*-> fun e -> e.Value) *<- int32 vCur
                             if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
@@ -7333,7 +7354,6 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                                         result <- Val (int32 vv)
                                         found <- 1L
                                         if k <> int64 nameStr then
-                                            writeBarrier (ptr<JsArrayHeader> bucketsAbs) (int64 nameStr)
                                             ((entries .@. idx) .*-> fun e -> e.Key) *<- int32 nameStr
                                         store64i dynMapGetLastPairIndexCounterAddr (idx * 2L) |> ignore
                                         store64i dynMapGetLastKeyStrCounterAddr (int64 nameStr) |> ignore
@@ -7602,7 +7622,6 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                                 if pairIndex + 1L < cap * 2L then
                                                     let buckets = Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
                                                     let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> buckets) cap
-                                                    writeBarrier (ptr<JsArrayHeader> buckets) (int64 liveKey)
                                                     ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 liveKey
 
                                                     let packedShapeId =
@@ -7762,11 +7781,9 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                         if t = 2L then
                             let objHdrNow = ptr<JsObjectHeader> abs
                             let slotNow = JsObject.dynMapSlot objHdrNow
-                            writeBarrier objHdrNow newRef
                             (slotNow .*-> fun s -> s.Value) *<- int32 newRef
                         else
                             let arrHdrNow = ptr<JsLargeArrayHeader> abs
-                            writeBarrier arrHdrNow newRef
                             (arrHdrNow .*-> fun h -> h.MapRef) *<- int32 newRef
                         Val (int32 newRef)
                     else
@@ -7920,7 +7937,6 @@ let createObjDynMapSetFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 store32i (flagsAbs + flagsDataOff + cap * 2L * 4L) 1 |> ignore
                                 flagsRef <- heapRef flagsAbs
                                 let mapHdrNow = heapPtr<JsDynMapHeader> (int64 mapRef)
-                                writeBarrier mapHdrNow flagsRef
                                 (mapHdrNow .*-> fun h -> h.Reserved1) *<- int32 flagsRef
                             if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
                                 let flagsAbs = Arr.open_ (Val (int32 flagsRef))
@@ -8868,7 +8884,6 @@ let createInternalPropSetBuiltin (ctxAddr: int64) : Builtin =
                             let created = obj_create (Val 2)   // null prototype
                             // obj_create can collect: the RegExp is re-read from its reference.
                             let reAbs = toAbsolute live
-                            writeBarrier (ptr<JsObjectHeader> reAbs) (int64 created)
                             store32i (reAbs + slotOff) (int32 created) |> ignore
                             created
                     objDynMapSet expando keyStr value |> ignore
@@ -9107,7 +9122,6 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
                                 let liveFn = normalizeHeapBits bits
                                 let fnHdrNow = heapPtr<JsFunctionHeader> (int64 liveFn)
                                 let companionSlotNow = fnHdrNow .*-> fun f -> f.Companion
-                                writeBarrier fnHdrNow (int64 created)
                                 companionSlotNow *<- int32 created
                                 created
                     else
@@ -9210,7 +9224,6 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
                 if needsStorage then
                     hiddenRef <- obj_create (Val 2)
                     let hiddenRefNow = normalizeHeapBits hiddenRef
-                    writeBarrier objHdr (int64 hiddenRefNow)
                     (hiddenRefSlot .*-> fun slot -> slot.Value) *<- int32 hiddenRefNow
                     hiddenRef <- hiddenRefNow
                 let storageHdr = heapPtr<JsObjectHeader> (int64 hiddenRef)
@@ -9246,7 +9259,6 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
                                 store32i (newPropsAbs + 4L + gi * 4L) 0 |> ignore
                                 gi <- gi + 1L
                             QMarkers.allocPtrSet (newPropsAbs + newPropsBytes) |> ignore
-                            writeBarrier storageHdr (heapRef newPropsAbs)
                             JsObject.propsRefPtr storageHdr *<- int32 (heapRef newPropsAbs)
                         if slotCount < JsObject.publicSlotCapacity storageHdr then
                             let childShapeId = hiddenShapeTransition shapeId slotId
@@ -9256,7 +9268,6 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
                                 (storageHdr .*-> fun h -> h.ShapeId) *<- int32 childShapeId
                     if denseIndex >= 0L && denseIndex < JsObject.publicSlotCapacity storageHdr then
                         let valueSlot = JsObject.slotPtr storageHdr denseIndex
-                        writeBarrier storageHdr (int64 liveValue)
                         (valueSlot .*-> fun slot -> slot.Value) *<- int32 liveValue
                     liveValue
                 else
@@ -11023,19 +11034,6 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let inOrig = origAddr "js_in"
     let definePropertyOrig = origAddr "js_object_define_property"
     let deletePropertyOrig = origAddr "reflect_delete_property"
-    // GC: an operand converted first (`pa`) is held while the other one is converted,
-    // and that conversion runs page code (valueOf / toString / Symbol.toPrimitive),
-    // which allocates and can collect. `pa` is only passed on (through callIndirect):
-    // nothing in these functions says it is a JS value. It is a root today only because
-    // the code generator infers that the helper it came from (coerce_toPrimitive /
-    // coerce_notSymbol / coerce_toNumeric) returns one (JS_GC_ROOT_TRACE_FUNC=js_add_slow
-    // lists it), an inference a change to a helper silently removes. So it is stated:
-    // a 64-bit store into a context root slot is a JS-value use (LowCodeGen, references
-    // by use), which makes the stored value a root of the function across every
-    // safepoint; this slot (the one QuoteLang local functions mark their reference
-    // parameters in) is never read. Every value held across a conversion is marked so.
-    let referenceMarkOffset =
-        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L
     defineBuiltins <@
         /// The heap ref a value currently forwards to (non-heap values unchanged).
         let coerce_liveBits (bits: int64) =
@@ -11140,9 +11138,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if ((int64 a) &&& 7L) <> 0L && ((int64 b) &&& 7L) <> 0L then callIndirect2 lessThanOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toPrimitive a 1L
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_toPrimitive b 1L
-                store64i (contextBase() + referenceMarkOffset) (int64 pb) |> ignore
                 // Two strings compare as strings; a string against anything else compares
                 // as a number.
                 let stringA = coerce_heapTag (int64 pa) = 1L
@@ -11160,9 +11156,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if ((int64 a) &&& 7L) <> 0L && ((int64 b) &&& 7L) <> 0L then callIndirect2 lessOrEqualOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toPrimitive a 1L
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_toPrimitive b 1L
-                store64i (contextBase() + referenceMarkOffset) (int64 pb) |> ignore
                 // Two strings compare as strings; a string against anything else compares
                 // as a number.
                 let stringA = coerce_heapTag (int64 pa) = 1L
@@ -11184,11 +11178,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 let objA = coerce_isObject (int64 a)
                 let objB = coerce_isObject (int64 b)
                 if objA && not objB && (int64 b) <> int64 jsNull && (int64 b) <> int64 jsUndefined then
-                    store64i (contextBase() + referenceMarkOffset) (int64 b) |> ignore
                     let pa = coerce_toPrimitive a 0L
                     callIndirect2 looseEqOrig (int64 pa) (int64 b)
                 elif objB && not objA && (int64 a) <> int64 jsNull && (int64 a) <> int64 jsUndefined then
-                    store64i (contextBase() + referenceMarkOffset) (int64 a) |> ignore
                     let pb = coerce_toPrimitive b 0L
                     callIndirect2 looseEqOrig (int64 a) (int64 pb)
                 else
@@ -11211,37 +11203,31 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 int64 (Str.finish newStr)
             else
                 let pa = coerce_notSymbol (coerce_toPrimitive a 0L)
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_notSymbol (coerce_toPrimitive b 0L)
                 callIndirect2 addSlowOrig (int64 pa) (int64 pb)
 
         let js_sub_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
-            store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 subSlowOrig (int64 pa) (int64 pb)
 
         let js_mul_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
-            store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 mulSlowOrig (int64 pa) (int64 pb)
 
         let js_div_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
-            store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 divSlowOrig (int64 pa) (int64 pb)
 
         let js_mod_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
-            store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 modSlowOrig (int64 pa) (int64 pb)
 
         let math_pow (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
-            store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 powOrig (int64 pa) (int64 pb)
 
@@ -11250,7 +11236,6 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 bitAndOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitAndOrig (int64 pa) (int64 pb)
 
@@ -11258,7 +11243,6 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 bitOrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitOrOrig (int64 pa) (int64 pb)
 
@@ -11266,7 +11250,6 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 bitXorOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitXorOrig (int64 pa) (int64 pb)
 
@@ -11274,7 +11257,6 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 shlOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 shlOrig (int64 pa) (int64 pb)
 
@@ -11282,7 +11264,6 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 shrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 shrOrig (int64 pa) (int64 pb)
 
@@ -11290,7 +11271,6 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 ushrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
-                store64i (contextBase() + referenceMarkOffset) (int64 pa) |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 ushrOrig (int64 pa) (int64 pb)
 
@@ -11330,29 +11310,24 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
         let obj_get_by_val (obj: Val) (key: Val) =
             if not (coerce_keyIsObject key) then callIndirect2 getByValOrig (int64 obj) (int64 key)
             else
-                store64i (contextBase() + referenceMarkOffset) (int64 obj) |> ignore
                 let k = coerce_toPropertyKey key
                 callIndirect2 getByValOrig (int64 obj) (int64 k)
 
         let obj_set_by_val (obj: Val) (key: Val) (value: Val) =
             if not (coerce_keyIsObject key) then callIndirect3 setByValOrig (int64 obj) (int64 key) (int64 value)
             else
-                store64i (contextBase() + referenceMarkOffset) (int64 obj) |> ignore
-                store64i (contextBase() + referenceMarkOffset) (int64 value) |> ignore
                 let k = coerce_toPropertyKey key
                 callIndirect3 setByValOrig (int64 obj) (int64 k) (int64 value)
 
         let js_in (key: Val) (obj: Val) =
             if not (coerce_keyIsObject key) then callIndirect2 inOrig (int64 key) (int64 obj)
             else
-                store64i (contextBase() + referenceMarkOffset) (int64 obj) |> ignore
                 let k = coerce_toPropertyKey key
                 callIndirect2 inOrig (int64 k) (int64 obj)
 
         let reflect_delete_property (obj: Val) (key: Val) =
             if not (coerce_keyIsObject key) then callIndirect2 deletePropertyOrig (int64 obj) (int64 key)
             else
-                store64i (contextBase() + referenceMarkOffset) (int64 obj) |> ignore
                 let k = coerce_toPropertyKey key
                 callIndirect2 deletePropertyOrig (int64 obj) (int64 k)
 
@@ -11361,8 +11336,6 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
         let js_object_define_property (thisArg: Val) (obj: Val) (key: Val) (desc: Val) =
             if not (coerce_keyIsObject key) then callIndirect4 definePropertyOrig (int64 thisArg) (int64 obj) (int64 key) (int64 desc)
             else
-                store64i (contextBase() + referenceMarkOffset) (int64 obj) |> ignore
-                store64i (contextBase() + referenceMarkOffset) (int64 desc) |> ignore
                 let k = coerce_toPropertyKey key
                 callIndirect4 definePropertyOrig (int64 thisArg) (int64 obj) (int64 k) (int64 desc)
 
@@ -12552,7 +12525,6 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 if liveFnTag = 3L then
                                     let liveFnHdr = heapPtr<JsFunctionHeader> (int64 liveFnOff)
                                     let liveCompanionSlot = liveFnHdr .*-> fun f -> f.Companion
-                                    writeBarrier liveFnHdr (int64 companionObj)
                                     liveCompanionSlot *<- int32 companionObj
                                     companionOff <- companionObj
                         if (int64 companionOff) <> 0L then
@@ -13386,7 +13358,6 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     let objProto = load64i(ctxAddr + objectProtoOffset)
                     let protoSlot = JsPropsArray.slotPtr propsHdr 0L
                     if objProto <> 0L then
-                        writeBarrier propsHdr objProto
                         (protoSlot .*-> fun s -> s.Value) *<- int32 objProto
                     else
                         (protoSlot .*-> fun s -> s.Value) *<- 2
@@ -13404,15 +13375,12 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                         let setterVal = setterVal0
                         let getterSlot = JsPropsArray.slotPtr propsHdr 3L
                         let setterSlot = JsPropsArray.slotPtr propsHdr 4L
-                        writeBarrier propsHdr (int64 getterVal)
-                        writeBarrier propsHdr (int64 setterVal)
                         (getterSlot .*-> fun s -> s.Value) *<- int32 getterVal
                         (setterSlot .*-> fun s -> s.Value) *<- int32 setterVal
                     else
                         let writableVal = if (foundFlags &&& 1L) <> 0L then 5L else 4L
                         let valueSlot = JsPropsArray.slotPtr propsHdr 3L
                         let writableSlot = JsPropsArray.slotPtr propsHdr 4L
-                        writeBarrier propsHdr (int64 foundValue)
                         (valueSlot .*-> fun s -> s.Value) *<- int32 foundValue
                         (writableSlot .*-> fun s -> s.Value) *<- int32 writableVal
                     heapRef objAddr
@@ -14234,7 +14202,6 @@ let createJsObjectDescriptorBuiltins
                     let objProto = load64i(ctxAddr + objectProtoOffset)
                     let protoSlot = JsPropsArray.slotPtr propsHdr 0L
                     if objProto <> 0L then
-                        writeBarrier propsHdr objProto
                         (protoSlot .*-> fun s -> s.Value) *<- int32 objProto
                     else
                         (protoSlot .*-> fun s -> s.Value) *<- 2
@@ -14248,15 +14215,12 @@ let createJsObjectDescriptorBuiltins
                     if hasAccessor then
                         let getterSlot = JsPropsArray.slotPtr propsHdr 3L
                         let setterSlot = JsPropsArray.slotPtr propsHdr 4L
-                        writeBarrier propsHdr (int64 getterVal)
-                        writeBarrier propsHdr (int64 setterVal)
                         (getterSlot .*-> fun s -> s.Value) *<- int32 getterVal
                         (setterSlot .*-> fun s -> s.Value) *<- int32 setterVal
                     else
                         let writableVal = if (foundFlags &&& 1L) <> 0L then 5L else 4L
                         let valueSlot = JsPropsArray.slotPtr propsHdr 3L
                         let writableSlot = JsPropsArray.slotPtr propsHdr 4L
-                        writeBarrier propsHdr (int64 foundValue)
                         (valueSlot .*-> fun s -> s.Value) *<- int32 foundValue
                         (writableSlot .*-> fun s -> s.Value) *<- int32 writableVal
                     heapRef objAddr
@@ -18008,7 +17972,7 @@ let createReflectSetPrototypeOfBuiltin () : Builtin =
     }
 
 let createReflectIsExtensibleBuiltin () : Builtin =
-    let target = Js.IR.Ident.gen "target"
+    let target = Js.IR.Ident.genStated "target" ValueKind.Value
     {
         Name = "reflect_is_extensible"
         NameId = Js.IR.Ident.genStated "reflect_is_extensible" Js.IR.Types.ValueKind.Value
@@ -18021,7 +17985,7 @@ let createReflectIsExtensibleBuiltin () : Builtin =
     }
 
 let createReflectPreventExtensionsBuiltin () : Builtin =
-    let target = Js.IR.Ident.gen "target"
+    let target = Js.IR.Ident.genStated "target" ValueKind.Value
     {
         Name = "reflect_prevent_extensions"
         NameId = Js.IR.Ident.genStated "reflect_prevent_extensions" Js.IR.Types.ValueKind.Value

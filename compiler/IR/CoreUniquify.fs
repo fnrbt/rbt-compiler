@@ -43,7 +43,7 @@ let rec private maxNsExpr (e: C.Expr) : int =
     | C.EVar v -> Ident.ns v
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args)
-    | C.ECall(_, args) | C.ERuntimeCall(_, args) | C.EJsCall(_, args) | C.EJsClosureCall(_, args) | C.EInternalClosureCall(_, args) | C.EPlainClosureCall(_, args) | C.EMakeClosure(_, args) ->
+    | C.ECall(_, args) | C.ERuntimeCall(_, args) | C.EJsCall(_, args) | C.EJsClosureCall(_, args) | C.EInternalClosureCall(_, args, _) | C.EPlainClosureCall(_, args, _) | C.EMakeClosure(_, args) ->
         maxExprs args
     | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr
     | C.EJsPropGet(ptr, _) | C.EICGet(ptr, _, _) -> maxNsExpr ptr
@@ -99,8 +99,8 @@ let rec private rewriteExpr (gen: FreshGen) (env: Env) (e: C.Expr) : C.Expr =
     | C.ERuntimeCall(f, args) -> C.ERuntimeCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
     | C.EJsCall(f, args) -> C.EJsCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
     | C.EJsClosureCall(f, args) -> C.EJsClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
-    | C.EInternalClosureCall(f, args) -> C.EInternalClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
-    | C.EPlainClosureCall(f, args) -> C.EPlainClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
+    | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env), result)
+    | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env), result)
     | C.EBuiltin(name, _) -> legacyBuiltinError "CoreUniquify" name
     | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map (rewriteExpr gen env))
     | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteExpr gen env))

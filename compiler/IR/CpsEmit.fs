@@ -362,7 +362,8 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
 
 /// Rewrite CPS tree: promote must-escape conts to Escaping, convert their AppCont to ClosureCall
 /// Uses iterative traversal for linear chains to avoid stack overflow.
-let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr =
+/// `owner`: the function whose body `e` is (its name states what it returns), None for main.
+let rec private rewriteEscaping (owner: Ident option) (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr =
     // Collect linear chain of "wrap body" frames, then rebuild iteratively
     let frames = ResizeArray<CpsExpr -> CpsExpr>()
     let mutable cur = e
@@ -371,7 +372,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
         match cur with
         | CpsLetCont(name, pars, kind, contBody, body) ->
             let newKind = if Set.contains name mustEscape then Escaping else kind
-            let rewrittenContBody = rewriteEscaping mustEscape contBody
+            let rewrittenContBody = rewriteEscaping owner mustEscape contBody
             frames.Add(fun b -> CpsLetCont(name, pars, newKind, rewrittenContBody, b))
             cur <- body
         | CpsLetVal(v, value, body) -> frames.Add(fun b -> CpsLetVal(v, value, b)); cur <- body
@@ -399,25 +400,30 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
     let mutable result =
         match cur with
         | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
-            let retVar = Ident.gen ("_esc_" + Ident.toLabel cont)
+            // What the continuation returns is what the function returns: its name states it.
+            let retVar =
+                let name = "_esc_" + Ident.toLabel cont
+                match owner with
+                | Some f -> Ident.renamed f name Ident.Gen
+                | None -> Ident.gen name
             let k = callGen.Fresh("K_app")
             // Internal closure calls carry user arguments only; lowering supplies
             // the closure object as the env argument.
             CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppInternalClosure(CpsVar cont, args, k))
-        | CpsIfTaggedBool(c, thn, els) -> CpsIfTaggedBool(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
-        | CpsIfRawBool(c, thn, els) -> CpsIfRawBool(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
+        | CpsIfTaggedBool(c, thn, els) -> CpsIfTaggedBool(c, rewriteEscaping owner mustEscape thn, rewriteEscaping owner mustEscape els)
+        | CpsIfRawBool(c, thn, els) -> CpsIfRawBool(c, rewriteEscaping owner mustEscape thn, rewriteEscaping owner mustEscape els)
         | CpsTry(body, catches, catchAll) ->
-            CpsTry(rewriteEscaping mustEscape body,
-                   catches |> List.map (fun (tag, pars, h) -> (tag, pars, rewriteEscaping mustEscape h)),
-                   catchAll |> Option.map (rewriteEscaping mustEscape))
+            CpsTry(rewriteEscaping owner mustEscape body,
+                   catches |> List.map (fun (tag, pars, h) -> (tag, pars, rewriteEscaping owner mustEscape h)),
+                   catchAll |> Option.map (rewriteEscaping owner mustEscape))
         | CpsPushCatch(handler, body) ->
-            CpsPushCatch(handler, rewriteEscaping mustEscape body)
+            CpsPushCatch(handler, rewriteEscaping owner mustEscape body)
         | CpsPopCatch body ->
-            CpsPopCatch(rewriteEscaping mustEscape body)
+            CpsPopCatch(rewriteEscaping owner mustEscape body)
         | CpsLetRec(funs, body) ->
             CpsLetRec(
-                funs |> List.map (fun f -> { f with Body = rewriteEscaping mustEscape f.Body }),
-                rewriteEscaping mustEscape body)
+                funs |> List.map (fun f -> { f with Body = rewriteEscaping (Some f.Name) mustEscape f.Body }),
+                rewriteEscaping owner mustEscape body)
         | _ -> cur  // CpsAppCont, CpsHalt, CpsThrow — unchanged
     // Rebuild chain from frames in reverse
     for i = frames.Count - 1 downto 0 do
@@ -425,11 +431,11 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
     result
 
 /// Run escape analysis and rewrite on a CPS expression
-let private fixupEscaping (e: CpsExpr) : CpsExpr =
+let private fixupEscaping (owner: Ident option) (e: CpsExpr) : CpsExpr =
     let defs = collectContDefs e
     let mustEscape = computeMustEscape defs
     if Set.isEmpty mustEscape then e
-    else rewriteEscaping mustEscape e
+    else rewriteEscaping owner mustEscape e
 
 // ============================================================================
 // Sort dom-tree children to respect CPS scoping
@@ -541,7 +547,7 @@ let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
     { Name = ssa.Name
       Params = ssa.Params
       Conv = ssa.Conv
-      Body = fixupEscaping body }
+      Body = fixupEscaping (Some ssa.Name) body }
 
 /// Read off CPS for main code (no function wrapper)
 let emitMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
@@ -573,4 +579,4 @@ let emitMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
         List.foldBack (fun childId innerBody ->
             emitBlock childId innerBody) entryChildren entryTerm
     let body = emitStmts entryBlock.Stmts childrenBody
-    fixupEscaping body
+    fixupEscaping None body
