@@ -348,7 +348,17 @@ type LinearCtx = {
     Fresh: FreshGen
     /// Functions hoisted out of CpsLetRec during translation.
     HoistedFuns: ResizeArray<LFunDef>
+    /// The parameters of the continuations in scope, by name.
+    Conts: Map<Ident, Ident list>
 }
+
+/// The temporary that carries a call's result to `cont`: a renaming of the continuation's
+/// parameter, which binds the result in the source program and states its kind.
+let private callResult (ctx: LinearCtx) (cont: Ident) (prefix: string) : Ident =
+    let tmp = ctx.Fresh.Fresh prefix
+    match Map.tryFind cont ctx.Conts with
+    | Some [p] -> Ident.renamed p (Ident.name tmp) (Ident.ns tmp)
+    | _ -> tmp
 
 type private LinearizeWorkItem = {
     Ctx: LinearCtx
@@ -502,31 +512,31 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         match curExpr with
         | CpsAppFun(func, args, cont) ->
             let largs = linearizeValues args
-            let tmp = curCtx.Fresh.Fresh "call"
+            let tmp = callResult curCtx cont "call"
             item.Cont (applyStack (LCall(tmp, func, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppFunIndirect(addr, args, cont) ->
             let laddr = linearizeValue addr
             let largs = linearizeValues args
-            let tmp = curCtx.Fresh.Fresh "calli"
+            let tmp = callResult curCtx cont "calli"
             item.Cont (applyStack (LCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppJsFun(func, args, cont) ->
             let largs = linearizeValues args
-            let tmp = curCtx.Fresh.Fresh "js_call"
+            let tmp = callResult curCtx cont "js_call"
             item.Cont (applyStack (LJsCall(tmp, func, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppJsFunIndirect(addr, args, cont) ->
             let laddr = linearizeValue addr
             let largs = linearizeValues args
-            let tmp = curCtx.Fresh.Fresh "js_calli"
+            let tmp = callResult curCtx cont "js_calli"
             item.Cont (applyStack (LJsCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppJsClosure(closure, args, cont) ->
             let lclosure = linearizeValue closure
             let largs = linearizeValues args
-            let tmp = curCtx.Fresh.Fresh "js_clo"
+            let tmp = callResult curCtx cont "js_clo"
             item.Cont (applyStack (LJsClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppInternalClosure(closure, args, cont) ->
             let lclosure = linearizeValue closure
             let largs = linearizeValues args
-            let tmp = curCtx.Fresh.Fresh "clo"
+            let tmp = callResult curCtx cont "clo"
             item.Cont (applyStack (LInternalClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsIfTaggedBool(cond, thn, els) ->
             let lcond = linearizeValue cond
@@ -557,6 +567,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
             let lv = linearizeValue v
             item.Cont (applyStack (LHalt lv) curStack)
         | CpsLetCont(name, pars, kind, contBody, body) ->
+            let bodyCtx = { curCtx with Conts = Map.add name pars curCtx.Conts }
             push curCtx contBody [] (fun lcontBody ->
                 let lkind =
                     match kind with
@@ -565,7 +576,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
                 match lkind with
                 | OneShot ->
-                    push curCtx body ((fun result -> LLetCont(name, pars, OneShot, lcontBody, result)) :: curStack) item.Cont
+                    push bodyCtx body ((fun result -> LLetCont(name, pars, OneShot, lcontBody, result)) :: curStack) item.Cont
                 | Escaping _ ->
                     let bodyFreeVars = freeVarsL lcontBody
                     let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
@@ -578,9 +589,9 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                             fun result ->
                                 LLetCont(name, pars, Escaping false, lcontBody,
                                     LLetMakeClosure(name, name, [], result))
-                        push curCtx body (frame :: curStack) item.Cont
+                        push bodyCtx body (frame :: curStack) item.Cont
                     else
-                        let envParam = Ident.gen ("env_" + Ident.toLabel name)
+                        let envParam = Ident.genStated ("env_" + Ident.toLabel name) ValueKind.Ref
                         let envParams = envParam :: pars
                         let lcontBodyWithEnv = addEnvGets envParam 0 captureVars lcontBody
                         let lcontBodyFinal =
@@ -592,7 +603,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                             fun result ->
                                 LLetCont(name, envParams, Escaping true, lcontBodyFinal,
                                     LLetMakeClosure(name, name, captureVals, result))
-                        push curCtx body (frame :: curStack) item.Cont)
+                        push bodyCtx body (frame :: curStack) item.Cont)
         | CpsLetRec(funs, body) ->
             let rec scheduleFuns (remaining: CpsFunDef list) : unit =
                 match remaining with
@@ -621,7 +632,7 @@ let private linearizeProgramDirect (optimizationContract: ProgramOptimizationCon
 
     let linearizeFun (f: CpsFunDef) : LFunDef =
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let ctx = { Fresh = fresh; HoistedFuns = hoisted }
+        let ctx = { Fresh = fresh; HoistedFuns = hoisted; Conts = Map.empty }
         let body = linearize ctx f.Body
         let t = sw.ElapsedMilliseconds
         if t > 200L then
@@ -634,7 +645,7 @@ let private linearizeProgramDirect (optimizationContract: ProgramOptimizationCon
 
     let linearProgram =
         { Functions = (prog.Functions |> List.map linearizeFun) @ (hoisted |> Seq.toList)
-          Main = linearize { Fresh = fresh; HoistedFuns = hoisted } prog.Main }
+          Main = linearize { Fresh = fresh; HoistedFuns = hoisted; Conts = Map.empty } prog.Main }
     let optimized =
         (linearProgram, packProgramPasses)
         ||> List.fold (fun program pass -> pass.Run program)

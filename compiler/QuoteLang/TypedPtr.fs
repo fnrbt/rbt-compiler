@@ -86,9 +86,6 @@ let inline heapPtr<'T when 'T : struct> (_bits: int64) : Ptr<'T> = Ptr 0L
 /// Create typed array from base + length
 let inline arr<'T> (base': int64) (len: int64) : Arr<'T> = Arr(base', len)
 
-/// Mark an old-to-young write for a typed heap object field/slot store.
-let inline writeBarrier<'T when 'T : struct> (_target: Ptr<'T>) (_value: int64) : unit = ()
-
 /// Raw address escape hatch. New QuoteLang code should keep values in
 /// Ptr<'T>/Arr<'T>; the compiler rejects this outside raw memory mode.
 let inline raw (Ptr p: Ptr<'a>) : int64 = p

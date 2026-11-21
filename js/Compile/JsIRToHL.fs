@@ -4,9 +4,6 @@ open Js.Compile.JsIR
 open Js.IR.Ident
 module HL = Js.IR.HighLang
 
-/// A branch on JS truthiness: IfTaggedBool on the value's normalization to a tagged boolean.
-let private truthyIf (cond: HL.Expr, thn: HL.Expr, els: HL.Expr) =
-    HL.IfTaggedBool(HL.javaScriptBuiltin "js_not" [HL.javaScriptBuiltin "js_not" [cond]], thn, els)
 module IterationSlots = Js.QuoteLang.CoroutineLayout.ContextSlot
 
 exception UnsupportedJsIrToHl of string
@@ -82,7 +79,9 @@ let private emptyCtx = {
     InLoopBody = false
 }
 
-let private id name = src name
+/// Every identifier of this front-end binds a JS value (a source variable, a temporary, a
+/// completion kind or index - small tagged integers -, a function returning one).
+let private id name = Ident(name, Source, ValueSome Js.IR.Types.ValueKind.Value)
 
 // Ident.gen does NOT mint fresh idents — it only tags (name, Gen). Two temps
 // minted with the same prefix are the SAME ident, and sibling lets of one ident
@@ -91,11 +90,23 @@ let private id name = src name
 let mutable private tmpCounter = 0
 let private fresh prefix =
     tmpCounter <- tmpCounter + 1
-    gen (sprintf "%s%d" prefix tmpCounter)
+    genStated (sprintf "%s%d" prefix tmpCounter) Js.IR.Types.ValueKind.Value
 
 let private isLexical (ctx: LowerCtx) name = Set.contains name ctx.ScopeNames
+
+/// `call`, a call of a builtin, bound to an identifier stating that it returns a JS value (every
+/// builtin this front-end calls does).
+let private jsResult (call: HL.Expr) =
+    let r = fresh "result"
+    HL.Let([r], call, HL.Var r)
+
 let private builtin name args =
-    HL.javaScriptFrontendBuiltin name args
+    jsResult (HL.javaScriptFrontendBuiltin name args)
+
+/// A branch on JS truthiness: IfTaggedBool on the value's normalization to a tagged boolean.
+let private truthyIf (cond: HL.Expr, thn: HL.Expr, els: HL.Expr) =
+    let not' value = jsResult (HL.javaScriptBuiltin "js_not" [value])
+    HL.IfTaggedBool(not' (not' cond), thn, els)
 
 let private globalThis () =
     builtin "load_global_this" []
@@ -184,7 +195,7 @@ let private jumpTargetIndex (frames: Frame list) (jump: Stmt) =
 let private runtimeContextSlotValue (slot: int64) =
     HL.Load(
         Js.IR.Types.W32,
-        Js.IR.Types.LoadKind(Js.IR.Types.ValueKind.Value, Js.IR.Types.KindSource.Assumed),
+        Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
         HL.Op(
             Js.IR.Types.IAdd Js.IR.Types.W64,
             [ HL.CtxPtr
@@ -295,7 +306,7 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
                 | Named name -> HL.JsPropSet(HL.Var objId, name, lowerExpr ctx v)
                 | Computed key -> HL.JsPropSetDyn(HL.Var objId, lowerExpr ctx key, lowerExpr ctx v)
                 | Private pid -> HL.JsPropSetDyn(HL.Var objId, HL.Lit(HL.LFloat(float pid)), lowerExpr ctx v))
-        HL.Let([objId], builtin "obj_create" [HL.Lit HL.LNull], HL.seqList (writes @ [HL.Var objId]))
+        HL.Let([objId], HL.javaScriptFrontendBuiltin "obj_create" [HL.Lit HL.LNull], HL.seqList (writes @ [HL.Var objId]))
     | EArray items ->
         HL.JsNewArray(items |> List.map (lowerExpr ctx))
     | EFunction fn ->
@@ -681,7 +692,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
         // undefined for declarations too under JS_JSIR_HL_FRONTEND=1). Giving the
         // CPS tier working names is a separate fix, below HL, and when it lands the
         // inferred name is already on the FuncDef node waiting for it.
-        let anonName = gen (Js.Compile.JsIR.canonicalFunctionName fn)
+        let anonName = genStated (Js.Compile.JsIR.canonicalFunctionName fn) Js.IR.Types.ValueKind.Value
         HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
 
 and private lowerStmtListWithFallthrough (ctx: LowerCtx) (fallthrough: HL.Expr) (stmts: Stmt list) =

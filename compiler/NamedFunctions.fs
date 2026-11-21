@@ -16,12 +16,13 @@ let private typeEnvForParams (parameters: Var list) : TypeEnv =
     let pairs =
         parameters
         |> List.map (fun p ->
-            let id = Js.IR.Ident.gen p.Name
+            let id = parameterIdent p
             p, id)
     {
         Types = parameters |> List.map (fun p -> p.Name, TInt64) |> Map.ofList
         VarIds = pairs |> Map.ofList
         NameIds = pairs |> List.map (fun (p, id) -> p.Name, id) |> Map.ofList
+        Functions = Set.empty
     }
 
 // ============================================================================

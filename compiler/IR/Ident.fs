@@ -138,5 +138,6 @@ module FunConv =
 /// a body receives it as an ordinary capture parameter. `EEnvGet`/`CpsLetEnvGet`
 /// read a slot of this variable. It is one shared identifier, referred to by
 /// value: whether a function HAS an env parameter is never decided by
-/// comparing a parameter against it.
-let closureEnv : Ident = gen "env"
+/// comparing a parameter against it. It holds the closure object: a reference (also where a
+/// lambda-lifted function receives it as a capture parameter).
+let closureEnv : Ident = genStated "env" ValueKind.Ref

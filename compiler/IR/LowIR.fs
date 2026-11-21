@@ -40,8 +40,6 @@ type VReg =
 module VReg =
     /// A register whose kind its creator knows.
     let stated (id: int) (kind: ValueKind) = VReg(id, kind, KindSource.Stated)
-    /// A register whose kind its creator could not tell (the form's convention).
-    let assumed (id: int) (kind: ValueKind) = VReg(id, kind, KindSource.Assumed)
     /// A join parameter whose kind is resolved where its label is built (resolvePendingKinds).
     let pending (id: int) = VReg(id, ValueKind.Value, KindSource.Pending)
     /// A register numbered `id` holding what `like` holds (a renumbered or copied register).
@@ -603,13 +601,13 @@ let private isFloatIntrinsic = function
     | IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _ -> false
 
 /// The register `id` bound to the result of `prim`, with the kind the primitive's form and the
-/// builtin metadata state: a sized operation an integer (assumed: on tagged Smis it is a tagged
-/// value), an intrinsic an integer or float bits, a heap record a reference, a builtin its declared
-/// result kind (a tagged value, assumed, when nothing is declared), a source-language operation a
-/// tagged value.
+/// builtin metadata state: a sized integer operation an integer, an intrinsic an integer or float
+/// bits, a heap record a reference, a builtin its declared result kind, a source-language operation
+/// a tagged value. A builtin whose result kind nothing declares must be bound to an identifier that
+/// states it.
 let primResult (id: int) (prim: Primop) : VReg =
     match prim with
-    | LowOp _ -> VReg.assumed id ValueKind.Int
+    | LowOp _ -> VReg.stated id ValueKind.Int
     | LowIntrinsic intr -> VReg.stated id (if isFloatIntrinsic intr then ValueKind.Float else ValueKind.Int)
     | LowBuiltin _
     | LowSemanticBuiltin _ ->
@@ -618,17 +616,14 @@ let primResult (id: int) (prim: Primop) : VReg =
         | Some name ->
             match BuiltinMetadata.resultValueKind name with
             | Some kind -> VReg.stated id kind
-            | None -> VReg.assumed id ValueKind.Value
-        | None -> VReg.assumed id ValueKind.Value
+            | None -> failwithf "LowIR: the result of builtin %s is bound to v%d, which states no kind" name id
+        | None -> failwithf "LowIR: the result of a builtin is bound to v%d, which states no kind" id
     | _ -> VReg.stated id ValueKind.Value
 
-/// The kind of a join of incoming registers: ValueKind.join, stated when every input is.
+/// The kind of a join of incoming registers (ValueKind.join).
 let private joinRegisterKinds (a: VReg) (b: VReg) =
     let kind, _ = ValueKind.join a.Kind b.Kind
-    let source =
-        if a.Source = KindSource.Stated && b.Source = KindSource.Stated then KindSource.Stated
-        else KindSource.Assumed
-    kind, source
+    kind, KindSource.Stated
 
 /// Resolve the pending registers of `expr` - the parameters of the labels built in it, and copies
 /// of them - to the join of what flows into them: their assignments (`LetAtom`) and the arguments
