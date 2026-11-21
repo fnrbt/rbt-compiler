@@ -145,8 +145,6 @@ type LowerCtx = {
     FuncResultKinds: System.Collections.Generic.Dictionary<Ident, ValueKind>
     /// What the function being lowered returns (its name's kind), when stated.
     ResultKind: ValueKind voption
-    /// The function of each closure variable of the program (collectClosureFunctions).
-    ClosureFunctions: System.Collections.Generic.Dictionary<Ident, Ident>
     /// Direct-call target env-param metadata. Runtime closure values encode this
     /// bit so generic fn_apply can decide whether the closure itself is an env arg.
     FuncEnvParams: System.Collections.Generic.Dictionary<Ident, bool>
@@ -298,35 +296,6 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
         (catches |> List.sumBy (fun (_, _, h) -> countAppContInCurrentContinuation contName h)) +
         (catchAll |> Option.map (countAppContInCurrentContinuation contName) |> Option.defaultValue 0)
     | LThrow _ | LHalt _ -> 0
-
-/// The function of each closure variable of `e` (`LLetMakeClosure(v, f, ..)`): a call through `v`
-/// returns what `f` returns. A closure captured by another function keeps its variable's name there.
-let collectClosureFunctions (e: LExpr) (found: System.Collections.Generic.Dictionary<Ident, Ident>) : unit =
-    let rec scan (e: LExpr) =
-        match e with
-        | LLetMakeClosure(v, f, _, body) -> found.[v] <- f; scan body
-        | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetEnvGet(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
-        | LPushCatch(_, body) | LPopCatch body
-        | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body) -> scan body
-        | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
-        | LIfTaggedBool(_, thn, els)
-        | LIfRawBool(_, thn, els) -> scan thn; scan els
-        | LTry(body, catches, catchAll) ->
-            scan body
-            for (_, _, h) in catches do scan h
-            catchAll |> Option.iter scan
-        | LAppCont _ | LThrow _ | LHalt _ -> ()
-    scan e
 
 /// Pre-scan LExpr to find handler continuation names from structured catch pushes.
 let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
@@ -1116,24 +1085,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LInternalClosureCall(var, closure, args, body) ->
                     clearLinearPrimCse cse
-                    // What the closure's function returns, when the program says which function it is.
+                    // The call result's binder states what the closure's function returns (closure
+                    // conversion carries the called function's kind onto the call).
                     let vreg =
                         bindVar ctx var (fun id ->
-                            let resultKind =
-                                match closure with
-                                | LVar c ->
-                                    match ctx.ClosureFunctions.TryGetValue c with
-                                    | true, f ->
-                                        match ctx.FuncResultKinds.TryGetValue f, Ident.kind f with
-                                        | (true, kind), _ | (false, _), ValueSome kind -> ValueSome kind
-                                        | _ -> ValueNone
-                                    | false, _ -> ValueNone
-                                | LConst _ -> ValueNone
-                            match resultKind with
-                            | ValueSome kind -> Low.VReg.stated id kind
-                            | ValueNone ->
-                                let calleeName = match closure with LVar c -> Ident.toLabel c | LConst n -> string n
-                                unstated ctx (sprintf "the result of a call of closure %s bound to %s" calleeName (Ident.toLabel var)) id)
+                            let calleeName = match closure with LVar c -> Ident.toLabel c | LConst n -> string n
+                            unstated ctx (sprintf "the result of a call of closure %s bound to %s" calleeName (Ident.toLabel var)) id)
                     let closureAtom = lowerValue ctx closure
                     let argAtoms = lowerValues ctx args
                     let fIdxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
@@ -1221,7 +1178,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         FuncThisParams = ctx.FuncThisParams
                         FuncResultKinds = ctx.FuncResultKinds
                         ResultKind = ctx.ResultKind
-                        ClosureFunctions = ctx.ClosureFunctions
                         FuncEnvParams = ctx.FuncEnvParams
                         DirectCallFuncs = ctx.DirectCallFuncs
                         HasEnvParam = contHasEnvParam
@@ -1393,9 +1349,6 @@ let lowerProgramWithOptimizationContract
     funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     let funcThisParams = System.Collections.Generic.Dictionary<Ident, bool>()
     let funcResultKinds = System.Collections.Generic.Dictionary<Ident, ValueKind>()
-    let closureFunctions = System.Collections.Generic.Dictionary<Ident, Ident>()
-    for f in prog.Functions do collectClosureFunctions f.Body closureFunctions
-    collectClosureFunctions prog.Main closureFunctions
     let funcEnvParams = System.Collections.Generic.Dictionary<Ident, bool>()
     let directCallFuncs =
         if jsCallConvention then computeDirectCallAbiCandidates prog
@@ -1450,7 +1403,6 @@ let lowerProgramWithOptimizationContract
             FuncThisParams = funcThisParams
             FuncResultKinds = funcResultKinds
             ResultKind = Ident.kind f.Name
-            ClosureFunctions = closureFunctions
             FuncEnvParams = funcEnvParams
             DirectCallFuncs = directCallFuncs
             HasEnvParam = false
@@ -1510,7 +1462,6 @@ let lowerProgramWithOptimizationContract
         FuncThisParams = funcThisParams
         FuncResultKinds = funcResultKinds
         ResultKind = ValueNone
-        ClosureFunctions = closureFunctions
         FuncEnvParams = funcEnvParams
         DirectCallFuncs = directCallFuncs
         HasEnvParam = false

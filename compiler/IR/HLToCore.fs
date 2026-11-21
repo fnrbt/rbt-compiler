@@ -337,11 +337,11 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         s1 @ s2, C.EJsClosureCall(f, es)
     | HL.PlainClosureCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
         let ss, es = argsOf gen args
-        ss, C.EPlainClosureCall(C.EFuncAddr name, es)
+        ss, C.EPlainClosureCall(C.EFuncAddr name, es, ValueNone)
     | HL.PlainClosureCall(func, args) ->
         let s1, f = exprOf gen func
         let s2, es = argsOf gen args
-        s1 @ s2, C.EPlainClosureCall(f, es)
+        s1 @ s2, C.EPlainClosureCall(f, es, ValueNone)
     | HL.WasmCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
         let ss, es = argsOf gen args
         ss, C.ECall(C.EFuncAddr name, es)

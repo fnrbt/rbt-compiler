@@ -564,16 +564,18 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let len = HostBuffer.length chain
             let mutable out = JsHeap.stringLiteral ""
             let mutable chunk = JsHeap.stringLiteral ""
-            let mutable chunkUnits = 0L
+            // The local functions below are closures that assign the count, so it lives in a box,
+            // which holds a JS value: the count is kept tagged.
+            let mutable chunkUnits = JsHeap.int 0L
             let flushChunk () =
-                if chunkUnits > 0L then
+                if JsHeap.intValue chunkUnits > 0L then
                     out <- JsHeap.concat out chunk
                     chunk <- JsHeap.stringLiteral ""
-                    chunkUnits <- 0L
+                    chunkUnits <- JsHeap.int 0L
             let appendCodeUnit code =
                 chunk <- JsHeap.concat chunk (fromCodeUnit code)
-                chunkUnits <- chunkUnits + 1L
-                if chunkUnits >= 1024L then flushChunk()
+                chunkUnits <- JsHeap.int (JsHeap.intValue chunkUnits + 1L)
+                if JsHeap.intValue chunkUnits >= 1024L then flushChunk()
             let mutable i = 0L
             while i < len do
                 let b0 = HostBuffer.byteAt chain i
@@ -2074,16 +2076,18 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let len = HostBuffer.length chain
             let mutable out = JsHeap.stringLiteral ""
             let mutable chunk = JsHeap.stringLiteral ""
-            let mutable chunkUnits = 0L
+            // The local functions below are closures that assign the count, so it lives in a box,
+            // which holds a JS value: the count is kept tagged.
+            let mutable chunkUnits = JsHeap.int 0L
             let flushChunk () =
-                if chunkUnits > 0L then
+                if JsHeap.intValue chunkUnits > 0L then
                     out <- JsHeap.concat out chunk
                     chunk <- JsHeap.stringLiteral ""
-                    chunkUnits <- 0L
+                    chunkUnits <- JsHeap.int 0L
             let appendCodeUnit code =
                 chunk <- JsHeap.concat chunk (fromCodeUnit code)
-                chunkUnits <- chunkUnits + 1L
-                if chunkUnits >= 1024L then flushChunk()
+                chunkUnits <- JsHeap.int (JsHeap.intValue chunkUnits + 1L)
+                if JsHeap.intValue chunkUnits >= 1024L then flushChunk()
             let mutable i = 0L
             while i < len do
                 let b0 = HostBuffer.byteAt chain i
