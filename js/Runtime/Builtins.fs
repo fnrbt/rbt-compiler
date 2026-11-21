@@ -15573,6 +15573,10 @@ let createJsArrayBufferIsViewBuiltin () : Builtin =
 
 let createJsDataViewConstructorBuiltin (ctxAddr: int64) : Builtin =
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
+    let dataViewBrandSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand
+    let dataViewBufferSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBuffer
+    let dataViewByteOffsetSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewByteOffset
+    let dataViewByteLengthSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewByteLength
     let quot = <@
         fun (bufferValue: Val) (byteOffsetValue: Val) (byteLengthValue: Val) ->
             let valueToLength (bits: int64) =
@@ -15600,9 +15604,13 @@ let createJsDataViewConstructorBuiltin (ctxAddr: int64) : Builtin =
             objSetNamedObjectPropStruct viewBits ((Str.literal "buffer")) bufferValue |> ignore
             objSetNamedObjectPropStruct viewBits ((Str.literal "byteOffset")) ((mkSmi (int32 byteOffset))) |> ignore
             objSetNamedObjectPropStruct viewBits ((Str.literal "byteLength")) ((mkSmi (int32 byteLength))) |> ignore
-            let tagName = int64 (Str.literal "__dataViewToStringTag")
-            objSetNamedObjectPropStruct viewBits (Val (int32 tagName)) ((Str.literal "[object DataView]")) |> ignore
-            obj_set_prop_flags viewBits (Val (int32 tagName)) (int64 (mkSmi 5)) |> ignore
+            hidden_slot_set viewBits dataViewBrandSlot (Val (int32 (mkSmi 1))) |> ignore
+            hidden_slot_set viewBits dataViewBufferSlot bufferValue |> ignore
+            hidden_slot_set viewBits dataViewByteOffsetSlot (Val (int32 (mkSmi (int32 byteOffset)))) |> ignore
+            hidden_slot_set viewBits dataViewByteLengthSlot (Val (int32 (mkSmi (int32 byteLength)))) |> ignore
+            let tagName = Str.literal "__dataViewToStringTag"
+            objSetNamedObjectPropStruct viewBits tagName (Str.literal "[object DataView]") |> ignore
+            obj_set_prop_flags viewBits tagName (int64 (mkSmi 5)) |> ignore
             let mutable globalThis = load32i(ctxAddr + globalThisOffset)
             if (int64 globalThis) <> 0L then
                 let ctor = (obj_get_by_name globalThis (Str.literal "DataView"))

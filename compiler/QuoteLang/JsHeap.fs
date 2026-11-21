@@ -497,6 +497,13 @@ module HiddenSlot =
     let domOwnerNode = 163L
     /// Marks shared nodes whose prototype and inline handlers were initialized.
     let domInitialized = 164L
+    /// TextDecoder's unobservable UTF-8 decoder state; only its constructor can create it.
+    let textDecoderState = 165L
+    /// Unforgeable marker on DataView instances (distinct from their visible tag).
+    let dataViewBrand = 166L
+    let dataViewBuffer = 167L
+    let dataViewByteOffset = 168L
+    let dataViewByteLength = 169L
     let fetchCompletionId = 119L
     let fetchCompletionStatus = 120L
     let fetchCompletionBodyChain = 121L

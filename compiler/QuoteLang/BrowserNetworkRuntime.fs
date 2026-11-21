@@ -23,6 +23,7 @@ type ReadableStreamDefaultControllerBrand = ReadableStreamDefaultControllerBrand
 type AbortSignalBrand = AbortSignalBrand
 type AbortControllerBrand = AbortControllerBrand
 type BufferBrand = BufferBrand
+type TextDecoderBrand = TextDecoderBrand
 type BlobBrand = BlobBrand
 type XhrUploadBrand = XhrUploadBrand
 type XhrBrand = XhrBrand
@@ -44,6 +45,25 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         and isObjectLike (value: JsHeap.Value) =
             let kind = JsHeap.kind value
             kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_
+
+        and requireOptionsDictionary (options: JsHeap.Value) =
+            if not (isUndefinedOrNull options || isObjectLike options) then
+                JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "TextDecoder options must be an object")) |> ignore
+            options
+
+        and truthy (value: JsHeap.Value) =
+            if isUndefinedOrNull value || value = JsHeap.bool false then false
+            else
+                let kind = JsHeap.kind value
+                if kind = JsHeap.ValueKind.string then JsHeap.stringLength value <> 0L
+                elif kind = JsHeap.ValueKind.number then
+                    let bits = JsHeap.float64Bits value
+                    let negativeZeroBits = -9223372036854775807L - 1L
+                    let expMask = 9218868437227405312L
+                    let mantissaMask = 4503599627370495L
+                    bits <> 0L && bits <> negativeZeroBits
+                    && not ((bits &&& expMask) = expMask && (bits &&& mantissaMask) <> 0L)
+                else true
 
         and textOrEmpty (value: JsHeap.Value) =
             if usable value then JsHeap.toString value else JsHeap.stringLiteral ""
@@ -610,6 +630,207 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             HostFetch.releaseBodyChain chain |> ignore
             out
 
+        and textDecoderState (self: JsHeap.Value) =
+            let state =
+                if isObjectLike self then JsHeap.hiddenGet self JsHeap.HiddenSlot.textDecoderState
+                else JsHeap.undefined()
+            if JsHeap.kind state = JsHeap.ValueKind.array
+               && JsHeap.arrayGetIndex state 0L = self then
+                state
+            else
+                JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "TextDecoder method called on incompatible receiver"))
+
+        and textDecoderCtor (arrowThis: JsHeap.Value) (label: JsHeap.Value) (options: JsHeap.Value) =
+            let rawLabel =
+                if JsHeap.kind label = JsHeap.ValueKind.undefined then JsHeap.stringLiteral "utf-8"
+                else JsHeap.toString label
+            let mutable start = 0L
+            let mutable finish = JsHeap.stringLength rawLabel
+            let asciiSpace code = code = 32L || code = 9L || code = 10L || code = 12L || code = 13L
+            while start < finish && asciiSpace (JsHeap.stringCharCodeAt rawLabel start) do
+                start <- start + 1L
+            while finish > start && asciiSpace (JsHeap.stringCharCodeAt rawLabel (finish - 1L)) do
+                finish <- finish - 1L
+            let normalized = JsHeap.stringAsciiLower (JsHeap.stringSlice rawLabel start (finish - start))
+            if not (truthy (JsHeap.strictEquals normalized (JsHeap.stringLiteral "utf-8")))
+               && not (truthy (JsHeap.strictEquals normalized (JsHeap.stringLiteral "utf8")))
+               && not (truthy (JsHeap.strictEquals normalized (JsHeap.stringLiteral "unicode-1-1-utf-8")))
+               && not (truthy (JsHeap.strictEquals normalized (JsHeap.stringLiteral "unicode11utf8")))
+               && not (truthy (JsHeap.strictEquals normalized (JsHeap.stringLiteral "unicode20utf8")))
+               && not (truthy (JsHeap.strictEquals normalized (JsHeap.stringLiteral "x-unicode20utf8"))) then
+                let rangeError = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+                JsHeap.throwValue (construct1 rangeError (JsHeap.stringLiteral "Unsupported TextDecoder encoding")) |> ignore
+            let options = requireOptionsDictionary options
+            let fatal =
+                usable options && truthy (JsHeap.getInvokingAccessors options (JsHeap.nameLiteral "fatal"))
+            let ignoreBOM =
+                usable options && truthy (JsHeap.getInvokingAccessors options (JsHeap.nameLiteral "ignoreBOM"))
+            // [brand, fatal, ignoreBOM, BOM seen, continuation count, scalar, lower, upper]
+            let state = JsHeap.newArray 8L
+            JsHeap.arraySet state 0L arrowThis |> ignore
+            JsHeap.arraySet state 1L (JsHeap.bool fatal) |> ignore
+            JsHeap.arraySet state 2L (JsHeap.bool ignoreBOM) |> ignore
+            JsHeap.arraySet state 3L (JsHeap.bool false) |> ignore
+            JsHeap.arraySet state 4L (JsHeap.int 0L) |> ignore
+            JsHeap.arraySet state 5L (JsHeap.int 0L) |> ignore
+            JsHeap.arraySet state 6L (JsHeap.int 128L) |> ignore
+            JsHeap.arraySet state 7L (JsHeap.int 191L) |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.textDecoderState state |> ignore
+            arrowThis
+
+        and textDecoderCall (_thisArg: JsHeap.Value) (_label: JsHeap.Value) (_options: JsHeap.Value) =
+            JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "TextDecoder must be called with new"))
+
+        and textDecoderEncoding (arrowThis: JsHeap.Value) =
+            textDecoderState arrowThis |> ignore
+            JsHeap.stringLiteral "utf-8"
+
+        and textDecoderFatal (arrowThis: JsHeap.Value) =
+            JsHeap.arrayGetIndex (textDecoderState arrowThis) 1L
+
+        and textDecoderIgnoreBOM (arrowThis: JsHeap.Value) =
+            JsHeap.arrayGetIndex (textDecoderState arrowThis) 2L
+
+        and resetTextDecoderState (state: JsHeap.Value) =
+            JsHeap.arraySet state 3L (JsHeap.bool false) |> ignore
+            JsHeap.arraySet state 4L (JsHeap.int 0L) |> ignore
+            JsHeap.arraySet state 5L (JsHeap.int 0L) |> ignore
+            JsHeap.arraySet state 6L (JsHeap.int 128L) |> ignore
+            JsHeap.arraySet state 7L (JsHeap.int 191L) |> ignore
+
+        and textDecoderDecode (arrowThis: JsHeap.Value) (input: JsHeap.Value) (options: JsHeap.Value) =
+            let state = textDecoderState arrowThis
+            let options = requireOptionsDictionary options
+            let stream = usable options && truthy (JsHeap.getInvokingAccessors options (JsHeap.nameLiteral "stream"))
+            let chain =
+                if JsHeap.kind input = JsHeap.ValueKind.undefined then HostBuffer.none()
+                else
+                    let isDataView =
+                        isObjectLike input
+                        && JsHeap.hiddenGet input JsHeap.HiddenSlot.dataViewBrand = JsHeap.int 1L
+                    let isTypedView =
+                        isObjectLike input && usable (JsHeap.hiddenGet input JsHeap.HiddenSlot.typedArrayCtorName)
+                    let buffer =
+                        if isDataView then JsHeap.hiddenGet input JsHeap.HiddenSlot.dataViewBuffer
+                        elif isTypedView then JsHeap.get input (JsHeap.nameLiteral "buffer")
+                        else input
+                    let data = if isObjectLike buffer then arrayBufferData buffer else JsHeap.undefined()
+                    let hostValue =
+                        if isObjectLike buffer then JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostChain
+                        else JsHeap.undefined()
+                    let chainId =
+                        if JsHeap.kind hostValue = JsHeap.ValueKind.number then JsHeap.intValue hostValue else 0L
+                    if not (usable data || chainId > 0L) then
+                        JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "TextDecoder input must be an ArrayBuffer or view")) |> ignore
+                    let bufferLength =
+                        if usable data then JsHeap.arrayLength data
+                        else intHidden buffer JsHeap.HiddenSlot.arrayBufferHostLength
+                    let byteOffset =
+                        if isDataView then intHidden input JsHeap.HiddenSlot.dataViewByteOffset
+                        elif isTypedView then intProperty input (JsHeap.nameLiteral "byteOffset")
+                        else 0L
+                    let byteLength =
+                        if isDataView then intHidden input JsHeap.HiddenSlot.dataViewByteLength
+                        elif isTypedView then intProperty input (JsHeap.nameLiteral "byteLength")
+                        else bufferLength
+                    if byteOffset < 0L || byteLength < 0L
+                       || byteOffset > bufferLength || byteLength > bufferLength - byteOffset then
+                        JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "TextDecoder view is out of bounds")) |> ignore
+                    if usable data then
+                        byteChainRange data 0L byteOffset byteLength
+                    else
+                        let hostOffset = intHidden buffer JsHeap.HiddenSlot.arrayBufferHostOffset
+                        byteChainRange (JsHeap.undefined()) chainId (hostOffset + byteOffset) byteLength
+            let fatal = JsHeap.arrayGetIndex state 1L = JsHeap.bool true
+            let ignoreBOM = JsHeap.arrayGetIndex state 2L = JsHeap.bool true
+            let mutable bomSeen = JsHeap.arrayGetIndex state 3L = JsHeap.bool true
+            let mutable needed = JsHeap.intValue (JsHeap.arrayGetIndex state 4L)
+            let mutable scalar = JsHeap.intValue (JsHeap.arrayGetIndex state 5L)
+            let mutable lower = JsHeap.intValue (JsHeap.arrayGetIndex state 6L)
+            let mutable upper = JsHeap.intValue (JsHeap.arrayGetIndex state 7L)
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable chunk = JsHeap.stringLiteral ""
+            let mutable chunkUnits = JsHeap.int 0L
+            let flushChunk () =
+                if JsHeap.intValue chunkUnits > 0L then
+                    out <- JsHeap.concat out chunk
+                    chunk <- JsHeap.stringLiteral ""
+                    chunkUnits <- JsHeap.int 0L
+            let appendCodeUnit code =
+                chunk <- JsHeap.concat chunk (fromCodeUnit code)
+                chunkUnits <- JsHeap.int (JsHeap.intValue chunkUnits + 1L)
+                if JsHeap.intValue chunkUnits >= 1024L then flushChunk()
+            let len = HostBuffer.length chain
+            let mutable i = 0L
+            while i < len do
+                let b = HostBuffer.byteAt chain i
+                let mutable cp = -1L
+                let mutable invalid = false
+                if needed = 0L then
+                    i <- i + 1L
+                    if b < 128L then cp <- b
+                    elif b >= 194L && b <= 223L then
+                        scalar <- b &&& 31L
+                        needed <- 1L
+                    elif b >= 224L && b <= 239L then
+                        scalar <- b &&& 15L
+                        needed <- 2L
+                        if b = 224L then lower <- 160L
+                        if b = 237L then upper <- 159L
+                    elif b >= 240L && b <= 244L then
+                        scalar <- b &&& 7L
+                        needed <- 3L
+                        if b = 240L then lower <- 144L
+                        if b = 244L then upper <- 143L
+                    else invalid <- true
+                elif b < lower || b > upper then
+                    // Reconsume the offending byte as a new lead byte.
+                    invalid <- true
+                    needed <- 0L
+                else
+                    i <- i + 1L
+                    scalar <- (scalar <<< 6) ||| (b &&& 63L)
+                    needed <- needed - 1L
+                    lower <- 128L
+                    upper <- 191L
+                    if needed = 0L then cp <- scalar
+                if invalid then
+                    if fatal then
+                        HostBuffer.release chain |> ignore
+                        resetTextDecoderState state
+                        JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "Invalid UTF-8 sequence")) |> ignore
+                    cp <- 65533L
+                    lower <- 128L
+                    upper <- 191L
+                if cp >= 0L then
+                    if not bomSeen then
+                        bomSeen <- true
+                        if cp = 65279L && not ignoreBOM then cp <- -1L
+                    if cp > 65535L then
+                        let supplementary = cp - 65536L
+                        appendCodeUnit (55296L + (supplementary >>> 10))
+                        appendCodeUnit (56320L + (supplementary &&& 1023L))
+                    elif cp >= 0L then appendCodeUnit cp
+            HostBuffer.release chain |> ignore
+            if not stream then
+                if needed <> 0L then
+                    if fatal then
+                        resetTextDecoderState state
+                        JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "Incomplete UTF-8 sequence")) |> ignore
+                    appendCodeUnit 65533L
+                bomSeen <- false
+                needed <- 0L
+                scalar <- 0L
+                lower <- 128L
+                upper <- 191L
+            JsHeap.arraySet state 3L (JsHeap.bool bomSeen) |> ignore
+            JsHeap.arraySet state 4L (JsHeap.int needed) |> ignore
+            JsHeap.arraySet state 5L (JsHeap.int scalar) |> ignore
+            JsHeap.arraySet state 6L (JsHeap.int lower) |> ignore
+            JsHeap.arraySet state 7L (JsHeap.int upper) |> ignore
+            flushChunk()
+            out
+
         and responseBodyChainId (response: JsHeap.Value) =
             let chainValue = JsHeap.hiddenGet response JsHeap.HiddenSlot.responseBodyChain
             if JsHeap.kind chainValue = JsHeap.ValueKind.number then JsHeap.intValue chainValue else 0L
@@ -958,6 +1179,47 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 || directHostChainId > 0L
                 || bufferHostChainId > 0L
 
+        and byteChainRange (source: JsHeap.Value) (chainId: int64) (start: int64) (len: int64) =
+            if chainId > 0L && not (usable source) then
+                let chain = HostBuffer.ofInt chainId
+                let chainLen = HostBuffer.length chain
+                if start = 0L && len = chainLen && HostBuffer.retain chain <> 0L then
+                    chain
+                elif start >= 0L && len >= 0L && start <= chainLen && len <= chainLen - start then
+                    HostBuffer.slice chain start len
+                else
+                    let builder = HostBuffer.beginBuilder()
+                    let mutable ok = 1L
+                    let mutable i = 0L
+                    while i < len && ok <> 0L do
+                        let sourceIndex = start + i
+                        let byte = if sourceIndex >= 0L && sourceIndex < chainLen then HostBuffer.byteAt chain sourceIndex else 0L
+                        ok <- HostBuffer.writeBuilderByte builder byte
+                        i <- i + 1L
+                    if ok = 0L then
+                        HostBuffer.abortBuilder builder |> ignore
+                        HostBuffer.none()
+                    else
+                        HostBuffer.commitBuilder builder
+            else
+                let builder = HostBuffer.beginBuilder()
+                let mutable ok = 1L
+                let mutable i = 0L
+                while i < len && ok <> 0L do
+                    let raw = JsHeap.getByValue source (JsHeap.int (start + i))
+                    let byte =
+                        if JsHeap.kind raw = JsHeap.ValueKind.number then
+                            JsHeap.intValue raw
+                        else
+                            0L
+                    ok <- HostBuffer.writeBuilderByte builder byte
+                    i <- i + 1L
+                if ok = 0L then
+                    HostBuffer.abortBuilder builder |> ignore
+                    HostBuffer.none()
+                else
+                    HostBuffer.commitBuilder builder
+
         and byteBodyChain (bodyValue: JsHeap.Value) =
             let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
             let lengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "length")
@@ -1002,27 +1264,8 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.arrayBufferHostOffset
                 let hostOffset =
                     if JsHeap.kind hostOffsetValue = JsHeap.ValueKind.number then JsHeap.intValue hostOffsetValue else 0L
-                let chain = HostBuffer.ofInt hostChainId
-                let start = hostOffset + (if bufferHostChainId > 0L then byteOffset else 0L)
-                let chainLen = HostBuffer.length chain
-                if start = 0L && len = chainLen && HostBuffer.retain chain <> 0L then
-                    chain
-                elif start >= 0L && len >= 0L && start <= chainLen && len <= chainLen - start then
-                    HostBuffer.slice chain start len
-                else
-                    let builder = HostBuffer.beginBuilder()
-                    let mutable ok = 1L
-                    let mutable i = 0L
-                    while i < len && ok <> 0L do
-                        let sourceIndex = start + i
-                        let byte = if sourceIndex >= 0L && sourceIndex < chainLen then HostBuffer.byteAt chain sourceIndex else 0L
-                        ok <- HostBuffer.writeBuilderByte builder byte
-                        i <- i + 1L
-                    if ok = 0L then
-                        HostBuffer.abortBuilder builder |> ignore
-                        HostBuffer.none()
-                    else
-                        HostBuffer.commitBuilder builder
+                byteChainRange (JsHeap.undefined()) hostChainId
+                    (hostOffset + (if bufferHostChainId > 0L then byteOffset else 0L)) len
             else
                 let source =
                     if usable bufferData then
@@ -1031,25 +1274,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                         directData
                     else
                         bodyValue
-                let sourceOffset =
-                    if usable bufferData then byteOffset else 0L
-                let builder = HostBuffer.beginBuilder()
-                let mutable ok = 1L
-                let mutable i = 0L
-                while i < len && ok <> 0L do
-                    let raw = JsHeap.getByValue source (JsHeap.int (sourceOffset + i))
-                    let byte =
-                        if JsHeap.kind raw = JsHeap.ValueKind.number then
-                            JsHeap.intValue raw
-                        else
-                            0L
-                    ok <- HostBuffer.writeBuilderByte builder byte
-                    i <- i + 1L
-                if ok = 0L then
-                    HostBuffer.abortBuilder builder |> ignore
-                    HostBuffer.none()
-                else
-                    HostBuffer.commitBuilder builder
+                byteChainRange source 0L (if usable bufferData then byteOffset else 0L) len
 
         and writeBodyChain (bodyValue: JsHeap.Value) =
             if byteBackedBody bodyValue then
@@ -1497,6 +1722,24 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.defineOwnData abortControllerCtorValue (JsHeap.nameLiteral "prototype") abortControllerProto |> ignore
         JsHeap.defineOwnData abortControllerProto (JsHeap.nameLiteral "constructor") abortControllerCtorValue |> ignore
         publish (JsHeap.nameLiteral "AbortController") abortControllerCtorValue |> ignore
+
+        let textDecoderProto =
+            JsObjectDef.defineDefault<TextDecoderBrand> [
+                JsObjectDef.method_ (JsHeap.nameLiteral "decode") textDecoderDecode
+            ]
+            |> JsObjectDef.defineGetter (JsHeap.nameLiteral "encoding")
+                (JsHeap.functionValue textDecoderEncoding (JsHeap.nameLiteral "get encoding")) false true
+            |> JsObjectDef.defineGetter (JsHeap.nameLiteral "fatal")
+                (JsHeap.functionValue textDecoderFatal (JsHeap.nameLiteral "get fatal")) false true
+            |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ignoreBOM")
+                (JsHeap.functionValue textDecoderIgnoreBOM (JsHeap.nameLiteral "get ignoreBOM")) false true
+            |> JsObjectDef.value
+        let textDecoderCtorValue = JsHeap.functionValue textDecoderCall (JsHeap.nameLiteral "TextDecoder")
+        JsHeap.hiddenSet textDecoderCtorValue JsHeap.HiddenSlot.constructImplementation
+            (JsHeap.functionValue textDecoderCtor (JsHeap.nameLiteral "TextDecoder.construct")) |> ignore
+        JsHeap.defineOwnData textDecoderCtorValue (JsHeap.nameLiteral "prototype") textDecoderProto |> ignore
+        JsHeap.defineOwnData textDecoderProto (JsHeap.nameLiteral "constructor") textDecoderCtorValue |> ignore
+        publish (JsHeap.nameLiteral "TextDecoder") textDecoderCtorValue |> ignore
 
         let responseProto =
             JsObjectDef.defineDefault<ResponseBrand> [
