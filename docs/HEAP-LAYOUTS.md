@@ -20,8 +20,8 @@ magic and the count field:
 | 3 | 2 / 0x42 | `[hdr][shapeId][props][dynMap][hidden]` | count (4) | 3 refs after shapeId | JS object | record |
 | 4 | 2 / 0x43 | `[hdr][parent][slots...]` | count | all | baseline closure environment | slots |
 | 5 | 3 / 0x42, 0x43 | `[hdr][funcIdx][companion][name][captures...]` | count | after funcIdx | JS function / closure | record |
-| 6a | 4 / 0x42, count < 0xFFFF | `[hdr: len 16][companion or Smi capacity][elems...]` | len, or Smi capacity in companion | companion + elems | small JS array; F# ResizeArray; coroutine activation; aux arrays | slots |
-| 6b | 4 / 0x42, count = 0xFFFF | `[hdr][len:32][cap:32][mapRef][elems...]` | cap | mapRef + len elems | large JS array (65,535+) | slots |
+| 6a | 4 / 0x42, count < 0xFFFF | `[hdr: len 16][companion or Smi capacity][elems...]` | max(len, reserved capacity) | companion + elems | small JS array; F# ResizeArray; coroutine activation; aux arrays | slots |
+| 6b | 4 / 0x42, count = 0xFFFF | `[hdr][len:32][cap:32][map or companion ref][elems...]` | cap | metadata ref + len elems | large JS array | slots |
 | 7 | 4 / 0x44 | as 6a/6b | as 6a/6b | none | ArrayBuffer backing store, one Smi per byte | bytes |
 | 8 | 5, count 1 | `[hdr][value]` | count | 1 | box (LowerToLowIR BoxLayout) | slots |
 | 9 | 5, count 4 | object layout (#3) under tag 5 | count | as #3 | symbol | record |
@@ -32,6 +32,13 @@ magic and the count field:
 | 14 | 11 / 0x42 | `[hdr: len 16][0][bytes...]` | len | none | F# `byte[]` | bytes |
 | 15 | 10 / 0x45 | as #13; field 0 weak, last field the collector's link | count | fields 1..n-2 by mask; field 0 weak | weak-key record (`HeapRecordKind.WeakKeyRecord`): the entries of the identity table behind `PhysicalHash` | record |
 | - | 7 | `[7][forwarded]` | of the original | 1 | forwarding during GC | collector-private |
+
+When a small array acquires named properties, its private companion stores the
+raw reserved capacity in the object's alignment word at +20. GC copies that
+word but does not trace it. A small-to-large relocation moves the same traced
+companion reference to the large header's `MapRef`; an array created directly in
+the large layout can still use a dynamic map there. Persisting both capacity
+and the companion preserves amortized growth and named property attributes.
 
 A weak-key record (#15) does not keep the referent of its first field alive. A collection that scans one (its own
 walk, or a dirty card that holds the field) links it into the weak chain through its last field (perf slot 180); once

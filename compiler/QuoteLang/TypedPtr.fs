@@ -134,11 +134,14 @@ type Arr<'T> with
 // JS Heap Structure Definitions
 // ============================================================================
 
-/// JS Array header: [packed:4 = tag:8|magic:8|length:16][companion:4]
+/// JS Array header: [packed:4 = tag:8|magic:8|length:16][companion-or-capacity:4].
+/// A small array with named properties retains its private companion at +4; the
+/// companion object's otherwise unused alignment word at +20 records the raw
+/// reserved element capacity (0 means use the visible length).
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsArrayHeader =
     val mutable Packed: uint32      // [tag:8|magic:8|length:16]
-    [<Js.IR.StructLayout.TaggedValue>] val mutable Companion: int32    // Companion/expando pointer
+    [<Js.IR.StructLayout.TaggedValue>] val mutable Companion: int32    // companion ref or Smi capacity
 
 /// JS Array element (compressed pointer)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
@@ -147,14 +150,15 @@ type JsArrayElem =
 
 /// Large array (heap tag 4, discriminated by packed bits 16-31 == 0xFFFF sentinel):
 /// flat layout [packed:4][length:4 full-32-bit][capacity:4][mapRef:4][elements...].
-/// MapRef = per-object dynamic-map ref (0 = none); GC-traced. Offsets/element base
-/// re-derive from this struct via Marshal.OffsetOf/SizeOf — never hand-maintained.
+/// MapRef is either a dynamic-map ref or the private companion inherited from a
+/// small array promoted past 65,534 elements; both are GC-traced.
+/// Offsets/element base re-derive from this struct via Marshal.OffsetOf/SizeOf.
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsLargeArrayHeader =
     val mutable Packed: uint32      // [tag:8|magic:8|0xFFFF sentinel]
     val mutable Length: int32       // full 32-bit element count
     val mutable Capacity: int32     // element capacity
-    [<Js.IR.StructLayout.TaggedValue>] val mutable MapRef: int32       // per-object dynamic-map ref (0 = none); GC-traced
+    [<Js.IR.StructLayout.TaggedValue>] val mutable MapRef: int32       // dynamic map or promoted private companion (0 = none)
 
 /// JS Object: FIXED 20-byte struct [packed:4][shapeId:4][props*:4][dynMap*:4][hidden*:4].
 /// Named-prop VALUES live out-of-line in the JsPropsArray that Props points to (slot 0 = proto
@@ -455,14 +459,16 @@ module Offsets =
     let DynMapCapacitySmi = int64 (Marshal.OffsetOf<JsDynMapHeader>("CapacitySmi"))
     let DynMapBuckets = int64 (Marshal.OffsetOf<JsDynMapHeader>("Buckets"))
 
-    // Small array layout: [packed:4 = tag:8|magic:8|length:16][companion:4][elements...]
+    // Small array: [packed:4][companion ref or Smi capacity:4][elements...].
+    // A private companion's raw reserved capacity uses its 24-byte object's
+    // otherwise unused alignment word at +20; the collector traces no ref there.
+    let ArrayCompanionCapacity = int64 (Marshal.SizeOf<JsObjectHeader>()) // = 20
     let ArrayLength = 0L       // Length is packed in header word (bits 16-31)
     let ArrayData = 8L         // Offset to array elements (after companion)
 
-    // Large array layout (SAME heap tag 4, discriminated by the small-length
-    // field == LargeArrayLengthSentinel): [packed:4][length:4 full-32-bit]
-    // [capacity:4][elements...]. Used once an array passes the 16-bit small cap.
-    // Single source of truth so the layout lives in one place.
+    // Large array (SAME heap tag 4, small length == LargeArrayLengthSentinel):
+    // [packed:4][length:4 full-32-bit][capacity:4][mapRef:4][elements...].
+    // MapRef holds a dynamic map or a promoted private companion.
     // Header magic of an array whose elements are raw data (Arr.createRaw: the backing store of an
     // ArrayBuffer). The collector sizes and moves it like any array but never reads its elements as references.
     let RawPayloadMagic = 0x44L
@@ -626,7 +632,7 @@ module JsFunction =
     let inline companionSlot (hdr: Ptr<JsFunctionHeader>) : Ptr<int32> =
         hdr .*-> fun h -> h.Companion
 
-/// JS Array accessors: [packed:4 = tag:8|magic:8|length:16][companion:4][elem0:4]...
+/// Small JS array accessors: [packed length:4][companion ref or Smi capacity:4][elem0:4]...
 module JsArray =
     /// Get typed header pointer from raw address
     let inline header (p: int64) : Ptr<JsArrayHeader> = ptr p

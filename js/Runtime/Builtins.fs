@@ -1292,9 +1292,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 if tag = 4L then
                     bumpCounter icSlowNonOrdinaryCounterAddr
                     // Array: check for .length intrinsic, then Array.prototype
-                    // Large layout (length bits = 0xFFFF): +4 is the 32-bit length, NOT a
-                    // companion; expandos live in the per-object dynamic map.
+                    // Large layout (length bits = 0xFFFF): +4 is the full length,
+                    // while MapRef is a dynamic map or a promoted companion.
                     let arrIsLarge = (((int64 (load32i ptr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let arrMapRef = if arrIsLarge then int64 (load32i (ptr + Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef)) else 0L
                     if propHash = lengthHash then
                         // Small: [tag:16|length:16] at offset 0. Large: length32 at +4.
                         let arrLen =
@@ -1306,7 +1307,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         // __proto__ on array → return ArrayProtoAddr
                         earlyResult <- Val (int32 (load64i(ctxAddr + arrayProtoOffset)))
                         protoOff <- -1L
-                    elif arrIsLarge then
+                    elif arrIsLarge && (arrMapRef = 0L || (arrMapRef &&& 7L) <> 0L || load8i (arrMapRef + QMarkers.heapBase()) <> 2L) then
                         let largeNameStr = load32i(icDataAddr + icNameStrOffset)
                         let mutable largeFound = 0L
                         if icAddrOk <> 0L && int32 largeNameStr <> 0 then
@@ -1316,8 +1317,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 largeFound <- 1L
                         if largeFound = 1L then protoOff <- -1L else protoOff <- arrayProtoOffset
                     else
-                        // Array expando companion lookup: companion object pointer at +4
-                        let companionRaw = int64 (load32i(ptr + 4L))
+                        // A promoted large array can retain the small array's private
+                        // shape-bearing expando companion at MapRef.
+                        let companionRaw = if arrIsLarge then arrMapRef else int64 (load32i(ptr + 4L))
                         let mutable found = 0L
                         if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i (companionRaw + QMarkers.heapBase()) = 2L then
                             let compAbs = companionRaw + QMarkers.heapBase()
@@ -2761,7 +2763,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let rec gcPauseStamp (slotAddr: int64) =
                 store64i slotAddr (gc_clock 1L) |> ignore
 
-            let rec gcObjectSizeAt (absPtr: int64) : int64 =
+            let rec gcObjectSizeAt (heapBase: int64) (absPtr: int64) : int64 =
                 let header = int64 (load32i absPtr)
                 let tag = header &&& 0xFFL
                 let slotCount = (header >>> 16) &&& 0xFFFFL
@@ -2773,8 +2775,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     let capacity =
                         if slotCount = 0xFFFFL then
                             int64 (load32int (absPtr + largeArrayCapacityOff))
-                        else
-                            slotCount
+                        else slotCount
                     let dataOff = if slotCount = 0xFFFFL then largeArrayDataOff else 8L
                     (dataOff + capacity * 4L + 7L) &&& ~~~7L
                 elif tag = 6L then
@@ -2789,10 +2790,17 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             int64 (load32int (absPtr + largeArrayCapacityOff))
                         else
                             let capOrCompanion = load32i (absPtr + 4L)
-                            if (int32 capOrCompanion &&& 7) = 1 then
-                                let rawCapacity = int64 (decodeSmi capOrCompanion)
-                                if rawCapacity > slotCount then rawCapacity else slotCount
-                            else slotCount
+                            let rawCapacity =
+                                if (int32 capOrCompanion &&& 7) = 1 then
+                                    int64 (decodeSmi capOrCompanion)
+                                elif int32 capOrCompanion <> 0 then
+                                    let mutable companion = int64 capOrCompanion + heapBase
+                                    while load8i companion = forwardMarker do
+                                        companion <- int64 (load32i (companion + 4L)) + heapBase
+                                    if load8i companion = 2L then int64 (load32int (companion + Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity))
+                                    else 0L
+                                else 0L
+                            if rawCapacity > slotCount then rawCapacity else slotCount
                     let dataOff = if slotCount = 0xFFFFL then largeArrayDataOff else 8L
                     (dataOff + capacity * 4L + 7L) &&& ~~~7L
                 // tag 5: a box (slotCount 1, 8 bytes) or a symbol (slotCount 4, the object
@@ -2844,7 +2852,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         elif not (gcIsValidForwardableHeader header) then
                             oldVal
                         else
-                            let objSize = gcObjectSizeAt absPtr
+                            let objSize = gcObjectSizeAt heapBase absPtr
                             let newAbsPtr = load64i oldAllocPtrAddr
                             if objSize <= 0L || newAbsPtr + objSize > oldCurEnd then
                                 // Old space is full: the live data does not fit. There is
@@ -3422,7 +3430,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let objSize =
                     if walkSize <> 0L then walkSize
                     elif walkFrom <> 0L then (4L + slotCount * 4L + 7L) &&& ~~~7L
-                    else gcObjectSizeAt oldScanPtr
+                    else gcObjectSizeAt heapBase oldScanPtr
                 let mapOff = oldScanPtr - oldGenBase
                 let mapBitsAddr = mapBitsBase + (mapOff >>> 6)
                 store8i mapBitsAddr (load8i mapBitsAddr ||| (1L <<< int ((mapOff >>> 3) &&& 7L))) |> ignore
@@ -3979,11 +3987,12 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     else valid <- 0L
                     pi <- pi + 1L
                 if valid = 1L then
-                    if (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
+                    if (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL || idx + 1L >= 0xFFFFL then
                         // Large flat layout stores elements at LargeArrayData. Mirrors the
                         // small path below but layout-aware, via the discriminating Arr.*.
-                        let arrLenL = int64 ((ptr<JsLargeArrayHeader> rawAbsPtr .*-> fun h -> h.Length) |> deref)
-                        let curCapL = int64 ((ptr<JsLargeArrayHeader> rawAbsPtr .*-> fun h -> h.Capacity) |> deref)
+                        let oldIsLarge = (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                        let arrLenL = if oldIsLarge then int64 ((ptr<JsLargeArrayHeader> rawAbsPtr .*-> fun h -> h.Length) |> deref) else (int64 (load32i rawAbsPtr)) >>> 16
+                        let curCapL = if oldIsLarge then int64 ((ptr<JsLargeArrayHeader> rawAbsPtr .*-> fun h -> h.Capacity) |> deref) else 0L
                         let newLenL = if idx + 1L > arrLenL then idx + 1L else arrLenL
                         if idx < arrLenL then
                             Arr.set rawAbsPtr idx (Val (int32 value))
@@ -3999,24 +4008,27 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let c0 = if dbl > newLenL then dbl else newLenL
                             let newCapL = if c0 < 16L then 16L else c0
                             let newArrL = Arr.create newCapL
+                            let oldArrL = Arr.open_ liveObjOff
                             let mutable ci = 0L
                             while ci < arrLenL do
-                                Arr.set newArrL ci (Arr.get rawAbsPtr ci)
+                                Arr.set newArrL ci (Arr.get oldArrL ci)
                                 ci <- ci + 1L
-                            store32i (newArrL + largeArrayMapRefOffset) (int32 (load32i(rawAbsPtr + largeArrayMapRefOffset))) |> ignore
+                            let oldMapOrCompanion = load32i(oldArrL + (if oldIsLarge then largeArrayMapRefOffset else 4L))
+                            if (int32 oldMapOrCompanion &&& 7) = 0 && int32 oldMapOrCompanion <> 0 then
+                                store32i (newArrL + largeArrayMapRefOffset) (int32 oldMapOrCompanion) |> ignore
                             while ci < idx do
                                 Arr.set newArrL ci (Val 7)
                                 ci <- ci + 1L
                             Arr.set newArrL idx (Val (int32 value))
                             Arr.setLength newArrL newLenL
-                            let newEndL = newArrL + 12L + newCapL * 4L
+                            let newEndL = newArrL + 16L + newCapL * 4L
                             let newAlignedL = (newEndL + 7L) &&& -8L
                             (if newAlignedL < load64i(ctxAddr + oldGenBaseOffset) then store64i(ctxAddr + allocPtrOffset) newAlignedL |> ignore)
-                            let oldHeaderL = int64 (load32i rawAbsPtr)
-                            store32i rawAbsPtr (int32 ((oldHeaderL &&& ~~~0xFFL) ||| 7L)) |> ignore
+                            let oldHeaderL = int64 (load32i oldArrL)
+                            store32i oldArrL (int32 ((oldHeaderL &&& ~~~0xFFL) ||| 7L)) |> ignore
                             let newOffsetL = heapRef newArrL
-                            maybeMarkWrite rawAbsPtr newOffsetL |> ignore
-                            store32i (rawAbsPtr + 4L) (int32 newOffsetL) |> ignore
+                            maybeMarkWrite oldArrL newOffsetL |> ignore
+                            store32i (oldArrL + 4L) (int32 newOffsetL) |> ignore
                         int64 value
                     else
                     // Numeric index: write element
@@ -4029,36 +4041,47 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         // Extension write: guard against alloc frontier collisions.
                         // Check if array's current end is at the allocation frontier.
                         // If anything was allocated after the array, we must relocate.
-                        let arrEnd = rawAbsPtr + 8L + arrLen * 4L
-                        let arrEndAligned = (arrEnd + 7L) &&& ~~~7L
                         let cur = load64i(ctxAddr + allocPtrOffset)
-                        // An array in old space is never at the frontier (old space lies above
-                        // the nursery): extending it in place would overwrite the next object.
-                        if arrEndAligned < cur || rawAbsPtr >= load64i(ctxAddr + oldGenBaseOffset) then
-                            // Collision: relocate array to allocation frontier and forward old header.
-                            let newLen = idx + 1L
-                            let newCap = if newLen < 4L then 8L else newLen * 2L
+                        let oldBase = load64i(ctxAddr + oldGenBaseOffset)
+                        let stored = load32i(rawAbsPtr + 4L)
+                        let storedCap =
+                            if (int32 stored &&& 7) = 1 then int64 (decodeSmi stored)
+                            elif int32 stored <> 0 then int64 (load32int (int64 stored + QMarkers.heapBase() + Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity))
+                            else 0L
+                        let cap = if storedCap > arrLen then storedCap else arrLen
+                        let reservedEnd = (rawAbsPtr + 8L + cap * 4L + 7L) &&& ~~~7L
+                        let newLen = idx + 1L
+                        let newAligned = (rawAbsPtr + 8L + newLen * 4L + 7L) &&& ~~~7L
+                        let allocEnd = load64i(ctxAddr + Js.Runtime.Context.ContextOffsets.AllocEnd)
+                        if (rawAbsPtr < oldBase && ((reservedEnd < cur && newLen > cap) || newAligned > allocEnd)) || (rawAbsPtr >= oldBase && newLen > cap) then
+                            // Relocate on collision or capacity exhaustion, preserving the expando companion.
+                            let newCap = if newLen < 4L then 8L elif newLen * 2L >= 0xFFFFL then 0xFFFEL else newLen * 2L
                             let newArr = Arr.create newCap
+                            let oldArr = Arr.open_ liveObjOff
                             let mutable ci = 0L
                             while ci < arrLen do
-                                Arr.set newArr ci (load32i(rawAbsPtr + 8L + ci * 4L))
+                                Arr.set newArr ci (Arr.get oldArr ci)
                                 ci <- ci + 1L
                             // Fill gap between old length and new index with array holes.
                             while ci < idx do
                                 Arr.set newArr ci (Val 7)
                                 ci <- ci + 1L
-                            // Preserve per-array companion pointer (+4 slot) on relocation.
-                            store32i (newArr + 4L) (int32 (load32i(rawAbsPtr + 4L))) |> ignore
+                            let companion = load32i(oldArr + 4L)
+                            if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
+                                store32i (newArr + 4L) (int32 companion) |> ignore
+                                store32i (int64 companion + QMarkers.heapBase() + Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity) (int32 newCap) |> ignore
+                            else
+                                store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                             Arr.set newArr idx (Val (int32 value))
                             Arr.setLength newArr newLen
                             let newEnd = newArr + 8L + newCap * 4L
                             let newAligned = (newEnd + 7L) &&& -8L
                             (if newAligned < load64i(ctxAddr + oldGenBaseOffset) then store64i(ctxAddr + allocPtrOffset) newAligned |> ignore)
-                            let oldHeader = int64 (load32i rawAbsPtr)
-                            store32i rawAbsPtr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
+                            let oldHeader = int64 (load32i oldArr)
+                            store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                             let newOffset = int32 (heapRef newArr)
-                            maybeMarkWrite rawAbsPtr (int64 newOffset) |> ignore
-                            store32i (rawAbsPtr + 4L) newOffset |> ignore
+                            maybeMarkWrite oldArr (int64 newOffset) |> ignore
+                            store32i (oldArr + 4L) newOffset |> ignore
                         else
                             // No collision: write in place and grow length.
                             // Fill gap between old length and new index with array holes.
@@ -4074,22 +4097,26 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             store32i rawAbsPtr (int32 newHeader) |> ignore
                             let pastEnd = rawAbsPtr + 8L + newLen * 4L
                             let aligned = (pastEnd + 7L) &&& -8L
-                            if aligned > cur then
+                            if rawAbsPtr < oldBase && aligned > cur then
                                 store64i(ctxAddr + allocPtrOffset) aligned |> ignore
                     int64 value
                 else
-                if (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = largeArrayLengthSentinel then
-                    // Large-array +4 is Length, not a companion object. Named
-                    // expandos live in the per-object dynamic map at MapRef.
+                let arrLarge = (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = largeArrayLengthSentinel
+                let companionRaw = load32i(rawAbsPtr + (if arrLarge then largeArrayMapRefOffset else 4L))
+                if arrLarge && ((int32 companionRaw = 0) || ((int32 companionRaw &&& 7) = 0 && load8i (int64 companionRaw + QMarkers.heapBase()) <> 2L)) then
+                    // Newly large arrays use a dynamic map; promoted arrays retain
+                    // their private shape-bearing companion in the same traced slot.
                     int64 (objDynMapSet liveObjOff liveNameStr value)
                 else
-                    // Non-numeric key: store on per-array companion object at +4.
-                    let companionRaw = load32i(rawAbsPtr + 4L)
                     let companionOff =
-                        if (int64 companionRaw &&& 7L) = 0L && int32 companionRaw <> 0 then companionRaw
+                        if (int32 companionRaw &&& 7) = 0 && int32 companionRaw <> 0 then companionRaw
                         else
+                            let capacity =
+                                if (int32 companionRaw &&& 7) = 1 then int64 (decodeSmi companionRaw)
+                                else (int64 (load32i rawAbsPtr)) >>> 16
                             let cOff = obj_create (Val 2)
-                            let arrHdr = ptr<JsArrayHeader> rawAbsPtr
+                            store32i (int64 cOff + QMarkers.heapBase() + Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity) (int32 capacity) |> ignore
+                            let arrHdr = JsArray.header (Arr.open_ liveObjOff)
                             (arrHdr .*-> fun h -> h.Companion) *<- int32 cOff
                             cOff
                     // Hash property name
@@ -5053,22 +5080,13 @@ let createObjGetArrayByNameBuiltin (ctxAddr: int64) : Builtin =
                         store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                         Val (int32 (load64i(ctxAddr + arrayProtoOffset)))
                     else
+                        let isLarge = (((int64 (load32i absPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                        let companionRaw = int64 (load32i(absPtr + (if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
                         let expVal =
-                            if (((int64 (load32i absPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
-                                // Large array: +4 is the Length field, not a companion.
-                                // Expandos live in the per-object dynamic map.
-                                objDynMapRead liveObj nameStr liveObj
-                            else
-                                let companionRaw = int64 (load32i(absPtr + 4L))
-                                if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
-                                    let compAbs = companionRaw + QMarkers.heapBase()
-                                    let compTag = load8i compAbs
-                                    if compTag = 2L then
-                                        objGetShapeChain compAbs hash2 liveObj nameStr
-                                    else
-                                        Val 3
-                                else
-                                    Val 3
+                            if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i (companionRaw + QMarkers.heapBase()) = 2L then
+                                objGetShapeChain (companionRaw + QMarkers.heapBase()) hash2 liveObj nameStr
+                            elif isLarge then objDynMapRead liveObj nameStr liveObj
+                            else Val 3
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then expVal
                         else
                             let arrProtoOff = Val (int32 (load64i(ctxAddr + arrayProtoOffset)))
@@ -5665,16 +5683,14 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
                     elif nameHash = protoHash then
                         Val (int32 (load64i(ctxAddr + arrayProtoOffset)))
                     else
-                        let companionRaw = if arrIsLarge then 0L else int64 (load32i(absPtr + 4L))
+                        let companionRaw = int64 (load32i(absPtr + (if arrIsLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
                         let expVal =
                             if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
                                 let compAbs = companionRaw + hb
                                 if (int64 (load32int compAbs) &&& 0xFFL) = 2L then
                                     objGetShapeChain compAbs nameHash liveObj (Val 0)
-                                else
-                                    Val 3
-                            else
-                                Val 3
+                                else Val 3
+                            else Val 3
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then expVal else lookupProtoByOffset arrayProtoOffset liveObj
                 elif heapTag = 6L then
                     if nameHash = sourceHash then
@@ -10496,22 +10512,26 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     arrTag <- int64 (load32int arrAbs) &&& 0xFFL
                 if arrTag <> 4L then
                     (int64 newValue)
-                elif (((int64 (load32i arrAbs)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
-                    // Large arrays carry a per-object dynamic-map ref in their header
-                    // (JsLargeArrayHeader.MapRef), so expando named properties go to
-                    // the same per-object map as ordinary objects — no global table.
-                    objDynMapSet objBits nameBits newValue |> ignore
-                    (int64 newValue)
                 else
-                    let companionRaw = int64 (load32i(arrAbs + 4L))
-                    let companionOff =
-                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
-                            Val (int32 companionRaw)
-                        else
-                            let cOff = (obj_create (Val 2))
-                            store32i(arrAbs + 4L) (int32 cOff) |> ignore
-                            cOff
-                    int64 (objSetNamedObjectProp companionOff nameBits newValue)
+                    let isLarge = (((int64 (load32i arrAbs)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let slotOffset = if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L
+                    let companionRaw = int64 (load32i(arrAbs + slotOffset))
+                    if isLarge && (companionRaw = 0L || (companionRaw &&& 7L) <> 0L || load8i (companionRaw + QMarkers.heapBase()) <> 2L) then
+                        objDynMapSet objBits nameBits newValue |> ignore
+                        (int64 newValue)
+                    else
+                        let companionOff =
+                            if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                                Val (int32 companionRaw)
+                            else
+                                let capacity =
+                                    if (companionRaw &&& 7L) = 1L then int64 (decodeSmi (Val (int32 companionRaw)))
+                                    else (int64 (load32i arrAbs)) >>> 16
+                                let cOff = obj_create (Val 2)
+                                store32i (int64 cOff + QMarkers.heapBase() + Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity) (int32 capacity) |> ignore
+                                store32i (Arr.open_ objBits + 4L) (int32 cOff) |> ignore
+                                cOff
+                        int64 (objSetNamedObjectProp companionOff nameBits newValue)
             let immediatePrimitiveKeyName (bits: int64) =
                 if bits = int64 jsUndefined then int64 (Str.literal "undefined")
                 elif bits = int64 jsNull then int64 (Str.literal "null")
@@ -12201,14 +12221,11 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                     // companion object, large arrays in their own dyn map).
                     if wantSymbols <> 0L then
                         let isLarge = ((packed >>> 16) &&& 0xFFFFL) = 0xFFFFL
-                        if isLarge then
-                            ownkeys_holderKeys (target) 0L mode
-                        else
-                            let companionRaw = int64 (load32i(absPtr + 4L))
-                            if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i ((ownkeys_liveBits companionRaw + QMarkers.heapBase())) = 2L then
-                                ownkeys_holderKeys (Val (int32 companionRaw)) 0L mode
-                            else
-                                ownkeys_emptyArray()
+                        let companionRaw = int64 (load32i(absPtr + (if isLarge then largeArrayMapRefOff else 4L)))
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i ((ownkeys_liveBits companionRaw + QMarkers.heapBase())) = 2L then
+                            ownkeys_holderKeys (Val (int32 companionRaw)) 0L mode
+                        elif isLarge then ownkeys_holderKeys target 0L mode
+                        else ownkeys_emptyArray()
                     else
                         // GC: the index keys are held as a raw address across the expando
                         // enumeration; the array itself is re-read from `target` afterwards.
@@ -12217,14 +12234,14 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                         let packedNow = int64 (load32i absNow)
                         let mutable expandoLen = 0L
                         let mutable expandoVal = 0L
-                        if ((packedNow >>> 16) &&& 0xFFFFL) = 0xFFFFL then
-                            expandoVal <- ownkeys_holderKeys (target) 0L mode
+                        let isLarge = ((packedNow >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                        let companionRaw = int64 (load32i(absNow + (if isLarge then largeArrayMapRefOff else 4L)))
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i ((ownkeys_liveBits companionRaw + QMarkers.heapBase())) = 2L then
+                            expandoVal <- ownkeys_holderKeys (Val (int32 companionRaw)) 0L mode
                             expandoLen <- Arr.length (Arr.open_ (Val (int32 expandoVal)))
-                        else
-                            let companionRaw = int64 (load32i(absNow + 4L))
-                            if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i ((ownkeys_liveBits companionRaw + QMarkers.heapBase())) = 2L then
-                                expandoVal <- ownkeys_holderKeys (Val (int32 companionRaw)) 0L mode
-                                expandoLen <- Arr.length (Arr.open_ (Val (int32 expandoVal)))
+                        elif isLarge then
+                            expandoVal <- ownkeys_holderKeys target 0L mode
+                            expandoLen <- Arr.length (Arr.open_ (Val (int32 expandoVal)))
                         if expandoLen = 0L then heapRef idx
                         else ownkeys_concatKeys (heapRef idx) expandoVal
                 elif heapTag = 1L then
@@ -13437,9 +13454,11 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 else
                                     0L
                         elif hdrTag = 2L then rawAbsPtr
-                        elif hdrTag = 4L && (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) <> 0xFFFFL then
-                            // A small array's named (expando) properties live on its companion object.
-                            let arrCompanion = int64 (load32i(rawAbsPtr + 4L))
+                        elif hdrTag = 4L then
+                            // Promoted arrays keep the same companion at MapRef; freshly
+                            // large arrays keep a dynamic map instead.
+                            let isLarge = (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                            let arrCompanion = int64 (load32i(rawAbsPtr + (if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
                             if (arrCompanion &&& 7L) = 0L && arrCompanion <> 0L && load8i (arrCompanion + QMarkers.heapBase()) = 2L then
                                 arrCompanion + QMarkers.heapBase()
                             else 0L
@@ -13721,11 +13740,25 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                             targetObj <- fwd
                             absPtr <- toAbsolute (Val (int32 fwd))
                             hdrTag <- int64 (JsString.tag (JsString.header absPtr))
+                if hdrTag = 4L then
+                    let large = (((int64 (load32int absPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let companionRaw = int64 (load32i(absPtr + (if large then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
+                    if companionRaw <> 0L && (companionRaw &&& 7L) = 0L then
+                        let companionBits = normalizeHeapBits companionRaw
+                        let companionAbs = companionBits + QMarkers.heapBase()
+                        if load8i companionAbs = 2L then
+                            targetObj <- Val (int32 companionBits)
+                            absPtr <- companionAbs
+                            hdrTag <- 2L
                 let targetHdr = JsObject.header absPtr
-                let curShapeId = int64 (JsObject.shapeId targetHdr)
-                let curTableIdx = curShapeId >>> 8
-                let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
-                let curPropCount = int64 (Shape.propCountPtr (Shape.header curBlk0) |> deref)
+                let curBlk0 =
+                    if hdrTag <> 4L then
+                        let curShapeId = int64 (JsObject.shapeId targetHdr)
+                        shapeTableBase + (curShapeId >>> 8) * shapeDescSize
+                    else 0L
+                let curPropCount =
+                    if curBlk0 <> 0L then int64 (Shape.propCountPtr (Shape.header curBlk0) |> deref)
+                    else 0L
 
                 let mutable foundFlags = -1L
                 let mutable foundValue = Val 3
@@ -13752,7 +13785,11 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     j <- j + 1L
 
                 if foundFlags = -1L then
-                    let mapRef = int64 ((JsObject.dynMapSlot targetHdr .*-> fun s -> s.Value) |> deref)
+                    let mapRef =
+                        if hdrTag <> 4L then int64 ((JsObject.dynMapSlot targetHdr .*-> fun s -> s.Value) |> deref)
+                        elif (((int64 (load32int absPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
+                            int64 (load32i(absPtr + Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef))
+                        else 0L
                     if mapRef <> 0L && (mapRef &&& 7L) = 0L then
                         let mapHdr = heapPtr<JsDynMapHeader> mapRef
                         let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
@@ -13976,15 +14013,16 @@ let createJsObjectDefinePropertyBuiltin
                 if writableVal = 5L then arrayFlags <- arrayFlags + 1L
                 if enumerableVal = 5L then arrayFlags <- arrayFlags + 2L
                 if configurableVal = 5L then arrayFlags <- arrayFlags + 4L
-                // Small arrays keep expando properties on a companion object.
+                // A promoted large array may retain the small array's private
+                // companion at MapRef; only that holder has shape descriptors.
                 let mutable arrAbs = load64i (ctxAddr + targetRootOffset) + QMarkers.heapBase()
                 while load8i arrAbs = 7L do
                     arrAbs <- int64 (load32i(arrAbs + 4L)) + QMarkers.heapBase()
                 let packedArr = int64 (load32i arrAbs)
-                if ((packedArr >>> 16) &&& 0xFFFFL) <> 0xFFFFL then
-                    let companionRaw = int64 (load32i(arrAbs + 4L))
-                    if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i (companionRaw + QMarkers.heapBase()) = 2L then
-                        callIndirect3 objSetPropFlagsAddr companionRaw (load64i (ctxAddr + nameRootOffset)) arrayFlags |> ignore
+                let isLarge = ((packedArr >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                let companionRaw = int64 (load32i(arrAbs + (if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
+                if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i (companionRaw + QMarkers.heapBase()) = 2L then
+                    callIndirect3 objSetPropFlagsAddr companionRaw (load64i (ctxAddr + nameRootOffset)) arrayFlags |> ignore
                 let arrayResult = load64i (ctxAddr + targetRootOffset)
                 store64i (ctxAddr + targetRootOffset) 0L |> ignore
                 store64i (ctxAddr + nameRootOffset) 0L |> ignore
@@ -18477,10 +18515,10 @@ let createReflectDeletePropertyBuiltin () : Builtin =
                         i <- i + 1L
                     if valid && index < Arr.length abs then
                         Arr.set abs index (Val 7)
-                    if ((int64 (load32int abs) >>> 16) &&& 0xFFFFL) <> 0xFFFFL then
-                        let companion = load32i (abs + 4L)
-                        if (int64 companion) <> 0L && ((int64 companion) &&& 7L) = 0L then owner <- companion
-                        else owner <- Val 0
+                    let isLarge = ((int64 (load32int abs) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let companion = load32i (abs + (if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L))
+                    if (int64 companion) <> 0L && ((int64 companion) &&& 7L) = 0L
+                       && load8i (toAbsolute companion) = 2L then owner <- companion
                     else owner <- Val 0
                 if (int64 owner) <> 0L then
                     let mutable ownerAbs = toAbsolute (owner)
