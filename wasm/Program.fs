@@ -361,9 +361,9 @@ let testExecution() =
     let compile name bytes = new WasmCompile.CompiledModule(validated name bytes)
     use addModule = compile "add" add
     use nativeAdd = addModule.Instantiate()
-    assertEqual "validated native add" 42 (nativeAdd.Invoke(0, [|20; 22|]))
-    assertEqual "validated signed overflow" Int32.MinValue (nativeAdd.Invoke(0, [|int64 Int32.MaxValue; 1L|]))
-    assertEqual "validated signed underflow" Int32.MaxValue (nativeAdd.Invoke(0, [|int64 Int32.MinValue; -1L|]))
+    assertEqual "validated native add" 42L (nativeAdd.Invoke(0, [|20; 22|]))
+    assertEqual "validated signed overflow" (int64 Int32.MinValue) (nativeAdd.Invoke(0, [|int64 Int32.MaxValue; 1L|]))
+    assertEqual "validated signed underflow" (int64 Int32.MaxValue) (nativeAdd.Invoke(0, [|int64 Int32.MinValue; -1L|]))
     rejectsArgument "validated bad export" (fun () -> nativeAdd.Invoke(1, [|20; 22|]) |> ignore)
     rejectsArgument "validated bad arity" (fun () -> nativeAdd.Invoke(0, [|20|]) |> ignore)
     let manyArgs exportIndex =
@@ -371,7 +371,7 @@ let testExecution() =
             [[32uy;18uy;32uy;0uy;107uy]; [for i in 1..19 do yield! [65uy;byte i]] @ [16uy;0uy]]
     use manyModule = compile "19 native parameters" (manyArgs 1)
     use many = manyModule.Instantiate()
-    assertEqual "native argument order beyond JS packet limit" 18 (many.Invoke(1,[||]))
+    assertEqual "native argument order beyond JS packet limit" 18L (many.Invoke(1,[||]))
     rejected "host call wider than JS packet" (manyArgs 0)
     // Exercise the top parameter-mask bit, and pass a noncanonical NaN
     // payload as raw bits (never via a numeric conversion on the host).
@@ -382,7 +382,7 @@ let testExecution() =
     assertEqual "last host parameter is f64" (1 <<< 15) (tail.CallableSignature(0)).F64ParameterMask
     let tailArgs = Array.zeroCreate<int64> 16
     tailArgs.[15] <- 0xfff81234deadbeefUL |> int64
-    assertEqual "raw NaN payload reaches Wasm" (int32 0xdeadbeefu) (tail.Invoke(0, tailArgs))
+    assertEqual "raw NaN payload reaches Wasm" (int64 (int32 0xdeadbeefu)) (tail.Invoke(0, tailArgs))
     // The exported caller precedes its private callee. Return only the high
     // word so narrowing either side of the internal link is observable.
     let wideForward =
@@ -393,23 +393,23 @@ let testExecution() =
     use wideLink = wideLinkModule.Instantiate()
     (wideLinkModule :> IDisposable).Dispose()
     assertEqual "forward link retains wide values and code after module release"
-        Int32.MinValue (wideLink.Invoke(0,[|int64 Int32.MinValue|]))
+        (int64 Int32.MinValue) (wideLink.Invoke(0,[|int64 Int32.MinValue|]))
     // f(x) = imported h(x) + x. A nested invocation must preserve the outer x and
     // share its depth budget, even when h dispatches into a different instance.
     let importBytes = Convert.FromHexString("0061736d0100000001060160017f017f02070101650168000003020100070501016600010a0b0109002000100020006a0b")
     use importModule = compile "reentrant native function import" importBytes
-    let mutable again : int32 -> int32 = id
+    let mutable again : int32 -> int64 = int64
     use firstImport = importModule.Instantiate(fun i args ->
         assertEqual "callback ordinal" 0 i
-        if args.[0] = 0 then 42L else int64 (again (args.[0]-1)))
-    use secondImport = importModule.Instantiate(fun _ args -> int64 (firstImport.Invoke(1, [|int64 args.[0]|])))
+        if args.[0] = 0 then 42L else again (args.[0]-1))
+    use secondImport = importModule.Instantiate(fun _ args -> firstImport.Invoke(1, [|int64 args.[0]|]))
     again <- fun n -> secondImport.Invoke(1,[|int64 n|])
-    assertEqual "nested cross-instance arguments" 46 (firstImport.Invoke(1,[|2|]))
+    assertEqual "nested cross-instance arguments" 46L (firstImport.Invoke(1,[|2|]))
     let exhausted =
         try firstImport.Invoke(1,[|1000|]) |> ignore; false
         with WasmCompile.WasmTrap WasmCompile.Trap.CallDepth -> true
     assertEqual "callback recursion shares native depth limit" true exhausted
-    assertEqual "callback depth trap does not poison instance" 43 (firstImport.Invoke(1,[|1|]))
+    assertEqual "callback depth trap does not poison instance" 43L (firstImport.Invoke(1,[|1|]))
     printfn "PASS checked reentrant Wasm imports"
     use callModule = compile "call_sub" directCall
     use nativeCall = callModule.Instantiate()
@@ -422,7 +422,7 @@ let testExecution() =
         try eager.Invoke(0, [|0|]) |> ignore; false
         with WasmCompile.WasmTrap WasmCompile.Trap.DivideByZero -> true
     assertEqual "unselected operand traps" true eagerTrapped
-    assertEqual "select recovers after trap" 42 (eager.Invoke(0, [|3|]))
+    assertEqual "select recovers after trap" 42L (eager.Invoke(0, [|3|]))
     rejected "select with mismatched types" (conditional [0x42uy; 1uy; 0x41uy; 2uy; 0x41uy; 0uy; 0x1buy])
     validated "unreachable select with unknown result" (conditional [0x00uy; 0x1buy]) |> ignore
     rejected "unreachable select retains concrete type" (conditional [0x00uy; 0x42uy; 2uy; 0x41uy; 0uy; 0x1buy])
@@ -433,9 +433,9 @@ let testExecution() =
                      0x05uy; 0x41uy; 7uy; 0x0buy; 0x1auy; 0x41uy; 0uy; 0x28uy; 2uy; 0uy; 0x6auy]
     use conditionalModule = compile "conditional effects" conditionalStore
     use selected = conditionalModule.Instantiate()
-    assertEqual "unselected arm does not store" 9 (selected.Invoke(0, [|0|]))
-    assertEqual "discarded result preserves selected store" 40 (selected.Invoke(0, [|1|]))
-    assertEqual "next branch observes prior store" 40 (selected.Invoke(0, [|0|]))
+    assertEqual "unselected arm does not store" 9L (selected.Invoke(0, [|0|]))
+    assertEqual "discarded result preserves selected store" 40L (selected.Invoke(0, [|1|]))
+    assertEqual "next branch observes prior store" 40L (selected.Invoke(0, [|0|]))
     let selectedTrap =
         conditional [0x20uy; 0uy; 0x04uy; 0x40uy; 0x41uy; 0x7fuy; 0x28uy; 2uy; 0uy
                      0x1auy; 0x0buy; 0x41uy; 42uy]
@@ -447,7 +447,7 @@ let testExecution() =
             false
         with WasmCompile.WasmTrap _ -> true
     assertEqual "discarded load traps in selected arm" true trapped
-    assertEqual "unselected arm does not trap" 42 (trapInstance.Invoke(0, [|0|]))
+    assertEqual "unselected arm does not trap" 42L (trapInstance.Invoke(0, [|0|]))
     rejected "branch cannot consume outer operand" (conditional [0x41uy; 9uy; 0x20uy; 0uy; 0x04uy; 0x40uy; 0x1auy; 0x41uy; 9uy; 0x0buy])
     rejected "value conditional without else" (conditional [0x20uy; 0uy; 0x04uy; i32; 0x41uy; 1uy; 0x0buy])
     printfn "PASS validated conditional effects and traps"
@@ -455,14 +455,14 @@ let testExecution() =
     let countdownBody = [3uy; i32; 32uy; 0uy; 65uy; 1uy; 107uy; 34uy; 0uy; 13uy; 0uy; 65uy; 42uy; 11uy]
     use countdownModule = compile "countdown" (conditional countdownBody)
     use countdown = countdownModule.Instantiate()
-    assertEqual "last fuel unit permits loop fallthrough" 42 (countdown.Invoke(0, [|99999|]))
+    assertEqual "last fuel unit permits loop fallthrough" 42L (countdown.Invoke(0, [|99999|]))
     let exhausted =
         try
             countdown.Invoke(0, [|100000|]) |> ignore
             false
         with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> true
     assertEqual "loop budget interrupts an otherwise finite call" true exhausted
-    assertEqual "fresh budget after a trap" 42 (countdown.Invoke(0, [|1|]))
+    assertEqual "fresh budget after a trap" 42L (countdown.Invoke(0, [|1|]))
     use budgetImport = importModule.Instantiate(fun _ args ->
         let values = [|int64 args.[0]|]
         countdown.Invoke(0,values) |> ignore
@@ -471,7 +471,7 @@ let testExecution() =
         try budgetImport.Invoke(1,[|55000|]) |> ignore; false
         with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> true
     assertEqual "sibling calls from one callback share execution fuel" true sharedFuel
-    assertEqual "fresh fuel on next imported call" 43 (budgetImport.Invoke(1,[|1|]))
+    assertEqual "fresh fuel on next imported call" 43L (budgetImport.Invoke(1,[|1|]))
     let twice = binary [([i32], [i32])] [0; 0] false "twice" 1
                     [countdownBody; [32uy; 0uy; 16uy; 0uy; 26uy; 32uy; 0uy; 16uy; 0uy; 15uy; 0uy]]
     use twiceModule = compile "shared fuel" twice
@@ -482,15 +482,15 @@ let testExecution() =
             false
         with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> true
     assertEqual "direct calls spend one invocation budget" true combinedExhausted
-    assertEqual "explicit return skips trailing trap" 42 (twiceInstance.Invoke(1, [|2|]))
+    assertEqual "explicit return skips trailing trap" 42L (twiceInstance.Invoke(1, [|2|]))
     // Table index zero exits the inner block; other indices take the outer label with the same value.
     use tableModule = compile "branch table" (conditional [2uy; i32; 2uy; i32; 65uy; 40uy; 32uy; 0uy; 14uy; 1uy; 0uy; 1uy; 11uy; 65uy; 2uy; 106uy; 11uy])
     use table = tableModule.Instantiate()
-    assertEqual "branch table inner value" 42 (table.Invoke(0, [|0|]))
-    assertEqual "branch table nonlocal value" 40 (table.Invoke(0, [|-1|]))
+    assertEqual "branch table inner value" 42L (table.Invoke(0, [|0|]))
+    assertEqual "branch table nonlocal value" 40L (table.Invoke(0, [|-1|]))
     use labelModule = compile "function label" (conditional [65uy; 19uy; 12uy; 0uy; 0uy])
     use label = labelModule.Instantiate()
-    assertEqual "implicit function label bypasses unreachable" 19 (label.Invoke(0, [|0|]))
+    assertEqual "implicit function label bypasses unreachable" 19L (label.Invoke(0, [|0|]))
     use unreachableModule = compile "unreachable arm" (conditional [32uy; 0uy; 4uy; i32; 0uy; 5uy; 65uy; 23uy; 11uy])
     use deadArm = unreachableModule.Instantiate()
     let unreachable =
@@ -499,7 +499,7 @@ let testExecution() =
             false
         with WasmCompile.WasmTrap WasmCompile.Trap.Unreachable -> true
     assertEqual "selected unreachable instruction traps" true unreachable
-    assertEqual "recover after unreachable" 23 (deadArm.Invoke(0, [|0|]))
+    assertEqual "recover after unreachable" 23L (deadArm.Invoke(0, [|0|]))
     rejected "invalid branch depth" (conditional [65uy; 1uy; 12uy; 1uy])
     rejected "branch table requires matching target signatures" (conditional [2uy; 0x40uy; 65uy; 1uy; 32uy; 0uy; 14uy; 1uy; 0uy; 1uy; 11uy; 65uy; 0uy])
     rejected "polymorphic br_if retains concrete fallthrough operand" (conditional [0uy; 13uy; 0uy; 65uy; 7uy])
@@ -511,7 +511,7 @@ let testExecution() =
     let overlappingTable finalIndex =
         Convert.FromHexString("0061736d0100000001060160017f017f030302000004040170000107050101660000090d020041000b01000041000b01" +
                               finalIndex + "0a10020900200041001100000b040020000b")
-    let expectCallTrap name reason (run: unit -> int32) =
+    let expectCallTrap name reason run =
         let actual =
             try run() |> ignore; None
             with WasmCompile.WasmTrap why -> Some why
@@ -521,7 +521,7 @@ let testExecution() =
     expectCallTrap "indirect recursion bounded" WasmCompile.Trap.CallDepth (fun () -> selfTable.Invoke(0, [|0|]))
     use overwrittenModule = compile "overwritten indirect recursion" (overlappingTable "01")
     use overwritten = overwrittenModule.Instantiate()
-    assertEqual "final table replaces the recursive edge" 19 (overwritten.Invoke(0, [|19|]))
+    assertEqual "final table replaces the recursive edge" 19L (overwritten.Invoke(0, [|19|]))
     rejectsArgument "private table is not a host entry" (fun () -> overwritten.Invoke(1, [|19|]) |> ignore)
     // The first segment installs (i64)->void at slot zero. Only the final
     // contents of an exported table must fit the host signature boundary.
@@ -532,7 +532,10 @@ let testExecution() =
             "090e020041000b01000041" + offset + "0b02" + target + "01" +
             "0a090202000b040020010b")
     rejected "invalid table export index" (exposedTable "01" "00" "01")
-    rejected "exposed final i64 signature" (exposedTable "00" "00" "00")
+    use wideTableModule = compile "exposed final i64 signature" (exposedTable "00" "00" "00")
+    use wideTable = wideTableModule.Instantiate()
+    assertEqual "final table target accepts i64" 1 (wideTable.CallableSignature(0).I64ParameterMask)
+    wideTable.Invoke(0,[|Int64.MinValue|]) |> ignore
     use publicTableModule = compile "exported final table" (exposedTable "00" "00" "01")
     use publicTable = publicTableModule.Instantiate()
     assertEqual "table descriptor" (WasmEngine.Validation.ExportDescriptor.Table "t") (publicTableModule.ExportAt(0))
@@ -544,7 +547,7 @@ let testExecution() =
     let tableSignature = publicTable.CallableSignature(1)
     assertEqual "table callable signature" (2, 0, true)
         (tableSignature.Arity, tableSignature.F64ParameterMask, tableSignature.ReturnsI32)
-    assertEqual "table-only function arguments" 42 (publicTable.Invoke(1, [|19; 42|]))
+    assertEqual "table-only function arguments" 42L (publicTable.Invoke(1, [|19; 42|]))
     rejectsArgument "overwritten target has no host entry" (fun () -> publicTable.Invoke(0, [|0|]) |> ignore)
     use badTableModule = compile "table initializer does not fit" (exposedTable "00" "02" "01")
     expectCallTrap "table initialization bounds" WasmCompile.Trap.TableBounds (fun () ->
@@ -555,15 +558,15 @@ let testExecution() =
     let recursiveBody yes no = [32uy;0uy;4uy;i32] @ yes @ [5uy] @ no @ [11uy]
     use countModule = compile "direct recursive return" (conditional (recursiveBody (childCall @ [65uy;1uy;106uy]) [65uy;0uy]))
     use count = countModule.Instantiate()
-    assertEqual "32 simultaneously entered frames" 31 (count.Invoke(0,[|31|]))
+    assertEqual "32 simultaneously entered frames" 31L (count.Invoke(0,[|31|]))
     expectCallTrap "33rd frame rejected" WasmCompile.Trap.CallDepth (fun () -> count.Invoke(0,[|32|]))
-    assertEqual "recursive call recovers after depth trap" 7 (count.Invoke(0,[|7|]))
+    assertEqual "recursive call recovers after depth trap" 7L (count.Invoke(0,[|7|]))
     use treeModule = compile "branching recursion" (conditional (recursiveBody (childCall @ childCall @ [106uy]) [65uy;1uy]))
     use tree = treeModule.Instantiate()
     // Only 16,383 entries and 14 simultaneous frames: neither depth nor entry
     // fuel explains this trap. Function-body work is shared by both branches.
     expectCallTrap "shared call work exhausted" WasmCompile.Trap.FuelExhausted (fun () -> tree.Invoke(0,[|13|]))
-    assertEqual "sibling calls neither leak depth nor reset work" 256 (tree.Invoke(0,[|8|]))
+    assertEqual "sibling calls neither leak depth nor reset work" 256L (tree.Invoke(0,[|8|]))
     printfn "PASS bounded recursive Wasm calls"
     let mixed =
         binary [([i64], [i64]); ([i32], [i32])] [0; 1] false "roundtrip64" 1
@@ -572,21 +575,21 @@ let testExecution() =
     use mixedModule = compile "mixed i32/i64 call" mixed
     use mixedInstance = mixedModule.Instantiate()
     for expected in [0; 7; -1; Int32.MinValue] do
-        assertEqual "i64 high half survives internal call" expected (mixedInstance.Invoke(1, [|int64 expected|]))
+        assertEqual "i64 high half survives internal call" (int64 expected) (mixedInstance.Invoke(1, [|int64 expected|]))
     let privateWide name body =
         compile name (binary [([i32], [i32])] [0] true name 0 [body])
     use bits64 = privateWide "pop64" [32uy;0uy;172uy;123uy;167uy]
     use count64 = bits64.Instantiate()
-    assertEqual "i64 popcount includes high bits" 64 (count64.Invoke(0,[|-1|]))
-    assertEqual "i64 popcount sign-extended minimum" 33 (count64.Invoke(0,[|int64 Int32.MinValue|]))
+    assertEqual "i64 popcount includes high bits" 64L (count64.Invoke(0,[|-1|]))
+    assertEqual "i64 popcount sign-extended minimum" 33L (count64.Invoke(0,[|int64 Int32.MinValue|]))
     rejectsArgument "private i64 cannot be invoked via JS-style entry" (fun () -> mixedInstance.Invoke(0,[|7|]) |> ignore)
     // i64.store starts four bytes before this load32_s; the low half is zero.
     use highMemory = privateWide "i64_memory"
                         [65uy;0uy;32uy;0uy;173uy;66uy;32uy;134uy;55uy;3uy;0uy
                          65uy;0uy;52uy;2uy;4uy;66uy;32uy;135uy;167uy]
     use highBytes = highMemory.Instantiate()
-    assertEqual "wide store and sign-extending load preserve bit 63" -1 (highBytes.Invoke(0, [|int64 Int32.MinValue|]))
-    assertEqual "positive high half does not sign-extend" 0 (highBytes.Invoke(0, [|1|]))
+    assertEqual "wide store and sign-extending load preserve bit 63" -1L (highBytes.Invoke(0, [|int64 Int32.MinValue|]))
+    assertEqual "positive high half does not sign-extend" 0L (highBytes.Invoke(0, [|1|]))
     // i64.min / sign_extend(arg), dropping its result cannot suppress div/0 or overflow.
     let wideMinimum = [66uy] @ List.replicate 9 128uy @ [127uy]
     use wideDiv = privateWide "i64_div" (wideMinimum @ [32uy;0uy;172uy;127uy;26uy;65uy;42uy])
@@ -596,16 +599,19 @@ let testExecution() =
             try divideWide.Invoke(0, [|int64 arg|]) |> ignore; None
             with WasmCompile.WasmTrap why -> Some why
         assertEqual "i64 division trap" (Some reason) actual
-    assertEqual "i64 division recovers" 42 (divideWide.Invoke(0,[|2|]))
+    assertEqual "i64 division recovers" 42L (divideWide.Invoke(0,[|2|]))
     rejected "i64 not an i32 block result" (conditional [2uy;i32;66uy;0uy;11uy])
     rejected "i64 value cannot index memory" (conditional [66uy;0uy;40uy;2uy;0uy])
-    rejected "i64 export not supported by page bridge" add64
+    use add64Module = compile "public exact i64 addition" add64
+    use wideAdd = add64Module.Instantiate()
+    assertEqual "odd i64 above JS Number precision" 9007199254740993L (wideAdd.Invoke(0, [|9007199254740992L; 1L|]))
+    assertEqual "public i64 signed wrap" Int64.MinValue (wideAdd.Invoke(0, [|Int64.MaxValue; 1L|]))
     printfn "PASS checked internal i64 execution"
     let f64Const value = 0x44uy :: (BitConverter.DoubleToInt64Bits value |> BitConverter.GetBytes |> Array.toList)
     let floatResult name expected body =
         use m = privateWide name body
         use inst = m.Instantiate()
-        assertEqual name expected (inst.Invoke(0, [|0|]))
+        assertEqual name (int64 expected) (inst.Invoke(0, [|0|]))
     // Reinterpret roundtrips must preserve even a NaN's noncanonical payload.
     floatResult "float memory payload" 0x1234567
         ([65uy;0uy] @ f64Const (BitConverter.Int64BitsToDouble 0x7ff8000001234567L) @
@@ -634,14 +640,14 @@ let testExecution() =
     let liveBytes = Convert.FromHexString("0061736d0100000001060160017f017f03020100050401010101070902016d0200016600000a1801160041012000ac4220863700004101290000422088a70b")
     use liveModule = compile "fixed exported memory" liveBytes
     use ownedLive = liveModule.Instantiate()
-    assertEqual "owned exported words preserve high half" Int32.MinValue (ownedLive.Invoke(0,[|int64 Int32.MinValue|]))
+    assertEqual "owned exported words preserve high half" (int64 Int32.MinValue) (ownedLive.Invoke(0,[|int64 Int32.MinValue|]))
     let logicalLength = 65536
     let words = Marshal.AllocHGlobal(logicalLength * sizeof<int>)
     try
         // Model the JS raw array: untouched bytes are zero, stored bytes are Smis.
         for i = 0 to logicalLength - 1 do Marshal.WriteInt32(words, 4*i, 0)
         use borrowed = liveModule.Instantiate(words, logicalLength)
-        assertEqual "borrowed wide unaligned store/load" -2147483647 (borrowed.Invoke(0,[|-2147483647|],words,logicalLength))
+        assertEqual "borrowed wide unaligned store/load" -2147483647L (borrowed.Invoke(0,[|-2147483647|],words,logicalLength))
         let slots = [|for i in 1..8 -> Marshal.ReadInt32(words, i*4)|]
         assertEqual "Wasm stores real Smi bytes" [|1;1;1;1;9;1;1;1025|] slots
         rejectsArgument "wrong backing length" (fun () -> borrowed.Invoke(0,[|1|],words,logicalLength-1) |> ignore)
@@ -659,19 +665,19 @@ let testExecution() =
     use dataModule = compile "large active data" largeData
     use dataInstance = dataModule.Instantiate()
     assertEqual "active data above the compiler byte limit initializes at its declared offset"
-        231 (dataInstance.Invoke(0,[|70016|]))
+        231L (dataInstance.Invoke(0,[|70016|]))
     let growThenSize = binary [([i32],[i32])] [0] true "grow" 0
                            [[63uy;0uy;32uy;0uy;64uy;0uy;26uy;63uy;0uy;107uy]]
     use growModule = compile "ordered memory.size and dropped memory.grow" growThenSize
     use growInstance = growModule.Instantiate()
     // Return old minus new. Delaying the first memory.size across the growth
     // or optimizing away the dropped grow would incorrectly produce zero.
-    assertEqual "ordered sizes around dropped grow" -3 (growInstance.Invoke(0,[|3|]))
-    assertEqual "implicit max is the page policy cap" 0 (growInstance.Invoke(0,[|1|]))
+    assertEqual "ordered sizes around dropped grow" -3L (growInstance.Invoke(0,[|3|]))
+    assertEqual "implicit max is the page policy cap" 0L (growInstance.Invoke(0,[|1|]))
     rejected "reserved memory index on grow" (conditional [32uy;0uy;64uy;1uy])
     printfn "PASS bounded private Wasm growth"
-    assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
-    assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
+    assertEqual "validated direct subtraction" 12L (nativeCall.Invoke(1, [|19; 7|]))
+    assertEqual "validated direct subtraction negative" -12L (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]
     let exchange =
         binary [([i32], [i32]); ([i32; i32], [i32])] [0; 1] true "exchange" 1
@@ -681,8 +687,8 @@ let testExecution() =
     use checkedModule = compile "checked memory" exchange
     use firstMemory = checkedModule.Instantiate()
     use secondMemory = checkedModule.Instantiate()
-    assertEqual "first memory starts zeroed" 0 (firstMemory.Invoke(1, [|0; 29|]))
-    assertEqual "instances own separate memory" 0 (secondMemory.Invoke(1, [|0; 7|]))
+    assertEqual "first memory starts zeroed" 0L (firstMemory.Invoke(1, [|0; 29|]))
+    assertEqual "instances own separate memory" 0L (secondMemory.Invoke(1, [|0; 7|]))
     for address in [-1; Int32.MinValue; 65533] do
         let trapped =
             try
@@ -690,9 +696,9 @@ let testExecution() =
                 false
             with WasmCompile.WasmTrap _ -> true
         assertEqual "checked memory traps across a direct call" true trapped
-    assertEqual "trap skips caller store and next call recovers" 29 (firstMemory.Invoke(1, [|0; 42|]))
-    assertEqual "other instance unaffected by traps" 7 (secondMemory.Invoke(1, [|0; 0|]))
-    assertEqual "last complete word is readable" 0 (firstMemory.Invoke(1, [|65532; 43|]))
+    assertEqual "trap skips caller store and next call recovers" 29L (firstMemory.Invoke(1, [|0; 42|]))
+    assertEqual "other instance unaffected by traps" 7L (secondMemory.Invoke(1, [|0; 0|]))
+    assertEqual "last complete word is readable" 0L (firstMemory.Invoke(1, [|65532; 43|]))
     (checkedModule :> IDisposable).Dispose()
     let refused =
         try
@@ -701,7 +707,7 @@ let testExecution() =
         with :? ObjectDisposedException -> true
     assertEqual "disposed module refuses new instances" true refused
     (secondMemory :> IDisposable).Dispose()
-    assertEqual "surviving instance keeps executable code and memory" 43 (firstMemory.Invoke(1, [|0; 44|]))
+    assertEqual "surviving instance keeps executable code and memory" 43L (firstMemory.Invoke(1, [|0; 44|]))
     printfn "PASS shared module independent lifetimes"
     let hugeOffset =
         binary [([i32], [i32])] [0] true "huge_offset" 0
@@ -718,7 +724,7 @@ let testExecution() =
         Convert.FromHexString("0061736d010000000105016000017f0304030000000503010000070d0301730000016c0001017700020a1a0304003f000b070041002802000b0b004100410036020041000b")
     use emptyModule = compile "zero-page memory" emptyMemory
     use zeroPages = emptyModule.Instantiate()
-    assertEqual "zero-page memory.size" 0 (zeroPages.Invoke(0, [||]))
+    assertEqual "zero-page memory.size" 0L (zeroPages.Invoke(0, [||]))
     for index in [1; 2] do
         let trapped =
             try
@@ -757,7 +763,7 @@ let testExecution() =
     for name, opcode, left, right, expected in binaryCases do
         use compiled = compile name (numericBinary opcode)
         use instance = compiled.Instantiate()
-        assertEqual name expected (instance.Invoke(0, [|int64 left; int64 right|]))
+        assertEqual name (int64 expected) (instance.Invoke(0, [|int64 left; int64 right|]))
     let unaryCases =
         [ "clz zero", 0x67uy, 0, 32
           "clz high bit", 0x67uy, Int32.MinValue, 0
@@ -772,7 +778,7 @@ let testExecution() =
     for name, opcode, input, expected in unaryCases do
         use compiled = compile name (numericUnary opcode)
         use instance = compiled.Instantiate()
-        assertEqual name expected (instance.Invoke(0, [|int64 input|]))
+        assertEqual name (int64 expected) (instance.Invoke(0, [|int64 input|]))
     let assertTrap name reason (action: unit -> unit) =
         let actual =
             try
@@ -798,17 +804,17 @@ let testExecution() =
         use instance = compiled.Instantiate()
         assertTrap (name + " dropped zero divisor") WasmCompile.Trap.DivideByZero
             (fun () -> instance.Invoke(1, [|8; 0|]) |> ignore)
-        assertEqual (name + " trap skips later store") 19 (instance.Invoke(1, [|0; 1|]))
-        assertEqual (name + " recovers after trap") 23 (instance.Invoke(1, [|8; 2|]))
+        assertEqual (name + " trap skips later store") 19L (instance.Invoke(1, [|0; 1|]))
+        assertEqual (name + " recovers after trap") 23L (instance.Invoke(1, [|8; 2|]))
         if opcode = 0x6duy then
             assertTrap "dropped signed divide overflow" WasmCompile.Trap.IntegerOverflow
                 (fun () -> instance.Invoke(1, [|int64 Int32.MinValue; -1L|]) |> ignore)
-            assertEqual "overflow skips later store" 19 (instance.Invoke(1, [|0; 1|]))
+            assertEqual "overflow skips later store" 19L (instance.Invoke(1, [|0; 1|]))
     use overflowModule = compile "signed divide overflow" (numericBinary 0x6duy)
     use overflowInstance = overflowModule.Instantiate()
     assertTrap "signed divide minimum/-1" WasmCompile.Trap.IntegerOverflow
         (fun () -> overflowInstance.Invoke(0, [|int64 Int32.MinValue; -1L|]) |> ignore)
-    assertEqual "signed divide recovers after overflow" 4 (overflowInstance.Invoke(0, [|8; 2|]))
+    assertEqual "signed divide recovers after overflow" 4L (overflowInstance.Invoke(0, [|8; 2|]))
     let signedLoad opcode storeOpcode alignment =
         binary [([i32; i32], [i32])] [0] true "signed_load" 0
             [[0x20uy; 0uy; 0x20uy; 1uy; storeOpcode; alignment; 0uy
@@ -823,12 +829,12 @@ let testExecution() =
           "load16_s all bits", 0x2euy, 0x3buy, 1uy, 65534, -1, -1 ] do
         use compiled = compile name (signedLoad loadOpcode storeOpcode align)
         use instance = compiled.Instantiate()
-        assertEqual name expected (instance.Invoke(0, [|int64 lastAddress; int64 value|]))
+        assertEqual name (int64 expected) (instance.Invoke(0, [|int64 lastAddress; int64 value|]))
         use loadModule = compile (name + " bounds") (signedLoadOnly loadOpcode align)
         use loadInstance = loadModule.Instantiate()
         assertTrap (name + " load past end") WasmCompile.Trap.OutOfBounds
             (fun () -> loadInstance.Invoke(0, [|int64 (lastAddress + 1)|]) |> ignore)
-        assertEqual (name + " recovers after bounds trap") 0
+        assertEqual (name + " recovers after bounds trap") 0L
             (loadInstance.Invoke(0, [|int64 lastAddress|]))
     printfn "PASS checked i32 numerics and signed loads"
     let unsupportedInstruction =

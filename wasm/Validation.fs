@@ -96,12 +96,15 @@ let MaxModuleBytes = 2097152
 
 type private DecodeMode =
     | Native
+    | ColdNative
     | CheckOnly
-    member m.Functions = if m = Native then MaxFunctions else 4096
-    member m.Locals = if m = Native then MaxLocals else 1024
-    member m.OperandSlots = if m = Native then MaxStack else 4096
-    member m.BodyWork = if m = Native then MaxBodyInstructions else 262144
-    member m.TotalWork = if m = Native then MaxInstructions else 2 * MaxModuleBytes
+    member m.Emits = m <> CheckOnly
+    member m.NonDataBytes = if m = Native then MaxCompilationInputBytes else 1048576
+    member m.Functions = match m with Native -> MaxFunctions | ColdNative -> 1024 | CheckOnly -> 4096
+    member m.Locals = match m with Native -> MaxLocals | ColdNative -> 512 | CheckOnly -> 1024
+    member m.OperandSlots = match m with Native -> MaxStack | ColdNative -> 256 | CheckOnly -> 4096
+    member m.BodyWork = match m with Native -> MaxBodyInstructions | ColdNative -> 131072 | CheckOnly -> 262144
+    member m.TotalWork = match m with Native -> MaxInstructions | ColdNative -> MaxModuleBytes | CheckOnly -> 2 * MaxModuleBytes
 
 /// A wasm32 maximum is a declaration, not a reservation or a promise that grow succeeds.
 let internal memoryMaxPages (m: ValidatedModule) =
@@ -262,7 +265,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
     // its delimiters or immediate bytes. The separate decoder limits count those.
     let emit instr =
         nodes <- nodes + 1
-        if mode = Native then body.Add instr
+        if mode.Emits then body.Add instr
     let floor () = if frames.Count = 0 then 0 else frames.[frames.Count - 1].Floor
     // Unreachable code supplies an arbitrary operand only at the current floor.
     // Values explicitly pushed above it still have to match their consumers.
@@ -402,7 +405,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                 if labelResult depth <> fallback then reject "Wasm branch table target type mismatch"
             pop I32
             branch fallback
-            if mode = Native then emit (BrTable(List.ofArray (Array.map int targets), int defaultTarget))
+            if mode.Emits then emit (BrTable(List.ofArray (Array.map int targets), int defaultTarget))
             instructions <- instructions + count
         | 0x0fuy ->
             branch functionResult
@@ -460,7 +463,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             if op = 0x3fuy then
                 push I32; emit MemorySize
             else
-                if mode = Native && memoryExported then reject "memory.grow is not supported on exported Wasm memory"
+                if mode.Emits && memoryExported then reject "memory.grow is not supported on exported Wasm memory"
                 usesMemoryGrow <- true
                 unary I32 I32 MemoryGrow
         | 0x10uy ->
@@ -629,7 +632,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         let section = int (r.Byte())
         let length = r.Count(MaxModuleBytes)
         compilationInputBytes <- compilationInputBytes + (r.Position - start) + (if section = 11 then 0 else length)
-        if mode = Native && compilationInputBytes > MaxCompilationInputBytes then reject "Wasm non-data input exceeds byte limit"
+        if mode.Emits && compilationInputBytes > mode.NonDataBytes then reject "Wasm non-data input exceeds byte limit"
         let s = r.Slice(length)
         if section <> 0 then
             if section > 11 || section <= lastSection then reject "Unsupported, duplicate, or unordered Wasm section"
@@ -653,7 +656,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 if s.Byte() <> 0uy then reject "Only Wasm function imports are supported"
                 let ti = typeIndex types s
                 let signature = types.[ti]
-                if mode = Native then
+                if mode.Emits then
                     checkHostArity signature
                     if List.exists ((<>) I32) signature.Params then reject "Only i32 Wasm import parameters are supported"
                     match signature.Results with
@@ -723,7 +726,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     | None -> ()
                     int index
                 let indices =
-                    if mode = Native then List.init count readIndex
+                    if mode.Emits then List.init count readIndex
                     else
                         for i = 0 to count - 1 do readIndex i |> ignore
                         []
@@ -740,18 +743,18 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 | 2u -> if s.U32() <> 0u then reject "Invalid Wasm data memory index"
                 | _ -> reject "Only active Wasm data segments are supported"
                 let offset = s.I32ConstExpr()
-                { MemIdx = 0; Offset = offset; Init = s.ByteVector((mode = Native)) })
-            if mode = Native then
+                { MemIdx = 0; Offset = offset; Init = s.ByteVector(mode.Emits) })
+            if mode.Emits then
                 compilationInputBytes <- compilationInputBytes + length - List.sumBy (fun s -> s.Init.Length) segments
-                if compilationInputBytes > MaxCompilationInputBytes then reject "Wasm non-data input exceeds byte limit"
+                if compilationInputBytes > mode.NonDataBytes then reject "Wasm non-data input exceeds byte limit"
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
-    if mode = Native && memories.Length <> 0 && memories.[0].Min > pageCap memoryExported then
+    if mode.Emits && memories.Length <> 0 && memories.[0].Min > pageCap memoryExported then
         reject "Initial Wasm memory exceeds implementation limit"
     let callable = Array.create functionTypes.Length { Arity = -1; F64ParameterMask = 0; I64ParameterMask = 0; Result = ValueNone }
     let expose index =
-        if mode = Native && callable.[index].Arity < 0 then
+        if mode.Emits && callable.[index].Arity < 0 then
             callable.[index] <- boundarySignature types.[functionTypes.[index]]
     let mutable tableExported = false
     for e in exports do
@@ -797,6 +800,12 @@ let private decode (mode: DecodeMode) (data: byte[]) =
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =
     try Ok (decode Native data)
+    with InvalidWasm message -> Error message
+
+/// For a host-selected, resource-limited compilation job. Only shape/work
+/// limits differ: all native instructions and JS boundary signatures are checked.
+let validateCold (data: byte[]) : Result<ValidatedModule, string> =
+    try Ok (decode ColdNative data)
     with InvalidWasm message -> Error message
 
 /// Validate the supported binary language without applying native host-call
