@@ -482,9 +482,112 @@ let testExecution() =
         assertEqual "zero-page access traps without touching native memory" true trapped
     rejected "overlong memory limits tag" (Convert.FromHexString("0061736d01000000050401800000"))
     printfn "PASS checked linear memory and trap propagation"
+    // Numeric fixtures use the checked binary decoder and native entry, not
+    // the instruction encoder or the unchecked compileWasmWithArgs path.
+    let numericBinary opcode =
+        binary [([i32; i32], [i32])] [0] false "numeric" 0
+            [[0x20uy; 0uy; 0x20uy; 1uy; opcode]]
+    let numericUnary opcode =
+        binary [([i32], [i32])] [0] false "numeric" 0
+            [[0x20uy; 0uy; opcode]]
+    let binaryCases =
+        [ "shl high bit", 0x74uy, -1, 1, -2
+          "shl masks 33", 0x74uy, 1, 33, 2
+          "shl masks 32", 0x74uy, -1, 32, -1
+          "shr_s high bit", 0x75uy, Int32.MinValue, 1, -1073741824
+          "shr_s masks 33", 0x75uy, Int32.MinValue, 33, -1073741824
+          "shr_u high bit", 0x76uy, Int32.MinValue, 1, 1073741824
+          "shr_u masks 32", 0x76uy, Int32.MinValue, 32, Int32.MinValue
+          "rotl high bit", 0x77uy, Int32.MinValue ||| 1, 1, 3
+          "rotl masks 33", 0x77uy, Int32.MinValue ||| 1, 33, 3
+          "rotr high bit", 0x78uy, Int32.MinValue ||| 1, 1, -1073741824
+          "rotr masks 32", 0x78uy, Int32.MinValue ||| 1, 32, Int32.MinValue ||| 1
+          "div_s negative", 0x6duy, -7, 3, -2
+          "div_u high bit", 0x6euy, Int32.MinValue, 2, 1073741824
+          "div_u all bits", 0x6euy, -1, 2, Int32.MaxValue
+          "rem_s negative", 0x6fuy, -7, 3, -1
+          "rem_s min/-1", 0x6fuy, Int32.MinValue, -1, 0
+          "rem_u all bits", 0x70uy, -1, 2, 1 ]
+    for name, opcode, left, right, expected in binaryCases do
+        use compiled = compile name (numericBinary opcode)
+        use instance = compiled.Instantiate()
+        assertEqual name expected (instance.Invoke(0, [|left; right|]))
+    let unaryCases =
+        [ "clz zero", 0x67uy, 0, 32
+          "clz high bit", 0x67uy, Int32.MinValue, 0
+          "ctz zero", 0x68uy, 0, 32
+          "ctz high bit", 0x68uy, Int32.MinValue, 31
+          "popcnt zero", 0x69uy, 0, 0
+          "popcnt all bits", 0x69uy, -1, 32
+          "extend8 negative", 0xc0uy, 0x80, -128
+          "extend8 positive", 0xc0uy, 0x7f, 127
+          "extend16 negative", 0xc1uy, 0x8000, -32768
+          "extend16 positive", 0xc1uy, 0x7fff, 32767 ]
+    for name, opcode, input, expected in unaryCases do
+        use compiled = compile name (numericUnary opcode)
+        use instance = compiled.Instantiate()
+        assertEqual name expected (instance.Invoke(0, [|input|]))
+    let assertTrap name reason (action: unit -> unit) =
+        let actual =
+            try
+                action()
+                None
+            with WasmCompile.WasmTrap code -> Some code
+        assertEqual name (Some reason) actual
+    let divisionEffects opcode =
+        binary [([i32; i32], [i32])] [0; 0] true "divide_effects" 1
+            [ // The first function reads memory without changing it.
+              [0x41uy; 0uy; 0x28uy; 2uy; 0uy]
+              // A zero dividend selects that read path. Otherwise store 19,
+              // discard the division, and store 23 only if division returns.
+              [0x20uy; 0uy; 0x45uy; 0x04uy; 0x40uy
+               0x20uy; 0uy; 0x20uy; 1uy; 0x10uy; 0uy; 0x0fuy; 0x0buy
+               0x41uy; 0uy; 0x41uy; 19uy; 0x36uy; 2uy; 0uy
+               0x20uy; 0uy; 0x20uy; 1uy; opcode; 0x1auy
+               0x41uy; 0uy; 0x41uy; 23uy; 0x36uy; 2uy; 0uy
+               0x20uy; 0uy; 0x20uy; 1uy; 0x10uy; 0uy] ]
+    for name, opcode in ["signed", 0x6duy; "unsigned", 0x6euy;
+                         "signed remainder", 0x6fuy; "unsigned remainder", 0x70uy] do
+        use compiled = compile (name + " dropped division effects") (divisionEffects opcode)
+        use instance = compiled.Instantiate()
+        assertTrap (name + " dropped zero divisor") WasmCompile.Trap.DivideByZero
+            (fun () -> instance.Invoke(1, [|8; 0|]) |> ignore)
+        assertEqual (name + " trap skips later store") 19 (instance.Invoke(1, [|0; 1|]))
+        assertEqual (name + " recovers after trap") 23 (instance.Invoke(1, [|8; 2|]))
+        if opcode = 0x6duy then
+            assertTrap "dropped signed divide overflow" WasmCompile.Trap.IntegerOverflow
+                (fun () -> instance.Invoke(1, [|Int32.MinValue; -1|]) |> ignore)
+            assertEqual "overflow skips later store" 19 (instance.Invoke(1, [|0; 1|]))
+    use overflowModule = compile "signed divide overflow" (numericBinary 0x6duy)
+    use overflowInstance = overflowModule.Instantiate()
+    assertTrap "signed divide minimum/-1" WasmCompile.Trap.IntegerOverflow
+        (fun () -> overflowInstance.Invoke(0, [|Int32.MinValue; -1|]) |> ignore)
+    assertEqual "signed divide recovers after overflow" 4 (overflowInstance.Invoke(0, [|8; 2|]))
+    let signedLoad opcode storeOpcode alignment =
+        binary [([i32; i32], [i32])] [0] true "signed_load" 0
+            [[0x20uy; 0uy; 0x20uy; 1uy; storeOpcode; alignment; 0uy
+              0x20uy; 0uy; opcode; alignment; 0uy]]
+    let signedLoadOnly opcode alignment =
+        binary [([i32], [i32])] [0] true "signed_load_only" 0
+            [[0x20uy; 0uy; opcode; alignment; 0uy]]
+    for name, loadOpcode, storeOpcode, align, lastAddress, value, expected in
+        [ "load8_s last byte", 0x2cuy, 0x3auy, 0uy, 65535, 0x80, -128
+          "load8_s all bits", 0x2cuy, 0x3auy, 0uy, 65535, -1, -1
+          "load16_s last halfword", 0x2euy, 0x3buy, 1uy, 65534, 0x8000, -32768
+          "load16_s all bits", 0x2euy, 0x3buy, 1uy, 65534, -1, -1 ] do
+        use compiled = compile name (signedLoad loadOpcode storeOpcode align)
+        use instance = compiled.Instantiate()
+        assertEqual name expected (instance.Invoke(0, [|lastAddress; value|]))
+        use loadModule = compile (name + " bounds") (signedLoadOnly loadOpcode align)
+        use loadInstance = loadModule.Instantiate()
+        assertTrap (name + " load past end") WasmCompile.Trap.OutOfBounds
+            (fun () -> loadInstance.Invoke(0, [|lastAddress + 1|]) |> ignore)
+        assertEqual (name + " recovers after bounds trap") 0
+            (loadInstance.Invoke(0, [|lastAddress|]))
+    printfn "PASS checked i32 numerics and signed loads"
     let unsupportedInstruction =
-        binary [ ([i32; i32], [i32]) ] [0] false "div" 0
-            [ [0x20uy; 0uy; 0x20uy; 1uy; 0x6duy] ]
+        binary [ ([i32; i32], [i32]) ] [0] false "unsupported" 0
+            [ [0x20uy; 0uy; 0x20uy; 1uy; 0x7cuy] ] // i64.add is outside the checked i32 subset
     rejected "unsupported instruction" unsupportedInstruction
     printfn "PASS validated native execution"
 

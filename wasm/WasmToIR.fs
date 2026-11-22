@@ -38,6 +38,10 @@ module internal TrapReason =
     let FuelExhausted = 2L
     [<Literal>]
     let Unreachable = 3L
+    [<Literal>]
+    let DivideByZero = 4L
+    [<Literal>]
+    let IntegerOverflow = 5L
 
 let private instancePointer instance (offset: int) =
     HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.PtrAdd(instance, HL.Const (int64 offset)))
@@ -150,12 +154,62 @@ let private chargeFuel ctx (memory: CheckedMemory) body =
            HL.IfRawBool(HL.Var fuel, HL.Seq(HL.Store(W64, slot, decrement), body),
                         trap memory TrapReason.FuelExhausted))
 
+let private unsignedI32 value = HL.Op(IAnd W64, [value; HL.Const 0xffffffffL])
+
+let private extendToI32 bits value =
+    let shift = HL.Const (64L - bits)
+    unsignedI32 (HL.Op(IShr W64, [HL.Op(IShl W64, [value; shift]); shift]))
+
+let private popcountI32 ctx value =
+    if System.Runtime.Intrinsics.X86.Popcnt.IsSupported then
+        HL.Intrinsic(IPopcnt W32, [value])
+    else
+        // Parallel bit sums: count each pair, nibble, then byte. Multiplying
+        // by 0x01010101 adds the four byte counts into the high byte.
+        let bind expr body =
+            let slot = Ident.genStated (fresh ctx "popcount") ValueKind.Int
+            HL.Let([slot], expr, body (HL.Var slot))
+        let mask x m = HL.Op(IAnd W32, [x; HL.Const m])
+        let shr x n = HL.Op(IShrU W32, [x; HL.Const n])
+        bind value (fun x ->
+            bind (HL.Op(ISub W32, [x; mask (shr x 1L) 0x55555555L])) (fun pairs ->
+                bind (HL.Op(IAdd W32, [mask pairs 0x33333333L; mask (shr pairs 2L) 0x33333333L])) (fun nibbles ->
+                    let bytes = mask (HL.Op(IAdd W32, [nibbles; shr nibbles 4L])) 0x0f0f0f0fL
+                    shr (HL.Op(IMul W32, [bytes; HL.Const 0x01010101L])) 24L)))
+
+/// Machine signed i32 division faults on min/-1 even when only its remainder
+/// is wanted. Guard before the divide, and before the Wasm continuation (which
+/// may drop the result). Unsigned division in the shared backend is word-sized.
+let private checkedDivision ctx memory signed remainder next =
+    let a, b, rest = pop2 ctx
+    let lhs = Ident.genStated (fresh ctx "dividend") ValueKind.Int
+    let rhs = Ident.genStated (fresh ctx "divisor") ValueKind.Int
+    let x, y = HL.Var lhs, HL.Var rhs
+    let eq value n = HL.Op(ICmp(W32, Eq), [value; HL.Const n])
+    let operation =
+        match signed, remainder with
+        | true, true -> HL.IfRawBool(eq y -1L, HL.Const 0L, HL.Op(IRem W32, [x; y]))
+        | true, false -> HL.Op(IDiv W32, [x; y])
+        | false, true -> HL.Op(IRemU W64, [x; y])
+        | false, false -> HL.Op(IDivU W64, [x; y])
+    let wrap, operands = pushEvaluated rest operation
+    let success = wrap (next operands)
+    let nonzero =
+        if signed && not remainder then
+            let overflow = HL.Op(IAnd W32, [eq x -2147483648L; eq y -1L])
+            HL.IfRawBool(overflow, trap memory TrapReason.IntegerOverflow, success)
+        else success
+    let operand = if signed then id else unsignedI32
+    HL.Let([lhs], operand a,
+           HL.Let([rhs], operand b,
+                  HL.IfRawBool(eq y 0L, trap memory TrapReason.DivideByZero, nonzero)))
+
 /// Mask the dynamic address before adding the full unsigned u32 offset. The
 /// resulting u64 is compared before pointer arithmetic (including on a fault).
 let private checkedAddress (ctx: Context) (memory: CheckedMemory)
                            (memArg: Wasm.MemArg) widthBytes addr success =
     let effective = Ident.genStated (fresh ctx "effective") ValueKind.Int
-    let dynamicBits = HL.Op(IAnd W64, [addr; HL.Const 0xffffffffL])
+    let dynamicBits = unsignedI32 addr
     let offset = HL.Const (int64 (uint32 memArg.Offset))
     let sum = HL.Op(IAdd W64, [dynamicBits; offset])
     let lastByteExclusive =
@@ -167,15 +221,15 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
                         success (HL.PtrAdd(ctx.MemBase, HL.Var effective)),
                         trap memory TrapReason.OutOfBounds))
 
-let private translateLoad (ctx: Context) memArg width widthBytes addr =
+let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
     let kind = LoadKind.stated ValueKind.Int
     match ctx.CheckedMemory with
-    | None -> pushEvaluated ctx (HL.Load(width, kind, memAddr ctx memArg addr))
+    | None -> pushEvaluated ctx (extend (HL.Load(width, kind, memAddr ctx memArg addr)))
     | Some memory ->
         let value = Ident.genStated (fresh ctx "operand") ValueKind.Int
         let wrap body =
             checkedAddress ctx memory memArg widthBytes addr (fun ptr ->
-                HL.Let([value], HL.Load(width, kind, ptr), body))
+                HL.Let([value], extend (HL.Load(width, kind, ptr)), body))
         wrap, push ctx (HL.Var value)
 
 let private translateStore (ctx: Context) memArg width widthBytes addr value =
@@ -470,7 +524,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     // ========== Memory Operations ==========
     | Wasm.I32Load memArg ->
         let addr, ctx1 = pop ctx
-        translateLoad ctx1 memArg W32 4 addr
+        translateLoad ctx1 memArg W32 4 id addr
 
     | Wasm.I64Load memArg ->
         let addr, ctx1 = pop ctx
@@ -484,13 +538,21 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let addr, ctx1 = pop ctx
         pushEvaluated ctx1 (HL.Load(W64, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
-    | Wasm.I32Load8S memArg | Wasm.I32Load8U memArg ->
+    | Wasm.I32Load8S memArg ->
         let addr, ctx1 = pop ctx
-        translateLoad ctx1 memArg W8 1 addr
+        translateLoad ctx1 memArg W8 1 (extendToI32 8L) addr
 
-    | Wasm.I32Load16S memArg | Wasm.I32Load16U memArg ->
+    | Wasm.I32Load8U memArg ->
         let addr, ctx1 = pop ctx
-        translateLoad ctx1 memArg W16 2 addr
+        translateLoad ctx1 memArg W8 1 id addr
+
+    | Wasm.I32Load16S memArg ->
+        let addr, ctx1 = pop ctx
+        translateLoad ctx1 memArg W16 2 (extendToI32 16L) addr
+
+    | Wasm.I32Load16U memArg ->
+        let addr, ctx1 = pop ctx
+        translateLoad ctx1 memArg W16 2 id addr
 
     | Wasm.I64Load8S memArg | Wasm.I64Load8U memArg ->
         let addr, ctx1 = pop ctx
@@ -731,15 +793,16 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     // ========== i32 Bit Operations ==========
     | Wasm.I32Clz ->
         let a, ctx1 = pop ctx
-        id, push ctx1 (HL.Intrinsic(IClz W32, [a]))
+        // The intrinsic tests the entire machine word for zero before BSR.
+        id, push ctx1 (HL.Intrinsic(IClz W32, [unsignedI32 a]))
 
     | Wasm.I32Ctz ->
         let a, ctx1 = pop ctx
-        id, push ctx1 (HL.Intrinsic(ICtz W32, [a]))
+        id, push ctx1 (HL.Intrinsic(ICtz W32, [unsignedI32 a]))
 
     | Wasm.I32Popcnt ->
         let a, ctx1 = pop ctx
-        id, push ctx1 (HL.Intrinsic(IPopcnt W32, [a]))
+        id, push ctx1 (popcountI32 ctx1 a)
 
     | Wasm.I32Rotl ->
         let a, b, ctx1 = pop2 ctx
@@ -1028,14 +1091,11 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     // ========== Sign Extension ==========
     | Wasm.I32Extend8S ->
         let a, ctx1 = pop ctx
-        // Sign-extend 8→32: shift left 56, arithmetic shift right 56, mask to 32
-        let ext = HL.Op(IShr W64, [HL.Op(IShl W64, [a; HL.Const 56L]); HL.Const 56L])
-        id, push ctx1 (HL.Op(IAnd W64, [ext; HL.Const 0xFFFFFFFFL]))
+        id, push ctx1 (extendToI32 8L a)
 
     | Wasm.I32Extend16S ->
         let a, ctx1 = pop ctx
-        let ext = HL.Op(IShr W64, [HL.Op(IShl W64, [a; HL.Const 48L]); HL.Const 48L])
-        id, push ctx1 (HL.Op(IAnd W64, [ext; HL.Const 0xFFFFFFFFL]))
+        id, push ctx1 (extendToI32 16L a)
 
     | Wasm.I64Extend8S ->
         let a, ctx1 = pop ctx
@@ -1186,6 +1246,10 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
             HL.Let([selector], index, dispatch)
         | Wasm.Return -> returnFromFunction hasResult ctx
         | Wasm.Unreachable -> trap memory TrapReason.Unreachable
+        | Wasm.I32DivS -> checkedDivision ctx memory true false next
+        | Wasm.I32DivU -> checkedDivision ctx memory false false next
+        | Wasm.I32RemS -> checkedDivision ctx memory true true next
+        | Wasm.I32RemU -> checkedDivision ctx memory false true next
         | ordinary ->
             let wrap, operands = translateInstr ctx ordinary
             wrap (next operands)

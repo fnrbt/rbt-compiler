@@ -282,7 +282,9 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
         | 0x22uy -> let n = local () in pop 1; push (); emit (LocalTee n)
         | 0x41uy -> let n = r.I32() in push (); emit (I32Const n)
         | 0x28uy -> let arg = memarg 2 in pop 1; push (); emit (I32Load arg)
+        | 0x2cuy -> let arg = memarg 0 in pop 1; push (); emit (I32Load8S arg)
         | 0x2duy -> let arg = memarg 0 in pop 1; push (); emit (I32Load8U arg)
+        | 0x2euy -> let arg = memarg 1 in pop 1; push (); emit (I32Load16S arg)
         | 0x2fuy -> let arg = memarg 1 in pop 1; push (); emit (I32Load16U arg)
         | 0x36uy -> let arg = memarg 2 in pop 2; emit (I32Store arg)
         | 0x3auy -> let arg = memarg 0 in pop 2; emit (I32Store8 arg)
@@ -312,12 +314,26 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
         | 0x4duy -> pop 2; push (); emit I32LeU
         | 0x4euy -> pop 2; push (); emit I32GeS
         | 0x4fuy -> pop 2; push (); emit I32GeU
+        | 0x67uy -> pop 1; push (); emit I32Clz
+        | 0x68uy -> pop 1; push (); emit I32Ctz
+        | 0x69uy -> pop 1; push (); emit I32Popcnt
         | 0x6auy -> pop 2; push (); emit I32Add
         | 0x6buy -> pop 2; push (); emit I32Sub
         | 0x6cuy -> pop 2; push (); emit I32Mul
+        | 0x6duy -> pop 2; push (); emit I32DivS
+        | 0x6euy -> pop 2; push (); emit I32DivU
+        | 0x6fuy -> pop 2; push (); emit I32RemS
+        | 0x70uy -> pop 2; push (); emit I32RemU
         | 0x71uy -> pop 2; push (); emit I32And
         | 0x72uy -> pop 2; push (); emit I32Or
         | 0x73uy -> pop 2; push (); emit I32Xor
+        | 0x74uy -> pop 2; push (); emit I32Shl
+        | 0x75uy -> pop 2; push (); emit I32ShrS
+        | 0x76uy -> pop 2; push (); emit I32ShrU
+        | 0x77uy -> pop 2; push (); emit I32Rotl
+        | 0x78uy -> pop 2; push (); emit I32Rotr
+        | 0xc0uy -> pop 1; push (); emit I32Extend8S
+        | 0xc1uy -> pop 1; push (); emit I32Extend16S
         | _ -> reject (sprintf "Unsupported Wasm opcode 0x%02x" op)
         instructions <- instructions + r.Position - immediateStart
         if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"

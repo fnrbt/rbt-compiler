@@ -19,7 +19,7 @@ module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
 [<RequireQualifiedAccess>]
-type Trap = OutOfBounds | FuelExhausted | Unreachable
+type Trap = OutOfBounds | FuelExhausted | Unreachable | DivideByZero | IntegerOverflow
 
 /// Raised only after the native entry has returned to managed code.
 exception WasmTrap of Trap
@@ -196,6 +196,8 @@ type ValidatedInstance internal (code: CompiledCode) =
             | WasmEngine.ToIR.TrapReason.OutOfBounds -> raise (WasmTrap Trap.OutOfBounds)
             | WasmEngine.ToIR.TrapReason.FuelExhausted -> raise (WasmTrap Trap.FuelExhausted)
             | WasmEngine.ToIR.TrapReason.Unreachable -> raise (WasmTrap Trap.Unreachable)
+            | WasmEngine.ToIR.TrapReason.DivideByZero -> raise (WasmTrap Trap.DivideByZero)
+            | WasmEngine.ToIR.TrapReason.IntegerOverflow -> raise (WasmTrap Trap.IntegerOverflow)
             | reason -> invalidOp (sprintf "Unexpected native WebAssembly trap %d" reason)
             int32 result)
 
