@@ -19,7 +19,7 @@ module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
 [<RequireQualifiedAccess>]
-type Trap = OutOfBounds | FuelExhausted | Unreachable | DivideByZero | IntegerOverflow | TableBounds | NullElement | SignatureMismatch | InvalidConversion
+type Trap = OutOfBounds | FuelExhausted | Unreachable | DivideByZero | IntegerOverflow | TableBounds | NullElement | SignatureMismatch | InvalidConversion | CallDepth
 
 /// Raised only after the native entry has returned to managed code.
 exception WasmTrap of Trap
@@ -226,6 +226,7 @@ type ValidatedInstance internal (code: CompiledCode) =
                 Marshal.WriteInt64(args + nativeint ((i + 1) * 8), int64 values.[i])
             Marshal.WriteInt64(trap, 0L)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.FuelOffset, 100000L)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.WorkOffset, 100000L)
             let result = code.Entry.Invoke(context)
             match Marshal.ReadInt64(trap) with
             | 0L -> ()
@@ -238,6 +239,7 @@ type ValidatedInstance internal (code: CompiledCode) =
             | WasmEngine.ToIR.TrapReason.NullElement -> raise (WasmTrap Trap.NullElement)
             | WasmEngine.ToIR.TrapReason.SignatureMismatch -> raise (WasmTrap Trap.SignatureMismatch)
             | WasmEngine.ToIR.TrapReason.InvalidConversion -> raise (WasmTrap Trap.InvalidConversion)
+            | WasmEngine.ToIR.TrapReason.CallDepth -> raise (WasmTrap Trap.CallDepth)
             | reason -> invalidOp (sprintf "Unexpected native WebAssembly trap %d" reason)
             int32 result)
 

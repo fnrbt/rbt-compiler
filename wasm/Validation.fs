@@ -7,14 +7,17 @@ open System.Text
 open WasmEngine.Ast
 
 [<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option) =
+type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, charges: int[]) =
     member internal _.Ast = ast
     member internal _.InitialTable = table
+    member internal _.FunctionCharges = charges
 
 let internal moduleAst (m: ValidatedModule) = m.Ast
 /// Immutable after validation: null slots are -1; an out-of-bounds initializer
 /// makes instantiation fail rather than making the binary invalid.
 let internal initialTable (m: ValidatedModule) : int[] option = m.InitialTable
+/// Fixed work charged on each checked function entry, indexed by function definition.
+let internal functionCharges (m: ValidatedModule) : int[] = m.FunctionCharges
 
 /// Export metadata without instantiating native code.
 let exports (m: ValidatedModule) : (string * int * int * bool)[] =
@@ -36,7 +39,7 @@ let private reject message = raise (InvalidWasm message)
 [<Literal>]
 let private MaxBytes = 65536
 [<Literal>]
-let private MaxFunctions = 64 // One bit per function in each call site's target mask.
+let private MaxFunctions = 64
 [<Literal>]
 let private MaxTypes = 64
 [<Literal>]
@@ -53,10 +56,6 @@ let private MaxInstructions = 4096
 let private MaxBodyInstructions = 128
 [<Literal>]
 let private MaxStack = 128
-[<Literal>]
-let private MaxDynamicCost = 100000L
-[<Literal>]
-let private MaxCallDepth = 32
 [<Literal>]
 let private MaxMemoryPages = 4
 [<Literal>]
@@ -190,7 +189,7 @@ type private ControlFrame = {
     mutable ElseSeen: bool
 }
 
-let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) hasMemory hasTable (tableTargets: uint64[]) (index: int) (r: Reader) =
+let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) hasMemory hasTable (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
     let locals = vec r MaxLocals (fun () ->
         let count = r.Count(MaxLocals)
@@ -209,11 +208,15 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     let stack = ResizeArray<ValType>()
     let mutable polymorphic = false
     let mutable instructions = 0
-    let calls = ResizeArray<uint64>()
+    let mutable nodes = 0
     let frames = ResizeArray<ControlFrame>()
     let mutable body = ResizeArray<Instr>()
     let mutable ended = false
-    let emit instr = body.Add instr
+    // One per AST instruction, including each completed block/loop/if but not
+    // its delimiters or immediate bytes. The separate decoder limits count those.
+    let emit instr =
+        nodes <- nodes + 1
+        body.Add instr
     let floor () = if frames.Count = 0 then 0 else frames.[frames.Count - 1].Floor
     // Unreachable code supplies an arbitrary operand only at the current floor.
     // Values explicitly pushed above it still have to match their consumers.
@@ -403,14 +406,12 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             let target = int target
             let callee = types.[functionTypes.[target]]
             call callee
-            calls.Add(1UL <<< target)
             emit (Call target)
         | 0x11uy ->
             let signatureIndex = typeIndex types r
             if r.U32() <> 0u || not hasTable then reject "Invalid Wasm call_indirect table index"
             pop I32 // table slot, above the arguments
             call types.[signatureIndex]
-            calls.Add tableTargets.[signatureIndex]
             emit (CallIndirect(signatureIndex, 0))
         | 0x45uy -> unary I32 I32 I32Eqz
         | 0x46uy -> binary I32 I32 I32Eq
@@ -515,52 +516,8 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         instructions <- instructions + r.Position - immediateStart
         if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
     r.Finish()
-    { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }, calls.ToArray(), instructions + localCount + signature.Params.Length
-
-// Each site contributes its most expensive possible callee, not the sum of
-// mutually exclusive targets. Repeated calls remain separate sites.
-let private validateCalls (edges: uint64[][]) (weights: int[]) =
-    let state = Array.zeroCreate<byte> edges.Length
-    let cost = Array.zeroCreate<int64> edges.Length
-    let depth = Array.zeroCreate<int> edges.Length
-    let rec visit index =
-        if state.[index] = 1uy then reject "Recursive Wasm calls are unsupported"
-        if state.[index] = 0uy then
-            state.[index] <- 1uy
-            let mutable total = int64 weights.[index]
-            let mutable maxDepth = 1
-            for site in edges.[index] do
-                let mutable remaining = site
-                let mutable worst = 0L
-                while remaining <> 0UL do
-                    let target = Numerics.BitOperations.TrailingZeroCount remaining
-                    remaining <- remaining &&& (remaining - 1UL)
-                    visit target
-                    maxDepth <- max maxDepth (1 + depth.[target])
-                    worst <- max worst cost.[target]
-                if maxDepth > MaxCallDepth then reject "Wasm call depth exceeds limit"
-                total <- total + worst
-                if total > MaxDynamicCost then reject "Wasm expanded call cost exceeds limit"
-            cost.[index] <- total
-            depth.[index] <- maxDepth
-            state.[index] <- 2uy
-    for i = 0 to edges.Length - 1 do visit i
-
-let private indirectTargets (types: FuncType[]) (functions: int[]) (table: int[] option) =
-    let targets = Array.zeroCreate<uint64> types.Length
-    match table with
-    | Some slots when slots.Length > 0 ->
-        let mutable initialized = 0UL
-        for index in slots do
-            if index >= 0 then initialized <- initialized ||| (1UL <<< index)
-        while initialized <> 0UL do
-            let index = Numerics.BitOperations.TrailingZeroCount initialized
-            initialized <- initialized &&& (initialized - 1UL)
-            let signature = types.[functions.[index]]
-            for t = 0 to types.Length - 1 do
-                if types.[t] = signature then targets.[t] <- targets.[t] ||| (1UL <<< index)
-    | _ -> ()
-    targets
+    let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }
+    struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length))
 
 let private decode (data: byte[]) =
     if isNull data then reject "Null Wasm input"
@@ -660,16 +617,14 @@ let private decode (data: byte[]) =
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
-    let tableTargets = if tables.Length = 0 then Array.empty else indirectTargets types functions table
-    let edges = Array.zeroCreate<uint64[]> code.Length
-    let weights = Array.zeroCreate<int> code.Length
-    let bodies = Array.init code.Length (fun i ->
-        let body, calls, weight = decodeBody types functions globals (memories.Length <> 0) (tables.Length <> 0) tableTargets i code.[i]
-        edges.[i] <- calls
-        weights.[i] <- weight
+    let charges = Array.zeroCreate<int> code.Length
+    let mutable total = 0
+    let bodies = List.init code.Length (fun i ->
+        let struct (body, size, charge) = decodeBody types functions globals (memories.Length <> 0) (tables.Length <> 0) i code.[i]
+        total <- total + size
+        if total > MaxInstructions then reject "Too many total Wasm instructions"
+        charges.[i] <- charge
         body)
-    if Array.sumBy int64 weights > int64 MaxInstructions then reject "Too many total Wasm instructions"
-    validateCalls edges weights
     let ast = { emptyModule with
                     Types = List.ofArray types
                     Functions = List.ofArray functions
@@ -679,8 +634,8 @@ let private decode (data: byte[]) =
                     Globals = List.ofArray globals
                     Data = segments
                     Exports = List.ofArray exports
-                    Code = List.ofArray bodies }
-    ValidatedModule(ast, table)
+                    Code = bodies }
+    ValidatedModule(ast, table, charges)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =

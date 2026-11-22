@@ -429,11 +429,32 @@ let testExecution() =
     let overlappingTable finalIndex =
         Convert.FromHexString("0061736d0100000001060160017f017f030302000004040170000107050101660000090d020041000b01000041000b01" +
                               finalIndex + "0a10020900200041001100000b040020000b")
-    rejected "indirect self-recursion exceeds call policy" (overlappingTable "00")
+    let expectCallTrap name reason (run: unit -> int32) =
+        let actual =
+            try run() |> ignore; None
+            with WasmCompile.WasmTrap why -> Some why
+        assertEqual name (Some reason) actual
+    use selfTableModule = compile "indirect recursion" (overlappingTable "00")
+    use selfTable = selfTableModule.Instantiate()
+    expectCallTrap "indirect recursion bounded" WasmCompile.Trap.CallDepth (fun () -> selfTable.Invoke(0, [|0|]))
     use overwrittenModule = compile "overwritten indirect recursion" (overlappingTable "01")
     use overwritten = overwrittenModule.Instantiate()
     assertEqual "final table replaces the recursive edge" 19 (overwritten.Invoke(0, [|19|]))
     printfn "PASS validated indirect-call policy"
+    let childCall = [32uy;0uy;65uy;1uy;107uy;16uy;0uy]
+    let recursiveBody yes no = [32uy;0uy;4uy;i32] @ yes @ [5uy] @ no @ [11uy]
+    use countModule = compile "direct recursive return" (conditional (recursiveBody (childCall @ [65uy;1uy;106uy]) [65uy;0uy]))
+    use count = countModule.Instantiate()
+    assertEqual "32 simultaneously entered frames" 31 (count.Invoke(0,[|31|]))
+    expectCallTrap "33rd frame rejected" WasmCompile.Trap.CallDepth (fun () -> count.Invoke(0,[|32|]))
+    assertEqual "recursive call recovers after depth trap" 7 (count.Invoke(0,[|7|]))
+    use treeModule = compile "branching recursion" (conditional (recursiveBody (childCall @ childCall @ [106uy]) [65uy;1uy]))
+    use tree = treeModule.Instantiate()
+    // Only 16,383 entries and 14 simultaneous frames: neither depth nor entry
+    // fuel explains this trap. Function-body work is shared by both branches.
+    expectCallTrap "shared call work exhausted" WasmCompile.Trap.FuelExhausted (fun () -> tree.Invoke(0,[|13|]))
+    assertEqual "sibling calls neither leak depth nor reset work" 256 (tree.Invoke(0,[|8|]))
+    printfn "PASS bounded recursive Wasm calls"
     let mixed =
         binary [([i64], [i64]); ([i32], [i32])] [0; 1] false "roundtrip64" 1
             [[32uy;0uy;66uy;32uy;137uy]; // rotate the high half into the low half
