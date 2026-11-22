@@ -150,7 +150,7 @@ let inline private checkedUnits profile builtins linkAddr importAddr (types: Was
         total <- total + bytes.Length
     if timed profile ticks 0 (fun () -> units.MoveNext()) then invalidOp "Extra Wasm function unit"
     if profile then
-        let stages = [| "translateModuleValidatedCallable"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgram"; "LowCodeGen.compileProgramToBytes" |]
+        let stages = [| "translateValidatedUnits"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgramWithOptimizationContract"; "LowCodeGen.compileProgramToBytesWithLabels" |]
         for i = 0 to stages.Length - 1 do
             eprintfn "[wasm-compile] stage=%s ms=%.3f" stages.[i] (System.Diagnostics.Stopwatch.GetElapsedTime(0L, ticks.[i]).TotalMilliseconds)
         eprintfn "[wasm-compile] emitted_bytes=%d" total

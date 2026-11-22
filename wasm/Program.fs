@@ -373,6 +373,17 @@ let testExecution() =
     use many = manyModule.Instantiate()
     assertEqual "native argument order beyond JS packet limit" 18 (many.Invoke(1,[||]))
     rejected "host call wider than JS packet" (manyArgs 0)
+    // The exported caller precedes its private callee. Return only the high
+    // word so narrowing either side of the internal link is observable.
+    let wideForward =
+        binary [([i32],[i32]); ([i64],[i64])] [0;1] false "hi" 0
+            [[0x20uy;0uy;0xaduy;0x42uy;32uy;0x86uy;0x10uy;1uy;0x42uy;32uy;0x88uy;0xa7uy]
+             [0x20uy;0uy;0x42uy;1uy;0x7cuy]]
+    use wideLinkModule = compile "forward i64 call" wideForward
+    use wideLink = wideLinkModule.Instantiate()
+    (wideLinkModule :> IDisposable).Dispose()
+    assertEqual "forward link retains wide values and code after module release"
+        Int32.MinValue (wideLink.Invoke(0,[|Int32.MinValue|]))
     // f(x) = imported h(x) + x. A nested invocation must preserve the outer x and
     // share its depth budget, even when h dispatches into a different instance.
     let importBytes = Convert.FromHexString("0061736d0100000001060160017f017f02070101650168000003020100070501016600010a0b0109002000100020006a0b")
