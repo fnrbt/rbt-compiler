@@ -470,6 +470,36 @@ let testExecution() =
     rejected "i64 value cannot index memory" (conditional [66uy;0uy;40uy;2uy;0uy])
     rejected "i64 export not supported by page bridge" add64
     printfn "PASS checked internal i64 execution"
+    let f64Const value = 0x44uy :: (BitConverter.DoubleToInt64Bits value |> BitConverter.GetBytes |> Array.toList)
+    let floatResult name expected body =
+        use m = privateWide name body
+        use inst = m.Instantiate()
+        assertEqual name expected (inst.Invoke(0, [|0|]))
+    // Reinterpret roundtrips must preserve even a NaN's noncanonical payload.
+    floatResult "float memory payload" 0x1234567
+        ([65uy;0uy] @ f64Const (BitConverter.Int64BitsToDouble 0x7ff8000001234567L) @
+         [57uy;0uy;1uy;65uy;1uy;43uy;0uy;0uy;189uy;167uy])
+    floatResult "unsigned i64 max rounds up to two to the 64" 1
+        ([66uy;127uy;186uy] @ f64Const (2. ** 64.) @ [97uy])
+    for bits, expected in [0xbfc00000u,0xc0000000u; 0x80000000u,0x80000000u; 0x00000001u,0u; 0x80000001u,0xbf800000u] do
+        let operand = 0x43uy :: (BitConverter.GetBytes bits |> Array.toList)
+        floatResult "floor includes negative zero and subnormals" (int32 expected) (operand @ [142uy;188uy])
+    floatResult "signed trunc between minimum minus one and minimum" Int32.MinValue
+        (f64Const -2147483648.75 @ [170uy])
+    for opcode, expected in [97uy,0; 98uy,1; 99uy,0; 102uy,0] do
+        floatResult "unordered f64 comparison" expected (f64Const Double.NaN @ f64Const 0. @ [opcode])
+    for value, reason in [Double.NaN, WasmCompile.Trap.InvalidConversion
+                          Double.PositiveInfinity, WasmCompile.Trap.IntegerOverflow
+                          -2147483649., WasmCompile.Trap.IntegerOverflow] do
+        use m = privateWide "trapping f64 trunc" (f64Const value @ [170uy;26uy;65uy;42uy])
+        use inst = m.Instantiate()
+        let actual =
+            try inst.Invoke(0, [|0|]) |> ignore; None
+            with WasmCompile.WasmTrap why -> Some why
+        assertEqual "dropping float-to-int result does not suppress trap" (Some reason) actual
+    rejected "non-i32 float export" (binary [([], [0x7duy])] [0] false "f" 0 [[67uy;0uy;0uy;0uy;0uy]])
+    rejected "short float immediate" (conditional [68uy; 0uy; 0uy])
+    printfn "PASS checked internal float execution"
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]

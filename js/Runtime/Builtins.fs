@@ -3708,6 +3708,9 @@ let private arrayBufferHostChainHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arra
 let private arrayBufferHostOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostOffset
 let private arrayBufferHostLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
 let private typedArrayBytesPerElementHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
+let private typedArrayBufferHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBuffer
+let private typedArrayByteOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayByteOffset
+let private typedArrayByteLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayByteLength
 let private typedArrayCtorNameHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayCtorName
 let private typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
 let browser_buffer_u8 (chainId: int64) (offset: int64) : int64 = builtinStub "browser_buffer_u8"
@@ -15373,6 +15376,9 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
             objSetNamedObjectPropStruct viewBits ((Str.literal "byteLength")) ((mkSmi (int32 byteLength))) |> ignore
             objSetNamedObjectPropStruct viewBits ((Str.literal "byteOffset")) ((mkSmi (int32 byteOffset))) |> ignore
             objSetNamedObjectPropStruct viewBits ((Str.literal "buffer")) sourceBuffer |> ignore
+            hidden_slot_set viewBits typedArrayBufferHiddenSlot sourceBuffer |> ignore
+            hidden_slot_set viewBits typedArrayByteOffsetHiddenSlot (Val (int32 (mkSmi (int32 byteOffset)))) |> ignore
+            hidden_slot_set viewBits typedArrayByteLengthHiddenSlot (Val (int32 (mkSmi (int32 byteLength)))) |> ignore
             hidden_slot_set viewBits typedArrayBytesPerElementSlot (Val (int32 elementBytesBits)) |> ignore
             hidden_slot_set viewBits typedArrayCtorNameSlot (Val (int32 ctorNameBits)) |> ignore
             hidden_slot_set viewBits typedArrayToStringTagSlot (Val (int32 toStringTagBits)) |> ignore
@@ -16869,15 +16875,14 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                         (obj_get_by_name ctor (Str.literal "prototype"))
                     else
                         Val jsUndefined
-            let lengthBits = obj_get_by_name thisArg ((Str.literal "length"))
-            let sourceLength = if (int64 lengthBits &&& 7L) = 1L then int64 lengthBits >>> 3 else 0L
+            let byteLengthBits = hidden_slot_get thisArg typedArrayByteLengthHiddenSlot
             let elemBytesBits = (hidden_slot_get thisArg typedArrayBytesPerElementSlot)
             if ((int64 elemBytesBits) &&& 7L) <> 1L then
                 int64 jsUndefined
             else
-                let bufferBits = (obj_get_by_name thisArg (Str.literal "buffer"))
-                let bufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                let byteOffsetBits = obj_get_by_name thisArg ((Str.literal "byteOffset"))
+                let sourceLength = (int64 byteLengthBits >>> 3) / (int64 elemBytesBits >>> 3)
+                let bufferBits = hidden_slot_get thisArg typedArrayBufferHiddenSlot
+                let byteOffsetBits = hidden_slot_get thisArg typedArrayByteOffsetHiddenSlot
                 let ctorNameBits = (hidden_slot_get thisArg typedArrayCtorNameSlot)
                 let sourceTagBits = (hidden_slot_get thisArg typedArrayToStringTagSlot)
                 let byteOffset = if (int64 byteOffsetBits &&& 7L) = 1L then int64 byteOffsetBits >>> 3 else 0L
@@ -16891,7 +16896,7 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                 let elemBytes = (int64 elemBytesBits) >>> 3
                 let newByteOffset = byteOffset + beginIdx * elemBytes
                 let newByteLength = newLength * elemBytes
-                if bufferFound = 0L then
+                if int64 bufferBits = int64 jsUndefined then
                     int64 jsUndefined
                 else
                     let viewBits = (obj_create_default 0L)
@@ -16899,6 +16904,9 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                     objSetNamedObjectPropStruct viewBits ((Str.literal "byteLength")) ((mkSmi (int32 newByteLength))) |> ignore
                     objSetNamedObjectPropStruct viewBits ((Str.literal "byteOffset")) ((mkSmi (int32 newByteOffset))) |> ignore
                     objSetNamedObjectPropStruct viewBits ((Str.literal "buffer")) bufferBits |> ignore
+                    hidden_slot_set viewBits typedArrayBufferHiddenSlot bufferBits |> ignore
+                    hidden_slot_set viewBits typedArrayByteOffsetHiddenSlot (Val (int32 (mkSmi (int32 newByteOffset)))) |> ignore
+                    hidden_slot_set viewBits typedArrayByteLengthHiddenSlot (Val (int32 (mkSmi (int32 newByteLength)))) |> ignore
                     hidden_slot_set viewBits typedArrayBytesPerElementSlot elemBytesBits |> ignore
                     hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
                     hidden_slot_set viewBits typedArrayToStringTagSlot sourceTagBits |> ignore
@@ -17072,6 +17080,9 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                 objSetNamedObjectPropStruct viewBits ((Str.literal "byteLength")) ((mkSmi (int32 newByteLength))) |> ignore
                 objSetNamedObjectPropStruct viewBits ((Str.literal "byteOffset")) ((mkSmi 0)) |> ignore
                 objSetNamedObjectPropStruct viewBits ((Str.literal "buffer")) bufferBits |> ignore
+                hidden_slot_set viewBits typedArrayBufferHiddenSlot bufferBits |> ignore
+                hidden_slot_set viewBits typedArrayByteOffsetHiddenSlot (Val (int32 (mkSmi 0))) |> ignore
+                hidden_slot_set viewBits typedArrayByteLengthHiddenSlot (Val (int32 (mkSmi (int32 newByteLength)))) |> ignore
                 hidden_slot_set viewBits typedArrayBytesPerElementSlot elemBytesBits |> ignore
                 hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
                 hidden_slot_set viewBits typedArrayToStringTagSlot sourceTagBits |> ignore

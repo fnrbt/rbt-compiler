@@ -504,6 +504,10 @@ module HiddenSlot =
     let dataViewBuffer = 167L
     let dataViewByteOffset = 168L
     let dataViewByteLength = 169L
+    // The indexed view's backing range, independent of its visible properties.
+    let typedArrayBuffer = 170L
+    let typedArrayByteOffset = 171L
+    let typedArrayByteLength = 172L
     let fetchCompletionId = 119L
     let fetchCompletionStatus = 120L
     let fetchCompletionBodyChain = 121L
