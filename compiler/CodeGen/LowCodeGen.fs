@@ -1820,169 +1820,58 @@ let private atomUses (atom: Atom) : Set<VReg> =
 let private atomsUse (atoms: Atom list) : Set<VReg> =
     atoms |> List.fold (fun acc atom -> Set.union acc (atomUses atom)) Set.empty
 
-let rec private freeVRegsWithLabelsCached
+let private freeVRegsWithLabelsCached
     (cache: System.Collections.Generic.Dictionary<Expr, Set<VReg>>)
     (labelLiveIns: Map<string, Set<VReg>>)
-    (expr: Expr)
-    : Set<VReg> =
+    (expr: Expr) =
     match cache.TryGetValue expr with
     | true, live -> live
-    | false, _ ->
-        let live =
-            match expr with
-            | LetAtom(v, a, b) ->
-                Set.union (atomUses a) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | LetPrim(v, _, args, b) ->
-                Set.union (atomsUse args) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | CaseTaggedBool(cond, thn, els)
-            | CaseRawBool(cond, thn, els) ->
-                Set.union (atomUses cond) (Set.union (freeVRegsWithLabelsCached cache labelLiveIns thn) (freeVRegsWithLabelsCached cache labelLiveIns els))
-            | Js.IR.LowIR.Return a ->
-                atomUses a
-            | Label(_, body) ->
-                freeVRegsWithLabelsCached cache labelLiveIns body
-            | Js.IR.LowIR.Goto name ->
-                Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
-            | Js.IR.LowIR.GotoArgs(name, args) ->
-                Set.union (atomsUse args) (Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty)
-            | MultiLabel blocks ->
-                blocks
-                |> List.fold (fun acc (_, pars, body) ->
-                    Set.union acc (Set.difference (freeVRegsWithLabelsCached cache labelLiveIns body) (Set.ofList pars))) Set.empty
-            | Loop(loopVars, initValues, condition, body, after) ->
-                let loopBound = Set.ofList loopVars
-                Set.unionMany [
-                    atomsUse initValues
-                    atomUses condition
-                    Set.difference (freeVRegsWithLabelsCached cache labelLiveIns body) loopBound
-                    freeVRegsWithLabelsCached cache labelLiveIns after
-                ]
-            | CallDirect(v, _, args, b) ->
-                Set.union (atomsUse args) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | Call(v, _, args, b) ->
-                Set.union (atomsUse args) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | CallIndirect(v, addr, args, b) ->
-                Set.unionMany [atomUses addr; atomsUse args; Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b)]
-            | JsCall(v, _, thisArg, args, b) ->
-                Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b)]
-            | JsCallIndirect(v, addr, thisArg, args, b) ->
-                Set.unionMany [atomUses addr; atomUses thisArg; atomsUse args; Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b)]
-            | LetAllocPtr(v, b) ->
-                Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b)
-            | SetAllocPtr(a, b) ->
-                Set.union (atomUses a) (freeVRegsWithLabelsCached cache labelLiveIns b)
-            | LetLoad(v, _, ptr, b) ->
-                Set.union (atomUses ptr) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | Store(_, ptr, value, b) ->
-                Set.unionMany [atomUses ptr; atomUses value; freeVRegsWithLabelsCached cache labelLiveIns b]
-            | LetPtrAdd(v, ptr, offset, b) ->
-                Set.unionMany [atomUses ptr; atomUses offset; Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b)]
-            | LetHeapLoad(v, _, ptr, _, b) ->
-                Set.union (atomUses ptr) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | HeapStore(_, ptr, _, value, b) ->
-                Set.unionMany [atomUses ptr; atomUses value; freeVRegsWithLabelsCached cache labelLiveIns b]
-            | LetICGet(v, obj, _, _, b) ->
-                Set.union (atomUses obj) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | LetFuncAddr(v, _, b)
-            | LetArgCount(v, b)
-            | LetArgsBase(v, b) ->
-                Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b)
-            | Throw(_, value) ->
-                atomUses value
-            | PushCatchFrame(ctxAddr, _, body, afterBody) ->
-                Set.unionMany [atomUses ctxAddr; freeVRegsWithLabelsCached cache labelLiveIns body; freeVRegsWithLabelsCached cache labelLiveIns afterBody]
-            | PushCatch(handler, b) ->
-                Set.union (freeVRegsWithLabelsCached cache labelLiveIns b)
-                    (Map.tryFind handler labelLiveIns |> Option.defaultValue Set.empty)
-            | PopCatch(b) ->
-                freeVRegsWithLabelsCached cache labelLiveIns b
-            | ThrowWithUnwind(ctxAddr, value) ->
-                Set.union (atomUses ctxAddr) (atomUses value)
-            | LetJsNewArray(v, elems, b) ->
-                Set.union (atomsUse elems) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | LetHeapRecord(v, _, elems, b) ->
-                Set.union (atomsUse elems) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-        cache.[expr] <- live
-        live
+    | _ ->
+        let work = System.Collections.Generic.Stack<struct (Expr * bool)>()
+        let visit e = work.Push(struct (e, false))
+        let live e = cache.[e]
+        let label name = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
+        let useAtom set = function Vreg v -> Set.add v set | Lit _ -> set
+        let uses set args = List.fold useAtom set args
+        let bound v b = Set.remove v (live b)
+        visit expr
+        while work.Count > 0 do
+            let struct (e, finish) = work.Pop()
+            if finish then
+                cache.[e] <-
+                    match e with
+                    | LetAtom(v, a, b) | LetLoad(v, _, a, b) | LetHeapLoad(v, _, a, _, b)
+                    | LetICGet(v, a, _, _, b) -> useAtom (bound v b) a
+                    | LetPrim(v, _, args, b) | CallDirect(v, _, args, b) | Call(v, _, args, b)
+                    | LetJsNewArray(v, args, b) | LetHeapRecord(v, _, args, b) -> uses (bound v b) args
+                    | CallIndirect(v, a, args, b) | JsCall(v, _, a, args, b) ->
+                        uses (useAtom (bound v b) a) args
+                    | JsCallIndirect(v, a, t, args, b) -> uses (useAtom (useAtom (bound v b) a) t) args
+                    | LetPtrAdd(v, a, offset, b) -> useAtom (useAtom (bound v b) a) offset
+                    | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) -> bound v b
+                    | CaseTaggedBool(c, t, f) | CaseRawBool(c, t, f) | PushCatchFrame(c, _, t, f) ->
+                        useAtom (Set.union (live t) (live f)) c
+                    | MultiLabel blocks ->
+                        List.fold (fun acc (_, pars, body) ->
+                            Set.union acc (List.fold (fun s p -> Set.remove p s) (live body) pars)) Set.empty blocks
+                    | Loop(vars, init, c, b, after) ->
+                        let body = List.fold (fun s v -> Set.remove v s) (live b) vars
+                        uses (useAtom (Set.union body (live after)) c) init
+                    | Label(_, b) | PopCatch b -> live b
+                    | PushCatch(handler, b) -> Set.union (label handler) (live b)
+                    | Store(_, ptr, v, b) | HeapStore(_, ptr, _, v, b) -> useAtom (useAtom (live b) ptr) v
+                    | SetAllocPtr(a, b) -> useAtom (live b) a
+                    | Js.IR.LowIR.Return a | Throw(_, a) -> atomUses a
+                    | ThrowWithUnwind(c, a) -> useAtom (atomUses c) a
+                    | Js.IR.LowIR.Goto name -> label name
+                    | Js.IR.LowIR.GotoArgs(name, args) -> uses (label name) args
+            elif not (cache.ContainsKey e) then
+                work.Push(struct (e, true))
+                for child in snd (exprStep e) do visit child
+        live expr
 
-let rec private freeVRegsCached (ctx: AllocCtx) (expr: Expr) : Set<VReg> =
-    match ctx.FreeVRegsCache.TryGetValue expr with
-    | true, live -> live
-    | false, _ ->
-        let live =
-            match expr with
-            | LetAtom(v, a, b) ->
-                Set.union (atomUses a) (Set.remove v (freeVRegsCached ctx b))
-            | LetPrim(v, _, args, b) ->
-                Set.union (atomsUse args) (Set.remove v (freeVRegsCached ctx b))
-            | CaseTaggedBool(cond, thn, els)
-            | CaseRawBool(cond, thn, els) ->
-                Set.union (atomUses cond) (Set.union (freeVRegsCached ctx thn) (freeVRegsCached ctx els))
-            | Js.IR.LowIR.Return a ->
-                atomUses a
-            | Label(_, body) ->
-                freeVRegsCached ctx body
-            | Js.IR.LowIR.Goto name ->
-                Map.tryFind name ctx.LabelLiveIns |> Option.defaultValue Set.empty
-            | Js.IR.LowIR.GotoArgs(name, args) ->
-                Set.union (atomsUse args) (Map.tryFind name ctx.LabelLiveIns |> Option.defaultValue Set.empty)
-            | MultiLabel blocks ->
-                blocks
-                |> List.fold (fun acc (_, pars, body) ->
-                    Set.union acc (Set.difference (freeVRegsCached ctx body) (Set.ofList pars))) Set.empty
-            | Loop(loopVars, initValues, condition, body, after) ->
-                let loopBound = Set.ofList loopVars
-                Set.unionMany [
-                    atomsUse initValues
-                    atomUses condition
-                    Set.difference (freeVRegsCached ctx body) loopBound
-                    freeVRegsCached ctx after
-                ]
-            | CallDirect(v, _, args, b)
-            | Call(v, _, args, b) ->
-                Set.union (atomsUse args) (Set.remove v (freeVRegsCached ctx b))
-            | CallIndirect(v, addr, args, b) ->
-                Set.unionMany [atomUses addr; atomsUse args; Set.remove v (freeVRegsCached ctx b)]
-            | JsCall(v, _, thisArg, args, b) ->
-                Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v (freeVRegsCached ctx b)]
-            | JsCallIndirect(v, addr, thisArg, args, b) ->
-                Set.unionMany [atomUses addr; atomUses thisArg; atomsUse args; Set.remove v (freeVRegsCached ctx b)]
-            | LetAllocPtr(v, b) ->
-                Set.remove v (freeVRegsCached ctx b)
-            | SetAllocPtr(a, b) ->
-                Set.union (atomUses a) (freeVRegsCached ctx b)
-            | LetLoad(v, _, ptr, b) ->
-                Set.union (atomUses ptr) (Set.remove v (freeVRegsCached ctx b))
-            | Store(_, ptr, value, b) ->
-                Set.unionMany [atomUses ptr; atomUses value; freeVRegsCached ctx b]
-            | LetPtrAdd(v, ptr, offset, b) ->
-                Set.unionMany [atomUses ptr; atomUses offset; Set.remove v (freeVRegsCached ctx b)]
-            | LetHeapLoad(v, _, ptr, _, b) ->
-                Set.union (atomUses ptr) (Set.remove v (freeVRegsCached ctx b))
-            | HeapStore(_, ptr, _, value, b) ->
-                Set.unionMany [atomUses ptr; atomUses value; freeVRegsCached ctx b]
-            | LetICGet(v, obj, _, _, b) ->
-                Set.union (atomUses obj) (Set.remove v (freeVRegsCached ctx b))
-            | LetFuncAddr(v, _, b)
-            | LetArgCount(v, b)
-            | LetArgsBase(v, b) ->
-                Set.remove v (freeVRegsCached ctx b)
-            | Throw(_, value) ->
-                atomUses value
-            | PushCatchFrame(ctxAddr, _, body, afterBody) ->
-                Set.unionMany [atomUses ctxAddr; freeVRegsCached ctx body; freeVRegsCached ctx afterBody]
-            | PushCatch(handler, b) ->
-                Set.union (freeVRegsCached ctx b)
-                    (Map.tryFind handler ctx.LabelLiveIns |> Option.defaultValue Set.empty)
-            | PopCatch(b) ->
-                freeVRegsCached ctx b
-            | ThrowWithUnwind(ctxAddr, value) ->
-                Set.union (atomUses ctxAddr) (atomUses value)
-            | LetJsNewArray(v, elems, b)
-            | LetHeapRecord(v, _, elems, b) ->
-                Set.union (atomsUse elems) (Set.remove v (freeVRegsCached ctx b))
-        ctx.FreeVRegsCache.[expr] <- live
-        live
+let private freeVRegsCached (ctx: AllocCtx) expr =
+    freeVRegsWithLabelsCached ctx.FreeVRegsCache ctx.LabelLiveIns expr
 
 let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
     let defs = ResizeArray<string * VReg list * Expr>()
