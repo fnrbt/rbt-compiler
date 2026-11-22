@@ -31,12 +31,12 @@ Static census of the pinned 1,170,930-byte binary (`SHA-256 5c35dde23dfd862088a4
 
 | Dimension | Current native compilation path | Decoder |
 |---|---:|---:|
-| Input size | 65,536 bytes/module | 1,170,930 bytes |
+| Input size | 2 MiB source; at most 65,536 bytes other than active data payloads | 1,170,930 bytes; code section alone is 831,026 bytes |
 | Defined functions | 64 | 898 |
 | Largest function | 128 decoder work units (opcodes, immediate bytes and branch-table charges) | 38,984 encoded instructions including structural markers |
 | Locals | 64 including parameters | up to 410 declared locals before parameters |
 | Parameters per function | 64 native (within locals limit), 16 at JS boundaries | 19 maximum in type section |
-| Initial memory | up to 4 pages, private or exported | 256 pages (16 MiB), exported |
+| Initial memory | up to 384 exported pages or 4 private pages, subject to realm and available heap budgets | 256 pages (16 MiB), exported |
 
 Structural validation is separate from native admission. `Validation.isValidBinary` checks sections, declared types, every instruction and branch target with a bounded operand stack and a 2 MiB input ceiling. The original 1,170,930 bytes pass; removing the final byte fails. This neither allocates the decoder's linear memory nor emits or runs native code. The executable path still uses the stricter limits above.
 
@@ -58,7 +58,13 @@ The loader is part of the contract: `decode.js:init(module)` accepts a precompil
 
 **Native linking now compiles one function at a time.** Every import and definition has a private descriptor containing its native entry and structural type ID. Indirect dispatch checks bounds, null and type before calling it. Instances retain the shared code mapping and descriptors after the module is released. The aggregate native code limit is 64 MiB; it is checked before mapping, not a bound on peak compilation memory. The cold 57-function profile now reports 239.65 MiB cumulative allocations, 262.07 MiB whole-process peak working set and 1.32 s wall time. The standalone gate executes forward calls preserving the high 32 bits, indirect calls and nested imports.
 
-**Next compiler gate:** measure individual original functions up to 37,251 nodes, including their calls and globals. Bound peak compiler memory and native frame size (the callee prologue allocates its frame before its Wasm depth check) before increasing page limits. The remaining JS-table signatures need exact i64/BigInt and f64 parameter conversion; decoder-sized memory needs measured growth beyond four pages. The full-page pixel test, not the slice profile, decides when those changes suffice.
+**Measured blockers on the original workload.** Definition 317 has 37,251 AST nodes, 20,981 reachable CFG blocks and 190,681 defined variables. Compiling this one original unit in isolation, without calling it or allocating its memory, exhausted the 3 GiB job's memory in `SSA.placePhis`. Backwards liveness from uses, retaining one variable's live blocks at a time, completed SSA in 2.86 s. Subsequent CPS and LowIR optimizer traversals overflowed the compiler stack. The checked emitter now caps each native frame at 8 KiB before its prologue is emitted; this is a separate bound from the compiler's own stack.
+
+The reference workload meter (`tools/wasm-avif-meter.fsx` then `tools/wasm-avif-meter.mjs`, see their headers) instruments a diagnostic copy and checks its pixels before reporting counts. Its heaviest top-level Wasm call used 68,038,374 entry/loop fuel units and 1,301,609,154 function-work units at depth 26. Depth fits the current limit of 32; neither 100,000-unit execution allowance suffices. This is not throughput measured on our engine. The managed memory fixture separately successfully instantiated 256 exported pages, grew 256→308→370→384 and checked detachment and retained bytes under a realm-wide backing-store budget.
+
+A reduced module containing the decoder's original memory and active data sections also instantiated in our browser. The page saw a 16,777,216-byte memory and uploaded its initialized 344,386-byte prefix; every byte matched the reference instance. This exercises data placement and binary upload, not decoder execution.
+
+**Next compiler gate:** get all original bodies through emission within compiler-memory and native frame limits, support the remaining exact i64/BigInt and f64 JS table signatures, and budget legitimately long runs without removing limits on ordinary page code. The full-page pixel test, not the slice profile, decides when those changes suffice.
 
 1. **Make the target and both browser paths durable gates.** Pin the package version and hashes outside the source tree; add a repeatable inventory for sections, signatures, instruction families and per-function size. Preserve the current standalone and page gates. Automate checking the page's own result on both installers, including the memory page on a fresh matching engine snapshot; a successful browse exit alone does not pass. Track compile time, peak memory, executable bytes and instantiation time separately. **Exit:** clean baseline and reproducible Node pixels plus inventory. Do not raise limits as a substitute for this work.
 
