@@ -236,6 +236,54 @@ type private ImportChain =
     static val mutable private context: nativeint
     static member Context with get() = ImportChain.context and set value = ImportChain.context <- value
 
+/// Only installed by the host around a synchronous, supervised worker request.
+/// A document may enter Wasm on either of its VM entry threads. One root at a
+/// time borrows the operation's remaining units; nested imports use ImportChain.
+[<Sealed; AllowNullLiteral>]
+type private DocumentBudget private () =
+    static let gate = obj()
+    static let mutable current: DocumentBudget = null
+    // Reference job: 68,038,374 entries/iterations and 1,301,609,154 work at
+    // depth 26. Allow setup/teardown in the same request, not unbounded calls.
+    let mutable fuel = 75_000_000L
+    let mutable work = 1_450_000_000L
+    let mutable state = 0 // idle, borrowed (1), closed (2)
+    // Independent of the VM thread and imports. The parent normally kills a
+    // wedged worker first (30 s); even a lost/misconfigured parent cannot
+    // leave an elevated request executing without a process deadline.
+    let watchdog = new System.Threading.Timer((fun _ ->
+        System.Environment.FailFast("Supervised Wasm document operation exceeded its deadline")), null, 35_000, -1)
+
+    static member Current = System.Threading.Volatile.Read(&current)
+    static member Begin() =
+        lock gate (fun () ->
+            if not (isNull current) || ImportChain.Context <> 0n then
+                invalidOp "Cannot nest supervised Wasm document operations"
+            let budget = new DocumentBudget()
+            System.Threading.Volatile.Write(&current, budget)
+            budget :> System.IDisposable)
+
+    member _.Borrow() =
+        if System.Threading.Interlocked.CompareExchange(&state, 1, 0) <> 0 then
+            invalidOp "Supervised Wasm document operation is closed or already executing"
+        struct (fuel, work)
+    member _.Return(unspentFuel, unspentWork) =
+        fuel <- unspentFuel
+        work <- unspentWork
+        System.Threading.Volatile.Write(&state, 0)
+
+    interface System.IDisposable with
+        member _.Dispose() =
+            lock gate (fun () ->
+                match System.Threading.Interlocked.CompareExchange(&state, 2, 0) with
+                | 0 -> System.Threading.Volatile.Write(&current, null); watchdog.Dispose()
+                | 1 -> invalidOp "Cannot disarm the watchdog while Wasm is executing"
+                | _ -> ())
+
+/// Host-only. The scope has a non-configurable, process-terminating watchdog:
+/// never use it in the browser process. Disposing it discards all remaining units.
+let beginSupervisedDocumentOperation () = DocumentBudget.Begin()
+
 /// One executable region shared by a module and all of its live instances.
 /// The module owns the initial reference; each instance owns another.
 type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
@@ -498,13 +546,17 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             let previousDepth = Marshal.ReadInt64(context, InstanceLayout.DepthOffset)
             let previousRefresh = currentBacking
             let previousError = callbackError
-            if context <> parent then
-                let inheritSlot offset initial =
-                    let value = if parent = 0n then initial else Marshal.ReadInt64(parent, offset)
-                    Marshal.WriteInt64(context, offset, value)
-                inheritSlot InstanceLayout.FuelOffset 100000L
-                inheritSlot InstanceLayout.WorkOffset 100000L
-                inheritSlot InstanceLayout.DepthOffset 32L
+            let budget = if parent = 0n then DocumentBudget.Current else null
+            if parent = 0n then
+                let struct (fuel, work) = if isNull budget then struct (100000L, 100000L) else budget.Borrow()
+                Marshal.WriteInt64(context, InstanceLayout.FuelOffset, fuel)
+                Marshal.WriteInt64(context, InstanceLayout.WorkOffset, work)
+                Marshal.WriteInt64(context, InstanceLayout.DepthOffset, 32L)
+            elif context <> parent then
+                let inheritSlot offset = Marshal.WriteInt64(context, offset, Marshal.ReadInt64(parent, offset))
+                inheritSlot InstanceLayout.FuelOffset
+                inheritSlot InstanceLayout.WorkOffset
+                inheritSlot InstanceLayout.DepthOffset
             Marshal.WriteIntPtr(context, InstanceLayout.ArgsOffset, args)
             Marshal.WriteIntPtr(context, InstanceLayout.TrapOffset, trap)
             callbackError <- null
@@ -524,6 +576,8 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                     // parent's depth allowance is lexical, not a consumable pool.
                     Marshal.WriteInt64(parent, InstanceLayout.FuelOffset, Marshal.ReadInt64(context, InstanceLayout.FuelOffset))
                     Marshal.WriteInt64(parent, InstanceLayout.WorkOffset, Marshal.ReadInt64(context, InstanceLayout.WorkOffset))
+                elif not (isNull budget) then
+                    budget.Return(Marshal.ReadInt64(context, InstanceLayout.FuelOffset), Marshal.ReadInt64(context, InstanceLayout.WorkOffset))
                 Marshal.WriteInt64(context, InstanceLayout.DepthOffset, previousDepth)
                 Marshal.WriteIntPtr(context, InstanceLayout.ArgsOffset, previousArgs)
                 Marshal.WriteIntPtr(context, InstanceLayout.TrapOffset, previousTrap)
