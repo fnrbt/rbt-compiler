@@ -1,0 +1,50 @@
+# Browser Wasm: from native exports to a real decoder
+
+**Status at `bcc7489a2e`: a page can run native Wasm; it cannot run the pinned AVIF decoder.** The goal here is the unmodified `@jsquash/avif` 2.1.1 decoder and its JS glue running inside a browser page. Native `<img>` decoding is a different feature. This is a workload roadmap, not a claim of WebAssembly conformance.
+
+## What works, and how we know
+
+| Surface | Evidence | Boundary of the result |
+|---|---|---|
+| Standalone native | `wasm/Program.fs:testExecution` passed for validated arithmetic, ordered direct calls, independent linear memories, unsigned offsets, zero-page traps and recovery. | The same gate also runs trusted cases (including i64 and `if`); those are **not** admitted to pages. |
+| Managed and typed-VM browsers | `tests/compat/test_wasm_page.html` reached `WASM PASS` in managed browse and on the rendered typed-worker page with the native bridge (`9dd2c3008d`). | Exercises actual module/instance construction, signed i32 results, buffer snapshots, malformed input and promise settlement; not imports or codec execution. |
+| Managed browser memory | `tests/compat/test_wasm_memory.html` printed `WASM MEMORY PASS`: two instances, an out-of-bounds load in a callee, no subsequent caller store, successful next call. | Private fixed memory only. No matching typed-worker memory fixture result recorded here. |
+| Real decoder | Node decoded `app/assets/test-images/kimono.avif`. The binary hash and import/export descriptors were checked again for this review. | Node is the pixel oracle, not evidence the browser decoded anything. |
+
+The export fixture also passed in managed browse with `JS_GC_STRESS=16384 JS_GC_POISON=1`. Engine replay, interaction and lifecycle gates passed on the native-bridge build; those general gates do not specifically exercise Wasm imports, exported memory views or reentry.
+
+The browser path is `app/src/WebAssembly.js` → `BrowserWasm.Realm` → `Validation.validate` → `Compile.ValidatedInstance` → `WasmToIR` → `Pipeline.compile` → linearization → `LowerToLowIR` → `LowCodeGen` (x64). Page JS can run on BaselineV4 without changing the Wasm path. Preserve the shared compiler; do not route page bytes into `WasmParser.parse`/`engine/host/WasmHost.fs`, implement a JS interpreter, or teach generic codegen to recognize decoder names.
+
+## What this decoder actually needs
+
+Static census of the pinned 1,170,930-byte binary (`SHA-256 5c35dde23dfd862088a49a6b8a9fe81f9f9a1a46aaa27de7efd7baa7611c4b47`), not an execution trace:
+
+| Dimension | Current validated path | Decoder |
+|---|---:|---:|
+| Input size | 65,536 bytes/module | 1,170,930 bytes |
+| Defined functions | 64 | 898 |
+| Largest function | 128 body instructions (policy) | 38,984 encoded instructions including structural markers |
+| Locals | 64 including parameters | up to 410 declared locals before parameters |
+| Initial memory | up to 4 private pages | 256 pages (16 MiB), exported |
+
+The code section has 406,348 instructions including structural markers, 136 distinct primary opcodes, 1,713 loops, 201 `br_table`s and 635 indirect call sites. The separate bounded FSI census using the legacy AST reader timed out at 60 s; those counts come from scanning code bodies and immediates directly. Neither parser throughput nor successful validation proves correct lowering. There are 31 function imports, 11 exports, a 648-entry table and 374 data segments. SIMD, threads and streaming compilation are not prerequisites established by this binary.
+
+The loader is part of the contract: `decode.js:init(module)` accepts a precompiled module; `utils.js` instantiates with real imports. `avif_dec.js` reads exported memory `F`, creates eight heap views, takes table `K`, and schedules initializer `G`. Embind uses table callables to register `module.decode`. There is no plain two-integer `exports.decode` entry. The default loader has a non-streaming byte fallback. Use those names to describe this fixture, never to implement engine behavior.
+
+## Implementation order and merge gates
+
+1. **Make the target and both browser paths durable gates.** Pin the package version and hashes outside the source tree; add a repeatable inventory for sections, signatures, instruction families and per-function size. Preserve the current standalone and page gates. Automate checking the page's own result on both installers, including the memory page on a fresh matching engine snapshot; a successful browse exit alone does not pass. Track compile time, peak memory, executable bytes and instantiation time separately. **Exit:** clean baseline and reproducible Node pixels plus inventory. Do not raise limits as a substitute for this work.
+
+2. **Separate one compiled module from its instances.** `ValidatedInstance` currently compiles at construction and embeds that instance's memory, argument and trap addresses. Pass an instance context through Wasm calls; keep compiled code and typed descriptors on the module, mutable memory/globals/table/import bindings on the instance, arguments/results/trap state per invocation. Preserve precise kinds. Replace UTF-16 byte-string transport with a bounded bulk BufferSource snapshot; preserve exact subview offsets and mutation timing. Account input, work, executable bytes and live instance storage separately with rollback on failure. **Exit:** compile once, instantiate twice, dispose in either order; prove code reuse, isolated state and no stale handles on world switch. Large-module validation and compilation must not stall the page thread indefinitely.
+
+3. **Validate and lower structured control on the checked path.** Extend the strict reader to a typed operand stack, control frames with entry height and label/result signatures, implicit function label and unreachable code rules. Reject unsupported constructs before emission. `WasmToIR`'s legacy loop fall-through is not Wasm fall-through; a HighLang loop repeats unless it explicitly exits. Lower backedges, `if` labels, `br_table`, branch values and returns from validated labels, not inferred nesting. Replace acyclic expanded-cost accounting with enforced execution and call-depth limits before admitting loops/recursion. **Exit:** small Node differential fixtures for zero/one/many loop iterations, nested branch values, dead instructions after transfers, effects in discarded results, and bounded interruption. No `WasmParser` fallback.
+
+4. **Implement the measured numeric and memory families, with Wasm trap semantics.** Reuse the widened address + unsigned offset + width check for *every* admitted load/store. The legacy i64/float paths and narrow signed loads cannot simply be whitelisted. Evaluate trapping instructions even when the result is dropped. Distinguish division from remainder on signed minimum/−1; implement the target's float comparisons, conversions, NaNs and signed zeros against a reference engine. Keep pack-specific semantics in the Wasm front end; extend shared IR only for a demonstrated missing primitive, preserving JS/F# behavior. **Exit:** results, traps and state after traps agree per admitted family, including high-bit values, unaligned accesses and final legal byte. Compile target-sized bodies under measured budgets: avoid recursive per-instruction walks or indexed list traversal that only works at the toy caps.
+
+5. **Instantiate real state and expose live memory.** Validate globals, segments and indices; initialize per-instance state in Wasm order, with no partially usable exports after failure. Export a genuine `Memory.buffer` shared by native instructions and JS typed arrays/DataView. Ordinary JS raw arrays store Smi bytes; a copied buffer cannot stand in for mutable native memory. Define backing-store ownership, bulk reads/writes, growth, failure and old-view detachment. Retained views must keep their storage alive. **Exit:** JS writes visible to Wasm and vice versa, data segments visible on first call, independent instances, successful and failed growth, correct refreshed views, release on close. Raise budgets only against these ownership and capacity gates.
+
+6. **Link imports and tables; prove reentry.** Resolve declared module/name properties and validate signatures and export kinds. Initialize element segments; table lookup must distinguish null, out-of-range and type mismatch before dispatch, and support `Table.get` on internal functions. Preserve imported JS closures in GC roots belonging to the owning world. Wasm→JS→Wasm must not overwrite outer call arguments/results or trap state. Propagate JS exceptions without unwinding managed exceptions through native frames. **Exit:** positive and negative linking, structurally compatible signatures, indirect calls, callbacks through GC, reentry on the same instance, thrown JS values and subsequent successful calls. No zero-return import stubs. Once the compiler can handle the measured target, validate/compile the **entire** pinned module within explicit limits; record costs and any remaining rejected feature rather than silently accepting it.
+
+7. **Run the package, not a replacement driver.** First use the package's precompiled-module hook with unmodified glue; verify initialization registers callable `module.decode`, live heap views and table callbacks. Then run default same-origin loading, exercising module-relative URLs, `fetch().arrayBuffer()`, promise completion, `ImageData` and `Uint8ClampedArray` in the page realm. Only implement streaming separately if needed. **Done:** managed and typed-VM pages decode `kimono.avif` to **722 × 1024**, **2,957,312 RGBA bytes**, SHA-256 `5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6`. Repeat after world replacement; invalid image input must fail without killing the worker. No host decoder, Node polyfill or precomputed pixels in the tested path.
+
+Run dotnet and engine gates in the background via `tools/heavy.sh` with time and memory limits. Keep each admitted family independently committable and tested; the realistic stopping point is matching pixels from the actual page, not a larger opcode count.
