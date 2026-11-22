@@ -527,11 +527,12 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
     /// Resolve the current backing on entry and again after every host call.
     /// No address from a suspended native activation is ever restored.
     /// Each slot holds the native bits of the corresponding Wasm parameter.
-    member _.Invoke(index: int, values: int64[], refresh: unit -> struct (nativeint * int) voption) : int32 =
+    member _.Invoke(index: int, values: int64[], refresh: unit -> struct (nativeint * int) voption) : int64 =
         lock sync (fun () ->
             if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
             if isNull values then nullArg (nameof values)
-            if values.Length <> (code.CallableSignature index).Arity then
+            let signature = code.CallableSignature index
+            if values.Length <> signature.Arity then
                 invalidArg (nameof values) "Incorrect WebAssembly function arity"
             // Both host dispatch and lowered imports use this invocation's
             // bounded scratch area. A nested entry cannot overwrite its caller.
@@ -569,7 +570,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 if not (isNull callbackError) then
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(callbackError)
                 checkTrap (Marshal.ReadInt64(trap))
-                int32 result
+                if signature.ReturnsI32 then int64 (int32 result) else result
             finally
                 if parent <> 0n && context <> parent then
                     // Return only the unspent work/fuel, including on trap. The

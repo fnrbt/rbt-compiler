@@ -11,7 +11,9 @@ open WasmEngine.Ast
 type CallableSignature =
     { Arity: int
       F64ParameterMask: int
-      ReturnsI32: bool }
+      I64ParameterMask: int
+      Result: ValType voption }
+    member s.ReturnsI32 = s.Result = ValueSome I32
 
 [<Sealed>]
 type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int) =
@@ -584,14 +586,21 @@ let private checkHostArity (signature: FuncType) =
 
 let private boundarySignature (signature: FuncType) =
     checkHostArity signature
-    if List.exists ((<>) I32) signature.Results then reject "Only i32 Wasm results may be exposed to the host"
+    let result =
+        match signature.Results with
+        | [] -> ValueNone
+        | [I32] -> ValueSome I32
+        | [I64] -> ValueSome I64
+        | _ -> reject "Only integer Wasm results may be exposed to the host"
+    let mutable i64Mask = 0
     let mutable mask = 0
     signature.Params |> List.iteri (fun i t ->
         match t with
         | I32 -> ()
+        | I64 -> i64Mask <- i64Mask ||| (1 <<< i)
         | F64 -> mask <- mask ||| (1 <<< i)
-        | _ -> reject "Only i32 and f64 Wasm parameters may be exposed to the host")
-    { Arity = signature.Params.Length; F64ParameterMask = mask; ReturnsI32 = not signature.Results.IsEmpty }
+        | _ -> reject "Only i32, i64 and f64 Wasm parameters may be exposed to the host")
+    { Arity = signature.Params.Length; F64ParameterMask = mask; I64ParameterMask = i64Mask; Result = result }
 
 let private decode (mode: DecodeMode) (data: byte[]) =
     if isNull data then reject "Null Wasm input"
@@ -740,7 +749,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
     if mode = Native && memories.Length <> 0 && memories.[0].Min > pageCap memoryExported then
         reject "Initial Wasm memory exceeds implementation limit"
-    let callable = Array.create functionTypes.Length { Arity = -1; F64ParameterMask = 0; ReturnsI32 = false }
+    let callable = Array.create functionTypes.Length { Arity = -1; F64ParameterMask = 0; I64ParameterMask = 0; Result = ValueNone }
     let expose index =
         if mode = Native && callable.[index].Arity < 0 then
             callable.[index] <- boundarySignature types.[functionTypes.[index]]
