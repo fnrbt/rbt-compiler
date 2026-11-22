@@ -65,6 +65,7 @@ type ThinMediaQueryListBrand = ThinMediaQueryListBrand
 type ThinFontFaceSetBrand = ThinFontFaceSetBrand
 type ThinYtcsiBrand = ThinYtcsiBrand
 type ThinDOMParserBrand = ThinDOMParserBrand
+type ThinImageDataBrand = ThinImageDataBrand
 
 /// The managed and VM installers share one quotation and one high-level DOM
 /// surface. Only the primitive provider changes; VM nodes are actual JS objects.
@@ -1811,6 +1812,75 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         let obj = if isObjectLike proto then JsHeap.newObjectWithPrototype proto else JsHeap.newObject()
         let created = JsHeap.call1 ctor obj message
         if isObjectLike created then created else obj
+
+    let clampedArrayCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Uint8ClampedArray")
+    let imageDataDimension (value: JsHeap.Value) =
+        // Web IDL unsigned long: truncate, then reduce modulo 2^32.
+        let bits = JsHeap.float64Bits value
+        let exponent = ((bits >>> 52) &&& 2047L) - 1023L
+        if exponent < 0L || exponent >= 84L then 0L
+        elif exponent < 63L then (Float.toInt bits) &&& 4294967295L
+        else
+            let magnitude = ((bits &&& 4503599627370495L) <<< int (exponent - 52L)) &&& 4294967295L
+            if bits < 0L then (-magnitude) &&& 4294967295L else magnitude
+
+    let imageDataSizeError () =
+        JsHeap.throwValue (domExceptionValue (JsHeap.stringLiteral "IndexSizeError") 1L (JsHeap.stringLiteral "Invalid ImageData dimensions"))
+    let imageDataInit (self: JsHeap.Value) (view: JsHeap.Value) (width: int64) (height: int64) =
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.imageDataView view |> ignore
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.imageDataWidth (JsHeap.int width) |> ignore
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.imageDataHeight (JsHeap.int height) |> ignore
+        self
+    let imageDataCtor (self: JsHeap.Value) (first: JsHeap.Value) (second: JsHeap.Value) (third: JsHeap.Value) =
+        if JsArgs.count (JsArgs.current()) < 2L then
+            JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "ImageData requires at least two arguments"))
+        elif isObjectLike first then
+            let brand = JsHeap.hiddenGet first JsHeap.HiddenSlot.typedArrayCtorName
+            if JsHeap.strictEquals brand (JsHeap.stringLiteral "Uint8ClampedArray") <> JsHeap.bool true then
+                JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "ImageData requires a Uint8ClampedArray"))
+            else
+                let width = imageDataDimension second
+                let height = if third = JsHeap.undefined() then -1L else imageDataDimension third
+                let bytes = JsHeap.intValue (JsHeap.hiddenGet first JsHeap.HiddenSlot.typedArrayByteLength)
+                if bytes <= 0L || bytes % 4L <> 0L then
+                    JsHeap.throwValue (domExceptionValue (JsHeap.stringLiteral "InvalidStateError") 11L (JsHeap.stringLiteral "Invalid RGBA8 data length"))
+                elif width = 0L || (bytes / 4L) % width <> 0L then imageDataSizeError ()
+                else
+                    let rows = bytes / 4L / width
+                    if height >= 0L && height <> rows then imageDataSizeError ()
+                    else imageDataInit self first width rows
+        else
+            let width = imageDataDimension first
+            let height = imageDataDimension second
+            if width = 0L || height = 0L then imageDataSizeError ()
+            elif width > 268435455L / 4L / height then
+                // The runtime's typed-array length must fit a Smi; never wrap the byte count.
+                let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+                JsHeap.throwValue (JsHeap.call1 ctor (JsHeap.undefined()) (JsHeap.stringLiteral "ImageData is too large"))
+            else
+                let view = JsHeap.call1 clampedArrayCtor (JsHeap.undefined()) (JsHeap.int (width * height * 4L))
+                imageDataInit self view width height
+
+    let imageDataCall (_self: JsHeap.Value) (_first: JsHeap.Value) (_second: JsHeap.Value) =
+        JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "ImageData must be constructed with new"))
+    let imageDataField (self: JsHeap.Value) (slot: int64) =
+        let value = if isObjectLike self then JsHeap.hiddenGet self slot else JsHeap.undefined()
+        if value = JsHeap.undefined() then JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Invalid ImageData receiver"))
+        else value
+    let imageDataView self = imageDataField self JsHeap.HiddenSlot.imageDataView
+    let imageDataWidth self = imageDataField self JsHeap.HiddenSlot.imageDataWidth
+    let imageDataHeight self = imageDataField self JsHeap.HiddenSlot.imageDataHeight
+    let imageDataClass =
+        JsClass.defineClass<ThinImageDataBrand, _> (JsHeap.nameLiteral "ImageData") imageDataCall objectPrototype
+    let imageDataCtorValue = JsClass.classConstructor imageDataClass
+    JsHeap.hiddenSet imageDataCtorValue JsHeap.HiddenSlot.constructImplementation
+        (JsHeap.functionValue imageDataCtor (JsHeap.nameLiteral "ImageData.construct")) |> ignore
+    imageDataClass |> JsClass.classPrototype |> JsClass.prototypeValue |> JsObjectDef.ofValue<ThinImageDataBrand>
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "width") (JsHeap.functionValue imageDataWidth (JsHeap.nameLiteral "get width")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "height") (JsHeap.functionValue imageDataHeight (JsHeap.nameLiteral "get height")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "data") (JsHeap.functionValue imageDataView (JsHeap.nameLiteral "get data")) true true
+    |> JsObjectDef.value
+    |> ignore
 
     let notSupportedErrorValue (message: JsHeap.Value) =
         domExceptionValue (JsHeap.stringLiteral "NotSupportedError") 9L message
@@ -5056,6 +5126,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     publishCtor (JsHeap.nameLiteral "ShadowRoot") (JsClass.classConstructor shadowRootClass)
     publishCtor (JsHeap.nameLiteral "Document") (JsClass.classConstructor documentClass)
     publishCtor (JsHeap.nameLiteral "DOMParser") (JsClass.classConstructor domParserClass)
+    publishCtor (JsHeap.nameLiteral "ImageData") imageDataCtorValue
     publishCtor (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass)
     let defineMediaErrorConstants (target: JsHeap.Value) =
         JsHeap.defineOwnData target (JsHeap.nameLiteral "MEDIA_ERR_ABORTED") (JsHeap.int 1L) |> ignore

@@ -393,6 +393,10 @@ module HiddenSlot =
     /// Private [realm, instance] brand on an exported Wasm ArrayBuffer. The
     /// privileged JS shim passes this raw slot key as a tagged Smi argument.
     let wasmMemoryOwner = 209L
+    /// ImageData owns its view (not a copy of the pixels) through traced hidden storage.
+    let imageDataView = 211L
+    let imageDataWidth = 212L
+    let imageDataHeight = 213L
     let animationTimeline = 12L
     let keyframeEffectKeyframes = 13L
     let keyframeEffectTiming = 14L

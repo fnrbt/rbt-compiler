@@ -6021,6 +6021,12 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                                         store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
                                         store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
                                         setterFound <- 0x7L
+                                    elif (pf3 &&& 8L) <> 0L || ((pf3 &&& 0x80L) <> 0L && (pf3 &&& 1L) = 0L) then
+                                        // A getter-only or non-writable inherited property cannot be shadowed by assignment.
+                                        setterFound <- 3L
+                                    else
+                                        // A writable data property ends lookup: create the property on the receiver.
+                                        setterFound <- -1L
                                 pj <- pj + 1L
                                 pi <- pi + 1L
                             if setterFound = 0L then
@@ -6044,6 +6050,8 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                                         store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
                                         store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
                                         setterFound <- 0x7L
+                                    elif dynFlags >= 0L then
+                                        setterFound <- if (dynFlags &&& 8L) <> 0L || (dynFlags &&& 1L) = 0L then 3L else -1L
                             if setterFound = 0L then
                                 protoAbs <- nextAbs
                                 protoDA <- nextDescA
