@@ -66,7 +66,11 @@ let private MaxBodyInstructions = 128
 [<Literal>]
 let private MaxStack = 128
 [<Literal>]
-let private MaxMemoryPages = 4
+let private MaxPrivatePages = 4
+[<Literal>]
+let private MaxExportedPages = 384 // kimono.avif grows to 370 pages
+
+let private pageCap exported = if exported then MaxExportedPages else MaxPrivatePages
 [<Literal>]
 let private MaxGlobals = 64
 [<Literal>]
@@ -90,13 +94,14 @@ type private DecodeMode =
     member m.OperandSlots = if m = Native then MaxStack else 4096
     member m.BodyWork = if m = Native then MaxBodyInstructions else 262144
     member m.TotalWork = if m = Native then MaxInstructions else 2 * MaxValidationBytes
-    member m.MemoryPages = if m = Native then MaxMemoryPages else 65536
 
-/// Explicit maxima have already been checked against the sandbox ceiling.
+/// A wasm32 maximum is a declaration, not a reservation or a promise that grow succeeds.
 let internal memoryMaxPages (m: ValidatedModule) =
     match m.Ast.Memories with
     | [] -> 0
-    | memory :: _ -> defaultArg memory.Max MaxMemoryPages
+    | memory :: _ ->
+        let cap = pageCap (m.Ast.Exports |> List.exists (fun e -> e.Desc = ExportMem 0))
+        min cap (defaultArg memory.Max cap)
 
 /// Bounds are absolute positions in the original input, so no section/body copies occur.
 type private Reader(data: byte[], first: int, last: int) =
@@ -642,7 +647,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 table <- Some (Array.create limits.Min -1)
                 { ElemType = 0x70uy; Limits = limits })
         | 5 ->
-            memories <- vec s 1 (fun () -> s.Limits("memory", mode.MemoryPages))
+            memories <- vec s 1 (fun () -> s.Limits("memory", 65536))
         | 6 ->
             globals <- vec s MaxGlobals (fun () ->
                 if s.Byte() <> 0x7fuy then reject "Only i32 globals are supported"
@@ -715,6 +720,8 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
+    if mode = Native && memories.Length <> 0 && memories.[0].Min > pageCap memoryExported then
+        reject "Initial Wasm memory exceeds implementation limit"
     let callable = Array.create functionTypes.Length (struct (-1, false))
     let expose index =
         let struct (arity, _) = callable.[index]

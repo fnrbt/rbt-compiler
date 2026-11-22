@@ -633,6 +633,7 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
     member _.ImportCount = code.ImportCount
     member _.ImportAt(index: int) = code.ImportAt(index)
     member _.ExportedMemoryBytes = code.ExportedMemoryBytes
+    member _.OwnedMemoryBytes = code.OwnedMemoryBytes
 
     member private _.InstantiateCore(backing, callback) : ValidatedInstance =
         lock sync (fun () ->
