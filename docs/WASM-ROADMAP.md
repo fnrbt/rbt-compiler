@@ -17,6 +17,8 @@ The browser path is `app/src/WebAssembly.js` → `BrowserWasm.Realm` → `Valida
 
 ## What this decoder actually needs
 
+Reproduce the pixel oracle with `tools/heavy.sh -t 60 -m 2 node tools/wasm-avif-oracle.mjs /path/to/extracted/package`. Supply `@jsquash/avif@2.1.1` outside the checkout. The gate checks the source image and decoder hashes, uses the package's own loader, and compares all output bytes by hash; it does not test the browser.
+
 Static census of the pinned 1,170,930-byte binary (`SHA-256 5c35dde23dfd862088a49a6b8a9fe81f9f9a1a46aaa27de7efd7baa7611c4b47`), not an execution trace:
 
 | Dimension | Current validated path | Decoder |
