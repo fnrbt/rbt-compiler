@@ -164,9 +164,19 @@ type SafepointRootTable =
 /// the kind its creator stated is the whole decision.
 let private isRootReg (v: VReg) = ValueKind.isRoot v.Kind
 
+/// Interference colors apply only to untraced spills. A color acquires a real
+/// frame offset on its first spill; registers and GC homes are independent.
+type SpillColors = {
+    Colors: System.Collections.Generic.Dictionary<VReg, int>
+    Offsets: int array
+    RegisterBindings: System.Collections.Generic.HashSet<VReg>
+    PeakLive: int
+}
+
 type AllocCtx = {
     mutable FreeRegs: Reg list
     mutable FreeStackSlots: int list
+    mutable SpillColors: SpillColors option
     VRegLoc: System.Collections.Generic.Dictionary<VReg, Location>
     VRegBindCounts: System.Collections.Generic.Dictionary<VReg, int>
     KnownAllocPtrs: System.Collections.Generic.HashSet<VReg>
@@ -267,32 +277,44 @@ let private insertFreeStackSlot (ctx: AllocCtx) (offset: int) =
         ctx.FreeStackSlots <- (offset :: ctx.FreeStackSlots) |> List.sortDescending
 
 let private locStillReferenced (ctx: AllocCtx) (owner: VReg) (loc: Location) =
-    ctx.VRegLoc
-    |> Seq.exists (fun kv -> kv.Key <> owner && kv.Value = loc)
+    match ctx.SpillColors with
+    | Some plan ->
+        // Only register bindings can be released in this mode. Colored
+        // locations are permanent mappings (even when two names share one).
+        plan.RegisterBindings |> Seq.exists (fun v -> ctx.VRegLoc.[v] = loc)
+    | None -> ctx.VRegLoc |> Seq.exists (fun kv -> kv.Key <> owner && kv.Value = loc)
 
 let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
     if localRaEnabled() && not (ctx.ReleaseProtected.Contains vr) then
         match ctx.VRegLoc.TryGetValue vr with
         | true, loc ->
-            ctx.VRegLoc.Remove vr |> ignore
-            ctx.KnownAllocPtrs.Remove vr |> ignore
-            ctx.KnownFreshHeapRefs.Remove vr |> ignore
-            if not (locStillReferenced ctx vr loc) then
-                match loc with
-                | InReg reg -> insertFreeReg ctx reg
-                | Stack offset -> insertFreeStackSlot ctx offset
-            match ctx.GcHomes.TryGetValue vr with
-            | true, home ->
-                ctx.GcHomes.Remove vr |> ignore
-                insertFreeStackSlot ctx home
-            | false, _ -> ()
-            ctx.LocalRaReleases <- ctx.LocalRaReleases + 1
-            diagLocalRaReleases <- diagLocalRaReleases + 1
+            let releasable =
+                match ctx.SpillColors with
+                | Some plan -> plan.RegisterBindings.Remove vr
+                | None -> true
+            if releasable then
+                ctx.VRegLoc.Remove vr |> ignore
+                ctx.KnownAllocPtrs.Remove vr |> ignore
+                ctx.KnownFreshHeapRefs.Remove vr |> ignore
+                if not (locStillReferenced ctx vr loc) then
+                    match loc with
+                    | InReg reg -> insertFreeReg ctx reg
+                    | Stack offset -> insertFreeStackSlot ctx offset
+                match ctx.GcHomes.TryGetValue vr with
+                | true, home ->
+                    ctx.GcHomes.Remove vr |> ignore
+                    insertFreeStackSlot ctx home
+                | false, _ -> ()
+                ctx.LocalRaReleases <- ctx.LocalRaReleases + 1
+                diagLocalRaReleases <- diagLocalRaReleases + 1
         | false, _ -> ()
 
 let private protectCurrentlyAllocated (ctx: AllocCtx) =
     let added = ResizeArray<VReg>()
-    let keys = ctx.VRegLoc.Keys |> Seq.toArray
+    let keys : seq<VReg> =
+        match ctx.SpillColors with
+        | Some plan -> plan.RegisterBindings
+        | None -> ctx.VRegLoc.Keys
     for vr in keys do
         if ctx.ReleaseProtected.Add vr then
             added.Add vr
@@ -736,18 +758,32 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
             ctx.FreeRegs <- rest
             let loc = InReg reg
             ctx.VRegLoc.[vr] <- loc
+            match ctx.SpillColors with Some plan -> plan.RegisterBindings.Add vr |> ignore | None -> ()
             if callerSavedRegSet.Contains(reg) then
                 ctx.AllocatedCallerSaved.Add(reg) |> ignore
             loc
         | [] ->
             let offset =
-                match ctx.FreeStackSlots with
-                | slot :: rest ->
+                match ctx.SpillColors with
+                | Some plan when plan.Colors.ContainsKey vr ->
+                    let color = plan.Colors.[vr]
+                    let home = plan.Offsets.[color]
+                    if home <> 0 then
+                        ctx.LocalRaStackReuses <- ctx.LocalRaStackReuses + 1
+                        diagLocalRaStackReuses <- diagLocalRaStackReuses + 1
+                        home
+                    else
+                        let fresh = ctx.StackOffset
+                        ctx.StackOffset <- fresh - 8
+                        plan.Offsets.[color] <- fresh
+                        fresh
+                | _ when not ctx.FreeStackSlots.IsEmpty ->
+                    let slot, rest = ctx.FreeStackSlots.Head, ctx.FreeStackSlots.Tail
                     ctx.FreeStackSlots <- rest
                     ctx.LocalRaStackReuses <- ctx.LocalRaStackReuses + 1
                     diagLocalRaStackReuses <- diagLocalRaStackReuses + 1
                     slot
-                | [] ->
+                | _ ->
                     let fresh = ctx.StackOffset
                     ctx.StackOffset <- ctx.StackOffset - 8
                     fresh
@@ -1471,10 +1507,19 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
         | false, _ -> false
     elif bindCount dst <> 1 || bindCount src > 1 then
         false
+    elif ctx.VRegLoc.ContainsKey dst then
+        // A separately emitted predecessor or successor already uses that home.
+        false
     else
         match ctx.VRegLoc.TryGetValue(src) with
+        // Extending a colored spill's lifetime to that of a different vreg
+        // invalidates its interference proof (including for root aliases).
+        | true, Stack _ when ctx.SpillColors |> Option.exists (fun plan -> plan.Colors.ContainsKey src) -> false
         | true, loc ->
             ctx.VRegLoc.[dst] <- loc
+            match ctx.SpillColors, loc with
+            | Some plan, InReg _ -> plan.RegisterBindings.Add dst |> ignore
+            | _ -> ()
             if ctx.KnownAllocPtrs.Contains src then ctx.KnownAllocPtrs.Add dst |> ignore
             else ctx.KnownAllocPtrs.Remove dst |> ignore
             if ctx.KnownFreshHeapRefs.Contains src then ctx.KnownFreshHeapRefs.Add dst |> ignore
@@ -1851,9 +1896,10 @@ let private freeVRegsWithLabelsCached
                     | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) -> bound v b
                     | CaseTaggedBool(c, t, f) | CaseRawBool(c, t, f) | PushCatchFrame(c, _, t, f) ->
                         useAtom (Set.union (live t) (live f)) c
-                    | MultiLabel blocks ->
-                        List.fold (fun acc (_, pars, body) ->
-                            Set.union acc (List.fold (fun s p -> Set.remove p s) (live body) pars)) Set.empty blocks
+                    // Only the first block has an entry edge from here. Other
+                    // blocks' live-ins arrive through their jumps.
+                    | MultiLabel ((_, _, entry) :: _) -> live entry
+                    | MultiLabel [] -> Set.empty
                     | Loop(vars, init, c, b, after) ->
                         let body = List.fold (fun s v -> Set.remove v s) (live b) vars
                         uses (useAtom (Set.union body (live after)) c) init
@@ -1861,7 +1907,8 @@ let private freeVRegsWithLabelsCached
                     | PushCatch(handler, b) -> Set.union (label handler) (live b)
                     | Store(_, ptr, v, b) | HeapStore(_, ptr, _, v, b) -> useAtom (useAtom (live b) ptr) v
                     | SetAllocPtr(a, b) -> useAtom (live b) a
-                    | Js.IR.LowIR.Return a | Throw(_, a) -> atomUses a
+                    | Js.IR.LowIR.Return a -> atomUses a
+                    | Throw(name, a) -> useAtom (label name) a
                     | ThrowWithUnwind(c, a) -> useAtom (atomUses c) a
                     | Js.IR.LowIR.Goto name -> label name
                     | Js.IR.LowIR.GotoArgs(name, args) -> uses (label name) args
@@ -1914,7 +1961,7 @@ let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
                 linear <- false
     defs |> Seq.toList
 
-let private computeLabelLiveIns (expr: Expr) : Map<string, Set<VReg>> =
+let private labelLiveInsForEdges lowered (expr: Expr) : Map<string, Set<VReg>> =
     let defs = collectLabelDefs expr
     let defsWithParamSets =
         defs
@@ -1925,12 +1972,136 @@ let private computeLabelLiveIns (expr: Expr) : Map<string, Set<VReg>> =
         let freeCache = emptyFreeVRegsCache()
         changed <- false
         for (name, pars, body) in defsWithParamSets do
-            let computed = Set.difference (freeVRegsWithLabelsCached freeCache liveIns body) pars
+            // GotoArgs defines its destination's parameters on the edge. Once
+            // lowered, the explicit assignments do that, and Goto must USE the
+            // parameters along with the label's other live-ins.
+            let live = freeVRegsWithLabelsCached freeCache liveIns body
+            let computed = if lowered then live else Set.difference live pars
             let old = Map.tryFind name liveIns |> Option.defaultValue Set.empty
             if old <> computed then
                 liveIns <- Map.add name computed liveIns
                 changed <- true
     liveIns
+
+let private computeLabelLiveIns expr = labelLiveInsForEdges false expr
+
+type private SpillLifetime = {
+    VReg: VReg
+    Ranges: ResizeArray<struct (int * int)>
+    mutable Points: int
+}
+
+/// Color only potentially large frames: if all names fit in one stack page,
+/// the local allocator is cheaper. For large frames, each binding is a write
+/// point: its destination (even a dead result) and all live inputs must occupy
+/// distinct colors there. This includes lowered parallel-copy temporaries,
+/// successor live-ins on back edges, and call operands. Numbering the points
+/// doesn't impose a linear lifetime: each vreg has as many ranges as needed.
+let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
+    // A label can be emitted before the block that defines a live-in. Keep
+    // its chosen home stable across emission of all predecessors and siblings.
+    for KeyValue(_, live) in ctx.LabelLiveIns do
+        for v in live do
+            if not (isRootReg v) then ctx.ReleaseProtected.Add v |> ignore
+    if localRaEnabled() && ctx.VRegBindCounts.Count + pars.Length > 4096 / sizeof<int64> then
+        freeVRegsCached ctx expr |> ignore
+        let lifetimes = System.Collections.Generic.Dictionary<VReg, SpillLifetime>()
+        let pinned = System.Collections.Generic.HashSet<VReg>()
+        let mutable point = 0
+        let mutable peak = 0
+        let occupy v =
+            if not (isRootReg v) then
+                let lifetime =
+                    match lifetimes.TryGetValue v with
+                    | true, value -> value
+                    | _ ->
+                        let value = { VReg = v; Ranges = ResizeArray(); Points = 0 }
+                        lifetimes.Add(v, value)
+                        value
+                let ranges = lifetime.Ranges
+                let last = ranges.Count - 1
+                if last < 0 then
+                    ranges.Add(struct (point, point))
+                    lifetime.Points <- 1
+                else
+                    let struct (first, finish) = ranges.[last]
+                    if finish <> point then
+                        if finish + 1 = point then ranges.[last] <- struct (first, point)
+                        else ranges.Add(struct (point, point))
+                        lifetime.Points <- lifetime.Points + 1
+        // The prologue loads even unused parameters. It may not clobber a
+        // later-used parameter as it does so.
+        List.iter occupy pars
+        let mutable hasImplicitFallthrough = false
+        for KeyValue(node, live) in ctx.FreeVRegsCache do
+            peak <- max peak live.Count
+            match node with
+            | PushCatch(handler, _) ->
+                // The handler can run from a call in a different block. Keep
+                // its stack inputs private throughout the frame, not just at
+                // syntactic throws. Register restoration remains unchanged.
+                match ctx.LabelLiveIns.TryFind handler with
+                | Some live -> pinned.UnionWith live
+                | None -> ()
+            | PushCatchFrame(_, _, _, handler) -> pinned.UnionWith(freeVRegsCached ctx handler)
+            | MultiLabel [] -> hasImplicitFallthrough <- true
+            | _ -> ()
+            match fst (exprStep node) with
+            | ValueSome v ->
+                point <- point + 1
+                for input in live do occupy input
+                occupy v
+            | ValueNone -> ()
+        // Empty groups fall through to the emitter continuation, which has no
+        // explicit LowIR edge. Don't overlay slots without a liveness proof.
+        if not hasImplicitFallthrough then
+            let values =
+                lifetimes.Values |> Seq.filter (fun v -> not (pinned.Contains v.VReg)) |> Seq.toArray
+            System.Array.Sort(values, System.Comparison(fun a b ->
+                let byLength = compare b.Points a.Points
+                if byLength <> 0 then byLength else compare a.VReg.Id b.VReg.Id))
+            // A 64-color window uses one word per point, independent of the
+            // total number of colors. There is no quadratic interference graph.
+            let occupied = Array.zeroCreate<uint64> (point + 1)
+            let colors = System.Collections.Generic.Dictionary<VReg, int>(values.Length)
+            let mutable pending = values.Length
+            let mutable baseColor = 0
+            let mutable count = 0
+            while pending > 0 do
+                let mutable deferred = 0
+                for i = 0 to pending - 1 do
+                    let v = values.[i]
+                    let mutable conflicts = 0UL
+                    let mutable r = 0
+                    while r < v.Ranges.Count && conflicts <> System.UInt64.MaxValue do
+                        let struct (first, finish) = v.Ranges.[r]
+                        for p = first to finish do conflicts <- conflicts ||| occupied.[p]
+                        r <- r + 1
+                    if conflicts = System.UInt64.MaxValue then
+                        values.[deferred] <- v
+                        deferred <- deferred + 1
+                    else
+                        let bit = System.Numerics.BitOperations.TrailingZeroCount(~~~conflicts)
+                        let color = baseColor + bit
+                        colors.Add(v.VReg, color)
+                        count <- max count (color + 1)
+                        let mask = 1UL <<< bit
+                        for struct (first, finish) in v.Ranges do
+                            for p = first to finish do occupied.[p] <- occupied.[p] ||| mask
+                pending <- deferred
+                if deferred > 0 then
+                    System.Array.Clear occupied
+                    baseColor <- baseColor + 64
+            ctx.SpillColors <-
+                Some { Colors = colors; Offsets = Array.zeroCreate count
+                       RegisterBindings = System.Collections.Generic.HashSet(); PeakLive = peak }
+
+let private allocateLabelInputs (ctx: AllocCtx) name =
+    // In particular, a call emitted before a later block's binding needs
+    // the input location now to construct its saves and its GC bitmap.
+    match ctx.LabelLiveIns.TryFind name with
+    | Some live -> for v in live do allocate ctx v |> ignore
+    | None -> ()
 
 let private releaseDeadAtomUsesWithLive (ctx: AllocCtx) (liveAfter: Set<VReg>) (atoms: Atom list) =
     if localRaEnabled() then
@@ -2932,15 +3103,15 @@ let private computeSafepointRoots
                 let live = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
                 results.Push(Set.union (atomsUse args) live, [])
             | MultiLabel blocks ->
-                let mutable free = Set.empty
+                // Only the first body is reached at group entry.
                 let mutable safepoints = []
                 let blockResults =
                     blocks
                     |> List.rev
                     |> List.map (fun _ -> popResult ())
                     |> List.rev
-                for ((_, pars, _), (bodyFree, bodySafepoints)) in List.zip blocks blockResults do
-                    free <- Set.union free (Set.difference bodyFree (Set.ofList pars))
+                let free = match blockResults with (live, _) :: _ -> live | [] -> Set.empty
+                for (_, bodySafepoints) in blockResults do
                     safepoints <- mergeLists safepoints bodySafepoints
                 results.Push(free, safepoints)
             | Loop(loopVars, initValues, condition, _, _) ->
@@ -3024,8 +3195,9 @@ let private computeSafepointRoots
             | LetArgsBase(v, _) ->
                 let (bodyFree, safepoints) = popResult ()
                 results.Push(Set.remove v bodyFree, safepoints)
-            | Throw(_, value) ->
-                results.Push(atomUses value, [])
+            | Throw(label, value) ->
+                let live = Map.tryFind label labelLiveIns |> Option.defaultValue Set.empty
+                results.Push(Set.union live (atomUses value), [])
             | PushCatchFrame(ctxAddr, _, _, _) ->
                 let (afterFree, afterSafepoints) = popResult ()
                 let (bodyFree, bodySafepoints) = popResult ()
@@ -7699,6 +7871,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             acc.Add(Js.Asm.StructuredAsm.Goto name)
 
         | Label(name, body) ->
+            allocateLabelInputs ctx name
             // Compile body (recurses for tree structure, OK)
             acc.Add(LabelBlock [(name, compile ctx builtins body)])
 
@@ -7709,7 +7882,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 for vr in paramVregs do
                     allocate ctx vr |> ignore
             // Compile all blocks sharing the same allocation context
-            let compiled = blocks |> List.map (fun (name, paramVregs, body) ->
+            let compiled = blocks |> List.map (fun (name, _, body) ->
+                allocateLabelInputs ctx name
                 (name, withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins body)))
             acc.Add(LabelBlock compiled)
 
@@ -8284,10 +8458,11 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     verifyFunctionKinds func.Name func.Params func.Body
     let initialStackOffset = Frame.firstInternalSpillSlot
     let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
-    let labelLiveIns = computeLabelLiveIns func.Body
+    let labelLiveIns = labelLiveInsForEdges true func.Body
     let ctx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
+        SpillColors = None
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts func.Body
         KnownAllocPtrs = System.Collections.Generic.HashSet()
@@ -8316,6 +8491,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         LocalRaRegReuses = 0
         LocalRaStackReuses = 0
     }
+    planSpills ctx func.Params func.Body
 
 
     // Load parameters from stack into vregs
@@ -8533,10 +8709,11 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let func = prog.Functions.[i]
             let initialStackOffset = Frame.firstInternalSpillSlot
             let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
-            let labelLiveIns = computeLabelLiveIns func.Body
+            let labelLiveIns = labelLiveInsForEdges true func.Body
             let ctx = {
                 FreeRegs = allocatableRegs
                 FreeStackSlots = []
+                SpillColors = None
                 VRegLoc = System.Collections.Generic.Dictionary()
                 VRegBindCounts = computeVRegBindCounts func.Body
                 KnownAllocPtrs = System.Collections.Generic.HashSet()
@@ -8565,6 +8742,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 LocalRaRegReuses = 0
                 LocalRaStackReuses = 0
             }
+            planSpills ctx func.Params func.Body
 
             // Load parameters into vregs
             let loadParams =
@@ -8608,10 +8786,11 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     // Compile main (with context setup)
     let mainInitialStackOffset2 = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let mainExnChainSlot2 = exnChainSlotFor mainInitialStackOffset2 prog.Main
-    let mainLabelLiveIns2 = computeLabelLiveIns prog.Main
+    let mainLabelLiveIns2 = labelLiveInsForEdges true prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
+        SpillColors = None
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts prog.Main
         KnownAllocPtrs = System.Collections.Generic.HashSet()
@@ -8640,6 +8819,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         LocalRaRegReuses = 0
         LocalRaStackReuses = 0
     }
+    planSpills mainCtx [] prog.Main
     let argReg = entryContextReg
     currentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
     currentCompileFuncName <- "<main>"
@@ -9886,6 +10066,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     iterating <- false
 
                 | TerminalExpr(Label(name, body)) ->
+                    allocateLabelInputs ctx name
                     let labelBlock = jitLabel cfg (jitScopedLabelKey name)
                     if cfg.Blocks.[curBlock].Term.IsNone then
                         jitTerm cfg curBlock (CJmp labelBlock)
@@ -9923,7 +10104,8 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                             if i >= blocks.Length then
                                 deliver itemCont !continuation
                             else
-                                let (_, paramVregs, body) = blocks.[i]
+                                let (name, _, body) = blocks.[i]
+                                allocateLabelInputs ctx name
                                 let blockIdx = labelBlocks.[i]
                                 pushProtected blockIdx body (fun bodyCont ->
                                     let isLast = i = blocks.Length - 1
@@ -10087,6 +10269,15 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
     result
 
 
+let private reportSpillColors enabled name (ctx: AllocCtx) frameSize =
+    match ctx.SpillColors with
+    | Some plan when enabled ->
+        let usedColors = Array.sumBy (fun offset -> if offset = 0 then 0 else 1) plan.Offsets
+        let reserved = (ctx.InitialStackOffset - ctx.StackOffset) / sizeof<int64>
+        eprintfn "[jit-frame-slots] '%s' peak-live=%d colored-vregs=%d colors=%d used-colors=%d reserved-slots=%d gc-homes=%d aligned-frame=%d"
+            name plan.PeakLive plan.Colors.Count plan.Offsets.Length usedColors reserved ctx.GcHomes.Count frameSize
+    | _ -> ()
+
 // Count the return address, saved frame pointer and (at the managed entry)
 // the registers pushed by the prologue. Outgoing call areas are separate.
 let private reportNativeFrame observer frameSize isMain =
@@ -10165,7 +10356,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let initialStackOffset = Frame.firstInternalSpillSlot
         let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
         let tExn = markFunc ()
-        let labelLiveIns = computeLabelLiveIns func.Body
+        let labelLiveIns = labelLiveInsForEdges true func.Body
         let tLabelLiveIns = markFunc ()
         let vregBindCounts = computeVRegBindCounts func.Body
         let tBindCounts = markFunc ()
@@ -10178,6 +10369,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let ctx = {
             FreeRegs = allocatableRegs
             FreeStackSlots = []
+            SpillColors = None
             VRegLoc = System.Collections.Generic.Dictionary()
             VRegBindCounts = vregBindCounts
             KnownAllocPtrs = System.Collections.Generic.HashSet()
@@ -10206,6 +10398,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             LocalRaRegReuses = 0
             LocalRaStackReuses = 0
         }
+        planSpills ctx func.Params func.Body
         let tCtx = markFunc ()
         // Step 1: allocate params and build loadParams S tree
         let loadParams =
@@ -10253,6 +10446,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             eprintfn "  flattenS calls=%d fallbacks=%d" (diagFlattenSCalls-flatBefore) (diagFlattenSFallback-flatFallBefore)
         // Step 3: compute frame size
         let frameSize = computeFrameSize ctx initialStackOffset
+        reportSpillColors codegenPhaseTrace func.Name ctx frameSize
         reportNativeFrame frameObserver frameSize false
         match vregMapFuncSetting () with
         | null | "" -> ()
@@ -10314,10 +10508,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     // Compile main
     let mainInitialStackOffset = -40
     let mainExnChainSlot = exnChainSlotFor mainInitialStackOffset prog.Main
-    let mainLabelLiveIns = computeLabelLiveIns prog.Main
+    let mainLabelLiveIns = labelLiveInsForEdges true prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
+        SpillColors = None
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts prog.Main
         KnownAllocPtrs = System.Collections.Generic.HashSet()
@@ -10346,6 +10541,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         LocalRaRegReuses = 0
         LocalRaStackReuses = 0
     }
+    planSpills mainCtx [] prog.Main
     let argReg = entryContextReg
     let mainBodyStartBlock = jitNewBlock cfg
     let swMain = System.Diagnostics.Stopwatch.StartNew()
@@ -10357,6 +10553,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     currentCompileFuncName <- ""
     let tMainCompile = swMain.ElapsedMilliseconds
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset
+    reportSpillColors codegenPhaseTrace "<main>" mainCtx mainFrameSize
     reportNativeFrame frameObserver mainFrameSize true
     match vregMapFuncSetting () with
     | "<main>" ->
