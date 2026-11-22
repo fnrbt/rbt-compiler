@@ -52,6 +52,8 @@ module internal TrapReason =
     let NullElement = 7L
     [<Literal>]
     let SignatureMismatch = 8L
+    [<Literal>]
+    let InvalidConversion = 9L
 
 let private instancePointer instance (offset: int) =
     HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.PtrAdd(instance, HL.Const (int64 offset)))
@@ -214,6 +216,85 @@ let private extendToI64 bits value =
 let private zeroExtendToI64 bits value =
     HL.Op(IAnd W64, [value; HL.Const ((1L <<< int bits) - 1L)])
 
+/// Float values travel as IEEE bits in ordinary Wasm stack slots. Bind a
+/// computed operand once when several tests or operations must inspect it.
+let private withBits ctx expr body =
+    match expr with
+    | HL.Var _ | HL.Lit _ -> body expr
+    | _ ->
+        let slot = Ident.genStated (fresh ctx "bits") ValueKind.Int
+        HL.Let([slot], expr, body (HL.Var slot))
+
+let private floatIsNaN width bits =
+    let mask, infinity =
+        if width = W32 then 0x7fffffffL, 0x7f800000L
+        else 0x7fffffffffffffffL, 0x7ff0000000000000L
+    HL.Op(ICmpU(width, Gt), [HL.Op(IAnd width, [bits; HL.Const mask]); HL.Const infinity])
+
+let private floatComparison ctx width relation =
+    let a, b, rest = pop2 ctx
+    let cmp = if width = W32 then Float32Cmp else FloatCmp
+    let result =
+        withBits ctx a (fun x -> withBits ctx b (fun y ->
+            // The machine's three-way comparison has no unordered result.
+            let unordered = HL.Op(IOr W32, [floatIsNaN width x; floatIsNaN width y])
+            let ordered = HL.Op(ICmp(W64, relation), [HL.Intrinsic(cmp, [x; y]); HL.Const 0L])
+            HL.IfRawBool(unordered, HL.Const (if relation = Ne then 1L else 0L), ordered)))
+    id, push rest result
+
+let private floorF32 ctx operand =
+    if System.Runtime.Intrinsics.X86.Sse41.IsSupported then
+        HL.Intrinsic(Float32Floor, [operand])
+    else
+        // ROUNDSS is SSE4.1. With SSE2, truncate only in the range where the
+        // integer and its predecessor are exactly representable as f32.
+        withBits ctx operand (fun x ->
+            let magnitude = HL.Op(IAnd W32, [x; HL.Const 0x7fffffffL])
+            withBits ctx magnitude (fun mag ->
+                let finiteSmall = HL.Op(ICmpU(W32, Lt), [mag; HL.Const 0x4b000000L]) // 2^23
+                let nonzero = HL.Op(ICmp(W32, Ne), [mag; HL.Const 0L])
+                let whole = HL.Intrinsic(Float32ToInt, [x])
+                let rounded = HL.Intrinsic(Float32FromInt, [whole])
+                let adjusted =
+                    withBits ctx rounded (fun r ->
+                        let below = HL.Op(ICmp(W64, Lt), [HL.Intrinsic(Float32Cmp, [x; r]); HL.Const 0L])
+                        HL.IfRawBool(below, HL.Intrinsic(Float32Sub, [r; HL.Const 0x3f800000L]), r))
+                // Zeros (including -0), large integral values and infinities
+                // are unchanged; signaling NaNs must produce a quiet NaN.
+                let unchanged = HL.IfRawBool(floatIsNaN W32 x, HL.Op(IOr W32, [x; HL.Const 0x00400000L]), x)
+                HL.IfRawBool(HL.Op(IAnd W32, [finiteSmall; nonzero]), adjusted, unchanged)))
+
+/// Unsigned values with their high bit set cannot be passed directly to the
+/// signed machine conversion. Halve with a sticky low bit so rounding the
+/// half has exactly the original tie direction, then double exactly.
+let private unsignedI64ToF64 ctx value =
+    withBits ctx value (fun x ->
+        let half = HL.Op(IOr W64, [HL.Op(IShrU W64, [x; HL.Const 1L]); HL.Op(IAnd W64, [x; HL.Const 1L])])
+        let twice = withBits ctx (HL.Intrinsic(FloatFromInt, [half])) (fun h -> HL.Intrinsic(FloatAdd, [h; h]))
+        HL.IfRawBool(HL.Op(ICmp(W64, Lt), [x; HL.Const 0L]), twice, HL.Intrinsic(FloatFromInt, [x])))
+
+let private checkedTruncI32 ctx memory width signed next =
+    let operand, rest = pop ctx
+    let bits (n: double) =
+        if width = W32 then int64 (System.BitConverter.SingleToInt32Bits(float32 n))
+        else System.BitConverter.DoubleToInt64Bits(n)
+    let convert = if width = W32 then Float32ToInt else FloatToInt
+    withBits ctx operand (fun x ->
+        // Positive IEEE encodings increase with magnitude. Negative ones do
+        // too, but start at signed INT_MIN (-0.0). These two tests therefore
+        // exclude infinities and NaNs of either sign, before conversion.
+        let positiveLimit = if signed then 2147483648.0 else 4294967296.0
+        let positive = HL.Op(ICmpU(width, Lt), [x; HL.Const (bits positiveLimit)])
+        let negativeTest, negativeLimit =
+            if not signed then Lt, -1.0
+            elif width = W32 then Le, -2147483648.0 // no f32 between this and the next lower integer
+            else Lt, -2147483649.0 // truncation toward zero admits the fractional interval
+        let negative = HL.Op(ICmp(width, negativeTest), [x; HL.Const (bits negativeLimit)])
+        let invalid = HL.IfRawBool(floatIsNaN width x, trap memory TrapReason.InvalidConversion,
+                                   trap memory TrapReason.IntegerOverflow)
+        let wrap, operands = pushEvaluated rest (unsignedI32 (HL.Intrinsic(convert, [x])))
+        HL.IfRawBool(HL.Op(IOr W32, [positive; negative]), wrap (next operands), invalid))
+
 
 /// Guard machine division before evaluating it, including when Wasm drops its result.
 let private checkedDivision ctx memory width signed remainder next =
@@ -322,7 +403,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
 
     | Wasm.F32Const n ->
         let bits = System.BitConverter.SingleToInt32Bits(n)
-        id, push ctx (HL.Const (int64 bits))
+        id, push ctx (HL.Const (int64 (uint32 bits)))
 
     | Wasm.F64Const n ->
         let bits = System.BitConverter.DoubleToInt64Bits(n)
@@ -565,21 +646,13 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         id, push ctx1 (HL.Op(ICmpU(W64, Ge), [a; b]))
 
     // ========== Memory Operations ==========
-    | Wasm.I32Load memArg ->
+    | Wasm.I32Load memArg | Wasm.F32Load memArg ->
         let addr, ctx1 = pop ctx
         translateLoad ctx1 memArg W32 4 id addr
 
-    | Wasm.I64Load memArg ->
+    | Wasm.I64Load memArg | Wasm.F64Load memArg ->
         let addr, ctx1 = pop ctx
         translateLoad ctx1 memArg W64 8 id addr
-
-    | Wasm.F32Load memArg ->
-        let addr, ctx1 = pop ctx
-        pushEvaluated ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
-
-    | Wasm.F64Load memArg ->
-        let addr, ctx1 = pop ctx
-        pushEvaluated ctx1 (HL.Load(W64, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I32Load8S memArg ->
         let addr, ctx1 = pop ctx
@@ -621,27 +694,15 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let addr, ctx1 = pop ctx
         translateLoad ctx1 memArg W32 4 (zeroExtendToI64 32L) addr
 
-    | Wasm.I32Store memArg ->
+    | Wasm.I32Store memArg | Wasm.F32Store memArg ->
         let value, ctx1 = pop ctx
         let addr, ctx2 = pop ctx1
         translateStore ctx2 memArg W32 4 addr value, ctx2
 
-    | Wasm.I64Store memArg ->
+    | Wasm.I64Store memArg | Wasm.F64Store memArg ->
         let value, ctx1 = pop ctx
         let addr, ctx2 = pop ctx1
         translateStore ctx2 memArg W64 8 addr value, ctx2
-
-    | Wasm.F32Store memArg ->
-        let value, ctx1 = pop ctx
-        let addr, ctx2 = pop ctx1
-        let wrap body = HL.Seq(HL.Store(W32, memAddr ctx memArg addr, value), body)
-        wrap, ctx2
-
-    | Wasm.F64Store memArg ->
-        let value, ctx1 = pop ctx
-        let addr, ctx2 = pop ctx1
-        let wrap body = HL.Seq(HL.Store(W64, memAddr ctx memArg addr, value), body)
-        wrap, ctx2
 
     | Wasm.I32Store8 memArg ->
         let value, ctx1 = pop ctx
@@ -927,7 +988,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
 
     | Wasm.F32Floor ->
         let a, ctx1 = pop ctx
-        id, push ctx1 (HL.Intrinsic(Float32Floor, [a]))
+        id, push ctx1 (floorF32 ctx a)
 
     | Wasm.F32Trunc ->
         let a, ctx1 = pop ctx
@@ -1006,56 +1067,19 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let sign = HL.Op(IAnd W64, [b; HL.Const System.Int64.MinValue])
         id, push ctx1 (HL.Op(IOr W64, [mag; sign]))
 
-    // ========== f32 Comparison ==========
-    | Wasm.F32Eq ->
-        let a, b, ctx1 = pop2 ctx
-        // cmp returns -1/0/1; eq = (cmp == 0)
-        id, push ctx1 (HL.Op(ICmp(W64, Eq), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F32Ne ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Ne), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F32Lt ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Lt), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F32Gt ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Gt), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F32Le ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Le), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F32Ge ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Ge), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
-
-    // ========== f64 Comparison ==========
-    | Wasm.F64Eq ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Eq), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F64Ne ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Ne), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F64Lt ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Lt), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F64Gt ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Gt), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F64Le ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Le), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
-
-    | Wasm.F64Ge ->
-        let a, b, ctx1 = pop2 ctx
-        id, push ctx1 (HL.Op(ICmp(W64, Ge), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
+    // ========== Floating comparisons ==========
+    | Wasm.F32Eq -> floatComparison ctx W32 Eq
+    | Wasm.F32Ne -> floatComparison ctx W32 Ne
+    | Wasm.F32Lt -> floatComparison ctx W32 Lt
+    | Wasm.F32Gt -> floatComparison ctx W32 Gt
+    | Wasm.F32Le -> floatComparison ctx W32 Le
+    | Wasm.F32Ge -> floatComparison ctx W32 Ge
+    | Wasm.F64Eq -> floatComparison ctx W64 Eq
+    | Wasm.F64Ne -> floatComparison ctx W64 Ne
+    | Wasm.F64Lt -> floatComparison ctx W64 Lt
+    | Wasm.F64Gt -> floatComparison ctx W64 Gt
+    | Wasm.F64Le -> floatComparison ctx W64 Le
+    | Wasm.F64Ge -> floatComparison ctx W64 Ge
 
     // ========== Conversions ==========
     | Wasm.I32WrapI64 ->
@@ -1094,20 +1118,29 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         id, push ctx1 (HL.Intrinsic(FloatToInt, [a]))
 
     // f32 convert from int
-    | Wasm.F32ConvertI32S | Wasm.F32ConvertI32U ->
-        let a, ctx1 = pop ctx
-        id, push ctx1 (HL.Intrinsic(Float32FromInt, [a]))
+    | Wasm.F32ConvertI32S ->
+        let a, rest = pop ctx
+        id, push rest (HL.Intrinsic(Float32FromInt, [extendToI64 32L a]))
+    | Wasm.F32ConvertI32U ->
+        let a, rest = pop ctx
+        id, push rest (HL.Intrinsic(Float32FromInt, [unsignedI32 a]))
 
     | Wasm.F32ConvertI64S | Wasm.F32ConvertI64U ->
         let a, ctx1 = pop ctx
         id, push ctx1 (HL.Intrinsic(Float32FromInt, [a]))
 
     // f64 convert from int
-    | Wasm.F64ConvertI32S | Wasm.F64ConvertI32U ->
-        let a, ctx1 = pop ctx
-        id, push ctx1 (HL.Intrinsic(FloatFromInt, [a]))
+    | Wasm.F64ConvertI32S ->
+        let a, rest = pop ctx
+        id, push rest (HL.Intrinsic(FloatFromInt, [extendToI64 32L a]))
+    | Wasm.F64ConvertI32U ->
+        let a, rest = pop ctx
+        id, push rest (HL.Intrinsic(FloatFromInt, [unsignedI32 a]))
 
-    | Wasm.F64ConvertI64S | Wasm.F64ConvertI64U ->
+    | Wasm.F64ConvertI64U ->
+        let a, rest = pop ctx
+        id, push rest (unsignedI64ToF64 ctx a)
+    | Wasm.F64ConvertI64S ->
         let a, ctx1 = pop ctx
         id, push ctx1 (HL.Intrinsic(FloatFromInt, [a]))
 
@@ -1221,7 +1254,7 @@ type private CheckedLabel =
 let private returnFromFunction hasResult ctx =
     HL.Return [if hasResult then peek ctx else HL.Const 0L]
 
-/// Result locals carry i32 values across structured control transfers.
+/// Result locals carry numeric bits across structured control transfers.
 /// The HL scopes themselves are used only for control, not as expressions.
 let private leaveFrame result depth ctx =
     let leave = HL.Break(depth, [])
@@ -1250,7 +1283,7 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
             let result =
                 match blockType with
                 | Wasm.BlockEmpty -> None
-                | Wasm.BlockVal (Wasm.I32 | Wasm.I64) ->
+                | Wasm.BlockVal (Wasm.I32 | Wasm.I64 | Wasm.F32 | Wasm.F64) ->
                     Some (Ident.genStated (fresh ctx "frame_result") ValueKind.Int)
                 | _ -> invalidOp "Unexpected validated Wasm block type"
             let body label instructions =
@@ -1304,6 +1337,10 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
         | Wasm.I64DivU -> checkedDivision ctx memory W64 false false next
         | Wasm.I64RemS -> checkedDivision ctx memory W64 true true next
         | Wasm.I64RemU -> checkedDivision ctx memory W64 false true next
+        | Wasm.I32TruncF32S -> checkedTruncI32 ctx memory W32 true next
+        | Wasm.I32TruncF32U -> checkedTruncI32 ctx memory W32 false next
+        | Wasm.I32TruncF64S -> checkedTruncI32 ctx memory W64 true next
+        | Wasm.I32TruncF64U -> checkedTruncI32 ctx memory W64 false next
         | ordinary ->
             let wrap, operands = translateInstr ctx ordinary
             wrap (next operands)
