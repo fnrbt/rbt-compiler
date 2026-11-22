@@ -3391,10 +3391,10 @@ let compileSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
 
 /// Compile source with builtin-call rewrite enabled ($name(...) -> EBuiltinCall("name", ...)).
 /// Intended for privileged runtime shims (e.g. DOM bridge adapters), not untrusted user code.
-let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+let compileWithBuiltinAccess (forceBaseline: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let prev = useBaselineJIT
     let directOptimizing = directOptimizingEntryEnabled ()
-    let useBaselineBuiltinAccess = baselineV4Enabled()
+    let useBaselineBuiltinAccess = forceBaseline || baselineV4Enabled()
     useBaselineJIT <- useBaselineBuiltinAccess
     try
         let compile () =

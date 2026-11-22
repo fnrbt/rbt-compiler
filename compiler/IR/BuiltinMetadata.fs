@@ -247,6 +247,7 @@ let private knownSharedAbiBuiltinNames =
         "browser_host_timer_callback_register_name"
         "browser_host_timer_callback_register_value"
         "browser_host_wait_ms"
+        "browser_wasm_command"
         "browser_vm_sweep_async"
         "browser_vm_next_event"
         "browser_vm_finish_event"
