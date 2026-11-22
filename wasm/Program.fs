@@ -434,6 +434,42 @@ let testExecution() =
     use overwritten = overwrittenModule.Instantiate()
     assertEqual "final table replaces the recursive edge" 19 (overwritten.Invoke(0, [|19|]))
     printfn "PASS validated indirect-call policy"
+    let mixed =
+        binary [([i64], [i64]); ([i32], [i32])] [0; 1] false "roundtrip64" 1
+            [[32uy;0uy;66uy;32uy;137uy]; // rotate the high half into the low half
+             [32uy;0uy;173uy;66uy;32uy;134uy;66uy;7uy;132uy;16uy;0uy;167uy]]
+    use mixedModule = compile "mixed i32/i64 call" mixed
+    use mixedInstance = mixedModule.Instantiate()
+    for expected in [0; 7; -1; Int32.MinValue] do
+        assertEqual "i64 high half survives internal call" expected (mixedInstance.Invoke(1, [|expected|]))
+    let privateWide name body =
+        compile name (binary [([i32], [i32])] [0] true name 0 [body])
+    use bits64 = privateWide "pop64" [32uy;0uy;172uy;123uy;167uy]
+    use count64 = bits64.Instantiate()
+    assertEqual "i64 popcount includes high bits" 64 (count64.Invoke(0,[|-1|]))
+    assertEqual "i64 popcount sign-extended minimum" 33 (count64.Invoke(0,[|Int32.MinValue|]))
+    rejectsArgument "private i64 cannot be invoked via JS-style entry" (fun () -> mixedInstance.Invoke(0,[|7|]) |> ignore)
+    // i64.store starts four bytes before this load32_s; the low half is zero.
+    use highMemory = privateWide "i64_memory"
+                        [65uy;0uy;32uy;0uy;173uy;66uy;32uy;134uy;55uy;3uy;0uy
+                         65uy;0uy;52uy;2uy;4uy;66uy;32uy;135uy;167uy]
+    use highBytes = highMemory.Instantiate()
+    assertEqual "wide store and sign-extending load preserve bit 63" -1 (highBytes.Invoke(0, [|Int32.MinValue|]))
+    assertEqual "positive high half does not sign-extend" 0 (highBytes.Invoke(0, [|1|]))
+    // i64.min / sign_extend(arg), dropping its result cannot suppress div/0 or overflow.
+    let wideMinimum = [66uy] @ List.replicate 9 128uy @ [127uy]
+    use wideDiv = privateWide "i64_div" (wideMinimum @ [32uy;0uy;172uy;127uy;26uy;65uy;42uy])
+    use divideWide = wideDiv.Instantiate()
+    for arg, reason in [0, WasmCompile.Trap.DivideByZero; -1, WasmCompile.Trap.IntegerOverflow] do
+        let actual =
+            try divideWide.Invoke(0, [|arg|]) |> ignore; None
+            with WasmCompile.WasmTrap why -> Some why
+        assertEqual "i64 division trap" (Some reason) actual
+    assertEqual "i64 division recovers" 42 (divideWide.Invoke(0,[|2|]))
+    rejected "i64 not an i32 block result" (conditional [2uy;i32;66uy;0uy;11uy])
+    rejected "i64 value cannot index memory" (conditional [66uy;0uy;40uy;2uy;0uy])
+    rejected "i64 export not supported by page bridge" add64
+    printfn "PASS checked internal i64 execution"
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]

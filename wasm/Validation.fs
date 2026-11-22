@@ -1,4 +1,4 @@
-/// Strict, resource-bounded decoder for the native-callable i32 Wasm subset.
+/// Strict, resource-bounded decoder for native Wasm with an i32-only export boundary.
 module WasmEngine.Validation
 
 open System
@@ -94,23 +94,27 @@ type private Reader(data: byte[], first: int, last: int) =
         let count = this.U32()
         if count > uint32 limit then reject "Wasm count exceeds limit"
         int count
-    member this.I32() =
-        let mutable value = 0u
-        let mutable byteValue = 0uy
-        let mutable index = 0
-        let mutable doneReading = false
-        while not doneReading do
-            byteValue <- this.Byte()
-            let bits = uint32 (byteValue &&& 0x7fuy)
-            if index = 4 && (byteValue &&& 0x80uy <> 0uy ||
-                            (bits &&& 0x70u) <> (if bits &&& 8u <> 0u then 0x70u else 0u)) then
-                reject "Invalid i32 LEB"
-            value <- value ||| (bits <<< (7 * index))
-            doneReading <- byteValue &&& 0x80uy = 0uy
-            index <- index + 1
-        let width = 7 * index
-        if width < 32 && byteValue &&& 0x40uy <> 0uy then value <- value ||| (UInt32.MaxValue <<< width)
-        int32 value
+    member private this.SignedLeb(width: int) =
+        let mutable value = 0UL
+        let mutable shift = 0
+        let mutable b = 0uy
+        let mutable more = true
+        while more do
+            b <- this.Byte()
+            let payload = int (b &&& 0x7fuy)
+            more <- b &&& 0x80uy <> 0uy
+            let remaining = width - shift
+            if remaining < 7 then
+                // At the last possible byte, unused bits must repeat the sign bit.
+                let signMask = (0x7f <<< (remaining - 1)) &&& 0x7f
+                let signBits = payload &&& signMask
+                if more || (signBits <> 0 && signBits <> signMask) then reject (sprintf "Invalid i%d LEB" width)
+            value <- value ||| (uint64 payload <<< shift)
+            shift <- shift + 7
+        if shift < 64 && b &&& 0x40uy <> 0uy then value <- value ||| (UInt64.MaxValue <<< shift)
+        int64 value
+    member this.I32() = int32 (this.SignedLeb(32))
+    member this.I64() = this.SignedLeb(64)
     member this.I32ConstValue() =
         if this.Byte() <> 0x41uy then reject "Expected i32.const in Wasm initializer"
         let value = this.I32()
@@ -158,9 +162,14 @@ let private typeIndex (types: FuncType[]) (r: Reader) =
     if index >= uint32 types.Length then reject "Invalid function type index"
     int index
 
+let private integerType = function
+    | 0x7fuy -> I32
+    | 0x7euy -> I64
+    | _ -> reject "Only i32 and i64 Wasm value types are supported"
+
 type private ControlFrame = {
     Floor: int
-    Result: int
+    Result: ValType voption
     IsIf: bool
     IsLoop: bool
     ParentPolymorphic: bool
@@ -173,82 +182,109 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     let signature = types.[functionTypes.[index]]
     let locals = vec r MaxLocals (fun () ->
         let count = r.Count(MaxLocals)
-        if r.Byte() <> 0x7fuy then reject "Only i32 locals are supported"
-        { Count = count; Type = I32 })
+        { Count = count; Type = integerType (r.Byte()) })
     let localCount = Array.sumBy (fun l -> l.Count) locals
     if localCount + signature.Params.Length > MaxLocals then reject "Too many Wasm locals"
-    let mutable stack = 0
+    let localTypes = Array.zeroCreate (localCount + signature.Params.Length)
+    let mutable nextLocal = 0
+    for t in signature.Params do
+        localTypes.[nextLocal] <- t
+        nextLocal <- nextLocal + 1
+    for group in locals do
+        Array.fill localTypes nextLocal group.Count group.Type
+        nextLocal <- nextLocal + group.Count
+    let functionResult = match signature.Results with t :: _ -> ValueSome t | [] -> ValueNone
+    let stack = ResizeArray<ValType>()
     let mutable polymorphic = false
     let mutable instructions = 0
     let calls = ResizeArray<uint64>()
     let frames = ResizeArray<ControlFrame>()
     let mutable body = ResizeArray<Instr>()
     let mutable ended = false
+    let emit instr = body.Add instr
+    let floor () = if frames.Count = 0 then 0 else frames.[frames.Count - 1].Floor
+    // Unreachable code supplies an arbitrary operand only at the current floor.
+    // Values explicitly pushed above it still have to match their consumers.
+    let popAny () =
+        if stack.Count = floor () then
+            if not polymorphic then reject "Wasm operand stack underflow"
+            ValueNone
+        else
+            let top = stack.Count - 1
+            let t = stack.[top]
+            stack.RemoveAt(top)
+            ValueSome t
+    let pop expected =
+        match popAny () with
+        | ValueSome actual when actual <> expected -> reject "Wasm operand type mismatch"
+        | _ -> ()
+    let push t =
+        if stack.Count >= MaxStack then reject "Wasm operand stack exceeds limit"
+        stack.Add t
+    let popResult = function ValueSome t -> pop t | ValueNone -> ()
+    let pushResult = function ValueSome t -> push t | ValueNone -> ()
+    let terminate () =
+        let n = floor ()
+        stack.RemoveRange(n, stack.Count - n)
+        polymorphic <- true
+    let checkEnd result =
+        popResult result
+        if stack.Count <> floor () then reject "Wrong Wasm block result stack"
+    let labelResult depth =
+        if depth > uint32 frames.Count then reject "Invalid Wasm branch depth"
+        if depth = uint32 frames.Count then functionResult
+        else
+            let frame = frames.[frames.Count - 1 - int depth]
+            if frame.IsLoop then ValueNone else frame.Result
+    let branch result =
+        popResult result
+        terminate ()
+    let local () =
+        let n = r.U32()
+        if n >= uint32 localTypes.Length then reject "Invalid Wasm local index"
+        int n
+    let globalIndex () =
+        let n = r.U32()
+        if n >= uint32 globals.Length then reject "Invalid Wasm global index"
+        int n
+    let rec popParams = function
+        | [] -> ()
+        | t :: rest -> popParams rest; pop t
+    let call (callee: FuncType) =
+        popParams callee.Params
+        for t in callee.Results do push t
+    let memarg naturalAlignment =
+        if not hasMemory then reject "Wasm memory instruction requires a memory"
+        let alignment = r.U32()
+        if alignment > uint32 naturalAlignment then reject "Invalid Wasm memory alignment"
+        // Offset is an int in the shared AST; preserve all 32 bits for unsigned address arithmetic.
+        let offset = int32 (r.U32()) |> int
+        { Align = int alignment; Offset = offset }
+    let unary input result instr = pop input; push result; emit instr
+    let binary input result instr = pop input; pop input; push result; emit instr
+    let load alignment t instr = unary I32 t (instr (memarg alignment))
+    let store alignment t instr =
+        let arg = memarg alignment
+        pop t
+        pop I32
+        emit (instr arg)
     while not ended do
         instructions <- instructions + 1
         if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
         let op = r.Byte()
         let immediateStart = r.Position
-        let emit instr = body.Add instr
-        let floor = if frames.Count = 0 then 0 else frames.[frames.Count - 1].Floor
-        // Only the current arm becomes polymorphic after an unconditional
-        // transfer. Entering a nested frame starts a fresh, typed stack.
-        let require count =
-            if not polymorphic && stack - count < floor then reject "Wasm operand stack underflow"
-        let pop count =
-            require count
-            stack <- max floor (stack - count)
-        let push () =
-            stack <- stack + 1
-            if stack > MaxStack then reject "Wasm operand stack exceeds limit"
-        let terminate () =
-            stack <- floor
-            polymorphic <- true
-        let checkEnd frameFloor result =
-            if stack > frameFloor + result || (not polymorphic && stack <> frameFloor + result) then
-                reject "Wrong Wasm block result stack"
-        let label depth =
-            if depth > uint32 frames.Count then reject "Invalid Wasm branch depth"
-            if depth = uint32 frames.Count then None
-            else Some frames.[frames.Count - 1 - int depth]
-        let labelArity target =
-            match target with
-            | None -> signature.Results.Length
-            | Some frame -> if frame.IsLoop then 0 else frame.Result
-        let branch target =
-            let arity = labelArity target
-            pop arity
-            terminate ()
-        let local () =
-            let n = r.U32()
-            if n >= uint32 (localCount + signature.Params.Length) then reject "Invalid Wasm local index"
-            int n
-        let globalIndex () =
-            let n = r.U32()
-            if n >= uint32 globals.Length then reject "Invalid Wasm global index"
-            int n
-        let call (callee: FuncType) =
-            pop callee.Params.Length
-            if not callee.Results.IsEmpty then push ()
-        let memarg naturalAlignment =
-            if not hasMemory then reject "Wasm memory instruction requires a memory"
-            let alignment = r.U32()
-            if alignment > uint32 naturalAlignment then reject "Invalid Wasm memory alignment"
-            // Offset is an int in the shared AST; preserve all 32 bits for unsigned address arithmetic.
-            let offset = int32 (r.U32()) |> int
-            { Align = int alignment; Offset = offset }
         match op with
         | 0x0buy ->
             if frames.Count = 0 then
-                checkEnd 0 signature.Results.Length
+                checkEnd functionResult
                 ended <- true
             else
                 let frame = frames.[frames.Count - 1]
-                checkEnd frame.Floor frame.Result
-                if frame.IsIf && frame.Result <> 0 && not frame.ElseSeen then
+                checkEnd frame.Result
+                if frame.IsIf && frame.Result.IsSome && not frame.ElseSeen then
                     reject "Value-producing Wasm if requires else"
                 frames.RemoveAt(frames.Count - 1)
-                let blockType = if frame.Result = 0 then BlockEmpty else BlockVal I32
+                let blockType = match frame.Result with ValueNone -> BlockEmpty | ValueSome t -> BlockVal t
                 let nested =
                     if frame.IsIf then
                         If(blockType, List.ofSeq frame.ThenBody,
@@ -257,28 +293,26 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
                     else Block(blockType, List.ofSeq body)
                 body <- frame.Parent
                 emit nested
-                stack <- frame.Floor + frame.Result
+                pushResult frame.Result
                 polymorphic <- frame.ParentPolymorphic
         | 0x05uy ->
             if frames.Count = 0 then reject "Unexpected Wasm else"
             let frame = frames.[frames.Count - 1]
             if not frame.IsIf || frame.ElseSeen then reject "Unexpected Wasm else"
-            checkEnd frame.Floor frame.Result
+            checkEnd frame.Result
             frame.ElseSeen <- true
-            stack <- frame.Floor
             polymorphic <- false
             body <- ResizeArray<Instr>()
         | 0x02uy | 0x03uy | 0x04uy ->
             let blockType = r.Byte()
             let result =
                 match blockType with
-                | 0x40uy -> 0
-                | 0x7fuy -> 1
-                | _ -> reject "Only empty and i32 Wasm block types are supported"
+                | 0x40uy -> ValueNone
+                | b -> ValueSome (integerType b)
             let isIf = op = 0x04uy
-            if isIf then pop 1
+            if isIf then pop I32
             let nested = ResizeArray<Instr>()
-            frames.Add { Floor = stack; Result = result; IsIf = isIf; IsLoop = op = 0x03uy
+            frames.Add { Floor = stack.Count; Result = result; IsIf = isIf; IsLoop = op = 0x03uy
                          ParentPolymorphic = polymorphic
                          Parent = body; ThenBody = nested; ElseSeen = false }
             polymorphic <- false
@@ -286,58 +320,65 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         | 0x00uy -> emit Unreachable; terminate ()
         | 0x0cuy ->
             let depth = r.U32()
-            let target = label depth
-            branch target
+            branch (labelResult depth)
             emit (Br(int depth))
         | 0x0duy ->
             let depth = r.U32()
-            let target = label depth
-            pop 1
-            let arity = labelArity target
-            pop arity
-            for _ = 1 to arity do push ()
+            let result = labelResult depth
+            pop I32
+            popResult result
+            pushResult result
             emit (BrIf(int depth))
         | 0x0euy ->
             let count = r.Count(MaxBodyInstructions)
             let targets = Array.init count (fun _ -> r.U32())
             let defaultTarget = r.U32()
-            let fallback = label defaultTarget
-            let defaultArity = labelArity fallback
+            let fallback = labelResult defaultTarget
             for depth in targets do
-                let target = label depth
-                if labelArity target <> defaultArity then
-                    reject "Wasm branch table target arity mismatch"
-            pop 1
+                if labelResult depth <> fallback then reject "Wasm branch table target type mismatch"
+            pop I32
             branch fallback
             emit (BrTable(List.ofArray (Array.map int targets), int defaultTarget))
             instructions <- instructions + count
         | 0x0fuy ->
-            branch None
+            branch functionResult
             emit Return
         | 0x01uy -> emit Nop
-        | 0x1auy -> pop 1; emit Drop
-        | 0x20uy -> let n = local () in push (); emit (LocalGet n)
-        | 0x21uy -> let n = local () in pop 1; emit (LocalSet n)
-        | 0x22uy -> let n = local () in pop 1; push (); emit (LocalTee n)
-        | 0x23uy -> let n = globalIndex () in push (); emit (GlobalGet n)
+        | 0x1auy -> popAny () |> ignore; emit Drop
+        | 0x20uy -> let n = local () in push localTypes.[n]; emit (LocalGet n)
+        | 0x21uy -> let n = local () in pop localTypes.[n]; emit (LocalSet n)
+        | 0x22uy -> let n = local () in unary localTypes.[n] localTypes.[n] (LocalTee n)
+        | 0x23uy -> let n = globalIndex () in push globals.[n].Type.ValType; emit (GlobalGet n)
         | 0x24uy ->
             let n = globalIndex ()
             if not globals.[n].Type.Mutable then reject "Cannot set immutable Wasm global"
-            pop 1
+            pop globals.[n].Type.ValType
             emit (GlobalSet n)
-        | 0x41uy -> let n = r.I32() in push (); emit (I32Const n)
-        | 0x28uy -> let arg = memarg 2 in pop 1; push (); emit (I32Load arg)
-        | 0x2cuy -> let arg = memarg 0 in pop 1; push (); emit (I32Load8S arg)
-        | 0x2duy -> let arg = memarg 0 in pop 1; push (); emit (I32Load8U arg)
-        | 0x2euy -> let arg = memarg 1 in pop 1; push (); emit (I32Load16S arg)
-        | 0x2fuy -> let arg = memarg 1 in pop 1; push (); emit (I32Load16U arg)
-        | 0x36uy -> let arg = memarg 2 in pop 2; emit (I32Store arg)
-        | 0x3auy -> let arg = memarg 0 in pop 2; emit (I32Store8 arg)
-        | 0x3buy -> let arg = memarg 1 in pop 2; emit (I32Store16 arg)
+        | 0x41uy -> let n = r.I32() in push I32; emit (I32Const n)
+        | 0x42uy -> let n = r.I64() in push I64; emit (I64Const n)
+        | 0x28uy -> load 2 I32 I32Load
+        | 0x29uy -> load 3 I64 I64Load
+        | 0x2cuy -> load 0 I32 I32Load8S
+        | 0x2duy -> load 0 I32 I32Load8U
+        | 0x2euy -> load 1 I32 I32Load16S
+        | 0x2fuy -> load 1 I32 I32Load16U
+        | 0x30uy -> load 0 I64 I64Load8S
+        | 0x31uy -> load 0 I64 I64Load8U
+        | 0x32uy -> load 1 I64 I64Load16S
+        | 0x33uy -> load 1 I64 I64Load16U
+        | 0x34uy -> load 2 I64 I64Load32S
+        | 0x35uy -> load 2 I64 I64Load32U
+        | 0x36uy -> store 2 I32 I32Store
+        | 0x37uy -> store 3 I64 I64Store
+        | 0x3auy -> store 0 I32 I32Store8
+        | 0x3buy -> store 1 I32 I32Store16
+        | 0x3cuy -> store 0 I64 I64Store8
+        | 0x3duy -> store 1 I64 I64Store16
+        | 0x3euy -> store 2 I64 I64Store32
         | 0x3fuy ->
             if not hasMemory then reject "Wasm memory instruction requires a memory"
             if r.Byte() <> 0uy then reject "Invalid Wasm memory index"
-            push (); emit MemorySize
+            push I32; emit MemorySize
         | 0x10uy ->
             let target = r.U32()
             if target >= uint32 functionTypes.Length then reject "Invalid direct call index"
@@ -349,41 +390,76 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         | 0x11uy ->
             let signatureIndex = typeIndex types r
             if r.U32() <> 0u || not hasTable then reject "Invalid Wasm call_indirect table index"
-            pop 1 // table slot, above the arguments
+            pop I32 // table slot, above the arguments
             call types.[signatureIndex]
             calls.Add tableTargets.[signatureIndex]
             emit (CallIndirect(signatureIndex, 0))
-        | 0x45uy -> pop 1; push (); emit I32Eqz
-        | 0x46uy -> pop 2; push (); emit I32Eq
-        | 0x47uy -> pop 2; push (); emit I32Ne
-        | 0x48uy -> pop 2; push (); emit I32LtS
-        | 0x49uy -> pop 2; push (); emit I32LtU
-        | 0x4auy -> pop 2; push (); emit I32GtS
-        | 0x4buy -> pop 2; push (); emit I32GtU
-        | 0x4cuy -> pop 2; push (); emit I32LeS
-        | 0x4duy -> pop 2; push (); emit I32LeU
-        | 0x4euy -> pop 2; push (); emit I32GeS
-        | 0x4fuy -> pop 2; push (); emit I32GeU
-        | 0x67uy -> pop 1; push (); emit I32Clz
-        | 0x68uy -> pop 1; push (); emit I32Ctz
-        | 0x69uy -> pop 1; push (); emit I32Popcnt
-        | 0x6auy -> pop 2; push (); emit I32Add
-        | 0x6buy -> pop 2; push (); emit I32Sub
-        | 0x6cuy -> pop 2; push (); emit I32Mul
-        | 0x6duy -> pop 2; push (); emit I32DivS
-        | 0x6euy -> pop 2; push (); emit I32DivU
-        | 0x6fuy -> pop 2; push (); emit I32RemS
-        | 0x70uy -> pop 2; push (); emit I32RemU
-        | 0x71uy -> pop 2; push (); emit I32And
-        | 0x72uy -> pop 2; push (); emit I32Or
-        | 0x73uy -> pop 2; push (); emit I32Xor
-        | 0x74uy -> pop 2; push (); emit I32Shl
-        | 0x75uy -> pop 2; push (); emit I32ShrS
-        | 0x76uy -> pop 2; push (); emit I32ShrU
-        | 0x77uy -> pop 2; push (); emit I32Rotl
-        | 0x78uy -> pop 2; push (); emit I32Rotr
-        | 0xc0uy -> pop 1; push (); emit I32Extend8S
-        | 0xc1uy -> pop 1; push (); emit I32Extend16S
+        | 0x45uy -> unary I32 I32 I32Eqz
+        | 0x46uy -> binary I32 I32 I32Eq
+        | 0x47uy -> binary I32 I32 I32Ne
+        | 0x48uy -> binary I32 I32 I32LtS
+        | 0x49uy -> binary I32 I32 I32LtU
+        | 0x4auy -> binary I32 I32 I32GtS
+        | 0x4buy -> binary I32 I32 I32GtU
+        | 0x4cuy -> binary I32 I32 I32LeS
+        | 0x4duy -> binary I32 I32 I32LeU
+        | 0x4euy -> binary I32 I32 I32GeS
+        | 0x4fuy -> binary I32 I32 I32GeU
+        | 0x50uy -> unary I64 I32 I64Eqz
+        | 0x51uy -> binary I64 I32 I64Eq
+        | 0x52uy -> binary I64 I32 I64Ne
+        | 0x53uy -> binary I64 I32 I64LtS
+        | 0x54uy -> binary I64 I32 I64LtU
+        | 0x55uy -> binary I64 I32 I64GtS
+        | 0x56uy -> binary I64 I32 I64GtU
+        | 0x57uy -> binary I64 I32 I64LeS
+        | 0x58uy -> binary I64 I32 I64LeU
+        | 0x59uy -> binary I64 I32 I64GeS
+        | 0x5auy -> binary I64 I32 I64GeU
+        | 0x67uy -> unary I32 I32 I32Clz
+        | 0x68uy -> unary I32 I32 I32Ctz
+        | 0x69uy -> unary I32 I32 I32Popcnt
+        | 0x6auy -> binary I32 I32 I32Add
+        | 0x6buy -> binary I32 I32 I32Sub
+        | 0x6cuy -> binary I32 I32 I32Mul
+        | 0x6duy -> binary I32 I32 I32DivS
+        | 0x6euy -> binary I32 I32 I32DivU
+        | 0x6fuy -> binary I32 I32 I32RemS
+        | 0x70uy -> binary I32 I32 I32RemU
+        | 0x71uy -> binary I32 I32 I32And
+        | 0x72uy -> binary I32 I32 I32Or
+        | 0x73uy -> binary I32 I32 I32Xor
+        | 0x74uy -> binary I32 I32 I32Shl
+        | 0x75uy -> binary I32 I32 I32ShrS
+        | 0x76uy -> binary I32 I32 I32ShrU
+        | 0x77uy -> binary I32 I32 I32Rotl
+        | 0x78uy -> binary I32 I32 I32Rotr
+        | 0x79uy -> unary I64 I64 I64Clz
+        | 0x7auy -> unary I64 I64 I64Ctz
+        | 0x7buy -> unary I64 I64 I64Popcnt
+        | 0x7cuy -> binary I64 I64 I64Add
+        | 0x7duy -> binary I64 I64 I64Sub
+        | 0x7euy -> binary I64 I64 I64Mul
+        | 0x7fuy -> binary I64 I64 I64DivS
+        | 0x80uy -> binary I64 I64 I64DivU
+        | 0x81uy -> binary I64 I64 I64RemS
+        | 0x82uy -> binary I64 I64 I64RemU
+        | 0x83uy -> binary I64 I64 I64And
+        | 0x84uy -> binary I64 I64 I64Or
+        | 0x85uy -> binary I64 I64 I64Xor
+        | 0x86uy -> binary I64 I64 I64Shl
+        | 0x87uy -> binary I64 I64 I64ShrS
+        | 0x88uy -> binary I64 I64 I64ShrU
+        | 0x89uy -> binary I64 I64 I64Rotl
+        | 0x8auy -> binary I64 I64 I64Rotr
+        | 0xa7uy -> unary I64 I32 I32WrapI64
+        | 0xacuy -> unary I32 I64 I64ExtendI32S
+        | 0xaduy -> unary I32 I64 I64ExtendI32U
+        | 0xc0uy -> unary I32 I32 I32Extend8S
+        | 0xc1uy -> unary I32 I32 I32Extend16S
+        | 0xc2uy -> unary I64 I64 I64Extend8S
+        | 0xc3uy -> unary I64 I64 I64Extend16S
+        | 0xc4uy -> unary I64 I64 I64Extend32S
         | _ -> reject (sprintf "Unsupported Wasm opcode 0x%02x" op)
         instructions <- instructions + r.Position - immediateStart
         if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
@@ -464,8 +540,8 @@ let private decode (data: byte[]) =
         | 1 ->
             types <- vec s MaxTypes (fun () ->
                 if s.Byte() <> 0x60uy then reject "Invalid Wasm function type"
-                let ps = vec s MaxParameters (fun () -> if s.Byte() = 0x7fuy then I32 else reject "Only i32 parameters are supported")
-                let rs = vec s 1 (fun () -> if s.Byte() = 0x7fuy then I32 else reject "Only i32 results are supported")
+                let ps = vec s MaxParameters (fun () -> integerType (s.Byte()))
+                let rs = vec s 1 (fun () -> integerType (s.Byte()))
                 { Params = List.ofArray ps; Results = List.ofArray rs })
         | 3 -> functions <- vec s MaxFunctions (fun () -> typeIndex types s)
         | 4 ->
@@ -490,6 +566,9 @@ let private decode (data: byte[]) =
                 if s.Byte() <> 0uy then reject "Only function exports are supported"
                 let index = s.U32()
                 if index >= uint32 functions.Length then reject "Invalid Wasm export index"
+                let signature = types.[functions.[int index]]
+                if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
+                    reject "Only i32 Wasm parameters and results may be exported"
                 { Name = name; Desc = ExportFunc(int index) })
         | 9 ->
             elements <- List.init (s.Count(MaxElementSegments)) (fun _ ->
