@@ -18,6 +18,9 @@ module CpsConvert = Js.IR.CpsConvert
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
+/// Raised by the managed entry point after native code reports a Wasm trap.
+exception WasmTrap of string
+
 // ============================================================================
 // Compiled Function Types
 // ============================================================================
@@ -105,6 +108,11 @@ let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (
 /// module. The only entry to the generated dispatcher is through Invoke.
 type ValidatedInstance(validated: WasmEngine.Validation.ValidatedModule) =
     let module' = WasmEngine.Validation.moduleAst validated
+    let memoryPages =
+        match module'.Memories with
+        | [] -> 0
+        | memory :: _ -> memory.Min
+    let memoryBytes = memoryPages * 65536
     let exports =
         module'.Exports
         |> List.choose (fun e ->
@@ -124,25 +132,47 @@ type ValidatedInstance(validated: WasmEngine.Validation.ValidatedModule) =
         with _ ->
             Marshal.FreeHGlobal args
             reraise()
+    let memory =
+        try
+            if memoryBytes = 0 then nativeint 0
+            else Marshal.AllocHGlobal(memoryBytes)
+        with _ ->
+            Marshal.FreeHGlobal context
+            Marshal.FreeHGlobal args
+            reraise()
+    let trapPtr =
+        try Marshal.AllocHGlobal(8)
+        with _ ->
+            if memory <> nativeint 0 then Marshal.FreeHGlobal memory
+            Marshal.FreeHGlobal context
+            Marshal.FreeHGlobal args
+            reraise()
     let mutable code: Js.Asm.Memory.DualMappedRegion option = None
     let mutable entry: CompiledFunc = null
     let mutable disposed = false
 
     do
         try
+            for offset in 0 .. memoryBytes - 1 do
+                Marshal.WriteByte(memory + nativeint offset, 0uy)
+            Marshal.WriteInt64(trapPtr, 0L)
             for offset in 0 .. contextSize + heapSize - 1 do
                 Marshal.WriteByte(context + nativeint offset, 0uy)
             let heap = context + nativeint contextSize
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocPtr, int64 heap)
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.HeapBase, int64 heap)
-            let program = translateModuleCallable module' 0L (int64 args)
+            let program =
+                translateModuleValidatedCallable validated (int64 memory)
+                                                 (int64 args) (int64 trapPtr)
             let bytes = compileProgramBytes (X64Backend() :> IBackend) program
             let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
             code <- Some region
             entry <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
         with _ ->
             code |> Option.iter (fun region -> (region :> System.IDisposable).Dispose())
+            Marshal.FreeHGlobal trapPtr
+            if memory <> nativeint 0 then Marshal.FreeHGlobal memory
             Marshal.FreeHGlobal context
             Marshal.FreeHGlobal args
             reraise()
@@ -162,7 +192,11 @@ type ValidatedInstance(validated: WasmEngine.Validation.ValidatedModule) =
             Marshal.WriteInt64(args, int64 index)
             for i = 0 to arity - 1 do
                 Marshal.WriteInt64(args + nativeint ((i + 1) * 8), int64 values.[i])
-            int32 (entry.Invoke(context)))
+            Marshal.WriteInt64(trapPtr, 0L)
+            let result = entry.Invoke(context)
+            if Marshal.ReadInt64(trapPtr) <> 0L then
+                raise (WasmTrap "Out of bounds memory access")
+            int32 result)
 
     interface System.IDisposable with
         member _.Dispose() =
@@ -172,6 +206,8 @@ type ValidatedInstance(validated: WasmEngine.Validation.ValidatedModule) =
                     entry <- null
                     code |> Option.iter (fun region -> (region :> System.IDisposable).Dispose())
                     Marshal.FreeHGlobal context
+                    Marshal.FreeHGlobal trapPtr
+                    if memory <> nativeint 0 then Marshal.FreeHGlobal memory
                     Marshal.FreeHGlobal args)
 
 /// Get exported function names and indices from parsed WASM bytes

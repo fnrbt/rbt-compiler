@@ -352,7 +352,49 @@ let testExecution() =
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]
-    rejected "unsupported memory" memory
+    let exchange =
+        binary [([i32], [i32]); ([i32; i32], [i32])] [0; 1] true "exchange" 1
+            [ [0x20uy; 0uy; 0x28uy; 2uy; 0uy] // local.get 0; i32.load
+              [0x20uy; 0uy; 0x10uy; 0uy // keep the loaded value as the result
+               0x41uy; 0uy; 0x20uy; 1uy; 0x36uy; 2uy; 0uy] ]
+    let checkedModule = validated "checked memory" exchange
+    use firstMemory = new WasmCompile.ValidatedInstance(checkedModule)
+    use secondMemory = new WasmCompile.ValidatedInstance(checkedModule)
+    assertEqual "first memory starts zeroed" 0 (firstMemory.Invoke(1, [|0; 29|]))
+    assertEqual "instances own separate memory" 0 (secondMemory.Invoke(1, [|0; 7|]))
+    for address in [-1; Int32.MinValue; 65533] do
+        let trapped =
+            try
+                firstMemory.Invoke(1, [|address; 99|]) |> ignore
+                false
+            with WasmCompile.WasmTrap _ -> true
+        assertEqual "checked memory traps across a direct call" true trapped
+    assertEqual "trap skips caller store and next call recovers" 29 (firstMemory.Invoke(1, [|0; 42|]))
+    assertEqual "other instance unaffected by traps" 7 (secondMemory.Invoke(1, [|0; 0|]))
+    assertEqual "last complete word is readable" 0 (firstMemory.Invoke(1, [|65532; 43|]))
+    let hugeOffset =
+        binary [([i32], [i32])] [0] true "huge_offset" 0
+            [ [0x20uy; 0uy; 0x28uy; 2uy; 0xffuy; 0xffuy; 0xffuy; 0xffuy; 0x0fuy] ]
+    use offsetMemory = new WasmCompile.ValidatedInstance(validated "unsigned offset" hugeOffset)
+    let overflowTrapped =
+        try
+            offsetMemory.Invoke(0, [|1|]) |> ignore
+            false
+        with WasmCompile.WasmTrap _ -> true
+    assertEqual "unsigned address plus unsigned offset cannot wrap" true overflowTrapped
+    let emptyMemory =
+        Convert.FromHexString("0061736d010000000105016000017f0304030000000503010000070d0301730000016c0001017700020a1a0304003f000b070041002802000b0b004100410036020041000b")
+    use zeroPages = new WasmCompile.ValidatedInstance(validated "zero-page memory" emptyMemory)
+    assertEqual "zero-page memory.size" 0 (zeroPages.Invoke(0, [||]))
+    for index in [1; 2] do
+        let trapped =
+            try
+                zeroPages.Invoke(index, [||]) |> ignore
+                false
+            with WasmCompile.WasmTrap _ -> true
+        assertEqual "zero-page access traps without touching native memory" true trapped
+    rejected "overlong memory limits tag" (Convert.FromHexString("0061736d01000000050401800000"))
+    printfn "PASS checked linear memory and trap propagation"
     let unsupportedInstruction =
         binary [ ([i32; i32], [i32]) ] [0] false "div" 0
             [ [0x20uy; 0uy; 0x20uy; 1uy; 0x6duy] ]

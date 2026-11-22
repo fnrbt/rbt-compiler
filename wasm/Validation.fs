@@ -53,6 +53,8 @@ let private MaxStack = 128
 let private MaxDynamicCost = 100000L
 [<Literal>]
 let private MaxCallDepth = 32
+[<Literal>]
+let private MaxMemoryPages = 4
 
 /// Bounds are absolute positions in the original input, so no section/body copies occur.
 type private Reader(data: byte[], first: int, last: int) =
@@ -123,7 +125,7 @@ let private typeIndex (types: FuncType[]) (r: Reader) =
     if index >= uint32 types.Length then reject "Invalid function type index"
     int index
 
-let private decodeBody (types: FuncType[]) (functionTypes: int[]) (index: int) (r: Reader) =
+let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bool) (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
     let locals = vec r MaxLocals (fun () ->
         let count = r.Count(MaxLocals)
@@ -151,6 +153,13 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (index: int) (
             let n = r.U32()
             if n >= uint32 (localCount + signature.Params.Length) then reject "Invalid Wasm local index"
             int n
+        let memarg naturalAlignment =
+            if not hasMemory then reject "Wasm memory instruction requires a memory"
+            let alignment = r.U32()
+            if alignment > uint32 naturalAlignment then reject "Invalid Wasm memory alignment"
+            // Offset is an int in the shared AST; preserve all 32 bits for unsigned address arithmetic.
+            let offset = int32 (r.U32()) |> int
+            { Align = int alignment; Offset = offset }
         match op with
         | 0x0buy ->
             ended <- true
@@ -161,6 +170,16 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (index: int) (
         | 0x21uy -> let n = local () in pop 1; emit (LocalSet n)
         | 0x22uy -> let n = local () in pop 1; push (); emit (LocalTee n)
         | 0x41uy -> let n = r.I32() in push (); emit (I32Const n)
+        | 0x28uy -> let arg = memarg 2 in pop 1; push (); emit (I32Load arg)
+        | 0x2duy -> let arg = memarg 0 in pop 1; push (); emit (I32Load8U arg)
+        | 0x2fuy -> let arg = memarg 1 in pop 1; push (); emit (I32Load16U arg)
+        | 0x36uy -> let arg = memarg 2 in pop 2; emit (I32Store arg)
+        | 0x3auy -> let arg = memarg 0 in pop 2; emit (I32Store8 arg)
+        | 0x3buy -> let arg = memarg 1 in pop 2; emit (I32Store16 arg)
+        | 0x3fuy ->
+            if not hasMemory then reject "Wasm memory instruction requires a memory"
+            if r.Byte() <> 0uy then reject "Invalid Wasm memory index"
+            push (); emit MemorySize
         | 0x10uy ->
             let target = r.U32()
             if target >= uint32 functionTypes.Length then reject "Invalid direct call index"
@@ -221,6 +240,7 @@ let private decode (data: byte[]) =
         if r.Byte() <> b then reject "Invalid Wasm magic or version"
     let mutable types = [||]
     let mutable functions = [||]
+    let mutable memories: MemType[] = [||]
     let mutable exports = [||]
     let mutable code = [||]
     let mutable lastSection = 0
@@ -240,6 +260,15 @@ let private decode (data: byte[]) =
                 let rs = vec s 1 (fun () -> if s.Byte() = 0x7fuy then I32 else reject "Only i32 results are supported")
                 { Params = List.ofArray ps; Results = List.ofArray rs })
         | 3 -> functions <- vec s MaxFunctions (fun () -> typeIndex types s)
+        | 5 ->
+            memories <- vec s 1 (fun () ->
+                let flags = s.Byte()
+                if flags > 1uy then reject "Unsupported Wasm memory limits"
+                let minPages = s.Count(MaxMemoryPages)
+                let maxPages = if flags = 1uy then Some (s.Count(MaxMemoryPages)) else None
+                match maxPages with
+                | Some maximum when maximum < minPages -> reject "Invalid Wasm memory limits"
+                | _ -> { Min = minPages; Max = maxPages })
         | 7 ->
             let names = HashSet<string>(StringComparer.Ordinal)
             exports <- vec s MaxExports (fun () ->
@@ -259,7 +288,7 @@ let private decode (data: byte[]) =
     let edges = Array.zeroCreate<int[]> code.Length
     let weights = Array.zeroCreate<int> code.Length
     let bodies = Array.init code.Length (fun i ->
-        let body, calls, weight = decodeBody types functions i code.[i]
+        let body, calls, weight = decodeBody types functions (memories.Length = 1) i code.[i]
         edges.[i] <- calls
         weights.[i] <- weight
         body)
@@ -268,6 +297,7 @@ let private decode (data: byte[]) =
     ValidatedModule { emptyModule with
                         Types = List.ofArray types
                         Functions = List.ofArray functions
+                        Memories = List.ofArray memories
                         Exports = List.ofArray exports
                         Code = List.ofArray bodies }
 
