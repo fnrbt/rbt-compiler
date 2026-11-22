@@ -5,6 +5,9 @@ module WasmEngine.Compile
 // Bounded per-invocation Wasm argument and trap slots live on the managed stack.
 #nowarn "9"
 
+open System
+open System.IO
+open System.Security.Cryptography
 open System.Runtime.InteropServices
 open Microsoft.FSharp.NativeInterop
 open Js.Asm.Encoding
@@ -102,10 +105,17 @@ let inline private timed profile (ticks: int64[]) i ([<InlineIfLambda>] run: uni
         result
     else run ()
 
-let inline private checkedUnits profile builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: ValidatedModule) =
+let private checkAdapterSlot (bytes: byte[]) offset target =
+    if uint offset > uint bytes.Length || bytes.Length - offset < 12 ||
+       bytes.[offset] <> 0x48uy || bytes.[offset + 1] <> 0xB8uy ||
+       BitConverter.ToInt64(bytes, offset + 2) <> target ||
+       bytes.[offset + 10] <> 0xFFuy || bytes.[offset + 11] <> 0xD0uy then
+        invalidOp "Invalid Wasm adapter call slot"
+
+let inline private checkedUnits profile (output: BinaryWriter option) builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: ValidatedModule) =
     let count = validated.CallableSignatures.Length
     if count <> typeIds.Length then invalidOp "Inconsistent Wasm function descriptors"
-    let chunks = Array.zeroCreate<struct (byte[] * int * int)> count
+    let chunks = if output.IsSome then Array.empty else Array.zeroCreate<struct (byte[] * int * int)> count
     let backend = X64Backend() :> IBackend
     let ticks = if profile then Array.zeroCreate 5 else Array.empty
     use units = timed profile ticks 0 (fun () -> (translateValidatedUnits validated).GetEnumerator())
@@ -147,19 +157,24 @@ let inline private checkedUnits profile builtins linkAddr importAddr (types: Was
         // external relocation is a fully encoded far call to a fixed adapter.
         for patch in patches do
             if patch.Kind <> Js.Asm.StructuredAsm.CallRaxSlot ||
-               (patch.Target <> linkAddr && patch.Target <> importAddr) ||
-               patch.Offset < 0 || patch.Offset > bytes.Length - 12 ||
-               bytes.[patch.Offset] <> 0x48uy || bytes.[patch.Offset + 1] <> 0xB8uy ||
-               System.BitConverter.ToInt64(bytes, patch.Offset + 2) <> patch.Target ||
-               bytes.[patch.Offset + 10] <> 0xFFuy || bytes.[patch.Offset + 11] <> 0xD0uy then
+               (patch.Target <> linkAddr && patch.Target <> importAddr) then
                 invalidOp "Unexpected external Wasm relocation"
+            checkAdapterSlot bytes patch.Offset patch.Target
         let entry label =
             match Map.tryFind label labels with
             | Some offset when uint offset < uint bytes.Length -> offset
             | _ -> invalidOp "Missing native Wasm function entry"
         let body, main = entry root, entry "<main>"
         if body = main then invalidOp "Wasm host and link entries overlap"
-        chunks.[i] <- struct (bytes, body, main)
+        match output with
+        | None -> chunks.[i] <- struct (bytes, body, main)
+        | Some w ->
+            w.Write(bytes.Length)
+            w.Write(body)
+            w.Write(main)
+            w.Write(bytes)
+            w.Write(patches.Length)
+            for patch in patches do w.Write(patch.Offset)
         total <- total + bytes.Length
     if timed profile ticks 0 (fun () -> units.MoveNext()) then invalidOp "Extra Wasm function unit"
     if profile then
@@ -168,6 +183,38 @@ let inline private checkedUnits profile builtins linkAddr importAddr (types: Was
             eprintfn "[wasm-compile] stage=%s ms=%.3f" stages.[i] (System.Diagnostics.Stopwatch.GetElapsedTime(0L, ticks.[i]).TotalMilliseconds)
         eprintfn "[wasm-compile] emitted_bytes=%d max_native_frame_bytes=%d" total maxFrameBytes
     chunks, total
+
+let private unitTypeIds types (ast: Wasm.Module) =
+    let canonical = canonicalTypeIds types
+    [| for import in ast.Imports do
+           match import.Desc with
+           | Wasm.ImportFunc t -> yield canonical.[t]
+           | _ -> invalidOp "Expected validated function import"
+       for t in ast.Functions do yield canonical.[t] |]
+
+// Only these symbolic immediates are ever presented to cold codegen.
+// The artifact contains no compiler-process adapter addresses.
+let private linkSymbol, importSymbol = 1L, 2L
+let private imageStamp =
+    Array.concat [
+        "WASMUNIT1"B
+        typeof<ValidatedModule>.Module.ModuleVersionId.ToByteArray()
+        typeof<LowIR.VReg>.Module.ModuleVersionId.ToByteArray()
+        typeof<X64Backend>.Module.ModuleVersionId.ToByteArray() ]
+
+/// Host compiler job only. Write checked units as they are emitted, never
+/// allocating an executable region or retaining the preceding native body.
+let writeColdModule (source: byte[]) (output: Stream) =
+    let validated = validateCold source |> Result.defaultWith invalidOp
+    let ast = moduleAst validated
+    let types = List.toArray ast.Types
+    let ids = unitTypeIds types ast
+    use w = new BinaryWriter(output, Text.Encoding.UTF8, true)
+    w.Write(imageStamp)
+    w.Write(SHA256.HashData source)
+    w.Write(ids.Length)
+    let builtins = BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.LinkBuiltin, linkSymbol; InstanceLayout.ImportBuiltin, importSymbol])
+    checkedUnits profileCheckedCompilation (Some w) builtins linkSymbol importSymbol types ids validated |> ignore
 
 /// Compile HighLang Module to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
@@ -602,10 +649,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                     disposed <- true
                     if active = 0 then release ())
 
-/// Compile a validated module once. Disposing this wrapper prevents new
-/// instances, but code remains executable until its last instance is disposed.
-type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
-    let code =
+let private createCompiledCode (validated: ValidatedModule) prepared =
         if isNull (box validated) then nullArg (nameof validated)
         let module' = WasmEngine.Validation.moduleAst validated
         let types = List.toArray module'.Types
@@ -642,20 +686,19 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
                 | [Wasm.I32Const offset] -> uint64 (uint32 offset), segment.Init
                 | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
             |> List.toArray
-        let canonical = canonicalTypeIds types
-        let typeIds = [| for import in module'.Imports do
-                             match import.Desc with
-                             | Wasm.ImportFunc t -> yield canonical.[t]
-                             | _ -> invalidOp "Expected validated function import"
-                         for t in module'.Functions do yield canonical.[t] |]
+        let typeIds = unitTypeIds types module'
         let builtins, linkAddr, importAddr =
             if typeIds.Length = 0 then BuiltinRegistry.empty, 0L, 0L
             else
                 let _, registry, link, bridge = checkedBuiltins.Value
                 registry, link, bridge
         let chunks, size =
-            if profileCheckedCompilation then checkedUnits true builtins linkAddr importAddr types typeIds validated
-            else checkedUnits false builtins linkAddr importAddr types typeIds validated
+            match prepared with
+            | Some ((chunks: struct (byte[] * int * int)[]), size) when chunks.Length = typeIds.Length -> chunks, size
+            | Some _ -> invalidOp "Cold Wasm unit count does not match module"
+            | None ->
+                if profileCheckedCompilation then checkedUnits true None builtins linkAddr importAddr types typeIds validated
+                else checkedUnits false None builtins linkAddr importAddr types typeIds validated
         let entries = Array.zeroCreate<CompiledFunc> typeIds.Length
         let region = if size = 0 then None else Some(new Js.Asm.Memory.DualMappedRegion(size))
         let mutable descriptors = 0n
@@ -677,8 +720,13 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
             Marshal.FreeHGlobal descriptors
             match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ()
             reraise()
+
+/// Instances and module wrappers share a single native mapping.
+type CompiledModule internal (code: CompiledCode) =
     let sync = obj()
     let mutable disposed = false
+
+    new(validated: ValidatedModule) = new CompiledModule(createCompiledCode validated None)
 
     member _.ExportCount = code.Exports.Length
     member _.ExportAt(index: int) = code.Exports.[index]
@@ -712,6 +760,91 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
                 if not disposed then
                     disposed <- true
                     code.Release())
+
+// This reader is reached only from the supervisor's Open message. The
+// expected digest comes from the host, never from the image or the page.
+// Hash the *same stream* we parse; publish nothing until its EOF verifies.
+let private readColdUnits (path: string) (expectedDigest: string) =
+    use file = File.OpenRead(path)
+    if file.Length > 96L * 1024L * 1024L then invalidOp "Oversized cold Wasm artifact"
+    use hash = SHA256.Create()
+    use stream = new CryptoStream(file, hash, CryptoStreamMode.Read)
+    use r = new BinaryReader(stream)
+    if r.ReadBytes(imageStamp.Length) <> imageStamp then invalidOp "Incompatible cold Wasm compiler version"
+    let sourceDigest = r.ReadBytes(32)
+    let count = r.ReadInt32()
+    if count < 0 || count > 4096 then invalidOp "Invalid cold Wasm unit count"
+    let chunks = Array.zeroCreate<struct (byte[] * int * int)> count
+    let mutable size = 0
+    let _, _, link, bridge = checkedBuiltins.Value
+    for i = 0 to count - 1 do
+        let length, body, main = r.ReadInt32(), r.ReadInt32(), r.ReadInt32()
+        if length <= 0 || length > MaxEmittedBytes - size ||
+           uint body >= uint length || uint main >= uint length || body = main then
+            invalidOp "Invalid cold Wasm body"
+        let bytes = r.ReadBytes(length)
+        if bytes.Length <> length then raise (EndOfStreamException())
+        let n = r.ReadInt32()
+        if n < 0 || n > length / 12 then invalidOp "Invalid cold Wasm relocation count"
+        let mutable next = 0
+        for _ = 1 to n do
+            let offset = r.ReadInt32()
+            if offset < next || offset > length - 12 then invalidOp "Invalid cold Wasm relocation offset"
+            next <- offset + 12
+            let symbol = BitConverter.ToInt64(bytes, offset + 2)
+            let target =
+                if symbol = linkSymbol then link elif symbol = importSymbol then bridge
+                else invalidOp "Unknown cold Wasm adapter"
+            checkAdapterSlot bytes offset symbol
+            Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(offset + 2, 8), target)
+        chunks.[i] <- struct (bytes, body, main)
+        size <- size + length
+    if stream.ReadByte() <> -1 || Convert.ToHexString(hash.Hash) <> expectedDigest then
+        invalidOp "Cold Wasm artifact digest mismatch"
+    sourceDigest, chunks, size
+
+type private ColdUnits =
+    | Unlinked of struct (byte[] * int * int)[] * int
+    | Linked of CompiledCode
+
+let private coldGate = obj()
+let mutable private coldModule : (byte[] * ColdUnits ref) option = None
+
+/// The one-document process retains one reference while the host grant lives.
+/// This is not an image loader for Wasm/JS: the path and digest are sent on the
+/// private supervisor pipe before page execution, not derived from page data.
+let installSupervisedColdModule path digest =
+    lock coldGate (fun () ->
+        if coldModule.IsSome then invalidOp "A supervised cold module is already installed"
+        let key, chunks, size = readColdUnits path digest
+        let cell = ref (Unlinked(chunks, size))
+        coldModule <- Some(key, cell)
+        { new IDisposable with
+            member _.Dispose() =
+                lock coldGate (fun () ->
+                    match coldModule with
+                    | Some (_, installed) when obj.ReferenceEquals(installed, cell) ->
+                        coldModule <- None
+                        match cell.Value with Linked code -> code.Release() | _ -> ()
+                    | _ -> ()) })
+
+let tryLoadSupervisedModule (source: byte[]) =
+    if isNull DocumentBudget.Current then ValueNone
+    else
+        lock coldGate (fun () ->
+            match coldModule with
+            | Some (key, cell) when SHA256.HashData(source) = key ->
+                let code =
+                    match cell.Value with
+                    | Linked code -> code
+                    | Unlinked (chunks, size) ->
+                        let validated = validateCold source |> Result.defaultWith invalidOp
+                        let code = createCompiledCode validated (Some(chunks, size))
+                        cell.Value <- Linked code
+                        code
+                code.AddReference()
+                ValueSome (new CompiledModule(code))
+            | _ -> ValueNone)
 
 /// Get exported function names and indices from parsed WASM bytes
 let getExports (wasmBytes: byte[]) : (string * int) list =
