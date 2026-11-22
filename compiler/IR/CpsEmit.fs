@@ -92,63 +92,29 @@ let private callGen = CpsGen()
 let getCpsCounter () = callGen.Counter
 
 let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
-    let preCount = callGen.Counter
     match s with
     | SLet(vars, expr) ->
         let v = if vars.IsEmpty then Ident.gen "_unused" else List.head vars
-        let contBody = body
+        // An SSA binding already scopes the remaining statements. Only a call
+        // that transfers control needs a named return continuation.
         match expr with
-        | EAtom a ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetVal(v, atomToValue a, CpsAppCont(k, [CpsVar v])))
-        | EOp(op, args) ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetPrim(v, CpsOp op, atomsToValues args, CpsAppCont(k, [CpsVar v])))
-        | EJsOp(op, args) ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetPrim(v, CpsJsOp op, atomsToValues args, CpsAppCont(k, [CpsVar v])))
-        | ELoad(w, lk, ptr) ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetLoad(v, w, lk, atomToValue ptr, CpsAppCont(k, [CpsVar v])))
-        | EJsPropGet(obj, prop) ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsPropGet(v, atomToValue obj, prop, CpsAppCont(k, [CpsVar v])))
-        | EJsPropGetDyn(obj, key) ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsPropGetDyn(v, atomToValue obj, atomToValue key, CpsAppCont(k, [CpsVar v])))
-        | EJsNewArray elems ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsNewArray(v, atomsToValues elems, CpsAppCont(k, [CpsVar v])))
-        | EFuncAddr name ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetFuncAddr(v, name, CpsAppCont(k, [CpsVar v])))
-        | EICGet(obj, h, ic) ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetICGet(v, atomToValue obj, h, ic, CpsAppCont(k, [CpsVar v])))
-        | EAllocBox a ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetAllocBox(v, atomToValue a, CpsAppCont(k, [CpsVar v])))
-        | ELoadBox a ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetLoadBox(v, atomToValue a, CpsAppCont(k, [CpsVar v])))
-        | EMakeClosure(f, caps) ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetMakeClosure(v, f, atomsToValues caps, CpsAppCont(k, [CpsVar v])))
-        | EEnvGet slot ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetEnvGet(v, slot, CpsAppCont(k, [CpsVar v])))
-    | SStore(w, ptr, v) ->
-        let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsStore(w, atomToValue ptr, atomToValue v, CpsAppCont(k, [])))
-    | SJsPropSet(obj, prop, v) ->
-        let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsJsPropSet(atomToValue obj, prop, atomToValue v, CpsAppCont(k, [])))
-    | SJsPropSetDyn(obj, key, v) ->
-        let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsJsPropSetDyn(atomToValue obj, atomToValue key, atomToValue v, CpsAppCont(k, [])))
-    | SStoreBox(b, v) ->
-        let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsStoreBox(atomToValue b, atomToValue v, CpsAppCont(k, [])))
+        | EAtom a -> CpsLetVal(v, atomToValue a, body)
+        | EOp(op, args) -> CpsLetPrim(v, CpsOp op, atomsToValues args, body)
+        | EJsOp(op, args) -> CpsLetPrim(v, CpsJsOp op, atomsToValues args, body)
+        | ELoad(w, lk, ptr) -> CpsLetLoad(v, w, lk, atomToValue ptr, body)
+        | EJsPropGet(obj, prop) -> CpsLetJsPropGet(v, atomToValue obj, prop, body)
+        | EJsPropGetDyn(obj, key) -> CpsLetJsPropGetDyn(v, atomToValue obj, atomToValue key, body)
+        | EJsNewArray elems -> CpsLetJsNewArray(v, atomsToValues elems, body)
+        | EFuncAddr name -> CpsLetFuncAddr(v, name, body)
+        | EICGet(obj, h, ic) -> CpsLetICGet(v, atomToValue obj, h, ic, body)
+        | EAllocBox a -> CpsLetAllocBox(v, atomToValue a, body)
+        | ELoadBox a -> CpsLetLoadBox(v, atomToValue a, body)
+        | EMakeClosure(f, caps) -> CpsLetMakeClosure(v, f, atomsToValues caps, body)
+        | EEnvGet slot -> CpsLetEnvGet(v, slot, body)
+    | SStore(w, ptr, v) -> CpsStore(w, atomToValue ptr, atomToValue v, body)
+    | SJsPropSet(obj, prop, v) -> CpsJsPropSet(atomToValue obj, prop, atomToValue v, body)
+    | SJsPropSetDyn(obj, key, v) -> CpsJsPropSetDyn(atomToValue obj, atomToValue key, atomToValue v, body)
+    | SStoreBox(b, v) -> CpsStoreBox(atomToValue b, atomToValue v, body)
     | SCall(r, f, args) ->
         let k = callGen.Fresh("K_call")
         CpsLetCont(k, [r], OneShot, body, CpsAppFun(f, atomsToValues args, k))
@@ -178,12 +144,8 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     | SSet _ ->
         // Should not exist after SSA — SSet is converted to SLet during rename
         failwith "SSet should not exist after SSA construction"
-    | SPushCatch(handlerBlock) ->
-        let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsPushCatch(contName handlerBlock, CpsAppCont(k, [])))
-    | SPopCatch ->
-        let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsPopCatch(CpsAppCont(k, [])))
+    | SPushCatch handlerBlock -> CpsPushCatch(contName handlerBlock, body)
+    | SPopCatch -> CpsPopCatch body
 
 // ============================================================================
 // Emit statements as a chain, followed by the terminator CPS

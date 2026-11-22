@@ -296,7 +296,11 @@ let measureProgram (program: CpsProgram) : ProgramMetrics =
       Continuations = main.Continuations + funs.Continuations }
 
 let private collectContinuationSelfUses (expr: CpsExpr) =
-    let active = System.Collections.Generic.HashSet<Ident>()
+    // Keep lexical scope with each deferred subtree. Ordinary statement
+    // chains are tail calls; neither a long chain nor deep nesting consumes
+    // the managed stack. Only continuation bodies introduce active names.
+    let pending = System.Collections.Generic.Stack<struct (CpsExpr * Set<Ident>)>()
+    let mutable active : Set<Ident> = Set.empty
     let selfUses = System.Collections.Generic.HashSet<Ident>()
 
     let markIdent name =
@@ -310,53 +314,37 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
     let markValues values =
         values |> List.iter markValue
 
-    let withInactive name f =
-        let wasActive = active.Remove name
-        try
-            f()
-        finally
-            if wasActive then
-                active.Add name |> ignore
-
-    let withInactiveMany names f =
-        let removed =
-            names
-            |> List.choose (fun name ->
-                if active.Remove name then Some name else None)
-        try
-            f()
-        finally
-            removed |> List.iter (fun name -> active.Add name |> ignore)
-
-    let withActive name f =
-        let added = active.Add name
-        try
-            f()
-        finally
-            if added then
-                active.Remove name |> ignore
+    let shadow name scope =
+        if Set.contains name scope then Set.remove name scope else scope
+    let shadowMany names scope = List.fold (fun s name -> shadow name s) scope names
+    let defer tree scope = pending.Push(struct (tree, scope))
 
     let rec go e =
         match e with
         | CpsLetVal(v, value, body) ->
             markValue value
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsLetPrim(v, _, args, body) ->
             markValues args
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsLetLoad(v, _, _, ptr, body) ->
             markValue ptr
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsStore(_, ptr, value, body) ->
             markValue ptr
             markValue value
             go body
         | CpsLetAllocBox(v, initial, body) ->
             markValue initial
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsLetLoadBox(v, box, body) ->
             markValue box
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsStoreBox(box, value, body) ->
             markValue box
             markValue value
@@ -364,12 +352,15 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
         | CpsLetMakeClosure(v, funcName, captures, body) ->
             markIdent funcName
             markValues captures
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsLetEnvGet(v, _, body) ->
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsLetJsPropGet(v, obj, _, body) ->
             markValue obj
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsJsPropSet(obj, _, value, body) ->
             markValue obj
             markValue value
@@ -377,7 +368,8 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
         | CpsLetJsPropGetDyn(v, obj, key, body) ->
             markValue obj
             markValue key
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsJsPropSetDyn(obj, key, value, body) ->
             markValue obj
             markValue key
@@ -385,29 +377,33 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
             go body
         | CpsLetJsNewArray(v, elems, body) ->
             markValues elems
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsLetFuncAddr(v, funcName, body) ->
             markIdent funcName
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsLetICGet(v, obj, _, _, body) ->
             markValue obj
-            withInactive v (fun () -> go body)
+            active <- shadow v active
+            go body
         | CpsPushCatch(handler, body) ->
             markIdent handler
             go body
         | CpsPopCatch body ->
             go body
         | CpsLetCont(name, pars, _, contBody, body) ->
-            withActive name (fun () -> withInactiveMany pars (fun () -> go contBody))
-            go body
+            defer body active
+            active <- shadowMany pars (Set.add name active)
+            go contBody
         | CpsAppCont(k, args) ->
             markIdent k
             markValues args
         | CpsIfTaggedBool(cond, thn, els)
         | CpsIfRawBool(cond, thn, els) ->
             markValue cond
+            defer els active
             go thn
-            go els
         | CpsAppFun(func, args, cont) ->
             markIdent func
             markIdent cont
@@ -433,19 +429,24 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
             markIdent cont
             markValues args
         | CpsTry(body, catches, catchAll) ->
+            catchAll |> Option.iter (fun h -> defer h active)
+            for _, pars, h in catches do defer h (shadowMany pars active)
             go body
-            catches |> List.iter (fun (_, pars, h) -> withInactiveMany pars (fun () -> go h))
-            catchAll |> Option.iter go
         | CpsThrow(_, payload) ->
             markValues payload
         | CpsLetRec(funs, body) ->
             let funNames = funs |> List.map _.Name
-            withInactiveMany funNames (fun () -> go body)
-            funs |> List.iter (fun f -> withInactiveMany (f.Name :: f.Params) (fun () -> go f.Body))
+            for f in funs do defer f.Body (shadowMany f.Params (shadow f.Name active))
+            active <- shadowMany funNames active
+            go body
         | CpsHalt v ->
             markValue v
 
-    go expr
+    defer expr Set.empty
+    while pending.Count <> 0 do
+        let struct (tree, scope) = pending.Pop()
+        active <- scope
+        go tree
     selfUses
 
 let private tryRewriteAdminCont name pars kind contBody body adminSafe =
