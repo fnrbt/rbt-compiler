@@ -253,11 +253,7 @@ let exprStep (e: Expr) : VReg voption * Expr list =
     | MultiLabel blocks -> ValueNone, blocks |> List.map (fun (_, _, b) -> b)
     | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ValueNone, []
 
-/// The node rebuilt with `reg` applied to every register it names (binders, operands, label
-/// parameters, loop variables) and `child` to every expression it continues with.
-let mapNode (reg: VReg -> VReg) (child: Expr -> Expr) (e: Expr) : Expr =
-    let atom = function Lit n -> Lit n | Vreg v -> Vreg(reg v)
-    let atoms = List.map atom
+let inline private mapNodeWith reg regs atom atoms child (e: Expr) =
     match e with
     | LetAtom(v, a, b) -> LetAtom(reg v, atom a, child b)
     | LetPrim(v, p, args, b) -> LetPrim(reg v, p, atoms args, child b)
@@ -267,8 +263,8 @@ let mapNode (reg: VReg -> VReg) (child: Expr -> Expr) (e: Expr) : Expr =
     | Label(name, b) -> Label(name, child b)
     | Goto _ -> e
     | GotoArgs(name, args) -> GotoArgs(name, atoms args)
-    | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, b) -> name, List.map reg pars, child b))
-    | Loop(vars, inits, cond, b, after) -> Loop(List.map reg vars, atoms inits, atom cond, child b, child after)
+    | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, b) -> name, regs pars, child b))
+    | Loop(vars, inits, cond, b, after) -> Loop(regs vars, atoms inits, atom cond, child b, child after)
     | Call(v, f, args, b) -> Call(reg v, f, atoms args, child b)
     | CallIndirect(v, addr, args, b) -> CallIndirect(reg v, atom addr, atoms args, child b)
     | CallDirect(v, addr, args, b) -> CallDirect(reg v, addr, atoms args, child b)
@@ -292,6 +288,15 @@ let mapNode (reg: VReg -> VReg) (child: Expr -> Expr) (e: Expr) : Expr =
     | ThrowWithUnwind(ctx, value) -> ThrowWithUnwind(atom ctx, atom value)
     | LetJsNewArray(v, elems, b) -> LetJsNewArray(reg v, atoms elems, child b)
     | LetHeapRecord(v, r, elems, b) -> LetHeapRecord(reg v, r, atoms elems, child b)
+
+/// Apply reg to every binder and operand, and child to each continuation.
+let mapNode (reg: VReg -> VReg) (child: Expr -> Expr) (e: Expr) : Expr =
+    let atom = function Lit _ as a -> a | Vreg v -> Vreg(reg v)
+    mapNodeWith reg (List.map reg) atom (List.map atom) child e
+
+/// Rebuild only the continuations: retain operand lists and label parameters.
+let mapChildren (child: Expr -> Expr) (e: Expr) : Expr =
+    mapNodeWith id id id id child e
 
 /// Every register a node names, binders and operands (not those of the expressions it continues with).
 let nodeRegisters (e: Expr) (visit: VReg -> unit) =
@@ -559,14 +564,64 @@ let requireSemanticBuiltinDomains context expr =
             context
             (String.concat "\n" errors)
 
+/// Bottom-up rewrite without recursive calls. The callback receives whether any
+/// child changed and an accessor for successive rewritten children in source
+/// order (as consumed by mapNode). It may ignore any remaining children.
+/// Siblings are visited right-to-left. Return the input node to preserve sharing.
+let rewriteBottomUp rewrite expr =
+    let work = System.Collections.Generic.Stack<struct (Expr * int)>()
+    let results = ResizeArray<struct (Expr * bool)>()
+    let mutable cursor = 0
+    let child (_: Expr) =
+        cursor <- cursor - 1
+        let struct (e, _) = results.[cursor]
+        e
+    let visit e = work.Push(struct (e, -1))
+    visit expr
+    while work.Count <> 0 do
+        let struct (e, count) = work.Pop()
+        if count < 0 then
+            let inline push n = work.Push(struct (e, n))
+            match e with
+            | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetHeapLoad(_, _, _, _, b)
+            | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
+            | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
+            | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b) | JsCall(_, _, _, _, b)
+            | JsCallIndirect(_, _, _, _, b) | Store(_, _, _, b) | HeapStore(_, _, _, _, b)
+            | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b | Label(_, b) ->
+                push 1
+                visit b
+            | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b) | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) ->
+                push 2
+                visit a
+                visit b
+            | MultiLabel blocks ->
+                push blocks.Length
+                for _, _, b in blocks do visit b
+            | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> push 0
+        else
+            cursor <- results.Count
+            let start = cursor - count
+            let mutable i = start
+            let mutable changed = false
+            while i < cursor && not changed do
+                let struct (_, different) = results.[i]
+                changed <- different
+                i <- i + 1
+            let result = rewrite changed child e
+            if count <> 0 then results.RemoveRange(start, count)
+            results.Add(struct (result, not (obj.ReferenceEquals(result, e))))
+    let struct (root, _) = results.[0]
+    root
+
 let normalizeSemanticBuiltins (expr: Expr) : Expr =
     let expr = requireSemanticBuiltinDomains "normalizeSemanticBuiltins" expr
-    let rec go expr =
-        match expr with
-        | LetPrim(v, prim, args, body) -> LetPrim(v, normalizeSemanticPrimop prim, args, go body)
-        | _ -> mapNode id go expr
-
-    go expr
+    rewriteBottomUp (fun changed child e ->
+        match e with
+        | LetPrim(v, (LowSemanticBuiltin _ as prim), args, b) ->
+            LetPrim(v, normalizeSemanticPrimop prim, args, child b)
+        | _ when changed -> mapChildren child e
+        | _ -> e) expr
 
 let normalizeSemanticBuiltinProgram (program: Program) : Program =
     { Functions =
@@ -700,8 +755,14 @@ let resolvePendingKinds (expr: Expr) : Expr =
                 | true, r -> r
                 | false, _ -> v
             else v
-        let rec rewrite e = mapNode reg rewrite e
-        rewrite expr
+        let mutable pending = false
+        let check v = if VReg.isPending v && resolved.ContainsKey v.Id then pending <- true
+        rewriteBottomUp (fun changed child e ->
+            pending <- false
+            nodeRegisters e check
+            if pending then mapNode reg child e
+            elif changed then mapChildren child e
+            else e) expr
 
 /// Kind errors of a function: a register number with two kinds, a register left pending, and a
 /// join whose incoming kinds conflict (a root kind meeting a non-root kind) or are not covered by
