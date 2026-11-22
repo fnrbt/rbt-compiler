@@ -13,13 +13,17 @@ type ParserState = {
     /// Id of the input in the function-source registry (FuncTable.registerSource);
     /// -1 until the first function of the script is parsed.
     mutable SourceId: int
+    mutable ModuleUrl: string voption
+    mutable UsesImportMeta: bool
 }
 
 let create (tokens: TokenInfo list) =
-    { Tokens = Array.ofList tokens; Pos = 0; OriginalInput = ""; SourceId = -1 }
+    { Tokens = Array.ofList tokens; Pos = 0; OriginalInput = ""; SourceId = -1
+      ModuleUrl = ValueNone; UsesImportMeta = false }
 
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
-    { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1 }
+    { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1
+      ModuleUrl = ValueNone; UsesImportMeta = false }
 
 [<AbstractClass; Sealed>]
 type private ParserThreadState =
@@ -345,6 +349,11 @@ let private iterTakeExpr (source: Expr) (count: int) : Expr =
 let private intrinsicCall (intrinsic: Intrinsic) (args: Expr list) : Expr =
     ECall(EIntrinsic intrinsic, args)
 
+// Parser-generated initializers must not hide "use strict" or other directives.
+let rec private afterDirectives initializers = function
+    | (SExpr(EString _) as directive) :: rest -> directive :: afterDirectives initializers rest
+    | rest -> initializers @ rest
+
 /// `fn` called with an explicit `this` - what `fn.call(thisArg, ...args)` means when
 /// nobody has touched `Function.prototype.call` or given `fn` a `call` of its own.
 let private callWithThis (fn: Expr) (thisArg: Expr) (args: Expr list) : Expr =
@@ -391,6 +400,12 @@ let rec private parsePrimary state =
         | TLBrace -> parseObjectLiteral state
         | TLBracket -> parseArrayLiteral state
         | TFunction -> parseFunctionExpr state
+        | TImport when checkAt state 1 TDot && checkAt state 2 (TIdent "meta") ->
+            if state.ModuleUrl.IsNone then failwith "SyntaxError: import.meta outside a module"
+            state.Pos <- state.Pos + 3
+            state.UsesImportMeta <- true
+            // A meta-property produces a value, never an assignment target.
+            EComma [EVar "%importMeta"]
         | TImport ->
             // import(specifier) — dynamic import expression
             advance state |> ignore
@@ -1730,8 +1745,8 @@ and private parseStmt state : Stmt =
     | TConst -> parseConstDecl state
     | TFunction -> parseFunctionDecl state
     | TAsync -> parseAsyncFunctionDecl state
-    | TImport when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLParen ->
-        // import() expression — fall through to expression statement parsing
+    | TImport when checkAt state 1 TLParen || checkAt state 1 TDot ->
+        // Dynamic import and module metadata are expression statements.
         let expr = parseExpr state
         matchTok state TSemi |> ignore
         SExpr expr
@@ -2085,12 +2100,7 @@ and private injectArguments (parameters: string list) (body: Stmt list) : string
         let aliases =
             cleanParams |> List.mapi (fun i p ->
                 SVar(p, Some (EIndex(EVar "arguments", ENumber(float i)))))
-        // Keep the source directive prologue first. Otherwise reading arguments
-        // turns a strict function into a sloppy one before JS IR sees its body.
-        let rec insert = function
-            | (SExpr(EString _) as directive) :: rest -> directive :: insert rest
-            | rest -> aliases @ rest
-        (["...arguments"], insert body)
+        (["...arguments"], afterDirectives aliases body)
     else (parameters, body)
 
 and private parseFunctionDecl state =
@@ -2908,13 +2918,14 @@ and private parseClassBody state className =
     | [single] -> single
     | _ -> SSeq(allStmts)
 
-let parse (input: string) : Program =
+let private parseSource moduleUrl (input: string) : Program =
     resetParserState ()
     let profile = System.Environment.GetEnvironmentVariable("JS_PARSER_PROFILE") = "1"
     let start = if profile then Stopwatch.GetTimestamp() else 0L
     let tokens = Lexer.tokenizeArray input
     let tokenizeDone = if profile then Stopwatch.GetTimestamp() else 0L
     let state = createWithInputArray tokens input
+    state.ModuleUrl <- moduleUrl
     let program = manyUntil state TEof (fun state -> parseStmt state)
     if profile then
         let parseDone = Stopwatch.GetTimestamp()
@@ -2927,4 +2938,12 @@ let parse (input: string) : Program =
             (toUs (parseDone - tokenizeDone))
             (toUs (parseDone - start))
             program.Length
-    program
+    if not state.UsesImportMeta then program
+    else
+        let metadata = intrinsicCall DefineData [EBuiltinCall("obj_create", [ENull]); EString "url"; EString moduleUrl.Value]
+        afterDirectives [SSyntheticDecl("%importMeta", metadata)] program
+
+let parse input = parseSource ValueNone input
+
+/// Import metadata is scoped to the source module, including inside nested functions.
+let parseModule url input = parseSource (ValueSome url) input

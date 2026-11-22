@@ -99,7 +99,7 @@ let resolveModules (entryPath: string) : ResolvedModule list =
         else
             visiting.Add(path) |> ignore
             let source = System.IO.File.ReadAllText(path)
-            let ast = Js.Lang.Parser.parse source
+            let ast = Js.Lang.Parser.parseModule (System.Uri(path).AbsoluteUri) source
             let srcType = classifySource ast
             let imports = extractImports ast
             let (exports, defaultExport) = extractExports ast
@@ -163,7 +163,7 @@ let resolveModulesFromUrl (entryUrl: string) (entrySource: string) (fetchSource:
             eprintfn "[module] Circular dependency: %s" url
         else
             visiting.Add(url) |> ignore
-            let ast = Js.Lang.Parser.parse source
+            let ast = Js.Lang.Parser.parseModule url source
             let srcType = classifySource ast
             let imports = extractImports ast
             let (exports, defaultExport) = extractExports ast
