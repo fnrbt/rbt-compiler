@@ -73,35 +73,92 @@ let freeRuntime (rt: WasmRuntime) =
 // Compilation Pipeline
 // ============================================================================
 
-// Inline the constant false specialization so ordinary compilation does not
-// allocate stage closures, read the clock, or branch between stages.
-let inline private stage profile name ([<InlineIfLambda>] run: unit -> 'a) =
-    if profile then
-        let start = System.Diagnostics.Stopwatch.GetTimestamp()
-        let result = run ()
-        let elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start)
-        eprintfn "[wasm-compile] stage=%s ms=%.3f" name elapsed.TotalMilliseconds
-        result
-    else run ()
-
-/// Compile HighLang Module to machine-code bytes.
-let inline private compileProgramBytes profile builtins (backend: IBackend) (prog: HL.Module) : byte[] =
-    let cpsModule = stage profile "Pipeline.compile" (fun () -> Pipeline.compile prog)
-    let linearModule = stage profile "Linearity.linearizeProgram" (fun () -> Linearity.linearizeProgram cpsModule)
-    let lowModule = stage profile "LowerToLowIR.lowerProgram" (fun () -> LowerToLowIR.lowerProgram linearModule false false)
-    stage profile "LowCodeGen.compileProgramToBytes" (fun () -> LowCodeGen.compileProgramToBytes backend builtins lowModule false)
+let private compileProgramBytes builtins (backend: IBackend) (prog: HL.Module) =
+    let cps = Pipeline.compile prog
+    let linear = Linearity.linearizeProgram cps
+    let low = LowerToLowIR.lowerProgram linear false false
+    LowCodeGen.compileProgramToBytes backend builtins low false
 
 let private profileCheckedCompilation = System.Environment.GetEnvironmentVariable("WASM_COMPILE_PROFILE") = "1"
 
-let inline private checkedBytes profile builtins validated =
-    let program = stage profile "translateModuleValidatedCallable" (fun () -> translateModuleValidatedCallable validated)
-    let bytes = compileProgramBytes profile builtins (X64Backend() :> IBackend) program
-    if profile then eprintfn "[wasm-compile] emitted_bytes=%d" bytes.Length
-    bytes
+// Charge emitted bytes before acquiring a module mapping, independently of
+// the decoder's byte, instruction, and function quotas.
+[<Literal>]
+let private MaxEmittedBytes = 64 * 1024 * 1024
+
+let inline private timed profile (ticks: int64[]) i ([<InlineIfLambda>] run: unit -> 'a) =
+    if profile then
+        let start = System.Diagnostics.Stopwatch.GetTimestamp()
+        let result = run ()
+        ticks.[i] <- ticks.[i] + System.Diagnostics.Stopwatch.GetTimestamp() - start
+        result
+    else run ()
+
+let inline private checkedUnits profile builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: ValidatedModule) =
+    let count = validated.CallableSignatures.Length
+    if count <> typeIds.Length then invalidOp "Inconsistent Wasm function descriptors"
+    let chunks = Array.zeroCreate<struct (byte[] * int * int)> count
+    let backend = X64Backend() :> IBackend
+    let ticks = if profile then Array.zeroCreate 5 else Array.empty
+    use units = timed profile ticks 0 (fun () -> (translateValidatedUnits validated).GetEnumerator())
+    let mutable total = 0
+    for i = 0 to count - 1 do
+        if not (timed profile ticks 0 (fun () -> units.MoveNext())) then invalidOp "Missing Wasm function unit"
+        let cps = timed profile ticks 1 (fun () -> Pipeline.compile units.Current)
+        let linear = timed profile ticks 2 (fun () -> Linearity.linearizeProgram cps)
+        // The binding is closed; any continuations subsequently lifted by
+        // LowIR lowering are local helpers, not callable Wasm entries.
+        let root =
+            match linear.Functions with
+            | [f] -> Js.IR.Ident.toLabel f.Name
+            | _ -> invalidOp "Expected one closed Wasm function in compilation unit"
+        let contract = { ProgramOptimizationContract.openWorld with IsPinnedFunction = ((=) root) }
+        let low = timed profile ticks 3 (fun () -> LowerToLowIR.lowerProgramWithOptimizationContract contract linear false false)
+        let mutable found = false
+        for f in low.Functions do
+            if f.Name = root then
+                // Only the checked stack-entry shape can be published. In
+                // particular this must not be a register-specialized entry.
+                if found || f.ThisParam || f.EnvParam || f.DirectCallAbi then invalidOp "Invalid Wasm link entry"
+                match f.Params with
+                | target :: instance :: depth :: args
+                    when target.Kind = ValueKind.Int && instance.Kind = ValueKind.RawAddr && depth.Kind = ValueKind.Int &&
+                         args.Length = types.[typeIds.[i]].Params.Length && List.forall (fun (v: LowIR.VReg) -> v.Kind = ValueKind.Int) args ->
+                    found <- true
+                | _ -> invalidOp "Wasm link entry parameters do not match its descriptor"
+        if not found then invalidOp "Wasm link entry was eliminated"
+        let bytes, patches, labels =
+            timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabels backend builtins low false)
+        if bytes.Length > MaxEmittedBytes - total then invalidOp "WebAssembly native code limit exceeded"
+        // Intra-unit branches are already resolved. The only permissible
+        // external relocation is a fully encoded far call to a fixed adapter.
+        for patch in patches do
+            if patch.Kind <> Js.Asm.StructuredAsm.CallRaxSlot ||
+               (patch.Target <> linkAddr && patch.Target <> importAddr) ||
+               patch.Offset < 0 || patch.Offset > bytes.Length - 12 ||
+               bytes.[patch.Offset] <> 0x48uy || bytes.[patch.Offset + 1] <> 0xB8uy ||
+               System.BitConverter.ToInt64(bytes, patch.Offset + 2) <> patch.Target ||
+               bytes.[patch.Offset + 10] <> 0xFFuy || bytes.[patch.Offset + 11] <> 0xD0uy then
+                invalidOp "Unexpected external Wasm relocation"
+        let entry label =
+            match Map.tryFind label labels with
+            | Some offset when uint offset < uint bytes.Length -> offset
+            | _ -> invalidOp "Missing native Wasm function entry"
+        let body, main = entry root, entry "<main>"
+        if body = main then invalidOp "Wasm host and link entries overlap"
+        chunks.[i] <- struct (bytes, body, main)
+        total <- total + bytes.Length
+    if timed profile ticks 0 (fun () -> units.MoveNext()) then invalidOp "Extra Wasm function unit"
+    if profile then
+        let stages = [| "translateModuleValidatedCallable"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgram"; "LowCodeGen.compileProgramToBytes" |]
+        for i = 0 to stages.Length - 1 do
+            eprintfn "[wasm-compile] stage=%s ms=%.3f" stages.[i] (System.Diagnostics.Stopwatch.GetElapsedTime(0L, ticks.[i]).TotalMilliseconds)
+        eprintfn "[wasm-compile] emitted_bytes=%d" total
+    chunks, total
 
 /// Compile HighLang Module to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    jit.WriteCode(compileProgramBytes false BuiltinRegistry.empty backend prog)
+    jit.WriteCode(compileProgramBytes BuiltinRegistry.empty backend prog)
 
 /// Compile WASM bytes with test arguments, using a specific memory pointer baked into the IR
 let compileWasmWithArgs (jit: JitCompiler) (wasmBytes: byte[]) (testArgs: int64 list) (memPtr: int64) : CompiledFunc =
@@ -133,9 +190,9 @@ let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (
     let addr = compileProgramToMachineCode backend jit irProgram
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
-/// One process-wide piece of immutable entry code; it contains no instance
-/// addresses or delegates. Only validated modules with imports reference it.
-let private importBuiltin = lazy (
+/// Process-wide immutable, private builtins. The link adapter tail-jumps to
+/// the compiler-loaded descriptor entry without changing its argument area.
+let private checkedBuiltins = lazy (
     let arg = if System.OperatingSystem.IsWindows() then Reg.RCX else Reg.RDI
     let bytes = Array.concat [
         X64.push Reg.RBX
@@ -150,8 +207,10 @@ let private importBuiltin = lazy (
         X64.ret () ]
     let region = new Js.Asm.Memory.DualMappedRegion(4096)
     try
-        let address = region.Write(bytes)
-        region, BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.ImportBuiltin, int64 address])
+        let importAddr = int64 (region.Write(bytes))
+        let linkAddr = int64 (region.Write(Array.append (movRegMemDisp8 Reg.RAX Reg.RSP 8y) (jmpReg Reg.RAX)))
+        let builtins = BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.ImportBuiltin, importAddr; InstanceLayout.LinkBuiltin, linkAddr])
+        region, builtins, linkAddr, importAddr
     with _ ->
         (region :> System.IDisposable).Dispose()
         reraise())
@@ -166,8 +225,9 @@ type private ImportChain =
 
 /// One executable region shared by a module and all of its live instances.
 /// The module owns the initial reference; each instance owns another.
-type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
-                           entry: CompiledFunc,
+type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
+                           descriptors: nativeint,
+                           entries: CompiledFunc[],
                            exports: ExportDescriptor[],
                            signatures: struct (int * bool)[],
                            imports: struct (string * string * int * Wasm.ValType voption)[],
@@ -205,7 +265,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
         | Some slots when slots.Length > 0 -> GCHandle.Alloc(slots, GCHandleType.Pinned)
         | _ -> Unchecked.defaultof<GCHandle>
 
-    member _.Entry = entry
+    member _.Entry(index: int) = entries.[index]
+    member _.Descriptors = descriptors
     member _.Exports = exports
     member _.ImportCount = imports.Length
     member _.ImportAt(index: int) = imports.[index]
@@ -240,7 +301,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
             references <- references - 1
             if references = 0 then
                 if tableHandle.IsAllocated then tableHandle.Free()
-                (region :> System.IDisposable).Dispose())
+                Marshal.FreeHGlobal descriptors
+                match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ())
 
 let private checkTrap reason =
     match reason with
@@ -366,6 +428,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 Marshal.WriteIntPtr(context, InstanceLayout.ImportBridgeOffset, Marshal.GetFunctionPointerForDelegate(bridge))
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.GlobalsOffset, int64 globals)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TableOffset, int64 code.TablePointer)
+            Marshal.WriteIntPtr(context, InstanceLayout.LinkTableOffset, code.Descriptors)
         with _ ->
             if globals <> nativeint 0 then Marshal.FreeHGlobal globals
             if ownedMemory <> nativeint 0 then Marshal.FreeHGlobal ownedMemory
@@ -438,7 +501,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             active <- active + 1
             try
                 bindBacking ()
-                let result = code.Entry.Invoke(context)
+                let result = (code.Entry index).Invoke(context)
                 System.GC.KeepAlive(bridge)
                 if not (isNull callbackError) then
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(callbackError)
@@ -479,6 +542,7 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
     let code =
         if isNull (box validated) then nullArg (nameof validated)
         let module' = WasmEngine.Validation.moduleAst validated
+        let types = List.toArray module'.Types
         let initialMemoryBytes =
             match module'.Memories with
             | [] -> 0
@@ -489,7 +553,7 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
             |> List.map (fun import ->
                 match import.Desc with
                 | Wasm.ImportFunc typeIndex ->
-                    let signature = module'.Types.[typeIndex]
+                    let signature = types.[typeIndex]
                     let result = match signature.Results with [] -> ValueNone | t :: _ -> ValueSome t
                     struct (import.Module, import.Name, signature.Params.Length, result)
                 | _ -> invalidOp "Validated WebAssembly import is not a function")
@@ -512,17 +576,41 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
                 | [Wasm.I32Const offset] -> uint64 (uint32 offset), segment.Init
                 | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
             |> List.toArray
-        let builtins = if imports.Length = 0 then BuiltinRegistry.empty else snd importBuiltin.Value
-        let bytes =
-            if profileCheckedCompilation then checkedBytes true builtins validated
-            else checkedBytes false builtins validated
-        let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
+        let canonical = canonicalTypeIds types
+        let typeIds = [| for import in module'.Imports do
+                             match import.Desc with
+                             | Wasm.ImportFunc t -> yield canonical.[t]
+                             | _ -> invalidOp "Expected validated function import"
+                         for t in module'.Functions do yield canonical.[t] |]
+        let builtins, linkAddr, importAddr =
+            if typeIds.Length = 0 then BuiltinRegistry.empty, 0L, 0L
+            else
+                let _, registry, link, bridge = checkedBuiltins.Value
+                registry, link, bridge
+        let chunks, size =
+            if profileCheckedCompilation then checkedUnits true builtins linkAddr importAddr types typeIds validated
+            else checkedUnits false builtins linkAddr importAddr types typeIds validated
+        let entries = Array.zeroCreate<CompiledFunc> typeIds.Length
+        let region = if size = 0 then None else Some(new Js.Asm.Memory.DualMappedRegion(size))
+        let mutable descriptors = 0n
         try
-            let entry = Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
-            CompiledCode(region, entry, exports, validated.CallableSignatures, imports,
+            match region with
+            | None -> ()
+            | Some mapping ->
+                descriptors <- Marshal.AllocHGlobal(typeIds.Length * 16)
+                for i = 0 to chunks.Length - 1 do
+                    let struct (bytes, body, main) = chunks.[i]
+                    let baseAddr = mapping.Write bytes
+                    Marshal.WriteIntPtr(descriptors, i * 16, baseAddr + nativeint body)
+                    Marshal.WriteInt64(descriptors, i * 16 + 8, int64 typeIds.[i])
+                    let struct (arity, _) = validated.CallableSignatures.[i]
+                    if arity >= 0 then
+                        entries.[i] <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(baseAddr + nativeint main)
+            CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, imports,
                          initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)
         with _ ->
-            (region :> System.IDisposable).Dispose()
+            Marshal.FreeHGlobal descriptors
+            match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ()
             reraise()
     let sync = obj()
     let mutable disposed = false
