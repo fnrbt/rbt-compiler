@@ -702,6 +702,8 @@ let tryResolveSnapshotExternalCallTarget (key: string) : int64 option =
         lazyCallbackImportTarget ()
     elif key = Js.Compile.BaselineV4.baselineLazyCompileImportKey then
         Some(Js.Compile.BaselineV4.baselineLazyCompileCallbackPtr ())
+    elif key = Js.Compile.BaselineV4.tierCompileImportKey then
+        Some(Js.Compile.BaselineV4.tierCompileCallbackPtr ())
     else
         None
 
@@ -807,6 +809,16 @@ let private compileIRToCode optimizationContract (backend: IBackend) jsCallConve
     let code, addrPatches, labelOffsets = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg jsCallConvention
     code, addrPatches, labelOffsets, t1, t2, t3
 
+let private configureJsLowering jit =
+    configureIndirectCallSafety jit
+    LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+    LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+    LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+    LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
+    Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
+    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+
 let compileIRToMachineCodeWithOptimizationContractAndConvention
     (optimizationContract: ProgramOptimizationContract)
     (backend: IBackend)
@@ -815,15 +827,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
     (ir: HL.Expr)
     : nativeint =
     runWithLargeStack (fun () ->
-        configureIndirectCallSafety jit
-        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
-        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
-        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        let allocPermString = allocInternedStringLiteral
-        LowerToLowIR.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+        configureJsLowering jit
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let (code, addrPatches, labelOffsets, t1, t2, t3) =
             compileIRToCode optimizationContract backend jsCallConvention ir sw
@@ -941,16 +945,7 @@ let compileProgramToMachineCodeWithOptimizationContract
     (prog: HL.Module)
     : nativeint =
     runWithLargeStack (fun () ->
-        configureIndirectCallSafety jit
-        // Set up funcTable callbacks and heap base for Linearity closure format
-        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
-        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
-        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        let allocPermString = allocInternedStringLiteral
-        LowerToLowIR.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+        configureJsLowering jit
         let gc0b = System.GC.CollectionCount(0)
         let gc1b = System.GC.CollectionCount(1)
         let gc2b = System.GC.CollectionCount(2)
@@ -3012,10 +3007,98 @@ let private measureCompileUnitTicks enabled (work: unit -> unit) =
         work()
         0L
 
+/// B4 closures always supply themselves at [rbp+32], even when the closed
+/// optimized function doesn't capture anything. State the extra slot on the
+/// function, not the closure: JS metadata and every existing callee stay intact.
+/// The generic JS prologue handles missing and surplus arguments from argc.
+let private baselineCallableEntry witness (f: Low.FunDef) =
+    let mutable next = 1 + max (Low.exprMaxVReg f.Body) (List.maxBy (fun (r: Low.VReg) -> r.Id) f.Params).Id
+    let fresh kind =
+        let v = Low.VReg.stated next kind
+        next <- next + 1
+        v
+    // Closure conversion can already have inserted an unused env parameter
+    // in an escaping, capture-free function. In that case the original B4
+    // callee slot is exactly that parameter; inserting another shifts all args.
+    let parameters =
+        if f.EnvParam then f.Params
+        else f.Params.Head :: fresh ValueKind.Value :: f.Params.Tail
+    // Some page callers (Function.prototype.call, B4 threaded words) reload R12
+    // from context at return. Other internal JIT callers consume live R12. Keep
+    // both current without copying the JS arguments into a wrapper frame.
+    let allocSlot = Low.Lit (int64 contextPtr + int64 ContextOffsets.AllocPtr)
+    let rec publishAllocOnReturn = function
+        | Low.Return _ as ret ->
+            let ptr = fresh ValueKind.RawAddr
+            Low.LetAllocPtr(ptr, Low.Store(W64, allocSlot, Low.Vreg ptr, ret))
+        | node -> Low.mapChildren publishAllocOnReturn node
+    let body = publishAllocOnReturn f.Body
+    let witnessed =
+        match witness with
+        | Some address -> Low.Store(W64, Low.Lit address, Low.Lit -1L, body)
+        | None -> body
+    { f with EnvParam = true; Params = parameters; Body = witnessed }
+
+/// Compile only the selected FuncDef/continuation, never its containing script.
+/// The isolated module returns its single entry as an escaping closure. Its
+/// main is not executed; publish the native JS entry, not the module trampoline.
+let private compilePageTier jit arity (witness: int64 option) produce =
+    runWithLargeStack (fun () ->
+        match produce () with
+        | Error reason -> Error reason
+        | Ok (prog, sourceLabel) ->
+            configureJsLowering jit
+            let contract = ProgramOptimizationContract.openWorld
+            let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
+            let low = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
+            let slots = LowerToLowIR.getLinearityFuncTableIndices()
+            match Map.toList slots with
+            | [entryLabel, _] ->
+                let entry = low.Functions |> List.find (fun f -> f.Name = entryLabel)
+                let frame = sprintf "this=%b env=%b direct=%b params=%d args=%d"
+                                entry.ThisParam entry.EnvParam entry.DirectCallAbi entry.Params.Length arity
+                if witness.IsSome then eprintfn "[tier-frame] %s %s" sourceLabel frame
+                let expected = arity + 1 + (if entry.EnvParam then 1 else 0)
+                let mutable readsEnv = false
+                if entry.EnvParam && entry.ThisParam && entry.Params.Length = expected then
+                    let env = entry.Params.[1]
+                    Low.iterRegisters (fun r -> if r = env then readsEnv <- true) entry.Body
+                if readsEnv || entry.DirectCallAbi || not entry.ThisParam || entry.Params.Length <> expected then
+                    Error (sprintf "%s: incompatible lowered closure frame (%s readsEnv=%b)" sourceLabel frame readsEnv)
+                else
+                    let functions =
+                        low.Functions |> List.map (fun f ->
+                            if f.Name = entryLabel then baselineCallableEntry witness f else f)
+                    let program = { low with Functions = functions }
+                    let bytes, patches, labels =
+                        compileProgramToBytesWithLabels (X64Backend() :> IBackend) (getBuiltinRegistry()) program true
+                    let offset = Map.find entryLabel labels
+                    let addr = int64 (writeCodeWithAddrPatches jit bytes patches)
+                    registerCodeBlock addr bytes.Length labels
+                    registerExternalPerfMapCodeBlock addr bytes.Length (Map.ofList [sourceLabel, offset])
+                    Ok (addr + int64 offset)
+            | _ -> Error (sprintf "%s: expected one escaping entry, found %d" sourceLabel slots.Count))
+
+let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
+    let threshold name =
+        match Int32.TryParse(Environment.GetEnvironmentVariable name) with
+        | true, n when n > 0 -> n
+        | _ -> 0
+    let calls, backedges = threshold "JS_HOT_CALL", threshold "JS_HOT_BACKEDGE"
+    if calls = 0 && backedges = 0 then None
+    else
+        Some { CallThreshold = calls; BackedgeThreshold = backedges
+               Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
+               CompileFunction = fun fn witness ->
+                    compilePageTier jit fn.Parameters.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunction fn)
+               CompileLoop = fun fn loop locals witness ->
+                    compilePageTier jit locals.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoop fn loop locals) }
+
 let private compileBaselineV4
     (jit: JitCompiler)
     (compileShapes: Js.Object.Shape.ShapeRegistry)
     (deferFunctionBodies: bool)
+    (tiering: Js.Compile.BaselineV4.TieringOptions option)
     (program: Js.Lang.Ast.Program)
     : nativeint =
     let profileEnabled = baselineV4ProfileEnabled()
@@ -3037,6 +3120,7 @@ let private compileBaselineV4
                 { Js.Compile.BaselineV4.defaultCompileOptions with
                     ShapeRegistry = Some compileShapes
                     SyncShapeTable = Some syncShapeTable
+                    Tiering = tiering
                     DeferFunctionBodies = deferFunctionBodies }
                 jsir)
     let syncShapeTicks =
@@ -3105,12 +3189,13 @@ let private compileBaselineAstOrHl
     (jit: JitCompiler)
     (compileShapes: Js.Object.Shape.ShapeRegistry)
     (deferFunctionBodies: bool)
+    (tiering: Js.Compile.BaselineV4.TieringOptions option)
     (program: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
     // await and yield suspend on baseline activations, so every script - generators
     // and async functions mixed included - is baseline's.
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(
-        compileBaselineV4 jit compileShapes deferFunctionBodies program)
+        compileBaselineV4 jit compileShapes deferFunctionBodies tiering program)
 
 let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let compile () =
@@ -3130,6 +3215,7 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
                         jit
                         compileShapes
                         (baselineV4DeferBodiesForSourceLength source.Length)
+                        (pageTiering jit)
                         ast)
             if profileEnabled then
                 let totalTicks = System.Diagnostics.Stopwatch.GetTimestamp() - sourceStart
@@ -3405,7 +3491,7 @@ let compileWithBuiltinAccess (forceBaseline: bool) (jit: JitCompiler) (source: s
                 let compileShapes = createCompileShapeRegistry ()
                 let tIR = sw0.ElapsedMilliseconds
                 eprintfn "[compileWithBuiltinAccess] parse=%dms baselineV4=%dms" tParse (tIR - tParse)
-                compileBaselineAstOrHl true jit compileShapes false ast
+                compileBaselineAstOrHl true jit compileShapes false None ast
             else
                 let compileShapes = createCompileShapeRegistry ()
                 let prog = compileAstToHl true directOptimizing compileShapes ast
@@ -3443,6 +3529,7 @@ let private compilePageScriptCore (_allowGlobalConstFold: bool) (jit: JitCompile
                         jit
                         compileShapes
                         (baselineV4DeferBodiesForSourceLength source.Length)
+                        (pageTiering jit)
                         ast)
             if profileEnabled then
                 let totalTicks = System.Diagnostics.Stopwatch.GetTimestamp() - sourceStart
@@ -3901,7 +3988,7 @@ let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithH
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
         let program = buildDirectBaselineModuleProgram modules
-        compileBaselineAstOrHl true jit compileShapes false program
+        compileBaselineAstOrHl true jit compileShapes false (pageTiering jit) program
     finally
         useBaselineJIT <- prev
 
@@ -3913,7 +4000,7 @@ let compileModuleGraphAddress (jit: JitCompiler) (modules: Js.Compile.ModuleLoad
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
         let program = buildDirectBaselineModuleProgram modules
-        compileBaselineV4 jit compileShapes false program
+        compileBaselineV4 jit compileShapes false (pageTiering jit) program
     finally
         useBaselineJIT <- prev
 

@@ -133,6 +133,15 @@ type private SuspendState = {
     IsAsync: bool
 }
 
+type TieringOptions = {
+    CallThreshold: int
+    BackedgeThreshold: int
+    Trace: bool
+    /// The optional native cell is an execution witness, present only in trace mode.
+    CompileFunction: FuncDef -> int64 option -> Result<int64, string>
+    CompileLoop: FuncDef -> Stmt -> string list -> int64 option -> Result<int64, string>
+}
+
 type private ThreadedEmitter = {
     Jit: JitCompiler
     Buffer: CodeBuffer
@@ -193,6 +202,8 @@ and private BindingRef =
 
 and private FunctionLayout = {
     Id: int
+    Function: FuncDef option
+    Tiering: TieringOptions option
     Locals: HashSet<string>
     CapturedLocals: HashSet<string>
     EnvSlots: System.Collections.Generic.Dictionary<string, int>
@@ -202,16 +213,21 @@ and private FunctionLayout = {
     NeedsEnv: bool
 }
 
+type ThreadedEmitter with
+    member e.Tiering = e.Layout.Tiering
+
 type CompileOptions = {
     ShapeRegistry: Js.Object.Shape.ShapeRegistry option
     SyncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option
     DeferFunctionBodies: bool
+    Tiering: TieringOptions option
 }
 
 let defaultCompileOptions = {
     ShapeRegistry = None
     SyncShapeTable = None
     DeferFunctionBodies = false
+    Tiering = None
 }
 
 type private PendingLazyFunction = {
@@ -228,6 +244,84 @@ type private BaselineV4LazyCompileDelegate = delegate of int32 * nativeint -> un
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type private BaselineV4GcTrampolineFunc = delegate of int64 * int64 -> int64
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private TierCompileDelegate = delegate of int -> int64
+
+let private tierCellAddress = Js.Runtime.FuncTable.tierSiteAddress
+let private pendingTierSites = Dictionary<int, unit -> int64>()
+let private committedTierSites = ResizeArray<struct (int * int * int64)>()
+let private tierWitnesses = ResizeArray<struct (int * int * int * int option)>()
+
+/// Only the generated optimized entry can mark the spent countdown -1. Thus
+/// compilation/publication without a native transfer cannot produce this line.
+let reportEnteredPageTiers () =
+    for i = tierWitnesses.Count - 1 downto 0 do
+        let struct (site, id, ftIdx, loopSite) = tierWitnesses.[i]
+        if Marshal.ReadInt64(nativeint (tierCellAddress site)) = -1L then
+            match loopSite with
+            | Some loop -> eprintfn "[tier-enter] backedge FuncId=%d siteId=%d ftIdx=%d" id loop ftIdx
+            | None -> eprintfn "[tier-enter] call FuncId=%d ftIdx=%d" id ftIdx
+            tierWitnesses.RemoveAt i
+
+let private registerTierSite threshold funcId ftIdx loopSite trace compile publish =
+    // Even threshold 1 starts the function's first invocation in its B4 body.
+    // A call probe counts *prior* entries; an OSR probe counts taken backedges.
+    let remaining = int64 threshold + (if Option.isNone loopSite then 1L else 0L)
+    let site = Js.Runtime.FuncTable.allocTierSite remaining
+    pendingTierSites.Add(site, fun () ->
+        let kind = if Option.isSome loopSite then "backedge" else "call"
+        match compile (if trace then Some (tierCellAddress site) else None) with
+        | Error reason ->
+            if trace then eprintfn "[tier-skip] %s FuncId=%d ftIdx=%d: %s" kind funcId ftIdx reason
+            0L
+        | Ok addr ->
+            if addr = 0L then failwith "null optimized entry"
+            let oldEntry = if Option.isNone loopSite then Js.Runtime.FuncTable.lookup ftIdx else 0L
+            committedTierSites.Add(struct (site, ftIdx, oldEntry))
+            publish addr
+            Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, addr)
+            if trace then
+                tierWitnesses.Add(struct (site, funcId, ftIdx, loopSite))
+                match loopSite with
+                | Some loop -> eprintfn "[tier-up] backedge FuncId=%d siteId=%d ftIdx=%d" funcId loop ftIdx
+                | None -> eprintfn "[tier-up] call FuncId=%d ftIdx=%d" funcId ftIdx
+            addr)
+    site
+
+/// A world checkpoint rewinds heap literals and the shape tables, not machine
+/// code. Revert published entries and disarm embedded sites before that rewind.
+/// The old B4 body may still be reachable from another document checkpoint.
+let invalidatePageTiers () =
+    for site in pendingTierSites.Keys do
+        Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+    pendingTierSites.Clear()
+    for struct (site, ftIdx, oldEntry) in committedTierSites do
+        Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+        Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
+        if oldEntry <> 0L then Js.Runtime.FuncTable.patch ftIdx oldEntry
+    committedTierSites.Clear()
+    tierWitnesses.Clear()
+
+let private tierCompileDelegate = TierCompileDelegate(fun site ->
+    match pendingTierSites.TryGetValue site with
+    | false, _ -> 0L
+    | true, compile ->
+        pendingTierSites.Remove site |> ignore
+        let allocSlot = int Js.Runtime.Context.ContextOffsets.AllocPtr
+        try
+            let heap = Js.Runtime.Heap.get()
+            heap.SyncWithNativeYoungState(
+                Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.YoungFromBase),
+                Js.Runtime.Context.readCtx allocSlot)
+            try compile ()
+            finally Js.Runtime.Context.writeCtx allocSlot (heap.FreePtr())
+        with ex ->
+            eprintfn "[tier-error] site=%d: %s" site (ex.ToString())
+            0L)
+
+let tierCompileImportKey = "baseline:tier_compile"
+let tierCompileCallbackPtr () = int64 (Marshal.GetFunctionPointerForDelegate tierCompileDelegate)
 
 let private pendingLazyFunctions = Dictionary<int, PendingLazyFunction>()
 /// JS_PERFMAP: optional sink to register a B4-compiled function's
@@ -983,7 +1077,7 @@ let rec private stmtRefs (stmt: Stmt) =
                 | Some test -> yield! exprRefs test
                 | None -> ()
                 for stmt in case.Body do yield! stmtRefs stmt
-        | SLoop(_, init, cond, step, body) ->
+        | SLoop(_, _, init, cond, step, body) ->
             match init with
             | Some stmt -> yield! stmtRefs stmt
             | None -> ()
@@ -1028,7 +1122,7 @@ let rec private stmtDecls (stmt: Stmt) =
         | SSwitch(_, cases) ->
             for case in cases do
                 for stmt in case.Body do yield! stmtDecls stmt
-        | SLoop(_, init, _, _, body) ->
+        | SLoop(_, _, init, _, _, body) ->
             match init with
             | Some stmt -> yield! stmtDecls stmt
             | None -> ()
@@ -1061,7 +1155,7 @@ let rec private stmtVarDecls (stmt: Stmt) =
         | SSwitch(_, cases) ->
             for case in cases do
                 for stmt in case.Body do yield! stmtVarDecls stmt
-        | SLoop(_, init, _, _, body) ->
+        | SLoop(_, _, init, _, _, body) ->
             match init with
             | Some stmt -> yield! stmtVarDecls stmt
             | None -> ()
@@ -1233,7 +1327,7 @@ let private computeRestFrameReadNames (fn: FuncDef) =
                  |> List.forall (fun case ->
                      (case.Test |> Option.forall validateExpr) &&
                      List.forall validateStmt case.Body))
-            | SLoop(_, init, cond, step, body) ->
+            | SLoop(_, _, init, cond, step, body) ->
                 (init |> Option.forall validateStmt) &&
                 (cond |> Option.forall validateExpr) &&
                 (step |> Option.forall validateExpr) &&
@@ -1356,7 +1450,7 @@ and private addStmtChildRefs (refs: ResizeArray<FunctionChildRef>) (stmt: Stmt) 
             | Some test -> addExprChildRefs refs test
             | None -> ()
             for stmt in case.Body do addStmtChildRefs refs stmt
-    | SLoop(_, init, cond, step, body) ->
+    | SLoop(_, _, init, cond, step, body) ->
         match init with
         | Some stmt -> addStmtChildRefs refs stmt
         | None -> ()
@@ -1491,7 +1585,7 @@ let rec private collectEscapingFunctionRefsStmt (acc: Set<string>) (stmt: Stmt) 
         ||> List.fold (fun acc case ->
             let acc = case.Test |> Option.map (collectEscapingFunctionRefsExpr acc) |> Option.defaultValue acc
             List.fold collectEscapingFunctionRefsStmt acc case.Body)
-    | SLoop(_, init, cond, step, body) ->
+    | SLoop(_, _, init, cond, step, body) ->
         let acc = init |> Option.map (collectEscapingFunctionRefsStmt acc) |> Option.defaultValue acc
         let acc = cond |> Option.map (collectEscapingFunctionRefsExpr acc) |> Option.defaultValue acc
         let acc = step |> Option.map (collectEscapingFunctionRefsExpr acc) |> Option.defaultValue acc
@@ -1582,7 +1676,7 @@ let rec private stmtHasChildFunction (stmt: Stmt) =
         || (cases |> List.exists (fun case ->
             (case.Test |> Option.exists exprHasChildFunction)
             || List.exists stmtHasChildFunction case.Body))
-    | SLoop(_, init, cond, step, body) ->
+    | SLoop(_, _, init, cond, step, body) ->
         (init |> Option.exists stmtHasChildFunction)
         || (cond |> Option.exists exprHasChildFunction)
         || (step |> Option.exists exprHasChildFunction)
@@ -1727,7 +1821,7 @@ and private collectLayoutStmtInfo
             | Some test -> collectLayoutExprInfo childFns refs test
             | None -> ()
             for stmt in case.Body do collectLayoutStmtInfo childFns refs stmt
-    | SLoop(_, init, cond, step, body) ->
+    | SLoop(_, _, init, cond, step, body) ->
         match init with
         | Some stmt -> collectLayoutStmtInfo childFns refs stmt
         | None -> ()
@@ -1779,7 +1873,7 @@ let rec private collectDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
     | SSwitch(_, cases) ->
         for case in cases do
             for stmt in case.Body do collectDeclsInto decls stmt
-    | SLoop(_, init, _, _, body) ->
+    | SLoop(_, _, init, _, _, body) ->
         match init with
         | Some stmt -> collectDeclsInto decls stmt
         | None -> ()
@@ -1820,7 +1914,7 @@ let rec private collectDeclOrderInto (order: ResizeArray<string>) (seen: HashSet
     | SSwitch(_, cases) ->
         for case in cases do
             for stmt in case.Body do collectDeclOrderInto order seen stmt
-    | SLoop(_, init, _, _, body) ->
+    | SLoop(_, _, init, _, _, body) ->
         match init with
         | Some stmt -> collectDeclOrderInto order seen stmt
         | None -> ()
@@ -1852,7 +1946,7 @@ let rec private collectVarDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
     | SSwitch(_, cases) ->
         for case in cases do
             for stmt in case.Body do collectVarDeclsInto decls stmt
-    | SLoop(_, init, _, _, body) ->
+    | SLoop(_, _, init, _, _, body) ->
         match init with
         | Some stmt -> collectVarDeclsInto decls stmt
         | None -> ()
@@ -1923,7 +2017,7 @@ let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (bod
         }
     analyze false None locals body
 
-let private buildFunctionLayouts rootRaw =
+let private buildFunctionLayouts tiering rootRaw =
     let rec build (ancestors: System.Collections.Generic.Dictionary<string, int> list) (raw: RawFunctionLayout) =
         let envSlots = System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
         raw.CapturedLocals |> Seq.iteri (fun i name -> envSlots.[name] <- i)
@@ -1960,6 +2054,8 @@ let private buildFunctionLayouts rootRaw =
             | None -> ())
         {
             Id = raw.Id
+            Function = raw.Fn
+            Tiering = tiering
             Locals = raw.Locals
             CapturedLocals = raw.CapturedLocals
             EnvSlots = envSlots
@@ -1970,7 +2066,7 @@ let private buildFunctionLayouts rootRaw =
         }
     build [] rootRaw
 
-let private analyzeProgram (program: Program) =
+let private analyzeProgram tiering (program: Program) =
     let nextId = ref 0
     let rootDecls = collectBodyDecls program.Body
     let rootGlobalVars =
@@ -1985,7 +2081,7 @@ let private analyzeProgram (program: Program) =
         | Module -> emptyNameHashSet()
     let rootLocals = differenceNameHashSet rootDecls rootGlobalVars
     let raw = analyzeFunctionTree nextId rootLocals program.Body
-    buildFunctionLayouts raw
+    buildFunctionLayouts tiering raw
 
 let rec private exprValueStackSlots (expr: Expr) =
     let cumulativeMax initial items =
@@ -2118,7 +2214,7 @@ and private stmtValueStackSlots (stmt: Stmt) =
             let slots = max testSlots bodySlots
             if slots > caseMax then caseMax <- slots
         max (exprValueStackSlots expr) caseMax
-    | SLoop(kind, init, cond, step, body) ->
+    | SLoop(_, kind, init, cond, step, body) ->
         let initSlots = init |> Option.map stmtValueStackSlots |> Option.defaultValue 1
         let condSlots = cond |> Option.map exprValueStackSlots |> Option.defaultValue 1
         // for-of: forofOpen(source) is a call with the source as its argument;
@@ -2257,6 +2353,10 @@ let invalidateAllICSlots () =
             Marshal.WriteInt32(addr + entryOffset + 12n, 0)
 
 let resetProcessLocalCachesForTesting () =
+    // FuncTable.reset has already cleared all code addresses and tier cells.
+    pendingTierSites.Clear()
+    committedTierSites.Clear()
+    tierWitnesses.Clear()
     pendingLazyFunctions.Clear()
     builtinAddrCache.Clear()
     binaryWordAddrCache.Clear()
@@ -2771,6 +2871,59 @@ let private propertyKeyBits = function
 
 let private movsxdRegMem (dst: Reg) (src: Reg) =
     [| rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src); 0x63uy; modrm 0b00 (Reg.low3 dst) (Reg.low3 src) |]
+
+/// The caller has published every live JS value. A managed callback preserves
+/// the JIT's RBP/R13/R14; synchronize its allocator frontier both ways.
+let private emitTierCompileCall (buf: CodeBuffer) site =
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.movImm64 Reg.RDI (uint64 site))
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot tierCompileImportKey (tierCompileCallbackPtr ()))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+
+/// Entered through the original closure's function table slot. Count calls
+/// before the prologue, so a transfer keeps exactly the original JS call frame.
+let private compileTierEntryStub jit site baselineAddr =
+    let buf = CodeBuffer()
+    buf.Emit(X64.movImm64 Reg.R11 (uint64 (tierCellAddress site)))
+    buf.Emit(movRegMem Reg.RAX Reg.R11)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.jeRel32 0)   // disabled (e.g. restored snapshot), or already tried
+    let disabled = buf.Position - 4
+    buf.Emit(X64.subImm32 Reg.RAX 1)
+    buf.Emit(movMemReg Reg.R11 Reg.RAX)
+    buf.Emit(X64.jneRel32 0)
+    let cold = buf.Position - 4
+    // Publish this, the actual callee, and every caller-pushed argument in
+    // place, exactly like the B4 allocating prologue. No forwarding guesses.
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 -2L))
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 gcRootSpillBaseDisp)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RSP)
+    emitTierCompileCall buf site
+    buf.Emit(X64.pop Reg.RCX)
+    buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RCX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.jeRel32 0)
+    let unsupported = buf.Position - 4
+    buf.Emit(jmpReg Reg.RAX)
+    for patch in [disabled; cold; unsupported] do patchRel32 buf patch buf.Position
+    buf.EmitMovAddrSlot(Reg.RAX, baselineAddr)
+    buf.Emit(jmpReg Reg.RAX)
+    writePerfMappedBuffer jit (sprintf "b4_tier_entry_%d" site) buf
 
 let private compileActivationStub (jit: JitCompiler) (ftIdx: int) (actualAddr: int64) =
     let buf = CodeBuffer()
@@ -8988,6 +9141,91 @@ let private loopNeedsCapturedLexicalClone emitter init =
     | Some stmt -> capturedLexicalDeclNames emitter stmt |> Seq.isEmpty |> not
     | None -> false
 
+/// At this point the iteration's step (for) or test (do/while) has already
+/// executed. There is no operand stack to translate. The canonical side entry
+/// receives the current bindings as JS arguments and owns the *rest of the
+/// function*, including the statements after the loop. Nothing returns to its
+/// baseline loop header on the promoted path.
+let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
+    match emitter.Tiering, emitter.Layout.Function, emitter.FunctionIndex with
+    | Some options, Some fn, Some ftIdx when options.BackedgeThreshold > 0 ->
+        let reason =
+            if fn.Kind <> Ordinary || fn.RestParameter.IsSome then Some "suspendable or rest-parameter frame"
+            elif emitter.ActiveExceptionHandlers <> 0 || not emitter.FinallyStack.IsEmpty then Some "live handler"
+            elif emitter.Layout.NeedsEnv ||
+                 (emitter.Layout.Bindings.Values |> Seq.exists (function ParentEnv _ -> true | _ -> false)) then
+                Some "captured or parent environment"
+            elif not (fn.Body |> List.exists (function SLoop(id, _, _, _, _, _) -> id = siteId | _ -> false)) then
+                Some "not a direct function-body loop"
+            else None
+        match reason with
+        | Some why ->
+            if options.Trace then
+                eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
+        | None ->
+            let names = emitter.SnapshotLocals
+            let site =
+                registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) options.Trace
+                    (options.CompileLoop fn loop names) ignore
+            let buf = emitter.Buffer
+            emitFlushStackCache emitter
+            emitValueStackAtBaseCheck buf
+            // Both caller-pushed values are live at the transfer, including
+            // across any collecting call made earlier in the baseline body.
+            markThisRooted emitter
+            markLocalRootDisp emitter 32
+            buf.Emit(X64.movImm64 Reg.R11 (uint64 (tierCellAddress site)))
+            buf.Emit(movRegMemDisp8 Reg.RAX Reg.R11 8y)
+            buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+            buf.Emit(X64.jneRel32 0)
+            let alreadyCompiled = buf.Position - 4
+            buf.Emit(movRegMem Reg.RCX Reg.R11)
+            buf.Emit(X64.cmpImm32 Reg.RCX 0)
+            buf.Emit(X64.jleRel32 0)
+            let disabled = buf.Position - 4
+            buf.Emit(X64.subImm32 Reg.RCX 1)
+            buf.Emit(movMemReg Reg.R11 Reg.RCX)
+            buf.Emit(X64.jneRel32 0)
+            let cold = buf.Position - 4
+
+            // Compilation may allocate. Re-read the receiver, callee and
+            // every binding from the rewritten frame, not from old registers.
+            emitPushValueStackRootFrame buf 0
+            emitTierCompileCall buf site
+            emitPopValueStackRootFrame buf
+            buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+            buf.Emit(X64.jeRel32 0)
+            let declined = buf.Position - 4
+            patchRel32 buf alreadyCompiled buf.Position
+
+            // JS-call entry: receiver, count (including the closure), closure,
+            // then the canonical locals. No JS heap allocation or safepoint
+            // occurs while building this area. Past the call, the baseline
+            // activation needs only its native return metadata; the optimized
+            // frame owns and traces the live JS values.
+            let pushed = names.Length + 3
+            let aligned = (pushed + 1) &&& ~~~1
+            if aligned <> pushed then buf.Emit(X64.subImm32 Reg.RSP 8)
+            for name in List.rev names do
+                buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RBP (localRootDisp emitter name))
+                buf.Emit(X64.movsxd Reg.RCX)
+                buf.Emit(X64.push Reg.RCX)
+            buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RBP 32)
+            buf.Emit(X64.push Reg.RCX)
+            buf.Emit(X64.movImm64 Reg.RCX (uint64 (names.Length + 1)))
+            buf.Emit(X64.push Reg.RCX)
+            buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RBP thisFrameDisp)
+            buf.Emit(X64.push Reg.RCX)
+            buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+            buf.Emit(X64.movRegReg Reg.R13 Reg.R14)
+            buf.Emit(X64.subImm32 Reg.R13 contextSize)
+            buf.Emit(X64.callReg Reg.RAX)
+            buf.Emit(X64.addImm32 Reg.RSP (aligned * 8))
+            buf.Emit(X64.truncate32 Reg.RAX)
+            emitReturnRaxWithEpilogue emitter
+            for patch in [disabled; cold; declined] do patchRel32 buf patch buf.Position
+    | _ -> ()
+
 // ---------------------------------------------------------------------------
 // Suspension (docs/SUSPENSION-DESIGN.md, stage S2)
 // ---------------------------------------------------------------------------
@@ -9413,6 +9651,15 @@ and private compileFunctionBodyIntoSlot
     match suspend, resumeEntryPos with
     | Some state, Some pos -> Js.Runtime.FuncTable.patch state.ResumeFuncIdx (addr + int64 pos)
     | _ -> ()
+    let addr =
+        match layout.Tiering with
+        | Some tier when tier.CallThreshold > 0 && suspend.IsNone ->
+            let site =
+                registerTierSite tier.CallThreshold fn.FuncId funcIdx None tier.Trace
+                    (tier.CompileFunction fn)
+                    (Js.Runtime.FuncTable.patch funcIdx)
+            compileTierEntryStub jit site addr
+        | _ -> addr
     if activationLazy && baselineV4ActivationStubsEnabled() then
         let stubAddr = compileActivationStub jit funcIdx addr
         Js.Runtime.FuncTable.patch funcIdx stubAddr
@@ -10308,7 +10555,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         | None -> ()
         emitFlushStackCache emitter
         patchRel32FromAfterOperand emitter endPatch emitter.Buffer.Position
-    | SLoop(ForIn, init, Some source, None, body) ->
+    | SLoop(_, ForIn, init, Some source, None, body) ->
         match forLoopTargetName init with
         | None ->
             emitUnsupported jit emitter
@@ -10353,14 +10600,14 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             emitter.LoopStack <- List.tail emitter.LoopStack
             emitter.BreakStack <- List.tail emitter.BreakStack
             restoreLabel ()
-    | SLoop(ForOf, init, Some source, None, body) ->
+    | SLoop(_, ForOf, init, Some source, None, body) ->
         match forLoopTargetName init with
         | None ->
             emitUnsupported jit emitter
             emitDropInline emitter
         | Some targetName ->
             emitForOf jit emitter init targetName source body
-    | SLoop(kind, init, cond, step, body) ->
+    | SLoop(siteId, kind, init, cond, step, body) ->
         let loopCtrl: LoopControl = { BreakTarget = makeJumpTarget emitter; ContinueTarget = makeJumpTarget emitter }
         let restoreLabel = bindPendingLabel emitter loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
         init |> Option.iter (emitStmt jit emitter)
@@ -10384,11 +10631,13 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         | DoWhile, Some condExpr ->
             emitExpr jit emitter condExpr
             let donePatch = emitJumpIfFalseInline emitter
+            emitBackedgeProbe emitter siteId stmt
             let backPatch = emitJumpInline emitter
             patchRel32FromAfterOperand emitter backPatch loopPos
             patchRel32Operands emitter donePatch emitter.Buffer.Position
         | _ ->
             step |> Option.iter (fun expr -> emitExpr jit emitter expr; emitDropInline emitter)
+            emitBackedgeProbe emitter siteId stmt
             let backPatch = emitJumpInline emitter
             patchRel32FromAfterOperand emitter backPatch loopPos
             exitPatch |> Option.iter (fun patches -> patchRel32Operands emitter patches emitter.Buffer.Position)
@@ -10597,7 +10846,7 @@ let compileProgramWithOptions
             None
     let lazyStubBatch = ResizeArray<string * int>()
     let globalLexicalDecls = program.ScriptLexicalDecls
-    let layout, analyzeTicks = measureTicks profileEnabled (fun () -> analyzeProgram program)
+    let layout, analyzeTicks = measureTicks profileEnabled (fun () -> analyzeProgram options.Tiering program)
     let valueStackSlots, stackSlotsTicks =
         measureTicks profileEnabled (fun () -> stmtListValueStackSlots program.Body)
     let emitter = {

@@ -981,9 +981,9 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
     | AST.SIf(cond, thn, els) ->
         JIR.SIf(lowerExpr scope cond, lowerStmtMany scope thn, els |> Option.map (lowerStmtMany scope))
     | AST.SWhile(cond, body) ->
-        JIR.SLoop(JIR.IterationKind.While, None, Some(lowerExpr scope cond), None, lowerStmtMany scope body)
+        JIR.SLoop(freshSiteId(), JIR.IterationKind.While, None, Some(lowerExpr scope cond), None, lowerStmtMany scope body)
     | AST.SDoWhile(body, cond) ->
-        JIR.SLoop(JIR.IterationKind.DoWhile, None, Some(lowerExpr scope cond), None, lowerStmtMany scope body)
+        JIR.SLoop(freshSiteId(), JIR.IterationKind.DoWhile, None, Some(lowerExpr scope cond), None, lowerStmtMany scope body)
     | AST.SFor(init, cond, step, body) ->
         let loopLexical =
             match init with
@@ -992,21 +992,21 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
             | Some(AST.SSeq stmts) -> lexicalNamesInStmtList stmts
             | _ -> []
         let loopScope = withLexicalBindings loopLexical scope
-        JIR.SLoop(JIR.IterationKind.For, init |> Option.map (lowerStmt loopScope), cond |> Option.map (lowerExpr loopScope), step |> Option.map (lowerExpr loopScope), lowerStmtMany loopScope body)
+        JIR.SLoop(freshSiteId(), JIR.IterationKind.For, init |> Option.map (lowerStmt loopScope), cond |> Option.map (lowerExpr loopScope), step |> Option.map (lowerExpr loopScope), lowerStmtMany loopScope body)
     | AST.SForIn(decl, obj, body) ->
         let loopScope =
             match decl with
             | AST.ForLet name
             | AST.ForConst name -> withLexicalBindings [name] scope
             | _ -> scope
-        JIR.SLoop(JIR.IterationKind.ForIn, Some(lowerForDecl loopScope decl), Some(lowerExpr scope obj), None, lowerStmtMany loopScope body)
+        JIR.SLoop(freshSiteId(), JIR.IterationKind.ForIn, Some(lowerForDecl loopScope decl), Some(lowerExpr scope obj), None, lowerStmtMany loopScope body)
     | AST.SForOf(decl, obj, body) ->
         let loopScope =
             match decl with
             | AST.ForLet name
             | AST.ForConst name -> withLexicalBindings [name] scope
             | _ -> scope
-        JIR.SLoop(JIR.IterationKind.ForOf, Some(lowerForDecl loopScope decl), Some(lowerExpr scope obj), None, lowerStmtMany loopScope body)
+        JIR.SLoop(freshSiteId(), JIR.IterationKind.ForOf, Some(lowerForDecl loopScope decl), Some(lowerExpr scope obj), None, lowerStmtMany loopScope body)
     | AST.SFunction(name, parameters, body) ->
         JIR.SFunctionDecl(name, lowerFuncDef scope JIR.FuncKind.Ordinary false (Some name) None parameters body)
     | AST.SAsyncFunction(name, parameters, body) ->

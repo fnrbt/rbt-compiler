@@ -504,6 +504,7 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
     | Some image ->
         // These caches can contain compiled code with heap constants from the
         // previous mutable world. Builtin/JIT registrations remain shared.
+        Js.Compile.BaselineV4.invalidatePageTiers()
         pageSnippetCache.Clear()
         Js.Compile.BaselineV4.invalidateAllICSlots()
         Js.Runtime.ObjectDef.clearPerWorldCaches()
@@ -1482,6 +1483,7 @@ let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64
         eprintfn "[runPageScript] exec-start len=%d elapsed=%dms" code.Length ms
     let label = sprintf "page-script len=%d" code.Length
     let result = Js.Compile.Compile.runWithHeapNamed label func
+    Js.Compile.BaselineV4.reportEnteredPageTiers()
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
@@ -1556,6 +1558,7 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
         eprintfn "[runPageScript/effects] exec-start len=%d elapsed=%dms" code.Length ms
     let label = sprintf "page-script/effects len=%d" code.Length
     Js.Compile.Compile.runWithHeapNamed label func |> ignore
+    Js.Compile.BaselineV4.reportEnteredPageTiers()
     raisePendingJsException label
     let execDone = System.Diagnostics.Stopwatch.GetTimestamp()
     let allocAfterExec = System.GC.GetTotalAllocatedBytes(false)
@@ -5231,6 +5234,7 @@ let private mainInner (args: string[]) =
                     let display =
                         if isModule then runModuleToString (System.IO.Path.GetFullPath(filePath))
                         else runToString code
+                    Js.Compile.BaselineV4.reportEnteredPageTiers()
                     match Js.Runtime.Context.flushConsoleOutput() with
                     | Some output -> printf "%s" output
                     | None -> ()

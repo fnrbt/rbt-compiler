@@ -2,6 +2,19 @@
 
 508 tests across 30 levels, all passing.
 
+## Page JS tiers
+
+Page scripts start on BaselineV4. An `await` in the source never selects CPS at startup: an async function executes its synchronous prefix on baseline and suspends/resumes on baseline activations. This is independent of hot-code promotion.
+
+Two opt-in controls promote eligible ordinary functions from canonical JsIR through the HL/CPS compiler:
+
+- `JS_HOT_CALL=N`: after `N` prior entries, compile and publish an optimized callable entry. Even `N=1` leaves the first invocation on baseline.
+- `JS_HOT_BACKEDGE=N`: after `N` taken backedges at a supported loop site, enter an optimized continuation with the current receiver and locals. It does not restart the function or rerun the loop initializer.
+
+`N` must be a positive integer. Both are disabled by default. `JS_TIER_TRACE=1` distinguishes publication (`[tier-up]`), execution witnessed in optimized code (`[tier-enter]` in the page/CLI test paths), and ineligible sites (`[tier-skip]`). Functions with unsupported bindings or control state remain on baseline. In particular, this does not promote async/generator frames, captured environments, or loops inside active exception handlers.
+
+`scripts/check_b4_tiering.py <Js.dll>` checks each trigger independently, including a single invocation with observable writes across a backedge. `node tools/js-tier-fetch-gate.mjs <App.dll>` checks that real requests start before their async responses settle while a synchronous function in the same page enters CPS. Run both under `tools/heavy.sh`.
+
 ## Implemented
 
 ### Literals & Types

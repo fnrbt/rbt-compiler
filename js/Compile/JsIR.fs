@@ -140,7 +140,9 @@ and Stmt =
     | SLabel of string * Stmt list
     | STry of Stmt list * CatchClause option * Stmt list option
     | SSwitch of Expr * SwitchCase list
-    | SLoop of IterationKind * init: Stmt option * cond: Expr option * step: Expr option * body: Stmt list
+    /// The backedge enters this canonical loop. Like a suspend site, its identity
+    /// survives rewriting: tiers never match loops by source name or visit order.
+    | SLoop of siteId: int * IterationKind * init: Stmt option * cond: Expr option * step: Expr option * body: Stmt list
     | SWith of Expr * Stmt list
     | SExportDefault of Expr
     | SExportNamed of string list
@@ -263,7 +265,7 @@ module Analysis =
             + (finallyBody |> Option.map stmtListNodeCount |> Option.defaultValue 0)
         | SSwitch(expr, cases) ->
             1 + exprNodeCount expr + (cases |> List.sumBy (fun c -> (c.Test |> Option.map exprNodeCount |> Option.defaultValue 0) + stmtListNodeCount c.Body))
-        | SLoop(_, init, cond, step, body) ->
+        | SLoop(_, _, init, cond, step, body) ->
             1
             + (init |> Option.map stmtNodeCount |> Option.defaultValue 0)
             + (cond |> Option.map exprNodeCount |> Option.defaultValue 0)
@@ -372,7 +374,7 @@ module Traversal =
                 |> List.iter (fun case ->
                     case.Test |> Option.iter walkExpr
                     case.Body |> List.iter walkStmt)
-            | SLoop(_, init, cond, step, body) ->
+            | SLoop(_, _, init, cond, step, body) ->
                 init |> Option.iter walkStmt
                 cond |> Option.iter walkExpr
                 step |> Option.iter walkExpr
@@ -431,7 +433,7 @@ module Pretty =
             | SLabel(name, _) -> sprintf "Label(%s)" name
             | STry _ -> "Try"
             | SSwitch(_, cases) -> sprintf "Switch(%d)" cases.Length
-            | SLoop(kind, _, _, _, _) -> sprintf "Loop(%A)" kind
+            | SLoop(_, kind, _, _, _, _) -> sprintf "Loop(%A)" kind
             | SWith _ -> "With"
             | SExportDefault _ -> "ExportDefault"
             | SExportNamed names -> sprintf "ExportNamed(%d)" names.Length

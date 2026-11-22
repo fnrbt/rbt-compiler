@@ -108,6 +108,19 @@ let private metaPtr: nativeint =
 let metaBaseAddress : int64 = metaPreferredBase
 let private metaCapacity = int (metaReservationSize / 16L)
 
+/// A private, non-callable metadata slot for a tier probe. Its FuncTable entry
+/// stays null; no JS function object is ever given this index. Like `fn_meta`
+/// these cells have stable addresses, are cleared on reset, and start zero
+/// (disabled) in another process. No JS heap address is stored here.
+let tierSiteAddress (site: int) = metaBaseAddress + int64 site * 16L
+
+let allocTierSite (remaining: int64) =
+    let site = allocSlot ()
+    let cell = nativeint (tierSiteAddress site)
+    Marshal.WriteInt64(cell, remaining)
+    Marshal.WriteInt64(cell + 8n, 0L)
+    site
+
 let private clearMeta (idx: int) =
     if idx >= 0 && idx < metaCapacity then
         let p = metaPtr + nativeint (int64 idx * 16L)
