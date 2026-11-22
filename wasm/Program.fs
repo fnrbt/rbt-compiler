@@ -334,6 +334,22 @@ let testExecution() =
         match WasmEngine.Validation.validate bytes with
         | Error _ -> printfn "PASS %s rejected" name
         | Ok _ -> failwithf "%s: expected validation failure" name
+    let checkBinary = WasmEngine.Validation.isValidBinary
+    let validationFixture ops = binary [([], [])] [0] false "f" 0 [ops]
+    let largePrefix = List.replicate 70000 0x01uy
+    let largeValid = validationFixture largePrefix
+    assertEqual "decoder-sized body checked" true (checkBinary largeValid)
+    rejected "decoder-sized body not admitted to native compiler" largeValid
+    assertEqual "large unreachable tail still checks types" false
+        (checkBinary (validationFixture (largePrefix @ [0x00uy; 0x42uy; 0uy; 0x45uy; 0x1auy])))
+    assertEqual "large unreachable tail still checks opcodes" false
+        (checkBinary (validationFixture (largePrefix @ [0x00uy; 0xffuy])))
+    let nested n = List.concat (List.replicate n [0x02uy; 0x40uy]) @ List.replicate n 0x0buy
+    assertEqual "bounded iterative control validation" true (checkBinary (validationFixture (nested 200)))
+    assertEqual "excessive control nesting rejected" false (checkBinary (validationFixture (nested 4096)))
+    let bigMemory = Convert.FromHexString("0061736d01000000050701018002808002")
+    assertEqual "large memory declaration checked without allocation" true (checkBinary bigMemory)
+    rejected "large memory not admitted to native compiler" bigMemory
     let rejectsArgument name action =
         let rejected =
             try

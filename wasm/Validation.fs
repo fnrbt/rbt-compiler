@@ -76,6 +76,21 @@ let private MaxTableEntries = 1024
 [<Literal>]
 let private MaxElementSegments = 512
 
+/// Binary validation has a separate budget from native code generation. It
+/// never allocates linear memory or publishes a module to the compiler.
+[<Literal>]
+let MaxValidationBytes = 2097152
+
+type private DecodeMode =
+    | Native
+    | CheckOnly
+    member m.Bytes = if m = Native then MaxBytes else MaxValidationBytes
+    member m.Functions = if m = Native then MaxFunctions else 4096
+    member m.Locals = if m = Native then MaxLocals else 1024
+    member m.BodyWork = if m = Native then MaxBodyInstructions else 262144
+    member m.TotalWork = if m = Native then MaxInstructions else 2 * MaxValidationBytes
+    member m.MemoryPages = if m = Native then MaxMemoryPages else 65536
+
 /// Explicit maxima have already been checked against the sandbox ceiling.
 let internal memoryMaxPages (m: ValidatedModule) =
     match m.Ast.Memories with
@@ -153,10 +168,10 @@ type private Reader(data: byte[], first: int, last: int) =
         match maximum with
         | Some n when n < minimum -> reject ("Invalid Wasm " + kind + " limits")
         | _ -> { Min = minimum; Max = maximum }
-    member this.ByteVector() =
-        let length = this.Count(MaxBytes)
+    member this.ByteVector(retain) =
+        let length = this.Count(this.Remaining)
         if length > this.Remaining then reject "Truncated Wasm byte vector"
-        let bytes = ReadOnlySpan<byte>(data, pos, length).ToArray()
+        let bytes = if retain then ReadOnlySpan<byte>(data, pos, length).ToArray() else Array.empty
         pos <- pos + length
         bytes
     member this.Name() =
@@ -204,13 +219,13 @@ type private ControlFrame = {
     mutable ElseSeen: bool
 }
 
-let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) hasMemory memoryExported hasTable (index: int) (r: Reader) =
+let private decodeBody (mode: DecodeMode) (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) hasMemory memoryExported hasTable (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
-    let locals = vec r MaxLocals (fun () ->
-        let count = r.Count(MaxLocals)
+    let locals = vec r mode.Locals (fun () ->
+        let count = r.Count(mode.Locals)
         { Count = count; Type = valueType (r.Byte()) })
     let localCount = Array.sumBy (fun l -> l.Count) locals
-    if localCount + signature.Params.Length > MaxLocals then reject "Too many Wasm locals"
+    if localCount + signature.Params.Length > mode.Locals then reject "Too many Wasm locals"
     let localTypes = Array.zeroCreate (localCount + signature.Params.Length)
     let mutable nextLocal = 0
     for t in signature.Params do
@@ -233,7 +248,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     // its delimiters or immediate bytes. The separate decoder limits count those.
     let emit instr =
         nodes <- nodes + 1
-        body.Add instr
+        if mode = Native then body.Add instr
     let floor () = if frames.Count = 0 then 0 else frames.[frames.Count - 1].Floor
     // Unreachable code supplies an arbitrary operand only at the current floor.
     // Values explicitly pushed above it still have to match their consumers.
@@ -303,7 +318,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         emit (instr arg)
     while not ended do
         instructions <- instructions + 1
-        if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
+        if instructions > mode.BodyWork then reject "Too many Wasm instructions in one function"
         let op = r.Byte()
         let immediateStart = r.Position
         match op with
@@ -337,6 +352,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             polymorphic <- false
             body <- ResizeArray<Instr>()
         | 0x02uy | 0x03uy | 0x04uy ->
+            if frames.Count >= 256 then reject "Wasm control nesting exceeds limit"
             let blockType = r.Byte()
             let result =
                 match blockType with
@@ -363,7 +379,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             pushResult result
             emit (BrIf(int depth))
         | 0x0euy ->
-            let count = r.Count(MaxBodyInstructions)
+            let count = r.Count(min mode.BodyWork r.Remaining)
             let targets = Array.init count (fun _ -> r.U32())
             let defaultTarget = r.U32()
             let fallback = labelResult defaultTarget
@@ -371,7 +387,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
                 if labelResult depth <> fallback then reject "Wasm branch table target type mismatch"
             pop I32
             branch fallback
-            emit (BrTable(List.ofArray (Array.map int targets), int defaultTarget))
+            if mode = Native then emit (BrTable(List.ofArray (Array.map int targets), int defaultTarget))
             instructions <- instructions + count
         | 0x0fuy ->
             branch functionResult
@@ -429,7 +445,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             if op = 0x3fuy then
                 push I32; emit MemorySize
             else
-                if memoryExported then reject "memory.grow is not supported on exported Wasm memory"
+                if mode = Native && memoryExported then reject "memory.grow is not supported on exported Wasm memory"
                 usesMemoryGrow <- true
                 unary I32 I32 MemoryGrow
         | 0x10uy ->
@@ -546,7 +562,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         | 0xc4uy -> unary I64 I64 I64Extend32S
         | _ -> reject (sprintf "Unsupported Wasm opcode 0x%02x" op)
         instructions <- instructions + r.Position - immediateStart
-        if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
+        if instructions > mode.BodyWork then reject "Too many Wasm instructions in one function"
     r.Finish()
     let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }
     struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow)
@@ -560,9 +576,9 @@ let private boundarySignature (signature: FuncType) =
         reject "Only i32 Wasm parameters and results may be exposed to the host"
     struct (signature.Params.Length, not signature.Results.IsEmpty)
 
-let private decode (data: byte[]) =
+let private decode (mode: DecodeMode) (data: byte[]) =
     if isNull data then reject "Null Wasm input"
-    if data.Length > MaxBytes then reject "Wasm module exceeds 64 KiB"
+    if data.Length > mode.Bytes then reject "Wasm module exceeds byte limit"
     let r = Reader(data, 0, data.Length)
     for b in [| 0uy; 97uy; 115uy; 109uy; 1uy; 0uy; 0uy; 0uy |] do
         if r.Byte() <> b then reject "Invalid Wasm magic or version"
@@ -583,7 +599,7 @@ let private decode (data: byte[]) =
     let mutable lastSection = 0
     while r.Remaining > 0 do
         let section = int (r.Byte())
-        let length = r.Count(MaxBytes)
+        let length = r.Count(mode.Bytes)
         let s = r.Slice(length)
         if section <> 0 then
             if section > 11 || section <= lastSection then reject "Unsupported, duplicate, or unordered Wasm section"
@@ -599,7 +615,7 @@ let private decode (data: byte[]) =
                 let rs = vec s 1 (fun () -> valueType (s.Byte()))
                 { Params = List.ofArray ps; Results = List.ofArray rs })
         | 2 ->
-            let count = s.Count(MaxFunctions)
+            let count = s.Count(mode.Functions)
             functionTypes <- Array.zeroCreate count
             imports <- Array.init count (fun index ->
                 let moduleName = s.Name()
@@ -607,15 +623,16 @@ let private decode (data: byte[]) =
                 if s.Byte() <> 0uy then reject "Only Wasm function imports are supported"
                 let ti = typeIndex types s
                 let signature = types.[ti]
-                checkHostArity signature
-                if List.exists ((<>) I32) signature.Params then reject "Only i32 Wasm import parameters are supported"
-                match signature.Results with
-                | [] | [I32] | [F64] -> ()
-                | _ -> reject "Only i32 and f64 Wasm import results are supported"
+                if mode = Native then
+                    checkHostArity signature
+                    if List.exists ((<>) I32) signature.Params then reject "Only i32 Wasm import parameters are supported"
+                    match signature.Results with
+                    | [] | [I32] | [F64] -> ()
+                    | _ -> reject "Only i32 and f64 Wasm import results are supported"
                 functionTypes.[index] <- ti
                 { Module = moduleName; Name = name; Desc = ImportFunc ti })
         | 3 ->
-            functions <- vec s (MaxFunctions - imports.Length) (fun () -> typeIndex types s)
+            functions <- vec s (mode.Functions - imports.Length) (fun () -> typeIndex types s)
             functionTypes <- if imports.Length = 0 then functions else Array.append functionTypes functions
         | 4 ->
             tables <- vec s 1 (fun () ->
@@ -624,7 +641,7 @@ let private decode (data: byte[]) =
                 table <- Some (Array.create limits.Min -1)
                 { ElemType = 0x70uy; Limits = limits })
         | 5 ->
-            memories <- vec s 1 (fun () -> s.Limits("memory", MaxMemoryPages))
+            memories <- vec s 1 (fun () -> s.Limits("memory", mode.MemoryPages))
         | 6 ->
             globals <- vec s MaxGlobals (fun () ->
                 if s.Byte() <> 0x7fuy then reject "Only i32 globals are supported"
@@ -668,17 +685,22 @@ let private decode (data: byte[]) =
                 | Some slots when uint32 offset > uint32 slots.Length || count > slots.Length - int offset ->
                     table <- None
                 | _ -> ()
-                let indices = List.init count (fun i ->
+                let readIndex i =
                     let index = s.U32()
                     if index >= uint32 functionTypes.Length then reject "Invalid Wasm element function index"
                     match table with
                     | Some slots -> slots.[int offset + i] <- int index
                     | None -> ()
-                    int index)
+                    int index
+                let indices =
+                    if mode = Native then List.init count readIndex
+                    else
+                        for i = 0 to count - 1 do readIndex i |> ignore
+                        []
                 { TableIdx = 0; Offset = [I32Const offset]; FuncIdxs = indices })
         | 10 ->
-            code <- vec s MaxFunctions (fun () ->
-                let length = s.Count(MaxBytes)
+            code <- vec s mode.Functions (fun () ->
+                let length = s.Count(mode.Bytes)
                 s.Slice(length))
         | 11 ->
             segments <- List.init (s.Count(MaxDataSegments)) (fun _ ->
@@ -688,14 +710,14 @@ let private decode (data: byte[]) =
                 | 2u -> if s.U32() <> 0u then reject "Invalid Wasm data memory index"
                 | _ -> reject "Only active Wasm data segments are supported"
                 let offset = s.I32ConstExpr()
-                { MemIdx = 0; Offset = offset; Init = s.ByteVector() })
+                { MemIdx = 0; Offset = offset; Init = s.ByteVector((mode = Native)) })
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
     let callable = Array.create functionTypes.Length (struct (-1, false))
     let expose index =
         let struct (arity, _) = callable.[index]
-        if arity < 0 then
+        if mode = Native && arity < 0 then
             callable.[index] <- boundarySignature types.[functionTypes.[index]]
     let mutable tableExported = false
     for e in exports do
@@ -716,10 +738,10 @@ let private decode (data: byte[]) =
     let bodies = List.init code.Length (fun i ->
         let index = imports.Length + i
         let struct (body, size, charge, grows) =
-            decodeBody types functionTypes globals (memories.Length <> 0) memoryExported (tables.Length <> 0) index code.[i]
+            decodeBody mode types functionTypes globals (memories.Length <> 0) memoryExported (tables.Length <> 0) index code.[i]
         usesMemoryGrow <- usesMemoryGrow || grows
         total <- total + size
-        if total > MaxInstructions then reject "Too many total Wasm instructions"
+        if total > mode.TotalWork then reject "Too many total Wasm instructions"
         charges.[index] <- charge
         body)
     let ast = { emptyModule with
@@ -737,5 +759,11 @@ let private decode (data: byte[]) =
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =
-    try Ok (decode data)
+    try Ok (decode Native data)
     with InvalidWasm message -> Error message
+
+/// Validate the supported binary language without applying native host-call
+/// or compilation limits. All instructions, including dead code, are checked.
+let isValidBinary (data: byte[]) =
+    try decode CheckOnly data |> ignore; true
+    with InvalidWasm _ -> false
