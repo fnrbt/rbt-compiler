@@ -73,16 +73,35 @@ let freeRuntime (rt: WasmRuntime) =
 // Compilation Pipeline
 // ============================================================================
 
+// Inline the constant false specialization so ordinary compilation does not
+// allocate stage closures, read the clock, or branch between stages.
+let inline private stage profile name ([<InlineIfLambda>] run: unit -> 'a) =
+    if profile then
+        let start = System.Diagnostics.Stopwatch.GetTimestamp()
+        let result = run ()
+        let elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start)
+        eprintfn "[wasm-compile] stage=%s ms=%.3f" name elapsed.TotalMilliseconds
+        result
+    else run ()
+
 /// Compile HighLang Module to machine-code bytes.
-let private compileProgramBytes builtins (backend: IBackend) (prog: HL.Module) : byte[] =
-    let cpsModule = Pipeline.compile prog
-    let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule false false
-    LowCodeGen.compileProgramToBytes backend builtins lowModule false
+let inline private compileProgramBytes profile builtins (backend: IBackend) (prog: HL.Module) : byte[] =
+    let cpsModule = stage profile "Pipeline.compile" (fun () -> Pipeline.compile prog)
+    let linearModule = stage profile "Linearity.linearizeProgram" (fun () -> Linearity.linearizeProgram cpsModule)
+    let lowModule = stage profile "LowerToLowIR.lowerProgram" (fun () -> LowerToLowIR.lowerProgram linearModule false false)
+    stage profile "LowCodeGen.compileProgramToBytes" (fun () -> LowCodeGen.compileProgramToBytes backend builtins lowModule false)
+
+let private profileCheckedCompilation = System.Environment.GetEnvironmentVariable("WASM_COMPILE_PROFILE") = "1"
+
+let inline private checkedBytes profile builtins validated =
+    let program = stage profile "translateModuleValidatedCallable" (fun () -> translateModuleValidatedCallable validated)
+    let bytes = compileProgramBytes profile builtins (X64Backend() :> IBackend) program
+    if profile then eprintfn "[wasm-compile] emitted_bytes=%d" bytes.Length
+    bytes
 
 /// Compile HighLang Module to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    jit.WriteCode(compileProgramBytes BuiltinRegistry.empty backend prog)
+    jit.WriteCode(compileProgramBytes false BuiltinRegistry.empty backend prog)
 
 /// Compile WASM bytes with test arguments, using a specific memory pointer baked into the IR
 let compileWasmWithArgs (jit: JitCompiler) (wasmBytes: byte[]) (testArgs: int64 list) (memPtr: int64) : CompiledFunc =
@@ -493,9 +512,10 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
                 | [Wasm.I32Const offset] -> uint64 (uint32 offset), segment.Init
                 | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
             |> List.toArray
-        let program = translateModuleValidatedCallable validated
         let builtins = if imports.Length = 0 then BuiltinRegistry.empty else snd importBuiltin.Value
-        let bytes = compileProgramBytes builtins (X64Backend() :> IBackend) program
+        let bytes =
+            if profileCheckedCompilation then checkedBytes true builtins validated
+            else checkedBytes false builtins validated
         let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
         try
             let entry = Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
