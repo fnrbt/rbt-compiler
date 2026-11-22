@@ -1016,18 +1016,50 @@ let private popCatchFramesDownTo (ctx: ConvertCtx) (targetTryDepth: int) =
     for _ in 1 .. ctx.TryStack.Length - targetTryDepth do
         ctx.Builder.Emit(SPopCatch)
 
+type private ConvertStep =
+    | VisitTerm of C.Term
+    | FinishArm of Ident * BlockId * BlockId
+
 let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
+    match t with
+    | C.TSeq _ | C.TSeqTerm _ | C.TIfRawBool _ | C.TIfTaggedBool _ ->
+        let bb = ctx.Builder
+        let work = System.Collections.Generic.Stack<ConvertStep>()
+        let mutable result = AUndefined
+        work.Push(VisitTerm t)
+        while work.Count > 0 do
+            match work.Pop() with
+            | VisitTerm(C.TSeq(stmts, tail)) ->
+                for stmt in stmts do emitStmt ctx stmt
+                work.Push(VisitTerm tail)
+            | VisitTerm(C.TSeqTerm(first, next)) ->
+                work.Push(VisitTerm next)
+                work.Push(VisitTerm first)
+            | VisitTerm((C.TIfTaggedBool(cond, yes, no) | C.TIfRawBool(cond, yes, no)) as branch) ->
+                let value = exprToAtom ctx cond
+                let join = bb.NewBlock()
+                let yesId = bb.NewBlock()
+                let noId = bb.NewBlock()
+                let dest = bb.FreshVar("if_r")
+                let test = match branch with C.TIfRawBool _ -> TIfRawBool | _ -> TIfTaggedBool
+                bb.FinishAndStartBlock(test(value, yesId, noId), yesId)
+                work.Push(FinishArm(dest, join, join))
+                work.Push(VisitTerm no)
+                work.Push(FinishArm(dest, join, noId))
+                work.Push(VisitTerm yes)
+            | FinishArm(dest, join, next) ->
+                bb.Emit(SSet(dest, result))
+                bb.FinishAndStartBlock(TGoto join, next)
+                result <- AVar dest
+            | VisitTerm term -> result <- convertOtherTerm ctx term
+        result
+    | _ -> convertOtherTerm ctx t
+
+and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     let bb = ctx.Builder
     match t with
-    | C.TSeq(stmts, term) ->
-        for s in stmts do
-            emitStmt ctx s
-        convertTerm ctx term
-
-    | C.TSeqTerm(t1, t2) ->
-        // Run t1 for its effects (discard result), then t2 for its result
-        convertTerm ctx t1 |> ignore
-        convertTerm ctx t2
+    | C.TSeq _ | C.TSeqTerm _ | C.TIfTaggedBool _ | C.TIfRawBool _ ->
+        invalidOp "Sequential and conditional terms are handled by the work stack"
 
     | C.THalt(C.ECall(C.EFuncAddr func, args))
     | C.THalt(C.ERuntimeCall(C.EFuncAddr func, args)) when ctx.LetRecReturn.IsSome && Map.containsKey func ctx.LetRecBindings ->
@@ -1042,44 +1074,6 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
 
     | C.THalt e ->
         exprToAtom ctx e
-
-    | C.TIfTaggedBool(cond, thn, els) ->
-        let cv = exprToAtom ctx cond
-        let joinBlock = bb.NewBlock()
-        let thenBlock = bb.NewBlock()
-        let elseBlock = bb.NewBlock()
-        let resultVar = bb.FreshVar("if_r")
-
-        bb.FinishAndStartBlock(TIfTaggedBool(cv, thenBlock, elseBlock), thenBlock)
-
-        let thenVal = convertTerm ctx thn
-        bb.Emit(SSet(resultVar, thenVal))
-        bb.FinishAndStartBlock(TGoto joinBlock, elseBlock)
-
-        let elseVal = convertTerm ctx els
-        bb.Emit(SSet(resultVar, elseVal))
-        bb.FinishAndStartBlock(TGoto joinBlock, joinBlock)
-
-        AVar resultVar
-
-    | C.TIfRawBool(cond, thn, els) ->
-        let cv = exprToAtom ctx cond
-        let joinBlock = bb.NewBlock()
-        let thenBlock = bb.NewBlock()
-        let elseBlock = bb.NewBlock()
-        let resultVar = bb.FreshVar("if_r")
-
-        bb.FinishAndStartBlock(TIfRawBool(cv, thenBlock, elseBlock), thenBlock)
-
-        let thenVal = convertTerm ctx thn
-        bb.Emit(SSet(resultVar, thenVal))
-        bb.FinishAndStartBlock(TGoto joinBlock, elseBlock)
-
-        let elseVal = convertTerm ctx els
-        bb.Emit(SSet(resultVar, elseVal))
-        bb.FinishAndStartBlock(TGoto joinBlock, joinBlock)
-
-        AVar resultVar
 
     | C.TBlock(body) ->
         let breakTarget = bb.NewBlock()

@@ -1313,8 +1313,28 @@ let private sibComputeFunFreeVars (ctx: RewriteCtx) (funs: C.FunDef list) : Map<
 let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     match t with
     | C.THalt e -> C.THalt(rewriteExpr ctx (sibExpr ctx e))
-    | C.TSeq(stmts, term) ->
-        let tail = rewriteTerm ctx term
+    | C.TSeq(stmts, (C.TSeq _ as tail)) ->
+        // Statements in the tail can discover a box needed by an earlier
+        // prefix, so unwind in the same order as the original recursive walk.
+        let prefixes = ResizeArray<_>()
+        prefixes.Add(struct (stmts, tail))
+        let mutable rest = tail
+        let mutable scanning = true
+        while scanning do
+            match rest with
+            | C.TSeq(stmts, tail) ->
+                prefixes.Add(struct (stmts, tail))
+                rest <- tail
+            | _ -> scanning <- false
+        let mutable result = rewriteTerm ctx rest
+        for i = prefixes.Count - 1 downto 0 do
+            let struct (stmts, originalTail) = prefixes.[i]
+            result <- rewritePrefixStmts ctx stmts originalTail result
+        result
+    | C.TSeq(stmts, tail) -> rewritePrefixStmts ctx stmts tail (rewriteTerm ctx tail)
+    | _ -> rewriteNonSeqTerm ctx t
+
+and private rewritePrefixStmts ctx stmts term tail =
         let pending =
             [ for kv in ctx.BoxAccum do
                 if not (Map.containsKey kv.Key ctx.BoxedVars) then yield kv.Key, kv.Value ]
@@ -1344,6 +1364,10 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                         C.SLet(box, C.EAllocBox(wrapBoxInit variable initial)))
                 let prefix = stmts |> List.map (fun s -> rewriteStmt updatedCtx (sibStmt updatedCtx s))
                 C.TSeq(allocations @ prefix, rewriteTerm updatedCtx term)
+
+and private rewriteNonSeqTerm ctx t =
+    match t with
+    | C.THalt _ | C.TSeq _ -> invalidOp "Expected non-sequential closure conversion term"
     | C.TSeqTerm _ ->
         // Iterative processing of TSeqTerm chains to avoid deep stack growth (200K+ nodes).
         // A later sibling can force boxing for an outer variable used by earlier siblings,
