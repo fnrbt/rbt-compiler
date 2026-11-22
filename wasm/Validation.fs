@@ -78,6 +78,16 @@ type private Reader(data: byte[], first: int, last: int) =
         let b = data.[pos]
         pos <- pos + 1
         b
+    member this.F32() =
+        if this.Remaining < 4 then reject "Truncated f32 constant"
+        let value = Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(ReadOnlySpan<byte>(data, pos, 4))
+        pos <- pos + 4
+        value
+    member this.F64() =
+        if this.Remaining < 8 then reject "Truncated f64 constant"
+        let value = Buffers.Binary.BinaryPrimitives.ReadDoubleLittleEndian(ReadOnlySpan<byte>(data, pos, 8))
+        pos <- pos + 8
+        value
     member this.U32() =
         let mutable value = 0u
         let mutable doneReading = false
@@ -162,10 +172,12 @@ let private typeIndex (types: FuncType[]) (r: Reader) =
     if index >= uint32 types.Length then reject "Invalid function type index"
     int index
 
-let private integerType = function
+let private valueType = function
     | 0x7fuy -> I32
     | 0x7euy -> I64
-    | _ -> reject "Only i32 and i64 Wasm value types are supported"
+    | 0x7duy -> F32
+    | 0x7cuy -> F64
+    | _ -> reject "Unsupported Wasm value type"
 
 type private ControlFrame = {
     Floor: int
@@ -182,7 +194,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     let signature = types.[functionTypes.[index]]
     let locals = vec r MaxLocals (fun () ->
         let count = r.Count(MaxLocals)
-        { Count = count; Type = integerType (r.Byte()) })
+        { Count = count; Type = valueType (r.Byte()) })
     let localCount = Array.sumBy (fun l -> l.Count) locals
     if localCount + signature.Params.Length > MaxLocals then reject "Too many Wasm locals"
     let localTypes = Array.zeroCreate (localCount + signature.Params.Length)
@@ -308,7 +320,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             let result =
                 match blockType with
                 | 0x40uy -> ValueNone
-                | b -> ValueSome (integerType b)
+                | b -> ValueSome (valueType b)
             let isIf = op = 0x04uy
             if isIf then pop I32
             let nested = ResizeArray<Instr>()
@@ -356,8 +368,12 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             emit (GlobalSet n)
         | 0x41uy -> let n = r.I32() in push I32; emit (I32Const n)
         | 0x42uy -> let n = r.I64() in push I64; emit (I64Const n)
+        | 0x43uy -> let n = r.F32() in push F32; emit (F32Const n)
+        | 0x44uy -> let n = r.F64() in push F64; emit (F64Const n)
         | 0x28uy -> load 2 I32 I32Load
         | 0x29uy -> load 3 I64 I64Load
+        | 0x2auy -> load 2 F32 F32Load
+        | 0x2buy -> load 3 F64 F64Load
         | 0x2cuy -> load 0 I32 I32Load8S
         | 0x2duy -> load 0 I32 I32Load8U
         | 0x2euy -> load 1 I32 I32Load16S
@@ -370,6 +386,8 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         | 0x35uy -> load 2 I64 I64Load32U
         | 0x36uy -> store 2 I32 I32Store
         | 0x37uy -> store 3 I64 I64Store
+        | 0x38uy -> store 2 F32 F32Store
+        | 0x39uy -> store 3 F64 F64Store
         | 0x3auy -> store 0 I32 I32Store8
         | 0x3buy -> store 1 I32 I32Store16
         | 0x3cuy -> store 0 I64 I64Store8
@@ -416,6 +434,14 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         | 0x58uy -> binary I64 I32 I64LeU
         | 0x59uy -> binary I64 I32 I64GeS
         | 0x5auy -> binary I64 I32 I64GeU
+        | 0x5buy -> binary F32 I32 F32Eq
+        | 0x5duy -> binary F32 I32 F32Lt
+        | 0x5euy -> binary F32 I32 F32Gt
+        | 0x60uy -> binary F32 I32 F32Ge
+        | 0x61uy -> binary F64 I32 F64Eq
+        | 0x62uy -> binary F64 I32 F64Ne
+        | 0x63uy -> binary F64 I32 F64Lt
+        | 0x66uy -> binary F64 I32 F64Ge
         | 0x67uy -> unary I32 I32 I32Clz
         | 0x68uy -> unary I32 I32 I32Ctz
         | 0x69uy -> unary I32 I32 I32Popcnt
@@ -452,9 +478,34 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         | 0x88uy -> binary I64 I64 I64ShrU
         | 0x89uy -> binary I64 I64 I64Rotl
         | 0x8auy -> binary I64 I64 I64Rotr
+        | 0x8buy -> unary F32 F32 F32Abs
+        | 0x8euy -> unary F32 F32 F32Floor
+        | 0x92uy -> binary F32 F32 F32Add
+        | 0x93uy -> binary F32 F32 F32Sub
+        | 0x94uy -> binary F32 F32 F32Mul
+        | 0x95uy -> binary F32 F32 F32Div
+        | 0x99uy -> unary F64 F64 F64Abs
+        | 0x9auy -> unary F64 F64 F64Neg
+        | 0xa0uy -> binary F64 F64 F64Add
+        | 0xa1uy -> binary F64 F64 F64Sub
+        | 0xa2uy -> binary F64 F64 F64Mul
+        | 0xa3uy -> binary F64 F64 F64Div
         | 0xa7uy -> unary I64 I32 I32WrapI64
+        | 0xa8uy -> unary F32 I32 I32TruncF32S
+        | 0xa9uy -> unary F32 I32 I32TruncF32U
+        | 0xaauy -> unary F64 I32 I32TruncF64S
+        | 0xabuy -> unary F64 I32 I32TruncF64U
         | 0xacuy -> unary I32 I64 I64ExtendI32S
         | 0xaduy -> unary I32 I64 I64ExtendI32U
+        | 0xb2uy -> unary I32 F32 F32ConvertI32S
+        | 0xb3uy -> unary I32 F32 F32ConvertI32U
+        | 0xb7uy -> unary I32 F64 F64ConvertI32S
+        | 0xb8uy -> unary I32 F64 F64ConvertI32U
+        | 0xbauy -> unary I64 F64 F64ConvertI64U
+        | 0xbcuy -> unary F32 I32 I32ReinterpretF32
+        | 0xbduy -> unary F64 I64 I64ReinterpretF64
+        | 0xbeuy -> unary I32 F32 F32ReinterpretI32
+        | 0xbfuy -> unary I64 F64 F64ReinterpretI64
         | 0xc0uy -> unary I32 I32 I32Extend8S
         | 0xc1uy -> unary I32 I32 I32Extend16S
         | 0xc2uy -> unary I64 I64 I64Extend8S
@@ -540,8 +591,8 @@ let private decode (data: byte[]) =
         | 1 ->
             types <- vec s MaxTypes (fun () ->
                 if s.Byte() <> 0x60uy then reject "Invalid Wasm function type"
-                let ps = vec s MaxParameters (fun () -> integerType (s.Byte()))
-                let rs = vec s 1 (fun () -> integerType (s.Byte()))
+                let ps = vec s MaxParameters (fun () -> valueType (s.Byte()))
+                let rs = vec s 1 (fun () -> valueType (s.Byte()))
                 { Params = List.ofArray ps; Results = List.ofArray rs })
         | 3 -> functions <- vec s MaxFunctions (fun () -> typeIndex types s)
         | 4 ->
