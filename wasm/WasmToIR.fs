@@ -21,7 +21,11 @@ let private requireWasmHighLangModule context (module': HL.Module) =
 /// The common context itself must still end exactly where the JIT heap begins.
 module internal InstanceLayout =
     [<Literal>]
-    let PrefixSize = 32
+    let PrefixSize = 48
+    [<Literal>]
+    let TableOffset = -48
+    [<Literal>]
+    let GlobalsOffset = -40
     [<Literal>]
     let FuelOffset = -32
     [<Literal>]
@@ -42,9 +46,18 @@ module internal TrapReason =
     let DivideByZero = 4L
     [<Literal>]
     let IntegerOverflow = 5L
+    [<Literal>]
+    let TableBounds = 6L
+    [<Literal>]
+    let NullElement = 7L
+    [<Literal>]
+    let SignatureMismatch = 8L
 
 let private instancePointer instance (offset: int) =
     HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.PtrAdd(instance, HL.Const (int64 offset)))
+
+let private globalSlot instance index =
+    HL.PtrAdd(instancePointer instance InstanceLayout.GlobalsOffset, HL.Const (int64 index * 8L))
 
 /// Only validated native instances use checked memory. Legacy translation keeps
 /// its existing pointer-based behavior for the trusted compiler tests.
@@ -71,6 +84,8 @@ type Context = {
     MemBase: HL.Expr
     /// Bounds and per-instance trap flag for validated native execution.
     CheckedMemory: CheckedMemory option
+    /// One checked dispatcher per used structural function signature.
+    IndirectDispatchers: Map<Wasm.FuncType, Ident.Ident>
 
     /// Function table base pointer expression (for call_indirect)
     FuncTable: HL.Expr
@@ -315,13 +330,19 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
 
     // ========== Global Variables ==========
     | Wasm.GlobalGet idx ->
-        let globalVar = ctx.Globals.[idx]
-        pushEvaluated ctx (HL.Var globalVar)
+        let value =
+            match ctx.CheckedMemory with
+            | Some state -> HL.Load(W32, LoadKind.stated ValueKind.Int, globalSlot state.Instance idx)
+            | None -> HL.Var ctx.Globals.[idx]
+        pushEvaluated ctx value
 
     | Wasm.GlobalSet idx ->
-        let globalVar = ctx.Globals.[idx]
         let value, ctx1 = pop ctx
-        let wrap body = HL.Seq(HL.Set(globalVar, value), body)
+        let write =
+            match ctx.CheckedMemory with
+            | Some state -> HL.Store(W32, globalSlot state.Instance idx, value)
+            | None -> HL.Set(ctx.Globals.[idx], value)
+        let wrap body = HL.Seq(write, body)
         wrap, ctx1
 
     // ========== i32 Arithmetic ==========
@@ -768,27 +789,25 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             translateCall ctx1 funcType callExpr
 
     | Wasm.CallIndirect(typeIdx, _tableIdx) ->
-        // Pop table index, look up function address, call indirectly
         let funcType = ctx.FuncTypes.[typeIdx]
-        let arity = funcType.Params.Length
-
-        // Pop table index first (it's on top)
         let tableIdx, ctx1 = pop ctx
-        // Then pop arguments
-        let args, ctx2 = popN arity ctx1
-
-        // Load function address from table: func_table[tableIdx * 8]
-        let offset = HL.Op(IMul W64, [tableIdx; HL.Const 8L])
-        let addr = HL.Load(W64, LoadKind.stated ValueKind.Int, HL.PtrAdd(ctx.FuncTable, offset))
-
-        // Indirect call with mem_base as first arg
-        let callExpr = HL.WasmCall(addr, ctx.MemBase :: args)
-
-        if funcType.Results.Length > 0 then
-            pushEvaluated ctx2 callExpr
-        else
-            let wrap rest = HL.Seq(callExpr, rest)
-            wrap, ctx2
+        let args, ctx2 = popN funcType.Params.Length ctx1
+        match ctx.CheckedMemory with
+        | Some _ ->
+            // The helper checks the unsigned index before dereferencing the
+            // table, then calls only a statically named, matching Wasm function.
+            let dispatcher = ctx.IndirectDispatchers.[funcType]
+            let callExpr = HL.WasmCall(HL.Var dispatcher, callContext ctx :: tableIdx :: args)
+            translateCall ctx2 funcType callExpr
+        | None ->
+            // Preserve the legacy trusted compiler's pointer-based table.
+            let offset = HL.Op(IMul W64, [tableIdx; HL.Const 8L])
+            let addr = HL.Load(W64, LoadKind.stated ValueKind.Int, HL.PtrAdd(ctx.FuncTable, offset))
+            let callExpr = HL.WasmCall(addr, ctx.MemBase :: args)
+            if funcType.Results.Length > 0 then pushEvaluated ctx2 callExpr
+            else
+                let wrap rest = HL.Seq(callExpr, rest)
+                wrap, ctx2
 
     // ========== i32 Bit Operations ==========
     | Wasm.I32Clz ->
@@ -1259,7 +1278,7 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
 // ============================================================================
 
 /// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
-let private translateFuncWithMemory (memoryLength: int64 option) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
+let private translateFuncWithMemory (memoryLength: int64 option) (dispatchers: Map<Wasm.FuncType, Ident.Ident>) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
     let funcType = m.Types.[func.TypeIdx]
 
     // Wasm numeric values (including floating-point bit patterns) are untagged integers
@@ -1284,9 +1303,11 @@ let private translateFuncWithMemory (memoryLength: int64 option) (m: Wasm.Module
 
     // Create global variable names (imported + defined)
     let globals =
-        let imported = [0..numImportedGlobals-1] |> List.map (fun i -> Ident.genStated (sprintf "global_import_%d" i) ValueKind.Int)
-        let defined = m.Globals |> List.mapi (fun i _ -> Ident.genStated (sprintf "global_%d" i) ValueKind.Int)
-        imported @ defined
+        if Option.isSome checkedMemory then []
+        else
+            let imported = [0..numImportedGlobals-1] |> List.map (fun i -> Ident.genStated (sprintf "global_import_%d" i) ValueKind.Int)
+            let defined = m.Globals |> List.mapi (fun i _ -> Ident.genStated (sprintf "global_%d" i) ValueKind.Int)
+            imported @ defined
 
     // Get imported function type indices
     let importFuncTypes =
@@ -1303,6 +1324,7 @@ let private translateFuncWithMemory (memoryLength: int64 option) (m: Wasm.Module
         Globals = globals
         MemBase = memBase
         CheckedMemory = checkedMemory
+        IndirectDispatchers = dispatchers
         FuncTable = HL.Var (Ident.genStated "func_table" ValueKind.RawAddr)
         FuncTypes = m.Types
         FuncTypeIndices = m.Functions
@@ -1342,7 +1364,7 @@ let private translateFuncWithMemory (memoryLength: int64 option) (m: Wasm.Module
      finalBody)
 
 let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) =
-    translateFuncWithMemory None m funcIdx func
+    translateFuncWithMemory None Map.empty m funcIdx func
 
 /// Generate stub functions for imports (return 0) as LetRec-compatible tuples
 let generateImportStubs (m: Wasm.Module) : (Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr) list =

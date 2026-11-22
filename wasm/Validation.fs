@@ -55,6 +55,10 @@ let private MaxDynamicCost = 100000L
 let private MaxCallDepth = 32
 [<Literal>]
 let private MaxMemoryPages = 4
+[<Literal>]
+let private MaxGlobals = 64
+[<Literal>]
+let private MaxDataSegments = 512
 
 /// Bounds are absolute positions in the original input, so no section/body copies occur.
 type private Reader(data: byte[], first: int, last: int) =
@@ -99,6 +103,17 @@ type private Reader(data: byte[], first: int, last: int) =
         let width = 7 * index
         if width < 32 && byteValue &&& 0x40uy <> 0uy then value <- value ||| (UInt32.MaxValue <<< width)
         int32 value
+    member this.I32ConstExpr() =
+        if this.Byte() <> 0x41uy then reject "Expected i32.const in Wasm initializer"
+        let value = this.I32()
+        if this.Byte() <> 0x0buy then reject "Expected end of Wasm initializer"
+        [I32Const value]
+    member this.ByteVector() =
+        let length = this.Count(MaxBytes)
+        if length > this.Remaining then reject "Truncated Wasm byte vector"
+        let bytes = ReadOnlySpan<byte>(data, pos, length).ToArray()
+        pos <- pos + length
+        bytes
     member this.Name() =
         let length = this.Count(MaxNames)
         if length > this.Remaining then reject "Truncated Wasm name"
@@ -137,7 +152,7 @@ type private ControlFrame = {
     mutable ElseSeen: bool
 }
 
-let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bool) (index: int) (r: Reader) =
+let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) (hasMemory: bool) (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
     let locals = vec r MaxLocals (fun () ->
         let count = r.Count(MaxLocals)
@@ -190,6 +205,10 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
         let local () =
             let n = r.U32()
             if n >= uint32 (localCount + signature.Params.Length) then reject "Invalid Wasm local index"
+            int n
+        let globalIndex () =
+            let n = r.U32()
+            if n >= uint32 globals.Length then reject "Invalid Wasm global index"
             int n
         let memarg naturalAlignment =
             if not hasMemory then reject "Wasm memory instruction requires a memory"
@@ -280,6 +299,12 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
         | 0x20uy -> let n = local () in push (); emit (LocalGet n)
         | 0x21uy -> let n = local () in pop 1; emit (LocalSet n)
         | 0x22uy -> let n = local () in pop 1; push (); emit (LocalTee n)
+        | 0x23uy -> let n = globalIndex () in push (); emit (GlobalGet n)
+        | 0x24uy ->
+            let n = globalIndex ()
+            if not globals.[n].Type.Mutable then reject "Cannot set immutable Wasm global"
+            pop 1
+            emit (GlobalSet n)
         | 0x41uy -> let n = r.I32() in push (); emit (I32Const n)
         | 0x28uy -> let arg = memarg 2 in pop 1; push (); emit (I32Load arg)
         | 0x2cuy -> let arg = memarg 0 in pop 1; push (); emit (I32Load8S arg)
@@ -370,6 +395,8 @@ let private decode (data: byte[]) =
     let mutable types = [||]
     let mutable functions = [||]
     let mutable memories: MemType[] = [||]
+    let mutable globals: Global[] = [||]
+    let mutable segments: Data list = []
     let mutable exports = [||]
     let mutable code = [||]
     let mutable lastSection = 0
@@ -398,6 +425,12 @@ let private decode (data: byte[]) =
                 match maxPages with
                 | Some maximum when maximum < minPages -> reject "Invalid Wasm memory limits"
                 | _ -> { Min = minPages; Max = maxPages })
+        | 6 ->
+            globals <- vec s MaxGlobals (fun () ->
+                if s.Byte() <> 0x7fuy then reject "Only i32 globals are supported"
+                let mutability = s.Byte()
+                if mutability > 1uy then reject "Invalid Wasm global mutability"
+                { Type = { ValType = I32; Mutable = mutability = 1uy }; Init = s.I32ConstExpr() })
         | 7 ->
             let names = HashSet<string>(StringComparer.Ordinal)
             exports <- vec s MaxExports (fun () ->
@@ -411,13 +444,22 @@ let private decode (data: byte[]) =
             code <- vec s MaxFunctions (fun () ->
                 let length = s.Count(MaxBytes)
                 s.Slice(length))
+        | 11 ->
+            segments <- List.init (s.Count(MaxDataSegments)) (fun _ ->
+                if memories.Length = 0 then reject "Active Wasm data requires a memory"
+                match s.U32() with
+                | 0u -> ()
+                | 2u -> if s.U32() <> 0u then reject "Invalid Wasm data memory index"
+                | _ -> reject "Only active Wasm data segments are supported"
+                let offset = s.I32ConstExpr()
+                { MemIdx = 0; Offset = offset; Init = s.ByteVector() })
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
     let edges = Array.zeroCreate<int[]> code.Length
     let weights = Array.zeroCreate<int> code.Length
     let bodies = Array.init code.Length (fun i ->
-        let body, calls, weight = decodeBody types functions (memories.Length = 1) i code.[i]
+        let body, calls, weight = decodeBody types functions globals (memories.Length = 1) i code.[i]
         edges.[i] <- calls
         weights.[i] <- weight
         body)
@@ -427,6 +469,8 @@ let private decode (data: byte[]) =
                         Types = List.ofArray types
                         Functions = List.ofArray functions
                         Memories = List.ofArray memories
+                        Globals = List.ofArray globals
+                        Data = segments
                         Exports = List.ofArray exports
                         Code = List.ofArray bodies }
 

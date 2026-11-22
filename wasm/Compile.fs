@@ -112,13 +112,24 @@ let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (
 type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
                            entry: CompiledFunc,
                            exports: (string * int * int * bool)[],
-                           memoryBytes: int) =
+                           memoryBytes: int,
+                           initialGlobals: int64[],
+                           initialData: (uint64 * byte[])[]) =
     let sync = obj()
     let mutable references = 1
+    let dataFits =
+        initialData
+        |> Array.forall (fun (offset, payload) ->
+            let length = uint64 payload.Length
+            length <= System.UInt64.MaxValue - offset
+            && offset + length <= uint64 memoryBytes)
 
     member _.Entry = entry
     member _.Exports = exports
     member _.MemoryBytes = memoryBytes
+    member _.InitialGlobals = initialGlobals
+    member _.InitialData = initialData
+    member _.DataFits = dataFits
     member _.ArgumentSlots =
         1 + (exports |> Array.fold (fun n (_, _, arity, _) -> max n arity) 0)
 
@@ -132,7 +143,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
             references <- references - 1
             if references = 0 then (region :> System.IDisposable).Dispose())
 
-/// A private memory, argument buffer, trap flag, and JIT context for one
+/// A private memory, globals, argument buffer, trap flag, and JIT context for one
 /// instance. Only a CompiledModule can acquire the executable it invokes.
 type ValidatedInstance internal (code: CompiledCode) =
     let exports = code.Exports
@@ -144,8 +155,11 @@ type ValidatedInstance internal (code: CompiledCode) =
     let mutable allocation = nativeint 0
     let mutable context = nativeint 0
     let mutable memory = nativeint 0
+    let mutable globals = nativeint 0
     let mutable trap = nativeint 0
     let mutable disposed = false
+    do
+        if not code.DataFits then raise (WasmTrap Trap.OutOfBounds)
 
     do
         try
@@ -153,12 +167,19 @@ type ValidatedInstance internal (code: CompiledCode) =
             allocation <- Marshal.AllocHGlobal(WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize)
             context <- allocation + nativeint WasmEngine.ToIR.InstanceLayout.PrefixSize
             if memoryBytes <> 0 then memory <- Marshal.AllocHGlobal(memoryBytes)
+            if code.InitialGlobals.Length <> 0 then
+                globals <- Marshal.AllocHGlobal(code.InitialGlobals.Length * 8)
             trap <- Marshal.AllocHGlobal(8)
             Marshal.WriteInt64(trap, 0L)
             for offset in 0 .. memoryBytes - 1 do
                 Marshal.WriteByte(memory + nativeint offset, 0uy)
             for offset in 0 .. WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize - 1 do
                 Marshal.WriteByte(allocation + nativeint offset, 0uy)
+            for i = 0 to code.InitialGlobals.Length - 1 do
+                Marshal.WriteInt64(globals + nativeint (i * 8), code.InitialGlobals.[i])
+            for offset, payload in code.InitialData do
+                if payload.Length <> 0 then
+                    Marshal.Copy(payload, 0, memory + nativeint offset, payload.Length)
             let heap = context + nativeint contextSize
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocPtr, int64 heap)
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
@@ -166,8 +187,10 @@ type ValidatedInstance internal (code: CompiledCode) =
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset, int64 memory)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.ArgsOffset, int64 args)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TrapOffset, int64 trap)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.GlobalsOffset, int64 globals)
         with _ ->
             if trap <> nativeint 0 then Marshal.FreeHGlobal trap
+            if globals <> nativeint 0 then Marshal.FreeHGlobal globals
             if memory <> nativeint 0 then Marshal.FreeHGlobal memory
             if allocation <> nativeint 0 then Marshal.FreeHGlobal allocation
             if args <> nativeint 0 then Marshal.FreeHGlobal args
@@ -207,6 +230,7 @@ type ValidatedInstance internal (code: CompiledCode) =
                 if not disposed then
                     disposed <- true
                     if memory <> nativeint 0 then Marshal.FreeHGlobal memory
+                    if globals <> nativeint 0 then Marshal.FreeHGlobal globals
                     Marshal.FreeHGlobal trap
                     Marshal.FreeHGlobal allocation
                     Marshal.FreeHGlobal args
@@ -222,13 +246,27 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
             match module'.Memories with
             | [] -> 0
             | memory :: _ -> memory.Min * 65536
+        let initialGlobals =
+            module'.Globals
+            |> List.map (fun global' ->
+                match global'.Init with
+                | [Wasm.I32Const value] -> int64 value
+                | _ -> invalidOp "Validated WebAssembly global has an unsupported initializer")
+            |> List.toArray
+        let initialData =
+            module'.Data
+            |> List.map (fun segment ->
+                match segment.Offset with
+                | [Wasm.I32Const offset] -> uint64 (uint32 offset), segment.Init
+                | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
+            |> List.toArray
         let exports = WasmEngine.Validation.exports validated
         let program = translateModuleValidatedCallable validated
         let bytes = compileProgramBytes (X64Backend() :> IBackend) program
         let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
         try
             let entry = Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
-            CompiledCode(region, entry, exports, memoryBytes)
+            CompiledCode(region, entry, exports, memoryBytes, initialGlobals, initialData)
         with _ ->
             (region :> System.IDisposable).Dispose()
             reraise()
