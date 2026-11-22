@@ -384,16 +384,13 @@ let rec parseInstr (r: Reader) : Instr =
     | b -> failwithf "Unknown opcode: 0x%02X at position %d" b r.Position
 
 and parseInstrSeq (r: Reader) (endOpcode: byte) : Instr list =
-    let mutable instrs = []
-    while r.PeekByte() <> endOpcode do
-        instrs <- instrs @ [parseInstr r]
+    let instrs = [ while r.PeekByte() <> endOpcode do yield parseInstr r ]
     r.ReadByte() |> ignore  // consume end opcode
     instrs
 
 and parseInstrSeqWithElse (r: Reader) : Instr list * bool =
-    let mutable instrs = []
-    while r.PeekByte() <> 0x0Buy && r.PeekByte() <> 0x05uy do
-        instrs <- instrs @ [parseInstr r]
+    let instrs =
+        [ while r.PeekByte() <> 0x0Buy && r.PeekByte() <> 0x05uy do yield parseInstr r ]
     let hasElse = r.PeekByte() = 0x05uy
     if hasElse then r.ReadByte() |> ignore  // consume else opcode
     (instrs, hasElse)
@@ -414,9 +411,7 @@ let parseCode (r: Reader) : Func =
 
     // Parse body (until we've consumed 'size' bytes)
     let bodyEnd = startPos + size
-    let mutable instrs = []
-    while r.Position < bodyEnd - 1 do  // -1 for end opcode
-        instrs <- instrs @ [parseInstr r]
+    let instrs = [ while r.Position < bodyEnd - 1 do yield parseInstr r ]
     r.ReadByte() |> ignore  // consume end (0x0B)
 
     { TypeIdx = 0; Locals = localDecls; Body = instrs }
