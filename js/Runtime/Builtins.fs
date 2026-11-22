@@ -3743,6 +3743,7 @@ let arr_set (arr: Val) (idx: Val) (value: Val) : Val = builtinStub "arr_set"
 let js_throw_range_error () : int64 = builtinStub "js_throw_range_error"
 let js_throw_dataview_range_error () : int64 = builtinStub "js_throw_dataview_range_error"
 let js_throw_invalid_string_length () : int64 = builtinStub "js_throw_invalid_string_length"
+let js_throw_buffer_type_error () : int64 = builtinStub "js_throw_buffer_type_error"
 let method_arr_push (arr: Val) (value: Val) : int64 = builtinStub "method_arr_push"
 let js_object_define_property (_this: Val) (obj: Val) (nameStr: Val) (desc: Val) : Val = builtinStub "js_object_define_property"
 let js_object_get_own_property_descriptor (_this: Val) (obj: Val) (nameStr: Val) : Val = builtinStub "js_object_get_own_property_descriptor"
@@ -4469,6 +4470,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_range_error @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_dataview_range_error @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_invalid_string_length @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_buffer_type_error @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectProp @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDictInsert @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGet @>)
@@ -4480,81 +4482,113 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapEntryAt @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetComputedKey @>)
 
+// Empty heap buffers have a real zero-length array. A lazy buffer's immutable
+// chain may cover only a prefix of its logical extent; the rest reads as zero.
+let private arrayBufferLogicalByteLength = <@
+    fun (buffer: Val) ->
+        let data = hidden_slot_get buffer arrayBufferDataHiddenSlot
+        if data = Val jsUndefined then
+            let chain = int64 (hidden_slot_get buffer arrayBufferHostChainHiddenSlot)
+            let length = int64 (hidden_slot_get buffer Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength)
+            if (chain &&& 7L) = 1L && chain > 1L && (length &&& 7L) = 1L then length >>> 3 else -1L
+        elif arr_is_array data = int64 jsTrue then Arr.length (Arr.open_ data)
+        else -1L // detached or unbranded
+@>
+
 let createJsArrayBufferMaterializeHostDataBuiltin () : Builtin =
-    let arrayBufferDataSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
-    let arrayBufferHostChainSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostChain
-    let arrayBufferHostOffsetSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostOffset
-    let arrayBufferHostLengthSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
     let quot = <@
-        fun (bufferArg: Val) ->
-            let normalizeHeapBits (bits: Val) : Val =
-                if int32 bits = 0 || (int32 bits &&& 7) <> 0 then bits
-                else
-                    let mutable live = bits
-                    let mutable hdr = heapPtr<JsStringHeader> (int64 live)
-                    let mutable tag = int64 (JsString.tag hdr)
-                    while tag = 7L do
-                        let fwdHdr = heapPtr<JsForwardingHeader> (int64 live)
-                        live <- Val (int32 (JsForwarding.forwarded fwdHdr))
-                        hdr <- heapPtr<JsStringHeader> (int64 live)
-                        tag <- int64 (JsString.tag hdr)
-                    live
-            let objectHeapTag (bits: Val) =
-                let live = normalizeHeapBits bits
-                if int32 live = 0 || (int32 live &&& 7) <> 0 then
-                    -1L
-                else
-                    int64 (JsString.tag (heapPtr<JsStringHeader> (int64 live)))
-            let smiValueOrZero (bits: Val) =
-                if (int64 bits &&& 7L) = 1L then int64 bits >>> 3 else 0L
-            let bufferBits = normalizeHeapBits bufferArg
-            if int32 bufferBits = 0 || (int32 bufferBits &&& 7) <> 0 || objectHeapTag bufferBits <> 2L then
-                Val (int32 jsUndefined)
+        fun (buffer: Val) ->
+            let data = hidden_slot_get buffer arrayBufferDataHiddenSlot
+            if data <> Val jsUndefined then
+                // In particular, never allocate storage for a detached (null) backing.
+                data
             else
-                let hiddenData = normalizeHeapBits (hidden_slot_get bufferBits arrayBufferDataSlot)
-                if objectHeapTag hiddenData = 4L then
-                    hiddenData
+                let bufferLength = %arrayBufferLogicalByteLength
+                let length = bufferLength buffer
+                if length < 0L then Val jsUndefined
                 else
-                    let byteLengthBits = obj_get_by_name bufferBits (Str.literal "byteLength")
-                    let byteLength = smiValueOrZero byteLengthBits
-                    let hostChainBits = hidden_slot_get bufferBits arrayBufferHostChainSlot
-                    let hostOffsetBits = hidden_slot_get bufferBits arrayBufferHostOffsetSlot
-                    let hostLengthBits = hidden_slot_get bufferBits arrayBufferHostLengthSlot
-                    let hostChainId = smiValueOrZero hostChainBits
-                    let hostOffset = smiValueOrZero hostOffsetBits
-                    let hostLength =
-                        let len = smiValueOrZero hostLengthBits
-                        if len > 0L || byteLength <= 0L then len else byteLength
-                    let materializedLength =
-                        if byteLength > 0L then byteLength
-                        elif hostLength > 0L then hostLength
-                        else 0L
-                    let dataArr = Arr.createRaw materializedLength
-                    Arr.setLength dataArr materializedLength
+                    let chain = hidden_slot_get buffer arrayBufferHostChainHiddenSlot
+                    let hostOffset = int64 (hidden_slot_get buffer arrayBufferHostOffsetHiddenSlot) >>> 3
+                    let hostLength = int64 (hidden_slot_get buffer arrayBufferHostLengthHiddenSlot) >>> 3
+                    let bytes = Arr.createRaw length
                     let mutable i = 0L
-                    while i < materializedLength do
+                    while i < length do
                         let byte =
-                            if hostChainId > 0L && i >= 0L && i < hostLength then
-                                let raw =
-                                    browser_buffer_u8
-                                        (int64 (mkSmi (int32 hostChainId)))
-                                        (int64 (mkSmi (int32 (hostOffset + i))))
-                                if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                            else
-                                0L
-                        Arr.set dataArr i (mkSmi (int32 byte))
+                            if i < hostLength then
+                                let raw = browser_buffer_u8 (int64 chain) (int64 (mkSmi (int32 (hostOffset + i))))
+                                if (raw &&& 7L) = 1L then (raw >>> 3) &&& 255L else 0L
+                            else 0L
+                        Arr.set bytes i (mkSmi (int32 byte))
                         i <- i + 1L
-                    let dataBits = Arr.finish dataArr
-                    hidden_slot_set bufferBits arrayBufferDataSlot dataBits |> ignore
+                    let backing = Arr.finish bytes
+                    hidden_slot_set buffer arrayBufferDataHiddenSlot backing |> ignore
                     let zero = mkSmi 0
-                    hidden_slot_set bufferBits arrayBufferHostChainSlot zero |> ignore
-                    hidden_slot_set bufferBits arrayBufferHostOffsetSlot zero |> ignore
-                    hidden_slot_set bufferBits arrayBufferHostLengthSlot zero |> ignore
-                    if hostChainId > 0L then
-                        browser_buffer_release (int64 (mkSmi (int32 hostChainId))) |> ignore
-                    dataBits
+                    hidden_slot_set buffer arrayBufferHostChainHiddenSlot zero |> ignore
+                    hidden_slot_set buffer arrayBufferHostOffsetHiddenSlot zero |> ignore
+                    hidden_slot_set buffer arrayBufferHostLengthHiddenSlot zero |> ignore
+                    browser_buffer_release (int64 chain) |> ignore
+                    backing
     @>
     defineBuiltin "js_array_buffer_materialize_host_data" quot.Raw
+
+let createJsThrowBufferTypeErrorBuiltin () : Builtin =
+    let quot = <@
+        let error = Js.QuoteLang.JsHeap.newObjectWithPrototype
+                        (Js.QuoteLang.JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+        Js.QuoteLang.JsHeap.defineOwnData error (Js.QuoteLang.JsHeap.nameLiteral "message")
+            (Js.QuoteLang.JsHeap.stringLiteral "Expected a compatible, attached ArrayBuffer or view") |> ignore
+        Js.QuoteLang.JsHeap.throwValue error
+    @>
+    defineBuiltin "js_throw_buffer_type_error" quot.Raw
+
+let createJsBufferDescriptorBuiltins () : Builtin list =
+    let logicalLengthSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength
+    let bufferByteLength = <@
+        fun (buffer: Val) ->
+            let data = hidden_slot_get buffer arrayBufferDataHiddenSlot
+            if int32 data = jsNull then mkSmi 0
+            elif int32 data <> 0 && (int32 data &&& 7) = 0 && load8i (toAbsolute data) = 4L then
+                mkSmi (int32 (Arr.length (Arr.open_ data)))
+            else
+                let chain = hidden_slot_get buffer arrayBufferHostChainHiddenSlot
+                let length = hidden_slot_get buffer logicalLengthSlot
+                if int32 data <> jsUndefined || (int32 chain &&& 7) <> 1 || decodeSmi chain <= 0 ||
+                   (int32 length &&& 7) <> 1 then
+                    js_throw_buffer_type_error () |> ignore
+                length
+    @>
+    // The private buffer slot doubles as the brand: it is set only by that
+    // kind's view constructors. A detached view still has its original buffer.
+    let viewGetter name bufferSlot fieldSlot countElements throwIfDetached =
+        let quot = <@
+            fun (view: Val) ->
+                let buffer = hidden_slot_get view bufferSlot
+                if int32 buffer = jsUndefined then js_throw_buffer_type_error () |> ignore
+                if fieldSlot = bufferSlot then buffer
+                elif int32 (hidden_slot_get buffer arrayBufferDataHiddenSlot) = jsNull then
+                    if throwIfDetached then js_throw_buffer_type_error () |> ignore
+                    mkSmi 0
+                else
+                    let field = hidden_slot_get view fieldSlot
+                    if countElements then
+                        let width = hidden_slot_get view typedArrayBytesPerElementHiddenSlot
+                        mkSmi (decodeSmi field / decodeSmi width)
+                    else field
+        @>
+        defineBuiltin name quot.Raw
+    let typed name slot count = viewGetter name typedArrayBufferHiddenSlot slot count false
+    let dvBuffer = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBuffer
+    let dv name slot = viewGetter name dvBuffer slot false true
+    [
+        defineBuiltin "js_array_buffer_byte_length" bufferByteLength.Raw
+        typed "js_typed_array_buffer" typedArrayBufferHiddenSlot false
+        typed "js_typed_array_length" typedArrayByteLengthHiddenSlot true
+        typed "js_typed_array_byte_length" typedArrayByteLengthHiddenSlot false
+        typed "js_typed_array_byte_offset" typedArrayByteOffsetHiddenSlot false
+        dv "js_dataview_buffer" dvBuffer
+        dv "js_dataview_byte_length" Js.QuoteLang.JsHeap.HiddenSlot.dataViewByteLength
+        dv "js_dataview_byte_offset" Js.QuoteLang.JsHeap.HiddenSlot.dataViewByteOffset
+    ]
 
 let createShapeTransitionLookupBuiltin (ctxAddr: int64) : Builtin =
     let bucketBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTransitionBucketsBase"))
@@ -9634,6 +9668,46 @@ let createObjSetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "obj_set_accessor_setter" quot.Raw
 
+// Integer-indexed exotic objects distinguish an ordinary property name (-1) from
+// a canonical numeric key that can never select an element (-2). Keep the common
+// case allocation-free; only unusual numeric-looking strings need the round trip.
+let private typedArrayStringIndex () =
+    let toNumber = Js.Runtime.BuiltinRegistry.getAddress "to_number"
+    let strEq = Js.Runtime.BuiltinRegistry.getAddress "str_eq"
+    let formatCell = Js.QuoteLang.JsHeap.numFormatCellAddress + 8L
+    <@ fun (key: Val) (fromNumber: bool) ->
+        let s = Str.open_ key
+        let n = Str.length s
+        if n = 0L || n > 25L then -1L
+        else
+            let first = Str.get s 0L
+            let mutable index = 0L
+            let mutable digits = n <= 9L && (n = 1L || first <> 48L)
+            let mutable i = 0L
+            while digits && i < n do
+                let ch = Str.get s i
+                if ch < 48L || ch > 57L then digits <- false
+                else index <- index * 10L + ch - 48L
+                i <- i + 1L
+            if digits then index
+            elif fromNumber || (n = 2L && first = 45L && Str.get s 1L = 48L) then -2L
+            elif (first < 48L || first > 57L) && first <> 45L && first <> 73L && first <> 78L then -1L
+            else
+                // Number::toString emits at most three exponent digits. Don't pass
+                // an unbounded exponent to the primitive string-to-number parser.
+                let mutable validExponent = true
+                let mutable j = 0L
+                while validExponent && j < n do
+                    let ch = Str.get s j
+                    if ch = 101L || ch = 69L then
+                        validExponent <- j + 2L < n && n - j <= 5L && (Str.get s (j + 1L) = 43L || Str.get s (j + 1L) = 45L)
+                    j <- j + 1L
+                if not validExponent then -1L
+                else
+                    let num = Val (int32 (callIndirect1 toNumber (int64 key)))
+                    let text = callIndirect3 (load64i formatCell) (int64 num) (int64 (mkSmi 0)) (int64 (mkSmi 0))
+                    if callIndirect2 strEq (int64 key) text = int64 jsTrue then -2L else -1L @>
+
 let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
     let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
     let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
@@ -9873,154 +9947,57 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                     i <- i + 1L
                 if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
             let tryTypedArrayElement (objBits: Val) (idx: int64) (allowOrdinaryMissSkip: int64) =
-                store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                if idx < 0L then
-                    3L
+                let widthBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
+                if (int64 widthBits &&& 7L) <> 1L then
+                    let skip = allowOrdinaryMissSkip <> 0L && ordinaryNumericMissCanSkipNamedLookup (int64 objBits) <> 0L
+                    store64i (ctxAddr + propertyLookupFoundOffset) (if skip then 2L else 0L) |> ignore
+                    int64 jsUndefined
                 else
-                    let tryFast () =
-                        if ((int64 objBits) &&& 7L) <> 0L || (int64 objBits) = 0L then
-                            3L
-                        else
-                            let mutable objAbs = toAbsolute objBits
-                            let mutable objTag = int64 (load32int objAbs) &&& 0xFFL
-                            while objTag = 7L do
-                                let fwd = int64 (load32i (objAbs + 4L))
-                                objAbs <- toAbsolute (Val (int32 fwd))
-                                objTag <- int64 (load32int objAbs) &&& 0xFFL
-                            if objTag <> 2L then
-                                3L
+                    // A typed index is handled even when out of bounds or detached. It never
+                    // resolves to a property on the object or its prototype.
+                    let width = int64 widthBits >>> 3
+                    let byteLength = int64 (hidden_slot_get objBits typedArrayByteLengthHiddenSlot) >>> 3
+                    let byteOffset = int64 (hidden_slot_get objBits typedArrayByteOffsetHiddenSlot) >>> 3
+                    let buffer = hidden_slot_get objBits typedArrayBufferHiddenSlot
+                    let data = hidden_slot_get buffer arrayBufferDataHiddenSlot
+                    let relative = idx * width
+                    let start = byteOffset + relative
+                    let result =
+                        if data = Val jsNull || idx < 0L || width <= 0L || relative > byteLength - width || byteOffset < 0L then
+                            int64 jsUndefined
+                        elif objectHeapTag (int64 data) = 4L then
+                            let arr = Arr.open_ data
+                            if start > Arr.length arr - width then int64 jsUndefined
                             else
-                                let objHdr = JsObject.header objAbs
-                                let readObjectSlot hdr slotIndex =
-                                    extend32 (int64 (((JsObject.slotPtr hdr slotIndex) .*-> fun s -> s.Value) |> deref))
-                                let typedArrayLengthSlot = 1L
-                                let typedArrayByteOffsetSlot = 3L
-                                let typedArrayBufferSlot = 4L
-                                if JsObject.publicSlotCapacity objHdr <= typedArrayBufferSlot then
-                                    3L
-                                else
-                                    let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
-                                    let elemBytes = if (int64 elemBytesBits &&& 7L) = 1L then int64 elemBytesBits >>> 3 else 0L
-                                    if int64 elemBytes <> 1L && int64 elemBytes <> 2L && int64 elemBytes <> 4L && int64 elemBytes <> 8L then
-                                        3L
-                                    else
-                                        let lengthBits = readObjectSlot objHdr typedArrayLengthSlot
-                                        let length = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-                                        let byteOffsetBits = readObjectSlot objHdr typedArrayByteOffsetSlot
-                                        let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
-                                        let bufferBits = normalizeHeapBits (readObjectSlot objHdr typedArrayBufferSlot)
-                                        if (bufferBits &&& 7L) <> 0L || bufferBits = 0L then
-                                            store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                                            3L
-                                        else
-                                            let mutable bufferAbs = toAbsolute (Val (int32 bufferBits))
-                                            let mutable bufferTag = int64 (load32int bufferAbs) &&& 0xFFL
-                                            while bufferTag = 7L do
-                                                let fwd = int64 (load32i (bufferAbs + 4L))
-                                                bufferAbs <- toAbsolute (Val (int32 fwd))
-                                                bufferTag <- int64 (load32int bufferAbs) &&& 0xFFL
-                                            if bufferTag <> 2L then
-                                                store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                                                3L
-                                            else
-                                                let dataBits = normalizeHeapBits (int64 (hidden_slot_get (Val (int32 bufferBits)) arrayBufferDataHiddenSlot))
-                                                if objectHeapTag dataBits <> 4L then
-                                                    store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                                                    3L
-                                                else
-                                                    store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                                                    if idx >= length then
-                                                        3L
-                                                    else
-                                                        let byteIndex = byteOffset + idx * elemBytes
-                                                        let dataArr = Arr.open_ (Val (int32 dataBits))
-                                                        let readByte (off: int64) =
-                                                            let raw = int64 (Arr.get dataArr off)
-                                                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                                                        let value =
-                                                            if int64 elemBytes = 1L then
-                                                                readByte byteIndex
-                                                            elif int64 elemBytes = 2L then
-                                                                readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8)
-                                                            elif int64 elemBytes = 4L then
-                                                                readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8) ||| (readByte (byteIndex + 2L) <<< 16) ||| (readByte (byteIndex + 3L) <<< 24)
-                                                            else
-                                                                readByte byteIndex
-                                                        if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
-                    let fastResult = tryFast ()
-                    let hasTypedArrayMetadata () =
-                        let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
-                        if (int64 elemBytesBits &&& 7L) <> 1L then
-                            0L
-                        else
-                            let elemBytes = int64 elemBytesBits >>> 3
-                            if int64 elemBytes = 1L || int64 elemBytes = 2L || int64 elemBytes = 4L || int64 elemBytes = 8L then 1L else 0L
-                    if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
-                        fastResult
-                    elif allowOrdinaryMissSkip <> 0L && hasTypedArrayMetadata () = 0L && ordinaryNumericMissCanSkipNamedLookup (int64 objBits) <> 0L then
-                        store64i(ctxAddr + propertyLookupFoundOffset) 2L |> ignore
-                        3L
-                    else
-                        let tryMetadata () =
-                            let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
-                            let elemBytes = if (int64 elemBytesBits &&& 7L) = 1L then int64 elemBytesBits >>> 3 else 0L
-                            if int64 elemBytes <> 1L && int64 elemBytes <> 2L && int64 elemBytes <> 4L && int64 elemBytes <> 8L then
-                                store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                                3L
-                            else
-                                let lengthBits = obj_get_by_name objBits ((Str.literal "length"))
-                                let lengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                                let byteOffsetBits = obj_get_by_name objBits ((Str.literal "byteOffset"))
-                                let byteOffsetFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                                let bufferBits = normalizeHeapBits (int64 (obj_get_by_name objBits ((Str.literal "buffer"))))
-                                let bufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                                if lengthFound = 0L || byteOffsetFound = 0L || bufferFound = 0L || (int64 lengthBits &&& 7L) <> 1L || (int64 byteOffsetBits &&& 7L) <> 1L || (bufferBits &&& 7L) <> 0L || bufferBits = 0L then
-                                    store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                                    3L
-                                else
-                                    let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get (Val (int32 bufferBits)) arrayBufferDataHiddenSlot))))
-                                    let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-                                    let hostChainBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostChainHiddenSlot
-                                    let hostOffsetBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostOffsetHiddenSlot
-                                    let hostLengthBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostLengthHiddenSlot
-                                    let hostChainId =
-                                        if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-                                    let hostOffset =
-                                        if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-                                    let hostLength =
-                                        if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else 0L
-                                    if not dataIsArray && (int64 hostChainId <= 0L || int64 hostLength <= 0L) then
-                                        store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                                        3L
-                                    else
-                                        store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                                        let length = int64 lengthBits >>> 3
-                                        if idx >= length then
-                                            3L
-                                        else
-                                            let byteOffset = int64 byteOffsetBits >>> 3
-                                            let byteIndex = byteOffset + idx * elemBytes
-                                            let readByte (off: int64) =
-                                                if dataIsArray then
-                                                    let dataArr = Arr.open_ (dataBits)
-                                                    let raw = int64 (Arr.get dataArr off)
-                                                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                                                elif off >= 0L && off < hostLength then
-                                                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + off))))
-                                                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                                                else
-                                                    0L
-                                            let value =
-                                                if int64 elemBytes = 1L then
-                                                    readByte byteIndex
-                                                elif int64 elemBytes = 2L then
-                                                    readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8)
-                                                elif int64 elemBytes = 4L then
-                                                    readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8) ||| (readByte (byteIndex + 2L) <<< 16) ||| (readByte (byteIndex + 3L) <<< 24)
-                                                else
-                                                    readByte byteIndex
-                                            if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
-                        tryMetadata ()
+                                let readByte off =
+                                    let raw = int64 (Arr.get arr off)
+                                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 255L else 0L
+                                let value =
+                                    if width = 2L then readByte start ||| (readByte (start + 1L) <<< 8)
+                                    elif width = 4L then
+                                        readByte start ||| (readByte (start + 1L) <<< 8) |||
+                                        (readByte (start + 2L) <<< 16) ||| (readByte (start + 3L) <<< 24)
+                                    else readByte start
+                                if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
+                        elif data = Val jsUndefined then
+                            let chain = hidden_slot_get buffer arrayBufferHostChainHiddenSlot
+                            let hostOffset = int64 (hidden_slot_get buffer arrayBufferHostOffsetHiddenSlot) >>> 3
+                            let hostLength = int64 (hidden_slot_get buffer arrayBufferHostLengthHiddenSlot) >>> 3
+                            let readByte off =
+                                if off < hostLength then
+                                    let raw = browser_buffer_u8 (int64 chain) (int64 (mkSmi (int32 (hostOffset + off))))
+                                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 255L else 0L
+                                else 0L // a lazy chain may cover only a zero-filled buffer's prefix
+                            let value =
+                                if width = 2L then readByte start ||| (readByte (start + 1L) <<< 8)
+                                elif width = 4L then
+                                    readByte start ||| (readByte (start + 1L) <<< 8) |||
+                                    (readByte (start + 2L) <<< 16) ||| (readByte (start + 3L) <<< 24)
+                                else readByte start
+                            if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
+                        else int64 jsUndefined
+                    store64i (ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                    result
             let immediatePrimitiveKeyName (bits: int64) =
                 if bits = int64 jsUndefined then int64 (Str.literal "undefined")
                 elif bits = int64 jsNull then int64 (Str.literal "null")
@@ -10129,19 +10106,10 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                             else
                                 named
                     else
-                        let idx = parseArrayIndexString (int64 liveKey)
-                        let sym = name_symbol_try_find_by_string (Val (int32 liveKey))
-                        store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
-                        let named = int64 (obj_get_by_name obj (Val (int32 liveKey)))
-                        let result =
-                            if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
-                                int64 (objDynMapRead obj liveKey obj)
-                            else
-                                named
-                        if load64i(ctxAddr + propertyLookupFoundOffset) = 0L && idx >= 0L then
-                            tryTypedArrayElement obj idx 0L
-                        else
-                            result
+                        let parseIndex = %(typedArrayStringIndex ())
+                        let width = hidden_slot_get obj typedArrayBytesPerElementHiddenSlot
+                        let idx = if (int64 width &&& 7L) = 1L then parseIndex liveKey (keyNeedsString <> 0L) else -1L
+                        if idx <> -1L then tryTypedArrayElement obj idx 0L else getNamedKey obj liveKey
                 elif keyHeapTag = 5L then
                     let liveKey = Val (int32 (normalizeHeapBits (heapRef keyAbs)))
                     let keyName = symbolKeyToString (int64 liveKey)
@@ -10169,27 +10137,13 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                         let objTag = objectHeapTag (int64 obj)
                         if objTag = 4L then
                             int64 (arr_get obj (Val (int32 keySmi)))
-                        elif ordinaryNumericMissCanSkipNamedLookup (int64 obj) <> 0L then
-                            3L
                         else
-                            let rootObj = nativeScratchRootAddr 0L
-                            let rootKey = nativeScratchRootAddr 1L
-                            store64i rootObj (int64 obj) |> ignore
-                            let keyName = intKeyToString signedInt
-                            store64i rootKey keyName |> ignore
-                            let sym = name_symbol_try_find_by_string (Val (int32 (load64i rootKey)))
-                            let result =
-                                store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
-                                let named = int64 (obj_get_by_name (Val (int32 (load64i rootObj))) (Val (int32 (load64i rootKey))))
-                                named
-                            let result =
-                                if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
-                                    tryTypedArrayElement (Val (int32 (load64i rootObj))) signedInt 0L
-                                else
-                                    result
-                            store64i rootObj 0L |> ignore
-                            store64i rootKey 0L |> ignore
-                            result
+                            let typedResult = tryTypedArrayElement obj signedInt 1L
+                            let found = load64i (ctxAddr + propertyLookupFoundOffset)
+                            if found <> 0L then typedResult
+                            else
+                                let keyName = Val (int32 (intKeyToString signedInt))
+                                getNamedKey obj keyName
                 else
                     3L
             else
@@ -10201,7 +10155,6 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
 let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
     let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
     let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
-    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let companionSlots = int64 Js.Object.JsObject.MAX_SLOTS
     let numFormatCellAddr = Js.QuoteLang.JsHeap.numFormatCellAddress + 8L
     let quot = <@
@@ -10289,19 +10242,6 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                         abs <- toAbsolute (Val (int32 fwd))
                         tag <- int64 (load32int abs) &&& 0xFFL
                     tag
-            let extend32 (raw: int64) =
-                if (raw &&& 0x80000000L) <> 0L then raw ||| 0xFFFFFFFF00000000L else raw
-            let hasObjectShapeId (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    0L
-                else
-                    let mutable abs = toAbsolute (Val (int32 bits))
-                    let mutable tag = int64 (load32int abs) &&& 0xFFL
-                    while tag = 7L do
-                        let fwd = int64 (load32i (abs + 4L))
-                        abs <- toAbsolute (Val (int32 fwd))
-                        tag <- int64 (load32int abs) &&& 0xFFL
-                    if (int64 (load32int (abs + 4L)) &&& 0xFFL) = 2L then 1L else 0L
             let isLengthString (bits: int64) =
                 let s = Str.open_ (Val (int32 bits))
                 Str.length s = 6L &&
@@ -10326,138 +10266,36 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     i <- i + 1L
                 if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
             let tryTypedArraySetElement (objBits: Val) (idx: int64) (newValue: Val) =
-                if idx < 0L then
-                    0L
+                let widthBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
+                if (int64 widthBits &&& 7L) <> 1L then 0L
                 else
-                    let valueToInt (bits: int64) =
-                        if (bits &&& 7L) = 1L then
-                            bits >>> 3
-                        elif (bits &&& 7L) = 0L && bits <> 0L then
-                            let abs = toAbsolute (Val (int32 bits))
-                            if load8i abs = 0L then FloatI.toInt (Num.bits abs) else 0L
-                        elif bits = int64 jsTrue then 1L
-                        else 0L
-                    let tryFast () =
-                        if ((int64 objBits) &&& 7L) <> 0L || (int64 objBits) = 0L then
-                            0L
-                        else
-                            let mutable objAbs = toAbsolute (objBits)
-                            let mutable objTag = int64 (load32int objAbs) &&& 0xFFL
-                            while objTag = 7L do
-                                let fwd = int64 (load32i (objAbs + 4L))
-                                objAbs <- toAbsolute (Val (int32 fwd))
-                                objTag <- int64 (load32int objAbs) &&& 0xFFL
-                            if objTag <> 2L then
-                                0L
-                            else
-                                let objHdr = JsObject.header objAbs
-                                let readObjectSlot hdr slotIndex =
-                                    extend32 (int64 (((JsObject.slotPtr hdr slotIndex) .*-> fun s -> s.Value) |> deref))
-                                let typedArrayLengthSlot = 1L
-                                let typedArrayByteOffsetSlot = 3L
-                                let typedArrayBufferSlot = 4L
-                                if JsObject.publicSlotCapacity objHdr <= typedArrayBufferSlot then
-                                    0L
-                                else
-                                    let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
-                                    let elemBytes = if (int64 elemBytesBits &&& 7L) = 1L then int64 elemBytesBits >>> 3 else 0L
-                                    if int64 elemBytes <> 1L && int64 elemBytes <> 2L && int64 elemBytes <> 4L && int64 elemBytes <> 8L then
-                                        0L
-                                    else
-                                        let lengthBits = readObjectSlot objHdr typedArrayLengthSlot
-                                        let length = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-                                        let byteOffsetBits = readObjectSlot objHdr typedArrayByteOffsetSlot
-                                        let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
-                                        let bufferBits = normalizeHeapBits (readObjectSlot objHdr typedArrayBufferSlot)
-                                        if (bufferBits &&& 7L) <> 0L || bufferBits = 0L then
-                                            0L
-                                        else
-                                            let mutable bufferAbs = toAbsolute (Val (int32 bufferBits))
-                                            let mutable bufferTag = int64 (load32int bufferAbs) &&& 0xFFL
-                                            while bufferTag = 7L do
-                                                let fwd = int64 (load32i (bufferAbs + 4L))
-                                                bufferAbs <- toAbsolute (Val (int32 fwd))
-                                                bufferTag <- int64 (load32int bufferAbs) &&& 0xFFL
-                                            if bufferTag <> 2L then
-                                                0L
-                                            else
-                                                let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get (Val (int32 bufferBits)) arrayBufferDataHiddenSlot))))
-                                                if objectHeapTag (int64 dataBits) <> 4L then
-                                                    0L
-                                                else
-                                                    if idx >= length then
-                                                        1L
-                                                    else
-                                                        let dataArr = Arr.open_ (dataBits)
-                                                        let writeByte (off: int64) (b: int64) =
-                                                            Arr.set dataArr off (mkSmi (int32 (b &&& 0xFFL)))
-                                                        let byteIndex = byteOffset + idx * elemBytes
-                                                        let v = valueToInt (int64 newValue)
-                                                        if int64 elemBytes = 1L then
-                                                            writeByte byteIndex v
-                                                        elif int64 elemBytes = 2L then
-                                                            writeByte byteIndex v
-                                                            writeByte (byteIndex + 1L) (v >>> 8)
-                                                        elif int64 elemBytes = 4L then
-                                                            writeByte byteIndex v
-                                                            writeByte (byteIndex + 1L) (v >>> 8)
-                                                            writeByte (byteIndex + 2L) (v >>> 16)
-                                                            writeByte (byteIndex + 3L) (v >>> 24)
-                                                        else
-                                                            writeByte byteIndex v
-                                                        1L
-                    let fastFound = tryFast ()
-                    if fastFound <> 0L then
-                        1L
-                    else
-                        let tryMetadata () =
-                            let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
-                            let elemBytes = if (int64 elemBytesBits &&& 7L) = 1L then int64 elemBytesBits >>> 3 else 0L
-                            if int64 elemBytes <> 1L && int64 elemBytes <> 2L && int64 elemBytes <> 4L && int64 elemBytes <> 8L then
-                                0L
-                            else
-                                let lengthBits = obj_get_by_name objBits ((Str.literal "length"))
-                                let lengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                                let byteOffsetBits = obj_get_by_name objBits ((Str.literal "byteOffset"))
-                                let byteOffsetFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                                let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name objBits ((Str.literal "buffer"))))))
-                                let bufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                                if lengthFound = 0L || byteOffsetFound = 0L || bufferFound = 0L || (int64 lengthBits &&& 7L) <> 1L || (int64 byteOffsetBits &&& 7L) <> 1L || ((int64 bufferBits) &&& 7L) <> 0L || (int64 bufferBits) = 0L then
-                                    0L
-                                else
-                                    let dataBits =
-                                        let dataBits0 = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get bufferBits arrayBufferDataHiddenSlot))))
-                                        if objectHeapTag (int64 dataBits0) = 4L then
-                                            dataBits0
-                                        else
-                                            Val (int32 (normalizeHeapBits (int64 (js_array_buffer_materialize_host_data bufferBits))))
-                                    if objectHeapTag (int64 dataBits) <> 4L then
-                                        0L
-                                    else
-                                        let length = int64 lengthBits >>> 3
-                                        if idx >= length then
-                                            1L
-                                        else
-                                            let byteOffset = int64 byteOffsetBits >>> 3
-                                            let dataArr = Arr.open_ (dataBits)
-                                            let writeByte (off: int64) (b: int64) =
-                                                Arr.set dataArr off (mkSmi (int32 (b &&& 0xFFL)))
-                                            let byteIndex = byteOffset + idx * elemBytes
-                                            let v = valueToInt (int64 newValue)
-                                            if int64 elemBytes = 1L then
-                                                writeByte byteIndex v
-                                            elif int64 elemBytes = 2L then
-                                                writeByte byteIndex v
-                                                writeByte (byteIndex + 1L) (v >>> 8)
-                                            elif int64 elemBytes = 4L then
-                                                writeByte byteIndex v
-                                                writeByte (byteIndex + 1L) (v >>> 8)
-                                                writeByte (byteIndex + 2L) (v >>> 16)
-                                                writeByte (byteIndex + 3L) (v >>> 24)
-                                            else
-                                                writeByte byteIndex v
-                                            1L
-                        tryMetadata ()
+                    let width = int64 widthBits >>> 3
+                    let byteLength = int64 (hidden_slot_get objBits typedArrayByteLengthHiddenSlot) >>> 3
+                    let relative = idx * width
+                    if idx >= 0L && width > 0L && relative <= byteLength - width then
+                        let buffer = hidden_slot_get objBits typedArrayBufferHiddenSlot
+                        let backing = hidden_slot_get buffer arrayBufferDataHiddenSlot
+                        let data =
+                            if backing = Val jsUndefined then js_array_buffer_materialize_host_data buffer
+                            else backing
+                        if objectHeapTag (int64 data) = 4L then
+                            let byteOffset = int64 (hidden_slot_get objBits typedArrayByteOffsetHiddenSlot) >>> 3
+                            let start = byteOffset + relative
+                            let arr = Arr.open_ data
+                            if byteOffset >= 0L && start <= Arr.length arr - width then
+                                let bits = int64 newValue
+                                let value =
+                                    if (bits &&& 7L) = 1L then bits >>> 3
+                                    elif objectHeapTag bits = 0L then FloatI.toInt (Num.bits (toAbsolute newValue))
+                                    elif bits = int64 jsTrue then 1L
+                                    else 0L
+                                let writeByte off b = Arr.set arr off (mkSmi (int32 (b &&& 255L)))
+                                writeByte start value
+                                if width = 2L || width = 4L then writeByte (start + 1L) (value >>> 8)
+                                if width = 4L then
+                                    writeByte (start + 2L) (value >>> 16)
+                                    writeByte (start + 3L) (value >>> 24)
+                    1L
             let setArrayLength (objBits: Val) (newValue: Val) =
                 let newLen =
                     if (int64 newValue) &&& 7L = 1L then (int64 newValue) >>> 3
@@ -10656,8 +10494,10 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                                 store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
                                 setArrayNamedProperty (obj) ((Val (int32 liveKey))) (value)
                     else
-                        let idx = parseArrayIndexString (int64 liveKey)
-                        let typedFound = if idx >= 0L then tryTypedArraySetElement (obj) idx (value) else 0L
+                        let parseIndex = %(typedArrayStringIndex ())
+                        let width = hidden_slot_get obj typedArrayBytesPerElementHiddenSlot
+                        let idx = if (int64 width &&& 7L) = 1L then parseIndex liveKey (keyNeedsString <> 0L) else -1L
+                        let typedFound = if idx <> -1L then tryTypedArraySetElement obj idx value else 0L
                         if typedFound <> 0L then
                             (int64 value)
                         else
@@ -15178,6 +15018,23 @@ let createJsNumberConstructorBootstrapBuiltin () : Builtin =
     @>
     defineBuiltin "js_number_constructor_bootstrap" quot.Raw
 
+let private initializeTypedArrayBounds = <@
+    fun (view: Val) (buffer: Val) (length: int64) (offset: int64) (size: int64) (width: Val) ->
+        let offsetBits = mkSmi (int32 offset)
+        let sizeBits = mkSmi (int32 size)
+        // Wasm-backed views inherit getters deriving bounds from the buffer, rather
+        // than keeping stale public data properties after a successful grow.
+        if hidden_slot_get buffer Js.QuoteLang.JsHeap.HiddenSlot.wasmMemoryOwner = Val jsUndefined then
+            objSetNamedObjectPropStruct view (Str.literal "length") (mkSmi (int32 length)) |> ignore
+            objSetNamedObjectPropStruct view (Str.literal "byteLength") sizeBits |> ignore
+            objSetNamedObjectPropStruct view (Str.literal "byteOffset") offsetBits |> ignore
+            objSetNamedObjectPropStruct view (Str.literal "buffer") buffer |> ignore
+        hidden_slot_set view typedArrayBufferHiddenSlot buffer |> ignore
+        hidden_slot_set view typedArrayByteOffsetHiddenSlot offsetBits |> ignore
+        hidden_slot_set view typedArrayByteLengthHiddenSlot sizeBits |> ignore
+        hidden_slot_set view typedArrayBytesPerElementHiddenSlot width |> ignore
+@>
+
 let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: string) (builtinName: string) (elementBytes: int64) : Builtin =
     let typedArraySetFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySetFn"))
     let typedArraySubarrayFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySubarrayFn"))
@@ -15204,17 +15061,6 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                     if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
                 else
                     0L
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable abs = toAbsolute (Val (int32 bits))
-                    let mutable tag = int64 (load32int abs) &&& 0xFFL
-                    while tag = 7L do
-                        let fwd = int64 (load32i (abs + 4L))
-                        abs <- toAbsolute (Val (int32 fwd))
-                        tag <- int64 (load32int abs) &&& 0xFFL
-                    tag
             let stringEquals (leftBits: int64) (rightBits: int64) =
                 if leftBits = rightBits then
                     true
@@ -15285,6 +15131,7 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                         let bufferBits = (obj_create_default 0L)
                         objSetNamedObjectPropStruct bufferBits ((Str.literal "byteLength")) ((mkSmi (int32 byteLength))) |> ignore
                         hidden_slot_set bufferBits arrayBufferDataSlot (Val jsUndefined) |> ignore
+                        hidden_slot_set bufferBits Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength (mkSmi (int32 byteLength)) |> ignore
                         let hostChainBits = int64 (mkSmi (int32 chainId))
                         let hostOffsetBits = int64 (mkSmi 0)
                         let hostLengthBits = int64 (mkSmi (int32 byteLength))
@@ -15304,31 +15151,20 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                     let sourceElemBytesBits = hidden_slot_get value typedArrayBytesPerElementSlot
                     let sourceIsTypedArray = (int64 sourceElemBytesBits &&& 7L) = 1L
                     if sourceIsTypedArray then
-                        let lengthBits = obj_get_by_name value ((Str.literal "length"))
-                        length <- if (int64 lengthBits &&& 7L) = 1L then (int64 lengthBits) >>> 3 else 0L
+                        let sourceBufferBits = hidden_slot_get value typedArrayBufferHiddenSlot
+                        let sourceData = hidden_slot_get sourceBufferBits arrayBufferDataHiddenSlot
+                        if sourceData = Val jsNull then js_throw_buffer_type_error () |> ignore
+                        let sourceByteLength = int64 (hidden_slot_get value typedArrayByteLengthHiddenSlot) >>> 3
+                        length <- sourceByteLength / (int64 sourceElemBytesBits >>> 3)
                         let sourceCtorBits = hidden_slot_get value typedArrayCtorNameSlot
                         let mutable hostCopyBuffer = Val 0
-                        if int64 sourceCtorBits <> int64 jsUndefined && stringEquals (int64 sourceCtorBits) ctorNameBits then
-                            let sourceByteOffsetBits = obj_get_by_name value ((Str.literal "byteOffset"))
-                            let sourceByteOffsetFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                            let sourceBufferBits = obj_get_by_name value ((Str.literal "buffer"))
-                            let sourceBufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                            if sourceByteOffsetFound <> 0L && sourceBufferFound <> 0L && (int64 sourceByteOffsetBits &&& 7L) = 1L && (int64 sourceBufferBits &&& 7L) = 0L && int64 sourceBufferBits <> 0L then
-                                let dataBits = hidden_slot_get sourceBufferBits arrayBufferDataHiddenSlot
-                                let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-                                if not dataIsArray then
-                                    let hostChainBits = hidden_slot_get sourceBufferBits arrayBufferHostChainHiddenSlot
-                                    let hostOffsetBits = hidden_slot_get sourceBufferBits arrayBufferHostOffsetHiddenSlot
-                                    let hostLengthBits = hidden_slot_get sourceBufferBits arrayBufferHostLengthHiddenSlot
-                                    if (int64 hostChainBits &&& 7L) = 1L && (int64 hostOffsetBits &&& 7L) = 1L && (int64 hostLengthBits &&& 7L) = 1L then
-                                        let sourceElemBytes = int64 sourceElemBytesBits >>> 3
-                                        let sourceByteLength = length * sourceElemBytes
-                                        let sourceByteOffset = int64 sourceByteOffsetBits >>> 3
-                                        let hostChainId = int64 hostChainBits >>> 3
-                                        let hostOffset = int64 hostOffsetBits >>> 3
-                                        let hostLength = int64 hostLengthBits >>> 3
-                                        if sourceByteLength > 0L && int64 sourceByteOffset >= 0L && sourceByteOffset <= hostLength && sourceByteLength <= hostLength - int64 sourceByteOffset then
-                                            hostCopyBuffer <- createHostBackedArrayBuffer sourceByteLength hostChainId (hostOffset + int64 sourceByteOffset)
+                        if sourceData = Val jsUndefined && stringEquals (int64 sourceCtorBits) ctorNameBits then
+                            let sourceByteOffset = int64 (hidden_slot_get value typedArrayByteOffsetHiddenSlot) >>> 3
+                            let hostChain = int64 (hidden_slot_get sourceBufferBits arrayBufferHostChainHiddenSlot) >>> 3
+                            let hostOffset = int64 (hidden_slot_get sourceBufferBits arrayBufferHostOffsetHiddenSlot) >>> 3
+                            let hostLength = int64 (hidden_slot_get sourceBufferBits arrayBufferHostLengthHiddenSlot) >>> 3
+                            if sourceByteLength > 0L && sourceByteOffset >= 0L && sourceByteLength <= hostLength - sourceByteOffset then
+                                hostCopyBuffer <- createHostBackedArrayBuffer sourceByteLength hostChain (hostOffset + sourceByteOffset)
                         if (int64 hostCopyBuffer) <> 0L then
                             sourceBuffer <- hostCopyBuffer
                             byteOffset <- 0L
@@ -15336,26 +15172,22 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                             copySource <- value
                     else
                         let dataBits = hidden_slot_get value arrayBufferDataHiddenSlot
-                        let hasBacking = int64 dataBits <> int64 jsUndefined
-                        let byteLengthBits = obj_get_by_name value ((Str.literal "byteLength"))
-                        let byteLengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                        let hostChainBits = hidden_slot_get value arrayBufferHostChainHiddenSlot
-                        let hasHostChain =
-                            (int64 hostChainBits &&& 7L) = 1L
-                            && (int64 hostChainBits >>> 3) > 0L
-                        if (hasBacking || hasHostChain) && byteLengthFound <> 0L && (int64 byteLengthBits &&& 7L) = 1L then
-                            let sourceByteLength = int64 byteLengthBits >>> 3
+                        if dataBits = Val jsNull then js_throw_buffer_type_error () |> ignore
+                        let bufferLength = %arrayBufferLogicalByteLength
+                        let sourceByteLength = bufferLength value
+                        if sourceByteLength >= 0L then
                             sourceBuffer <- value
                             byteOffset <- valueToLength (int64 byteOffsetArg)
-                            if byteOffset < 0L then byteOffset <- 0L
-                            if byteOffset > sourceByteLength then byteOffset <- (int64 sourceByteLength)
-                            if (int64 lengthArg) <> int64 jsUndefined then
+                            let width = elementBytesBits >>> 3
+                            if byteOffset < 0L || byteOffset > sourceByteLength || byteOffset % width <> 0L then
+                                js_throw_range_error () |> ignore
+                            let available = sourceByteLength - byteOffset
+                            if lengthArg <> Val jsUndefined then
                                 length <- valueToLength (int64 lengthArg)
-                                if length < 0L then length <- 0L
-                                let maxLength = (sourceByteLength - byteOffset) / (elementBytesBits >>> 3)
-                                if length > maxLength then length <- maxLength
+                                if length < 0L || length > available / width then js_throw_range_error () |> ignore
                             else
-                                length <- (sourceByteLength - byteOffset) / (elementBytesBits >>> 3)
+                                if available % width <> 0L then js_throw_range_error () |> ignore
+                                length <- available / width
                         else
                             let lengthBits = obj_get_by_name value ((Str.literal "length"))
                             if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L && (int64 lengthBits &&& 7L) = 1L then
@@ -15368,18 +15200,13 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
             if length < 0L then
                 length <- 0L
 
+            if length > 268435455L / (elementBytesBits >>> 3) then js_throw_range_error () |> ignore
             let byteLength = length * (elementBytesBits >>> 3)
             if (int64 sourceBuffer) = 0L then
                 sourceBuffer <- createArrayBuffer byteLength
             let viewBits = (obj_create_default 0L)
-            objSetNamedObjectPropStruct viewBits ((Str.literal "length")) ((mkSmi (int32 length))) |> ignore
-            objSetNamedObjectPropStruct viewBits ((Str.literal "byteLength")) ((mkSmi (int32 byteLength))) |> ignore
-            objSetNamedObjectPropStruct viewBits ((Str.literal "byteOffset")) ((mkSmi (int32 byteOffset))) |> ignore
-            objSetNamedObjectPropStruct viewBits ((Str.literal "buffer")) sourceBuffer |> ignore
-            hidden_slot_set viewBits typedArrayBufferHiddenSlot sourceBuffer |> ignore
-            hidden_slot_set viewBits typedArrayByteOffsetHiddenSlot (Val (int32 (mkSmi (int32 byteOffset)))) |> ignore
-            hidden_slot_set viewBits typedArrayByteLengthHiddenSlot (Val (int32 (mkSmi (int32 byteLength)))) |> ignore
-            hidden_slot_set viewBits typedArrayBytesPerElementSlot (Val (int32 elementBytesBits)) |> ignore
+            let initBounds = %initializeTypedArrayBounds
+            initBounds viewBits sourceBuffer length byteOffset byteLength (Val (int32 elementBytesBits))
             hidden_slot_set viewBits typedArrayCtorNameSlot (Val (int32 ctorNameBits)) |> ignore
             hidden_slot_set viewBits typedArrayToStringTagSlot (Val (int32 toStringTagBits)) |> ignore
             let proto = getGlobalPrototype (Val (int32 ctorNameBits))
@@ -15435,6 +15262,7 @@ let createJsArrayBufferConstructorBuiltin (ctxAddr: int64) : Builtin =
                 Arr.finish data
             let mutable length = valueToLength lengthValue
             if length < 0L then length <- 0L
+            if length > 268435455L then js_throw_range_error () |> ignore
             let bufferBits = (obj_create_default 0L)
             objSetNamedObjectPropStruct bufferBits ((Str.literal "byteLength")) ((mkSmi (int32 length))) |> ignore
             let dataBits = allocBackingArray length
@@ -15544,6 +15372,7 @@ let createJsArrayBufferSliceBuiltin (ctxAddr: int64) : Builtin =
                         let bufferBits = (obj_create_default 0L)
                         objSetNamedObjectPropStruct bufferBits ((Str.literal "byteLength")) ((mkSmi (int32 byteLength))) |> ignore
                         hidden_slot_set bufferBits arrayBufferDataSlot (Val jsUndefined) |> ignore
+                        hidden_slot_set bufferBits Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength (mkSmi (int32 byteLength)) |> ignore
                         hidden_slot_set bufferBits arrayBufferHostChainHiddenSlot ((mkSmi (int32 chainId))) |> ignore
                         hidden_slot_set bufferBits arrayBufferHostOffsetHiddenSlot ((mkSmi 0)) |> ignore
                         hidden_slot_set bufferBits arrayBufferHostLengthHiddenSlot ((mkSmi (int32 byteLength))) |> ignore
@@ -15552,10 +15381,11 @@ let createJsArrayBufferSliceBuiltin (ctxAddr: int64) : Builtin =
                             objSetNamedObjectProp bufferBits ((Str.literal "__proto__")) proto |> ignore
                         bufferBits
             let bufferBits = Val (int32 (normalizeHeapBits thisArg))
-            if (int64 bufferBits) = 0L || ((int64 bufferBits) &&& 7L) <> 0L || objectHeapTag (int64 bufferBits) <> 2L then
-                int64 jsUndefined
+            let bufferLength = %arrayBufferLogicalByteLength
+            let sourceLength = bufferLength bufferBits
+            if sourceLength < 0L then
+                js_throw_buffer_type_error ()
             else
-                let sourceLength = smiValueOrZero (int64 (obj_get_by_name bufferBits ((Str.literal "byteLength"))))
                 let beginIdx = clampIndex (valueToInteger (int64 startValue)) sourceLength
                 let endIdx =
                     if (int64 endValue) = int64 jsUndefined then sourceLength
@@ -15572,9 +15402,7 @@ let createJsArrayBufferSliceBuiltin (ctxAddr: int64) : Builtin =
                     && (int64 hostOffsetBits &&& 7L) = 1L
                     && (int64 hostLengthBits &&& 7L) = 1L
                 let hostOffset = smiValueOrZero (int64 hostOffsetBits)
-                let hostLength =
-                    let raw = smiValueOrZero (int64 hostLengthBits)
-                    if raw > 0L || sourceLength <= 0L then raw else sourceLength
+                let hostLength = smiValueOrZero (int64 hostLengthBits)
                 let mutable resultBuffer = Val 0
                 if not dataIsArray && not hasHostBacking then
                     int64 jsUndefined
@@ -15615,46 +15443,47 @@ let createJsArrayBufferIsViewBuiltin () : Builtin =
     @>
     defineBuiltin "js_array_buffer_is_view" quot.Raw
 
+let private dataViewInteger = <@ fun (value: Val) ->
+    if (int32 value &&& 7) = 1 then int64 (decodeSmi value)
+    elif int32 value <> 0 && (int32 value &&& 7) = 0 then
+        let addr = toAbsolute value
+        if int64 (load8i addr) = 0L then
+            let bits = Num.bits addr
+            if (bits &&& 0x7FFFFFFFFFFFFFFFL) > 0x7FF0000000000000L then 0L else FloatI.toInt bits
+        else 0L
+    elif int32 value = int32 jsTrue then 1L else 0L @>
+
 let createJsDataViewConstructorBuiltin (ctxAddr: int64) : Builtin =
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let dataViewBrandSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand
     let dataViewBufferSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBuffer
     let dataViewByteOffsetSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewByteOffset
     let dataViewByteLengthSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewByteLength
+    let wasmOwnerSlot = Js.QuoteLang.JsHeap.HiddenSlot.wasmMemoryOwner
     let quot = <@
         fun (bufferValue: Val) (byteOffsetValue: Val) (byteLengthValue: Val) ->
-            let valueToLength (bits: int64) =
-                let tag = bits &&& 7L
-                if tag = 1L then
-                    int64 (decodeSmi (Val (int32 bits)))
-                elif tag = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
-                else
-                    0L
-            let mutable sourceLength = 0L
-            if (int64 bufferValue) <> 0L && ((int64 bufferValue) &&& 7L) = 0L then
-                let byteLengthBits = obj_get_by_name bufferValue ((Str.literal "byteLength"))
-                if (int64 byteLengthBits &&& 7L) = 1L then sourceLength <- (int64 byteLengthBits) >>> 3
-            let mutable byteOffset = valueToLength (int64 byteOffsetValue)
-            let mutable invalidRange = byteOffset < 0L || byteOffset > sourceLength
-            let mutable byteLength =
-                if (int64 byteLengthValue) <> int64 jsUndefined then valueToLength (int64 byteLengthValue)
-                else sourceLength - byteOffset
-            if byteLength < 0L || byteOffset + byteLength > sourceLength then invalidRange <- true
-            if invalidRange then
-                js_throw_dataview_range_error () |> ignore
-            let viewBits = (obj_create_default 0L)
-            objSetNamedObjectPropStruct viewBits ((Str.literal "buffer")) bufferValue |> ignore
-            objSetNamedObjectPropStruct viewBits ((Str.literal "byteOffset")) ((mkSmi (int32 byteOffset))) |> ignore
-            objSetNamedObjectPropStruct viewBits ((Str.literal "byteLength")) ((mkSmi (int32 byteLength))) |> ignore
+            let toInteger = %dataViewInteger
+            let bufferLength = %arrayBufferLogicalByteLength
+            let sourceLength = bufferLength bufferValue
+            if sourceLength < 0L then js_throw_buffer_type_error () |> ignore
+            let byteOffset = toInteger byteOffsetValue
+            if byteOffset < 0L || byteOffset > sourceLength then js_throw_dataview_range_error () |> ignore
+            let byteLength =
+                if int32 byteLengthValue = int32 jsUndefined then sourceLength - byteOffset
+                else toInteger byteLengthValue
+            if byteLength < 0L || byteLength > sourceLength - byteOffset then js_throw_dataview_range_error () |> ignore
+            let viewBits = obj_create_default 0L
+            if int32 (hidden_slot_get bufferValue wasmOwnerSlot) = int32 jsUndefined then
+                objSetNamedObjectPropStruct viewBits (Str.literal "buffer") bufferValue |> ignore
+                objSetNamedObjectPropStruct viewBits (Str.literal "byteOffset") (mkSmi (int32 byteOffset)) |> ignore
+                objSetNamedObjectPropStruct viewBits (Str.literal "byteLength") (mkSmi (int32 byteLength)) |> ignore
+                let tagName = Str.literal "__dataViewToStringTag"
+                objSetNamedObjectPropStruct viewBits tagName (Str.literal "[object DataView]") |> ignore
+                obj_set_prop_flags viewBits tagName (int64 (mkSmi 5)) |> ignore
             hidden_slot_set viewBits dataViewBrandSlot (Val (int32 (mkSmi 1))) |> ignore
             hidden_slot_set viewBits dataViewBufferSlot bufferValue |> ignore
             hidden_slot_set viewBits dataViewByteOffsetSlot (Val (int32 (mkSmi (int32 byteOffset)))) |> ignore
             hidden_slot_set viewBits dataViewByteLengthSlot (Val (int32 (mkSmi (int32 byteLength)))) |> ignore
-            let tagName = Str.literal "__dataViewToStringTag"
-            objSetNamedObjectPropStruct viewBits tagName (Str.literal "[object DataView]") |> ignore
-            obj_set_prop_flags viewBits tagName (int64 (mkSmi 5)) |> ignore
             let mutable globalThis = load32i(ctxAddr + globalThisOffset)
             if (int64 globalThis) <> 0L then
                 let ctor = (obj_get_by_name globalThis (Str.literal "DataView"))
@@ -15666,1167 +15495,271 @@ let createJsDataViewConstructorBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "js_dataview_constructor" quot.Raw
 
-let createJsDataViewGetUint8Builtin () : Builtin =
-    let perfEnabledAddr = builtinPerfEnabledAddr
-    let fastCounterAddr = dataViewGetUint8FastAddr
-    let slowCounterAddr = dataViewGetUint8SlowAddr
-    let missThisCounterAddr = dataViewGetUint8MissThisAddr
-    let missViewSlotsCounterAddr = dataViewGetUint8MissViewSlotsAddr
-    let missBufferCounterAddr = dataViewGetUint8MissBufferAddr
-    let missBufferSlotsCounterAddr = dataViewGetUint8MissBufferSlotsAddr
-    let missDataCounterAddr = dataViewGetUint8MissDataAddr
-    let missBoundsCounterAddr = dataViewGetUint8MissBoundsAddr
-    let lastBaseAddr = dataViewGetUint8LastBaseAddr
-    let lastIndexAddr = dataViewGetUint8LastIndexAddr
-    let lastByteIndexAddr = dataViewGetUint8LastByteIndexAddr
-    let lastDataLengthAddr = dataViewGetUint8LastDataLengthAddr
-    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-    let typedArrayBytesPerElementSlot = typedArrayBytesPerElementHiddenSlot
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) ->
-            let perfEnabled = load64i perfEnabledAddr <> 0L
-            let offsetLow0 = (int64 offsetValue) &&& 0xFFFFFFFFL
-            let offsetBits =
-                if (offsetLow0 &&& 0x80000000L) <> 0L then offsetLow0 ||| ~~~0xFFFFFFFFL else offsetLow0
-            let mutable idx = 0L
-            if (offsetBits &&& 7L) = 1L then
-                idx <- offsetBits >>> 3
-            elif offsetBits <> 0L && (offsetBits &&& 7L) = 0L then
-                let mutable offLive = offsetBits
-                let mutable offAbs = toAbsolute (Val (int32 offLive))
-                let mutable offTag = int64 (JsString.tag (JsString.header offAbs))
-                while offTag = 7L do
-                    offLive <- int64 (JsForwarding.forwarded (JsForwarding.header offAbs))
-                    offAbs <- toAbsolute (Val (int32 offLive))
-                    offTag <- int64 (JsString.tag (JsString.header offAbs))
-                if offTag = 0L then
-                    idx <- FloatI.toInt (Num.bits offAbs)
+// Return an absolute byte index only after checking the receiver, attachment, actual
+// backing capacity and the entire access against the view. No JS-visible property is read.
+let private dataViewCheckedIndex =
+    let brandSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand
+    let offsetSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewByteOffset
+    let lengthSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewByteLength
+    <@ fun (view: Val) (buffer: Val) (index: int64) (width: int64) ->
+        let bufferLength = %arrayBufferLogicalByteLength
+        if int32 (hidden_slot_get view brandSlot) <> int32 (mkSmi 1) then js_throw_buffer_type_error () |> ignore
+        let capacity = bufferLength buffer
+        if capacity < 0L then js_throw_buffer_type_error () |> ignore
+        let baseOffset = int64 (decodeSmi (hidden_slot_get view offsetSlot))
+        let length = int64 (decodeSmi (hidden_slot_get view lengthSlot))
+        if baseOffset < 0L || baseOffset > capacity || length < width || length > capacity - baseOffset || index < 0L || index > length - width then
+            js_throw_dataview_range_error () |> ignore
+        baseOffset + index @>
 
-            let normalizeHeapBits (bits: int64) =
-                if bits = 0L || (bits &&& 7L) <> 0L then bits
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    live
+let private dataViewReadBits width trackUint8 =
+    let bufferSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBuffer
+    let perfEnabled = builtinPerfEnabledAddr
+    let fast = dataViewGetUint8FastAddr
+    let lastBase = dataViewGetUint8LastBaseAddr
+    let lastIndex = dataViewGetUint8LastIndexAddr
+    let lastByte = dataViewGetUint8LastByteIndexAddr
+    let lastLength = dataViewGetUint8LastDataLengthAddr
+    <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
+        let toInteger = %dataViewInteger
+        let check = %dataViewCheckedIndex
+        let index = toInteger offset
+        let buffer = hidden_slot_get view bufferSlot
+        let start = check view buffer index width
+        let data = hidden_slot_get buffer arrayBufferDataHiddenSlot
+        let mutable result = 0L
+        if int32 data <> int32 jsUndefined then
+            let arr = Arr.open_ data
+            let mutable i = 0L
+            while i < width do
+                let b = (int64 (Arr.get arr (start + i)) >>> 3) &&& 255L
+                let shift = if int32 littleEndian = int32 jsTrue then i else width - 1L - i
+                result <- result ||| (b <<< int (shift * 8L))
+                i <- i + 1L
+        else
+            let chain = hidden_slot_get buffer arrayBufferHostChainHiddenSlot
+            let baseOffset = int64 (decodeSmi (hidden_slot_get buffer arrayBufferHostOffsetHiddenSlot))
+            let prefix = int64 (decodeSmi (hidden_slot_get buffer arrayBufferHostLengthHiddenSlot))
+            let mutable i = 0L
+            while i < width do
+                if start + i < prefix then
+                    let byte = browser_buffer_u8 (int64 chain) (int64 (mkSmi (int32 (baseOffset + start + i))))
+                    let shift = if int32 littleEndian = int32 jsTrue then i else width - 1L - i
+                    result <- result ||| (((byte >>> 3) &&& 255L) <<< int (shift * 8L))
+                i <- i + 1L
+        if trackUint8 && load64i perfEnabled <> 0L then
+            store64i fast (load64i fast + 1L) |> ignore
+            store64i lastBase (start - index) |> ignore
+            store64i lastIndex index |> ignore
+            store64i lastByte start |> ignore
+            let bufferLength = %arrayBufferLogicalByteLength
+            store64i lastLength (bufferLength buffer) |> ignore
+        result @>
 
-            let mutable thisLive = thisArg
-            let mutable thisAbs = 0L
-            let mutable thisTag = -1L
-            if (int64 thisLive) <> 0L && ((int64 thisLive) &&& 7L) = 0L then
-                thisAbs <- toAbsolute (thisLive)
-                thisTag <- int64 (JsString.tag (JsString.header thisAbs))
-                while thisTag = 7L do
-                    thisLive <- JsForwarding.forwarded (JsForwarding.header thisAbs)
-                    thisAbs <- toAbsolute (thisLive)
-                    thisTag <- int64 (JsString.tag (JsString.header thisAbs))
+let private dataViewWriteBits width =
+    let bufferSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBuffer
+    <@ fun (view: Val) (offset: Val) (bits: int64) (littleEndian: Val) ->
+        let toInteger = %dataViewInteger
+        let check = %dataViewCheckedIndex
+        let buffer = hidden_slot_get view bufferSlot
+        let start = check view buffer (toInteger offset) width
+        let data = js_array_buffer_materialize_host_data buffer
+        let arr = Arr.open_ data
+        let mutable i = 0L
+        while i < width do
+            let shift = if int32 littleEndian = int32 jsTrue then i else width - 1L - i
+            Arr.set arr (start + i) (mkSmi (int32 ((bits >>> int (shift * 8L)) &&& 255L)))
+            i <- i + 1L
+        int64 jsUndefined @>
 
-            let mutable value = -1L
-            let mutable missCounter = 0L
-            if thisTag <> 2L then
-                missCounter <- missThisCounterAddr
+let private floatBitsToDoubleBits = <@ fun (bits32: int64) ->
+    let sign = (bits32 >>> 31) &&& 1L
+    let exp = (bits32 >>> 23) &&& 0xFFL
+    let frac = bits32 &&& 0x7FFFFFL
+    if exp = 0L && frac = 0L then
+        sign <<< 63
+    elif exp = 0xFFL then
+        (sign <<< 63) ||| (0x7FFL <<< 52) ||| (if frac = 0L then 0L else frac <<< 29)
+    elif exp = 0L then
+        let mutable mant = frac
+        let mutable exponent = -126L
+        while (mant &&& 0x800000L) = 0L do
+            mant <- mant <<< 1
+            exponent <- exponent - 1L
+        mant <- mant &&& 0x7FFFFFL
+        (sign <<< 63) ||| ((exponent + 1023L) <<< 52) ||| (mant <<< 29)
+    else
+        (sign <<< 63) ||| ((exp - 127L + 1023L) <<< 52) ||| (frac <<< 29) @>
+
+let private doubleToFloatBits = <@ fun (bits: int64) ->
+    let sign = (bits >>> 63) &&& 1L
+    let exp = (bits >>> 52) &&& 0x7FFL
+    let mant = bits &&& 0x000FFFFFFFFFFFFFL
+    if exp = 0L && mant = 0L then
+        sign <<< 31
+    elif exp = 0x7FFL then
+        (sign <<< 31) ||| 0x7F800000L ||| (if mant = 0L then 0L else 0x400000L)
+    else
+        let mutable fExp = exp - 1023L + 127L
+        if fExp <= 0L then
+            sign <<< 31
+        elif fExp >= 255L then
+            (sign <<< 31) ||| 0x7F800000L
+        else
+            let mutable frac = mant >>> 29
+            let rem = mant &&& 0x1FFFFFFFL
+            let half = 0x10000000L
+            if rem > half || (rem = half && (frac &&& 1L) = 1L) then
+                frac <- frac + 1L
+                if frac = 0x800000L then
+                    frac <- 0L
+                    fExp <- fExp + 1L
+            if fExp >= 255L then
+                (sign <<< 31) ||| 0x7F800000L
             else
-                let viewHdr = JsObject.header thisAbs
-                let viewCap = JsObject.publicSlotCapacity viewHdr
-                if viewCap <= 3L then
-                    missCounter <- missViewSlotsCounterAddr
-                else
-                    let bufferSlot = JsObject.slotPtr viewHdr 1L
-                    let baseSlot = JsObject.slotPtr viewHdr 2L
-                    let byteLengthSlot = JsObject.slotPtr viewHdr 3L
-                    let rawBuffer0 = int64 (((bufferSlot .*-> fun s -> s.Value) |> deref))
-                    let baseBits = int64 (((baseSlot .*-> fun s -> s.Value) |> deref))
-                    let byteLengthBits = int64 (((byteLengthSlot .*-> fun s -> s.Value) |> deref))
-                    let baseOff = if (baseBits &&& 7L) = 1L then baseBits >>> 3 else 0L
-                    let viewByteLength = if (byteLengthBits &&& 7L) = 1L then byteLengthBits >>> 3 else -1L
-                    if idx < 0L || (viewByteLength >= 0L && idx >= viewByteLength) then
-                        if perfEnabled then
-                            store64i lastBaseAddr baseOff |> ignore
-                            store64i lastIndexAddr idx |> ignore
-                            store64i lastByteIndexAddr (baseOff + idx) |> ignore
-                            store64i lastDataLengthAddr viewByteLength |> ignore
-                        missCounter <- missBoundsCounterAddr
-                    let readIdx = if missCounter = missBoundsCounterAddr then -1L else idx
-                    let rawBufferLow = rawBuffer0 &&& 0xFFFFFFFFL
-                    let mutable bufferBits =
-                        if (rawBufferLow &&& 0x80000000L) <> 0L then rawBufferLow ||| ~~~0xFFFFFFFFL else rawBufferLow
-                    let mutable bufferAbs = 0L
-                    let mutable bufferTag = -1L
-                    if bufferBits <> 0L && (bufferBits &&& 7L) = 0L then
-                        bufferAbs <- toAbsolute (Val (int32 bufferBits))
-                        bufferTag <- int64 (JsString.tag (JsString.header bufferAbs))
-                        while bufferTag = 7L do
-                            bufferBits <- int64 (JsForwarding.forwarded (JsForwarding.header bufferAbs))
-                            bufferAbs <- toAbsolute (Val (int32 bufferBits))
-                            bufferTag <- int64 (JsString.tag (JsString.header bufferAbs))
-                    if bufferTag = 2L then
-                        let byteIndex = baseOff + readIdx
-                        let dataBits = normalizeHeapBits (int64 (hidden_slot_get (Val (int32 bufferBits)) arrayBufferDataHiddenSlot))
-                        let mutable dataAbs = 0L
-                        let mutable dataTag = -1L
-                        if dataBits <> 0L && (dataBits &&& 7L) = 0L then
-                            dataAbs <- toAbsolute (Val (int32 dataBits))
-                            dataTag <- int64 (JsString.tag (JsString.header dataAbs))
-                        let mutable dataLen = -1L
-                        if dataTag = 4L then
-                            let dataHdr = JsArray.header dataAbs
-                            let smallLen = int64 (JsArray.length dataHdr)
-                            if smallLen = largeArrayLengthSentinel then
-                                let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                                dataLen <- int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                                if byteIndex >= 0L && byteIndex < dataLen then
-                                    let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                                    let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                                    if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                            else
-                                dataLen <- smallLen
-                                if byteIndex >= 0L && byteIndex < dataLen then
-                                    let elems = JsArray.elemsN dataHdr dataLen
-                                    let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                                    if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                        elif missCounter <> missBoundsCounterAddr then
-                            let hostChainBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostChainHiddenSlot
-                            let hostOffsetBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostOffsetHiddenSlot
-                            let hostLengthBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostLengthHiddenSlot
-                            let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-                            let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-                            let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else -1L
-                            if int64 hostChainId > 0L && int64 hostLength >= 0L then
-                                dataLen <- (int64 hostLength)
-                                if byteIndex >= 0L && byteIndex < hostLength then
-                                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                                    if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                                else
-                                    value <- 0L
-                        if value < 0L then
-                            if missCounter = missBoundsCounterAddr then
-                                if perfEnabled then
-                                    store64i lastBaseAddr baseOff |> ignore
-                                    store64i lastIndexAddr idx |> ignore
-                                    store64i lastByteIndexAddr byteIndex |> ignore
-                                    store64i lastDataLengthAddr dataLen |> ignore
-                            elif dataTag <> 4L then
-                                missCounter <- missDataCounterAddr
-                            else
-                                if perfEnabled then
-                                    store64i lastBaseAddr baseOff |> ignore
-                                    store64i lastIndexAddr idx |> ignore
-                                    store64i lastByteIndexAddr byteIndex |> ignore
-                                    store64i lastDataLengthAddr dataLen |> ignore
-                                missCounter <- missBoundsCounterAddr
-                    else
-                        missCounter <- missBufferCounterAddr
+                (sign <<< 31) ||| (fExp <<< 23) ||| (frac &&& 0x7FFFFFL) @>
 
-                if value < 0L && missCounter = missBufferCounterAddr && viewCap > 4L then
-                    let elemBytesBits = hidden_slot_get (thisLive) typedArrayBytesPerElementSlot
-                    let elemBytes = if (int64 elemBytesBits &&& 7L) = 1L then int64 elemBytesBits >>> 3 else 0L
-                    if int64 elemBytes = 1L || int64 elemBytes = 2L || int64 elemBytes = 4L || int64 elemBytes = 8L then
-                        let bufferSlot = JsObject.slotPtr viewHdr 4L
-                        let baseSlot = JsObject.slotPtr viewHdr 3L
-                        let rawBuffer0 = int64 (((bufferSlot .*-> fun s -> s.Value) |> deref))
-                        let baseBits = int64 (((baseSlot .*-> fun s -> s.Value) |> deref))
-                        let baseOff = if (baseBits &&& 7L) = 1L then baseBits >>> 3 else 0L
-                        let rawBufferLow = rawBuffer0 &&& 0xFFFFFFFFL
-                        let mutable bufferBits =
-                            if (rawBufferLow &&& 0x80000000L) <> 0L then rawBufferLow ||| ~~~0xFFFFFFFFL else rawBufferLow
-                        let mutable bufferAbs = 0L
-                        let mutable bufferTag = -1L
-                        if bufferBits <> 0L && (bufferBits &&& 7L) = 0L then
-                            bufferAbs <- toAbsolute (Val (int32 bufferBits))
-                            bufferTag <- int64 (JsString.tag (JsString.header bufferAbs))
-                            while bufferTag = 7L do
-                                bufferBits <- int64 (JsForwarding.forwarded (JsForwarding.header bufferAbs))
-                                bufferAbs <- toAbsolute (Val (int32 bufferBits))
-                                bufferTag <- int64 (JsString.tag (JsString.header bufferAbs))
-                        if bufferTag = 2L then
-                            let byteIndex = baseOff + idx
-                            let dataBits = normalizeHeapBits (int64 (hidden_slot_get (Val (int32 bufferBits)) arrayBufferDataHiddenSlot))
-                            let mutable dataAbs = 0L
-                            let mutable dataTag = -1L
-                            if dataBits <> 0L && (dataBits &&& 7L) = 0L then
-                                dataAbs <- toAbsolute (Val (int32 dataBits))
-                                dataTag <- int64 (JsString.tag (JsString.header dataAbs))
-                            let mutable dataLen = -1L
-                            if dataTag = 4L then
-                                let dataHdr = JsArray.header dataAbs
-                                let smallLen = int64 (JsArray.length dataHdr)
-                                if smallLen = largeArrayLengthSentinel then
-                                    let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                                    dataLen <- int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                                    if byteIndex >= 0L && byteIndex < dataLen then
-                                        let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                                        let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                                        if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                                else
-                                    dataLen <- smallLen
-                                    if byteIndex >= 0L && byteIndex < dataLen then
-                                        let elems = JsArray.elemsN dataHdr dataLen
-                                        let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                                        if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                            elif missCounter <> missBoundsCounterAddr then
-                                let hostChainBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostChainHiddenSlot
-                                let hostOffsetBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostOffsetHiddenSlot
-                                let hostLengthBits = hidden_slot_get (Val (int32 bufferBits)) arrayBufferHostLengthHiddenSlot
-                                let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-                                let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-                                let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else -1L
-                                if int64 hostChainId > 0L && int64 hostLength >= 0L then
-                                    dataLen <- (int64 hostLength)
-                                    if byteIndex >= 0L && byteIndex < hostLength then
-                                        let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                                        if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                                    else
-                                        value <- 0L
-                            if value >= 0L then
-                                missCounter <- 0L
-                            elif missCounter = missBoundsCounterAddr then
-                                if perfEnabled then
-                                    store64i lastBaseAddr baseOff |> ignore
-                                    store64i lastIndexAddr idx |> ignore
-                                    store64i lastByteIndexAddr byteIndex |> ignore
-                                    store64i lastDataLengthAddr dataLen |> ignore
-                            elif dataTag <> 4L then
-                                missCounter <- missDataCounterAddr
-                            else
-                                if perfEnabled then
-                                    store64i lastBaseAddr baseOff |> ignore
-                                    store64i lastIndexAddr idx |> ignore
-                                    store64i lastByteIndexAddr byteIndex |> ignore
-                                    store64i lastDataLengthAddr dataLen |> ignore
-                                missCounter <- missBoundsCounterAddr
-                        else
-                            missCounter <- missBufferCounterAddr
+let private dataViewDoubleBits = <@ fun (value: Val) ->
+    if (int32 value &&& 7) = 1 then FloatI.fromInt (int64 (decodeSmi value))
+    elif int32 value <> 0 && (int32 value &&& 7) = 0 && int64 (load8i (toAbsolute value)) = 0L then Num.bits (toAbsolute value)
+    elif int32 value = int32 jsTrue then FloatI.fromInt 1L else FloatI.fromInt 0L @>
 
-            if perfEnabled then
-                if value >= 0L then
-                    store64i fastCounterAddr (load64i fastCounterAddr + 1L) |> ignore
-                elif missCounter <> 0L then
-                    store64i missCounter (load64i missCounter + 1L) |> ignore
-
-            if value < 0L then
-                if missCounter = missBoundsCounterAddr then
-                    js_throw_dataview_range_error () |> ignore
-                if perfEnabled then
-                    store64i slowCounterAddr (load64i slowCounterAddr + 1L) |> ignore
-                let slowThis = if thisTag >= 0L then thisLive else thisArg
-                let bufferBitsSlow = obj_get_by_name (slowThis) ((Str.literal "buffer"))
-                let baseBitsSlow = obj_get_by_name (slowThis) ((Str.literal "byteOffset"))
-                let baseOffSlow = if (int64 baseBitsSlow &&& 7L) = 1L then int64 baseBitsSlow >>> 3 else 0L
-                let dataBitsSlow = hidden_slot_get bufferBitsSlow arrayBufferDataHiddenSlot
-                let byteIndex = baseOffSlow + idx
-                let mutable dataBits = normalizeHeapBits (int64 dataBitsSlow)
-                let mutable dataAbs = 0L
-                let mutable dataTag = -1L
-                if dataBits <> 0L && (dataBits &&& 7L) = 0L then
-                    dataAbs <- toAbsolute (Val (int32 dataBits))
-                    dataTag <- int64 (JsString.tag (JsString.header dataAbs))
-                    while dataTag = 7L do
-                        dataBits <- int64 (JsForwarding.forwarded (JsForwarding.header dataAbs))
-                        dataAbs <- toAbsolute (Val (int32 dataBits))
-                        dataTag <- int64 (JsString.tag (JsString.header dataAbs))
-                if dataTag = 4L then
-                    let dataHdr = JsArray.header dataAbs
-                    let smallLen = int64 (JsArray.length dataHdr)
-                    if smallLen = largeArrayLengthSentinel then
-                        let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                        let dataLen = int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                    else
-                        let dataLen = smallLen
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = JsArray.elemsN dataHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                elif dataTag <> 4L then
-                    let hostChainBits = hidden_slot_get bufferBitsSlow arrayBufferHostChainHiddenSlot
-                    let hostOffsetBits = hidden_slot_get bufferBitsSlow arrayBufferHostOffsetHiddenSlot
-                    let hostLengthBits = hidden_slot_get bufferBitsSlow arrayBufferHostLengthHiddenSlot
-                    let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-                    let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-                    let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else -1L
-                    if int64 hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
-                        let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                        if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
-                if value < 0L then
-                    value <- 0L
-            int64 (mkSmi (int32 value))
-    @>
+let createJsDataViewGetUint8Builtin () : Builtin =
+    let bitsExpr = dataViewReadBits 1L true
+    let quot = <@ fun (view: Val) (offset: Val) ->
+        let readBits = %bitsExpr
+        let bits = readBits view offset (Val (int32 jsFalse))
+        int64 (mkSmi (int32 bits)) @>
     defineBuiltin "js_dataview_get_uint8" quot.Raw
 
 let createJsDataViewGetInt8Builtin () : Builtin =
-    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) ->
-            let normalizeHeapBits (bits: int64) =
-                if bits = 0L || (bits &&& 7L) <> 0L then bits
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    live
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    tag
-            let valueToIndex (bits: int64) =
-                let tag = bits &&& 7L
-                if tag = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif tag = 0L && bits <> 0L then
-                    let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                else 0L
-            let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get bufferBits arrayBufferDataHiddenSlot))))
-            let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-            let hostChainBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostChainHiddenSlot
-            let hostOffsetBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostOffsetHiddenSlot
-            let hostLengthBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostLengthHiddenSlot
-            let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-            let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-            let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else 0L
-            let readByte (viewIdx: int64) =
-                let byteIndex = baseOff + viewIdx
-                if dataIsArray then
-                    let dataAbs = toAbsolute (dataBits)
-                    let dataHdr = JsArray.header dataAbs
-                    let smallLen = int64 (JsArray.length dataHdr)
-                    if smallLen = largeArrayLengthSentinel then
-                        let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                        let dataLen = int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                    else
-                        let dataLen = smallLen
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = JsArray.elemsN dataHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                elif int64 hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
-                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                else
-                    0L
-            let b = readByte (valueToIndex (int64 offsetValue))
-            let signed = if b >= 0x80L then b - 0x100L else b
-            int64 (mkSmi (int32 signed))
-    @>
+    let bitsExpr = dataViewReadBits 1L false
+    let quot = <@ fun (view: Val) (offset: Val) ->
+        let readBits = %bitsExpr
+        let bits = readBits view offset (Val (int32 jsFalse))
+        int64 (mkSmi (int32 (if bits >= 128L then bits - 256L else bits))) @>
     defineBuiltin "js_dataview_get_int8" quot.Raw
 
-let createJsDataViewSetUint8Builtin () : Builtin =
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (value: Val) ->
-            let valueToIndex (bits: int64) =
-                let tag = bits &&& 7L
-                if tag = 1L then bits >>> 3
-                elif tag = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
-                else 0L
-            let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 baseBits >>> 3 else 0L
-            let dataBits = js_array_buffer_materialize_host_data bufferBits
-            obj_set_by_val dataBits ((mkSmi (int32 (baseOff + valueToIndex (int64 offsetValue))))) ((mkSmi (int32 (valueToIndex (int64 value) &&& 0xFFL)))) |> ignore
-            int64 jsUndefined
-    @>
-    defineBuiltin "js_dataview_set_uint8" quot.Raw
-
-let createJsDataViewSetInt8Builtin () : Builtin =
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (value: Val) ->
-            let valueToInt (bits: int64) =
-                if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let numHdr = heapPtr<JsNumberHeader> bits
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                elif bits = int64 jsTrue then 1L
-                else 0L
-            let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = js_array_buffer_materialize_host_data bufferBits
-            let dataArr = Arr.open_ (dataBits)
-            Arr.set dataArr (baseOff + valueToInt (int64 offsetValue)) ((mkSmi (int32 (valueToInt (int64 value) &&& 0xFFL))))
-            int64 jsUndefined
-    @>
-    defineBuiltin "js_dataview_set_int8" quot.Raw
-
 let createJsDataViewGetUint16Builtin () : Builtin =
-    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (littleEndian: Val) ->
-            let normalizeHeapBits (bits: int64) =
-                if bits = 0L || (bits &&& 7L) <> 0L then bits
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    live
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    tag
-            let valueToIndex (bits: int64) =
-                if (bits &&& 7L) = 1L then bits >>> 3
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
-                else 0L
-            let idx = valueToIndex (int64 offsetValue)
-            let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 baseBits >>> 3 else 0L
-            let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get bufferBits arrayBufferDataHiddenSlot))))
-            let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-            let hostChainBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostChainHiddenSlot
-            let hostOffsetBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostOffsetHiddenSlot
-            let hostLengthBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostLengthHiddenSlot
-            let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-            let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-            let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else 0L
-            let readByte (idx: int64) =
-                let byteIndex = baseOff + idx
-                if dataIsArray then
-                    let dataAbs = toAbsolute (dataBits)
-                    let dataHdr = JsArray.header dataAbs
-                    let smallLen = int64 (JsArray.length dataHdr)
-                    if smallLen = largeArrayLengthSentinel then
-                        let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                        let dataLen = int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                    else
-                        let dataLen = smallLen
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = JsArray.elemsN dataHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                elif int64 hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
-                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                else
-                    0L
-            let b0 = readByte idx
-            let b1 = readByte (idx + 1L)
-            let v = if (int64 littleEndian) = int64 jsTrue then b0 ||| (b1 <<< 8) else (b0 <<< 8) ||| b1
-            int64 (mkSmi (int32 v))
-    @>
+    let bitsExpr = dataViewReadBits 2L false
+    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
+        let readBits = %bitsExpr
+        let bits = readBits view offset littleEndian
+        int64 (mkSmi (int32 bits)) @>
     defineBuiltin "js_dataview_get_uint16" quot.Raw
 
 let createJsDataViewGetInt16Builtin () : Builtin =
-    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (littleEndian: Val) ->
-            let normalizeHeapBits (bits: int64) =
-                if bits = 0L || (bits &&& 7L) <> 0L then bits
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    live
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    tag
-            let valueToIndex (bits: int64) =
-                if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                else 0L
-            let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get bufferBits arrayBufferDataHiddenSlot))))
-            let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-            let hostChainBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostChainHiddenSlot
-            let hostOffsetBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostOffsetHiddenSlot
-            let hostLengthBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostLengthHiddenSlot
-            let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-            let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-            let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else 0L
-            let readByte (idx: int64) =
-                let byteIndex = baseOff + idx
-                if dataIsArray then
-                    let dataAbs = toAbsolute (dataBits)
-                    let dataHdr = JsArray.header dataAbs
-                    let smallLen = int64 (JsArray.length dataHdr)
-                    if smallLen = largeArrayLengthSentinel then
-                        let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                        let dataLen = int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                    else
-                        let dataLen = smallLen
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = JsArray.elemsN dataHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                elif int64 hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
-                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                else
-                    0L
-            let idx = valueToIndex (int64 offsetValue)
-            let b0 = readByte idx
-            let b1 = readByte (idx + 1L)
-            let v = if (int64 littleEndian) = int64 jsTrue then b0 ||| (b1 <<< 8) else (b0 <<< 8) ||| b1
-            let signed = if v >= 0x8000L then v - 0x10000L else v
-            int64 (mkSmi (int32 signed))
-    @>
+    let bitsExpr = dataViewReadBits 2L false
+    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
+        let readBits = %bitsExpr
+        let bits = readBits view offset littleEndian
+        int64 (mkSmi (int32 (if bits >= 32768L then bits - 65536L else bits))) @>
     defineBuiltin "js_dataview_get_int16" quot.Raw
 
 let createJsDataViewGetUint32Builtin () : Builtin =
-    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (littleEndian: Val) ->
-            let normalizeHeapBits (bits: int64) =
-                if bits = 0L || (bits &&& 7L) <> 0L then bits
-                else
-                    let mutable abs = toAbsolute (Val (int32 bits))
-                    let mutable tag = int64 (load32int abs) &&& 0xFFL
-                    let mutable live = bits
-                    while tag = 7L do
-                        live <- int64 (load32i (abs + 4L))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (load32int abs) &&& 0xFFL
-                    live
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable abs = toAbsolute (Val (int32 bits))
-                    let mutable tag = int64 (load32int abs) &&& 0xFFL
-                    while tag = 7L do
-                        let fwd = int64 (load32i (abs + 4L))
-                        abs <- toAbsolute (Val (int32 fwd))
-                        tag <- int64 (load32int abs) &&& 0xFFL
-                    tag
-            let valueToIndex (bits: int64) =
-                if (bits &&& 7L) = 1L then bits >>> 3
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
-                else 0L
-            let idx = valueToIndex (int64 offsetValue)
-            let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 baseBits >>> 3 else 0L
-            let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get bufferBits arrayBufferDataHiddenSlot))))
-            let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-            let hostChainBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostChainHiddenSlot
-            let hostOffsetBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostOffsetHiddenSlot
-            let hostLengthBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostLengthHiddenSlot
-            let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-            let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-            let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else 0L
-            let readByte (viewIdx: int64) =
-                let byteIndex = baseOff + viewIdx
-                if dataIsArray then
-                    let dataAbs = toAbsolute (dataBits)
-                    let dataHdr = JsArray.header dataAbs
-                    let smallLen = int64 (JsArray.length dataHdr)
-                    if smallLen = largeArrayLengthSentinel then
-                        let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                        let dataLen = int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                    else
-                        let dataLen = smallLen
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = JsArray.elemsN dataHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                elif int64 hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
-                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                else
-                    0L
-            let b0 = readByte idx
-            let b1 = readByte (idx + 1L)
-            let b2 = readByte (idx + 2L)
-            let b3 = readByte (idx + 3L)
-            let v =
-                if (int64 littleEndian) = int64 jsTrue then
-                    b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
-                else
-                    (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
-            if v <= 268435455L then int64 (mkSmi (int32 v)) else int64 (Num.create (FloatI.fromInt v))
-    @>
+    let bitsExpr = dataViewReadBits 4L false
+    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
+        let readBits = %bitsExpr
+        let bits = readBits view offset littleEndian
+        if bits <= 268435455L then int64 (mkSmi (int32 bits)) else int64 (Num.create (FloatI.fromInt bits)) @>
     defineBuiltin "js_dataview_get_uint32" quot.Raw
 
 let createJsDataViewGetInt32Builtin () : Builtin =
-    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (littleEndian: Val) ->
-            let normalizeHeapBits (bits: int64) =
-                if bits = 0L || (bits &&& 7L) <> 0L then bits
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    live
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    tag
-            let valueToIndex (bits: int64) =
-                if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                else 0L
-            let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get bufferBits arrayBufferDataHiddenSlot))))
-            let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-            let hostChainBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostChainHiddenSlot
-            let hostOffsetBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostOffsetHiddenSlot
-            let hostLengthBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostLengthHiddenSlot
-            let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-            let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-            let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else 0L
-            let readByte (idx: int64) =
-                let byteIndex = baseOff + idx
-                if dataIsArray then
-                    let dataAbs = toAbsolute (dataBits)
-                    let dataHdr = JsArray.header dataAbs
-                    let smallLen = int64 (JsArray.length dataHdr)
-                    if smallLen = largeArrayLengthSentinel then
-                        let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                        let dataLen = int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                    else
-                        let dataLen = smallLen
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = JsArray.elemsN dataHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                elif int64 hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
-                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                else
-                    0L
-            let idx = valueToIndex (int64 offsetValue)
-            let b0 = readByte idx
-            let b1 = readByte (idx + 1L)
-            let b2 = readByte (idx + 2L)
-            let b3 = readByte (idx + 3L)
-            let v =
-                if (int64 littleEndian) = int64 jsTrue then
-                    b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
-                else
-                    (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
-            let signed = if v >= 0x80000000L then v - 0x100000000L else v
-            if signed >= -268435456L && signed <= 268435455L then
-                int64 (mkSmi (int32 signed))
-            else
-                int64 (Num.create (FloatI.fromInt signed))
-    @>
+    let bitsExpr = dataViewReadBits 4L false
+    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
+        let readBits = %bitsExpr
+        let bits = readBits view offset littleEndian
+        let signed = if bits >= 0x80000000L then bits - 0x100000000L else bits
+        if signed >= -268435456L && signed <= 268435455L then int64 (mkSmi (int32 signed)) else int64 (Num.create (FloatI.fromInt signed)) @>
     defineBuiltin "js_dataview_get_int32" quot.Raw
 
-let createJsDataViewGetFloat64Builtin () : Builtin =
-    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (littleEndian: Val) ->
-            let normalizeHeapBits (bits: int64) =
-                if bits = 0L || (bits &&& 7L) <> 0L then bits
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    live
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    tag
-            let valueToIndex (bits: int64) =
-                if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                else 0L
-            let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get bufferBits arrayBufferDataHiddenSlot))))
-            let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-            let hostChainBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostChainHiddenSlot
-            let hostOffsetBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostOffsetHiddenSlot
-            let hostLengthBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostLengthHiddenSlot
-            let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-            let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-            let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else 0L
-            let readByte (idx: int64) =
-                let byteIndex = baseOff + idx
-                if dataIsArray then
-                    let dataAbs = toAbsolute (dataBits)
-                    let dataHdr = JsArray.header dataAbs
-                    let smallLen = int64 (JsArray.length dataHdr)
-                    if smallLen = largeArrayLengthSentinel then
-                        let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                        let dataLen = int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                    else
-                        let dataLen = smallLen
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = JsArray.elemsN dataHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                elif int64 hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
-                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                else
-                    0L
-            let idx = valueToIndex (int64 offsetValue)
-            let mutable bits = 0L
-            let mutable i = 0L
-            while i < 8L do
-                let shift = if (int64 littleEndian) = int64 jsTrue then i * 8L else (7L - i) * 8L
-                bits <- bits ||| (readByte (idx + i) <<< int shift)
-                i <- i + 1L
-            int64 (Num.create bits)
-    @>
-    defineBuiltin "js_dataview_get_float64" quot.Raw
-
 let createJsDataViewGetFloat32Builtin () : Builtin =
-    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (littleEndian: Val) ->
-            let normalizeHeapBits (bits: int64) =
-                if bits = 0L || (bits &&& 7L) <> 0L then bits
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    live
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable live = bits
-                    let mutable abs = toAbsolute (Val (int32 live))
-                    let mutable tag = int64 (JsString.tag (JsString.header abs))
-                    while tag = 7L do
-                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
-                        abs <- toAbsolute (Val (int32 live))
-                        tag <- int64 (JsString.tag (JsString.header abs))
-                    tag
-            let valueToIndex (bits: int64) =
-                if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                else 0L
-            let floatBitsToDoubleBits (bits32: int64) =
-                let sign = (bits32 >>> 31) &&& 1L
-                let exp = (bits32 >>> 23) &&& 0xFFL
-                let frac = bits32 &&& 0x7FFFFFL
-                if exp = 0L && frac = 0L then
-                    sign <<< 63
-                elif exp = 0xFFL then
-                    (sign <<< 63) ||| (0x7FFL <<< 52) ||| (if frac = 0L then 0L else frac <<< 29)
-                elif exp = 0L then
-                    let mutable mant = frac
-                    let mutable exponent = -126L
-                    while (mant &&& 0x800000L) = 0L do
-                        mant <- mant <<< 1
-                        exponent <- exponent - 1L
-                    mant <- mant &&& 0x7FFFFFL
-                    (sign <<< 63) ||| ((exponent + 1023L) <<< 52) ||| (mant <<< 29)
-                else
-                    (sign <<< 63) ||| ((exp - 127L + 1023L) <<< 52) ||| (frac <<< 29)
-            let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = Val (int32 (normalizeHeapBits (int64 (hidden_slot_get bufferBits arrayBufferDataHiddenSlot))))
-            let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-            let hostChainBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostChainHiddenSlot
-            let hostOffsetBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostOffsetHiddenSlot
-            let hostLengthBits = hidden_slot_get ((Val (int32 bufferBits))) arrayBufferHostLengthHiddenSlot
-            let hostChainId = if (int64 hostChainBits &&& 7L) = 1L then int64 hostChainBits >>> 3 else 0L
-            let hostOffset = if (int64 hostOffsetBits &&& 7L) = 1L then int64 hostOffsetBits >>> 3 else 0L
-            let hostLength = if (int64 hostLengthBits &&& 7L) = 1L then int64 hostLengthBits >>> 3 else 0L
-            let readByte (idx: int64) =
-                let byteIndex = baseOff + idx
-                if dataIsArray then
-                    let dataAbs = toAbsolute (dataBits)
-                    let dataHdr = JsArray.header dataAbs
-                    let smallLen = int64 (JsArray.length dataHdr)
-                    if smallLen = largeArrayLengthSentinel then
-                        let largeHdr = ptr<JsLargeArrayHeader> dataAbs
-                        let dataLen = int64 (((largeHdr .*-> fun h -> h.Length) |> deref))
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = tailArr<JsLargeArrayHeader, JsArrayElem> largeHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                    else
-                        let dataLen = smallLen
-                        if byteIndex >= 0L && byteIndex < dataLen then
-                            let elems = JsArray.elemsN dataHdr dataLen
-                            let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
-                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                        else
-                            0L
-                elif int64 hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
-                    let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
-                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                else
-                    0L
-            let idx = valueToIndex (int64 offsetValue)
-            let b0 = readByte idx
-            let b1 = readByte (idx + 1L)
-            let b2 = readByte (idx + 2L)
-            let b3 = readByte (idx + 3L)
-            let bits32 =
-                if (int64 littleEndian) = int64 jsTrue then
-                    b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
-                else
-                    (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
-            int64 (Num.create (floatBitsToDoubleBits bits32))
-    @>
+    let bitsExpr = dataViewReadBits 4L false
+    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
+        let readBits = %bitsExpr
+        let bits = readBits view offset littleEndian
+        let toDouble = %floatBitsToDoubleBits
+        int64 (Num.create (toDouble bits)) @>
     defineBuiltin "js_dataview_get_float32" quot.Raw
 
-let createJsDataViewSetUint32Builtin () : Builtin =
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (value: Val) (littleEndian: Val) ->
-            let valueToInt (bits: int64) =
-                if (bits &&& 7L) = 1L then bits >>> 3
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
-                else 0L
-            let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 baseBits >>> 3 else 0L
-            let dataBits = (js_array_buffer_materialize_host_data bufferBits)
-            let writeByte (idx: int64) (b: int64) =
-                obj_set_by_val dataBits ((mkSmi (int32 (baseOff + idx)))) ((mkSmi (int32 (b &&& 0xFFL)))) |> ignore
-            let idx = valueToInt (int64 offsetValue)
-            let v = valueToInt (int64 value) &&& 0xFFFFFFFFL
-            if (int64 littleEndian) = int64 jsTrue then
-                writeByte idx v
-                writeByte (idx + 1L) (v >>> 8)
-                writeByte (idx + 2L) (v >>> 16)
-                writeByte (idx + 3L) (v >>> 24)
-            else
-                writeByte idx (v >>> 24)
-                writeByte (idx + 1L) (v >>> 16)
-                writeByte (idx + 2L) (v >>> 8)
-                writeByte (idx + 3L) v
-            int64 jsUndefined
-    @>
-    defineBuiltin "js_dataview_set_uint32" quot.Raw
+let createJsDataViewGetFloat64Builtin () : Builtin =
+    let bitsExpr = dataViewReadBits 8L false
+    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
+        let readBits = %bitsExpr
+        let bits = readBits view offset littleEndian
+        int64 (Num.create bits) @>
+    defineBuiltin "js_dataview_get_float64" quot.Raw
+
+let createJsDataViewSetUint8Builtin () : Builtin =
+    let bitsExpr = dataViewWriteBits 1L
+    let quot = <@ fun (view: Val) (offset: Val) (value: Val) ->
+        let writeBits = %bitsExpr
+        let toInteger = %dataViewInteger
+        writeBits view offset (toInteger value) (Val (int32 jsFalse)) @>
+    defineBuiltin "js_dataview_set_uint8" quot.Raw
+
+let createJsDataViewSetInt8Builtin () : Builtin =
+    let bitsExpr = dataViewWriteBits 1L
+    let quot = <@ fun (view: Val) (offset: Val) (value: Val) ->
+        let writeBits = %bitsExpr
+        let toInteger = %dataViewInteger
+        writeBits view offset (toInteger value) (Val (int32 jsFalse)) @>
+    defineBuiltin "js_dataview_set_int8" quot.Raw
 
 let createJsDataViewSetUint16Builtin () : Builtin =
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (value: Val) (littleEndian: Val) ->
-            let valueToInt (bits: int64) =
-                if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let numHdr = heapPtr<JsNumberHeader> bits
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                elif bits = int64 jsTrue then 1L
-                else 0L
-            let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = js_array_buffer_materialize_host_data bufferBits
-            let dataArr = Arr.open_ (dataBits)
-            let writeByte (idx: int64) (b: int64) =
-                Arr.set dataArr (baseOff + idx) ((mkSmi (int32 (b &&& 0xFFL))))
-            let idx = valueToInt (int64 offsetValue)
-            let v = valueToInt (int64 value) &&& 0xFFFFL
-            if (int64 littleEndian) = int64 jsTrue then
-                writeByte idx v
-                writeByte (idx + 1L) (v >>> 8)
-            else
-                writeByte idx (v >>> 8)
-                writeByte (idx + 1L) v
-            int64 jsUndefined
-    @>
+    let bitsExpr = dataViewWriteBits 2L
+    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
+        let writeBits = %bitsExpr
+        let toInteger = %dataViewInteger
+        writeBits view offset (toInteger value) littleEndian @>
     defineBuiltin "js_dataview_set_uint16" quot.Raw
 
 let createJsDataViewSetInt16Builtin () : Builtin =
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (value: Val) (littleEndian: Val) ->
-            let valueToInt (bits: int64) =
-                if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let numHdr = heapPtr<JsNumberHeader> bits
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                elif bits = int64 jsTrue then 1L
-                else 0L
-            let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = js_array_buffer_materialize_host_data bufferBits
-            let dataArr = Arr.open_ (dataBits)
-            let writeByte (idx: int64) (b: int64) =
-                Arr.set dataArr (baseOff + idx) ((mkSmi (int32 (b &&& 0xFFL))))
-            let idx = valueToInt (int64 offsetValue)
-            let v = valueToInt (int64 value) &&& 0xFFFFL
-            if (int64 littleEndian) = int64 jsTrue then
-                writeByte idx v
-                writeByte (idx + 1L) (v >>> 8)
-            else
-                writeByte idx (v >>> 8)
-                writeByte (idx + 1L) v
-            int64 jsUndefined
-    @>
+    let bitsExpr = dataViewWriteBits 2L
+    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
+        let writeBits = %bitsExpr
+        let toInteger = %dataViewInteger
+        writeBits view offset (toInteger value) littleEndian @>
     defineBuiltin "js_dataview_set_int16" quot.Raw
 
+let createJsDataViewSetUint32Builtin () : Builtin =
+    let bitsExpr = dataViewWriteBits 4L
+    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
+        let writeBits = %bitsExpr
+        let toInteger = %dataViewInteger
+        writeBits view offset (toInteger value) littleEndian @>
+    defineBuiltin "js_dataview_set_uint32" quot.Raw
+
 let createJsDataViewSetInt32Builtin () : Builtin =
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (value: Val) (littleEndian: Val) ->
-            let valueToInt (bits: int64) =
-                if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let numHdr = heapPtr<JsNumberHeader> bits
-                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
-                elif bits = int64 jsTrue then 1L
-                else 0L
-            let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 (decodeSmi (baseBits)) else 0L
-            let dataBits = js_array_buffer_materialize_host_data bufferBits
-            let dataArr = Arr.open_ (dataBits)
-            let writeByte (idx: int64) (b: int64) =
-                Arr.set dataArr (baseOff + idx) ((mkSmi (int32 (b &&& 0xFFL))))
-            let idx = valueToInt (int64 offsetValue)
-            let v = valueToInt (int64 value) &&& 0xFFFFFFFFL
-            if (int64 littleEndian) = int64 jsTrue then
-                writeByte idx v
-                writeByte (idx + 1L) (v >>> 8)
-                writeByte (idx + 2L) (v >>> 16)
-                writeByte (idx + 3L) (v >>> 24)
-            else
-                writeByte idx (v >>> 24)
-                writeByte (idx + 1L) (v >>> 16)
-                writeByte (idx + 2L) (v >>> 8)
-                writeByte (idx + 3L) v
-            int64 jsUndefined
-    @>
+    let bitsExpr = dataViewWriteBits 4L
+    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
+        let writeBits = %bitsExpr
+        let toInteger = %dataViewInteger
+        writeBits view offset (toInteger value) littleEndian @>
     defineBuiltin "js_dataview_set_int32" quot.Raw
 
-let createJsDataViewSetFloat64Builtin () : Builtin =
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (value: Val) (littleEndian: Val) ->
-            let valueToInt (bits: int64) =
-                if (bits &&& 7L) = 1L then bits >>> 3
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
-                else 0L
-            let valueToDoubleBits (bits: int64) =
-                if (bits &&& 7L) = 1L then FloatI.fromInt (bits >>> 3)
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then Num.bits abs else FloatI.fromInt 0L
-                elif bits = int64 jsTrue then FloatI.fromInt 1L
-                else FloatI.fromInt 0L
-            let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 baseBits >>> 3 else 0L
-            let dataBits = (js_array_buffer_materialize_host_data bufferBits)
-            let writeByte (idx: int64) (b: int64) =
-                obj_set_by_val dataBits ((mkSmi (int32 (baseOff + idx)))) ((mkSmi (int32 (b &&& 0xFFL)))) |> ignore
-            let idx = valueToInt (int64 offsetValue)
-            let bits = valueToDoubleBits (int64 value)
-            let mutable i = 0L
-            while i < 8L do
-                let shift = if (int64 littleEndian) = int64 jsTrue then i * 8L else (7L - i) * 8L
-                writeByte (idx + i) (bits >>> int shift)
-                i <- i + 1L
-            int64 jsUndefined
-    @>
-    defineBuiltin "js_dataview_set_float64" quot.Raw
-
 let createJsDataViewSetFloat32Builtin () : Builtin =
-    let quot = <@
-        fun (thisArg: Val) (offsetValue: Val) (value: Val) (littleEndian: Val) ->
-            let valueToInt (bits: int64) =
-                if (bits &&& 7L) = 1L then bits >>> 3
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
-                else 0L
-            let valueToDoubleBits (bits: int64) =
-                if (bits &&& 7L) = 1L then FloatI.fromInt (bits >>> 3)
-                elif (bits &&& 7L) = 0L && bits <> 0L then
-                    let abs = toAbsolute (Val (int32 bits))
-                    if int64 (load8i abs) = 0L then Num.bits abs else FloatI.fromInt 0L
-                elif bits = int64 jsTrue then FloatI.fromInt 1L
-                else FloatI.fromInt 0L
-            let doubleToFloatBits (bits: int64) =
-                let sign = (bits >>> 63) &&& 1L
-                let exp = (bits >>> 52) &&& 0x7FFL
-                let mant = bits &&& 0x000FFFFFFFFFFFFFL
-                if exp = 0L && mant = 0L then
-                    sign <<< 31
-                elif exp = 0x7FFL then
-                    (sign <<< 31) ||| 0x7F800000L ||| (if mant = 0L then 0L else 0x400000L)
-                else
-                    let mutable fExp = exp - 1023L + 127L
-                    if fExp <= 0L then
-                        sign <<< 31
-                    elif fExp >= 255L then
-                        (sign <<< 31) ||| 0x7F800000L
-                    else
-                        let mutable frac = mant >>> 29
-                        let rem = mant &&& 0x1FFFFFFFL
-                        let half = 0x10000000L
-                        if rem > half || (rem = half && (frac &&& 1L) = 1L) then
-                            frac <- frac + 1L
-                            if frac = 0x800000L then
-                                frac <- 0L
-                                fExp <- fExp + 1L
-                        if fExp >= 255L then
-                            (sign <<< 31) ||| 0x7F800000L
-                        else
-                            (sign <<< 31) ||| (fExp <<< 23) ||| (frac &&& 0x7FFFFFL)
-            let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
-            let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
-            let baseOff = if (int64 baseBits &&& 7L) = 1L then int64 baseBits >>> 3 else 0L
-            let dataBits = (js_array_buffer_materialize_host_data bufferBits)
-            let writeByte (idx: int64) (b: int64) =
-                obj_set_by_val dataBits ((mkSmi (int32 (baseOff + idx)))) ((mkSmi (int32 (b &&& 0xFFL)))) |> ignore
-            let idx = valueToInt (int64 offsetValue)
-            let bits = doubleToFloatBits (valueToDoubleBits (int64 value))
-            if (int64 littleEndian) = int64 jsTrue then
-                writeByte idx bits
-                writeByte (idx + 1L) (bits >>> 8)
-                writeByte (idx + 2L) (bits >>> 16)
-                writeByte (idx + 3L) (bits >>> 24)
-            else
-                writeByte idx (bits >>> 24)
-                writeByte (idx + 1L) (bits >>> 16)
-                writeByte (idx + 2L) (bits >>> 8)
-                writeByte (idx + 3L) bits
-            int64 jsUndefined
-    @>
+    let bitsExpr = dataViewWriteBits 4L
+    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
+        let writeBits = %bitsExpr
+        let toDouble = %dataViewDoubleBits
+        let toSingle = %doubleToFloatBits
+        writeBits view offset (toSingle (toDouble value)) littleEndian @>
     defineBuiltin "js_dataview_set_float32" quot.Raw
+
+let createJsDataViewSetFloat64Builtin () : Builtin =
+    let bitsExpr = dataViewWriteBits 8L
+    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
+        let writeBits = %bitsExpr
+        let toDouble = %dataViewDoubleBits
+        writeBits view offset (toDouble value) littleEndian @>
+    defineBuiltin "js_dataview_set_float64" quot.Raw
 
 let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
     let typedArraySetFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySetFn"))
     let typedArraySubarrayFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySubarrayFn"))
     let typedArraySliceFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySliceFn"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
-    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let typedArrayBytesPerElementSlot = typedArrayBytesPerElementHiddenSlot
     let typedArrayCtorNameSlot = typedArrayCtorNameHiddenSlot
     let typedArrayToStringTagSlot = typedArrayToStringTagHiddenSlot
@@ -16841,17 +15774,6 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                     if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
                 else
                     0L
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable abs = toAbsolute (Val (int32 bits))
-                    let mutable tag = int64 (load32int abs) &&& 0xFFL
-                    while tag = 7L do
-                        let fwd = int64 (load32i (abs + 4L))
-                        abs <- toAbsolute (Val (int32 fwd))
-                        tag <- int64 (load32int abs) &&& 0xFFL
-                    tag
             let clampIndex (raw: int64) (length: int64) =
                 let mutable idx = raw
                 if idx < 0L then idx <- length + idx
@@ -16878,7 +15800,7 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
             let byteLengthBits = hidden_slot_get thisArg typedArrayByteLengthHiddenSlot
             let elemBytesBits = (hidden_slot_get thisArg typedArrayBytesPerElementSlot)
             if ((int64 elemBytesBits) &&& 7L) <> 1L then
-                int64 jsUndefined
+                js_throw_buffer_type_error ()
             else
                 let sourceLength = (int64 byteLengthBits >>> 3) / (int64 elemBytesBits >>> 3)
                 let bufferBits = hidden_slot_get thisArg typedArrayBufferHiddenSlot
@@ -16896,18 +15818,12 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                 let elemBytes = (int64 elemBytesBits) >>> 3
                 let newByteOffset = byteOffset + beginIdx * elemBytes
                 let newByteLength = newLength * elemBytes
-                if int64 bufferBits = int64 jsUndefined then
-                    int64 jsUndefined
+                if hidden_slot_get bufferBits arrayBufferDataHiddenSlot = Val jsNull then
+                    js_throw_buffer_type_error ()
                 else
                     let viewBits = (obj_create_default 0L)
-                    objSetNamedObjectPropStruct viewBits ((Str.literal "length")) ((mkSmi (int32 newLength))) |> ignore
-                    objSetNamedObjectPropStruct viewBits ((Str.literal "byteLength")) ((mkSmi (int32 newByteLength))) |> ignore
-                    objSetNamedObjectPropStruct viewBits ((Str.literal "byteOffset")) ((mkSmi (int32 newByteOffset))) |> ignore
-                    objSetNamedObjectPropStruct viewBits ((Str.literal "buffer")) bufferBits |> ignore
-                    hidden_slot_set viewBits typedArrayBufferHiddenSlot bufferBits |> ignore
-                    hidden_slot_set viewBits typedArrayByteOffsetHiddenSlot (Val (int32 (mkSmi (int32 newByteOffset)))) |> ignore
-                    hidden_slot_set viewBits typedArrayByteLengthHiddenSlot (Val (int32 (mkSmi (int32 newByteLength)))) |> ignore
-                    hidden_slot_set viewBits typedArrayBytesPerElementSlot elemBytesBits |> ignore
+                    let initBounds = %initializeTypedArrayBounds
+                    initBounds viewBits bufferBits newLength newByteOffset newByteLength elemBytesBits
                     hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
                     hidden_slot_set viewBits typedArrayToStringTagSlot sourceTagBits |> ignore
                     let proto = getGlobalPrototype ctorNameBits
@@ -16937,7 +15853,6 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
     let typedArraySubarrayFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySubarrayFn"))
     let typedArraySliceFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySliceFn"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
-    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let arrayBufferDataSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
     let typedArrayBytesPerElementSlot = typedArrayBytesPerElementHiddenSlot
     let typedArrayCtorNameSlot = typedArrayCtorNameHiddenSlot
@@ -16953,17 +15868,6 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                     if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
                 else
                     0L
-            let objectHeapTag (bits: int64) =
-                if (bits &&& 7L) <> 0L || bits = 0L then
-                    -1L
-                else
-                    let mutable abs = toAbsolute (Val (int32 bits))
-                    let mutable tag = int64 (load32int abs) &&& 0xFFL
-                    while tag = 7L do
-                        let fwd = int64 (load32i (abs + 4L))
-                        abs <- toAbsolute (Val (int32 fwd))
-                        tag <- int64 (load32int abs) &&& 0xFFL
-                    tag
             let clampIndex (raw: int64) (length: int64) =
                 let mutable idx = raw
                 if idx < 0L then idx <- length + idx
@@ -17022,6 +15926,7 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                         let bufferBits = (obj_create_default 0L)
                         objSetNamedObjectPropStruct bufferBits ((Str.literal "byteLength")) ((mkSmi (int32 byteLength))) |> ignore
                         hidden_slot_set bufferBits arrayBufferDataSlot (Val jsUndefined) |> ignore
+                        hidden_slot_set bufferBits Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength (mkSmi (int32 byteLength)) |> ignore
                         let hostChainBits = int64 (mkSmi (int32 chainId))
                         let hostOffsetBits = int64 (mkSmi 0)
                         let hostLengthBits = int64 (mkSmi (int32 byteLength))
@@ -17032,12 +15937,14 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                         if (int64 proto) <> int64 jsUndefined then
                             objSetNamedObjectProp bufferBits ((Str.literal "__proto__")) proto |> ignore
                         bufferBits
-            let lengthBits = obj_get_by_name thisArg ((Str.literal "length"))
-            let sourceLength = if (int64 lengthBits &&& 7L) = 1L then int64 lengthBits >>> 3 else 0L
             let elemBytesBits = (hidden_slot_get thisArg typedArrayBytesPerElementSlot)
-            if ((int64 elemBytesBits) &&& 7L) <> 1L then
-                int64 jsUndefined
+            let sourceBufferBits = hidden_slot_get thisArg typedArrayBufferHiddenSlot
+            let sourceData = hidden_slot_get sourceBufferBits arrayBufferDataHiddenSlot
+            if (int64 elemBytesBits &&& 7L) <> 1L || sourceData = Val jsNull then
+                js_throw_buffer_type_error ()
             else
+                let sourceSize = int64 (hidden_slot_get thisArg typedArrayByteLengthHiddenSlot) >>> 3
+                let sourceLength = sourceSize / (int64 elemBytesBits >>> 3)
                 let ctorNameBits = (hidden_slot_get thisArg typedArrayCtorNameSlot)
                 let sourceTagBits = (hidden_slot_get thisArg typedArrayToStringTagSlot)
                 let beginIdx = clampIndex (valueToInteger (int64 startValue)) (int64 sourceLength)
@@ -17049,41 +15956,24 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                 let newLength = if endIdx > beginIdx then endIdx - beginIdx else 0L
                 let elemBytes = (int64 elemBytesBits) >>> 3
                 let newByteLength = newLength * elemBytes
-                let sourceByteOffsetBits = obj_get_by_name thisArg ((Str.literal "byteOffset"))
-                let sourceByteOffsetFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                let sourceBufferBits = obj_get_by_name thisArg ((Str.literal "buffer"))
-                let sourceBufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
+                let sourceByteOffsetBits = hidden_slot_get thisArg typedArrayByteOffsetHiddenSlot
                 let mutable copiedByHost = 0L
                 let mutable bufferBits = Val 0
-                if sourceByteOffsetFound <> 0L && sourceBufferFound <> 0L && (int64 sourceByteOffsetBits &&& 7L) = 1L && (int64 sourceBufferBits &&& 7L) = 0L && int64 sourceBufferBits <> 0L then
-                    let dataBits = hidden_slot_get sourceBufferBits arrayBufferDataHiddenSlot
-                    let dataIsArray = objectHeapTag (int64 dataBits) = 4L
-                    if not dataIsArray then
-                        let hostChainBits = hidden_slot_get sourceBufferBits arrayBufferHostChainHiddenSlot
-                        let hostOffsetBits = hidden_slot_get sourceBufferBits arrayBufferHostOffsetHiddenSlot
-                        let hostLengthBits = hidden_slot_get sourceBufferBits arrayBufferHostLengthHiddenSlot
-                        if (int64 hostChainBits &&& 7L) = 1L && (int64 hostOffsetBits &&& 7L) = 1L && (int64 hostLengthBits &&& 7L) = 1L then
-                            let sourceByteOffset = int64 sourceByteOffsetBits >>> 3
-                            let sourceStart = sourceByteOffset + beginIdx * elemBytes
-                            let hostChainId = int64 hostChainBits >>> 3
-                            let hostOffset = int64 hostOffsetBits >>> 3
-                            let hostLength = int64 hostLengthBits >>> 3
-                            if newByteLength > 0L && sourceStart >= 0L && sourceStart <= (int64 hostLength) && newByteLength <= hostLength - sourceStart then
-                                let hostBuffer = createHostBackedArrayBuffer newByteLength hostChainId (hostOffset + sourceStart)
-                                if (int64 hostBuffer) <> 0L then
-                                    bufferBits <- hostBuffer
-                                    copiedByHost <- 1L
+                if sourceData = Val jsUndefined then
+                    let hostChain = int64 (hidden_slot_get sourceBufferBits arrayBufferHostChainHiddenSlot) >>> 3
+                    let hostOffset = int64 (hidden_slot_get sourceBufferBits arrayBufferHostOffsetHiddenSlot) >>> 3
+                    let hostLength = int64 (hidden_slot_get sourceBufferBits arrayBufferHostLengthHiddenSlot) >>> 3
+                    let sourceStart = (int64 sourceByteOffsetBits >>> 3) + beginIdx * elemBytes
+                    if newByteLength > 0L && sourceStart >= 0L && newByteLength <= hostLength - sourceStart then
+                        let hostBuffer = createHostBackedArrayBuffer newByteLength hostChain (hostOffset + sourceStart)
+                        if (int64 hostBuffer) <> 0L then
+                            bufferBits <- hostBuffer
+                            copiedByHost <- 1L
                 if (int64 bufferBits) = 0L then
                     bufferBits <- createArrayBuffer newByteLength
                 let viewBits = (obj_create_default 0L)
-                objSetNamedObjectPropStruct viewBits ((Str.literal "length")) ((mkSmi (int32 newLength))) |> ignore
-                objSetNamedObjectPropStruct viewBits ((Str.literal "byteLength")) ((mkSmi (int32 newByteLength))) |> ignore
-                objSetNamedObjectPropStruct viewBits ((Str.literal "byteOffset")) ((mkSmi 0)) |> ignore
-                objSetNamedObjectPropStruct viewBits ((Str.literal "buffer")) bufferBits |> ignore
-                hidden_slot_set viewBits typedArrayBufferHiddenSlot bufferBits |> ignore
-                hidden_slot_set viewBits typedArrayByteOffsetHiddenSlot (Val (int32 (mkSmi 0))) |> ignore
-                hidden_slot_set viewBits typedArrayByteLengthHiddenSlot (Val (int32 (mkSmi (int32 newByteLength)))) |> ignore
-                hidden_slot_set viewBits typedArrayBytesPerElementSlot elemBytesBits |> ignore
+                let initBounds = %initializeTypedArrayBounds
+                initBounds viewBits bufferBits newLength 0L newByteLength elemBytesBits
                 hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
                 hidden_slot_set viewBits typedArrayToStringTagSlot sourceTagBits |> ignore
                 let proto = getGlobalPrototype ctorNameBits
@@ -17114,9 +16004,9 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
     defineBuiltin "js_typed_array_slice" quot.Raw
 
 let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
-    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let typedArrayBytesPerElementSlot = typedArrayBytesPerElementHiddenSlot
     let typedArrayCtorNameSlot = typedArrayCtorNameHiddenSlot
+    let wasmMemoryOwnerSlot = Js.QuoteLang.JsHeap.HiddenSlot.wasmMemoryOwner
     let quot = <@
         fun (thisArg: Val) (source: Val) (offsetValue: Val) ->
             let valueToInteger (bits: int64) =
@@ -17168,57 +16058,38 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                         zero <- 0L
                     i <- i + 1L
                 zero
-            let lengthBits = obj_get_by_name source ((Str.literal "length"))
+            let targetElemBytesBits = hidden_slot_get thisArg typedArrayBytesPerElementSlot
+            let targetBufferBits = hidden_slot_get thisArg typedArrayBufferHiddenSlot
+            if (int64 targetElemBytesBits &&& 7L) <> 1L || hidden_slot_get targetBufferBits arrayBufferDataHiddenSlot = Val jsNull then
+                js_throw_buffer_type_error () |> ignore
+            let targetByteLength = int64 (hidden_slot_get thisArg typedArrayByteLengthHiddenSlot) >>> 3
+            let targetLength = targetByteLength / (int64 targetElemBytesBits >>> 3)
+            let sourceElemBytesBits = hidden_slot_get source typedArrayBytesPerElementSlot
+            let sourceBufferBits = hidden_slot_get source typedArrayBufferHiddenSlot
             let length =
-                if (int64 lengthBits &&& 7L) = 1L then
-                    int64 lengthBits >>> 3
+                if (int64 sourceElemBytesBits &&& 7L) = 1L then
+                    if hidden_slot_get sourceBufferBits arrayBufferDataHiddenSlot = Val jsNull then
+                        js_throw_buffer_type_error () |> ignore
+                    (int64 (hidden_slot_get source typedArrayByteLengthHiddenSlot) >>> 3) / (int64 sourceElemBytesBits >>> 3)
                 else
-                    0L
-            let mutable offset = valueToInteger (int64 offsetValue)
-            if offset < 0L then offset <- 0L
+                    let lengthBits = int64 (obj_get_by_name source (Str.literal "length"))
+                    if (lengthBits &&& 7L) = 1L && lengthBits > 0L then lengthBits >>> 3 else 0L
+            let offset = valueToInteger (int64 offsetValue)
+            if offset < 0L || offset > targetLength || length > targetLength - offset then js_throw_range_error () |> ignore
             let mutable handledByHostChain = 0L
-            if int64 length > 0L && (int64 thisArg) <> 0L && ((int64 thisArg) &&& 7L) = 0L && (int64 source) <> 0L && ((int64 source) &&& 7L) = 0L then
-                let targetElemBytesBits = (hidden_slot_get thisArg typedArrayBytesPerElementSlot)
-                let sourceElemBytesBits = hidden_slot_get source typedArrayBytesPerElementSlot
-                if int64 targetElemBytesBits = int64 sourceElemBytesBits && (int64 targetElemBytesBits &&& 7L) = 1L then
+            if length > 0L then
+                if targetElemBytesBits = sourceElemBytesBits then
                     let targetCtorBits = hidden_slot_get thisArg typedArrayCtorNameSlot
                     let sourceCtorBits = hidden_slot_get source typedArrayCtorNameSlot
                     if int64 targetCtorBits <> int64 jsUndefined && stringEquals (int64 targetCtorBits) (int64 sourceCtorBits) then
-                        let targetLengthBits = obj_get_by_name thisArg ((Str.literal "length"))
-                        let targetLengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                        let targetByteOffsetBits = obj_get_by_name thisArg ((Str.literal "byteOffset"))
-                        let targetByteOffsetFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                        let targetByteLengthBits = obj_get_by_name thisArg ((Str.literal "byteLength"))
-                        let targetByteLengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                        let targetBufferBits = (obj_get_by_name thisArg (Str.literal "buffer"))
-                        let targetBufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                        let sourceByteOffsetBits = obj_get_by_name source ((Str.literal "byteOffset"))
-                        let sourceByteOffsetFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                        let sourceBufferBits = (obj_get_by_name source (Str.literal "buffer"))
-                        let sourceBufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                        if targetLengthFound <> 0L
-                            && targetByteOffsetFound <> 0L
-                            && targetByteLengthFound <> 0L
-                            && targetBufferFound <> 0L
-                            && sourceByteOffsetFound <> 0L
-                            && sourceBufferFound <> 0L
-                            && (int64 targetLengthBits &&& 7L) = 1L
-                            && (int64 targetByteOffsetBits &&& 7L) = 1L
-                            && (int64 targetByteLengthBits &&& 7L) = 1L
-                            && (int64 sourceByteOffsetBits &&& 7L) = 1L
-                            && (int64 targetBufferBits) <> 0L
-                            && ((int64 targetBufferBits) &&& 7L) = 0L
-                            && (int64 sourceBufferBits) <> 0L
-                            && ((int64 sourceBufferBits) &&& 7L) = 0L then
+                        let targetByteOffset = int64 (hidden_slot_get thisArg typedArrayByteOffsetHiddenSlot) >>> 3
+                        let sourceByteOffsetBits = hidden_slot_get source typedArrayByteOffsetHiddenSlot
+                        if targetByteOffset = 0L && hidden_slot_get targetBufferBits wasmMemoryOwnerSlot = Val jsUndefined then
                             let elemBytes = (int64 targetElemBytesBits) >>> 3
                             let sourceByteLength = length * elemBytes
-                            let targetLength = int64 targetLengthBits >>> 3
-                            let targetByteOffset = int64 targetByteOffsetBits >>> 3
-                            let targetByteLength = int64 targetByteLengthBits >>> 3
                             let offsetBytes = offset * elemBytes
-                            if int64 targetByteOffset = 0L && offset >= 0L && offset <= (int64 targetLength) && length <= targetLength - offset then
-                                let targetBufferByteLengthBits = obj_get_by_name targetBufferBits ((Str.literal "byteLength"))
-                                let targetBufferByteLengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
+                            let bufferLength = %arrayBufferLogicalByteLength
+                            if bufferLength targetBufferBits = targetByteLength then
                                 let targetDataBits = (hidden_slot_get targetBufferBits arrayBufferDataHiddenSlot)
                                 let oldTargetHostChainBits = (hidden_slot_get targetBufferBits arrayBufferHostChainHiddenSlot)
                                 let oldTargetHostOffsetBits = hidden_slot_get targetBufferBits arrayBufferHostOffsetHiddenSlot
@@ -17227,10 +16098,7 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                                 let sourceHostChainBits = hidden_slot_get sourceBufferBits arrayBufferHostChainHiddenSlot
                                 let sourceHostOffsetBits = hidden_slot_get sourceBufferBits arrayBufferHostOffsetHiddenSlot
                                 let sourceHostLengthBits = hidden_slot_get sourceBufferBits arrayBufferHostLengthHiddenSlot
-                                if targetBufferByteLengthFound <> 0L
-                                    && (int64 targetBufferByteLengthBits &&& 7L) = 1L
-                                    && (int64 targetBufferByteLengthBits >>> 3) = targetByteLength
-                                    && int64 sourceDataBits = int64 jsUndefined
+                                if int64 sourceDataBits = int64 jsUndefined
                                     && (int64 sourceHostChainBits &&& 7L) = 1L
                                     && (int64 sourceHostOffsetBits &&& 7L) = 1L
                                     && (int64 sourceHostLengthBits &&& 7L) = 1L then
@@ -17264,6 +16132,7 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                                                 && offsetBytes + sourceByteLength <= targetByteLength
                                             if targetCanStartFromData then
                                                 hidden_slot_set targetBufferBits arrayBufferDataHiddenSlot (Val jsUndefined) |> ignore
+                                                hidden_slot_set targetBufferBits Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength (mkSmi (int32 targetByteLength)) |> ignore
                                                 hidden_slot_set targetBufferBits arrayBufferHostChainHiddenSlot sourceSliceBits |> ignore
                                                 hidden_slot_set targetBufferBits arrayBufferHostOffsetHiddenSlot ((mkSmi 0)) |> ignore
                                                 hidden_slot_set targetBufferBits arrayBufferHostLengthHiddenSlot ((mkSmi (int32 sourceByteLength))) |> ignore
@@ -17283,18 +16152,27 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                                                     browser_buffer_release (int64 sourceSliceBits) |> ignore
                                             else
                                                 browser_buffer_release (int64 sourceSliceBits) |> ignore
-            if handledByHostChain = 0L then
-                let tmp = Arr.create (int64 length)
+            if length > 0L && handledByHostChain = 0L then
+                // Only overlapping view ranges need a snapshot. Keep a traced value,
+                // never an opened array address, across the generic indexed calls.
+                let mutable input = source
+                if sourceBufferBits = targetBufferBits then
+                    let targetWidth = int64 targetElemBytesBits >>> 3
+                    let sourceWidth = int64 sourceElemBytesBits >>> 3
+                    let dest = (int64 (hidden_slot_get thisArg typedArrayByteOffsetHiddenSlot) >>> 3) + offset * targetWidth
+                    let src = int64 (hidden_slot_get source typedArrayByteOffsetHiddenSlot) >>> 3
+                    if dest < src + length * sourceWidth && src < dest + length * targetWidth then
+                        let snapshot = Arr.finish (Arr.create length)
+                        let mutable i = 0L
+                        while i < length do
+                            let value = obj_get_by_val source (mkSmi (int32 i))
+                            Arr.set (Arr.open_ snapshot) i value
+                            i <- i + 1L
+                        input <- snapshot
                 let mutable i = 0L
                 while i < length do
-                    Arr.set tmp i (Val (int32 (obj_get_by_val source ((mkSmi (int32 i))))))
-                    i <- i + 1L
-                Arr.setLength tmp (int64 length)
-                let tmpBits = Arr.finish tmp
-                i <- 0L
-                while i < length do
-                    let value = (arr_get_index tmpBits i)
-                    obj_set_by_val thisArg ((mkSmi (int32 (offset + i)))) value |> ignore
+                    let value = obj_get_by_val input (mkSmi (int32 i))
+                    obj_set_by_val thisArg (mkSmi (int32 (offset + i))) value |> ignore
                     i <- i + 1L
             int64 jsUndefined
     @>

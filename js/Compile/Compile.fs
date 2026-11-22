@@ -7195,6 +7195,10 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createNameSymbolTryFindByStringBuiltin ctxAddr) 1 |> ignore
     let objGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
     compileSingleBuiltin jit (createComputedStringDynMapGetICBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createJsThrowBufferTypeErrorBuiltin()) 0 |> ignore
+    for getter in createJsBufferDescriptorBuiltins () do
+        compileSingleBuiltin jit getter 1 |> ignore
     compileSingleBuiltin jit (createObjGetByValBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferMaterializeHostDataBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsInBuiltin ctxAddr) 2 |> ignore
@@ -7251,7 +7255,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsTypedArraySetBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsFunctionConstructorBootstrapBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createEventPreventDefaultBuiltin()) 1 |> ignore
-    compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsValueKindBuiltin()) 1 |> ignore
     let jsNotAddr = Js.Runtime.BuiltinRegistry.getAddress "js_not"
     compileSingleBuiltin jit (createJsBooleanConstructorBuiltin jsNotAddr) 1 |> ignore

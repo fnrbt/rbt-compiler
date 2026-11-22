@@ -149,6 +149,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
     member _.Entry = entry
     member _.Exports = exports
     member _.InitialMemoryBytes = initialMemoryBytes
+    member _.MemoryCapacityBytes = memoryCapacityBytes
     member _.OwnedMemoryBytes = ownedMemoryBytes
     member _.InitialGlobals = initialGlobals
     member _.InitialData = initialData
@@ -158,10 +159,6 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
     member _.ArgumentSlots = argumentSlots
     member _.FunctionArity index = if uint index < uint arities.Length then arities.[index] else -1
     member _.ExportedMemoryBytes = exportedMemoryBytes
-    member _.CheckBorrowedMemory(words: nativeint, byteLength: int) =
-        if exportedMemoryBytes.IsNone then invalidOp "Only exported memory can use borrowed storage"
-        if byteLength <> initialMemoryBytes then invalidArg (nameof byteLength) "Incorrect Wasm memory backing length"
-        if words = 0n && byteLength <> 0 then nullArg (nameof words)
 
     member _.AddReference() =
         lock sync (fun () ->
@@ -189,11 +186,17 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
     let mutable globals = nativeint 0
     let mutable trap = nativeint 0
     let mutable disposed = false
+    let lengthSlot () = context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset
+    let currentBytes () = int (Marshal.ReadInt64(lengthSlot ()))
+    let checkBorrowedMemory (words: nativeint) length expected =
+        if code.ExportedMemoryBytes.IsNone then invalidOp "Only exported memory can use borrowed storage"
+        if length <> expected then invalidArg (nameof length) "Incorrect Wasm memory backing length"
+        if words = 0n && length <> 0 then nullArg (nameof words)
     do
         if not code.TableFits then raise (WasmTrap Trap.TableBounds)
         if not code.DataFits then raise (WasmTrap Trap.OutOfBounds)
         match initialBacking with
-        | ValueSome(struct (words, length)) -> code.CheckBorrowedMemory(words, length)
+        | ValueSome(struct (words, length)) -> checkBorrowedMemory words length code.InitialMemoryBytes
         | ValueNone -> ()
 
     do
@@ -227,7 +230,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.HeapBase, int64 heap)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset, int64 ownedMemory)
-            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset, int64 code.InitialMemoryBytes)
+            Marshal.WriteInt64(lengthSlot (), int64 code.InitialMemoryBytes)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.ArgsOffset, int64 args)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TrapOffset, int64 trap)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.GlobalsOffset, int64 globals)
@@ -241,6 +244,30 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             reraise()
 
     member _.Exports = Array.copy code.Exports
+
+    /// Preflight before allocating a JS replacement. Only the checked logical size
+    /// is shared with native code; neither a JS object nor a payload address is retained.
+    member _.BorrowedGrowTarget(deltaPages: int) =
+        lock sync (fun () ->
+            if disposed || not borrowed then -1
+            else
+                let pages = currentBytes () >>> 16
+                if deltaPages < 0 || deltaPages > (code.MemoryCapacityBytes >>> 16) - pages then -1
+                else pages + deltaPages)
+
+    /// Both pointers are freshly borrowed raw payloads, one int32 per byte.
+    /// A fresh buffer's suffix already reads as zero. Even grow(0) copies to a
+    /// different backing; do not replay active data segments over user writes.
+    member _.ReplaceBorrowedMemory(oldWords: nativeint, oldLength: int, newWords: nativeint, newLength: int) =
+        lock sync (fun () ->
+            if disposed || not borrowed || oldLength <> currentBytes () || newLength < oldLength
+               || newLength > code.MemoryCapacityBytes || (newLength &&& 65535) <> 0
+               || oldWords = newWords || (oldLength <> 0 && oldWords = 0n) || (newLength <> 0 && newWords = 0n) then -1
+            else
+                if oldLength <> 0 then
+                    NativeMemory.Copy(oldWords.ToPointer(), newWords.ToPointer(), unativeint (oldLength * sizeof<int32>))
+                Marshal.WriteInt64(lengthSlot (), int64 newLength)
+                oldLength >>> 16)
 
     member private _.InvokeCore(index: int, values: int32[], backing: struct (nativeint * int) voption) : int32 =
         lock sync (fun () ->
@@ -261,7 +288,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 match backing with
                 | ValueNone -> code.Entry.Invoke(context)
                 | ValueSome(struct (words, length)) ->
-                    code.CheckBorrowedMemory(words, length)
+                    checkBorrowedMemory words length (currentBytes ())
                     // This Wasm subset has no imports or other calls into JS.
                     // The bridge resolves words again after any possible JS collection.
                     let slot = context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset
@@ -311,8 +338,11 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
             match module'.Memories with
             | [] -> 0
             | memory :: _ -> memory.Min * 65536
+        let exports = WasmEngine.Validation.exports validated
         let memoryCapacityBytes =
-            if validated.UsesMemoryGrow then memoryMaxPages validated * 65536 else initialMemoryBytes
+            if validated.UsesMemoryGrow || Array.exists (function ExportDescriptor.Memory _ -> true | _ -> false) exports
+            then memoryMaxPages validated * 65536
+            else initialMemoryBytes
         let initialGlobals =
             module'.Globals
             |> List.map (fun global' ->
@@ -327,7 +357,6 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
                 | [Wasm.I32Const offset] -> uint64 (uint32 offset), segment.Init
                 | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
             |> List.toArray
-        let exports = WasmEngine.Validation.exports validated
         let program = translateModuleValidatedCallable validated
         let bytes = compileProgramBytes (X64Backend() :> IBackend) program
         let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)

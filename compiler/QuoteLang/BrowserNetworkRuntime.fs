@@ -712,7 +712,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                         isObjectLike input && usable (JsHeap.hiddenGet input JsHeap.HiddenSlot.typedArrayCtorName)
                     let buffer =
                         if isDataView then JsHeap.hiddenGet input JsHeap.HiddenSlot.dataViewBuffer
-                        elif isTypedView then JsHeap.get input (JsHeap.nameLiteral "buffer")
+                        elif isTypedView then JsHeap.hiddenGet input JsHeap.HiddenSlot.typedArrayBuffer
                         else input
                     let data = if isObjectLike buffer then arrayBufferData buffer else JsHeap.undefined()
                     let hostValue =
@@ -727,11 +727,11 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                         else intHidden buffer JsHeap.HiddenSlot.arrayBufferHostLength
                     let byteOffset =
                         if isDataView then intHidden input JsHeap.HiddenSlot.dataViewByteOffset
-                        elif isTypedView then intProperty input (JsHeap.nameLiteral "byteOffset")
+                        elif isTypedView then intHidden input JsHeap.HiddenSlot.typedArrayByteOffset
                         else 0L
                     let byteLength =
                         if isDataView then intHidden input JsHeap.HiddenSlot.dataViewByteLength
-                        elif isTypedView then intProperty input (JsHeap.nameLiteral "byteLength")
+                        elif isTypedView then intHidden input JsHeap.HiddenSlot.typedArrayByteLength
                         else bufferLength
                     if byteOffset < 0L || byteLength < 0L
                        || byteOffset > bufferLength || byteLength > bufferLength - byteOffset then
@@ -859,6 +859,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferByteLength (JsHeap.int len) |> ignore
             buffer
 
         and uint8ArrayFromBuffer (buffer: JsHeap.Value) =
@@ -1159,8 +1160,8 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             if not (isObjectLike bodyValue) then
                 false
             else
-                let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
-                let buffer = JsHeap.get bodyValue (JsHeap.nameLiteral "buffer")
+                let byteLengthValue = (%JsHeap.sourceByteLengthQuotation) bodyValue
+                let buffer = (%JsHeap.sourceBufferQuotation) bodyValue
                 let bufferData =
                     if usable buffer then arrayBufferData buffer
                     else JsHeap.undefined()
@@ -1221,7 +1222,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                     HostBuffer.commitBuilder builder
 
         and byteBodyChain (bodyValue: JsHeap.Value) =
-            let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
+            let byteLengthValue = (%JsHeap.sourceByteLengthQuotation) bodyValue
             let lengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "length")
             let mutable len =
                 if JsHeap.kind byteLengthValue = JsHeap.ValueKind.number then
@@ -1232,13 +1233,13 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                     0L
             if len < 0L then
                 len <- 0L
-            let byteOffsetValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteOffset")
+            let byteOffsetValue = (%JsHeap.sourceByteOffsetQuotation) bodyValue
             let byteOffset =
                 if JsHeap.kind byteOffsetValue = JsHeap.ValueKind.number then
                     JsHeap.intValue byteOffsetValue
                 else
                     0L
-            let buffer = JsHeap.get bodyValue (JsHeap.nameLiteral "buffer")
+            let buffer = (%JsHeap.sourceBufferQuotation) bodyValue
             let bufferData =
                 if usable buffer then
                     arrayBufferData buffer
@@ -1989,8 +1990,8 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             if not (isObjectLike bodyValue) then
                 false
             else
-                let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
-                let buffer = JsHeap.get bodyValue (JsHeap.nameLiteral "buffer")
+                let byteLengthValue = (%JsHeap.sourceByteLengthQuotation) bodyValue
+                let buffer = (%JsHeap.sourceBufferQuotation) bodyValue
                 let bufferData =
                     if usable buffer then arrayBufferData buffer
                     else JsHeap.undefined()
@@ -2010,7 +2011,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 || bufferHostChainId > 0L
 
         and byteBodyChain (bodyValue: JsHeap.Value) =
-            let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
+            let byteLengthValue = (%JsHeap.sourceByteLengthQuotation) bodyValue
             let lengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "length")
             let mutable len =
                 if JsHeap.kind byteLengthValue = JsHeap.ValueKind.number then
@@ -2021,13 +2022,13 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     0L
             if len < 0L then
                 len <- 0L
-            let byteOffsetValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteOffset")
+            let byteOffsetValue = (%JsHeap.sourceByteOffsetQuotation) bodyValue
             let byteOffset =
                 if JsHeap.kind byteOffsetValue = JsHeap.ValueKind.number then
                     JsHeap.intValue byteOffsetValue
                 else
                     0L
-            let buffer = JsHeap.get bodyValue (JsHeap.nameLiteral "buffer")
+            let buffer = (%JsHeap.sourceBufferQuotation) bodyValue
             let bufferData =
                 if usable buffer then
                     arrayBufferData buffer
@@ -2312,6 +2313,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferByteLength (JsHeap.int len) |> ignore
             buffer
 
         and chainToTextAndRelease (chainId: int64) =

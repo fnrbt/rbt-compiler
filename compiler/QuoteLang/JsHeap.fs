@@ -479,6 +479,9 @@ module HiddenSlot =
     let arrayBufferHostChain = 116L
     let arrayBufferHostOffset = 117L
     let arrayBufferHostLength = 118L
+    /// Logical byteLength of a lazy buffer. The host chain may cover only a prefix;
+    /// materialized buffers use the length of their backing array instead.
+    let arrayBufferByteLength = 210L
     let arrayBufferData = 126L
     let domTagName = 128L
     let domLocalName = 129L
@@ -568,3 +571,30 @@ let arraySet (_array: Value) (_index: int64) (_value: Value) : Value = failwith 
 let ownEnumerableStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+
+// Byte consumers must use the view's original extent, not shadowable public
+// properties. Non-view values retain the existing array-like body fallback.
+let sourceBufferQuotation = <@ fun (v: Value) ->
+    let typed = hiddenGet v HiddenSlot.typedArrayBuffer
+    if kind typed = ValueKind.object then typed
+    elif hiddenGet v HiddenSlot.dataViewBrand = int 1L then hiddenGet v HiddenSlot.dataViewBuffer
+    else get v (nameLiteral "buffer") @>
+
+let sourceByteOffsetQuotation = <@ fun (v: Value) ->
+    let typed = hiddenGet v HiddenSlot.typedArrayBuffer
+    if kind typed = ValueKind.object then hiddenGet v HiddenSlot.typedArrayByteOffset
+    elif hiddenGet v HiddenSlot.dataViewBrand = int 1L then hiddenGet v HiddenSlot.dataViewByteOffset
+    else get v (nameLiteral "byteOffset") @>
+
+let sourceByteLengthQuotation = <@ fun (v: Value) ->
+    let typed = hiddenGet v HiddenSlot.typedArrayBuffer
+    if kind typed = ValueKind.object then
+        if hiddenGet typed HiddenSlot.arrayBufferData = null_() then int 0L else hiddenGet v HiddenSlot.typedArrayByteLength
+    elif hiddenGet v HiddenSlot.dataViewBrand = int 1L then
+        let buffer = hiddenGet v HiddenSlot.dataViewBuffer
+        if hiddenGet buffer HiddenSlot.arrayBufferData = null_() then int 0L else hiddenGet v HiddenSlot.dataViewByteLength
+    else
+        let data = hiddenGet v HiddenSlot.arrayBufferData
+        if data = null_() then int 0L
+        elif kind data = ValueKind.array then int (arrayLength data)
+        else get v (nameLiteral "byteLength") @>

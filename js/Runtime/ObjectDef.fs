@@ -1545,6 +1545,18 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "Array" arrayCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-array-ctor"
 
+    // Accessor calls pass the receiver as `this`, not as a JS argument.
+    let viewGetter name builtin =
+        let getter = defineBuiltinMethodValue0 jit builtin
+        Js.Runtime.JsEntityDef.accessor
+            (Js.Runtime.JsEntityDef.StringKey name) (Some (Js.Runtime.JsEntityDef.Constant getter)) None
+            (Js.Runtime.JsEntityDef.PropertyAttrs.create false false true)
+    let typedArrayGetters = [
+        viewGetter "length" "js_typed_array_length"
+        viewGetter "byteLength" "js_typed_array_byte_length"
+        viewGetter "byteOffset" "js_typed_array_byte_offset"
+        viewGetter "buffer" "js_typed_array_buffer"
+    ]
     let mutable typedArraySetMethod = 0L
     let mutable typedArraySubarrayMethod = 0L
     let mutable typedArraySliceMethod = 0L
@@ -1554,7 +1566,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 name
                 (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin(builtinName, Some 3))
                 (fun () -> functionProto)
-                (Js.Runtime.JsEntityDef.prototype (Some (name + ".prototype")) (fun () -> arrayProto) (Some 32) [])
+                (Js.Runtime.JsEntityDef.prototype (Some (name + ".prototype")) (fun () -> arrayProto) (Some 32) typedArrayGetters)
                 []
         let ctor, proto = realizeClassDef jit typedArrayClass
         if typedArraySetMethod = 0L then
@@ -1584,7 +1596,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 (Some "ArrayBuffer.prototype")
                 (fun () -> objectProto)
                 (Some 16)
-                [])
+                [viewGetter "byteLength" "js_array_buffer_byte_length"])
             [
                 Js.Runtime.JsEntityDef.methodBuiltin1 "isView" "js_array_buffer_is_view"
             ]
@@ -1607,7 +1619,11 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             "DataView"
             (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_dataview_constructor", Some 3))
             (fun () -> functionProto)
-            (Js.Runtime.JsEntityDef.prototype (Some "DataView.prototype") (fun () -> objectProto) (Some 32) [])
+            (Js.Runtime.JsEntityDef.prototype (Some "DataView.prototype") (fun () -> objectProto) (Some 32) [
+                viewGetter "buffer" "js_dataview_buffer"
+                viewGetter "byteLength" "js_dataview_byte_length"
+                viewGetter "byteOffset" "js_dataview_byte_offset"
+            ])
             []
     let dataViewCtor, dataViewProto = realizeClassDef jit dataViewClass
     ignore (defineNativeBuiltinMethodProperty1 jit dataViewProto "getUint8" PropertyFlags.method_ "js_dataview_get_uint8")

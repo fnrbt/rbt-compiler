@@ -7395,16 +7395,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         abs <- toAbsolute fwd
                     heapTag <- load8i abs
                     heapTag
-            let objSlotRaw (abs: int64) (idx: int64) =
-                let objHdr = JsObject.header abs
-                let propsRef = int64 (JsObject.propsRef objHdr)
-                if propsRef <> 0L && (propsRef &&& 7L) = 0L then
-                    let slot = JsObject.slotPtr objHdr idx
-                    Val ((slot .*-> fun s -> s.Value) |> deref)
-                else
-                    Val 3
-            let objSlot (abs: int64) (idx: int64) =
-                normalizeHeapBitsLocal (objSlotRaw abs idx)
             let hiddenShapeSlotIndex (shapeId: int64) (targetSlotId: int64) =
                 let shapeCount = hiddenShapeCountPtr() |> deref
                 let mutable cur = shapeId
@@ -7456,7 +7446,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if heapTagOf tagBits = 1L then tagBits else Val 0
             let arrayBufferTag (abs: int64) =
                 let dataBits = hiddenSlotValue abs arrayBufferDataHiddenSlot
-                if heapTagOf dataBits = 4L then
+                if int32 dataBits = Js.Value.Tagged.jsNull || heapTagOf dataBits = 4L then
                     Str.literal "[object ArrayBuffer]"
                 else
                     let hostChainBits = hiddenSlotValue abs arrayBufferHostChainHiddenSlot
@@ -7476,14 +7466,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let arrayBufferTagBits = arrayBufferTag abs
                     if int32 arrayBufferTagBits <> 0 then
                         arrayBufferTagBits
-                    else
-                        let viewBufferBits = objSlot abs 1L
-                        let viewByteLengthBits = objSlotRaw abs 3L
-                        let viewTagBits = objSlot abs 4L
-                        if heapTagOf viewBufferBits = 2L && (int32 viewByteLengthBits &&& 7) = 1 && heapTagOf viewTagBits = 1L then
-                            viewTagBits
-                        else
-                            Str.literal "[object Object]"
+                    elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand = mkSmi 1 then
+                        Str.literal "[object DataView]"
+                    else Str.literal "[object Object]"
             let tag = int32 obj &&& 7
             if tag = 1 then Str.literal "[object Number]"
             elif tag = 2 then Str.literal "[object Null]"
@@ -7670,16 +7655,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         abs <- toAbsolute fwd
                         heapTag <- load8i abs
                     heapTag
-            let objSlotRaw (abs: int64) (idx: int64) =
-                let objHdr = JsObject.header abs
-                let propsRef = int64 (JsObject.propsRef objHdr)
-                if propsRef <> 0L && (propsRef &&& 7L) = 0L then
-                    let slot = JsObject.slotPtr objHdr idx
-                    Val ((slot .*-> fun s -> s.Value) |> deref)
-                else
-                    Val 3
-            let objSlot (abs: int64) (idx: int64) =
-                normalizeHeapBitsLocal (objSlotRaw abs idx)
             let hiddenShapeSlotIndex (shapeId: int64) (targetSlotId: int64) =
                 let shapeCount = hiddenShapeCountPtr() |> deref
                 let mutable cur = shapeId
@@ -7731,7 +7706,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if heapTagOf tagBits = 1L then tagBits else Val 0
             let arrayBufferTag (abs: int64) =
                 let dataBits = hiddenSlotValue abs arrayBufferDataHiddenSlot
-                if heapTagOf dataBits = 4L then
+                if int32 dataBits = Js.Value.Tagged.jsNull || heapTagOf dataBits = 4L then
                     Str.literal "[object ArrayBuffer]"
                 else
                     let hostChainBits = hiddenSlotValue abs arrayBufferHostChainHiddenSlot
@@ -7743,14 +7718,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         Str.literal "[object ArrayBuffer]"
                     else
                         Val 0
-            let dataViewTag (abs: int64) =
-                let bufferBits = objSlot abs 1L
-                let byteLengthBits = objSlotRaw abs 3L
-                let tagBits = objSlot abs 4L
-                if heapTagOf bufferBits = 2L && (int32 byteLengthBits &&& 7) = 1 && heapTagOf tagBits = 1L then
-                    tagBits
-                else
-                    Val 0
             let tag = int32 value &&& 7
             if tag = 1 then Str.literal "[object Number]"      // Smi
             elif tag = 2 then Str.literal "[object Null]"       // null
@@ -7771,9 +7738,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let bufferTag = arrayBufferTag abs
                         if int32 bufferTag <> 0 then
                             bufferTag
-                        else
-                            let viewTag = dataViewTag abs
-                            if int32 viewTag <> 0 then viewTag else Str.literal "[object Object]"
+                        elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand = mkSmi 1 then
+                            Str.literal "[object DataView]"
+                        else Str.literal "[object Object]"
                 elif heapTag = 3L then Str.literal "[object Function]" // Function
                 elif heapTag = 4L then Str.literal "[object Array]"   // Array
                 elif heapTag = 6L then Str.literal "[object RegExp]"  // RegExp

@@ -603,11 +603,9 @@ let private decode (data: byte[]) =
                         ExportFunc(int index)
                     | 2uy ->
                         if index <> 0u || memories.Length = 0 then reject "Invalid Wasm memory export index"
-                        if memories.[0].Max <> Some memories.[0].Min then
-                            reject "An exported Wasm memory requires an explicit maximum equal to its minimum"
                         memoryExported <- true
                         ExportMem 0
-                    | _ -> reject "Only function and fixed memory exports are supported"
+                    | _ -> reject "Only function and memory exports are supported"
                 { Name = name; Desc = desc })
         | 9 ->
             elements <- List.init (s.Count(MaxElementSegments)) (fun _ ->

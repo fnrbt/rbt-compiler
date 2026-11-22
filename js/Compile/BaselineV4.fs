@@ -5554,6 +5554,27 @@ let private getPropertyDeleteKeyWord jit =
         wordPropertyDeleteKeyAddr <- compilePropertyDeleteKeyWord jit
     wordPropertyDeleteKeyAddr
 
+// R8 points at a checked runtime string. Decimal element keys must go through
+// value-key dispatch, not the own-property cache: a typed array can detach.
+// The runtime helper decides whether the entire key is a valid element index.
+let private routePotentialElementString (buf: CodeBuffer) (generic: ResizeArray<int>) =
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(X64.shrImm Reg.RCX 8)
+    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.jeRel32 0)
+    let empty = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+    buf.Emit(andImm32 Reg.RCX 0xffff)
+    buf.Emit(X64.subImm32 Reg.RCX (int '0'))
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
+    buf.Emit(X64.jlRel32 0)
+    let below = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RCX 10)
+    buf.Emit(X64.jlRel32 0)
+    generic.Add(buf.Position - 4)
+    patchRel32 buf empty buf.Position
+    patchRel32 buf below buf.Position
+
 let private compilePropertyReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
@@ -5691,6 +5712,7 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(andImm32 Reg.RCX 0xFF)
     buf.Emit(X64.cmpImm32 Reg.RCX 1)
     jumpGenericGetIfNotEqual ()
+    routePotentialElementString buf genericGetPatches
     // A Proxy cannot use the computed own-data cache. Route it through the
     // value-key semantic helper, which resolves the current handler per read.
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
@@ -5940,6 +5962,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(andImm32 Reg.RCX 0xFF)
     buf.Emit(X64.cmpImm32 Reg.RCX 1)
     jumpGenericSetIfNotEqual ()
+    routePotentialElementString buf genericSetPatches
 
     // Syntax-directed signal: this is a computed o[expr] write with a runtime
     // string key. Set the computed-key-write flag so obj_set_prop (reached via

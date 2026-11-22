@@ -239,7 +239,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
 
     let byteChain (value: JsHeap.Value) =
-        let byteLengthValue = JsHeap.get value (JsHeap.nameLiteral "byteLength")
+        let byteLengthValue = (%JsHeap.sourceByteLengthQuotation) value
         let lengthValue = JsHeap.get value (JsHeap.nameLiteral "length")
         let mutable len =
             if JsHeap.kind byteLengthValue = JsHeap.ValueKind.number then
@@ -250,13 +250,13 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                 0L
         if len < 0L then
             len <- 0L
-        let byteOffsetValue = JsHeap.get value (JsHeap.nameLiteral "byteOffset")
+        let byteOffsetValue = (%JsHeap.sourceByteOffsetQuotation) value
         let byteOffset =
             if JsHeap.kind byteOffsetValue = JsHeap.ValueKind.number then
                 JsHeap.intValue byteOffsetValue
             else
                 0L
-        let buffer = JsHeap.get value (JsHeap.nameLiteral "buffer")
+        let buffer = (%JsHeap.sourceBufferQuotation) value
         let bufferData =
             if usable buffer then arrayBufferData buffer else JsHeap.undefined()
         let directData = arrayBufferData value
