@@ -154,6 +154,7 @@ let private valuesUse name values =
     values |> List.exists (valueUses name)
 
 let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
+    let pending = System.Collections.Generic.Stack<CpsExpr>()
     let rec go e =
         match e with
         | CpsLetVal(v, value, body) ->
@@ -193,13 +194,18 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
         | CpsPopCatch body ->
             go body
         | CpsLetCont(k, pars, _, contBody, body) ->
-            (k <> name && go body)
-            || (k <> name && not (List.contains name pars) && go contBody)
+            if k = name then false
+            else
+                if not (List.contains name pars) then pending.Push contBody
+                go body
         | CpsAppCont(k, args) ->
             k = name || valuesUse name args
         | CpsIfTaggedBool(cond, thn, els)
         | CpsIfRawBool(cond, thn, els) ->
-            valueUses name cond || go thn || go els
+            if valueUses name cond then true
+            else
+                pending.Push els
+                go thn
         | CpsAppFun(func, args, cont) ->
             func = name || cont = name || valuesUse name args
         | CpsAppFunIndirect(addr, args, cont) ->
@@ -213,75 +219,103 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
         | CpsAppInternalClosure(closure, args, cont) ->
             valueUses name closure || cont = name || valuesUse name args
         | CpsTry(body, catches, catchAll) ->
+            catchAll |> Option.iter pending.Push
+            for _, pars, h in catches do
+                if not (List.contains name pars) then pending.Push h
             go body
-            || (catches |> List.exists (fun (_, pars, h) -> not (List.contains name pars) && go h))
-            || (catchAll |> Option.exists go)
         | CpsThrow(_, payload) ->
             valuesUse name payload
         | CpsLetRec(funs, body) ->
-            let funNames = funs |> List.map _.Name
-            let inBody = not (List.contains name funNames) && go body
-            let inFuns =
-                funs
-                |> List.exists (fun f ->
-                    f.Name <> name && not (List.contains name f.Params) && go f.Body)
-            inBody || inFuns
+            for f in funs do
+                if f.Name <> name && not (List.contains name f.Params) then pending.Push f.Body
+            not (funs |> List.exists (fun f -> f.Name = name)) && go body
         | CpsHalt v ->
             valueUses name v
-    go expr
+    pending.Push expr
+    let mutable found = false
+    while not found && pending.Count <> 0 do found <- go (pending.Pop())
+    found
+
+// Push siblings in reverse field order so the next pop visits the first.
+let private pushChildren push expr =
+    match expr with
+    | CpsLetCont(_, _, _, contBody, body) ->
+        push body
+        push contBody
+    | CpsLetVal(_, _, body)
+    | CpsLetPrim(_, _, _, body)
+    | CpsLetLoad(_, _, _, _, body)
+    | CpsStore(_, _, _, body)
+    | CpsLetAllocBox(_, _, body)
+    | CpsLetLoadBox(_, _, body)
+    | CpsStoreBox(_, _, body)
+    | CpsLetMakeClosure(_, _, _, body)
+    | CpsLetEnvGet(_, _, body)
+    | CpsLetJsPropGet(_, _, _, body)
+    | CpsJsPropSet(_, _, _, body)
+    | CpsLetJsPropGetDyn(_, _, _, body)
+    | CpsJsPropSetDyn(_, _, _, body)
+    | CpsLetJsNewArray(_, _, body)
+    | CpsLetFuncAddr(_, _, body)
+    | CpsLetICGet(_, _, _, _, body)
+    | CpsPushCatch(_, body)
+    | CpsPopCatch body -> push body
+    | CpsIfTaggedBool(_, thn, els)
+    | CpsIfRawBool(_, thn, els) ->
+        push els
+        push thn
+    | CpsTry(body, catches, catchAll) ->
+        catchAll |> Option.iter push
+        (catches, ()) ||> List.foldBack (fun (_, _, h) () -> push h)
+        push body
+    | CpsLetRec(funs, body) ->
+        push body
+        (funs, ()) ||> List.foldBack (fun f () -> push f.Body)
+    | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
+    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ -> ()
+
+// Stop at the first match. Inlining uses this to reject an oversized
+// continuation after its budget, not to recount every nested subtree.
+let private existsNode predicate expr =
+    let work = System.Collections.Generic.Stack<CpsExpr>()
+    let push node = work.Push node
+    push expr
+    let mutable found = false
+    while not found && work.Count <> 0 do
+        let node = work.Pop()
+        found <- predicate node
+        if not found then pushChildren push node
+    found
+
+let private withinNodeBudget budget expr =
+    let mutable nodes = 0L
+    not (existsNode (fun _ -> nodes <- nodes + 1L; nodes > budget) expr)
+
+let private iterProgram visit (program: CpsProgram) =
+    let work = System.Collections.Generic.Stack<CpsExpr>()
+    let push node = work.Push node
+    let walk expr =
+        push expr
+        while work.Count > 0 do
+            let node = work.Pop()
+            visit node
+            pushChildren push node
+    for f in program.Functions do walk f.Body
+    walk program.Main
 
 let measureExpr (expr: CpsExpr) : ProgramMetrics =
     let mutable nodes = 0L
     let mutable continuations = 0L
     let work = System.Collections.Generic.Stack<CpsExpr>()
-    work.Push expr
+    let push e = work.Push e
+    push expr
     while work.Count > 0 do
+        let node = work.Pop()
         nodes <- nodes + 1L
-        match work.Pop() with
-        | CpsLetCont(_, _, _, contBody, body) ->
-            continuations <- continuations + 1L
-            work.Push body
-            work.Push contBody
-        | CpsLetVal(_, _, body)
-        | CpsLetPrim(_, _, _, body)
-        | CpsLetLoad(_, _, _, _, body)
-        | CpsStore(_, _, _, body)
-        | CpsLetAllocBox(_, _, body)
-        | CpsLetLoadBox(_, _, body)
-        | CpsStoreBox(_, _, body)
-        | CpsLetMakeClosure(_, _, _, body)
-        | CpsLetEnvGet(_, _, body)
-        | CpsLetJsPropGet(_, _, _, body)
-        | CpsJsPropSet(_, _, _, body)
-        | CpsLetJsPropGetDyn(_, _, _, body)
-        | CpsJsPropSetDyn(_, _, _, body)
-        | CpsLetJsNewArray(_, _, body)
-        | CpsLetFuncAddr(_, _, body)
-        | CpsLetICGet(_, _, _, _, body)
-        | CpsPushCatch(_, body)
-        | CpsPopCatch body ->
-            work.Push body
-        | CpsIfTaggedBool(_, thn, els)
-        | CpsIfRawBool(_, thn, els) ->
-            work.Push thn
-            work.Push els
-        | CpsTry(body, catches, catchAll) ->
-            work.Push body
-            catches |> List.iter (fun (_, _, h) -> work.Push h)
-            catchAll |> Option.iter work.Push
-        | CpsLetRec(funs, body) ->
-            work.Push body
-            funs |> List.iter (fun f -> work.Push f.Body)
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsAppCont _
-        | CpsThrow _
-        | CpsHalt _ ->
-            ()
+        match node with
+        | CpsLetCont _ -> continuations <- continuations + 1L
+        | _ -> ()
+        pushChildren push node
     { Nodes = nodes; Continuations = continuations }
 
 let measureProgram (program: CpsProgram) : ProgramMetrics =
@@ -449,117 +483,159 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
         go tree
     selfUses
 
-let private tryRewriteAdminCont name pars kind contBody body adminSafe =
-    match kind, pars, body with
-    | OneShot, [p], CpsLetVal(v, value, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetVal(v, value, contBody))
-    | OneShot, [p], CpsLetPrim(v, prim, args, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetPrim(v, prim, args, contBody))
-    | OneShot, [p], CpsLetLoad(v, width, kind, ptr, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetLoad(v, width, kind, ptr, contBody))
-    | OneShot, [p], CpsLetAllocBox(v, initial, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetAllocBox(v, initial, contBody))
-    | OneShot, [p], CpsLetLoadBox(v, box, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetLoadBox(v, box, contBody))
-    | OneShot, [p], CpsLetMakeClosure(v, funcName, captures, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetMakeClosure(v, funcName, captures, contBody))
-    | OneShot, [p], CpsLetEnvGet(v, slot, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetEnvGet(v, slot, contBody))
-    | OneShot, [p], CpsLetJsPropGet(v, obj, prop, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetJsPropGet(v, obj, prop, contBody))
-    | OneShot, [p], CpsLetJsPropGetDyn(v, obj, key, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetJsPropGetDyn(v, obj, key, contBody))
-    | OneShot, [p], CpsLetJsNewArray(v, elems, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetJsNewArray(v, elems, contBody))
-    | OneShot, [p], CpsLetFuncAddr(v, funcName, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetFuncAddr(v, funcName, contBody))
-    | OneShot, [p], CpsLetICGet(v, obj, propHash, icDataAddr, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetICGet(v, obj, propHash, icDataAddr, contBody))
-    | OneShot, [], CpsStore(width, ptr, value, CpsAppCont(k, []))
-        when k = name && adminSafe ->
-        Some(CpsStore(width, ptr, value, contBody))
-    | OneShot, [], CpsStoreBox(box, value, CpsAppCont(k, []))
-        when k = name && adminSafe ->
-        Some(CpsStoreBox(box, value, contBody))
-    | OneShot, [], CpsJsPropSet(obj, prop, value, CpsAppCont(k, []))
-        when k = name && adminSafe ->
-        Some(CpsJsPropSet(obj, prop, value, contBody))
-    | OneShot, [], CpsJsPropSetDyn(obj, key, value, CpsAppCont(k, []))
-        when k = name && adminSafe ->
-        Some(CpsJsPropSetDyn(obj, key, value, contBody))
-    | _ ->
-        None
+let private isAdminEntry name pars body =
+    match pars, body with
+    | [p], CpsLetVal(v, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetPrim(v, _, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetLoad(v, _, _, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetAllocBox(v, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetLoadBox(v, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetMakeClosure(v, _, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetEnvGet(v, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetJsPropGet(v, _, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetJsPropGetDyn(v, _, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetJsNewArray(v, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetFuncAddr(v, _, CpsAppCont(k, [CpsVar a]))
+    | [p], CpsLetICGet(v, _, _, _, CpsAppCont(k, [CpsVar a])) ->
+        k = name && v = p && a = p
+    | [], CpsStore(_, _, _, CpsAppCont(k, []))
+    | [], CpsStoreBox(_, _, CpsAppCont(k, []))
+    | [], CpsJsPropSet(_, _, _, CpsAppCont(k, []))
+    | [], CpsJsPropSetDyn(_, _, _, CpsAppCont(k, [])) -> k = name
+    | _ -> false
+
+/// Consume child results in field order (see pushChildren).
+let private rebuildChildren pop expr =
+    match expr with
+    | CpsLetVal(v, value, _) -> CpsLetVal(v, value, pop ())
+    | CpsLetPrim(v, prim, args, _) -> CpsLetPrim(v, prim, args, pop ())
+    | CpsLetLoad(v, width, kind, ptr, _) -> CpsLetLoad(v, width, kind, ptr, pop ())
+    | CpsStore(width, ptr, value, _) -> CpsStore(width, ptr, value, pop ())
+    | CpsLetAllocBox(v, initial, _) -> CpsLetAllocBox(v, initial, pop ())
+    | CpsLetLoadBox(v, box, _) -> CpsLetLoadBox(v, box, pop ())
+    | CpsStoreBox(box, value, _) -> CpsStoreBox(box, value, pop ())
+    | CpsLetMakeClosure(v, fn, captures, _) -> CpsLetMakeClosure(v, fn, captures, pop ())
+    | CpsLetEnvGet(v, slot, _) -> CpsLetEnvGet(v, slot, pop ())
+    | CpsLetJsPropGet(v, obj, prop, _) -> CpsLetJsPropGet(v, obj, prop, pop ())
+    | CpsJsPropSet(obj, prop, value, _) -> CpsJsPropSet(obj, prop, value, pop ())
+    | CpsLetJsPropGetDyn(v, obj, key, _) -> CpsLetJsPropGetDyn(v, obj, key, pop ())
+    | CpsJsPropSetDyn(obj, key, value, _) -> CpsJsPropSetDyn(obj, key, value, pop ())
+    | CpsLetJsNewArray(v, elems, _) -> CpsLetJsNewArray(v, elems, pop ())
+    | CpsLetFuncAddr(v, fn, _) -> CpsLetFuncAddr(v, fn, pop ())
+    | CpsLetICGet(v, obj, propHash, ic, _) -> CpsLetICGet(v, obj, propHash, ic, pop ())
+    | CpsPushCatch(handler, _) -> CpsPushCatch(handler, pop ())
+    | CpsPopCatch _ -> CpsPopCatch(pop ())
+    | CpsLetCont(name, pars, kind, _, _) -> CpsLetCont(name, pars, kind, pop (), pop ())
+    | CpsIfTaggedBool(cond, _, _) -> CpsIfTaggedBool(cond, pop (), pop ())
+    | CpsIfRawBool(cond, _, _) -> CpsIfRawBool(cond, pop (), pop ())
+    | CpsTry(_, catches, catchAll) ->
+        CpsTry(pop (), catches |> List.map (fun (tag, pars, _) -> tag, pars, pop ()), catchAll |> Option.map (fun _ -> pop ()))
+    | CpsLetRec(funs, _) ->
+        CpsLetRec(funs |> List.map (fun f -> { f with Body = pop () }), pop ())
+    | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
+    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ -> expr
+
+// Frames and child results live on two flat stacks. A frame saves the
+// rewrite count at entry: when it hasn't changed the original node already
+// has all the right children, even if it has thousands of local functions.
+let private rewriteTree enter rewrite expr =
+    let work = System.Collections.Generic.Stack<struct (CpsExpr * int * int64)>()
+    let results = ResizeArray<CpsExpr>()
+    let mutable changes = 0L
+    let push e = work.Push(struct (e, -1, 0L))
+    let mutable cursor = 0
+    let nextChild () =
+        let child = results.[cursor]
+        cursor <- cursor + 1
+        child
+    let finish (e: CpsExpr) =
+        let result = rewrite e
+        if not (obj.ReferenceEquals(e, result)) then changes <- changes + 1L
+        results.Add result
+    push expr
+    while work.Count <> 0 do
+        let struct (e, first, before) = work.Pop()
+        if first < 0 then
+            let struct (node, descend) = enter e
+            if not (obj.ReferenceEquals(node, e)) then changes <- changes + 1L
+            if descend then
+                work.Push(struct (node, results.Count, changes))
+                pushChildren push node
+            else
+                results.Add node
+        else
+            let node =
+                if changes = before then e
+                else
+                    cursor <- first
+                    rebuildChildren nextChild e
+            results.RemoveRange(first, results.Count - first)
+            finish node
+    results.[0], changes
+
+let private descendAll (node: CpsExpr) = struct (node, true)
 
 let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
-    let mutable removed = 0L
-    let selfReferentialContinuations = collectContinuationSelfUses expr
+    let candidate = function
+        | CpsLetCont(name, pars, OneShot, _, body) -> isAdminEntry name pars body
+        | _ -> false
+    // Without a first redex no child rewrite can expose a parent redex.
+    if not (existsNode candidate expr) then expr, 0L
+    else
+        let selfUses = collectContinuationSelfUses expr
+        let rewrite e =
+            match e with
+            | CpsLetCont(name, pars, OneShot, contBody, body)
+                when isAdminEntry name pars body && not (selfUses.Contains name) ->
+                rebuildChildren (fun () -> contBody) body
+            | _ -> e
+        rewriteTree descendAll rewrite expr
 
-    let rec go e =
-        match e with
-        | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
-        | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
-        | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
-        | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
-        | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
-        | CpsStoreBox(box, value, body) -> CpsStoreBox(box, value, go body)
-        | CpsLetMakeClosure(v, funcName, captures, body) -> CpsLetMakeClosure(v, funcName, captures, go body)
-        | CpsLetEnvGet(v, slot, body) -> CpsLetEnvGet(v, slot, go body)
-        | CpsLetJsPropGet(v, obj, prop, body) -> CpsLetJsPropGet(v, obj, prop, go body)
-        | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
-        | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
-        | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
-        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
-        | CpsPopCatch body -> CpsPopCatch(go body)
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            let contBody' = go contBody
-            let body' = go body
-            let adminSafe = not (selfReferentialContinuations.Contains name)
-            match tryRewriteAdminCont name pars kind contBody' body' adminSafe with
-            | Some rewritten ->
-                removed <- removed + 1L
-                rewritten
-            | None ->
-                CpsLetCont(name, pars, kind, contBody', body')
-        | CpsIfTaggedBool(cond, thn, els) -> CpsIfTaggedBool(cond, go thn, go els)
-        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
-        | CpsTry(body, catches, catchAll) ->
-            CpsTry(
-                go body,
-                catches |> List.map (fun (tag, pars, h) -> tag, pars, go h),
-                catchAll |> Option.map go)
-        | CpsLetRec(funs, body) ->
-            CpsLetRec(
-                funs |> List.map (fun f -> { f with Body = go f.Body }),
-                go body)
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsAppCont _
-        | CpsThrow _
-        | CpsHalt _ ->
-            e
+// Allocate an output list only at the first changed body.
+let private mapProgramBodies transform (program: CpsProgram) =
+    let mutable output : ResizeArray<CpsFunDef> = null
+    let rec loop (remaining: CpsFunDef list) =
+        match remaining with
+        | [] -> ()
+        | fn :: rest ->
+            let body = transform fn.Body
+            if not (obj.ReferenceEquals(body, fn.Body)) then
+                if isNull output then
+                    output <- ResizeArray()
+                    let mutable prefix = program.Functions
+                    while not (obj.ReferenceEquals(prefix, remaining)) do
+                        output.Add prefix.Head
+                        prefix <- prefix.Tail
+                output.Add { fn with Body = body }
+            elif not (isNull output) then output.Add fn
+            loop rest
+    loop program.Functions
+    let main = transform program.Main
+    if isNull output && obj.ReferenceEquals(main, program.Main) then program
+    else { Functions = if isNull output then program.Functions else List.ofSeq output
+           Main = main }
 
-    let result = go expr
-    result, removed
+// Plain operands and names used in non-jump positions. The latter matter
+// to escaping continuations, not to value-binding DCE.
+let private visitOperands value name e =
+    let values xs = List.iter value xs
+    match e with
+    | CpsLetVal(_, v, _) | CpsLetLoad(_, _, _, v, _)
+    | CpsLetAllocBox(_, v, _) | CpsLetLoadBox(_, v, _)
+    | CpsLetJsPropGet(_, v, _, _) | CpsLetICGet(_, v, _, _, _)
+    | CpsIfRawBool(v, _, _) | CpsIfTaggedBool(v, _, _) | CpsHalt v -> value v
+    | CpsStore(_, a, b, _) | CpsStoreBox(a, b, _)
+    | CpsJsPropSet(a, _, b, _) | CpsLetJsPropGetDyn(_, a, b, _) -> value a; value b
+    | CpsJsPropSetDyn(a, b, c, _) -> value a; value b; value c
+    | CpsLetPrim(_, _, args, _) | CpsLetJsNewArray(_, args, _)
+    | CpsAppCont(_, args) | CpsThrow(_, args) -> values args
+    | CpsLetMakeClosure(_, fn, args, _) -> name fn; values args
+    | CpsLetFuncAddr(_, fn, _) | CpsPushCatch(fn, _) -> name fn
+    | CpsAppFun(fn, args, k) | CpsAppJsFun(fn, args, k) -> name fn; values args; name k
+    | CpsAppFunIndirect(fn, args, k) | CpsAppJsFunIndirect(fn, args, k)
+    | CpsAppJsClosure(fn, args, k) | CpsAppInternalClosure(fn, args, k) ->
+        value fn; values args; name k
+    | CpsLetCont _ | CpsLetRec _ | CpsTry _ | CpsLetEnvGet _ | CpsPopCatch _ -> ()
 
 type private ContinuationDef = {
     Kind: LambdaKind
@@ -589,229 +665,14 @@ let private collectContinuationFacts (program: CpsProgram) =
         | true, count -> directCalls.[name] <- count + 1
         | false, _ -> directCalls.[name] <- 1
 
-    let rec collectDefs e =
-        match e with
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            addDef name kind pars contBody
-            collectDefs contBody
-            collectDefs body
-        | CpsLetVal(_, _, body)
-        | CpsLetPrim(_, _, _, body)
-        | CpsLetLoad(_, _, _, _, body)
-        | CpsStore(_, _, _, body)
-        | CpsLetAllocBox(_, _, body)
-        | CpsLetLoadBox(_, _, body)
-        | CpsStoreBox(_, _, body)
-        | CpsLetMakeClosure(_, _, _, body)
-        | CpsLetEnvGet(_, _, body)
-        | CpsLetJsPropGet(_, _, _, body)
-        | CpsJsPropSet(_, _, _, body)
-        | CpsLetJsPropGetDyn(_, _, _, body)
-        | CpsJsPropSetDyn(_, _, _, body)
-        | CpsLetJsNewArray(_, _, body)
-        | CpsLetFuncAddr(_, _, body)
-        | CpsLetICGet(_, _, _, _, body)
-        | CpsPushCatch(_, body)
-        | CpsPopCatch body ->
-            collectDefs body
-        | CpsIfTaggedBool(_, thn, els)
-        | CpsIfRawBool(_, thn, els) ->
-            collectDefs thn
-            collectDefs els
-        | CpsTry(body, catches, catchAll) ->
-            collectDefs body
-            catches |> List.iter (fun (_, _, h) -> collectDefs h)
-            catchAll |> Option.iter collectDefs
-        | CpsLetRec(funs, body) ->
-            funs |> List.iter (fun f -> collectDefs f.Body)
-            collectDefs body
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsAppCont _
-        | CpsThrow _
-        | CpsHalt _ ->
-            ()
-
-    program.Functions |> List.iter (fun f -> collectDefs f.Body)
-    collectDefs program.Main
-
-    let markValue = function
-        | CpsConst _ -> ()
-        | CpsVar v ->
-            if defs.ContainsKey v then unsafe.Add v |> ignore
-
-    let markValues values =
-        values |> List.iter markValue
-
-    let markFuncName name =
-        if defs.ContainsKey name then unsafe.Add name |> ignore
-
-    let markPushCatch handler =
-        if defs.ContainsKey handler then unsafe.Add handler |> ignore
-
-    let rec collectUnsafe e =
-        match e with
-        | CpsLetVal(_, value, body) ->
-            markValue value
-            collectUnsafe body
-        | CpsLetPrim(_, _, args, body) ->
-            markValues args
-            collectUnsafe body
-        | CpsLetLoad(_, _, _, ptr, body) ->
-            markValue ptr
-            collectUnsafe body
-        | CpsStore(_, ptr, value, body) ->
-            markValue ptr
-            markValue value
-            collectUnsafe body
-        | CpsLetAllocBox(_, initial, body) ->
-            markValue initial
-            collectUnsafe body
-        | CpsLetLoadBox(_, box, body) ->
-            markValue box
-            collectUnsafe body
-        | CpsStoreBox(box, value, body) ->
-            markValue box
-            markValue value
-            collectUnsafe body
-        | CpsLetMakeClosure(_, funcName, captures, body) ->
-            markFuncName funcName
-            markValues captures
-            collectUnsafe body
-        | CpsLetEnvGet(_, _, body) ->
-            collectUnsafe body
-        | CpsLetJsPropGet(_, obj, _, body) ->
-            markValue obj
-            collectUnsafe body
-        | CpsJsPropSet(obj, _, value, body) ->
-            markValue obj
-            markValue value
-            collectUnsafe body
-        | CpsLetJsPropGetDyn(_, obj, key, body) ->
-            markValue obj
-            markValue key
-            collectUnsafe body
-        | CpsJsPropSetDyn(obj, key, value, body) ->
-            markValue obj
-            markValue key
-            markValue value
-            collectUnsafe body
-        | CpsLetJsNewArray(_, elems, body) ->
-            markValues elems
-            collectUnsafe body
-        | CpsLetFuncAddr(_, funcName, body) ->
-            markFuncName funcName
-            collectUnsafe body
-        | CpsLetICGet(_, obj, _, _, body) ->
-            markValue obj
-            collectUnsafe body
-        | CpsPushCatch(handler, body) ->
-            markPushCatch handler
-            collectUnsafe body
-        | CpsPopCatch body ->
-            collectUnsafe body
-        | CpsLetCont(_, _, _, contBody, body) ->
-            collectUnsafe contBody
-            collectUnsafe body
-        | CpsAppCont(_, args) ->
-            markValues args
-        | CpsIfTaggedBool(cond, thn, els)
-        | CpsIfRawBool(cond, thn, els) ->
-            markValue cond
-            collectUnsafe thn
-            collectUnsafe els
-        | CpsAppFun(func, args, cont) ->
-            markFuncName func
-            markValues args
-            if defs.ContainsKey cont then unsafe.Add cont |> ignore
-        | CpsAppFunIndirect(addr, args, cont) ->
-            markValue addr
-            markValues args
-            if defs.ContainsKey cont then unsafe.Add cont |> ignore
-        | CpsAppJsFun(func, args, cont) ->
-            markFuncName func
-            markValues args
-            if defs.ContainsKey cont then unsafe.Add cont |> ignore
-        | CpsAppJsFunIndirect(addr, args, cont) ->
-            markValue addr
-            markValues args
-            if defs.ContainsKey cont then unsafe.Add cont |> ignore
-        | CpsAppJsClosure(closure, args, cont) ->
-            markValue closure
-            markValues args
-            if defs.ContainsKey cont then unsafe.Add cont |> ignore
-        | CpsAppInternalClosure(closure, args, cont) ->
-            markValue closure
-            markValues args
-            if defs.ContainsKey cont then unsafe.Add cont |> ignore
-        | CpsTry(body, catches, catchAll) ->
-            collectUnsafe body
-            catches |> List.iter (fun (_, _, h) -> collectUnsafe h)
-            catchAll |> Option.iter collectUnsafe
-        | CpsThrow(_, payload) ->
-            markValues payload
-        | CpsLetRec(funs, body) ->
-            funs |> List.iter (fun f -> collectUnsafe f.Body)
-            collectUnsafe body
-        | CpsHalt v ->
-            markValue v
-
-    let rec collectDirectCalls e =
-        match e with
-        | CpsLetCont(_, _, _, contBody, body) ->
-            collectDirectCalls contBody
-            collectDirectCalls body
-        | CpsLetVal(_, _, body)
-        | CpsLetPrim(_, _, _, body)
-        | CpsLetLoad(_, _, _, _, body)
-        | CpsStore(_, _, _, body)
-        | CpsLetAllocBox(_, _, body)
-        | CpsLetLoadBox(_, _, body)
-        | CpsStoreBox(_, _, body)
-        | CpsLetMakeClosure(_, _, _, body)
-        | CpsLetEnvGet(_, _, body)
-        | CpsLetJsPropGet(_, _, _, body)
-        | CpsJsPropSet(_, _, _, body)
-        | CpsLetJsPropGetDyn(_, _, _, body)
-        | CpsJsPropSetDyn(_, _, _, body)
-        | CpsLetJsNewArray(_, _, body)
-        | CpsLetFuncAddr(_, _, body)
-        | CpsLetICGet(_, _, _, _, body)
-        | CpsPushCatch(_, body)
-        | CpsPopCatch body ->
-            collectDirectCalls body
-        | CpsAppCont(name, _) ->
-            addDirectCall name
-        | CpsIfTaggedBool(_, thn, els)
-        | CpsIfRawBool(_, thn, els) ->
-            collectDirectCalls thn
-            collectDirectCalls els
-        | CpsTry(body, catches, catchAll) ->
-            collectDirectCalls body
-            catches |> List.iter (fun (_, _, h) -> collectDirectCalls h)
-            catchAll |> Option.iter collectDirectCalls
-        | CpsLetRec(funs, body) ->
-            funs |> List.iter (fun f -> collectDirectCalls f.Body)
-            collectDirectCalls body
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsThrow _
-        | CpsHalt _ ->
-            ()
-
-    program.Functions |> List.iter (fun f -> collectUnsafe f.Body)
-    collectUnsafe program.Main
-
-    program.Functions |> List.iter (fun f -> collectDirectCalls f.Body)
-    collectDirectCalls program.Main
+    iterProgram (function
+        | CpsLetCont(name, pars, kind, contBody, _) -> addDef name kind pars contBody
+        | CpsAppCont(name, _) -> addDirectCall name
+        | _ -> ()) program
+    let markName v =
+        if defs.ContainsKey v then unsafe.Add v |> ignore
+    let markValue = function CpsVar v -> markName v | CpsConst _ -> ()
+    if defs.Count <> 0 then iterProgram (visitOperands markValue markName) program
 
     { Defs = defs
       Unsafe = unsafe
@@ -855,64 +716,25 @@ let private pruneContinuationParams (program: CpsProgram) =
             kept
         | _ -> args
 
-    let rec go e =
+    let rewrite e =
         match e with
-        | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
-        | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
-        | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
-        | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
-        | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
-        | CpsStoreBox(box, value, body) -> CpsStoreBox(box, value, go body)
-        | CpsLetMakeClosure(v, funcName, captures, body) -> CpsLetMakeClosure(v, funcName, captures, go body)
-        | CpsLetEnvGet(v, slot, body) -> CpsLetEnvGet(v, slot, go body)
-        | CpsLetJsPropGet(v, obj, prop, body) -> CpsLetJsPropGet(v, obj, prop, go body)
-        | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
-        | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
-        | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
-        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
-        | CpsPopCatch body -> CpsPopCatch(go body)
         | CpsLetCont(name, pars, kind, contBody, body) ->
-            let pars' =
-                match info.TryGetValue name with
-                | true, pinfo when pinfo.Params.Length = pars.Length ->
-                    let kept =
-                        List.zip pinfo.Keep pars
-                        |> List.choose (fun (keep, param) -> if keep then Some param else None)
-                    paramsRemoved <- paramsRemoved + int64 (pars.Length - kept.Length)
-                    kept
-                | _ -> pars
-            CpsLetCont(name, pars', kind, go contBody, go body)
+            match info.TryGetValue name with
+            | true, pinfo when pinfo.Params.Length = pars.Length ->
+                let kept =
+                    List.zip pinfo.Keep pars
+                    |> List.choose (fun (keep, p) -> if keep then Some p else None)
+                paramsRemoved <- paramsRemoved + int64 (pars.Length - kept.Length)
+                CpsLetCont(name, kept, kind, contBody, body)
+            | _ -> e
         | CpsAppCont(name, args) ->
-            CpsAppCont(name, filterArgs name args)
-        | CpsIfTaggedBool(cond, thn, els) -> CpsIfTaggedBool(cond, go thn, go els)
-        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
-        | CpsTry(body, catches, catchAll) ->
-            CpsTry(
-                go body,
-                catches |> List.map (fun (tag, pars, h) -> tag, pars, go h),
-                catchAll |> Option.map go)
-        | CpsLetRec(funs, body) ->
-            CpsLetRec(
-                funs |> List.map (fun f -> { f with Body = go f.Body }),
-                go body)
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsThrow _
-        | CpsHalt _ ->
-            e
-
-    { Functions = program.Functions |> List.map (fun f -> { f with Body = go f.Body })
-      Main = go program.Main },
-    paramsRemoved,
-    argsRemoved
+            let kept = filterArgs name args
+            if obj.ReferenceEquals(kept, args) then e else CpsAppCont(name, kept)
+        | _ -> e
+    let result =
+        if info.Count = 0 then program
+        else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
+    result, paramsRemoved, argsRemoved
 
 let private tryBuildSubstitution pars args =
     if List.length pars = List.length args then
@@ -934,84 +756,6 @@ let private removeSubst name subst =
 let private removeManySubst names subst =
     names |> List.fold (fun acc name -> removeSubst name acc) subst
 
-let private substituteExpr subst expr =
-    let rec go subst e =
-        if Map.isEmpty subst then e
-        else
-            match e with
-            | CpsLetVal(v, value, body) ->
-                CpsLetVal(v, substituteValue subst value, go (removeSubst v subst) body)
-            | CpsLetPrim(v, prim, args, body) ->
-                CpsLetPrim(v, prim, args |> List.map (substituteValue subst), go (removeSubst v subst) body)
-            | CpsLetLoad(v, width, kind, ptr, body) ->
-                CpsLetLoad(v, width, kind, substituteValue subst ptr, go (removeSubst v subst) body)
-            | CpsStore(width, ptr, value, body) ->
-                CpsStore(width, substituteValue subst ptr, substituteValue subst value, go subst body)
-            | CpsLetAllocBox(v, initial, body) ->
-                CpsLetAllocBox(v, substituteValue subst initial, go (removeSubst v subst) body)
-            | CpsLetLoadBox(v, box, body) ->
-                CpsLetLoadBox(v, substituteValue subst box, go (removeSubst v subst) body)
-            | CpsStoreBox(box, value, body) ->
-                CpsStoreBox(substituteValue subst box, substituteValue subst value, go subst body)
-            | CpsLetMakeClosure(v, funcName, captures, body) ->
-                CpsLetMakeClosure(v, funcName, captures |> List.map (substituteValue subst), go (removeSubst v subst) body)
-            | CpsLetEnvGet(v, slot, body) ->
-                CpsLetEnvGet(v, slot, go (removeSubst v subst) body)
-            | CpsLetJsPropGet(v, obj, prop, body) ->
-                CpsLetJsPropGet(v, substituteValue subst obj, prop, go (removeSubst v subst) body)
-            | CpsJsPropSet(obj, prop, value, body) ->
-                CpsJsPropSet(substituteValue subst obj, prop, substituteValue subst value, go subst body)
-            | CpsLetJsPropGetDyn(v, obj, key, body) ->
-                CpsLetJsPropGetDyn(v, substituteValue subst obj, substituteValue subst key, go (removeSubst v subst) body)
-            | CpsJsPropSetDyn(obj, key, value, body) ->
-                CpsJsPropSetDyn(substituteValue subst obj, substituteValue subst key, substituteValue subst value, go subst body)
-            | CpsLetJsNewArray(v, elems, body) ->
-                CpsLetJsNewArray(v, elems |> List.map (substituteValue subst), go (removeSubst v subst) body)
-            | CpsLetFuncAddr(v, funcName, body) ->
-                CpsLetFuncAddr(v, funcName, go (removeSubst v subst) body)
-            | CpsLetICGet(v, obj, propHash, icDataAddr, body) ->
-                CpsLetICGet(v, substituteValue subst obj, propHash, icDataAddr, go (removeSubst v subst) body)
-            | CpsPushCatch(handler, body) ->
-                CpsPushCatch(handler, go subst body)
-            | CpsPopCatch body ->
-                CpsPopCatch(go subst body)
-            | CpsLetCont(name, pars, kind, contBody, body) ->
-                CpsLetCont(name, pars, kind, go (removeManySubst pars subst) contBody, go subst body)
-            | CpsAppCont(name, args) ->
-                CpsAppCont(name, args |> List.map (substituteValue subst))
-            | CpsIfTaggedBool(cond, thn, els) ->
-                CpsIfTaggedBool(substituteValue subst cond, go subst thn, go subst els)
-            | CpsIfRawBool(cond, thn, els) ->
-                CpsIfRawBool(substituteValue subst cond, go subst thn, go subst els)
-            | CpsAppFun(func, args, cont) ->
-                CpsAppFun(func, args |> List.map (substituteValue subst), cont)
-            | CpsAppFunIndirect(addr, args, cont) ->
-                CpsAppFunIndirect(substituteValue subst addr, args |> List.map (substituteValue subst), cont)
-            | CpsAppJsFun(func, args, cont) ->
-                CpsAppJsFun(func, args |> List.map (substituteValue subst), cont)
-            | CpsAppJsFunIndirect(addr, args, cont) ->
-                CpsAppJsFunIndirect(substituteValue subst addr, args |> List.map (substituteValue subst), cont)
-            | CpsAppJsClosure(closure, args, cont) ->
-                CpsAppJsClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont)
-            | CpsAppInternalClosure(closure, args, cont) ->
-                CpsAppInternalClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont)
-            | CpsTry(body, catches, catchAll) ->
-                let catches' =
-                    catches
-                    |> List.map (fun (tag, pars, handler) ->
-                        tag, pars, go (removeManySubst pars subst) handler)
-                CpsTry(go subst body, catches', catchAll |> Option.map (go subst))
-            | CpsThrow(tag, payload) ->
-                CpsThrow(tag, payload |> List.map (substituteValue subst))
-            | CpsLetRec(funs, body) ->
-                let funs' =
-                    funs
-                    |> List.map (fun f -> { f with Body = go (removeManySubst f.Params subst) f.Body })
-                CpsLetRec(funs', go subst body)
-            | CpsHalt v ->
-                CpsHalt(substituteValue subst v)
-    go subst expr
-
 let private collectValueUseCounts (program: CpsProgram) =
     let counts = System.Collections.Generic.Dictionary<Ident, int64>()
     let addIdent name =
@@ -1021,106 +765,7 @@ let private collectValueUseCounts (program: CpsProgram) =
     let addValue = function
         | CpsConst _ -> ()
         | CpsVar v -> addIdent v
-    let addValues values =
-        values |> List.iter addValue
-    let rec go e =
-        match e with
-        | CpsLetVal(_, value, body) ->
-            addValue value
-            go body
-        | CpsLetPrim(_, _, args, body) ->
-            addValues args
-            go body
-        | CpsLetLoad(_, _, _, ptr, body) ->
-            addValue ptr
-            go body
-        | CpsStore(_, ptr, value, body) ->
-            addValue ptr
-            addValue value
-            go body
-        | CpsLetAllocBox(_, initial, body) ->
-            addValue initial
-            go body
-        | CpsLetLoadBox(_, box, body) ->
-            addValue box
-            go body
-        | CpsStoreBox(box, value, body) ->
-            addValue box
-            addValue value
-            go body
-        | CpsLetMakeClosure(_, _, captures, body) ->
-            addValues captures
-            go body
-        | CpsLetEnvGet(_, _, body) ->
-            go body
-        | CpsLetJsPropGet(_, obj, _, body) ->
-            addValue obj
-            go body
-        | CpsJsPropSet(obj, _, value, body) ->
-            addValue obj
-            addValue value
-            go body
-        | CpsLetJsPropGetDyn(_, obj, key, body) ->
-            addValue obj
-            addValue key
-            go body
-        | CpsJsPropSetDyn(obj, key, value, body) ->
-            addValue obj
-            addValue key
-            addValue value
-            go body
-        | CpsLetJsNewArray(_, elems, body) ->
-            addValues elems
-            go body
-        | CpsLetFuncAddr(_, _, body) ->
-            go body
-        | CpsLetICGet(_, obj, _, _, body) ->
-            addValue obj
-            go body
-        | CpsPushCatch(_, body)
-        | CpsPopCatch body ->
-            go body
-        | CpsLetCont(_, _, _, contBody, body) ->
-            go contBody
-            go body
-        | CpsAppCont(_, args) ->
-            addValues args
-        | CpsIfTaggedBool(cond, thn, els)
-        | CpsIfRawBool(cond, thn, els) ->
-            addValue cond
-            go thn
-            go els
-        | CpsAppFun(_, args, _) ->
-            addValues args
-        | CpsAppFunIndirect(addr, args, _) ->
-            addValue addr
-            addValues args
-        | CpsAppJsFun(_, args, _) ->
-            addValues args
-        | CpsAppJsFunIndirect(addr, args, _) ->
-            addValue addr
-            addValues args
-        | CpsAppJsClosure(closure, args, _) ->
-            addValue closure
-            addValues args
-        | CpsAppInternalClosure(closure, args, _) ->
-            addValue closure
-            addValues args
-        | CpsTry(body, catches, catchAll) ->
-            go body
-            catches |> List.iter (fun (_, _, handler) -> go handler)
-            catchAll |> Option.iter go
-        | CpsThrow(_, payload) ->
-            addValues payload
-        | CpsLetRec(funs, body) ->
-            funs |> List.iter (fun f -> go f.Body)
-            go body
-        | CpsHalt (CpsConst _) ->
-            ()
-        | CpsHalt (CpsVar v) ->
-            addIdent v
-    program.Functions |> List.iter (fun f -> go f.Body)
-    go program.Main
+    iterProgram (visitOperands addValue ignore) program
     counts
 
 let private valueUseCount (counts: System.Collections.Generic.Dictionary<Ident, int64>) name =
@@ -1128,560 +773,64 @@ let private valueUseCount (counts: System.Collections.Generic.Dictionary<Ident, 
     | true, count -> count
     | false, _ -> 0L
 
-let private mapProgramBodies f program =
-    { Functions = program.Functions |> List.map (fun fn -> { fn with Body = f fn.Body })
-      Main = f program.Main }
-
 let private instantiateForwardArgs pars callArgs targetArgs =
     match tryBuildSubstitution pars callArgs with
     | Some subst -> Some(targetArgs |> List.map (substituteValue subst))
     | None -> None
 
+// Skip shadowing bindings and, for single-use substitution, stop
+// descending as soon as its first replacement has been made.
+let private rewriteApps name maxReplacements replace body =
+    let mutable changed = 0
+    let enter e =
+        let descend =
+            changed < maxReplacements &&
+            match e with CpsLetCont(k, _, _, _, _) -> k <> name | _ -> true
+        struct (e, descend)
+    let rewrite e =
+        match e with
+        | CpsAppCont(k, args) when k = name ->
+            match replace args with
+            | Some result -> changed <- changed + 1; result
+            | None -> e
+        | _ -> e
+    let result, _ = rewriteTree enter rewrite body
+    changed, result
+
 let private forwardJumpContinuations (program: CpsProgram) =
     let facts = collectContinuationFacts program
-    let mutable forwarded = 0L
     let mutable retargeted = 0L
-
-    let rec retarget name pars target targetArgs e =
+    let mutable forwarded = 0L
+    let rewrite e =
         match e with
-        | CpsAppCont(k, args) when k = name ->
-            match instantiateForwardArgs pars args targetArgs with
-            | Some args' ->
-                retargeted <- retargeted + 1L
-                CpsAppCont(target, args')
-            | None ->
-                e
-        | CpsLetVal(v, value, body) -> CpsLetVal(v, value, retarget name pars target targetArgs body)
-        | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, retarget name pars target targetArgs body)
-        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, retarget name pars target targetArgs body)
-        | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, retarget name pars target targetArgs body)
-        | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, retarget name pars target targetArgs body)
-        | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, retarget name pars target targetArgs body)
-        | CpsStoreBox(box, value, body) -> CpsStoreBox(box, value, retarget name pars target targetArgs body)
-        | CpsLetMakeClosure(v, funcName, captures, body) -> CpsLetMakeClosure(v, funcName, captures, retarget name pars target targetArgs body)
-        | CpsLetEnvGet(v, slot, body) -> CpsLetEnvGet(v, slot, retarget name pars target targetArgs body)
-        | CpsLetJsPropGet(v, obj, prop, body) -> CpsLetJsPropGet(v, obj, prop, retarget name pars target targetArgs body)
-        | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, retarget name pars target targetArgs body)
-        | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, retarget name pars target targetArgs body)
-        | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, retarget name pars target targetArgs body)
-        | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, retarget name pars target targetArgs body)
-        | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, retarget name pars target targetArgs body)
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, retarget name pars target targetArgs body)
-        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, retarget name pars target targetArgs body)
-        | CpsPopCatch body -> CpsPopCatch(retarget name pars target targetArgs body)
-        | CpsLetCont(k, ps, kind, contBody, body) when k <> name ->
-            CpsLetCont(k, ps, kind, retarget name pars target targetArgs contBody, retarget name pars target targetArgs body)
-        | CpsIfTaggedBool(cond, thn, els) ->
-            CpsIfTaggedBool(cond, retarget name pars target targetArgs thn, retarget name pars target targetArgs els)
-        | CpsIfRawBool(cond, thn, els) ->
-            CpsIfRawBool(cond, retarget name pars target targetArgs thn, retarget name pars target targetArgs els)
-        | CpsTry(body, catches, catchAll) ->
-            CpsTry(
-                retarget name pars target targetArgs body,
-                catches |> List.map (fun (tag, ps, h) -> tag, ps, retarget name pars target targetArgs h),
-                catchAll |> Option.map (retarget name pars target targetArgs))
-        | CpsLetRec(funs, body) ->
-            CpsLetRec(
-                funs |> List.map (fun f -> { f with Body = retarget name pars target targetArgs f.Body }),
-                retarget name pars target targetArgs body)
-        | CpsLetCont _
-        | CpsAppCont _
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsThrow _
-        | CpsHalt _ ->
-            e
-
-    let rec go e =
-        match e with
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            let contBody' = go contBody
-            let body' = go body
-            match contBody' with
-            | CpsAppCont(target, targetArgs)
-                when target <> name
-                     && safeOneShotContinuation facts name kind
-                     && directCallCount facts name > 0 ->
-                let before = retargeted
-                let body'' = retarget name pars target targetArgs body'
-                if retargeted > before then
-                    forwarded <- forwarded + 1L
-                    body''
-                else
-                    CpsLetCont(name, pars, kind, contBody', body')
-            | _ ->
-                CpsLetCont(name, pars, kind, contBody', body')
-        | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
-        | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
-        | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
-        | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
-        | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
-        | CpsStoreBox(box, value, body) -> CpsStoreBox(box, value, go body)
-        | CpsLetMakeClosure(v, funcName, captures, body) -> CpsLetMakeClosure(v, funcName, captures, go body)
-        | CpsLetEnvGet(v, slot, body) -> CpsLetEnvGet(v, slot, go body)
-        | CpsLetJsPropGet(v, obj, prop, body) -> CpsLetJsPropGet(v, obj, prop, go body)
-        | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
-        | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
-        | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
-        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
-        | CpsPopCatch body -> CpsPopCatch(go body)
-        | CpsIfTaggedBool(cond, thn, els) -> CpsIfTaggedBool(cond, go thn, go els)
-        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
-        | CpsTry(body, catches, catchAll) ->
-            CpsTry(
-                go body,
-                catches |> List.map (fun (tag, pars, h) -> tag, pars, go h),
-                catchAll |> Option.map go)
-        | CpsLetRec(funs, body) ->
-            CpsLetRec(funs |> List.map (fun f -> { f with Body = go f.Body }), go body)
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsAppCont _
-        | CpsThrow _
-        | CpsHalt _ ->
-            e
-
-    mapProgramBodies go program,
-    forwarded,
-    retargeted
-
-let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
-    let facts = collectContinuationFacts program
-    let mutable inlined = 0L
-    let mutable substitutions = 0L
-
-    let rec replaceCall name pars contBody e =
-        match e with
-        | CpsAppCont(k, args) when k = name ->
-            match tryBuildSubstitution pars args with
-            | Some subst ->
-                substitutions <- substitutions + int64 args.Length
-                Some(substituteExpr subst contBody)
-            | None ->
-                None
-        | CpsLetVal(v, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetVal(v, value, body'))
-        | CpsLetPrim(v, prim, args, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetPrim(v, prim, args, body'))
-        | CpsLetLoad(v, width, kind, ptr, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetLoad(v, width, kind, ptr, body'))
-        | CpsStore(width, ptr, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsStore(width, ptr, value, body'))
-        | CpsLetAllocBox(v, initial, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetAllocBox(v, initial, body'))
-        | CpsLetLoadBox(v, box, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetLoadBox(v, box, body'))
-        | CpsStoreBox(box, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsStoreBox(box, value, body'))
-        | CpsLetMakeClosure(v, funcName, captures, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetMakeClosure(v, funcName, captures, body'))
-        | CpsLetEnvGet(v, slot, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetEnvGet(v, slot, body'))
-        | CpsLetJsPropGet(v, obj, prop, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetJsPropGet(v, obj, prop, body'))
-        | CpsJsPropSet(obj, prop, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsJsPropSet(obj, prop, value, body'))
-        | CpsLetJsPropGetDyn(v, obj, key, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetJsPropGetDyn(v, obj, key, body'))
-        | CpsJsPropSetDyn(obj, key, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsJsPropSetDyn(obj, key, value, body'))
-        | CpsLetJsNewArray(v, elems, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetJsNewArray(v, elems, body'))
-        | CpsLetFuncAddr(v, funcName, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetFuncAddr(v, funcName, body'))
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetICGet(v, obj, propHash, icDataAddr, body'))
-        | CpsPushCatch(handler, body) ->
-            replaceCall name pars contBody body |> Option.map (fun body' -> CpsPushCatch(handler, body'))
-        | CpsPopCatch body ->
-            replaceCall name pars contBody body |> Option.map CpsPopCatch
-        | CpsLetCont(k, ps, kind, nestedContBody, body) when k <> name ->
-            match replaceCall name pars contBody nestedContBody with
-            | Some nestedContBody' -> Some(CpsLetCont(k, ps, kind, nestedContBody', body))
-            | None ->
-                replaceCall name pars contBody body
-                |> Option.map (fun body' -> CpsLetCont(k, ps, kind, nestedContBody, body'))
-        | CpsIfTaggedBool(cond, thn, els) ->
-            match replaceCall name pars contBody thn with
-            | Some thn' -> Some(CpsIfTaggedBool(cond, thn', els))
-            | None -> replaceCall name pars contBody els |> Option.map (fun els' -> CpsIfTaggedBool(cond, thn, els'))
-        | CpsIfRawBool(cond, thn, els) ->
-            match replaceCall name pars contBody thn with
-            | Some thn' -> Some(CpsIfRawBool(cond, thn', els))
-            | None -> replaceCall name pars contBody els |> Option.map (fun els' -> CpsIfRawBool(cond, thn, els'))
-        | CpsTry(body, catches, catchAll) ->
-            match replaceCall name pars contBody body with
-            | Some body' -> Some(CpsTry(body', catches, catchAll))
-            | None ->
-                let rec replaceCatch acc remaining =
-                    match remaining with
-                    | [] -> None
-                    | (tag, ps, h) :: rest ->
-                        match replaceCall name pars contBody h with
-                        | Some h' -> Some(CpsTry(body, List.rev acc @ ((tag, ps, h') :: rest), catchAll))
-                        | None -> replaceCatch ((tag, ps, h) :: acc) rest
-                match replaceCatch [] catches with
-                | Some e' -> Some e'
-                | None ->
-                    match catchAll with
-                    | Some h -> replaceCall name pars contBody h |> Option.map (fun h' -> CpsTry(body, catches, Some h'))
-                    | None -> None
-        | CpsLetRec(funs, body) ->
-            let rec replaceFun (acc: CpsFunDef list) (remaining: CpsFunDef list) =
-                match remaining with
-                | [] -> None
-                | f :: rest ->
-                    match replaceCall name pars contBody f.Body with
-                    | Some body' -> Some(CpsLetRec(List.rev acc @ ({ f with Body = body' } :: rest), body))
-                    | None -> replaceFun (f :: acc) rest
-            match replaceFun [] funs with
-            | Some e' -> Some e'
-            | None -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetRec(funs, body'))
-        | CpsLetCont _
-        | CpsAppCont _
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsThrow _
-        | CpsHalt _ ->
-            None
-
-    let rec go e =
-        match e with
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            let contBody' = go contBody
-            let body' = go body
-            let contNodes = (measureExpr contBody').Nodes
-            if safeOneShotContinuation facts name kind
-               && directCallCount facts name = 1
-               && contNodes <= maxInlineNodes
-               && not (recExprUsesContOrValue name contBody') then
-                match replaceCall name pars contBody' body' with
-                | Some body'' ->
-                    inlined <- inlined + 1L
-                    body''
-                | None ->
-                    CpsLetCont(name, pars, kind, contBody', body')
+        | CpsLetCont(name, pars, kind, CpsAppCont(target, targetArgs), body)
+            when target <> name && safeOneShotContinuation facts name kind && directCallCount facts name > 0 ->
+            let replace args =
+                instantiateForwardArgs pars args targetArgs |> Option.map (fun a -> CpsAppCont(target, a))
+            let count, result = rewriteApps name System.Int32.MaxValue replace body
+            if count = 0 then e
             else
-                CpsLetCont(name, pars, kind, contBody', body')
-        | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
-        | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
-        | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
-        | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
-        | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
-        | CpsStoreBox(box, value, body) -> CpsStoreBox(box, value, go body)
-        | CpsLetMakeClosure(v, funcName, captures, body) -> CpsLetMakeClosure(v, funcName, captures, go body)
-        | CpsLetEnvGet(v, slot, body) -> CpsLetEnvGet(v, slot, go body)
-        | CpsLetJsPropGet(v, obj, prop, body) -> CpsLetJsPropGet(v, obj, prop, go body)
-        | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
-        | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
-        | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
-        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
-        | CpsPopCatch body -> CpsPopCatch(go body)
-        | CpsIfTaggedBool(cond, thn, els) -> CpsIfTaggedBool(cond, go thn, go els)
-        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
-        | CpsTry(body, catches, catchAll) ->
-            CpsTry(
-                go body,
-                catches |> List.map (fun (tag, pars, h) -> tag, pars, go h),
-                catchAll |> Option.map go)
-        | CpsLetRec(funs, body) ->
-            CpsLetRec(funs |> List.map (fun f -> { f with Body = go f.Body }), go body)
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsAppCont _
-        | CpsThrow _
-        | CpsHalt _ ->
-            e
-
-    mapProgramBodies go program,
-    inlined,
-    substitutions
-
-let private continuationBodyCanDuplicate expr =
-    let rec go e =
-        match e with
-        | CpsIfTaggedBool(_, thn, els)
-        | CpsIfRawBool(_, thn, els) ->
-            go thn && go els
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsAppCont _
-        | CpsThrow _
-        | CpsHalt _ ->
-            true
-        | CpsLetVal _
-        | CpsLetPrim _
-        | CpsLetLoad _
-        | CpsStore _
-        | CpsLetAllocBox _
-        | CpsLetLoadBox _
-        | CpsStoreBox _
-        | CpsLetMakeClosure _
-        | CpsLetEnvGet _
-        | CpsLetJsPropGet _
-        | CpsJsPropSet _
-        | CpsLetJsPropGetDyn _
-        | CpsJsPropSetDyn _
-        | CpsLetJsNewArray _
-        | CpsLetFuncAddr _
-        | CpsLetICGet _
-        | CpsPushCatch _
-        | CpsPopCatch _
-        | CpsLetCont _
-        | CpsTry _
-        | CpsLetRec _ ->
-            false
-    go expr
-
-let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUses (program: CpsProgram) =
-    let facts = collectContinuationFacts program
-    let mutable inlined = 0L
-    let mutable substitutions = 0L
-
-    let rec replaceCalls name pars contBody e =
-        match e with
-        | CpsAppCont(k, args) when k = name ->
-            match tryBuildSubstitution pars args with
-            | Some subst ->
-                substitutions <- substitutions + int64 args.Length
-                1, substituteExpr subst contBody
-            | None ->
-                0, e
-        | CpsLetVal(v, value, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetVal(v, value, body')
-        | CpsLetPrim(v, prim, args, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetPrim(v, prim, args, body')
-        | CpsLetLoad(v, width, kind, ptr, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetLoad(v, width, kind, ptr, body')
-        | CpsStore(width, ptr, value, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsStore(width, ptr, value, body')
-        | CpsLetAllocBox(v, initial, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetAllocBox(v, initial, body')
-        | CpsLetLoadBox(v, box, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetLoadBox(v, box, body')
-        | CpsStoreBox(box, value, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsStoreBox(box, value, body')
-        | CpsLetMakeClosure(v, funcName, captures, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetMakeClosure(v, funcName, captures, body')
-        | CpsLetEnvGet(v, slot, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetEnvGet(v, slot, body')
-        | CpsLetJsPropGet(v, obj, prop, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetJsPropGet(v, obj, prop, body')
-        | CpsJsPropSet(obj, prop, value, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsJsPropSet(obj, prop, value, body')
-        | CpsLetJsPropGetDyn(v, obj, key, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetJsPropGetDyn(v, obj, key, body')
-        | CpsJsPropSetDyn(obj, key, value, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsJsPropSetDyn(obj, key, value, body')
-        | CpsLetJsNewArray(v, elems, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetJsNewArray(v, elems, body')
-        | CpsLetFuncAddr(v, funcName, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetFuncAddr(v, funcName, body')
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetICGet(v, obj, propHash, icDataAddr, body')
-        | CpsPushCatch(handler, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsPushCatch(handler, body')
-        | CpsPopCatch body ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsPopCatch body'
-        | CpsLetCont(k, ps, kind, nestedContBody, body) when k <> name ->
-            let contCount, nestedContBody' = replaceCalls name pars contBody nestedContBody
-            let bodyCount, body' = replaceCalls name pars contBody body
-            contCount + bodyCount, CpsLetCont(k, ps, kind, nestedContBody', body')
-        | CpsIfTaggedBool(cond, thn, els) ->
-            let thnCount, thn' = replaceCalls name pars contBody thn
-            let elsCount, els' = replaceCalls name pars contBody els
-            thnCount + elsCount, CpsIfTaggedBool(cond, thn', els')
-        | CpsIfRawBool(cond, thn, els) ->
-            let thnCount, thn' = replaceCalls name pars contBody thn
-            let elsCount, els' = replaceCalls name pars contBody els
-            thnCount + elsCount, CpsIfRawBool(cond, thn', els')
-        | CpsTry(body, catches, catchAll) ->
-            let bodyCount, body' = replaceCalls name pars contBody body
-            let mutable catchCount = 0
-            let catches' =
-                catches
-                |> List.map (fun (tag, ps, h) ->
-                    let count, h' = replaceCalls name pars contBody h
-                    catchCount <- catchCount + count
-                    tag, ps, h')
-            let catchAllCount, catchAll' =
-                match catchAll with
-                | Some h ->
-                    let count, h' = replaceCalls name pars contBody h
-                    count, Some h'
-                | None ->
-                    0, None
-            bodyCount + catchCount + catchAllCount, CpsTry(body', catches', catchAll')
-        | CpsLetRec(funs, body) ->
-            let mutable funCount = 0
-            let funs' =
-                funs
-                |> List.map (fun f ->
-                    let count, body' = replaceCalls name pars contBody f.Body
-                    funCount <- funCount + count
-                    { f with Body = body' })
-            let bodyCount, body' = replaceCalls name pars contBody body
-            funCount + bodyCount, CpsLetRec(funs', body')
-        | CpsLetCont _
-        | CpsAppCont _
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsThrow _
-        | CpsHalt _ ->
-            0, e
-
-    let rec go e =
-        match e with
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            let contBody' = go contBody
-            let body' = go body
-            let calls = directCallCount facts name
-            let contNodes = (measureExpr contBody').Nodes
-            if safeOneShotContinuation facts name kind
-               && calls > 1
-               && calls <= maxUses
-               && contNodes <= maxInlineNodes
-               && contNodes * int64 calls <= maxTotalNodes
-               && continuationBodyCanDuplicate contBody'
-               && not (recExprUsesContOrValue name contBody') then
-                let substitutionsBefore = substitutions
-                let replaced, body'' = replaceCalls name pars contBody' body'
-                if replaced = calls then
-                    inlined <- inlined + 1L
-                    body''
-                else
-                    substitutions <- substitutionsBefore
-                    CpsLetCont(name, pars, kind, contBody', body')
-            else
-                CpsLetCont(name, pars, kind, contBody', body')
-        | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
-        | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
-        | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
-        | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
-        | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
-        | CpsStoreBox(box, value, body) -> CpsStoreBox(box, value, go body)
-        | CpsLetMakeClosure(v, funcName, captures, body) -> CpsLetMakeClosure(v, funcName, captures, go body)
-        | CpsLetEnvGet(v, slot, body) -> CpsLetEnvGet(v, slot, go body)
-        | CpsLetJsPropGet(v, obj, prop, body) -> CpsLetJsPropGet(v, obj, prop, go body)
-        | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
-        | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
-        | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
-        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
-        | CpsPopCatch body -> CpsPopCatch(go body)
-        | CpsIfTaggedBool(cond, thn, els) -> CpsIfTaggedBool(cond, go thn, go els)
-        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
-        | CpsTry(body, catches, catchAll) ->
-            CpsTry(
-                go body,
-                catches |> List.map (fun (tag, pars, h) -> tag, pars, go h),
-                catchAll |> Option.map go)
-        | CpsLetRec(funs, body) ->
-            CpsLetRec(funs |> List.map (fun f -> { f with Body = go f.Body }), go body)
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsAppCont _
-        | CpsThrow _
-        | CpsHalt _ ->
-            e
-
-    mapProgramBodies go program,
-    inlined,
-    substitutions
+                retargeted <- retargeted + int64 count
+                forwarded <- forwarded + 1L
+                result
+        | _ -> e
+    let result =
+        if facts.Defs.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
+    result, forwarded, retargeted
 
 let private removeUnusedContinuations (program: CpsProgram) =
     let facts = collectContinuationFacts program
     let mutable removed = 0L
-
-    let rec go e =
+    let rec enter e =
         match e with
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            let body' = go body
-            if safeOneShotContinuation facts name kind && directCallCount facts name = 0 then
-                removed <- removed + 1L
-                body'
-            else
-                CpsLetCont(name, pars, kind, go contBody, body')
-        | CpsLetVal(v, value, body) -> CpsLetVal(v, value, go body)
-        | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, go body)
-        | CpsLetLoad(v, width, kind, ptr, body) -> CpsLetLoad(v, width, kind, ptr, go body)
-        | CpsStore(width, ptr, value, body) -> CpsStore(width, ptr, value, go body)
-        | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, go body)
-        | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, go body)
-        | CpsStoreBox(box, value, body) -> CpsStoreBox(box, value, go body)
-        | CpsLetMakeClosure(v, funcName, captures, body) -> CpsLetMakeClosure(v, funcName, captures, go body)
-        | CpsLetEnvGet(v, slot, body) -> CpsLetEnvGet(v, slot, go body)
-        | CpsLetJsPropGet(v, obj, prop, body) -> CpsLetJsPropGet(v, obj, prop, go body)
-        | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
-        | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
-        | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
-        | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
-        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
-        | CpsPopCatch body -> CpsPopCatch(go body)
-        | CpsIfTaggedBool(cond, thn, els) -> CpsIfTaggedBool(cond, go thn, go els)
-        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
-        | CpsTry(body, catches, catchAll) ->
-            CpsTry(
-                go body,
-                catches |> List.map (fun (tag, pars, h) -> tag, pars, go h),
-                catchAll |> Option.map go)
-        | CpsLetRec(funs, body) ->
-            CpsLetRec(funs |> List.map (fun f -> { f with Body = go f.Body }), go body)
-        | CpsAppFun _
-        | CpsAppFunIndirect _
-        | CpsAppJsFun _
-        | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _
-        | CpsAppInternalClosure _
-        | CpsAppCont _
-        | CpsThrow _
-        | CpsHalt _ ->
-            e
-
-    mapProgramBodies go program, removed
+        | CpsLetCont(name, _, kind, _, body)
+            when safeOneShotContinuation facts name kind && directCallCount facts name = 0 ->
+            removed <- removed + 1L
+            enter body
+        | _ -> struct (e, true)
+    let result =
+        if facts.Defs.Count = 0 then program else mapProgramBodies (rewriteTree enter id >> fst) program
+    result, removed
 
 let private purePrimitiveCanDrop = function
     | CpsOp op ->
@@ -1709,18 +858,11 @@ type private CleanupStep =
     | CleanupDone of CpsExpr
     | CleanupNext of (unit -> CleanupStep)
 
-let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
-    let counts = collectValueUseCounts program
+// The same scoped substitution walk serves both cleanup and beta-reduction.
+let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substitutionOnly initialSubst body =
     let mutable letsRemoved = 0L
     let mutable primsRemoved = 0L
     let mutable branchesFolded = 0L
-
-    let canRemoveLetValue v value =
-        not (valueUses v value)
-        &&
-        match value with
-        | CpsVar _ -> true
-        | CpsConst _ -> valueUseCount counts v = 0L
 
     // The rewrite runs on an explicit trampoline: a function body is one CPS term whose let-chains
     // and continuations nest as deep as the function is long, and a recursive walk ran out of a
@@ -1735,6 +877,7 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
                     CleanupNext(fun () -> go s2 e2 (fun r2 -> CleanupNext(fun () -> k (rebuild r1 r2))))))
         let leaf (r: CpsExpr) = CleanupNext(fun () -> k r)
         match e with
+        | _ when substitutionOnly && Map.isEmpty subst -> leaf e
         | CpsLetVal(v, value, body) ->
             let value' = substituteValue subst value
             let substForBody = removeSubst v subst
@@ -1747,7 +890,7 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
                     CleanupNext(fun () -> go substForBody body k)
             else
                 one substForBody body (fun b -> CpsLetVal(v, value', b))
-        | CpsLetPrim(v, prim, args, body) when purePrimDce && valueUseCount counts v = 0L && purePrimitiveCanDrop prim ->
+        | CpsLetPrim(v, prim, _, body) when canDropPrimitive v prim ->
             primsRemoved <- primsRemoved + 1L
             CleanupNext(fun () -> go (removeSubst v subst) body k)
         | CpsLetPrim(v, prim, args, body) ->
@@ -1857,17 +1000,98 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
             | (s, t) :: rest -> CleanupNext(fun () -> go s t (fun r -> CleanupNext(fun () -> loop rest (r :: acc))))
         loop terms []
 
-    let rewrite body =
-        let rec run step =
-            match step with
-            | CleanupDone e -> e
-            | CleanupNext f -> run (f ())
-        run (go Map.empty body CleanupDone)
+    let rec run step =
+        match step with
+        | CleanupDone e -> e
+        | CleanupNext f -> run (f ())
+    let result = run (go initialSubst body CleanupDone)
+    struct (result, letsRemoved, primsRemoved, branchesFolded)
 
-    mapProgramBodies rewrite program,
-    letsRemoved,
-    primsRemoved,
-    branchesFolded
+let private substituteExpr subst expr =
+    if Map.isEmpty subst then expr
+    else
+        let neverDrop _ _ = false
+        let struct (result, _, _, _) = rewriteValues neverDrop neverDrop false true subst expr
+        result
+
+let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
+    let counts = collectValueUseCounts program
+    let canRemoveLetValue v value =
+        not (valueUses v value)
+        && (match value with CpsVar _ -> true | CpsConst _ -> valueUseCount counts v = 0L)
+    let canDropPrimitive v prim =
+        purePrimDce && valueUseCount counts v = 0L && purePrimitiveCanDrop prim
+    let candidate = function
+        | CpsLetVal(v, value, _) -> canRemoveLetValue v value
+        | CpsLetPrim(v, prim, _, _) -> canDropPrimitive v prim
+        | CpsIfTaggedBool(CpsConst n, _, _) -> foldBranches && (tryTaggedBoolLiteral n).IsSome
+        | CpsIfRawBool(CpsConst n, _, _) -> foldBranches && (tryRawBoolLiteral n).IsSome
+        | _ -> false
+    let mutable lets, prims, branches = 0L, 0L, 0L
+    let rewrite body =
+        if not (existsNode candidate body) then body
+        else
+            let struct (result, l, p, b) = rewriteValues canRemoveLetValue canDropPrimitive foldBranches false Map.empty body
+            lets <- lets + l
+            prims <- prims + p
+            branches <- branches + b
+            result
+    let result = mapProgramBodies rewrite program
+    result, lets, prims, branches
+
+let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
+    let facts = collectContinuationFacts program
+    let mutable inlined = 0L
+    let mutable substitutions = 0L
+    let rewrite e =
+        match e with
+        | CpsLetCont(name, pars, kind, contBody, body)
+            when safeOneShotContinuation facts name kind && directCallCount facts name = 1
+                 && withinNodeBudget maxInlineNodes contBody && not (recExprUsesContOrValue name contBody) ->
+            let replace args =
+                tryBuildSubstitution pars args |> Option.map (fun subst -> substituteExpr subst contBody)
+            let count, result = rewriteApps name 1 replace body
+            if count = 0 then e
+            else
+                inlined <- inlined + 1L
+                substitutions <- substitutions + int64 pars.Length
+                result
+        | _ -> e
+    let result =
+        if facts.Defs.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
+    result, inlined, substitutions
+
+let private continuationBodyCanDuplicate expr =
+    not (existsNode (function
+        | CpsIfTaggedBool _ | CpsIfRawBool _ | CpsAppFun _ | CpsAppFunIndirect _
+        | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _
+        | CpsAppCont _ | CpsThrow _ | CpsHalt _ -> false
+        | _ -> true) expr)
+
+let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUses (program: CpsProgram) =
+    let facts = collectContinuationFacts program
+    let mutable inlined = 0L
+    let mutable substitutions = 0L
+    let rewrite e =
+        match e with
+        | CpsLetCont(name, pars, kind, contBody, body) when safeOneShotContinuation facts name kind ->
+            let calls = directCallCount facts name
+            if calls > 1 && calls <= maxUses
+               && withinNodeBudget (min maxInlineNodes (maxTotalNodes / int64 calls)) contBody
+               && continuationBodyCanDuplicate contBody && not (recExprUsesContOrValue name contBody) then
+                let replace args =
+                    tryBuildSubstitution pars args |> Option.map (fun subst -> substituteExpr subst contBody)
+                let count, result = rewriteApps name System.Int32.MaxValue replace body
+                if count = calls then
+                    inlined <- inlined + 1L
+                    substitutions <- substitutions + int64 count * int64 pars.Length
+                    result
+                else e
+            else e
+        | _ -> e
+    let result =
+        if facts.Defs.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
+    result, inlined, substitutions
 
 let optionsFromEnvironment () =
     { AdminContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_ADMIN") <> "0"
@@ -1901,15 +1125,13 @@ let private optTraceEnabled () =
     System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
 
 let private eliminateAdminContinuations (program: CpsProgram) =
-    let functions, removedFunctions =
-        (([], 0L), program.Functions)
-        ||> List.fold (fun (acc, removed) f ->
-            let body, removedBody = optimizeExpr f.Body
-            ({ f with Body = body } :: acc, removed + removedBody))
-    let main, removedMain = optimizeExpr program.Main
-    { Functions = List.rev functions
-      Main = main },
-    removedFunctions + removedMain
+    let mutable removed = 0L
+    let rewrite expr =
+        let body, count = optimizeExpr expr
+        removed <- removed + count
+        body
+    let result = mapProgramBodies rewrite program
+    result, removed
 
 let private optimizeOneIteration trace iteration options program =
     let mutable current = program
@@ -2025,7 +1247,7 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
                     (residualCleanupProgress iterationStats)
                     minResidualProgress
 
-    let after = measureProgram current
+    let after = if obj.ReferenceEquals(program, current) then before else measureProgram current
     current,
     { Before = before
       After = after
