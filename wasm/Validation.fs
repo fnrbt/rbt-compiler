@@ -60,6 +60,7 @@ let private MaxMemoryPages = 4
 type private Reader(data: byte[], first: int, last: int) =
     let mutable pos = first
     member _.Remaining = last - pos
+    member _.Position = pos
     member _.Byte() =
         if pos >= last then reject "Truncated Wasm input"
         let b = data.[pos]
@@ -129,6 +130,8 @@ type private ControlFrame = {
     Floor: int
     Result: int
     IsIf: bool
+    IsLoop: bool
+    ParentPolymorphic: bool
     Parent: ResizeArray<Instr>
     ThenBody: ResizeArray<Instr>
     mutable ElseSeen: bool
@@ -143,6 +146,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
     let localCount = Array.sumBy (fun l -> l.Count) locals
     if localCount + signature.Params.Length > MaxLocals then reject "Too many Wasm locals"
     let mutable stack = 0
+    let mutable polymorphic = false
     let mutable instructions = 0
     let calls = ResizeArray<int>()
     let frames = ResizeArray<ControlFrame>()
@@ -152,14 +156,37 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
         instructions <- instructions + 1
         if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
         let op = r.Byte()
+        let immediateStart = r.Position
         let emit instr = body.Add instr
         let floor = if frames.Count = 0 then 0 else frames.[frames.Count - 1].Floor
+        // Only the current arm becomes polymorphic after an unconditional
+        // transfer. Entering a nested frame starts a fresh, typed stack.
+        let require count =
+            if not polymorphic && stack - count < floor then reject "Wasm operand stack underflow"
         let pop count =
-            if stack - count < floor then reject "Wasm operand stack underflow"
-            stack <- stack - count
+            require count
+            stack <- max floor (stack - count)
         let push () =
             stack <- stack + 1
             if stack > MaxStack then reject "Wasm operand stack exceeds limit"
+        let terminate () =
+            stack <- floor
+            polymorphic <- true
+        let checkEnd frameFloor result =
+            if stack > frameFloor + result || (not polymorphic && stack <> frameFloor + result) then
+                reject "Wrong Wasm block result stack"
+        let label depth =
+            if depth > uint32 frames.Count then reject "Invalid Wasm branch depth"
+            if depth = uint32 frames.Count then None
+            else Some frames.[frames.Count - 1 - int depth]
+        let labelArity target =
+            match target with
+            | None -> signature.Results.Length
+            | Some frame -> if frame.IsLoop then 0 else frame.Result
+        let branch target =
+            let arity = labelArity target
+            pop arity
+            terminate ()
         let local () =
             let n = r.U32()
             if n >= uint32 (localCount + signature.Params.Length) then reject "Invalid Wasm local index"
@@ -174,31 +201,35 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
         match op with
         | 0x0buy ->
             if frames.Count = 0 then
+                checkEnd 0 signature.Results.Length
                 ended <- true
-                if stack <> signature.Results.Length then reject "Wrong Wasm function result stack"
             else
                 let frame = frames.[frames.Count - 1]
-                if stack <> frame.Floor + frame.Result then reject "Wrong Wasm block result stack"
+                checkEnd frame.Floor frame.Result
                 if frame.IsIf && frame.Result <> 0 && not frame.ElseSeen then
                     reject "Value-producing Wasm if requires else"
                 frames.RemoveAt(frames.Count - 1)
+                let blockType = if frame.Result = 0 then BlockEmpty else BlockVal I32
                 let nested =
                     if frame.IsIf then
-                        If((if frame.Result = 0 then BlockEmpty else BlockVal I32),
-                           List.ofSeq frame.ThenBody,
+                        If(blockType, List.ofSeq frame.ThenBody,
                            if frame.ElseSeen then List.ofSeq body else [])
-                    else Block((if frame.Result = 0 then BlockEmpty else BlockVal I32), List.ofSeq body)
+                    elif frame.IsLoop then Loop(blockType, List.ofSeq body)
+                    else Block(blockType, List.ofSeq body)
                 body <- frame.Parent
                 emit nested
+                stack <- frame.Floor + frame.Result
+                polymorphic <- frame.ParentPolymorphic
         | 0x05uy ->
             if frames.Count = 0 then reject "Unexpected Wasm else"
             let frame = frames.[frames.Count - 1]
             if not frame.IsIf || frame.ElseSeen then reject "Unexpected Wasm else"
-            if stack <> frame.Floor + frame.Result then reject "Wrong Wasm if arm result stack"
+            checkEnd frame.Floor frame.Result
             frame.ElseSeen <- true
             stack <- frame.Floor
+            polymorphic <- false
             body <- ResizeArray<Instr>()
-        | 0x02uy | 0x04uy ->
+        | 0x02uy | 0x03uy | 0x04uy ->
             let blockType = r.Byte()
             let result =
                 match blockType with
@@ -208,9 +239,42 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
             let isIf = op = 0x04uy
             if isIf then pop 1
             let nested = ResizeArray<Instr>()
-            frames.Add { Floor = stack; Result = result; IsIf = isIf
+            frames.Add { Floor = stack; Result = result; IsIf = isIf; IsLoop = op = 0x03uy
+                         ParentPolymorphic = polymorphic
                          Parent = body; ThenBody = nested; ElseSeen = false }
+            polymorphic <- false
             body <- nested
+        | 0x00uy -> emit Unreachable; terminate ()
+        | 0x0cuy ->
+            let depth = r.U32()
+            let target = label depth
+            branch target
+            emit (Br(int depth))
+        | 0x0duy ->
+            let depth = r.U32()
+            let target = label depth
+            pop 1
+            let arity = labelArity target
+            pop arity
+            for _ = 1 to arity do push ()
+            emit (BrIf(int depth))
+        | 0x0euy ->
+            let count = r.Count(MaxBodyInstructions)
+            let targets = Array.init count (fun _ -> r.U32())
+            let defaultTarget = r.U32()
+            let fallback = label defaultTarget
+            let defaultArity = labelArity fallback
+            for depth in targets do
+                let target = label depth
+                if labelArity target <> defaultArity then
+                    reject "Wasm branch table target arity mismatch"
+            pop 1
+            branch fallback
+            emit (BrTable(List.ofArray (Array.map int targets), int defaultTarget))
+            instructions <- instructions + count
+        | 0x0fuy ->
+            branch None
+            emit Return
         | 0x01uy -> emit Nop
         | 0x1auy -> pop 1; emit Drop
         | 0x20uy -> let n = local () in push (); emit (LocalGet n)
@@ -255,6 +319,8 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
         | 0x72uy -> pop 2; push (); emit I32Or
         | 0x73uy -> pop 2; push (); emit I32Xor
         | _ -> reject (sprintf "Unsupported Wasm opcode 0x%02x" op)
+        instructions <- instructions + r.Position - immediateStart
+        if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
     r.Finish()
     { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }, calls.ToArray(), instructions + localCount + signature.Params.Length
 

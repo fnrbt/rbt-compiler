@@ -17,17 +17,27 @@ let private requireWasmHighLangModule context (module': HL.Module) =
 // expression trees. We recover the tree structure by "executing" at compile
 // time with Expr as the domain instead of values.
 
-/// Three private native pointer slots immediately before the JIT entry context.
+/// Native pointers and the invocation's remaining fuel precede the JIT context.
 /// The common context itself must still end exactly where the JIT heap begins.
 module internal InstanceLayout =
     [<Literal>]
-    let PrefixSize = 24
+    let PrefixSize = 32
+    [<Literal>]
+    let FuelOffset = -32
     [<Literal>]
     let MemoryOffset = -24
     [<Literal>]
     let ArgsOffset = -16
     [<Literal>]
     let TrapOffset = -8
+
+module internal TrapReason =
+    [<Literal>]
+    let OutOfBounds = 1L
+    [<Literal>]
+    let FuelExhausted = 2L
+    [<Literal>]
+    let Unreachable = 3L
 
 let private instancePointer instance (offset: int) =
     HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.PtrAdd(instance, HL.Const (int64 offset)))
@@ -122,12 +132,23 @@ let private memAddr (ctx: Context) (memArg: Wasm.MemArg) (addr: HL.Expr) =
         HL.PtrAdd(ctx.MemBase, addr)
     else
         HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
-let private trap (memory: CheckedMemory) =
-    HL.Seq(HL.Store(W32, instancePointer memory.Instance InstanceLayout.TrapOffset, HL.Const 1L),
+
+let private trap (memory: CheckedMemory) reason =
+    HL.Seq(HL.Store(W32, instancePointer memory.Instance InstanceLayout.TrapOffset, HL.Const reason),
            HL.Return [HL.Const 0L])
 
 let private trapPending (memory: CheckedMemory) =
     HL.Load(W32, LoadKind.stated ValueKind.Int, instancePointer memory.Instance InstanceLayout.TrapOffset)
+
+/// The same slot is used by every callee. Putting this guard inside HL.Loop
+/// charges the first iteration and every Continue, whatever its label depth.
+let private chargeFuel ctx (memory: CheckedMemory) body =
+    let slot = HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.FuelOffset))
+    let fuel = Ident.genStated (fresh ctx "remaining_fuel") ValueKind.Int
+    let decrement = HL.Op(ISub W64, [HL.Var fuel; HL.Const 1L])
+    HL.Let([fuel], HL.Load(W64, LoadKind.stated ValueKind.Int, slot),
+           HL.IfRawBool(HL.Var fuel, HL.Seq(HL.Store(W64, slot, decrement), body),
+                        trap memory TrapReason.FuelExhausted))
 
 /// Mask the dynamic address before adding the full unsigned u32 offset. The
 /// resulting u64 is compared before pointer arithmetic (including on a fault).
@@ -144,7 +165,7 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
     HL.Let([effective], sum,
            HL.IfRawBool(inBounds,
                         success (HL.PtrAdd(ctx.MemBase, HL.Var effective)),
-                        trap memory))
+                        trap memory TrapReason.OutOfBounds))
 
 let private translateLoad (ctx: Context) memArg width widthBytes addr =
     let kind = LoadKind.stated ValueKind.Int
@@ -194,14 +215,6 @@ let private translateCall (ctx: Context) (funcType: Wasm.FuncType)
                        HL.IfRawBool(trapPending memory,
                                     HL.Return [HL.Const 0L], body))
             wrap, ctx
-
-/// Execute the frame now, even if a later drop discards its result. Its body
-/// may write locals or memory, call another function, or return on a trap.
-let private finishCheckedFrame ctx blockType expr =
-    match blockType with
-    | Wasm.BlockVal Wasm.I32 -> pushEvaluated ctx expr
-    | Wasm.BlockEmpty -> (fun rest -> HL.Seq(expr, rest)), ctx
-    | _ -> invalidOp "Unexpected validated Wasm block type"
 
 /// Translate a single instruction
 /// Returns: continuation function that wraps the rest of the code
@@ -573,21 +586,6 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     | Wasm.Unreachable ->
         // Trap - return 0
         id, { ctx with Stack = [HL.Return [HL.Const 0L]] }
-
-    // Validated frames take no stack parameters and contain no transfers.
-    // Hide the enclosing operands while translating; fall-through yields
-    // precisely the frame's declared result, leaving those operands intact.
-    | Wasm.Block(bt, body) when ctx.CheckedMemory.IsSome ->
-        let frame = { ctx with Stack = [] }
-        finishCheckedFrame ctx bt (translateInstrsToExpr frame body)
-
-    | Wasm.If(bt, thenBody, elseBody) when ctx.CheckedMemory.IsSome ->
-        let cond, outer = pop ctx
-        let frame = { outer with Stack = [] }
-        let test = HL.Op(ICmp(W32, Ne), [cond; HL.Const 0L])
-        let thenExpr = translateInstrsToExpr frame thenBody
-        let elseExpr = translateInstrsToExpr frame elseBody
-        finishCheckedFrame outer bt (HL.IfRawBool(test, thenExpr, elseExpr))
 
     | Wasm.Block(bt, body) ->
         // Block creates a target for Break(0) - use HL.Block
@@ -1101,6 +1099,98 @@ and translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
         wrap restExpr
 
 // ============================================================================
+// Checked control flow
+// ============================================================================
+
+/// A Wasm loop label names its header, not its result. Block/if labels
+/// name their exit and the outermost label returns from the current function.
+type private CheckedLabel =
+    | Restart
+    | Exit of Ident.Ident option
+    | Function of hasResult: bool
+
+let private returnFromFunction hasResult ctx =
+    HL.Return [if hasResult then peek ctx else HL.Const 0L]
+
+/// Result locals carry i32 values across structured control transfers.
+/// The HL scopes themselves are used only for control, not as expressions.
+let private leaveFrame result depth ctx =
+    let leave = HL.Break(depth, [])
+    match result with
+    | Some slot -> HL.Seq(HL.Set(slot, peek ctx), leave)
+    | None -> leave
+
+let private branchTo (labels: CheckedLabel list) depth ctx =
+    match labels.[depth] with
+    | Restart -> HL.Continue depth
+    | Exit result -> leaveFrame result depth ctx
+    | Function hasResult -> returnFromFunction hasResult ctx
+
+let private i32Condition value = HL.Op(ICmp(W32, Ne), [value; HL.Const 0L])
+
+/// The validator checks even a stack-polymorphic suffix after a transfer;
+/// it has no execution path and must not be translated as operand accesses.
+let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
+    match instrs with
+    | [] -> finish ctx
+    | instr :: rest ->
+        let next ctx' = translateCheckedSeq memory hasResult labels ctx' rest finish
+        // Nested frames have no stack parameters. They can only return their
+        // declared result, never read or disturb the suspended outer operands.
+        let frame outer blockType makeBody =
+            let result =
+                match blockType with
+                | Wasm.BlockEmpty -> None
+                | Wasm.BlockVal Wasm.I32 -> Some (Ident.genStated (fresh ctx "frame_result") ValueKind.Int)
+                | _ -> invalidOp "Unexpected validated Wasm block type"
+            let body label instructions =
+                translateCheckedSeq memory hasResult (label :: labels) { outer with Stack = [] }
+                                    instructions (leaveFrame result 0)
+            let scope = makeBody (Exit result) body
+            match result with
+            | None -> HL.Seq(scope, next outer)
+            | Some slot -> HL.Let([slot], HL.Const 0L, HL.Seq(scope, next (push outer (HL.Var slot))))
+        match instr with
+        | Wasm.Block(bt, instructions) ->
+            frame ctx bt (fun exit body -> HL.Block(body exit instructions))
+        | Wasm.Loop(bt, instructions) ->
+            // Wasm fallthrough exits; only a branch to the loop label repeats.
+            frame ctx bt (fun _ body -> HL.Loop(chargeFuel ctx memory (body Restart instructions)))
+        | Wasm.If(bt, yes, no) ->
+            let cond, outer = pop ctx
+            frame outer bt (fun exit body ->
+                HL.Block(HL.IfRawBool(i32Condition cond, body exit yes, body exit no)))
+        | Wasm.Br depth -> branchTo labels depth ctx
+        | Wasm.BrIf depth ->
+            let cond, operands = pop ctx
+            HL.IfRawBool(i32Condition cond, branchTo labels depth operands, next operands)
+        | Wasm.BrTable(depths, fallback) ->
+            let index, operands = pop ctx
+            let selector = Ident.genStated (fresh ctx "selector") ValueKind.Int
+            let table operands =
+                let rec select i = function
+                    | [] -> branchTo labels fallback operands
+                    | depth :: tail ->
+                        let test = HL.Op(ICmp(W32, Eq), [HL.Var selector; HL.Const i])
+                        HL.IfRawBool(test, branchTo labels depth operands, select (i + 1L) tail)
+                select 0L depths
+            // All targets have the same arity. Bind a carried operand once,
+            // rather than copying its expression tree into every table arm.
+            let dispatch =
+                match labels.[fallback] with
+                | Function true | Exit (Some _) ->
+                    let value, lower = pop operands
+                    let wrap, captured = pushEvaluated lower value
+                    wrap (table captured)
+                | _ -> table operands
+            HL.Let([selector], index, dispatch)
+        | Wasm.Return -> returnFromFunction hasResult ctx
+        | Wasm.Unreachable -> trap memory TrapReason.Unreachable
+        | ordinary ->
+            let wrap, operands = translateInstr ctx ordinary
+            wrap (next operands)
+
+// ============================================================================
 // Function Translation
 // ============================================================================
 
@@ -1159,7 +1249,12 @@ let private translateFuncWithMemory (memoryLength: int64 option) (m: Wasm.Module
     }
 
     // Translate body
-    let bodyExpr = translateInstrsToExpr ctx func.Body
+    let hasResult = not funcType.Results.IsEmpty
+    let bodyExpr =
+        match checkedMemory with
+        | Some memory ->
+            translateCheckedSeq memory hasResult [Function hasResult] ctx func.Body (returnFromFunction hasResult)
+        | None -> translateInstrsToExpr ctx func.Body
 
     // Initialize imported globals to 0 (stubs)
     let importedGlobalNames =
@@ -1171,12 +1266,11 @@ let private translateFuncWithMemory (memoryLength: int64 option) (m: Wasm.Module
         |> List.fold (fun body localName ->
             HL.Let([localName], HL.Const 0L, body)) bodyExpr
 
-    // Wrap in return if function has result
     let finalBody =
-        if funcType.Results.Length > 0 then
-            HL.Return [withLocals]
-        else
-            HL.Seq(withLocals, HL.Return [HL.Const 0L])
+        match checkedMemory with
+        | Some memory -> chargeFuel ctx memory withLocals
+        | None when hasResult -> HL.Return [withLocals]
+        | None -> HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
     (Ident.genStated (sprintf "__wasm_func_%d" funcIdx) ValueKind.Int,
      HL.Params.plain (contextParam :: paramLocals),

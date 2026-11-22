@@ -378,6 +378,52 @@ let testExecution() =
     rejected "branch cannot consume outer operand" (conditional [0x41uy; 9uy; 0x20uy; 0uy; 0x04uy; 0x40uy; 0x1auy; 0x41uy; 9uy; 0x0buy])
     rejected "value conditional without else" (conditional [0x20uy; 0uy; 0x04uy; i32; 0x41uy; 1uy; 0x0buy])
     printfn "PASS validated conditional effects and traps"
+    // Loop depth 0 targets its header; falling through supplies the loop's i32 result.
+    let countdownBody = [3uy; i32; 32uy; 0uy; 65uy; 1uy; 107uy; 34uy; 0uy; 13uy; 0uy; 65uy; 42uy; 11uy]
+    use countdownModule = compile "countdown" (conditional countdownBody)
+    use countdown = countdownModule.Instantiate()
+    assertEqual "last fuel unit permits loop fallthrough" 42 (countdown.Invoke(0, [|99999|]))
+    let exhausted =
+        try
+            countdown.Invoke(0, [|100000|]) |> ignore
+            false
+        with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> true
+    assertEqual "loop budget interrupts an otherwise finite call" true exhausted
+    assertEqual "fresh budget after a trap" 42 (countdown.Invoke(0, [|1|]))
+    let twice = binary [([i32], [i32])] [0; 0] false "twice" 1
+                    [countdownBody; [32uy; 0uy; 16uy; 0uy; 26uy; 32uy; 0uy; 16uy; 0uy; 15uy; 0uy]]
+    use twiceModule = compile "shared fuel" twice
+    use twiceInstance = twiceModule.Instantiate()
+    let combinedExhausted =
+        try
+            twiceInstance.Invoke(1, [|60000|]) |> ignore
+            false
+        with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> true
+    assertEqual "direct calls spend one invocation budget" true combinedExhausted
+    assertEqual "explicit return skips trailing trap" 42 (twiceInstance.Invoke(1, [|2|]))
+    // Table index zero exits the inner block; other indices take the outer label with the same value.
+    use tableModule = compile "branch table" (conditional [2uy; i32; 2uy; i32; 65uy; 40uy; 32uy; 0uy; 14uy; 1uy; 0uy; 1uy; 11uy; 65uy; 2uy; 106uy; 11uy])
+    use table = tableModule.Instantiate()
+    assertEqual "branch table inner value" 42 (table.Invoke(0, [|0|]))
+    assertEqual "branch table nonlocal value" 40 (table.Invoke(0, [|-1|]))
+    use labelModule = compile "function label" (conditional [65uy; 19uy; 12uy; 0uy; 0uy])
+    use label = labelModule.Instantiate()
+    assertEqual "implicit function label bypasses unreachable" 19 (label.Invoke(0, [|0|]))
+    use unreachableModule = compile "unreachable arm" (conditional [32uy; 0uy; 4uy; i32; 0uy; 5uy; 65uy; 23uy; 11uy])
+    use deadArm = unreachableModule.Instantiate()
+    let unreachable =
+        try
+            deadArm.Invoke(0, [|1|]) |> ignore
+            false
+        with WasmCompile.WasmTrap WasmCompile.Trap.Unreachable -> true
+    assertEqual "selected unreachable instruction traps" true unreachable
+    assertEqual "recover after unreachable" 23 (deadArm.Invoke(0, [|0|]))
+    rejected "invalid branch depth" (conditional [65uy; 1uy; 12uy; 1uy])
+    rejected "branch table requires matching target signatures" (conditional [2uy; 0x40uy; 65uy; 1uy; 32uy; 0uy; 14uy; 1uy; 0uy; 1uy; 11uy; 65uy; 0uy])
+    rejected "polymorphic br_if retains concrete fallthrough operand" (conditional [0uy; 13uy; 0uy; 65uy; 7uy])
+    rejected "nested dead block starts with its declared inputs" (conditional [0uy; 2uy; 0x40uy; 26uy; 11uy])
+    rejected "void block does not export a polymorphic stack" (conditional [2uy; 0x40uy; 0uy; 11uy; 26uy])
+    printfn "PASS bounded loops and label branches"
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]

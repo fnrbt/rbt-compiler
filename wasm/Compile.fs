@@ -18,8 +18,11 @@ module CpsConvert = Js.IR.CpsConvert
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
-/// Raised by the managed entry point after native code reports a Wasm trap.
-exception WasmTrap of string
+[<RequireQualifiedAccess>]
+type Trap = OutOfBounds | FuelExhausted | Unreachable
+
+/// Raised only after the native entry has returned to managed code.
+exception WasmTrap of Trap
 
 // ============================================================================
 // Compiled Function Types
@@ -186,9 +189,14 @@ type ValidatedInstance internal (code: CompiledCode) =
             for i = 0 to arity - 1 do
                 Marshal.WriteInt64(args + nativeint ((i + 1) * 8), int64 values.[i])
             Marshal.WriteInt64(trap, 0L)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.FuelOffset, 100000L)
             let result = code.Entry.Invoke(context)
-            if Marshal.ReadInt64(trap) <> 0L then
-                raise (WasmTrap "Out of bounds memory access")
+            match Marshal.ReadInt64(trap) with
+            | 0L -> ()
+            | WasmEngine.ToIR.TrapReason.OutOfBounds -> raise (WasmTrap Trap.OutOfBounds)
+            | WasmEngine.ToIR.TrapReason.FuelExhausted -> raise (WasmTrap Trap.FuelExhausted)
+            | WasmEngine.ToIR.TrapReason.Unreachable -> raise (WasmTrap Trap.Unreachable)
+            | reason -> invalidOp (sprintf "Unexpected native WebAssembly trap %d" reason)
             int32 result)
 
     interface System.IDisposable with
