@@ -24,7 +24,11 @@ module internal InstanceLayout =
     [<Literal>]
     let ImportBuiltin = "wasm_import_call"
     [<Literal>]
-    let PrefixSize = 80
+    let LinkBuiltin = "wasm_link_call"
+    [<Literal>]
+    let LinkTableOffset = -88
+    [<Literal>]
+    let PrefixSize = 96
     [<Literal>]
     let DepthOffset = -80
     [<Literal>]
@@ -103,17 +107,15 @@ type Context = {
     MemBase: HL.Expr
     /// Bounds and per-instance trap flag for validated native execution.
     CheckedMemory: CheckedMemory option
-    /// One checked dispatcher per used structural function signature.
-    IndirectDispatchers: Map<Wasm.FuncType, Ident.Ident>
+    CanonicalTypes: int[]
+    TableLength: int
 
     /// Function table base pointer expression (for call_indirect)
     FuncTable: HL.Expr
     /// Module function types
-    FuncTypes: Wasm.FuncType list
+    FuncTypes: Wasm.FuncType[]
     /// Type index for each function
-    FuncTypeIndices: int list
-    /// Type index for each imported function
-    ImportFuncTypes: int list
+    FuncTypeIndices: int[]
     /// Number of imported functions
     NumImportedFuncs: int
     /// Control flow block stack (head = depth 0)
@@ -438,11 +440,14 @@ let private translateStore (ctx: Context) memArg width widthBytes addr value =
                 else HL.Seq(HL.Store(width, ptr, value), body))
     wrap
 
-let private callArgs (ctx: Context) args =
-    match ctx.CheckedMemory with
-    | Some memory ->
-        memory.Instance :: HL.Op(ISub W64, [HL.Var memory.RemainingDepth; HL.Const 1L]) :: args
-    | None -> ctx.MemBase :: args
+let private descriptor memory offset =
+    HL.PtrAdd(instancePointer memory.Instance InstanceLayout.LinkTableOffset, offset)
+
+let private linkedCall memory desc args =
+    let address = HL.Load(W64, LoadKind.stated ValueKind.Int, desc)
+    let depth = HL.Op(ISub W64, [HL.Var memory.RemainingDepth; HL.Const 1L])
+    HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics InstanceLayout.LinkBuiltin
+        (address :: memory.Instance :: depth :: args)
 
 let private importFunctionTypes (m: Wasm.Module) =
     m.Imports |> List.choose (fun imp ->
@@ -461,19 +466,11 @@ let private translateCall (ctx: Context) (funcType: Wasm.FuncType)
         if not funcType.Results.IsEmpty then pushEvaluated ctx callExpr
         else (fun body -> HL.Seq(callExpr, body)), ctx
     | Some memory ->
-        if not funcType.Results.IsEmpty then
-            let value = Ident.genStated (fresh ctx "call_result") ValueKind.Int
-            let wrap body =
-                HL.Let([value], callExpr,
-                       HL.IfRawBool(trapPending memory,
-                                    HL.Return [HL.Const 0L], body))
-            wrap, push ctx (HL.Var value)
-        else
-            let wrap body =
-                HL.Seq(callExpr,
-                       HL.IfRawBool(trapPending memory,
-                                    HL.Return [HL.Const 0L], body))
-            wrap, ctx
+        let value = Ident.genStated (fresh ctx "call_result") ValueKind.Int
+        let wrap body =
+            HL.Let([value], callExpr,
+                   HL.IfRawBool(trapPending memory, HL.Return [HL.Const 0L], body))
+        wrap, (if funcType.Results.IsEmpty then ctx else push ctx (HL.Var value))
 
 /// Translate a single instruction
 /// Returns: continuation function that wraps the rest of the code
@@ -952,25 +949,40 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         id, { ctx with Stack = [HL.Return [value]] }
 
     | Wasm.Call funcIdx ->
-        let typeIdx =
-            if funcIdx < ctx.NumImportedFuncs then ctx.ImportFuncTypes.[funcIdx]
-            else ctx.FuncTypeIndices.[funcIdx - ctx.NumImportedFuncs]
-        let funcType = ctx.FuncTypes.[typeIdx]
+        let funcType = ctx.FuncTypes.[ctx.FuncTypeIndices.[funcIdx]]
         let args, rest = popN funcType.Params.Length ctx
-        let callee = HL.Var (functionName ctx.NumImportedFuncs funcIdx)
-        translateCall rest funcType (HL.WasmCall(callee, callArgs ctx args))
+        let call =
+            match ctx.CheckedMemory with
+            | Some memory -> linkedCall memory (descriptor memory (HL.Const (int64 funcIdx * 16L))) args
+            | None -> HL.WasmCall(HL.Var (functionName ctx.NumImportedFuncs funcIdx), ctx.MemBase :: args)
+        translateCall rest funcType call
 
     | Wasm.CallIndirect(typeIdx, _tableIdx) ->
         let funcType = ctx.FuncTypes.[typeIdx]
         let tableIdx, ctx1 = pop ctx
         let args, ctx2 = popN funcType.Params.Length ctx1
         match ctx.CheckedMemory with
-        | Some _ ->
-            // The helper checks the unsigned index before dereferencing the
-            // table, then calls only a statically named, matching Wasm function.
-            let dispatcher = ctx.IndirectDispatchers.[funcType]
-            let callExpr = HL.WasmCall(HL.Var dispatcher, callArgs ctx (tableIdx :: args))
-            translateCall ctx2 funcType callExpr
+        | Some memory ->
+            let bounded = Ident.genStated (fresh ctx "table_index") ValueKind.Int
+            let target = Ident.genStated (fresh ctx "table_target") ValueKind.Int
+            let desc = Ident.genStated (fresh ctx "descriptor") ValueKind.RawAddr
+            let slot = HL.PtrAdd(instancePointer memory.Instance InstanceLayout.TableOffset,
+                                 HL.Op(IMul W64, [HL.Var bounded; HL.Const 4L]))
+            let inBounds = HL.Op(ICmpU(W64, Lt), [HL.Var bounded; HL.Const (int64 ctx.TableLength)])
+            let isNull = HL.Op(ICmp(W32, Eq), [HL.Var target; HL.Const -1L])
+            let typeId = HL.Load(W32, LoadKind.stated ValueKind.Int, HL.PtrAdd(HL.Var desc, HL.Const 8L))
+            let matches = HL.Op(ICmp(W32, Eq), [typeId; HL.Const (int64 ctx.CanonicalTypes.[typeIdx])])
+            let invoke, after = translateCall ctx2 funcType (linkedCall memory (HL.Var desc) args)
+            let wrap body =
+                let checkedType =
+                    HL.Let([desc], descriptor memory (HL.Op(IMul W64, [HL.Var target; HL.Const 16L])),
+                           HL.IfRawBool(matches, invoke body, trap memory TrapReason.SignatureMismatch))
+                let checkedSlot =
+                    HL.Let([target], HL.Load(W32, LoadKind.stated ValueKind.Int, slot),
+                           HL.IfRawBool(isNull, trap memory TrapReason.NullElement, checkedType))
+                HL.Let([bounded], unsignedI32 tableIdx,
+                       HL.IfRawBool(inBounds, checkedSlot, trap memory TrapReason.TableBounds))
+            wrap, after
         | None ->
             // Preserve the legacy trusted compiler's pointer-based table.
             let offset = HL.Op(IMul W64, [tableIdx; HL.Const 8L])
@@ -1433,9 +1445,34 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
 
 type private CheckedModule = { MaxPages: int; TaggedBytes: bool; Charges: int[] }
 
+let internal canonicalTypeIds (types: Wasm.FuncType[]) =
+    let first = System.Collections.Generic.Dictionary<Wasm.FuncType,int>()
+    types |> Array.mapi (fun index signature ->
+        match first.TryGetValue signature with
+        | true, id -> id
+        | _ -> first.Add(signature, index); index)
+
+type private ModuleTypes = {
+    Types: Wasm.FuncType[]
+    Indices: int[]
+    Canonical: int[]
+    Imports: int
+    TableLength: int
+}
+
+let private moduleTypes checkedPath (m: Wasm.Module) =
+    let imports = importFunctionTypes m
+    let types = Array.ofList m.Types
+    { Types = types; Indices = Array.ofList (imports @ m.Functions); Imports = imports.Length
+      Canonical = if checkedPath then canonicalTypeIds types else [||]
+      TableLength = match m.Tables with t :: _ -> t.Limits.Min | [] -> 0 }
+
+let private checkedParams instance depth parameters =
+    HL.Params.plain (Ident.genStated "unused_entry_address" ValueKind.Int :: instance :: depth :: parameters)
+
 /// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
-let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispatchers: Map<Wasm.FuncType, Ident.Ident>) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
-    let funcType = m.Types.[func.TypeIdx]
+let private translateFuncWithMemory (checkedModule: CheckedModule option) (types: ModuleTypes) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) =
+    let funcType = types.Types.[func.TypeIdx]
 
     // Wasm numeric values (including floating-point bit patterns) are untagged integers
     // in this IR. The implicit first argument is always an untraced native address.
@@ -1456,8 +1493,8 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispa
 
     // Count imported globals
     let numImportedGlobals =
-        m.Imports |> List.filter (fun imp ->
-            match imp.Desc with Wasm.ImportGlobal _ -> true | _ -> false) |> List.length
+        if checkedModule.IsSome then 0
+        else m.Imports |> List.sumBy (fun imp -> match imp.Desc with Wasm.ImportGlobal _ -> 1 | _ -> 0)
 
     // Create global variable names (imported + defined)
     let globals =
@@ -1467,10 +1504,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispa
             let defined = m.Globals |> List.mapi (fun i _ -> Ident.genStated (sprintf "global_%d" i) ValueKind.Int)
             imported @ defined
 
-    // Get imported function type indices
-    let importFuncTypes = importFunctionTypes m
-
-    let numImportedFuncs = importFuncTypes.Length
+    let numImportedFuncs = types.Imports
 
     let ctx = {
         Stack = []
@@ -1478,11 +1512,11 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispa
         Globals = globals
         MemBase = memBase
         CheckedMemory = checkedMemory
-        IndirectDispatchers = dispatchers
+        CanonicalTypes = types.Canonical
+        TableLength = types.TableLength
         FuncTable = HL.Var (Ident.genStated "func_table" ValueKind.RawAddr)
-        FuncTypes = m.Types
-        FuncTypeIndices = m.Functions
-        ImportFuncTypes = importFuncTypes
+        FuncTypes = types.Types
+        FuncTypeIndices = types.Indices
         NumImportedFuncs = numImportedFuncs
         Blocks = []
         FreshCounter = ref 0
@@ -1513,12 +1547,14 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispa
         | None -> HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
     (Ident.genStated (sprintf "__wasm_func_%d" funcIdx) ValueKind.Int,
-     HL.Params.plain (contextParam :: (match checkedMemory with Some memory -> memory.RemainingDepth :: paramLocals | None -> paramLocals)),
+     (match checkedMemory with
+      | Some memory -> checkedParams contextParam memory.RemainingDepth paramLocals
+      | None -> HL.Params.plain (contextParam :: paramLocals)),
      None,
      finalBody)
 
 let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) =
-    translateFuncWithMemory None Map.empty m funcIdx func
+    translateFuncWithMemory None (moduleTypes false m) m funcIdx func
 
 let private requireNoUnlinkedImports (m: Wasm.Module) =
     if not m.Imports.IsEmpty then invalidArg (nameof m) "Wasm imports require a linked instance"
@@ -1526,9 +1562,7 @@ let private requireNoUnlinkedImports (m: Wasm.Module) =
 /// The checked boundary passes only untraced integer bits and a native context.
 /// Slot zero selects the import; the managed callback copies its arguments before
 /// entering user code (which may reenter Wasm and reuse these slots).
-let private generateCheckedImports (layout: CheckedModule) (m: Wasm.Module) importTypes =
-    importTypes |> List.mapi (fun index typeIdx ->
-        let signature = m.Types.[typeIdx]
+let private checkedImport (layout: CheckedModule) index (signature: Wasm.FuncType) =
         let instance = Ident.genStated "instance" ValueKind.RawAddr
         let depth = Ident.genStated "depth" ValueKind.Int
         let args = Ident.genStated "import_args" ValueKind.RawAddr
@@ -1558,7 +1592,7 @@ let private generateCheckedImports (layout: CheckedModule) (m: Wasm.Module) impo
             HL.Let([args], instancePointer memory.Instance InstanceLayout.ArgsOffset,
                    HL.Seq(store 0 (HL.Const (int64 index)), HL.Seq(publishDepth, marshalArgs 1 parameters)))
         Ident.genStated (sprintf "__wasm_import_%d" index) ValueKind.Int,
-        HL.Params.plain (instance :: depth :: parameters), None, guardEntry memory layout.Charges.[index] body)
+        checkedParams instance depth parameters, None, guardEntry memory layout.Charges.[index] body
 
 /// Translate with test arguments for the main function
 let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int64) : HL.Module =
@@ -1597,147 +1631,35 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
 let translateModule (m: Wasm.Module) : HL.Module =
     translateModuleWithArgs m [] 0L
 
-/// A checked site calls one helper for its structural signature, rather than
-/// embedding a potentially large dispatch tree into every Wasm function.
-let private indirectSignatures (m: Wasm.Module) =
-    let rec used instructions =
-        instructions |> List.collect (function
-            | Wasm.CallIndirect(typeIdx, _) -> [m.Types.[typeIdx]]
-            | Wasm.Block(_, body) | Wasm.Loop(_, body) -> used body
-            | Wasm.If(_, yes, no) -> used yes @ used no
-            | _ -> [])
-    m.Code |> List.collect (fun func -> used func.Body) |> List.distinct
-
-let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) importCount (functionTypes: int list) =
-    let tableLength =
-        match m.Tables with
-        | tableType :: _ -> tableType.Limits.Min
-        | [] -> 0
-    let initialized =
-        table |> Array.filter (fun funcIdx -> funcIdx >= 0) |> Array.distinct |> Array.sort
-    let dispatchers =
-        indirectSignatures m
-        |> List.mapi (fun ordinal signature ->
-            signature, Ident.genStated (sprintf "__wasm_indirect_%d" ordinal) ValueKind.Int)
-    let helpers =
-        dispatchers |> List.map (fun (signature, name) ->
-            let instance = Ident.genStated "instance" ValueKind.RawAddr
-            let depth = Ident.genStated "depth" ValueKind.Int
-            let index = Ident.genStated "table_index" ValueKind.Int
-            let bounded = Ident.genStated "bounded_index" ValueKind.Int
-            let target = Ident.genStated "table_target" ValueKind.Int
-            let args =
-                signature.Params
-                |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
-            let memory = { MaxPages = 0; TaggedBytes = false; Instance = HL.Var instance; RemainingDepth = depth }
-            let mismatch = trap memory TrapReason.SignatureMismatch
-            let candidates =
-                initialized
-                |> Array.filter (fun funcIdx -> m.Types.[functionTypes.[funcIdx]] = signature)
-            let rec dispatch first last =
-                if first = last then mismatch
-                elif last = first + 1 then
-                    let funcIdx = candidates.[first]
-                    let matches =
-                        HL.Op(ICmp(W32, Eq), [HL.Var target; HL.Const (int64 funcIdx)])
-                    let direct =
-                        HL.WasmCall(HL.Var(functionName importCount funcIdx),
-                                    HL.Var instance :: HL.Var depth :: List.map HL.Var args)
-                    HL.IfRawBool(matches, HL.Return [direct], mismatch)
-                else
-                    let middle = first + (last - first) / 2
-                    let less =
-                        HL.Op(ICmpU(W32, Lt),
-                              [HL.Var target; HL.Const (int64 candidates.[middle])])
-                    HL.IfRawBool(less, dispatch first middle, dispatch middle last)
-            let offset = HL.Op(IMul W64, [HL.Var bounded; HL.Const 4L])
-            let slot =
-                HL.PtrAdd(instancePointer (HL.Var instance) InstanceLayout.TableOffset, offset)
-            let body =
-                HL.Let([bounded], unsignedI32 (HL.Var index),
-                       HL.IfRawBool(
-                           HL.Op(ICmpU(W64, Lt), [HL.Var bounded; HL.Const (int64 tableLength)]),
-                           HL.Let([target], HL.Load(W32, LoadKind.stated ValueKind.Int, slot),
-                                  HL.IfRawBool(
-                                      HL.Op(ICmp(W32, Eq), [HL.Var target; HL.Const -1L]),
-                                      trap memory TrapReason.NullElement,
-                                      dispatch 0 candidates.Length)),
-                           trap memory TrapReason.TableBounds))
-            name, HL.Params.plain (instance :: depth :: index :: args), None, body)
-    Map.ofList dispatchers, helpers
-
-/// Slot 0 selects a host-callable function; slots 1..N hold its arguments.
-/// readSlot loads from the trusted fixed buffer or from the invocation.
-let private translateCallableWithMemory checkedModule table entries (m: Wasm.Module) contextArg readSlot : HL.Module =
-    let importTypes = importFunctionTypes m
-    let importCount = importTypes.Length
-    let functionTypes = importTypes @ m.Functions
-    let imports =
-        match checkedModule with
-        | Some layout -> generateCheckedImports layout m importTypes
-        | None -> requireNoUnlinkedImports m; []
-    let dispatchers, indirectHelpers =
-        match checkedModule with
-        | Some _ -> generateIndirectDispatchers m table importCount functionTypes
-        | None -> Map.empty, []
-    let funcs = m.Code |> List.mapi (translateFuncWithMemory checkedModule dispatchers m)
-
-    let funcIdxExpr = readSlot 0
-
-    let dispatch =
-        entries
-        |> List.fold (fun elseExpr exportedIdx ->
-            let funcName = functionName importCount exportedIdx
-            let funcType = m.Types.[functionTypes.[exportedIdx]]
-            // Load args from buffer: slot i+1 for param i
-            let params' = [for i in 1..funcType.Params.Length -> readSlot i]
-            let args =
-                match checkedModule with
-                | Some _ ->
-                    let depth = HL.Load(W64, LoadKind.stated ValueKind.Int,
-                                        HL.PtrAdd(contextArg, HL.Const (int64 InstanceLayout.DepthOffset)))
-                    contextArg :: depth :: params'
-                | None -> contextArg :: params'
-            // No Wasm continuation here: Invoke checks the trap flag on return.
-            let call = HL.Return [HL.WasmCall(HL.Var funcName, args)]
-            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [funcIdxExpr; HL.Const (int64 exportedIdx)]),
-                  call, elseExpr)
-        ) (HL.Return [HL.Const 0L])
-
-    let allFuncs = imports @ funcs @ indirectHelpers
-    let module' =
-        if List.isEmpty allFuncs then { HL.Module.Main = dispatch }
-        else { HL.Module.Main = HL.LetRec(allFuncs, dispatch) }
-    requireWasmHighLangModule "WASM callable frontend" module'
-
-/// Only the native entry adapter reads the ambient JIT context. The Wasm
-/// dispatcher and every direct callee receive it as an ordinary raw address.
-let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.ValidatedModule) : HL.Module =
+/// Each unit owns one closed function; only its native host entry reads CtxPtr.
+let internal translateValidatedUnits (validated: WasmEngine.Validation.ValidatedModule) : seq<HL.Module> =
     let m = WasmEngine.Validation.moduleAst validated
-    let instance = Ident.genStated "entry_context" ValueKind.RawAddr
-    let args = Ident.genStated "invocation_args" ValueKind.RawAddr
-    let index = Ident.genStated "export_index" ValueKind.Int
-    let loadSlot i =
-        HL.Load(W64, LoadKind.stated ValueKind.Int,
-                HL.PtrAdd(HL.Var args, HL.Const (int64 i * 8L)))
-    let readSlot i = if i = 0 then HL.Var index else loadSlot i
-
-    // CtxPtr is a runtime operation, not a Wasm operation. Validate the whole
-    // source translation first, then bind its inputs at the native boundary.
-    let table = WasmEngine.Validation.initialTable validated |> Option.defaultValue [||]
-    let checkedModule =
-        Some { MaxPages = WasmEngine.Validation.memoryMaxPages validated
-               TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
-               Charges = WasmEngine.Validation.functionCharges validated }
-    let entries =
-        [ for i = 0 to validated.CallableSignatures.Length - 1 do
-              let struct (arity, _) = validated.CallableSignatures.[i]
-              if arity >= 0 then yield i ]
-    let wasm = translateCallableWithMemory checkedModule table entries m (HL.Var instance) readSlot
-    { HL.Module.Main =
-        HL.Let([instance], HL.CtxPtr,
-               HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset,
-                      HL.Let([index], loadSlot 0, wasm.Main))) }
+    let types = moduleTypes true m
+    let layout =
+        { MaxPages = WasmEngine.Validation.memoryMaxPages validated
+          TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
+          Charges = WasmEngine.Validation.functionCharges validated }
+    let makeUnit index ((name, _, _, _) as binding) =
+        let instance = Ident.genStated "entry_context" ValueKind.RawAddr
+        let args = Ident.genStated "invocation_args" ValueKind.RawAddr
+        let depth = HL.Load(W64, LoadKind.stated ValueKind.Int,
+                            HL.PtrAdd(HL.Var instance, HL.Const (int64 InstanceLayout.DepthOffset)))
+        let struct (arity, _) = validated.CallableSignatures.[index]
+        let parameters =
+            [ for i in 1 .. types.Types.[types.Indices.[index]].Params.Length ->
+                if arity < 0 then HL.Const 0L // Not a host entry: never read beyond the packet.
+                else HL.Load(W64, LoadKind.stated ValueKind.Int, HL.PtrAdd(HL.Var args, HL.Const (8L * int64 i))) ]
+        let call = HL.Return [HL.WasmCall(HL.Var name, HL.Const 0L :: HL.Var instance :: depth :: parameters)]
+        let body = HL.LetRec([binding], call) |> HL.requireWasmSemantics "WASM linked frontend"
+        { HL.Module.Main =
+            HL.Let([instance], HL.CtxPtr,
+                   HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset, body)) }
+    seq {
+        for index in 0 .. types.Imports - 1 do
+            yield makeUnit index (checkedImport layout index types.Types.[types.Indices.[index]])
+        for i, func in Seq.indexed m.Code do
+            yield makeUnit (types.Imports + i) (translateFuncWithMemory (Some layout) types m i func)
+    }
 
 let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
     let readSlot i =
@@ -1745,4 +1667,14 @@ let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : 
     let entries =
         m.Exports |> List.choose (fun e -> match e.Desc with Wasm.ExportFunc i -> Some i | _ -> None)
         |> List.distinct
-    translateCallableWithMemory None [||] entries m (HL.Const memPtr) readSlot
+    requireNoUnlinkedImports m
+    let types = moduleTypes false m
+    let funcs = m.Code |> List.mapi (translateFuncWithMemory None types m)
+    let dispatch =
+        entries |> List.fold (fun otherwise index ->
+            let args = [ for i in 1 .. types.Types.[types.Indices.[index]].Params.Length -> readSlot i ]
+            let call = HL.WasmCall(HL.Var (functionName 0 index), HL.Const memPtr :: args)
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [readSlot 0; HL.Const (int64 index)]), HL.Return [call], otherwise)
+        ) (HL.Return [HL.Const 0L])
+    { HL.Module.Main = if funcs.IsEmpty then dispatch else HL.LetRec(funcs, dispatch) }
+    |> requireWasmHighLangModule "WASM callable frontend"
