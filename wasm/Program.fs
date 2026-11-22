@@ -353,6 +353,18 @@ let testExecution() =
     use callModule = compile "call_sub" directCall
     use nativeCall = callModule.Instantiate()
     let conditional body = binary [([i32], [i32])] [0] true "f" 0 [body]
+    // select evaluates both operands: choosing the first cannot hide a trap in the second.
+    use eagerModule = compile "select eager operands"
+                        (conditional [0x41uy; 42uy; 0x41uy; 9uy; 0x20uy; 0uy; 0x6duy; 0x41uy; 1uy; 0x1buy])
+    use eager = eagerModule.Instantiate()
+    let eagerTrapped =
+        try eager.Invoke(0, [|0|]) |> ignore; false
+        with WasmCompile.WasmTrap WasmCompile.Trap.DivideByZero -> true
+    assertEqual "unselected operand traps" true eagerTrapped
+    assertEqual "select recovers after trap" 42 (eager.Invoke(0, [|3|]))
+    rejected "select with mismatched types" (conditional [0x42uy; 1uy; 0x41uy; 2uy; 0x41uy; 0uy; 0x1buy])
+    validated "unreachable select with unknown result" (conditional [0x00uy; 0x1buy]) |> ignore
+    rejected "unreachable select retains concrete type" (conditional [0x00uy; 0x42uy; 2uy; 0x41uy; 0uy; 0x1buy])
     // Keep 9 below the if frame. Drop its result: the selected arm's store must still happen.
     let conditionalStore =
         conditional [0x41uy; 9uy; 0x20uy; 0uy; 0x04uy; i32; 0x02uy; i32

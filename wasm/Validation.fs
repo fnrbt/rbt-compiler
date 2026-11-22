@@ -220,7 +220,8 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         Array.fill localTypes nextLocal group.Count group.Type
         nextLocal <- nextLocal + group.Count
     let functionResult = match signature.Results with t :: _ -> ValueSome t | [] -> ValueNone
-    let stack = ResizeArray<ValType>()
+    // Untyped select can leave an unknown numeric type on an unreachable stack.
+    let stack = ResizeArray<ValType voption>()
     let mutable polymorphic = false
     let mutable instructions = 0
     let mutable nodes = 0
@@ -244,14 +245,15 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             let top = stack.Count - 1
             let t = stack.[top]
             stack.RemoveAt(top)
-            ValueSome t
+            t
     let pop expected =
         match popAny () with
         | ValueSome actual when actual <> expected -> reject "Wasm operand type mismatch"
         | _ -> ()
-    let push t =
+    let pushOperand t =
         if stack.Count >= MaxStack then reject "Wasm operand stack exceeds limit"
         stack.Add t
+    let push t = pushOperand (ValueSome t)
     let popResult = function ValueSome t -> pop t | ValueNone -> ()
     let pushResult = function ValueSome t -> push t | ValueNone -> ()
     let terminate () =
@@ -376,6 +378,15 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             emit Return
         | 0x01uy -> emit Nop
         | 0x1auy -> popAny () |> ignore; emit Drop
+        | 0x1buy ->
+            pop I32
+            let right = popAny ()
+            let left = popAny ()
+            match left, right with
+            | ValueSome a, ValueSome b when a <> b -> reject "Wasm select operand type mismatch"
+            | ValueNone, _ -> pushOperand right
+            | _ -> pushOperand left
+            emit Select
         | 0x20uy -> let n = local () in push localTypes.[n]; emit (LocalGet n)
         | 0x21uy -> let n = local () in pop localTypes.[n]; emit (LocalSet n)
         | 0x22uy -> let n = local () in unary localTypes.[n] localTypes.[n] (LocalTee n)

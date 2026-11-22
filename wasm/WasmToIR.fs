@@ -831,8 +831,8 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let cond, ctx1 = pop ctx
         let falseVal, ctx2 = pop ctx1
         let trueVal, ctx3 = pop ctx2
-        // if cond != 0 then trueVal else falseVal
-        id, push ctx3 (HL.IfRawBool(cond, trueVal, falseVal))
+        let test = HL.Op(ICmp(W32, Ne), [cond; HL.Const 0L])
+        pushEvaluated ctx3 (HL.IfRawBool(test, trueVal, falseVal))
 
     // ========== Control Flow ==========
     | Wasm.Nop ->
