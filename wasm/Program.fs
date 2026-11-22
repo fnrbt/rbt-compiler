@@ -352,6 +352,32 @@ let testExecution() =
     rejectsArgument "validated bad arity" (fun () -> nativeAdd.Invoke(0, [|20|]) |> ignore)
     use callModule = compile "call_sub" directCall
     use nativeCall = callModule.Instantiate()
+    let conditional body = binary [([i32], [i32])] [0] true "f" 0 [body]
+    // Keep 9 below the if frame. Drop its result: the selected arm's store must still happen.
+    let conditionalStore =
+        conditional [0x41uy; 9uy; 0x20uy; 0uy; 0x04uy; i32; 0x02uy; i32
+                     0x41uy; 0uy; 0x41uy; 31uy; 0x36uy; 2uy; 0uy; 0x41uy; 4uy; 0x0buy
+                     0x05uy; 0x41uy; 7uy; 0x0buy; 0x1auy; 0x41uy; 0uy; 0x28uy; 2uy; 0uy; 0x6auy]
+    use conditionalModule = compile "conditional effects" conditionalStore
+    use selected = conditionalModule.Instantiate()
+    assertEqual "unselected arm does not store" 9 (selected.Invoke(0, [|0|]))
+    assertEqual "discarded result preserves selected store" 40 (selected.Invoke(0, [|1|]))
+    assertEqual "next branch observes prior store" 40 (selected.Invoke(0, [|0|]))
+    let selectedTrap =
+        conditional [0x20uy; 0uy; 0x04uy; 0x40uy; 0x41uy; 0x7fuy; 0x28uy; 2uy; 0uy
+                     0x1auy; 0x0buy; 0x41uy; 42uy]
+    use trapModule = compile "conditional trap" selectedTrap
+    use trapInstance = trapModule.Instantiate()
+    let trapped =
+        try
+            trapInstance.Invoke(0, [|1|]) |> ignore
+            false
+        with WasmCompile.WasmTrap _ -> true
+    assertEqual "discarded load traps in selected arm" true trapped
+    assertEqual "unselected arm does not trap" 42 (trapInstance.Invoke(0, [|0|]))
+    rejected "branch cannot consume outer operand" (conditional [0x41uy; 9uy; 0x20uy; 0uy; 0x04uy; 0x40uy; 0x1auy; 0x41uy; 9uy; 0x0buy])
+    rejected "value conditional without else" (conditional [0x20uy; 0uy; 0x04uy; i32; 0x41uy; 1uy; 0x0buy])
+    printfn "PASS validated conditional effects and traps"
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]

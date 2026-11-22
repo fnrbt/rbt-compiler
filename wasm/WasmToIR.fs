@@ -195,6 +195,13 @@ let private translateCall (ctx: Context) (funcType: Wasm.FuncType)
                                     HL.Return [HL.Const 0L], body))
             wrap, ctx
 
+/// Execute the frame now, even if a later drop discards its result. Its body
+/// may write locals or memory, call another function, or return on a trap.
+let private finishCheckedFrame ctx blockType expr =
+    match blockType with
+    | Wasm.BlockVal Wasm.I32 -> pushEvaluated ctx expr
+    | Wasm.BlockEmpty -> (fun rest -> HL.Seq(expr, rest)), ctx
+    | _ -> invalidOp "Unexpected validated Wasm block type"
 
 /// Translate a single instruction
 /// Returns: continuation function that wraps the rest of the code
@@ -566,6 +573,21 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     | Wasm.Unreachable ->
         // Trap - return 0
         id, { ctx with Stack = [HL.Return [HL.Const 0L]] }
+
+    // Validated frames take no stack parameters and contain no transfers.
+    // Hide the enclosing operands while translating; fall-through yields
+    // precisely the frame's declared result, leaving those operands intact.
+    | Wasm.Block(bt, body) when ctx.CheckedMemory.IsSome ->
+        let frame = { ctx with Stack = [] }
+        finishCheckedFrame ctx bt (translateInstrsToExpr frame body)
+
+    | Wasm.If(bt, thenBody, elseBody) when ctx.CheckedMemory.IsSome ->
+        let cond, outer = pop ctx
+        let frame = { outer with Stack = [] }
+        let test = HL.Op(ICmp(W32, Ne), [cond; HL.Const 0L])
+        let thenExpr = translateInstrsToExpr frame thenBody
+        let elseExpr = translateInstrsToExpr frame elseBody
+        finishCheckedFrame outer bt (HL.IfRawBool(test, thenExpr, elseExpr))
 
     | Wasm.Block(bt, body) ->
         // Block creates a target for Break(0) - use HL.Block

@@ -125,6 +125,15 @@ let private typeIndex (types: FuncType[]) (r: Reader) =
     if index >= uint32 types.Length then reject "Invalid function type index"
     int index
 
+type private ControlFrame = {
+    Floor: int
+    Result: int
+    IsIf: bool
+    Parent: ResizeArray<Instr>
+    ThenBody: ResizeArray<Instr>
+    mutable ElseSeen: bool
+}
+
 let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bool) (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
     let locals = vec r MaxLocals (fun () ->
@@ -136,15 +145,17 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
     let mutable stack = 0
     let mutable instructions = 0
     let calls = ResizeArray<int>()
-    let body = ResizeArray<Instr>()
+    let frames = ResizeArray<ControlFrame>()
+    let mutable body = ResizeArray<Instr>()
     let mutable ended = false
     while not ended do
         instructions <- instructions + 1
         if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
         let op = r.Byte()
         let emit instr = body.Add instr
+        let floor = if frames.Count = 0 then 0 else frames.[frames.Count - 1].Floor
         let pop count =
-            if stack < count then reject "Wasm operand stack underflow"
+            if stack - count < floor then reject "Wasm operand stack underflow"
             stack <- stack - count
         let push () =
             stack <- stack + 1
@@ -162,8 +173,44 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (hasMemory: bo
             { Align = int alignment; Offset = offset }
         match op with
         | 0x0buy ->
-            ended <- true
-            if stack <> signature.Results.Length then reject "Wrong Wasm function result stack"
+            if frames.Count = 0 then
+                ended <- true
+                if stack <> signature.Results.Length then reject "Wrong Wasm function result stack"
+            else
+                let frame = frames.[frames.Count - 1]
+                if stack <> frame.Floor + frame.Result then reject "Wrong Wasm block result stack"
+                if frame.IsIf && frame.Result <> 0 && not frame.ElseSeen then
+                    reject "Value-producing Wasm if requires else"
+                frames.RemoveAt(frames.Count - 1)
+                let nested =
+                    if frame.IsIf then
+                        If((if frame.Result = 0 then BlockEmpty else BlockVal I32),
+                           List.ofSeq frame.ThenBody,
+                           if frame.ElseSeen then List.ofSeq body else [])
+                    else Block((if frame.Result = 0 then BlockEmpty else BlockVal I32), List.ofSeq body)
+                body <- frame.Parent
+                emit nested
+        | 0x05uy ->
+            if frames.Count = 0 then reject "Unexpected Wasm else"
+            let frame = frames.[frames.Count - 1]
+            if not frame.IsIf || frame.ElseSeen then reject "Unexpected Wasm else"
+            if stack <> frame.Floor + frame.Result then reject "Wrong Wasm if arm result stack"
+            frame.ElseSeen <- true
+            stack <- frame.Floor
+            body <- ResizeArray<Instr>()
+        | 0x02uy | 0x04uy ->
+            let blockType = r.Byte()
+            let result =
+                match blockType with
+                | 0x40uy -> 0
+                | 0x7fuy -> 1
+                | _ -> reject "Only empty and i32 Wasm block types are supported"
+            let isIf = op = 0x04uy
+            if isIf then pop 1
+            let nested = ResizeArray<Instr>()
+            frames.Add { Floor = stack; Result = result; IsIf = isIf
+                         Parent = body; ThenBody = nested; ElseSeen = false }
+            body <- nested
         | 0x01uy -> emit Nop
         | 0x1auy -> pop 1; emit Drop
         | 0x20uy -> let n = local () in push (); emit (LocalGet n)
