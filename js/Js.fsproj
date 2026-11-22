@@ -27,6 +27,7 @@
     <Compile Include="Runtime\NameSymbols.fs" />
     <Compile Include="Runtime\RuntimeImageData.fs" />
     <Compile Include="Runtime\NumberFormat.fs" />
+    <Compile Include="Runtime\BigInt.fs" />
     <Compile Include="Runtime\BuiltinRegistry.fs" />
     <Compile Include="Runtime\SpecBuiltins.fs" />
     <Compile Include="Runtime\Builtins.fs" />

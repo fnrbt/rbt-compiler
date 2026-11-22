@@ -123,6 +123,9 @@ let heap_slots_alloc (count: int64) : Val = Val 0
 [<QuoteBuiltin>]
 let heap_bytes_alloc (count: int64) (width: int64) : Val = Val 0
 
+[<QuoteBuiltin>]
+let bi_compare (_a: Val) (_b: Val) : int64 = 0L
+
 /// Throws the runtime's RangeError (the heap allocators' answer to a request no block can
 /// satisfy; the same builtin the checked allocation of LowCodeGen calls).
 [<QuoteBuiltin>]

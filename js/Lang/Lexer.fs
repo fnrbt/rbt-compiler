@@ -8,6 +8,7 @@ open System.Text
 type Token =
     // Literals
     | TNumber of float
+    | TBigInt of string
     | TString of string
     | TIdent of string
     // Keywords
@@ -158,6 +159,18 @@ let private readDecimalDigits state (sb: StringBuilder) =
 
 /// Read a number
 let private readNumber state =
+    let start = state.Pos
+    let finish number =
+        if peek state <> 'n' then TNumber number
+        else
+            let digits = state.Input.Substring(start, state.Pos - start)
+            let prefixed = digits.Length >= 2 && digits.[0] = '0' && "xXoObB".Contains(digits.[1])
+            if (prefixed && digits.Length = 2)
+               || (not prefixed && ((digits.Length > 1 && digits.[0] = '0') || not (Seq.forall isDigit digits))) then
+                failwithf "Invalid BigInt literal: %sn" digits
+            advance state |> ignore
+            if isIdentPart (peek state) then failwith "Invalid character after BigInt literal"
+            TBigInt digits
     // Check for hex literal (0x or 0X)
     if peek state = '0' then
         let sb = StringBuilder()
@@ -171,19 +184,19 @@ let private readNumber state =
                         elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
                         else int c - int 'A' + 10
                 hexVal <- hexVal * 16.0 + float d
-            TNumber hexVal
+            finish hexVal
         elif not (atEnd state) && (peek state = 'o' || peek state = 'O') then
             advance state |> ignore  // skip 'o'
             let mutable octVal = 0.0
             while not (atEnd state) && (peek state >= '0' && peek state <= '7') do
                 octVal <- octVal * 8.0 + float (int (advance state) - int '0')
-            TNumber octVal
+            finish octVal
         elif not (atEnd state) && (peek state = 'b' || peek state = 'B') then
             advance state |> ignore  // skip 'b'
             let mutable binVal = 0.0
             while not (atEnd state) && (peek state = '0' || peek state = '1') do
                 binVal <- binVal * 2.0 + float (int (advance state) - int '0')
-            TNumber binVal
+            finish binVal
         else
             readDecimalDigits state sb
             if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
@@ -193,7 +206,7 @@ let private readNumber state =
                 while not (atEnd state) && isDigit (peek state) do
                     sb.Append(advance state) |> ignore
             match Double.TryParse(sb.ToString()) with
-            | true, n -> TNumber n
+            | true, n -> finish n
             | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
     else
         let sb = StringBuilder()
@@ -205,7 +218,7 @@ let private readNumber state =
             while not (atEnd state) && isDigit (peek state) do
                 sb.Append(advance state) |> ignore
         match Double.TryParse(sb.ToString()) with
-        | true, n -> TNumber n
+        | true, n -> finish n
         | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
 
 /// Parse a hex digit character to its value (0-15), or -1 if not hex
@@ -651,7 +664,7 @@ let readRegexBody (state: LexerState) : Token =
 /// After expression-producing tokens, '/' is division. Otherwise, regex.
 let private isDivisionContext (prevToken: Token) =
     match prevToken with
-    | TIdent _ | TNumber _ | TString _ | TTrue | TFalse | TNull | TUndefined | TThis
+    | TIdent _ | TNumber _ | TBigInt _ | TString _ | TTrue | TFalse | TNull | TUndefined | TThis
     | TRParen | TRBracket | TPlusPlus | TMinusMinus
     | TRegex _ | TTemplateNoSub _ | TTemplateTail _ -> true
     | _ -> false

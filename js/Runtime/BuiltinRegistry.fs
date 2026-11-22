@@ -656,6 +656,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store32i (a + blockLengthOff) (int32 count) |> ignore
                 int32 (heapRef a)
         @>
+        registerBuiltinGroup Js.Runtime.BigInt.operations.Raw
 
         // Bridge-private fetch response factory slot. The function value is
         // installed by QuoteLang bootstrap and read by the temporary fetch
@@ -855,6 +856,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let objTagB = int64 (JsString.tag hdrB)
                         if objTagA <> objTagB then
                             4
+                        elif load32int absA = Js.Runtime.BigInt.Header && load32int absB = Js.Runtime.BigInt.Header then
+                            if bi_compare a b = 0L then 5 else 4
                         elif objTagA = 1L then
                             let lenA = int64 (JsString.length hdrA)
                             let lenB = int64 (JsString.length hdrB)
@@ -889,6 +892,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let js_same_value (a: Val) (b: Val) =
                 if a = b then
                     5
+                elif int32 a <> 0 && int32 b <> 0 && ((int32 a ||| int32 b) &&& 7) = 0
+                     && load32int (toAbsolute a) = Js.Runtime.BigInt.Header && load32int (toAbsolute b) = Js.Runtime.BigInt.Header then
+                    if bi_compare a b = 0L then 5 else 4
                 else
                     if isNumericValue a = 1L && isNumericValue b = 1L then
                         let bitsA = numericBits a
@@ -4360,6 +4366,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& 0x000FFFFFFFFFFFFFL
                     if (exp = 0L && man = 0L) || (exp = 0x7FFL && man <> 0L) then 5 else 4
+                elif load32int absVal = Js.Runtime.BigInt.Header then
+                    if load32int (absVal + 8L) = 0 then 5 else 4
                 else 4  // other heap objects are truthy
             else 4  // truthy (true, non-zero Smi, symbol)
         @>
@@ -4383,6 +4391,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif heapTag = 1L then Str.literal "string"    // String
                 elif heapTag = 3L then Str.literal "function"  // Function
                 elif heapTag = 5L then Str.literal "symbol"    // Symbol
+                elif load32int absV = Js.Runtime.BigInt.Header then Str.literal "bigint"
                 else Str.literal "object"                      // Object, Array, etc.
             else Str.literal "undefined"
         @>

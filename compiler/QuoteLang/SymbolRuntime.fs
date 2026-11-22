@@ -116,6 +116,8 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                 if thisArg = JsHeap.int 1L then JsHeap.stringLiteral "Cannot set properties of undefined or null"
                 elif thisArg = JsHeap.int 2L then JsHeap.stringLiteral "Function.prototype.toString requires that 'this' be a Function"
                 elif thisArg = JsHeap.int 3L then JsHeap.stringLiteral "Proxy ownKeys trap must return unique string or symbol keys"
+                elif thisArg = JsHeap.int 4L then JsHeap.stringLiteral "Cannot convert a BigInt to Number"
+                elif thisArg = JsHeap.int 5L then JsHeap.stringLiteral "Cannot convert object to primitive value"
                 else JsHeap.stringLiteral "Cannot convert a Symbol value to a string"
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
             JsHeap.throwValue error

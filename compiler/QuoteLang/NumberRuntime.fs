@@ -58,8 +58,10 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
             if JsArgs.count args = 0L then
                 JsHeap.int 0L
             else
-                let value = JsArgs.at args 0L
-                JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
+                let value = JsHeap.coerce_toPrimitive (JsArgs.at args 0L) 1L
+                if JsHeap.kind value = JsHeap.ValueKind.bigint then
+                    JsHeap.numberFromFloat64Bits (JsHeap.bi_float_bits value)
+                else JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
 
         and numberIsNaN (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             if JsHeap.kind value = JsHeap.ValueKind.number then
@@ -159,24 +161,59 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
 
-        and bigIntConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
-            let args = JsArgs.current()
-            if JsArgs.count args = 0L then
-                JsHeap.int 0L
-            else
-                JsHeap.numberFromFloat64Bits (JsHeap.float64Bits (JsArgs.at args 0L))
+        and bigIntError (prototypeSlot: int64) (message: JsHeap.Value) =
+            let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            let error = JsHeap.newObjectWithPrototype (JsHeap.arrayGet intrinsics prototypeSlot)
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            JsHeap.throwValue error
 
-        and bigIntAsIntN (_thisArg: JsHeap.Value) (_bits: JsHeap.Value) (value: JsHeap.Value) =
-            JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
+        and toBigInt (value: JsHeap.Value) (allowNumber: bool) =
+            let p = JsHeap.coerce_toPrimitive value 1L
+            let kind = JsHeap.kind p
+            if kind = JsHeap.ValueKind.bigint then p
+            elif kind = JsHeap.ValueKind.true_ then JsHeap.bi_from_i64 1L
+            elif kind = JsHeap.ValueKind.false_ then JsHeap.bi_from_i64 0L
+            elif kind = JsHeap.ValueKind.string then
+                let parsed = JsHeap.js_bigint_from_string p
+                if isUndefined parsed then
+                    bigIntError JsHeap.IteratorIntrinsic.errorSyntaxPrototype (JsHeap.stringLiteral "Invalid BigInt string")
+                else parsed
+            elif allowNumber && kind = JsHeap.ValueKind.number then
+                let integer = JsHeap.bi_from_float (JsHeap.float64Bits p)
+                if isUndefined integer then
+                    JsHeap.throwValue (rangeError (JsHeap.stringLiteral "BigInt requires an integral Number"))
+                else integer
+            else bigIntError JsHeap.IteratorIntrinsic.errorTypePrototype (JsHeap.stringLiteral "Cannot convert value to BigInt")
 
-        and bigIntAsUintN (_thisArg: JsHeap.Value) (_bits: JsHeap.Value) (value: JsHeap.Value) =
-            JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
+        and bigIntConstructor (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            toBigInt value true
 
-        and bigIntToString (thisArg: JsHeap.Value) =
-            JsHeap.toString thisArg
+        and bigIntWidth (bits: JsHeap.Value) =
+            let f = JsHeap.float64Bits bits
+            if isNaNBits f then 0L
+            elif not (isFiniteBits f) || Float.cmp f (Float.fromInt 9007199254740992L) >= 0L || Float.cmp f (Float.fromInt -1L) <= 0L then
+                JsHeap.throwValue (rangeError (JsHeap.stringLiteral "Invalid BigInt bit count")) |> ignore
+                0L
+            else Float.toInt f
+
+        and bigIntAsIntN (_thisArg: JsHeap.Value) (bits: JsHeap.Value) (value: JsHeap.Value) =
+            let n = bigIntWidth bits
+            JsHeap.bi_truncate (toBigInt value false) n true
+
+        and bigIntAsUintN (_thisArg: JsHeap.Value) (bits: JsHeap.Value) (value: JsHeap.Value) =
+            let n = bigIntWidth bits
+            JsHeap.bi_truncate (toBigInt value false) n false
 
         and bigIntValueOf (thisArg: JsHeap.Value) =
-            JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
+            if JsHeap.kind thisArg = JsHeap.ValueKind.bigint then thisArg
+            else bigIntError JsHeap.IteratorIntrinsic.errorTypePrototype (JsHeap.stringLiteral "Expected a BigInt receiver")
+
+        and bigIntToString (thisArg: JsHeap.Value) (radix: JsHeap.Value) =
+            let v = bigIntValueOf thisArg
+            let r = if isUndefined radix then 10L else integerArgument radix
+            if r < 2L || r > 36L then
+                JsHeap.throwValue (rangeError (JsHeap.stringLiteral "BigInt radix must be between 2 and 36"))
+            else JsHeap.bi_string v r
 
         /// WhiteSpace and LineTerminator code units (StrWhiteSpaceChar).
         and isWhitespace (code: int64) =
@@ -421,6 +458,7 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.newObject()
             else
                 JsHeap.newObjectWithPrototype objectProto
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.bigIntPrototype bigIntProto |> ignore
         let bigIntCtor = JsHeap.functionValue bigIntConstructor (JsHeap.nameLiteral "BigInt")
         JsObjectDef.ofValue<BigIntConstructorBrand> bigIntCtor
         |> JsObjectDef.defineProperty

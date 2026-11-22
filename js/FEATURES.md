@@ -6,6 +6,7 @@
 
 ### Literals & Types
 - [x] Number literals (integer, decimal, negative, NaN, Infinity)
+- [x] BigInt primitives (decimal/hex/octal/binary literals and strings). Integer limbs live in untraced heap storage. The Wasm i64 boundary takes `ToBigInt` modulo $2^{64}$ and returns a signed primitive, without a floating-point intermediate.
 - [x] String literals (single/double quotes)
 - [x] Template literals (`hello ${name}` with toString for all types)
 - [x] Boolean literals (true, false)

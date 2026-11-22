@@ -22,6 +22,7 @@ module ValueKind =
     let object = 7L
     let function_ = 8L
     let other = 9L
+    let bigint = 10L
 
 /// A `Name` is an opaque property-name handle. Runtime code must pass names
 /// through these handles so the lowering path can use the shape name-symbol
@@ -35,6 +36,23 @@ let numberFromFloat64Bits (_bits: int64) : Value = failwith "QuoteLang marker"
 let intValue (_value: Value) : int64 = failwith "QuoteLang marker"
 /// Coerces to Number and returns explicit IEEE754 float64 bits.
 let float64Bits (_value: Value) : int64 = failwith "QuoteLang marker"
+
+/// Primitive integer operations. Only BigInt(number), not ToBigInt, permits an
+/// integral Number; the runtime performs that step before calling bi_from_float.
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let coerce_toPrimitive (_value: Value) (_hint: int64) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let bi_from_float (_bits: int64) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let bi_from_i64 (_bits: int64) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let js_bigint_from_string (_text: Value) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let bi_string (_value: Value) (_radix: int64) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let bi_float_bits (_value: Value) : int64 = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let bi_truncate (_value: Value) (_width: int64) (_signed: bool) : Value = failwith "QuoteLang marker"
 
 let nameLiteral (_name: string) : Name = failwith "QuoteLang marker"
 let stringLiteral (_value: string) : Value = failwith "QuoteLang marker"
@@ -162,7 +180,7 @@ module RuntimeContextSlot =
     let symbolCoercionThrower = 61L
     /// Symbol.prototype.toString as installed: String(symbol) calls it.
     let symbolDescriptiveString = 62L
-    // 63: unused.
+    let bigIntPrototype = 63L
 
 /// Indices into the realm-intrinsics array (RuntimeContextSlot.iteratorIntrinsics).
 module IteratorIntrinsic =

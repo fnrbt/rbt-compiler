@@ -8,6 +8,10 @@ module Js.JavaScriptBackend.Pack
 
 open Js.IR
 
+let private bigIntBuiltin args result =
+    { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+        RootArgs = BuiltinMetadata.RootArgsAt args; Result = result }
+
 let pack : Backend.LanguagePack =
     { Backend.generic with
         Name = "javascript"
@@ -41,6 +45,16 @@ let pack : Backend.LanguagePack =
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
                   Result = BuiltinMetadata.ResultIsRoot }
+              "coerce_toPrimitive", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "bi_from_i64", bigIntBuiltin [] BuiltinMetadata.ResultIsRoot
+              "bi_from_float", bigIntBuiltin [] BuiltinMetadata.ResultIsRoot
+              "js_bigint_from_string", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "bi_string", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "bi_truncate", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "bi_float_bits", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot
+              "bi_compare", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
+              "js_bigint_lane", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
+              "js_bigint_i64_from_lanes", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
               // The RangeError throwers next to js_throw_range_error (TypedPtr.PrebuiltRangeError).
               "js_throw_dataview_range_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_buffer_type_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics

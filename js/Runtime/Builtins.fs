@@ -1446,6 +1446,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 elif tag = 0L then
                     bumpCounter icSlowNonOrdinaryCounterAddr
                     protoOff <- numberProtoOffset  // HeapNumber
+                elif headerWord = int64 Js.Runtime.BigInt.Header then
+                    protoOff <- Js.Runtime.BigInt.prototypeOffset
                 elif tag = 6L then
                     bumpCounter icSlowNonOrdinaryCounterAddr
                     let propNameStr = load32i(icDataAddr + icNameStrOffset)
@@ -2830,6 +2832,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     || tag = 6L
                     || tag = fsharpAggregateTag
                     || header = slotsBlockHeader
+                    || header = int64 Js.Runtime.BigInt.Header
                     || (tag = bytesBlockTag && slotCount = 0L
                         && (magic = 1L || magic = 2L || magic = 4L || magic = 8L))
                     || tag = dynMapTag
@@ -5709,6 +5712,8 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
                         lookupProtoByOffset stringProtoOffset liveObj
                 elif heapTag = 0L then
                     lookupProtoByOffset numberProtoOffset liveObj
+                elif load32int absPtr = Js.Runtime.BigInt.Header then
+                    lookupProtoByOffset Js.Runtime.BigInt.prototypeOffset liveObj
                 elif heapTag = 4L then
                     // Large layout (length bits = 0xFFFF): +4 is the 32-bit length, not a companion.
                     let arrIsLarge = (((int64 (load32i absPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
@@ -8615,6 +8620,9 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                 elif heapTag = 0L then
                     let numProtoOff = Val (int32 (load64i(ctxAddr + numberProtoOffset3)))
                     objGetProtoByName numProtoOff obj liveNameStr
+                elif load32int absPtr = Js.Runtime.BigInt.Header then
+                    let proto = load32i (ctxAddr + Js.Runtime.BigInt.prototypeOffset)
+                    objGetProtoByName proto obj liveNameStr
                 elif heapTag = 4L then
                     objGetArrayByName liveObj liveNameStr
                 elif heapTag = 6L then
@@ -10599,6 +10607,7 @@ let createJsTypeofBuiltin () : Builtin =
                 elif heapTag = 1L then Str.literal "string"
                 elif heapTag = 3L then Str.literal "function"
                 elif heapTag = 5L then Str.literal "symbol"
+                elif load32int abs = Js.Runtime.BigInt.Header then Str.literal "bigint"
                 else Str.literal "object"
             else
                 Str.literal "undefined"
@@ -11040,8 +11049,6 @@ let createToPrimitiveNumberBuiltin (ctxAddr: int64) : Builtin =
 /// the coercion rules live here and nowhere else.
 ///
 /// hint kinds: 0 = default, 1 = number, 2 = string.
-/// Not done: a TypeError when no method yields a primitive (the object is passed on and
-/// the primitive builtin gives its old answer).
 let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Builtin list =
     let toNumberOrig = origAddr "to_number"
     let toStringOrig = origAddr "to_string"
@@ -11061,6 +11068,12 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let mulSlowOrig = origAddr "js_mul_slow"
     let divSlowOrig = origAddr "js_div_slow"
     let modSlowOrig = origAddr "js_mod_slow"
+    let bigBinary = origAddr "bi_binary"
+    let bigString = origAddr "bi_string"
+    let bigCompare = origAddr "bi_compare_primitive"
+    let bigNegate = origAddr "bi_negate"
+    let bigNot = origAddr "bi_not"
+    let namedGet = origAddr "baseline_named_get"
     let fnMetaCellAddr = Js.QuoteLang.JsHeap.fnMetaCellAddress
     let symbolCoercionThrowerOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
@@ -11099,6 +11112,31 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                     callIndirect3 fnApplyAddr (coerce_liveBits thrower) (int64 jsUndefined) (int64 jsUndefined) |> ignore
             value
 
+        let coerce_isBigInt (v: Val) =
+            int32 v <> 0 && (int32 v &&& 7) = 0 && load32int (toAbsolute v) = Js.Runtime.BigInt.Header
+
+        let coerce_typeError (reason: int32) =
+            let thrower = load64i (contextBase() + symbolCoercionThrowerOffset)
+            callIndirect3 fnApplyAddr thrower (int64 (mkSmi reason)) (int64 jsUndefined)
+
+        let coerce_binary (a: Val) (b: Val) (op: int64) (original: int64) =
+            let bigA = coerce_isBigInt a
+            let bigB = coerce_isBigInt b
+            if bigA && bigB && op >= 0L then callIndirect3 bigBinary (int64 a) (int64 b) op
+            elif bigA || bigB then coerce_typeError 4
+            else callIndirect2 original (int64 a) (int64 b)
+
+        let coerce_bigCmp (a: Val) (b: Val) =
+            if coerce_isBigInt a then callIndirect2 bigCompare (int64 a) (int64 b)
+            else
+                let c = callIndirect2 bigCompare (int64 b) (int64 a)
+                if c = 2L then c else -c
+
+        let coerce_equal (a: Val) (b: Val) =
+            if coerce_isBigInt a || coerce_isBigInt b then
+                if int32 a <> 2 && int32 b <> 2 && coerce_bigCmp a b = 0L then 5L else 4L
+            else callIndirect2 looseEqOrig (int64 a) (int64 b)
+
         /// Object, function, array or regexp: a value ToPrimitive has to convert.
         let coerce_isObject (value: int64) =
             let ht = coerce_heapTag value
@@ -11107,7 +11145,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
         /// OrdinaryToPrimitive step: call `value[methodName]()` when it is callable;
         /// otherwise answer `value` itself (an object: "this method gave no primitive").
         let coerce_callMethod (value: Val) (methodName: Val) : Val =
-            let fn = obj_get_by_name value methodName
+            let fn = Val (int32 (callIndirect2 namedGet (int64 value) (int64 methodName)))
             if coerce_heapTag (int64 fn) = 3L then
                 Val (int32 (callIndirect3 fnApplyAddr (coerce_liveBits (int64 fn)) (int64 value) (int64 jsUndefined)))
             else
@@ -11117,7 +11155,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if not (coerce_isObject (int64 value)) then
                 value
             else
-                let exotic = obj_get_by_name value (Str.literal "@@2")
+                let exotic = Val (int32 (callIndirect2 namedGet (int64 value) (int64 (Str.literal "@@2"))))
                 if coerce_heapTag (int64 exotic) = 3L then
                     // value[Symbol.toPrimitive](hint). The argument array is held as the raw
                     // address Arr.create returned (see ownkeys_concatKeys on GC).
@@ -11127,13 +11165,15 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                     elif hintKind = 2L then Arr.set args 0L (Str.literal "string")
                     else Arr.set args 0L (Str.literal "default")
                     let result = Val (int32 (callIndirect3 fnApplyAddr (coerce_liveBits (int64 exotic)) (int64 value) (heapRef args)))
-                    if coerce_isObject (int64 result) then value else result
-                elif hintKind = 2L then
-                    let first = coerce_callMethod value (Str.literal "toString")
-                    if coerce_isObject (int64 first) then coerce_callMethod value (Str.literal "valueOf") else first
+                    if coerce_isObject (int64 result) then Val (int32 (coerce_typeError 5)) else result
+                elif int32 exotic <> 2 && int32 exotic <> 3 then Val (int32 (coerce_typeError 5))
                 else
-                    let first = coerce_callMethod value (Str.literal "valueOf")
-                    if coerce_isObject (int64 first) then coerce_callMethod value (Str.literal "toString") else first
+                    let stringHint = hintKind = 2L
+                    let first = coerce_callMethod value (if stringHint then Str.literal "toString" else Str.literal "valueOf")
+                    if not (coerce_isObject (int64 first)) then first
+                    else
+                        let second = coerce_callMethod value (if stringHint then Str.literal "valueOf" else Str.literal "toString")
+                        if coerce_isObject (int64 second) then Val (int32 (coerce_typeError 5)) else second
 
         /// ToNumeric for the integer operators: ToPrimitive(number), and a string result
         /// is converted to a number here (the bitwise builtins only truncate numbers).
@@ -11144,15 +11184,18 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
         // ---- conversions ----
         let to_number (value: Val) =
             if ((int64 value) &&& 7L) <> 0L && ((int64 value) &&& 7L) <> 6L then callIndirect1 toNumberOrig (int64 value)
-            else callIndirect1 toNumberOrig (int64 (coerce_notSymbol (coerce_toPrimitive value 1L)))
+            else
+                let p = coerce_notSymbol (coerce_toPrimitive value 1L)
+                if coerce_isBigInt p then coerce_typeError 4 else callIndirect1 toNumberOrig (int64 p)
 
         let to_number_runtime (value: Val) =
-            if ((int64 value) &&& 7L) <> 0L && ((int64 value) &&& 7L) <> 6L then callIndirect1 toNumberOrig (int64 value)
-            else callIndirect1 toNumberOrig (int64 (coerce_notSymbol (coerce_toPrimitive value 1L)))
+            to_number value
 
         let to_string (value: Val) =
             if ((int64 value) &&& 7L) <> 0L && ((int64 value) &&& 7L) <> 6L then callIndirect1 toStringOrig (int64 value)
-            else callIndirect1 toStringOrig (int64 (coerce_notSymbol (coerce_toPrimitive value 2L)))
+            else
+                let p = coerce_notSymbol (coerce_toPrimitive value 2L)
+                if coerce_isBigInt p then callIndirect2 bigString (int64 p) 10L else callIndirect1 toStringOrig (int64 p)
 
         /// Function.prototype.toString. It is what ToPrimitive(string) calls on a function,
         /// so it must not itself convert through ToPrimitive: bound to the coercing
@@ -11181,7 +11224,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 // as a number.
                 let stringA = coerce_heapTag (int64 pa) = 1L
                 let stringB = coerce_heapTag (int64 pb) = 1L
-                if stringA && not stringB then
+                if coerce_isBigInt pa || coerce_isBigInt pb then
+                    if coerce_bigCmp (coerce_notSymbol pa) (coerce_notSymbol pb) < 0L then 5L else 4L
+                elif stringA && not stringB then
                     let na = Val (int32 (callIndirect1 toNumberOrig (int64 pa)))
                     callIndirect2 lessThanOrig (int64 na) (int64 pb)
                 elif stringB && not stringA then
@@ -11199,7 +11244,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 // as a number.
                 let stringA = coerce_heapTag (int64 pa) = 1L
                 let stringB = coerce_heapTag (int64 pb) = 1L
-                if stringA && not stringB then
+                if coerce_isBigInt pa || coerce_isBigInt pb then
+                    if coerce_bigCmp (coerce_notSymbol pa) (coerce_notSymbol pb) <= 0L then 5L else 4L
+                elif stringA && not stringB then
                     let na = Val (int32 (callIndirect1 toNumberOrig (int64 pa)))
                     callIndirect2 lessOrEqualOrig (int64 na) (int64 pb)
                 elif stringB && not stringA then
@@ -11217,12 +11264,12 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 let objB = coerce_isObject (int64 b)
                 if objA && not objB && (int64 b) <> int64 jsNull && (int64 b) <> int64 jsUndefined then
                     let pa = coerce_toPrimitive a 0L
-                    callIndirect2 looseEqOrig (int64 pa) (int64 b)
+                    coerce_equal pa b
                 elif objB && not objA && (int64 a) <> int64 jsNull && (int64 a) <> int64 jsUndefined then
                     let pb = coerce_toPrimitive b 0L
-                    callIndirect2 looseEqOrig (int64 a) (int64 pb)
+                    coerce_equal a pb
                 else
-                    callIndirect2 looseEqOrig (int64 a) (int64 b)
+                    coerce_equal a b
 
         // ---- arithmetic ----
         /// `+` for anything but two small integers: string + string is concatenated here,
@@ -11242,32 +11289,38 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             else
                 let pa = coerce_notSymbol (coerce_toPrimitive a 0L)
                 let pb = coerce_notSymbol (coerce_toPrimitive b 0L)
-                callIndirect2 addSlowOrig (int64 pa) (int64 pb)
+                if coerce_isBigInt pa && coerce_heapTag (int64 pb) = 1L then
+                    let s = Val (int32 (callIndirect2 bigString (int64 pa) 10L))
+                    callIndirect2 addSlowOrig (int64 s) (int64 pb)
+                elif coerce_isBigInt pb && coerce_heapTag (int64 pa) = 1L then
+                    let s = Val (int32 (callIndirect2 bigString (int64 pb) 10L))
+                    callIndirect2 addSlowOrig (int64 pa) (int64 s)
+                else coerce_binary pa pb 5L addSlowOrig
 
         let js_sub_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            callIndirect2 subSlowOrig (int64 pa) (int64 pb)
+            coerce_binary pa pb 6L subSlowOrig
 
         let js_mul_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            callIndirect2 mulSlowOrig (int64 pa) (int64 pb)
+            coerce_binary pa pb 7L mulSlowOrig
 
         let js_div_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            callIndirect2 divSlowOrig (int64 pa) (int64 pb)
+            coerce_binary pa pb 8L divSlowOrig
 
         let js_mod_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            callIndirect2 modSlowOrig (int64 pa) (int64 pb)
+            coerce_binary pa pb 9L modSlowOrig
 
         let math_pow (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            callIndirect2 powOrig (int64 pa) (int64 pb)
+            coerce_binary pa pb 10L powOrig
 
         // ---- bitwise ----
         let js_bitand (a: Val) (b: Val) =
@@ -11275,52 +11328,56 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                callIndirect2 bitAndOrig (int64 pa) (int64 pb)
+                coerce_binary pa pb 0L bitAndOrig
 
         let js_bitor (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 bitOrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                callIndirect2 bitOrOrig (int64 pa) (int64 pb)
+                coerce_binary pa pb 1L bitOrOrig
 
         let js_bitxor (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 bitXorOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                callIndirect2 bitXorOrig (int64 pa) (int64 pb)
+                coerce_binary pa pb 2L bitXorOrig
 
         let js_shl (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 shlOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                callIndirect2 shlOrig (int64 pa) (int64 pb)
+                coerce_binary pa pb 3L shlOrig
 
         let js_shr (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 shrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                callIndirect2 shrOrig (int64 pa) (int64 pb)
+                coerce_binary pa pb 4L shrOrig
 
         let js_ushr (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 ushrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                callIndirect2 ushrOrig (int64 pa) (int64 pb)
+                coerce_binary pa pb -1L ushrOrig
 
         let js_bitnot (a: Val) =
             if ((int64 a) &&& 7L) = 1L then callIndirect1 bitNotOrig (int64 a)
-            else callIndirect1 bitNotOrig (int64 (coerce_toNumeric a))
+            else
+                let p = coerce_toNumeric a
+                if coerce_isBigInt p then callIndirect1 bigNot (int64 p) else callIndirect1 bitNotOrig (int64 p)
 
         /// Unary `-`: ToNumeric, then x * -1 (the primitive multiply gives -0 for 0 and
         /// for +0.0, which `0 - x` did not). The baseline word negates a Smi other than
         /// 0 and the smallest one inline and calls this for the rest.
         let js_neg_runtime (a: Val) =
-            callIndirect2 mulSlowOrig (int64 (coerce_toNumeric a)) (int64 (mkSmi -1))
+            let p = coerce_toNumeric a
+            if coerce_isBigInt p then callIndirect1 bigNegate (int64 p)
+            else callIndirect2 mulSlowOrig (int64 p) (int64 (mkSmi -1))
 
         // ---- property keys ----
         /// A key that ToPropertyKey has to convert: an object, function, array or regexp
@@ -17971,6 +18028,7 @@ let createJsValueKindBuiltin () : Builtin =
                 elif heapTag = 4L then 6L
                 elif heapTag = 2L then 7L
                 elif heapTag = 3L then 8L
+                elif load32int abs = Js.Runtime.BigInt.Header then Js.QuoteLang.JsHeap.ValueKind.bigint
                 else 9L
             else
                 9L

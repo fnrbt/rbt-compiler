@@ -273,7 +273,7 @@ let private builtinAddrCache = System.Collections.Generic.Dictionary<string, int
 let private binaryWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool, int64>()
 let private unaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private nullaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-let private ternaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+let private multiArgWordAddrCache = System.Collections.Generic.Dictionary<struct (string * int), int64>()
 let private binaryCachedWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool * int, int64>()
 let private unaryCachedWordAddrCache = System.Collections.Generic.Dictionary<string * int, int64>()
 let private typeofCompareWordAddrCache = System.Collections.Generic.Dictionary<int * bool * int, int64>()
@@ -2262,7 +2262,7 @@ let resetProcessLocalCachesForTesting () =
     binaryWordAddrCache.Clear()
     unaryWordAddrCache.Clear()
     nullaryWordAddrCache.Clear()
-    ternaryWordAddrCache.Clear()
+    multiArgWordAddrCache.Clear()
     binaryCachedWordAddrCache.Clear()
     unaryCachedWordAddrCache.Clear()
     typeofCompareWordAddrCache.Clear()
@@ -6732,22 +6732,21 @@ let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (i
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileBinaryBuiltinWord" buf
 
-/// A three-argument builtin called by address: (a b c -- result). Always under a
-/// root frame: the builtins reached this way (`fn_apply`, `js_construct_apply` - the
-/// calls behind spread arguments) run page code.
-let private compileTernaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
+/// Three- and four-argument stack builtin calls always publish a root frame.
+let private compileMultiArgBuiltinWord (jit: JitCompiler) (builtinName: string) arity =
     let buf = CodeBuffer()
-    buf.Emit(X64.subImm32 Reg.R13 24)
+    buf.Emit(X64.subImm32 Reg.R13 (8 * arity))
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
+    if arity = 4 then buf.Emit(movRegMemDisp8 Reg.RCX Reg.R13 24y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 24 3 builtinName
+    emitRootedRawBuiltinCall buf (8 * arity) arity builtinName
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    writePerfMappedBuffer jit "b4_compileTernaryBuiltinWord" buf
+    writePerfMappedBuffer jit "b4_compileMultiArgBuiltinWord" buf
 
 /// The stack-cache form of compileUnaryBuiltinWordWith. A fast path must leave RDX
 /// (the cached second slot) and RDI alone.
@@ -7202,6 +7201,9 @@ let private emitStrictEqFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit
     buf.Emit(X64.cmpImm32 Reg.RDX 0)
     buf.Emit(X64.jeRel32 0)
     recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.cmpImm32 Reg.RDX (int32 Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag))
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
     buf.Emit(X64.cmpImm32 Reg.RDX 1)
     buf.Emit(X64.jeRel32 0)
     let jeBothStringsPatch = buf.Position - 4
@@ -7603,12 +7605,13 @@ let private getUnaryBuiltinWord jit builtinName =
         unaryWordAddrCache.[builtinName] <- addr
         addr
 
-let private getTernaryBuiltinWord jit builtinName =
-    match ternaryWordAddrCache.TryGetValue builtinName with
+let private getMultiArgBuiltinWord jit builtinName arity =
+    let key = struct (builtinName, arity)
+    match multiArgWordAddrCache.TryGetValue key with
     | true, addr -> addr
     | _ ->
-        let addr = compileTernaryBuiltinWord jit builtinName
-        ternaryWordAddrCache.[builtinName] <- addr
+        let addr = compileMultiArgBuiltinWord jit builtinName arity
+        multiArgWordAddrCache.[key] <- addr
         addr
 
 let private getNullaryBuiltinWord jit builtinName =
@@ -9832,14 +9835,13 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             emitExpr jit emitter left
             emitExpr jit emitter right
             emitBinaryBuiltinInline emitter name false false
-        | [first; second; third] ->
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter first)
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter second)
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter third)
+        | [_; _; _] | [_; _; _; _] ->
+            for arg in args do
+                withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
             emitFlushStackCache emitter
-            emitThreadedCall emitter (getTernaryBuiltinWord jit name)
+            emitThreadedCall emitter (getMultiArgBuiltinWord jit name args.Length)
         | _ ->
-            failwithf "BaselineV4: builtin access supports up to 3 arguments for '%s' (%d provided)" name args.Length
+            failwithf "BaselineV4: builtin access supports up to 4 arguments for '%s' (%d provided)" name args.Length
     | EUnary(Js.Lang.Ast.Delete, EVar name) ->
         match bindingRef emitter name with
         | Global ->

@@ -273,6 +273,8 @@ let register () =
                         int32 Tag.False  // Different heap types
                     elif absA = absB && objTagA <> HeapTagI64.Number then
                         int32 Tag.True
+                    elif load32int absA = Js.Runtime.BigInt.Header && load32int absB = Js.Runtime.BigInt.Header then
+                        if bi_compare a b = 0L then int32 Tag.True else int32 Tag.False
                     elif objTagA = HeapTagI64.String then
                         let lenA = Str.length absA
                         let lenB = Str.length absB

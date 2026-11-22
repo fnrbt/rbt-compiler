@@ -381,6 +381,7 @@ let rec private parsePrimary state =
     | None ->
         match peek state with
         | TNumber n -> advance state |> ignore; ENumber n
+        | TBigInt digits -> advance state |> ignore; EBuiltinCall("js_bigint_from_string", [EString digits])
         | TString s -> advance state |> ignore; EString s
         | TTrue -> advance state |> ignore; EBool true
         | TFalse -> advance state |> ignore; EBool false
