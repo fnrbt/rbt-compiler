@@ -7,13 +7,16 @@ open System.Text
 open WasmEngine.Ast
 
 [<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: struct (int * bool)[], charges: int[], usesMemoryGrow: bool) =
+type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: struct (int * bool)[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int) =
     member internal _.Ast = ast
     member internal _.InitialTable = table
     // Indexed by function; arity -1 means this function has no host entry.
     member internal _.CallableSignatures = callableSignatures
     member internal _.FunctionCharges = charges
     member internal _.UsesMemoryGrow = usesMemoryGrow
+    /// Bytes other than active data payloads. Initializer expressions and
+    /// segment headers still count against the compiler input budget.
+    member _.CompilationInputBytes = compilationInputBytes
 
 let internal moduleAst (m: ValidatedModule) = m.Ast
 /// Immutable after validation: null slots are -1; an out-of-bounds initializer
@@ -46,7 +49,7 @@ exception private InvalidWasm of string
 let private reject message = raise (InvalidWasm message)
 
 [<Literal>]
-let MaxCompilationBytes = 65536
+let private MaxCompilationInputBytes = 65536
 [<Literal>]
 let private MaxFunctions = 64
 [<Literal>]
@@ -80,20 +83,18 @@ let private MaxTableEntries = 1024
 [<Literal>]
 let private MaxElementSegments = 512
 
-/// Binary validation has a separate budget from native code generation. It
-/// never allocates linear memory or publishes a module to the compiler.
+/// Limit the complete source snapshot independently of native compilation.
 [<Literal>]
-let MaxValidationBytes = 2097152
+let MaxModuleBytes = 2097152
 
 type private DecodeMode =
     | Native
     | CheckOnly
-    member m.Bytes = if m = Native then MaxCompilationBytes else MaxValidationBytes
     member m.Functions = if m = Native then MaxFunctions else 4096
     member m.Locals = if m = Native then MaxLocals else 1024
     member m.OperandSlots = if m = Native then MaxStack else 4096
     member m.BodyWork = if m = Native then MaxBodyInstructions else 262144
-    member m.TotalWork = if m = Native then MaxInstructions else 2 * MaxValidationBytes
+    member m.TotalWork = if m = Native then MaxInstructions else 2 * MaxModuleBytes
 
 /// A wasm32 maximum is a declaration, not a reservation or a promise that grow succeeds.
 let internal memoryMaxPages (m: ValidatedModule) =
@@ -584,7 +585,7 @@ let private boundarySignature (signature: FuncType) =
 
 let private decode (mode: DecodeMode) (data: byte[]) =
     if isNull data then reject "Null Wasm input"
-    if data.Length > mode.Bytes then reject "Wasm module exceeds byte limit"
+    if data.Length > MaxModuleBytes then reject "Wasm module exceeds byte limit"
     let r = Reader(data, 0, data.Length)
     for b in [| 0uy; 97uy; 115uy; 109uy; 1uy; 0uy; 0uy; 0uy |] do
         if r.Byte() <> b then reject "Invalid Wasm magic or version"
@@ -603,9 +604,13 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     let mutable memoryExported = false
     let mutable code = [||]
     let mutable lastSection = 0
+    let mutable compilationInputBytes = r.Position
     while r.Remaining > 0 do
+        let start = r.Position
         let section = int (r.Byte())
-        let length = r.Count(mode.Bytes)
+        let length = r.Count(MaxModuleBytes)
+        compilationInputBytes <- compilationInputBytes + (r.Position - start) + (if section = 11 then 0 else length)
+        if mode = Native && compilationInputBytes > MaxCompilationInputBytes then reject "Wasm non-data input exceeds byte limit"
         let s = r.Slice(length)
         if section <> 0 then
             if section > 11 || section <= lastSection then reject "Unsupported, duplicate, or unordered Wasm section"
@@ -706,7 +711,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 { TableIdx = 0; Offset = [I32Const offset]; FuncIdxs = indices })
         | 10 ->
             code <- vec s mode.Functions (fun () ->
-                let length = s.Count(mode.Bytes)
+                let length = s.Count(MaxModuleBytes)
                 s.Slice(length))
         | 11 ->
             segments <- List.init (s.Count(MaxDataSegments)) (fun _ ->
@@ -717,6 +722,9 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 | _ -> reject "Only active Wasm data segments are supported"
                 let offset = s.I32ConstExpr()
                 { MemIdx = 0; Offset = offset; Init = s.ByteVector((mode = Native)) })
+            if mode = Native then
+                compilationInputBytes <- compilationInputBytes + length - List.sumBy (fun s -> s.Init.Length) segments
+                if compilationInputBytes > MaxCompilationInputBytes then reject "Wasm non-data input exceeds byte limit"
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
@@ -766,7 +774,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     Data = segments
                     Exports = List.ofArray exports
                     Code = bodies }
-    ValidatedModule(ast, table, callable, charges, usesMemoryGrow)
+    ValidatedModule(ast, table, callable, charges, usesMemoryGrow, compilationInputBytes)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =

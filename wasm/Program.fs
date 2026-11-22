@@ -634,6 +634,19 @@ let testExecution() =
         rejectsArgument "wrong backing length" (fun () -> borrowed.Invoke(0,[|1|],words,logicalLength-1) |> ignore)
     finally Marshal.FreeHGlobal words
     printfn "PASS shared exported memory backing"
+    let payload = Array.zeroCreate<byte> 70000
+    payload.[69999] <- 231uy
+    let largeData =
+        { emptyModule with Types=[{Params=[I32]; Results=[I32]}]; Functions=[0]
+                           Code=[{TypeIdx=0; Locals=[]; Body=[LocalGet 0; I32Load8U {Offset=0; Align=0}]}]
+                           Memories=[{Min=2; Max=Some 2}]
+                           Exports=[{Name="read"; Desc=ExportFunc 0}]
+                           Data=[{MemIdx=0; Offset=[I32Const 17]; Init=payload}] }
+        |> WasmEngine.Gen.generate
+    use dataModule = compile "large active data" largeData
+    use dataInstance = dataModule.Instantiate()
+    assertEqual "active data above the compiler byte limit initializes at its declared offset"
+        231 (dataInstance.Invoke(0,[|70016|]))
     let growThenSize = binary [([i32],[i32])] [0] true "grow" 0
                            [[63uy;0uy;32uy;0uy;64uy;0uy;26uy;63uy;0uy;107uy]]
     use growModule = compile "ordered memory.size and dropped memory.grow" growThenSize
