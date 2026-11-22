@@ -385,17 +385,45 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         | None ->
             failwithf "GotoArgs target '%s' has no parameterized label in scope" label
 
-    let rec go labelParams expr =
-        match expr with
-        | GotoArgs(label, args) -> buildJump labelParams label args
-        | MultiLabel blocks ->
-            let labelParams' =
-                blocks
-                |> List.fold (fun acc (name, pars, _) -> Map.add name pars acc) labelParams
-            MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go labelParams' body))
-        | _ -> mapNode id (go labelParams) expr
-
-    go Map.empty expr
+    // Keep the lexical label map with the visit. Reusing a global map is
+    // incorrect for nested groups that use the same label name.
+    let work = System.Collections.Generic.Stack<struct (Expr * Map<string, VReg list> * int * int)>()
+    let results = ResizeArray<Expr>()
+    let mutable lowered = 0
+    let visit scope e = work.Push(struct (e, scope, -1, 0))
+    visit Map.empty expr
+    while work.Count <> 0 do
+        let struct (e, scope, start, before) = work.Pop()
+        if start >= 0 then
+            let mutable cursor = start
+            let next _ =
+                let child = results.[cursor]
+                cursor <- cursor + 1
+                child
+            let rebuilt = if before = lowered then e else mapChildren next e
+            results.RemoveRange(start, results.Count - start)
+            results.Add rebuilt
+        else
+            match e with
+            | GotoArgs(label, args) ->
+                lowered <- lowered + 1
+                results.Add(buildJump scope label args)
+            | _ ->
+                let _, children = exprStep e
+                match children with
+                | [] -> results.Add e
+                | _ ->
+                    let nested =
+                        match e with
+                        | MultiLabel blocks -> List.fold (fun m (name, pars, _) -> Map.add name pars m) scope blocks
+                        | _ -> scope
+                    work.Push(struct (e, Map.empty, results.Count, lowered))
+                    // Visit source order so staged jump temporaries retain their numbering.
+                    match children with
+                    | [body] -> visit nested body
+                    | [first; second] -> visit nested second; visit nested first
+                    | _ -> for child in List.rev children do visit nested child
+    results.[0]
 
 let lowerProgramGotoArgsToAssignments (program: Program) : Program =
     let lowerFunction f =
