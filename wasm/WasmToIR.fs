@@ -1644,7 +1644,7 @@ let internal translateValidatedUnits (validated: WasmEngine.Validation.Validated
         let args = Ident.genStated "invocation_args" ValueKind.RawAddr
         let depth = HL.Load(W64, LoadKind.stated ValueKind.Int,
                             HL.PtrAdd(HL.Var instance, HL.Const (int64 InstanceLayout.DepthOffset)))
-        let struct (arity, _) = validated.CallableSignatures.[index]
+        let arity = validated.CallableSignatures.[index].Arity
         let parameters =
             [ for i in 1 .. types.Types.[types.Indices.[index]].Params.Length ->
                 if arity < 0 then HL.Const 0L // Not a host entry: never read beyond the packet.

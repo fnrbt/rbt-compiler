@@ -242,7 +242,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            descriptors: nativeint,
                            entries: CompiledFunc[],
                            exports: ExportDescriptor[],
-                           signatures: struct (int * bool)[],
+                           signatures: CallableSignature[],
                            imports: struct (string * string * int * Wasm.ValType voption)[],
                            initialMemoryBytes: int,
                            memoryCapacityBytes: int,
@@ -255,8 +255,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
     let mutable argumentSlots = 1
     let mutable exportedMemoryBytes = ValueNone
     do
-        for struct (arity, _) in signatures do
-            argumentSlots <- max argumentSlots (arity + 1)
+        for signature in signatures do
+            argumentSlots <- max argumentSlots (signature.Arity + 1)
         for struct (_, _, arity, _) in imports do
             argumentSlots <- max argumentSlots (arity + 1)
         for descriptor in exports do
@@ -295,8 +295,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
     member _.CallableSignature index =
         if uint index >= uint signatures.Length then invalidArg (nameof index) "Invalid function index"
         let signature = signatures.[index]
-        let struct (arity, _) = signature
-        if arity < 0 then invalidArg (nameof index) "Function is not exposed"
+        if signature.Arity < 0 then invalidArg (nameof index) "Function is not exposed"
         signature
     member _.TableLength = exposedSlots.Length
     member _.TableFunction index =
@@ -479,20 +478,19 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
 
     /// Resolve the current backing on entry and again after every host call.
     /// No address from a suspended native activation is ever restored.
-    member _.Invoke(index: int, values: int32[], refresh: unit -> struct (nativeint * int) voption) : int32 =
+    /// Each slot holds the native bits of the corresponding Wasm parameter.
+    member _.Invoke(index: int, values: int64[], refresh: unit -> struct (nativeint * int) voption) : int32 =
         lock sync (fun () ->
             if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
             if isNull values then nullArg (nameof values)
-            let struct (arity, _) = code.CallableSignature index
-            if values.Length <> arity then
+            if values.Length <> (code.CallableSignature index).Arity then
                 invalidArg (nameof values) "Incorrect WebAssembly function arity"
             // Both host dispatch and lowered imports use this invocation's
             // bounded scratch area. A nested entry cannot overwrite its caller.
             let trap = NativePtr.stackalloc<int64> (1 + code.ArgumentSlots) |> NativePtr.toNativeInt
             let args = trap + 8n
             Marshal.WriteInt64(args, int64 index)
-            for i = 0 to arity - 1 do
-                Marshal.WriteInt64(args, (i + 1) * 8, int64 values.[i])
+            Marshal.Copy(values, 0, args + 8n, values.Length)
             Marshal.WriteInt64(trap, 0L)
             let parent = ImportChain.Context
             let previousArgs = Marshal.ReadIntPtr(context, InstanceLayout.ArgsOffset)
@@ -535,10 +533,10 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 active <- active - 1
                 if disposed && active = 0 then release ())
 
-    member this.Invoke(index: int, values: int32[]) = this.Invoke(index, values, noBacking)
+    member this.Invoke(index: int, values: int64[]) = this.Invoke(index, values, noBacking)
 
     /// words points to byteLength consecutive int32 slots, one per logical Wasm byte.
-    member this.Invoke(index: int, values: int32[], words: nativeint, byteLength: int) =
+    member this.Invoke(index: int, values: int64[], words: nativeint, byteLength: int) =
         if code.ImportCount <> 0 then invalidOp "Imported calls require a refreshable Wasm memory backing"
         this.Invoke(index, values, fun () -> ValueSome(struct (words, byteLength)))
 
@@ -616,8 +614,7 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
                     let baseAddr = mapping.Write bytes
                     Marshal.WriteIntPtr(descriptors, i * 16, baseAddr + nativeint body)
                     Marshal.WriteInt64(descriptors, i * 16 + 8, int64 typeIds.[i])
-                    let struct (arity, _) = validated.CallableSignatures.[i]
-                    if arity >= 0 then
+                    if validated.CallableSignatures.[i].Arity >= 0 then
                         entries.[i] <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(baseAddr + nativeint main)
             CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, imports,
                          initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)

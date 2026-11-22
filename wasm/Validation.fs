@@ -1,4 +1,4 @@
-/// Strict, resource-bounded decoder for native Wasm with an i32-only export boundary.
+/// Strict, resource-bounded decoder for native Wasm.
 module WasmEngine.Validation
 
 open System
@@ -6,8 +6,15 @@ open System.Collections.Generic
 open System.Text
 open WasmEngine.Ast
 
+/// Types admitted for an exported function or an initialized, exported table slot.
+[<Struct>]
+type CallableSignature =
+    { Arity: int
+      F64ParameterMask: int
+      ReturnsI32: bool }
+
 [<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: struct (int * bool)[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int) =
+type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int) =
     member internal _.Ast = ast
     member internal _.InitialTable = table
     // Indexed by function; arity -1 means this function has no host entry.
@@ -28,7 +35,7 @@ let internal functionCharges (m: ValidatedModule) : int[] = m.FunctionCharges
 /// In export-section order; several names may refer to the same export target.
 [<RequireQualifiedAccess>]
 type ExportDescriptor =
-    | Function of name: string * index: int * arity: int * hasResult: bool
+    | Function of name: string * index: int * signature: CallableSignature
     | Memory of name: string
     | Table of name: string
 
@@ -37,9 +44,7 @@ let exports (m: ValidatedModule) : ExportDescriptor[] =
     ast.Exports
     |> List.map (fun e ->
         match e.Desc with
-        | ExportFunc i ->
-            let struct (arity, hasResult) = m.CallableSignatures.[i]
-            ExportDescriptor.Function(e.Name, i, arity, hasResult)
+        | ExportFunc i -> ExportDescriptor.Function(e.Name, i, m.CallableSignatures.[i])
         | ExportMem 0 -> ExportDescriptor.Memory e.Name
         | ExportTable 0 -> ExportDescriptor.Table e.Name
         | _ -> invalidOp "Validated module contains an unsupported export")
@@ -579,9 +584,14 @@ let private checkHostArity (signature: FuncType) =
 
 let private boundarySignature (signature: FuncType) =
     checkHostArity signature
-    if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
-        reject "Only i32 Wasm parameters and results may be exposed to the host"
-    struct (signature.Params.Length, not signature.Results.IsEmpty)
+    if List.exists ((<>) I32) signature.Results then reject "Only i32 Wasm results may be exposed to the host"
+    let mutable mask = 0
+    signature.Params |> List.iteri (fun i t ->
+        match t with
+        | I32 -> ()
+        | F64 -> mask <- mask ||| (1 <<< i)
+        | _ -> reject "Only i32 and f64 Wasm parameters may be exposed to the host")
+    { Arity = signature.Params.Length; F64ParameterMask = mask; ReturnsI32 = not signature.Results.IsEmpty }
 
 let private decode (mode: DecodeMode) (data: byte[]) =
     if isNull data then reject "Null Wasm input"
@@ -730,10 +740,9 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
     if mode = Native && memories.Length <> 0 && memories.[0].Min > pageCap memoryExported then
         reject "Initial Wasm memory exceeds implementation limit"
-    let callable = Array.create functionTypes.Length (struct (-1, false))
+    let callable = Array.create functionTypes.Length { Arity = -1; F64ParameterMask = 0; ReturnsI32 = false }
     let expose index =
-        let struct (arity, _) = callable.[index]
-        if mode = Native && arity < 0 then
+        if mode = Native && callable.[index].Arity < 0 then
             callable.[index] <- boundarySignature types.[functionTypes.[index]]
     let mutable tableExported = false
     for e in exports do
