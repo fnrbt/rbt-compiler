@@ -4014,11 +4014,7 @@ let private markCardBytes (b: RawCodeBuilder) (slot: Reg) (tmp: Reg) =
     markOne Context.CardShift Context.CardTableBase
     markOne Context.CardSummaryShift Context.CardSummaryBase
 
-/// Compilation of code that has its own memory (wasm) turns the barrier off.
-let mutable storeBarrierEnabled = true
-
 let storeBarrierBytes (slot: Reg) (value: Reg) (tmp: Reg) : byte[] =
-    if not storeBarrierEnabled then [||] else
     let b = RawCodeBuilder()
     b.Emit(cmpRegCtxBytes slot Context.OldGenBase)
     b.Jcc8(0x72uy, "done")
@@ -4036,7 +4032,6 @@ let storeBarrierBytes (slot: Reg) (value: Reg) (tmp: Reg) : byte[] =
 
 /// A 64-bit store can hold two slots, or anything: only the target is tested.
 let storeBarrierWideBytes (slot: Reg) (tmp: Reg) : byte[] =
-    if not storeBarrierEnabled then [||] else
     let b = RawCodeBuilder()
     b.Emit(cmpRegCtxBytes slot Context.OldGenBase)
     b.Jcc8(0x72uy, "done")
@@ -4059,7 +4054,7 @@ let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value:
         || (match value with Lit _ -> true | _ -> false)
         || (match ptr with Lit _ -> true | _ -> false)
         || atomIsKnownAllocPtr ctx ptr
-    if provablyNoReference || not storeBarrierEnabled then [||]
+    if provablyNoReference then [||]
     elif noStoreBarrierBuiltins.Contains (builtinNameOfFunction currentCompileFuncName) then [||]
     else
         match width with

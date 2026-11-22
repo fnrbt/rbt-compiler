@@ -4,6 +4,10 @@ module Program
 open System
 open WasmEngine.Ast
 open WasmEngine.Gen
+open System.Runtime.InteropServices
+open Js.Asm.Jit
+module WasmCompile = WasmEngine.Compile
+
 
 // ============================================================================
 // Helpers
@@ -245,16 +249,131 @@ let testMemoryOperations() =
 // Main Entry Point
 // ============================================================================
 
+// These fixtures are complete binaries, not instruction streams. Constructing
+// the sections separately keeps their lengths correct without using the parser
+// or the instruction encoder under test.
+let binary (types: (byte list * byte list) list) (functions: int list)
+           (memory: bool) (exportName: string) (exportIndex: int) (bodies: byte list list) =
+    let result = Writer()
+    result.WriteBytes [| 0x00uy; 0x61uy; 0x73uy; 0x6duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+    let section id (write: Writer -> unit) =
+        let payload = Writer()
+        write payload
+        result.WriteByte id
+        result.WriteU32(uint32 payload.Length)
+        result.WriteBytes(payload.ToArray())
+    section 1uy (fun w ->
+        w.WriteU32(uint32 types.Length)
+        for parameters, results in types do
+            w.WriteByte 0x60uy
+            w.WriteU32(uint32 parameters.Length)
+            w.WriteBytes(List.toArray parameters)
+            w.WriteU32(uint32 results.Length)
+            w.WriteBytes(List.toArray results))
+    section 3uy (fun w ->
+        w.WriteU32(uint32 functions.Length)
+        for typeIndex in functions do w.WriteU32(uint32 typeIndex))
+    if memory then
+        section 5uy (fun w ->
+            w.WriteU32 1u
+            w.WriteByte 0uy
+            w.WriteU32 1u)
+    section 7uy (fun w ->
+        w.WriteU32 1u
+        w.WriteName exportName
+        w.WriteByte 0uy
+        w.WriteU32(uint32 exportIndex))
+    section 10uy (fun w ->
+        w.WriteU32(uint32 bodies.Length)
+        for instructions in bodies do
+            let body = [ 0uy ] @ instructions @ [ 0x0buy ]
+            w.WriteU32(uint32 body.Length)
+            w.WriteBytes(List.toArray body))
+    result.ToArray()
+
+let assertEqual name expected actual =
+    if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
+
+let testExecution() =
+    let i32 = 0x7fuy
+    let i64 = 0x7euy
+    // The add fixture is also a fixed, independently encoded binary.
+    let add = Convert.FromHexString("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
+    let directCall =
+        binary [ ([i32; i32], [i32]) ] [0; 0] false "call_sub" 1
+            [ [0x20uy; 0uy; 0x20uy; 1uy; 0x6buy]
+              [0x20uy; 0uy; 0x20uy; 1uy; 0x10uy; 0uy] ]
+    let add64 =
+        binary [ ([i64; i64], [i64]) ] [0] false "add64" 0
+            [ [0x20uy; 0uy; 0x20uy; 1uy; 0x7cuy] ]
+    // Store at address 16 and load the same aligned 32-bit word. The address
+    // is safely within the single declared 64 KiB page.
+    let memory =
+        binary [ ([i32], [i32]) ] [0] true "roundtrip" 0
+            [ [0x41uy; 16uy; 0x20uy; 0uy; 0x36uy; 2uy; 0uy
+               0x41uy; 16uy; 0x28uy; 2uy; 0uy] ]
+    // The loaded value must be captured before the later store to that address.
+    let loadBeforeStore =
+        binary [ ([], [i32]) ] [0] true "load_before_store" 0
+            [ [0x41uy; 16uy; 0x28uy; 2uy; 0uy
+               0x41uy; 16uy; 0x41uy; 42uy; 0x36uy; 2uy; 0uy] ]
+    let noElse =
+        binary [ ([i32], [i32]) ] [0] false "no_else" 0
+            [ [0x20uy; 0uy; 0x04uy; 0x40uy; 0x41uy; 19uy; 0x0fuy; 0x0buy
+               0x41uy; 23uy] ]
+    let parsedNoElse = WasmEngine.Parser.parse noElse
+    assertEqual "if without else AST"
+        [LocalGet 0; If(BlockEmpty, [I32Const 19; Return], []); I32Const 23]
+        parsedNoElse.Code.Head.Body
+
+
+    use jit = new JitCompiler(1024 * 1024)
+    let runtime = WasmCompile.createRuntime 1
+    // The JIT entry expects its context immediately below a heap with initialized
+    // allocation bounds, even though these fixtures need no JS heap objects.
+    let contextSize = Js.IR.RuntimeContextLayout.ContextSize
+    let heapSize = 4096
+    let context = Marshal.AllocHGlobal(contextSize + heapSize)
+    try
+        Marshal.Copy(Array.zeroCreate<byte> (contextSize + heapSize), 0, context, contextSize + heapSize)
+        let heap = context + nativeint contextSize
+        Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocPtr, int64 heap)
+        Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
+        Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.HeapBase, int64 heap)
+        let execute name exportIndex bytes args expected =
+            assertEqual (name + " export") [name, exportIndex] (WasmCompile.getExports bytes)
+            let fn = WasmCompile.compileWasmWithArgs jit bytes args (int64 runtime.MemoryPtr)
+            assertEqual name expected (WasmCompile.run fn context)
+            printfn "PASS %s" name
+        execute "add" 0 add [20L; 22L] 42L
+        execute "call_sub" 1 directCall [19L; 7L] 12L
+        execute "no_else" 0 noElse [1L] 19L
+        execute "no_else" 0 noElse [0L] 23L
+        execute "add64" 0 add64 [0x100000002L; 40L] 0x10000002aL
+        execute "roundtrip" 0 memory [0x12345678L] 0x12345678L
+        assertEqual "linear memory bytes" [|0x78uy; 0x56uy; 0x34uy; 0x12uy|] runtime.Memory.[16..19]
+        printfn "PASS linear memory bytes"
+        execute "load_before_store" 0 loadBeforeStore [] 0x12345678L
+        assertEqual "linear memory after store" [|42uy; 0uy; 0uy; 0uy|] runtime.Memory.[16..19]
+    finally
+        Marshal.FreeHGlobal context
+        WasmCompile.freeRuntime runtime
+
 [<EntryPoint>]
-let main _ =
-    printfn "WebAssembly Instruction Test Suite"
-    printfn "All instructions use WasmAst DU + WasmGen.writeInstr"
-    printfn ""
-
-    testCoreInstructions()
-    testFibonacciFunction()
-    testMemoryOperations()
-
-    printfn ""
-    printfn "Done."
-    0
+let main args =
+    match args with
+    | [| "--encode" |] ->
+        testCoreInstructions()
+        testFibonacciFunction()
+        testMemoryOperations()
+        0
+    | [||] ->
+        try
+            testExecution()
+            0
+        with ex ->
+            eprintfn "FAIL %s" (ex.ToString())
+            1
+    | _ ->
+        eprintfn "Usage: Wasm [--encode]"
+        2

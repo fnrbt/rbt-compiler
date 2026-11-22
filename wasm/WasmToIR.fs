@@ -57,6 +57,13 @@ let fresh (ctx: Context) (prefix: string) =
 let push (ctx: Context) (e: HL.Expr) =
     { ctx with Stack = e :: ctx.Stack }
 
+/// Capture an operand when its instruction executes, rather than reevaluating
+/// it after later local writes, calls, or linear-memory stores.
+let private pushEvaluated (ctx: Context) (expr: HL.Expr) =
+    let value = Ident.genStated (fresh ctx "operand") ValueKind.Int
+    let wrap body = HL.Let([value], expr, body)
+    wrap, push ctx (HL.Var value)
+
 let pop (ctx: Context) =
     match ctx.Stack with
     | e :: rest -> e, { ctx with Stack = rest }
@@ -69,7 +76,7 @@ let pop2 (ctx: Context) =
 
 let popN (n: int) (ctx: Context) =
     let rec go n ctx acc =
-        if n = 0 then (List.rev acc, ctx)
+        if n = 0 then (acc, ctx)
         else
             let e, ctx' = pop ctx
             go (n - 1) ctx' (e :: acc)
@@ -113,10 +120,10 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         id, push ctx (HL.Const bits)
 
     // ========== Local Variables ==========
-    // local.get pushes a Var expression
+    // local.get snapshots the local at this instruction, even if later code writes it.
     | Wasm.LocalGet idx ->
         let local = ctx.Locals.[idx]
-        id, push ctx (HL.Var local)
+        pushEvaluated ctx (HL.Var local)
 
     // local.set pops value and wraps rest in Set expression
     | Wasm.LocalSet idx ->
@@ -135,7 +142,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     // ========== Global Variables ==========
     | Wasm.GlobalGet idx ->
         let globalVar = ctx.Globals.[idx]
-        id, push ctx (HL.Var globalVar)
+        pushEvaluated ctx (HL.Var globalVar)
 
     | Wasm.GlobalSet idx ->
         let globalVar = ctx.Globals.[idx]
@@ -343,40 +350,39 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     // ========== Memory Operations ==========
     | Wasm.I32Load memArg ->
         let addr, ctx1 = pop ctx
-        let ea = memAddr ctx memArg addr
-        id, push ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, ea))
+        pushEvaluated ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I64Load memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W64, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
+        pushEvaluated ctx1 (HL.Load(W64, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.F32Load memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
+        pushEvaluated ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.F64Load memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W64, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
+        pushEvaluated ctx1 (HL.Load(W64, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I32Load8S memArg | Wasm.I32Load8U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W8, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
+        pushEvaluated ctx1 (HL.Load(W8, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I32Load16S memArg | Wasm.I32Load16U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W16, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
+        pushEvaluated ctx1 (HL.Load(W16, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I64Load8S memArg | Wasm.I64Load8U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W8, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
+        pushEvaluated ctx1 (HL.Load(W8, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I64Load16S memArg | Wasm.I64Load16U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W16, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
+        pushEvaluated ctx1 (HL.Load(W16, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I64Load32S memArg | Wasm.I64Load32U memArg ->
         let addr, ctx1 = pop ctx
-        id, push ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
+        pushEvaluated ctx1 (HL.Load(W32, LoadKind.stated ValueKind.Int, memAddr ctx memArg addr))
 
     | Wasm.I32Store memArg ->
         let value, ctx1 = pop ctx
@@ -566,7 +572,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let callExpr = HL.WasmCall(HL.Var funcName, ctx.MemBase :: args)
 
             if funcType.Results.Length > 0 then
-                id, push ctx1 callExpr
+                pushEvaluated ctx1 callExpr
             else
                 let wrap rest = HL.Seq(callExpr, rest)
                 wrap, ctx1
@@ -582,7 +588,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let callExpr = HL.WasmCall(HL.Var funcName, ctx.MemBase :: args)  // Include mem_base as first arg
 
             if funcType.Results.Length > 0 then
-                id, push ctx1 callExpr
+                pushEvaluated ctx1 callExpr
             else
                 let wrap rest = HL.Seq(callExpr, rest)
                 wrap, ctx1
@@ -605,7 +611,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let callExpr = HL.WasmCall(addr, ctx.MemBase :: args)
 
         if funcType.Results.Length > 0 then
-            id, push ctx2 callExpr
+            pushEvaluated ctx2 callExpr
         else
             let wrap rest = HL.Seq(callExpr, rest)
             wrap, ctx2
@@ -988,10 +994,12 @@ and translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
 let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
     let funcType = m.Types.[func.TypeIdx]
 
-    // Create local variable names
-    let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.gen (sprintf "param_%d" i))
-    let bodyLocalCount = func.Locals |> List.sumBy (fun l -> l.Count)
-    let bodyLocals = [0..bodyLocalCount-1] |> List.map (fun i -> Ident.gen (sprintf "local_%d" i))
+    // Wasm numeric values (including floating-point bit patterns) are untagged integers
+    // in this IR. The linear-memory base, unlike a Wasm value, is a raw address.
+    let memBase = Ident.genStated "mem_base" ValueKind.RawAddr
+    let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
+    let bodyLocalCount = func.Locals |> List.sumBy (fun local -> local.Count)
+    let bodyLocals = [0..bodyLocalCount-1] |> List.map (fun i -> Ident.genStated (sprintf "local_%d" i) ValueKind.Int)
     let allLocals = paramLocals @ bodyLocals
 
     // Count imported globals
@@ -1001,8 +1009,8 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Iden
 
     // Create global variable names (imported + defined)
     let globals =
-        let imported = [0..numImportedGlobals-1] |> List.map (fun i -> Ident.gen (sprintf "global_import_%d" i))
-        let defined = m.Globals |> List.mapi (fun i _ -> Ident.gen (sprintf "global_%d" i))
+        let imported = [0..numImportedGlobals-1] |> List.map (fun i -> Ident.genStated (sprintf "global_import_%d" i) ValueKind.Int)
+        let defined = m.Globals |> List.mapi (fun i _ -> Ident.genStated (sprintf "global_%d" i) ValueKind.Int)
         imported @ defined
 
     // Get imported function type indices
@@ -1018,8 +1026,8 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Iden
         Stack = []
         Locals = allLocals
         Globals = globals
-        MemBase = HL.Var (Ident.gen "mem_base")
-        FuncTable = HL.Var (Ident.gen "func_table")
+        MemBase = HL.Var memBase
+        FuncTable = HL.Var (Ident.genStated "func_table" ValueKind.RawAddr)
         FuncTypes = m.Types
         FuncTypeIndices = m.Functions
         ImportFuncTypes = importFuncTypes
@@ -1033,7 +1041,7 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Iden
 
     // Initialize imported globals to 0 (stubs)
     let importedGlobalNames =
-        [0..numImportedGlobals-1] |> List.map (fun i -> Ident.gen (sprintf "global_import_%d" i))
+        [0..numImportedGlobals-1] |> List.map (fun i -> Ident.genStated (sprintf "global_import_%d" i) ValueKind.Int)
 
     // Initialize locals and imported globals to 0 and wrap body
     let withLocals =
@@ -1048,8 +1056,8 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Iden
         else
             HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
-    (Ident.gen (sprintf "__wasm_func_%d" funcIdx),
-     HL.Params.plain (Ident.gen "mem_base" :: paramLocals),  // Memory base + params
+    (Ident.genStated (sprintf "__wasm_func_%d" funcIdx) ValueKind.Int,
+     HL.Params.plain (memBase :: paramLocals),
      None,
      finalBody)
 
@@ -1061,9 +1069,10 @@ let generateImportStubs (m: Wasm.Module) : (Js.IR.Ident.Ident * HL.Params * Js.I
         | Wasm.ImportFunc typeIdx ->
             let funcType = m.Types.[typeIdx]
             let paramNames =
-                Ident.gen "mem_base" :: (funcType.Params |> List.mapi (fun i _ -> Ident.gen (sprintf "param_%d" i)))
+                Ident.genStated "mem_base" ValueKind.RawAddr ::
+                (funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int))
             let stub =
-                (Ident.gen (sprintf "__wasm_import_%d" idx),
+                (Ident.genStated (sprintf "__wasm_import_%d" idx) ValueKind.Int,
                  HL.Params.plain paramNames,
                  None,
                  HL.Return [HL.Const 0L])

@@ -67,13 +67,11 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule false false
 
-    // LowIR Program -> machine code bytes. Wasm stores go to linear memory, not the JS heap:
-    // no write barrier.
-    let barrier = LowCodeGen.storeBarrierEnabled
-    LowCodeGen.storeBarrierEnabled <- false
-    let code =
-        try LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule false
-        finally LowCodeGen.storeBarrierEnabled <- barrier
+    // Generic barriers test whether a store targets the JS heap's old generation.
+    // Linear memory is a separately pinned allocation, so the guard skips it.
+    // Do not toggle LowCodeGen's process-wide barrier flag: concurrent JS
+    // compilation must continue to emit its write barriers.
+    let code = LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule false
 
     // Write to executable memory
     jit.WriteCode(code)

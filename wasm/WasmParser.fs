@@ -170,7 +170,11 @@ let rec parseInstr (r: Reader) : Instr =
     | 0x04uy ->
         let bt = parseBlockType r
         let thenBody, hasElse = parseInstrSeqWithElse r
-        let elseBody = if hasElse then parseInstrSeq r 0x0Buy else []
+        let elseBody =
+            if hasElse then parseInstrSeq r 0x0Buy
+            else
+                r.ReadByte() |> ignore // Consume the end left by parseInstrSeqWithElse.
+                []
         If(bt, thenBody, elseBody)
     | 0x0Cuy -> Br (int (r.ReadU32()))
     | 0x0Duy -> BrIf (int (r.ReadU32()))
