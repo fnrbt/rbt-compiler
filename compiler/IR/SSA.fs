@@ -122,58 +122,46 @@ let private phiArgVars (phi: Phi) =
 
 let private livenessPrunedPhiMinBlocks () = 20000
 
-let private computeIsLiveIn (cfg: FunCFG) : Var -> BlockId -> bool =
-    let blockUseDef (block: Block) =
-        let mutable defs = Set.empty
-        let mutable uses = Set.empty
-
-        let addUses vars =
-            for v in vars do
-                if not (Set.contains v defs) then
-                    uses <- Set.add v uses
-
+// Index upward-exposed uses once. For each variable, walk backwards until
+// a definition kills its incoming value. Keep only the current variable's
+// live blocks: memoizing (variable,block) across the function is quadratic.
+let private liveInByVariable (cfg: FunCFG) =
+    let uses = System.Collections.Generic.Dictionary<Var, ResizeArray<BlockId>>()
+    let defined = System.Collections.Generic.HashSet<Var>()
+    let seen = System.Collections.Generic.HashSet<Var>()
+    for KeyValue(bid, block) in cfg.Blocks do
+        defined.Clear()
+        seen.Clear()
+        let note var =
+            if not (defined.Contains var) && seen.Add var then
+                match uses.TryGetValue var with
+                | true, blocks -> blocks.Add bid
+                | _ ->
+                    let blocks = ResizeArray<BlockId>()
+                    blocks.Add bid
+                    uses.Add(var, blocks)
         for stmt in block.Stmts do
-            addUses (stmtUseVars stmt)
-            defs <- Set.union defs (stmtDefVars stmt)
+            for v in stmtUseVars stmt do note v
+            for v in stmtDefVars stmt do defined.Add v |> ignore
+        for v in termVars block.Term do note v
 
-        addUses (termVars block.Term)
-        uses, defs
-
-    let useDef =
-        cfg.Blocks
-        |> Map.map (fun _ block -> blockUseDef block)
-
-    let successors (block: Block) =
-        match block.ExnSucc with
-        | Some exnSucc when not (List.contains exnSucc block.Succs) -> exnSucc :: block.Succs
-        | _ -> block.Succs
-
-    let memo = System.Collections.Generic.Dictionary<Var * BlockId, bool>()
-
-    let rec search (v: Var) (visited: System.Collections.Generic.HashSet<BlockId>) (bid: BlockId) =
-        match memo.TryGetValue((v, bid)) with
-        | true, result -> result
-        | false, _ ->
-            if visited.Contains bid then
-                false
-            else
-                visited.Add bid |> ignore
-                let result =
-                    match Map.tryFind bid useDef, Map.tryFind bid cfg.Blocks with
-                    | Some (uses, defs), Some block ->
-                        if Set.contains v uses then
-                            true
-                        elif Set.contains v defs then
-                            false
-                        else
-                            successors block
-                            |> List.exists (search v visited)
-                    | _ -> false
-                memo.[(v, bid)] <- result
-                result
-
-    fun v bid ->
-        search v (System.Collections.Generic.HashSet<BlockId>()) bid
+    let live = System.Collections.Generic.HashSet<BlockId>()
+    let kills = System.Collections.Generic.HashSet<BlockId>()
+    let pending = System.Collections.Generic.Stack<BlockId>()
+    fun v definitions ->
+        live.Clear()
+        match uses.TryGetValue v with
+        | false, _ -> ()
+        | true, seeds ->
+            kills.Clear()
+            for b in definitions do kills.Add b |> ignore
+            for b in seeds do
+                live.Add b |> ignore
+                pending.Push b
+            while pending.Count > 0 do
+                for p in cfg.Blocks.[pending.Pop()].Preds do
+                    if not (kills.Contains p) && live.Add p then pending.Push p
+        live
 
 // ============================================================================
 // Phi placement (Cytron et al.)
@@ -185,12 +173,9 @@ let private computeIsLiveIn (cfg: FunCFG) : Var -> BlockId -> bool =
 /// insert phi for v at D if not already there, add D to worklist.
 let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let mutable phis: Map<BlockId, Map<Var, Phi>> = Map.empty
-    let useLivenessPruning = cfg.Blocks.Count >= livenessPrunedPhiMinBlocks ()
-    let isLiveIn =
-        if useLivenessPruning then
-            computeIsLiveIn cfg
-        else
-            fun _ _ -> true
+    let liveness =
+        if cfg.Blocks.Count >= livenessPrunedPhiMinBlocks () then Some(liveInByVariable cfg)
+        else None
     for KeyValue(id, _) in cfg.Blocks do
         phis <- Map.add id Map.empty phis
 
@@ -226,6 +211,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     // Even single-def variables need phis when defined inside loops,
     // since their dominance frontier includes the loop header.
     for KeyValue(v, defBlocks) in allDefs do
+        let live = match liveness with Some collect -> collect v defBlocks | None -> null
         let mutable worklist = defBlocks
         let mutable processed = Set.ofList defBlocks
         let mutable hasPhiAt = Set.empty
@@ -236,7 +222,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
 
             let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
             for d in df do
-                if isLiveIn v d && not (Set.contains d hasPhiAt) then
+                if (isNull live || live.Contains d) && not (Set.contains d hasPhiAt) then
                     hasPhiAt <- Set.add d hasPhiAt
                     let phiName = freshSSA v
                     let phi = { Var = v; Result = phiName; Args = Map.empty }

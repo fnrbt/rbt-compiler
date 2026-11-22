@@ -73,8 +73,7 @@ let computeDominators (cfg: FunCFG) : DomInfo =
 
     // Array-based rpoIndex and idom for O(1) access (BlockId = int)
     let rpoIdx = Array.create n -1
-    for i = 0 to rpo.Length - 1 do
-        rpoIdx.[rpo.[i]] <- i
+    List.iteri (fun i bid -> rpoIdx.[bid] <- i) rpo
 
     let idomArr = Array.create n -1  // -1 = undefined
     idomArr.[cfg.Entry] <- cfg.Entry
