@@ -7,9 +7,11 @@ open System.Text
 open WasmEngine.Ast
 
 [<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, charges: int[], usesMemoryGrow: bool) =
+type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: struct (int * bool)[], charges: int[], usesMemoryGrow: bool) =
     member internal _.Ast = ast
     member internal _.InitialTable = table
+    // Indexed by function; arity -1 means this function has no host entry.
+    member internal _.CallableSignatures = callableSignatures
     member internal _.FunctionCharges = charges
     member internal _.UsesMemoryGrow = usesMemoryGrow
 
@@ -20,23 +22,23 @@ let internal initialTable (m: ValidatedModule) : int[] option = m.InitialTable
 /// Fixed work charged on each checked function entry, indexed by function definition.
 let internal functionCharges (m: ValidatedModule) : int[] = m.FunctionCharges
 
-/// In export-section order; several names may refer to the same function or memory.
+/// In export-section order; several names may refer to the same export target.
 [<RequireQualifiedAccess>]
 type ExportDescriptor =
     | Function of name: string * index: int * arity: int * hasResult: bool
     | Memory of name: string
+    | Table of name: string
 
 let exports (m: ValidatedModule) : ExportDescriptor[] =
     let ast = moduleAst m
-    let types = List.toArray ast.Types
-    let functions = List.toArray ast.Functions
     ast.Exports
     |> List.map (fun e ->
         match e.Desc with
         | ExportFunc i ->
-            let signature = types.[functions.[i]]
-            ExportDescriptor.Function(e.Name, i, signature.Params.Length, not signature.Results.IsEmpty)
+            let struct (arity, hasResult) = m.CallableSignatures.[i]
+            ExportDescriptor.Function(e.Name, i, arity, hasResult)
         | ExportMem 0 -> ExportDescriptor.Memory e.Name
+        | ExportTable 0 -> ExportDescriptor.Table e.Name
         | _ -> invalidOp "Validated module contains an unsupported export")
     |> List.toArray
 
@@ -597,15 +599,16 @@ let private decode (data: byte[]) =
                     match kind with
                     | 0uy ->
                         if index >= uint32 functions.Length then reject "Invalid Wasm function export index"
-                        let signature = types.[functions.[int index]]
-                        if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
-                            reject "Only i32 Wasm parameters and results may be exported"
+                        // Boundary signatures are checked together with final table targets below.
                         ExportFunc(int index)
+                    | 1uy ->
+                        if index <> 0u || tables.Length = 0 then reject "Invalid Wasm table export index"
+                        ExportTable 0
                     | 2uy ->
                         if index <> 0u || memories.Length = 0 then reject "Invalid Wasm memory export index"
                         memoryExported <- true
                         ExportMem 0
-                    | _ -> reject "Only function and memory exports are supported"
+                    | _ -> reject "Only function, table and memory exports are supported"
                 { Name = name; Desc = desc })
         | 9 ->
             elements <- List.init (s.Count(MaxElementSegments)) (fun _ ->
@@ -646,6 +649,25 @@ let private decode (data: byte[]) =
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
+    let callable = Array.create functions.Length (struct (-1, false))
+    let expose index =
+        let struct (arity, _) = callable.[index]
+        if arity < 0 then
+            let signature = types.[functions.[index]]
+            if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
+                reject "Only i32 Wasm parameters and results may be exposed to the host"
+            callable.[index] <- struct (signature.Params.Length, not signature.Results.IsEmpty)
+    let mutable tableExported = false
+    for e in exports do
+        match e.Desc with
+        | ExportFunc index -> expose index
+        | ExportTable _ -> tableExported <- true
+        | _ -> ()
+    match table with
+    | Some slots when tableExported ->
+        for index in slots do
+            if index >= 0 then expose index
+    | _ -> ()
     let charges = Array.zeroCreate<int> code.Length
     let mutable total = 0
     let mutable usesMemoryGrow = false
@@ -667,7 +689,7 @@ let private decode (data: byte[]) =
                     Data = segments
                     Exports = List.ofArray exports
                     Code = bodies }
-    ValidatedModule(ast, table, charges, usesMemoryGrow)
+    ValidatedModule(ast, table, callable, charges, usesMemoryGrow)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =

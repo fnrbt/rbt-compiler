@@ -440,6 +440,32 @@ let testExecution() =
     use overwrittenModule = compile "overwritten indirect recursion" (overlappingTable "01")
     use overwritten = overwrittenModule.Instantiate()
     assertEqual "final table replaces the recursive edge" 19 (overwritten.Invoke(0, [|19|]))
+    rejectsArgument "private table is not a host entry" (fun () -> overwritten.Invoke(1, [|19|]) |> ignore)
+    // The first segment installs (i64)->void at slot zero. Only the final
+    // contents of an exported table must fit the host signature boundary.
+    let exposedTable tableIndex offset target =
+        Convert.FromHexString(
+            "0061736d01000000" + "010b0260017e0060027f7f017f" + "0303020001" +
+            "040401700003" + "070501017401" + tableIndex +
+            "090e020041000b01000041" + offset + "0b02" + target + "01" +
+            "0a090202000b040020010b")
+    rejected "invalid table export index" (exposedTable "01" "00" "01")
+    rejected "exposed final i64 signature" (exposedTable "00" "00" "00")
+    use publicTableModule = compile "exported final table" (exposedTable "00" "00" "01")
+    use publicTable = publicTableModule.Instantiate()
+    assertEqual "table descriptor" (WasmEngine.Validation.ExportDescriptor.Table "t") (publicTableModule.ExportAt(0))
+    assertEqual "table logical length" 3 publicTable.TableLength
+    assertEqual "final first slot" 1 (publicTable.TableFunction(0))
+    assertEqual "duplicate target" 1 (publicTable.TableFunction(1))
+    assertEqual "null table slot" -1 (publicTable.TableFunction(2))
+    expectCallTrap "table read bounds" WasmCompile.Trap.TableBounds (fun () -> publicTable.TableFunction(3))
+    assertEqual "table callable signature" (struct (2, true)) (publicTable.CallableSignature(1))
+    assertEqual "table-only function arguments" 42 (publicTable.Invoke(1, [|19; 42|]))
+    rejectsArgument "overwritten target has no host entry" (fun () -> publicTable.Invoke(0, [|0|]) |> ignore)
+    use badTableModule = compile "table initializer does not fit" (exposedTable "00" "02" "01")
+    expectCallTrap "table initialization bounds" WasmCompile.Trap.TableBounds (fun () ->
+        use instance = badTableModule.Instantiate()
+        instance.TableLength)
     printfn "PASS validated indirect-call policy"
     let childCall = [32uy;0uy;65uy;1uy;107uy;16uy;0uy]
     let recursiveBody yes no = [32uy;0uy;4uy;i32] @ yes @ [5uy] @ no @ [11uy]

@@ -1662,9 +1662,9 @@ let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) =
             name, HL.Params.plain (instance :: depth :: index :: args), None, body)
     Map.ofList dispatchers, helpers
 
-/// Slot 0 selects an export; slots 1..N hold its arguments. The caller supplies
-/// either loads from the trusted fixed buffer or loads from the invocation.
-let private translateCallableWithMemory checkedModule table (m: Wasm.Module) contextArg readSlot : HL.Module =
+/// Slot 0 selects a host-callable function; slots 1..N hold its arguments.
+/// readSlot loads from the trusted fixed buffer or from the invocation.
+let private translateCallableWithMemory checkedModule table entries (m: Wasm.Module) contextArg readSlot : HL.Module =
     let importStubs = generateImportStubs m
     let dispatchers, indirectHelpers =
         match checkedModule with
@@ -1678,12 +1678,9 @@ let private translateCallableWithMemory checkedModule table (m: Wasm.Module) con
 
     let funcIdxExpr = readSlot 0
 
-    // Build dispatch chain: check funcIdx against each exported function
     let dispatch =
-        m.Exports
-        |> List.choose (fun e ->
-            match e.Desc with Wasm.ExportFunc i -> Some (e.Name, i) | _ -> None)
-        |> List.fold (fun elseExpr (_name, exportedIdx) ->
+        entries
+        |> List.fold (fun elseExpr exportedIdx ->
             let actualIdx = exportedIdx - numImportedFuncs
             let funcName =
                 if exportedIdx < numImportedFuncs then
@@ -1736,7 +1733,11 @@ let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.
         Some { MaxPages = WasmEngine.Validation.memoryMaxPages validated
                TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
                Charges = WasmEngine.Validation.functionCharges validated }
-    let wasm = translateCallableWithMemory checkedModule table m (HL.Var instance) readSlot
+    let entries =
+        [ for i = 0 to validated.CallableSignatures.Length - 1 do
+              let struct (arity, _) = validated.CallableSignatures.[i]
+              if arity >= 0 then yield i ]
+    let wasm = translateCallableWithMemory checkedModule table entries m (HL.Var instance) readSlot
     { HL.Module.Main =
         HL.Let([instance], HL.CtxPtr,
                HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset,
@@ -1745,4 +1746,7 @@ let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.
 let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
     let readSlot i =
         HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Const(argsPtr + int64 i * 8L))
-    translateCallableWithMemory None [||] m (HL.Const memPtr) readSlot
+    let entries =
+        m.Exports |> List.choose (fun e -> match e.Desc with Wasm.ExportFunc i -> Some i | _ -> None)
+        |> List.distinct
+    translateCallableWithMemory None [||] entries m (HL.Const memPtr) readSlot

@@ -113,7 +113,7 @@ let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (
 type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
                            entry: CompiledFunc,
                            exports: ExportDescriptor[],
-                           functionCount: int,
+                           signatures: struct (int * bool)[],
                            initialMemoryBytes: int,
                            memoryCapacityBytes: int,
                            initialGlobals: int64[],
@@ -121,15 +121,16 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
                            initialTable: int[] option) =
     let sync = obj()
     let mutable references = 1
-    let arities = Array.create functionCount -1
+    let mutable exposedSlots = Array.empty<int>
     let mutable argumentSlots = 1
     let mutable exportedMemoryBytes = ValueNone
     do
+        for struct (arity, _) in signatures do
+            argumentSlots <- max argumentSlots (arity + 1)
         for descriptor in exports do
             match descriptor with
-            | ExportDescriptor.Function(_, index, arity, _) ->
-                arities.[index] <- arity
-                argumentSlots <- max argumentSlots (arity + 1)
+            | ExportDescriptor.Function _ -> ()
+            | ExportDescriptor.Table _ -> exposedSlots <- Option.defaultValue Array.empty initialTable
             | ExportDescriptor.Memory _ -> exportedMemoryBytes <- ValueSome initialMemoryBytes
     let ownedMemoryBytes =
         if exportedMemoryBytes.IsSome then initialMemoryBytes * sizeof<int32> else memoryCapacityBytes
@@ -139,8 +140,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
             let length = uint64 payload.Length
             length <= System.UInt64.MaxValue - offset
             && offset + length <= uint64 initialMemoryBytes)
-    // A private table cannot be mutated or exported in this subset. All instances
-    // may read the same initialized indices for as long as they retain the code.
+    // The table is immutable, so instances retaining this code may share its native indices.
     let mutable tableHandle =
         match initialTable with
         | Some slots when slots.Length > 0 -> GCHandle.Alloc(slots, GCHandleType.Pinned)
@@ -157,7 +157,16 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
     member _.TableFits = initialTable.IsSome
     member _.TablePointer = if tableHandle.IsAllocated then tableHandle.AddrOfPinnedObject() else 0n
     member _.ArgumentSlots = argumentSlots
-    member _.FunctionArity index = if uint index < uint arities.Length then arities.[index] else -1
+    member _.CallableSignature index =
+        if uint index >= uint signatures.Length then invalidArg (nameof index) "Invalid function index"
+        let signature = signatures.[index]
+        let struct (arity, _) = signature
+        if arity < 0 then invalidArg (nameof index) "Function is not exposed"
+        signature
+    member _.TableLength = exposedSlots.Length
+    member _.TableFunction index =
+        if uint index >= uint exposedSlots.Length then raise (WasmTrap Trap.TableBounds)
+        exposedSlots.[index]
     member _.ExportedMemoryBytes = exportedMemoryBytes
 
     member _.AddReference() =
@@ -244,6 +253,9 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             reraise()
 
     member _.Exports = Array.copy code.Exports
+    member _.CallableSignature(index: int) = code.CallableSignature index
+    member _.TableLength = code.TableLength
+    member _.TableFunction(index: int) = code.TableFunction index
 
     /// Preflight before allocating a JS replacement. Only the checked logical size
     /// is shared with native code; neither a JS object nor a payload address is retained.
@@ -274,8 +286,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
             if isNull values then nullArg (nameof values)
             if backing.IsSome <> borrowed then invalidOp "Wasm instance backing does not match invocation"
-            let arity = code.FunctionArity index
-            if arity < 0 then invalidArg (nameof index) "Function is not exported"
+            let struct (arity, _) = code.CallableSignature index
             if values.Length <> arity then
                 invalidArg (nameof values) "Incorrect WebAssembly function arity"
             Marshal.WriteInt64(args, int64 index)
@@ -362,7 +373,7 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
         let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
         try
             let entry = Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
-            CompiledCode(region, entry, exports, (WasmEngine.Validation.functionCharges validated).Length,
+            CompiledCode(region, entry, exports, validated.CallableSignatures,
                          initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)
         with _ ->
             (region :> System.IDisposable).Dispose()
