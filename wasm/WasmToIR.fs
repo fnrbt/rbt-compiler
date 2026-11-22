@@ -1436,11 +1436,83 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
 let translateModule (m: Wasm.Module) : HL.Module =
     translateModuleWithArgs m [] 0L
 
+/// A checked site calls one helper for its structural signature, rather than
+/// embedding a potentially large dispatch tree into every Wasm function.
+let private indirectSignatures (m: Wasm.Module) =
+    let rec used instructions =
+        instructions |> List.collect (function
+            | Wasm.CallIndirect(typeIdx, _) -> [m.Types.[typeIdx]]
+            | Wasm.Block(_, body) | Wasm.Loop(_, body) -> used body
+            | Wasm.If(_, yes, no) -> used yes @ used no
+            | _ -> [])
+    m.Code |> List.collect (fun func -> used func.Body) |> List.distinct
+
+let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) =
+    let tableLength =
+        match m.Tables with
+        | tableType :: _ -> tableType.Limits.Min
+        | [] -> 0
+    let initialized =
+        table |> Array.filter (fun funcIdx -> funcIdx >= 0) |> Array.distinct |> Array.sort
+    let dispatchers =
+        indirectSignatures m
+        |> List.mapi (fun ordinal signature ->
+            signature, Ident.genStated (sprintf "__wasm_indirect_%d" ordinal) ValueKind.Int)
+    let helpers =
+        dispatchers |> List.map (fun (signature, name) ->
+            let instance = Ident.genStated "instance" ValueKind.RawAddr
+            let index = Ident.genStated "table_index" ValueKind.Int
+            let bounded = Ident.genStated "bounded_index" ValueKind.Int
+            let target = Ident.genStated "table_target" ValueKind.Int
+            let args =
+                signature.Params
+                |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
+            let memory = { Length = 0L; Instance = HL.Var instance }
+            let mismatch = trap memory TrapReason.SignatureMismatch
+            let candidates =
+                initialized
+                |> Array.filter (fun funcIdx -> m.Types.[m.Functions.[funcIdx]] = signature)
+            let rec dispatch first last =
+                if first = last then mismatch
+                elif last = first + 1 then
+                    let funcIdx = candidates.[first]
+                    let matches =
+                        HL.Op(ICmp(W32, Eq), [HL.Var target; HL.Const (int64 funcIdx)])
+                    let direct =
+                        HL.WasmCall(HL.Var(Ident.gen (sprintf "__wasm_func_%d" funcIdx)),
+                                    HL.Var instance :: List.map HL.Var args)
+                    HL.IfRawBool(matches, HL.Return [direct], mismatch)
+                else
+                    let middle = first + (last - first) / 2
+                    let less =
+                        HL.Op(ICmpU(W32, Lt),
+                              [HL.Var target; HL.Const (int64 candidates.[middle])])
+                    HL.IfRawBool(less, dispatch first middle, dispatch middle last)
+            let offset = HL.Op(IMul W64, [HL.Var bounded; HL.Const 4L])
+            let slot =
+                HL.PtrAdd(instancePointer (HL.Var instance) InstanceLayout.TableOffset, offset)
+            let body =
+                HL.Let([bounded], unsignedI32 (HL.Var index),
+                       HL.IfRawBool(
+                           HL.Op(ICmpU(W64, Lt), [HL.Var bounded; HL.Const (int64 tableLength)]),
+                           HL.Let([target], HL.Load(W32, LoadKind.stated ValueKind.Int, slot),
+                                  HL.IfRawBool(
+                                      HL.Op(ICmp(W32, Eq), [HL.Var target; HL.Const -1L]),
+                                      trap memory TrapReason.NullElement,
+                                      dispatch 0 candidates.Length)),
+                           trap memory TrapReason.TableBounds))
+            name, HL.Params.plain (instance :: index :: args), None, body)
+    Map.ofList dispatchers, helpers
+
 /// Slot 0 selects an export; slots 1..N hold its arguments. The caller supplies
 /// either loads from the trusted fixed buffer or loads from the invocation.
-let private translateCallableWithMemory memoryLength (m: Wasm.Module) contextArg readSlot : HL.Module =
+let private translateCallableWithMemory memoryLength table (m: Wasm.Module) contextArg readSlot : HL.Module =
     let importStubs = generateImportStubs m
-    let funcs = m.Code |> List.mapi (translateFuncWithMemory memoryLength m)
+    let dispatchers, indirectHelpers =
+        match memoryLength with
+        | Some _ -> generateIndirectDispatchers m table
+        | None -> Map.empty, []
+    let funcs = m.Code |> List.mapi (translateFuncWithMemory memoryLength dispatchers m)
 
     let numImportedFuncs =
         m.Imports |> List.filter (fun imp ->
@@ -1477,7 +1549,7 @@ let private translateCallableWithMemory memoryLength (m: Wasm.Module) contextArg
                   call, elseExpr)
         ) (HL.Return [HL.Const 0L])
 
-    let allFuncs = importStubs @ funcs
+    let allFuncs = importStubs @ funcs @ indirectHelpers
     let module' =
         if List.isEmpty allFuncs then { HL.Module.Main = dispatch }
         else { HL.Module.Main = HL.LetRec(allFuncs, dispatch) }
@@ -1501,7 +1573,8 @@ let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.
 
     // CtxPtr is a runtime operation, not a Wasm operation. Validate the whole
     // source translation first, then bind its inputs at the native boundary.
-    let wasm = translateCallableWithMemory (Some (int64 pages * 65536L)) m (HL.Var instance) readSlot
+    let table = WasmEngine.Validation.initialTable validated |> Option.defaultValue [||]
+    let wasm = translateCallableWithMemory (Some (int64 pages * 65536L)) table m (HL.Var instance) readSlot
     { HL.Module.Main =
         HL.Let([instance], HL.CtxPtr,
                HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset,
@@ -1510,4 +1583,4 @@ let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.
 let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
     let readSlot i =
         HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Const(argsPtr + int64 i * 8L))
-    translateCallableWithMemory None m (HL.Const memPtr) readSlot
+    translateCallableWithMemory None [||] m (HL.Const memPtr) readSlot

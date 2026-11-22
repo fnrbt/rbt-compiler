@@ -7,10 +7,14 @@ open System.Text
 open WasmEngine.Ast
 
 [<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module) =
+type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option) =
     member internal _.Ast = ast
+    member internal _.InitialTable = table
 
 let internal moduleAst (m: ValidatedModule) = m.Ast
+/// Immutable after validation: null slots are -1; an out-of-bounds initializer
+/// makes instantiation fail rather than making the binary invalid.
+let internal initialTable (m: ValidatedModule) : int[] option = m.InitialTable
 
 /// Export metadata without instantiating native code.
 let exports (m: ValidatedModule) : (string * int * int * bool)[] =
@@ -32,7 +36,7 @@ let private reject message = raise (InvalidWasm message)
 [<Literal>]
 let private MaxBytes = 65536
 [<Literal>]
-let private MaxFunctions = 64
+let private MaxFunctions = 64 // One bit per function in each call site's target mask.
 [<Literal>]
 let private MaxTypes = 64
 [<Literal>]
@@ -59,6 +63,10 @@ let private MaxMemoryPages = 4
 let private MaxGlobals = 64
 [<Literal>]
 let private MaxDataSegments = 512
+[<Literal>]
+let private MaxTableEntries = 1024
+[<Literal>]
+let private MaxElementSegments = 512
 
 /// Bounds are absolute positions in the original input, so no section/body copies occur.
 type private Reader(data: byte[], first: int, last: int) =
@@ -103,11 +111,20 @@ type private Reader(data: byte[], first: int, last: int) =
         let width = 7 * index
         if width < 32 && byteValue &&& 0x40uy <> 0uy then value <- value ||| (UInt32.MaxValue <<< width)
         int32 value
-    member this.I32ConstExpr() =
+    member this.I32ConstValue() =
         if this.Byte() <> 0x41uy then reject "Expected i32.const in Wasm initializer"
         let value = this.I32()
         if this.Byte() <> 0x0buy then reject "Expected end of Wasm initializer"
-        [I32Const value]
+        value
+    member this.I32ConstExpr() = [I32Const (this.I32ConstValue())]
+    member this.Limits(kind, limit) : Limits =
+        let flags = this.Byte()
+        if flags > 1uy then reject ("Unsupported Wasm " + kind + " limits")
+        let minimum = this.Count(limit)
+        let maximum = if flags = 1uy then Some (this.Count(limit)) else None
+        match maximum with
+        | Some n when n < minimum -> reject ("Invalid Wasm " + kind + " limits")
+        | _ -> { Min = minimum; Max = maximum }
     member this.ByteVector() =
         let length = this.Count(MaxBytes)
         if length > this.Remaining then reject "Truncated Wasm byte vector"
@@ -152,7 +169,7 @@ type private ControlFrame = {
     mutable ElseSeen: bool
 }
 
-let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) (hasMemory: bool) (index: int) (r: Reader) =
+let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) hasMemory hasTable (tableTargets: uint64[]) (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
     let locals = vec r MaxLocals (fun () ->
         let count = r.Count(MaxLocals)
@@ -163,7 +180,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     let mutable stack = 0
     let mutable polymorphic = false
     let mutable instructions = 0
-    let calls = ResizeArray<int>()
+    let calls = ResizeArray<uint64>()
     let frames = ResizeArray<ControlFrame>()
     let mutable body = ResizeArray<Instr>()
     let mutable ended = false
@@ -210,6 +227,9 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             let n = r.U32()
             if n >= uint32 globals.Length then reject "Invalid Wasm global index"
             int n
+        let call (callee: FuncType) =
+            pop callee.Params.Length
+            if not callee.Results.IsEmpty then push ()
         let memarg naturalAlignment =
             if not hasMemory then reject "Wasm memory instruction requires a memory"
             let alignment = r.U32()
@@ -323,11 +343,16 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
             if target >= uint32 functionTypes.Length then reject "Invalid direct call index"
             let target = int target
             let callee = types.[functionTypes.[target]]
-            pop callee.Params.Length
-            stack <- stack + callee.Results.Length
-            if stack > MaxStack then reject "Wasm operand stack exceeds limit"
-            calls.Add target
+            call callee
+            calls.Add(1UL <<< target)
             emit (Call target)
+        | 0x11uy ->
+            let signatureIndex = typeIndex types r
+            if r.U32() <> 0u || not hasTable then reject "Invalid Wasm call_indirect table index"
+            pop 1 // table slot, above the arguments
+            call types.[signatureIndex]
+            calls.Add tableTargets.[signatureIndex]
+            emit (CallIndirect(signatureIndex, 0))
         | 0x45uy -> pop 1; push (); emit I32Eqz
         | 0x46uy -> pop 2; push (); emit I32Eq
         | 0x47uy -> pop 2; push (); emit I32Ne
@@ -365,26 +390,50 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     r.Finish()
     { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }, calls.ToArray(), instructions + localCount + signature.Params.Length
 
-let private validateCalls (edges: int[][]) (weights: int[]) =
+// Each site contributes its most expensive possible callee, not the sum of
+// mutually exclusive targets. Repeated calls remain separate sites.
+let private validateCalls (edges: uint64[][]) (weights: int[]) =
     let state = Array.zeroCreate<byte> edges.Length
     let cost = Array.zeroCreate<int64> edges.Length
     let depth = Array.zeroCreate<int> edges.Length
     let rec visit index =
-        if state.[index] = 1uy then reject "Recursive Wasm direct calls are unsupported"
+        if state.[index] = 1uy then reject "Recursive Wasm calls are unsupported"
         if state.[index] = 0uy then
             state.[index] <- 1uy
             let mutable total = int64 weights.[index]
             let mutable maxDepth = 1
-            for target in edges.[index] do
-                visit target
-                maxDepth <- max maxDepth (1 + depth.[target])
+            for site in edges.[index] do
+                let mutable remaining = site
+                let mutable worst = 0L
+                while remaining <> 0UL do
+                    let target = Numerics.BitOperations.TrailingZeroCount remaining
+                    remaining <- remaining &&& (remaining - 1UL)
+                    visit target
+                    maxDepth <- max maxDepth (1 + depth.[target])
+                    worst <- max worst cost.[target]
                 if maxDepth > MaxCallDepth then reject "Wasm call depth exceeds limit"
-                total <- total + cost.[target]
+                total <- total + worst
                 if total > MaxDynamicCost then reject "Wasm expanded call cost exceeds limit"
             cost.[index] <- total
             depth.[index] <- maxDepth
             state.[index] <- 2uy
     for i = 0 to edges.Length - 1 do visit i
+
+let private indirectTargets (types: FuncType[]) (functions: int[]) (table: int[] option) =
+    let targets = Array.zeroCreate<uint64> types.Length
+    match table with
+    | Some slots when slots.Length > 0 ->
+        let mutable initialized = 0UL
+        for index in slots do
+            if index >= 0 then initialized <- initialized ||| (1UL <<< index)
+        while initialized <> 0UL do
+            let index = Numerics.BitOperations.TrailingZeroCount initialized
+            initialized <- initialized &&& (initialized - 1UL)
+            let signature = types.[functions.[index]]
+            for t = 0 to types.Length - 1 do
+                if types.[t] = signature then targets.[t] <- targets.[t] ||| (1UL <<< index)
+    | _ -> ()
+    targets
 
 let private decode (data: byte[]) =
     if isNull data then reject "Null Wasm input"
@@ -394,6 +443,9 @@ let private decode (data: byte[]) =
         if r.Byte() <> b then reject "Invalid Wasm magic or version"
     let mutable types = [||]
     let mutable functions = [||]
+    let mutable tables: TableType[] = [||]
+    let mutable table = Some Array.empty<int>
+    let mutable elements: Elem list = []
     let mutable memories: MemType[] = [||]
     let mutable globals: Global[] = [||]
     let mutable segments: Data list = []
@@ -416,15 +468,14 @@ let private decode (data: byte[]) =
                 let rs = vec s 1 (fun () -> if s.Byte() = 0x7fuy then I32 else reject "Only i32 results are supported")
                 { Params = List.ofArray ps; Results = List.ofArray rs })
         | 3 -> functions <- vec s MaxFunctions (fun () -> typeIndex types s)
+        | 4 ->
+            tables <- vec s 1 (fun () ->
+                if s.Byte() <> 0x70uy then reject "Only Wasm funcref tables are supported"
+                let limits = s.Limits("table", MaxTableEntries)
+                table <- Some (Array.create limits.Min -1)
+                { ElemType = 0x70uy; Limits = limits })
         | 5 ->
-            memories <- vec s 1 (fun () ->
-                let flags = s.Byte()
-                if flags > 1uy then reject "Unsupported Wasm memory limits"
-                let minPages = s.Count(MaxMemoryPages)
-                let maxPages = if flags = 1uy then Some (s.Count(MaxMemoryPages)) else None
-                match maxPages with
-                | Some maximum when maximum < minPages -> reject "Invalid Wasm memory limits"
-                | _ -> { Min = minPages; Max = maxPages })
+            memories <- vec s 1 (fun () -> s.Limits("memory", MaxMemoryPages))
         | 6 ->
             globals <- vec s MaxGlobals (fun () ->
                 if s.Byte() <> 0x7fuy then reject "Only i32 globals are supported"
@@ -440,6 +491,29 @@ let private decode (data: byte[]) =
                 let index = s.U32()
                 if index >= uint32 functions.Length then reject "Invalid Wasm export index"
                 { Name = name; Desc = ExportFunc(int index) })
+        | 9 ->
+            elements <- List.init (s.Count(MaxElementSegments)) (fun _ ->
+                if tables.Length = 0 then reject "Active Wasm element segment requires a table"
+                let flags = s.U32()
+                match flags with
+                | 0u -> ()
+                | 2u -> if s.U32() <> 0u then reject "Invalid Wasm element table index"
+                | _ -> reject "Only active Wasm function-index element segments are supported"
+                let offset = s.I32ConstValue()
+                if flags = 2u && s.Byte() <> 0uy then reject "Invalid Wasm element kind"
+                let count = s.Count(s.Remaining)
+                match table with
+                | Some slots when uint32 offset > uint32 slots.Length || count > slots.Length - int offset ->
+                    table <- None
+                | _ -> ()
+                let indices = List.init count (fun i ->
+                    let index = s.U32()
+                    if index >= uint32 functions.Length then reject "Invalid Wasm element function index"
+                    match table with
+                    | Some slots -> slots.[int offset + i] <- int index
+                    | None -> ()
+                    int index)
+                { TableIdx = 0; Offset = [I32Const offset]; FuncIdxs = indices })
         | 10 ->
             code <- vec s MaxFunctions (fun () ->
                 let length = s.Count(MaxBytes)
@@ -456,23 +530,27 @@ let private decode (data: byte[]) =
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
-    let edges = Array.zeroCreate<int[]> code.Length
+    let tableTargets = if tables.Length = 0 then Array.empty else indirectTargets types functions table
+    let edges = Array.zeroCreate<uint64[]> code.Length
     let weights = Array.zeroCreate<int> code.Length
     let bodies = Array.init code.Length (fun i ->
-        let body, calls, weight = decodeBody types functions globals (memories.Length = 1) i code.[i]
+        let body, calls, weight = decodeBody types functions globals (memories.Length <> 0) (tables.Length <> 0) tableTargets i code.[i]
         edges.[i] <- calls
         weights.[i] <- weight
         body)
     if Array.sumBy int64 weights > int64 MaxInstructions then reject "Too many total Wasm instructions"
     validateCalls edges weights
-    ValidatedModule { emptyModule with
-                        Types = List.ofArray types
-                        Functions = List.ofArray functions
-                        Memories = List.ofArray memories
-                        Globals = List.ofArray globals
-                        Data = segments
-                        Exports = List.ofArray exports
-                        Code = List.ofArray bodies }
+    let ast = { emptyModule with
+                    Types = List.ofArray types
+                    Functions = List.ofArray functions
+                    Tables = List.ofArray tables
+                    Elements = elements
+                    Memories = List.ofArray memories
+                    Globals = List.ofArray globals
+                    Data = segments
+                    Exports = List.ofArray exports
+                    Code = List.ofArray bodies }
+    ValidatedModule(ast, table)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =

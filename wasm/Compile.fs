@@ -19,7 +19,7 @@ module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
 [<RequireQualifiedAccess>]
-type Trap = OutOfBounds | FuelExhausted | Unreachable | DivideByZero | IntegerOverflow
+type Trap = OutOfBounds | FuelExhausted | Unreachable | DivideByZero | IntegerOverflow | TableBounds | NullElement | SignatureMismatch
 
 /// Raised only after the native entry has returned to managed code.
 exception WasmTrap of Trap
@@ -114,7 +114,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
                            exports: (string * int * int * bool)[],
                            memoryBytes: int,
                            initialGlobals: int64[],
-                           initialData: (uint64 * byte[])[]) =
+                           initialData: (uint64 * byte[])[],
+                           initialTable: int[] option) =
     let sync = obj()
     let mutable references = 1
     let dataFits =
@@ -123,6 +124,12 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
             let length = uint64 payload.Length
             length <= System.UInt64.MaxValue - offset
             && offset + length <= uint64 memoryBytes)
+    // A private table cannot be mutated or exported in this subset. All instances
+    // may read the same initialized indices for as long as they retain the code.
+    let mutable tableHandle =
+        match initialTable with
+        | Some slots when slots.Length > 0 -> GCHandle.Alloc(slots, GCHandleType.Pinned)
+        | _ -> Unchecked.defaultof<GCHandle>
 
     member _.Entry = entry
     member _.Exports = exports
@@ -130,6 +137,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
     member _.InitialGlobals = initialGlobals
     member _.InitialData = initialData
     member _.DataFits = dataFits
+    member _.TableFits = initialTable.IsSome
+    member _.TablePointer = if tableHandle.IsAllocated then tableHandle.AddrOfPinnedObject() else 0n
     member _.ArgumentSlots =
         1 + (exports |> Array.fold (fun n (_, _, arity, _) -> max n arity) 0)
 
@@ -141,7 +150,9 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
     member _.Release() =
         lock sync (fun () ->
             references <- references - 1
-            if references = 0 then (region :> System.IDisposable).Dispose())
+            if references = 0 then
+                if tableHandle.IsAllocated then tableHandle.Free()
+                (region :> System.IDisposable).Dispose())
 
 /// A private memory, globals, argument buffer, trap flag, and JIT context for one
 /// instance. Only a CompiledModule can acquire the executable it invokes.
@@ -159,6 +170,7 @@ type ValidatedInstance internal (code: CompiledCode) =
     let mutable trap = nativeint 0
     let mutable disposed = false
     do
+        if not code.TableFits then raise (WasmTrap Trap.TableBounds)
         if not code.DataFits then raise (WasmTrap Trap.OutOfBounds)
 
     do
@@ -188,6 +200,7 @@ type ValidatedInstance internal (code: CompiledCode) =
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.ArgsOffset, int64 args)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TrapOffset, int64 trap)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.GlobalsOffset, int64 globals)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TableOffset, int64 code.TablePointer)
         with _ ->
             if trap <> nativeint 0 then Marshal.FreeHGlobal trap
             if globals <> nativeint 0 then Marshal.FreeHGlobal globals
@@ -221,6 +234,9 @@ type ValidatedInstance internal (code: CompiledCode) =
             | WasmEngine.ToIR.TrapReason.Unreachable -> raise (WasmTrap Trap.Unreachable)
             | WasmEngine.ToIR.TrapReason.DivideByZero -> raise (WasmTrap Trap.DivideByZero)
             | WasmEngine.ToIR.TrapReason.IntegerOverflow -> raise (WasmTrap Trap.IntegerOverflow)
+            | WasmEngine.ToIR.TrapReason.TableBounds -> raise (WasmTrap Trap.TableBounds)
+            | WasmEngine.ToIR.TrapReason.NullElement -> raise (WasmTrap Trap.NullElement)
+            | WasmEngine.ToIR.TrapReason.SignatureMismatch -> raise (WasmTrap Trap.SignatureMismatch)
             | reason -> invalidOp (sprintf "Unexpected native WebAssembly trap %d" reason)
             int32 result)
 
@@ -266,7 +282,7 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
         let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
         try
             let entry = Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
-            CompiledCode(region, entry, exports, memoryBytes, initialGlobals, initialData)
+            CompiledCode(region, entry, exports, memoryBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)
         with _ ->
             (region :> System.IDisposable).Dispose()
             reraise()

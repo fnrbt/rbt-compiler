@@ -424,6 +424,16 @@ let testExecution() =
     rejected "nested dead block starts with its declared inputs" (conditional [0uy; 2uy; 0x40uy; 26uy; 11uy])
     rejected "void block does not export a polymorphic stack" (conditional [2uy; 0x40uy; 0uy; 11uy; 26uy])
     printfn "PASS bounded loops and label branches"
+    // The second element segment either retains the self edge or overwrites it
+    // with the identity function. Only the *final* private table can be called.
+    let overlappingTable finalIndex =
+        Convert.FromHexString("0061736d0100000001060160017f017f030302000004040170000107050101660000090d020041000b01000041000b01" +
+                              finalIndex + "0a10020900200041001100000b040020000b")
+    rejected "indirect self-recursion exceeds call policy" (overlappingTable "00")
+    use overwrittenModule = compile "overwritten indirect recursion" (overlappingTable "01")
+    use overwritten = overwrittenModule.Instantiate()
+    assertEqual "final table replaces the recursive edge" 19 (overwritten.Invoke(0, [|19|]))
+    printfn "PASS validated indirect-call policy"
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]
