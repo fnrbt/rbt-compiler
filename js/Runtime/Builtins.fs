@@ -15598,14 +15598,14 @@ let createJsArrayBufferSliceBuiltin (ctxAddr: int64) : Builtin =
     defineBuiltin "js_array_buffer_slice" quot.Raw
 
 let createJsArrayBufferIsViewBuiltin () : Builtin =
+    let typedArrayBrand = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
+    let dataViewBrand = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand
     let quot = <@
         fun (value: Val) ->
-            if (int64 value) <> 0L && ((int64 value) &&& 7L) = 0L then
-                let byteLengthBits = obj_get_by_name value ((Str.literal "byteLength"))
-                let bufferBits = obj_get_by_name value ((Str.literal "buffer"))
-                if (int64 byteLengthBits &&& 7L) = 1L && int64 bufferBits <> int64 jsUndefined then int64 jsTrue else int64 jsFalse
-            else
-                int64 jsFalse
+            let elementBytes = int64 (hidden_slot_get value typedArrayBrand)
+            if (elementBytes &&& 7L) = 1L || hidden_slot_get value dataViewBrand = mkSmi 1 then
+                int64 jsTrue
+            else int64 jsFalse
     @>
     defineBuiltin "js_array_buffer_is_view" quot.Raw
 
