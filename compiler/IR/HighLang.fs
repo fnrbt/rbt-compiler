@@ -488,7 +488,11 @@ let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
     // The path and the node name are only formatted for a warning: built for every node, they made
     // validation quadratic in the depth of the tree (a path string per node) and slow per node
     // (`%A` formatting), which on a whole-engine program never finished.
-    let rec loop (pathRev: string list) expr =
+    let warnings = ResizeArray<SemanticWarning>()
+    let work = System.Collections.Generic.Stack<struct (string list * Expr)>()
+    work.Push(struct (["root"], expr))
+    while work.Count > 0 do
+        let struct (pathRev, expr) = work.Pop()
         let domain = exprNodeSemanticDomain expr
         let path = lazy (String.concat "." (List.rev pathRev))
         let node = lazy (semanticNodeName expr)
@@ -546,12 +550,14 @@ let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
                       Message = "RuntimeCall is an internal ABI call and is not valid source-language call semantics"
                   }
               | _ -> () ]
-        let childWarnings =
-            semanticChildren expr
-            |> List.collect (fun (label, child) -> loop (label :: pathRev) child)
-        domainWarnings @ childWarnings
-
-    loop [ "root" ] expr
+        for warning in domainWarnings do warnings.Add warning
+        let push (label, child) = work.Push(struct (label :: pathRev, child))
+        match semanticChildren expr with
+        | [] -> ()
+        | [a] -> push a
+        | [a; b] -> push b; push a
+        | children -> for child in List.rev children do push child
+    List.ofSeq warnings
 
 let formatSemanticWarning (warning: SemanticWarning) =
     let domain =

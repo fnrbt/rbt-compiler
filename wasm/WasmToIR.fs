@@ -1366,6 +1366,28 @@ let private i32Condition value = HL.Op(ICmp(W32, Ne), [value; HL.Const 0L])
 /// The validator checks even a stack-polymorphic suffix after a transfer;
 /// it has no execution path and must not be translated as operand accesses.
 let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
+    let wraps = ResizeArray<HL.Expr -> HL.Expr>()
+    let mutable operands = ctx
+    let mutable remaining = instrs
+    let mutable scanning = true
+    while scanning do
+        match remaining with
+        | [] -> scanning <- false
+        | (Wasm.Block _ | Wasm.Loop _ | Wasm.If _ | Wasm.Br _ | Wasm.BrIf _ | Wasm.BrTable _
+          | Wasm.Return | Wasm.Unreachable | Wasm.I32DivS | Wasm.I32DivU | Wasm.I32RemS | Wasm.I32RemU
+          | Wasm.I64DivS | Wasm.I64DivU | Wasm.I64RemS | Wasm.I64RemU
+          | Wasm.I32TruncF32S | Wasm.I32TruncF32U | Wasm.I32TruncF64S | Wasm.I32TruncF64U) :: _ ->
+            scanning <- false
+        | instr :: tail ->
+            let wrap, next = translateInstr operands instr
+            wraps.Add wrap
+            operands <- next
+            remaining <- tail
+    let mutable result = translateCheckedControl memory hasResult labels operands remaining finish
+    for i = wraps.Count - 1 downto 0 do result <- wraps.[i] result
+    result
+
+and private translateCheckedControl memory hasResult labels ctx instrs finish =
     match instrs with
     | [] -> finish ctx
     | instr :: rest ->
@@ -1435,9 +1457,7 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
         | Wasm.I32TruncF32U -> checkedTruncI32 ctx memory W32 false next
         | Wasm.I32TruncF64S -> checkedTruncI32 ctx memory W64 true next
         | Wasm.I32TruncF64U -> checkedTruncI32 ctx memory W64 false next
-        | ordinary ->
-            let wrap, operands = translateInstr ctx ordinary
-            wrap (next operands)
+        | _ -> invalidOp "Non-control instruction entered checked control lowering"
 
 // ============================================================================
 // Function Translation
