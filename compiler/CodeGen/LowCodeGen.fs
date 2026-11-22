@@ -10198,11 +10198,20 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
     result
 
 
+// Count the return address, saved frame pointer and (at the managed entry)
+// the registers pushed by the prologue. Outgoing call areas are separate.
+let private reportNativeFrame observer frameSize isMain =
+    match observer with
+    | ValueSome report ->
+        let saveWords = if isMain then managedPreserved.Length else 0
+        report (frameSize + (2 + saveWords) * sizeof<int64>)
+    | ValueNone -> ()
+
 // The normalized/lowered LowIR, per-function allocation contexts (including
 // expression-keyed caches), and the mutable CFG builder are needed only until
 // the final CFunc is built. Keep them out of the frame that emits its bytes.
 [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
-let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : CFunc =
+let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver : CFunc =
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
@@ -10355,6 +10364,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             eprintfn "  flattenS calls=%d fallbacks=%d" (diagFlattenSCalls-flatBefore) (diagFlattenSFallback-flatFallBefore)
         // Step 3: compute frame size
         let frameSize = computeFrameSize ctx initialStackOffset
+        reportNativeFrame frameObserver frameSize false
         match vregMapFuncSetting () with
         | null | "" -> ()
         | target when target = func.Name ->
@@ -10458,6 +10468,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     currentCompileFuncName <- ""
     let tMainCompile = swMain.ElapsedMilliseconds
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset
+    reportNativeFrame frameObserver mainFrameSize true
     match vregMapFuncSetting () with
     | "<main>" ->
         let entries =
@@ -10503,9 +10514,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
       LabelMap = cfg.Labels
       PlacementRoots = placementRoots }
 
-let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * AddrPatch list * Map<string, int> =
+/// Observe each fixed native frame before emitting its prologue. A caller can
+/// reject a frame here without allocating executable memory or emitting bytes.
+let compileProgramToBytesWithLabelsAndFrameSizes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver : byte[] * AddrPatch list * Map<string, int> =
     let swTotal = System.Diagnostics.Stopwatch.StartNew()
-    let cfunc = compileProgramToCfg builtins prog jsCallConvention
+    let cfunc = compileProgramToCfg builtins prog jsCallConvention frameObserver
     let tBuild = swTotal.ElapsedMilliseconds
     let (code, addrPatches, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfunc
     let tTotal = swTotal.ElapsedMilliseconds
@@ -10517,3 +10530,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         | Some offset -> eprintfn "[jit-addr] %s → offset=0x%X" name offset
         | None -> ()
     (code, addrPatches, labelOffsets)
+
+let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * AddrPatch list * Map<string, int> =
+    compileProgramToBytesWithLabelsAndFrameSizes backend builtins prog jsCallConvention ValueNone

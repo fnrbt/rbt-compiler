@@ -86,6 +86,14 @@ let private profileCheckedCompilation = System.Environment.GetEnvironmentVariabl
 [<Literal>]
 let private MaxEmittedBytes = 64 * 1024 * 1024
 
+// The Wasm depth guard runs *after* the native prologue: 32 bodies plus the
+// trapping 33rd can be live. Separately, each linked call pushes at most 64
+// Wasm arguments + target/instance/depth, seven register saves and one pad
+// (600 bytes). These limits bound a direct Wasm chain including its main
+// entry to under 300 KiB; they do not bound the managed stack of host code.
+[<Literal>]
+let private MaxNativeFrameBytes = 8 * 1024
+
 let inline private timed profile (ticks: int64[]) i ([<InlineIfLambda>] run: unit -> 'a) =
     if profile then
         let start = System.Diagnostics.Stopwatch.GetTimestamp()
@@ -102,6 +110,11 @@ let inline private checkedUnits profile builtins linkAddr importAddr (types: Was
     let ticks = if profile then Array.zeroCreate 5 else Array.empty
     use units = timed profile ticks 0 (fun () -> (translateValidatedUnits validated).GetEnumerator())
     let mutable total = 0
+    let mutable maxFrameBytes = 0
+    let frameObserver = ValueSome (fun bytes ->
+        if bytes > MaxNativeFrameBytes then
+            invalidOp (sprintf "WebAssembly native frame limit exceeded: %d bytes (limit %d)" bytes MaxNativeFrameBytes)
+        if profile then maxFrameBytes <- max maxFrameBytes bytes)
     for i = 0 to count - 1 do
         if not (timed profile ticks 0 (fun () -> units.MoveNext())) then invalidOp "Missing Wasm function unit"
         let cps = timed profile ticks 1 (fun () -> Pipeline.compile units.Current)
@@ -128,7 +141,7 @@ let inline private checkedUnits profile builtins linkAddr importAddr (types: Was
                 | _ -> invalidOp "Wasm link entry parameters do not match its descriptor"
         if not found then invalidOp "Wasm link entry was eliminated"
         let bytes, patches, labels =
-            timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabels backend builtins low false)
+            timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver)
         if bytes.Length > MaxEmittedBytes - total then invalidOp "WebAssembly native code limit exceeded"
         // Intra-unit branches are already resolved. The only permissible
         // external relocation is a fully encoded far call to a fixed adapter.
@@ -153,7 +166,7 @@ let inline private checkedUnits profile builtins linkAddr importAddr (types: Was
         let stages = [| "translateValidatedUnits"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgramWithOptimizationContract"; "LowCodeGen.compileProgramToBytesWithLabels" |]
         for i = 0 to stages.Length - 1 do
             eprintfn "[wasm-compile] stage=%s ms=%.3f" stages.[i] (System.Diagnostics.Stopwatch.GetElapsedTime(0L, ticks.[i]).TotalMilliseconds)
-        eprintfn "[wasm-compile] emitted_bytes=%d" total
+        eprintfn "[wasm-compile] emitted_bytes=%d max_native_frame_bytes=%d" total maxFrameBytes
     chunks, total
 
 /// Compile HighLang Module to machine code
