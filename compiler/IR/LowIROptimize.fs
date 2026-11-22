@@ -1424,49 +1424,22 @@ let private collectReferencedLabels includeJumps expr =
             ()
     labels
 
+// Only rebuild ancestors of changed nodes; in particular the label passes
+// leave a long straight-line function with no jumps entirely untouched.
+let private rewriteNodes transform =
+    rewriteBottomUp (fun changed child node ->
+        transform (if changed then mapChildren child node else node))
+
+let private rewriteLabelGroups transform =
+    rewriteNodes (function MultiLabel blocks as group -> transform group blocks | other -> other)
+
 let private simplifyJumpLabels expr =
     let protectedLabels = collectReferencedLabels false expr
     let mutable stats = emptyStats
 
-    let rec go e =
-        match e with
-        | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
-        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
-        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
-        | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
-        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
-        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
-        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
-        | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
-        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
-        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetArgCount(v, body) -> LetArgCount(v, go body)
-        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
-        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
-        | Call(v, func, args, body) -> Call(v, func, args, go body)
-        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
-        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
-        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
-        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-        | Return _ -> e
-        | Label(name, body) -> Label(name, go body)
-        | Goto _ -> e
-        | GotoArgs _ -> e
-        | MultiLabel blocks -> simplifyMultiLabel (blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
-        | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
-        | Throw _ -> e
-        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
-        | PopCatch body -> PopCatch(go body)
-        | ThrowWithUnwind _ -> e
-        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
-
-    and simplifyMultiLabel blocks =
+    let simplifyMultiLabel group blocks =
         match blocks with
-        | [] -> MultiLabel []
+        | [] -> group
         | (entryName, _, _) :: _ ->
             let noParamLabels =
                 blocks
@@ -1484,7 +1457,7 @@ let private simplifyJumpLabels expr =
                     ()
 
             if directJumps.Count = 0 then
-                MultiLabel blocks
+                group
             else
                 let rec resolve seen name =
                     if Set.contains name seen then
@@ -1503,37 +1476,15 @@ let private simplifyJumpLabels expr =
                         ()
 
                 if retargets.Count = 0 then
-                    MultiLabel blocks
+                    group
                 else
                     let removable =
                         retargets.Keys
                         |> Seq.filter (fun name -> name <> entryName)
                         |> Set.ofSeq
 
-                    let rec retargetGotos e =
+                    let retargetGotos = rewriteNodes (fun e ->
                         match e with
-                        | LetAtom(v, atom, body) -> LetAtom(v, atom, retargetGotos body)
-                        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, retargetGotos body)
-                        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, retargetGotos body)
-                        | Store(width, ptr, value, body) -> Store(width, ptr, value, retargetGotos body)
-                        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, retargetGotos body)
-                        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, retargetGotos body)
-                        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, retargetGotos body)
-                        | LetAllocPtr(v, body) -> LetAllocPtr(v, retargetGotos body)
-                        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, retargetGotos body)
-                        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, retargetGotos body)
-                        | LetArgCount(v, body) -> LetArgCount(v, retargetGotos body)
-                        | LetArgsBase(v, body) -> LetArgsBase(v, retargetGotos body)
-                        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, retargetGotos body)
-                        | Call(v, func, args, body) -> Call(v, func, args, retargetGotos body)
-                        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, retargetGotos body)
-                        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, retargetGotos body)
-                        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, retargetGotos body)
-                        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, retargetGotos body)
-                        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, retargetGotos thn, retargetGotos els)
-                        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, retargetGotos thn, retargetGotos els)
-                        | Return _ -> e
-                        | Label(name, body) -> Label(name, retargetGotos body)
                         | Goto name ->
                             match retargets.TryGetValue name with
                             | true, target when target <> name ->
@@ -1548,15 +1499,7 @@ let private simplifyJumpLabels expr =
                                 GotoArgs(target, args)
                             | _ ->
                                 e
-                        | MultiLabel nested -> MultiLabel(nested |> List.map (fun (name, pars, body) -> name, pars, retargetGotos body))
-                        | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, retargetGotos body, retargetGotos after)
-                        | Throw _ -> e
-                        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, retargetGotos body, retargetGotos afterBody)
-                        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, retargetGotos body)
-                        | PopCatch body -> PopCatch(retargetGotos body)
-                        | ThrowWithUnwind _ -> e
-                        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, retargetGotos body)
-                        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, retargetGotos body)
+                        | _ -> e)
 
                     let blocks' =
                         blocks
@@ -1583,7 +1526,7 @@ let private simplifyJumpLabels expr =
                         stats <- { stats with JumpLabelsRemoved = stats.JumpLabelsRemoved + int64 removed }
                     MultiLabel blocks''
 
-    go expr, stats
+    rewriteLabelGroups simplifyMultiLabel expr, stats
 
 let private compareBranchExposureEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH") <> "0"
@@ -1772,133 +1715,52 @@ let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<
                 for child in children do visit bodyFacts child
     struct (results.[0], exposed, folded)
 
+// Only consecutive LetAtoms immediately before a jump are implicit argument
+// assignments. Explicit GotoArgs are assigned afterwards (in parallel).
+// Return assignments newest first so boolean selectors need only the head.
+let private iterLabelEdges (blockParams: Map<string, VReg list>) blocks visit =
+    let work = System.Collections.Generic.Stack<Expr>()
+    for _, _, body in blocks do work.Push body
+    while work.Count > 0 do
+        let mutable node = work.Pop()
+        let mutable assignmentsRev = []
+        let mutable scanning = true
+        while scanning do
+            match node with
+            | LetAtom(v, atom, body) ->
+                assignmentsRev <- (v, atom) :: assignmentsRev
+                node <- body
+            | _ -> scanning <- false
+        match node with
+        | Goto label when Map.containsKey label blockParams -> visit label assignmentsRev
+        | GotoArgs(label, args) ->
+            match Map.tryFind label blockParams with
+            | Some pars when pars.Length = args.Length ->
+                visit label (List.fold2 (fun acc p arg -> (p, arg) :: acc) assignmentsRev pars args)
+            | Some _ -> visit label assignmentsRev
+            | None -> ()
+        | _ -> for child in snd (exprStep node) do work.Push child
+
 let private specializeConstantLabelParams expr =
     let protectedLabels = collectReferencedLabels false expr
     let mutable specialized = 0L
 
-    let rec go e =
-        match e with
-        | MultiLabel blocks ->
-            let blocks0 = blocks |> List.map (fun (name, pars, body) -> name, pars, go body)
-            specializeMultiLabel blocks0
-        | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
-        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
-        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
-        | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
-        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
-        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
-        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
-        | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
-        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
-        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetArgCount(v, body) -> LetArgCount(v, go body)
-        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
-        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
-        | Call(v, func, args, body) -> Call(v, func, args, go body)
-        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
-        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
-        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
-        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-        | Label(name, body) -> Label(name, go body)
-        | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
-        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
-        | PopCatch body -> PopCatch(go body)
-        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
-        | Return _
-        | Goto _
-        | GotoArgs _
-        | Throw _
-        | ThrowWithUnwind _ ->
-            e
-
-    and specializeMultiLabel blocks =
-        let sites = System.Collections.Generic.Dictionary<string, ResizeArray<Map<VReg, Atom>>>(System.StringComparer.Ordinal)
+    let specializeMultiLabel group blocks =
         let blockParams =
             blocks
-            |> List.map (fun (name, pars, _) -> name, pars)
+            |> List.choose (fun (name, pars, _) ->
+                if List.isEmpty pars || protectedLabels.Contains name then None else Some(name, pars))
             |> Map.ofList
-
-        let addSite label assignments =
-            let map =
-                (Map.empty, assignments)
-                ||> List.fold (fun acc (v, atom) -> Map.add v atom acc)
-            match sites.TryGetValue label with
-            | true, entries -> entries.Add map
-            | false, _ ->
-                let entries = ResizeArray()
-                entries.Add map
-                sites.[label] <- entries
-
-        let rec collectChain assignmentsRev e =
-            match e with
-            | LetAtom(v, atom, body) ->
-                collectChain ((v, atom) :: assignmentsRev) body
-            | Goto label ->
-                addSite label (List.rev assignmentsRev)
-            | GotoArgs(label, args) ->
-                match Map.tryFind label blockParams with
-                | Some pars when pars.Length = args.Length ->
-                    addSite label ((List.rev assignmentsRev) @ (List.zip pars args))
-                | _ ->
-                    addSite label (List.rev assignmentsRev)
-            | other ->
-                collectSites other
-
-        and collectSites e =
-            match e with
-            | LetAtom(v, atom, body) ->
-                collectChain [v, atom] body
-            | Goto label ->
-                addSite label []
-            | GotoArgs(label, args) ->
-                match Map.tryFind label blockParams with
-                | Some pars when pars.Length = args.Length -> addSite label (List.zip pars args)
-                | _ -> addSite label []
-            | LetPrim(_, _, _, body)
-            | LetLoad(_, _, _, body)
-            | Store(_, _, _, body)
-            | LetPtrAdd(_, _, _, body)
-            | LetHeapLoad(_, _, _, _, body)
-            | HeapStore(_, _, _, _, body)
-            | LetAllocPtr(_, body)
-            | SetAllocPtr(_, body)
-            | LetFuncAddr(_, _, body)
-            | LetArgCount(_, body)
-            | LetArgsBase(_, body)
-            | LetICGet(_, _, _, _, body)
-            | Call(_, _, _, body)
-            | CallIndirect(_, _, _, body)
-            | CallDirect(_, _, _, body)
-            | JsCall(_, _, _, _, body)
-            | JsCallIndirect(_, _, _, _, body)
-            | Label(_, body)
-            | PushCatch(_, body)
-            | PopCatch body
-            | LetJsNewArray(_, _, body)
-            | LetHeapRecord(_, _, _, body) ->
-                collectSites body
-            | CaseTaggedBool(_, thn, els)
-            | CaseRawBool(_, thn, els) ->
-                collectSites thn
-                collectSites els
-            | MultiLabel nested ->
-                nested |> List.iter (fun (_, _, body) -> collectSites body)
-            | Loop(_, _, _, body, after) ->
-                collectSites body
-                collectSites after
-            | PushCatchFrame(_, _, body, afterBody) ->
-                collectSites body
-                collectSites afterBody
-            | Return _
-            | Throw _
-            | ThrowWithUnwind _ ->
-                ()
-
-        blocks |> List.iter (fun (_, _, body) -> collectSites body)
+        let sites = System.Collections.Generic.Dictionary<string, ResizeArray<Map<VReg, Atom>>>(System.StringComparer.Ordinal)
+        if not blockParams.IsEmpty then
+            iterLabelEdges blockParams blocks (fun label assignmentsRev ->
+                let map = Map.ofList (List.rev assignmentsRev)
+                match sites.TryGetValue label with
+                | true, entries -> entries.Add map
+                | false, _ ->
+                    let entries = ResizeArray()
+                    entries.Add map
+                    sites.[label] <- entries)
 
         let labelSpecs =
             blocks
@@ -1933,90 +1795,37 @@ let private specializeConstantLabelParams expr =
             |> Map.ofList
 
         if labelSpecs.IsEmpty then
-            MultiLabel blocks
+            group
         else
-            let atomWithSpecs specs atom =
-                match atom with
-                | Vreg v ->
-                    match Map.tryFind v specs with
-                    | Some lit -> Lit lit
-                    | None -> atom
-                | Lit _ -> atom
-
-            let rec rewriteChain assignmentsRev e =
-                match e with
-                | LetAtom(v, atom, body) ->
-                    rewriteChain ((v, atom) :: assignmentsRev) body
-                | Goto label ->
-                    match Map.tryFind label labelSpecs with
-                    | Some specs ->
-                        let assignments =
-                            assignmentsRev
-                            |> List.rev
-                            |> List.choose (fun (v, atom) ->
-                                if Map.containsKey v specs then
-                                    None
-                                else
-                                    Some(v, atomWithSpecs specs atom))
-                        List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) assignments (Goto label)
-                    | None ->
-                        List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (Goto label)
-                | GotoArgs(label, args) ->
-                    let edge =
-                        match Map.tryFind label labelSpecs, Map.tryFind label blockParams with
-                        | Some specs, Some pars when pars.Length = args.Length ->
-                            let args' =
-                                List.zip pars args
-                                |> List.choose (fun (p, atom) ->
-                                    if Map.containsKey p specs then None
-                                    else Some(atomWithSpecs specs atom))
-                            GotoArgs(label, args')
-                        | Some specs, _ ->
-                            GotoArgs(label, args |> List.map (atomWithSpecs specs))
-                        | None, _ ->
-                            GotoArgs(label, args)
-                    List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) edge
-                | other ->
-                    List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (rewriteSites other)
-
-            and rewriteSites e =
-                match e with
-                | LetAtom(v, atom, body) ->
-                    rewriteChain [v, atom] body
-                | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, rewriteSites body)
-                | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, rewriteSites body)
-                | Store(width, ptr, value, body) -> Store(width, ptr, value, rewriteSites body)
-                | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, rewriteSites body)
-                | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, rewriteSites body)
-                | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, rewriteSites body)
-                | LetAllocPtr(v, body) -> LetAllocPtr(v, rewriteSites body)
-                | SetAllocPtr(atom, body) -> SetAllocPtr(atom, rewriteSites body)
-                | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, rewriteSites body)
-                | LetArgCount(v, body) -> LetArgCount(v, rewriteSites body)
-                | LetArgsBase(v, body) -> LetArgsBase(v, rewriteSites body)
-                | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, rewriteSites body)
-                | Call(v, func, args, body) -> Call(v, func, args, rewriteSites body)
-                | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, rewriteSites body)
-                | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteSites body)
-                | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, rewriteSites body)
-                | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, rewriteSites body)
-                | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, rewriteSites thn, rewriteSites els)
-                | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, rewriteSites thn, rewriteSites els)
-                | Label(name, body) -> Label(name, rewriteSites body)
-                | MultiLabel nested -> MultiLabel(nested |> List.map (fun (name, pars, body) -> name, pars, rewriteSites body))
-                | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, rewriteSites body, rewriteSites after)
-                | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, rewriteSites body, rewriteSites afterBody)
-                | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
-                | PopCatch body -> PopCatch(rewriteSites body)
-                | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
-                | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, rewriteSites body)
-                | Goto _
-                | GotoArgs _ ->
-                    rewriteChain [] e
-                | Return _
-                | Throw _
-                | ThrowWithUnwind _ ->
-                    e
+            let rewriteSites body =
+                // In postorder a LetAtom's immediately preceding result is
+                // its body. A non-LetAtom ends the implicit assignment chain;
+                // no fact from another block or branch can escape it.
+                let mutable implicitSpecs = Map.empty
+                rewriteBottomUp (fun changed child node ->
+                    match node with
+                    | Goto label ->
+                        implicitSpecs <- Map.tryFind label labelSpecs |> Option.defaultValue Map.empty
+                        node
+                    | LetAtom(v, atom, body) when not implicitSpecs.IsEmpty ->
+                        if Map.containsKey v implicitSpecs then child body
+                        elif changed || literalOperand implicitSpecs atom then
+                            LetAtom(v, withLiteral implicitSpecs atom, child body)
+                        else node
+                    | _ ->
+                        implicitSpecs <- Map.empty
+                        match node with
+                        | GotoArgs(label, args) ->
+                            match Map.tryFind label labelSpecs, Map.tryFind label blockParams with
+                            | Some specs, Some pars when pars.Length = args.Length ->
+                                let args' =
+                                    List.zip pars args
+                                    |> List.choose (fun (p, atom) ->
+                                        if Map.containsKey p specs then None else Some(withLiteral specs atom))
+                                GotoArgs(label, args')
+                            | Some specs, _ -> GotoArgs(label, withLiterals specs args)
+                            | _ -> node
+                        | _ -> if changed then mapChildren child node else node) body
 
             let blocks' =
                 blocks
@@ -2031,7 +1840,7 @@ let private specializeConstantLabelParams expr =
                         name, pars, rewriteSites body)
             MultiLabel blocks'
 
-    go expr, { emptyStats with LabelConstParamsSpecialized = specialized }
+    rewriteLabelGroups specializeMultiLabel expr, { emptyStats with LabelConstParamsSpecialized = specialized }
 
 let private labelBoolParamSpecializationEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_BOOL_LABEL_PARAMS") <> "0"
@@ -2050,48 +1859,9 @@ let private specializeBoolLabelParams expr =
         let protectedLabels = collectReferencedLabels false expr
         let mutable specialized = 0L
 
-        let rec go e =
-            match e with
-            | MultiLabel blocks ->
-                let blocks0 = blocks |> List.map (fun (name, pars, body) -> name, pars, go body)
-                specializeMultiLabel blocks0
-            | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
-            | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
-            | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
-            | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
-            | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
-            | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
-            | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
-            | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
-            | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
-            | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-            | LetArgCount(v, body) -> LetArgCount(v, go body)
-            | LetArgsBase(v, body) -> LetArgsBase(v, go body)
-            | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
-            | Call(v, func, args, body) -> Call(v, func, args, go body)
-            | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
-            | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
-            | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
-            | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-            | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-            | Label(name, body) -> Label(name, go body)
-            | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
-            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-            | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
-            | PopCatch body -> PopCatch(go body)
-            | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
-            | Return _
-            | Goto _
-            | GotoArgs _
-            | Throw _
-            | ThrowWithUnwind _ ->
-                e
-
-        and specializeMultiLabel blocks =
+        let specializeMultiLabel group blocks =
             match blocks with
-            | [] -> MultiLabel []
+            | [] -> group
             | (entryName, _, _) :: _ ->
                 let blockNames =
                     blocks
@@ -2129,110 +1899,27 @@ let private specializeBoolLabelParams expr =
                     |> Map.ofList
 
                 if candidates.IsEmpty then
-                    MultiLabel blocks
+                    group
                 else
-                    let sites =
-                        System.Collections.Generic.Dictionary<string, ResizeArray<(VReg * Atom) list>>(System.StringComparer.Ordinal)
+                    let bad = System.Collections.Generic.HashSet<string>()
+                    let seen = System.Collections.Generic.HashSet<string>()
                     let blockParams =
                         blocks
-                        |> List.map (fun (name, pars, _) -> name, pars)
+                        |> List.choose (fun (name, pars, _) ->
+                            if Map.containsKey name candidates then Some(name, pars) else None)
                         |> Map.ofList
 
-                    let addSite label assignments =
-                        match sites.TryGetValue label with
-                        | true, entries -> entries.Add assignments
-                        | false, _ ->
-                            let entries = ResizeArray()
-                            entries.Add assignments
-                            sites.[label] <- entries
+                    iterLabelEdges blockParams blocks (fun label assignmentsRev ->
+                        seen.Add label |> ignore
+                        let param = candidates.[label].Param
+                        match assignmentsRev with
+                        | (v, atom) :: _ when v = param && atom <> Vreg param -> ()
+                        | _ -> bad.Add label |> ignore)
 
-                    let rec collectChain assignmentsRev e =
-                        match e with
-                        | LetAtom(v, atom, body) ->
-                            collectChain ((v, atom) :: assignmentsRev) body
-                        | Goto label ->
-                            addSite label (List.rev assignmentsRev)
-                        | GotoArgs(label, args) ->
-                            match Map.tryFind label blockParams with
-                            | Some pars when pars.Length = args.Length ->
-                                addSite label ((List.rev assignmentsRev) @ (List.zip pars args))
-                            | _ ->
-                                addSite label (List.rev assignmentsRev)
-                        | other ->
-                            collectSites other
-
-                    and collectSites e =
-                        match e with
-                        | LetAtom(v, atom, body) ->
-                            collectChain [v, atom] body
-                        | Goto label ->
-                            addSite label []
-                        | GotoArgs(label, args) ->
-                            match Map.tryFind label blockParams with
-                            | Some pars when pars.Length = args.Length -> addSite label (List.zip pars args)
-                            | _ -> addSite label []
-                        | LetPrim(_, _, _, body)
-                        | LetLoad(_, _, _, body)
-                        | Store(_, _, _, body)
-                        | LetPtrAdd(_, _, _, body)
-                        | LetHeapLoad(_, _, _, _, body)
-                        | HeapStore(_, _, _, _, body)
-                        | LetAllocPtr(_, body)
-                        | SetAllocPtr(_, body)
-                        | LetFuncAddr(_, _, body)
-                        | LetArgCount(_, body)
-                        | LetArgsBase(_, body)
-                        | LetICGet(_, _, _, _, body)
-                        | Call(_, _, _, body)
-                        | CallIndirect(_, _, _, body)
-                        | CallDirect(_, _, _, body)
-                        | JsCall(_, _, _, _, body)
-                        | JsCallIndirect(_, _, _, _, body)
-                        | Label(_, body)
-                        | PushCatch(_, body)
-                        | PopCatch body
-                        | LetJsNewArray(_, _, body)
-                        | LetHeapRecord(_, _, _, body) ->
-                            collectSites body
-                        | CaseTaggedBool(_, thn, els)
-                        | CaseRawBool(_, thn, els) ->
-                            collectSites thn
-                            collectSites els
-                        | MultiLabel nested ->
-                            nested |> List.iter (fun (_, _, body) -> collectSites body)
-                        | Loop(_, _, _, body, after) ->
-                            collectSites body
-                            collectSites after
-                        | PushCatchFrame(_, _, body, afterBody) ->
-                            collectSites body
-                            collectSites afterBody
-                        | Return _
-                        | Throw _
-                        | ThrowWithUnwind _ ->
-                            ()
-
-                    blocks |> List.iter (fun (_, _, body) -> collectSites body)
-
-                    let splitAssignments spec assignments =
-                        match List.rev assignments with
-                        | (v, atom) :: prefixRev when v = spec.Param && atom <> Vreg spec.Param ->
-                            Some(List.rev prefixRev, atom)
-                        | _ ->
-                            None
-
-                    let specs =
-                        candidates
-                        |> Map.filter (fun label spec ->
-                            match sites.TryGetValue label with
-                            | true, entries when entries.Count > 0 ->
-                                entries
-                                |> Seq.forall (fun assignments ->
-                                    splitAssignments spec assignments |> Option.isSome)
-                            | _ ->
-                                false)
+                    let specs = candidates |> Map.filter (fun label _ -> seen.Contains label && not (bad.Contains label))
 
                     if specs.IsEmpty then
-                        MultiLabel blocks
+                        group
                     else
                         let branchToSpec spec atom =
                             match atom with
@@ -2246,69 +1933,17 @@ let private specializeBoolLabelParams expr =
                             | Vreg _ ->
                                 rebuildCase spec.Raw atom (Goto spec.TrueLabel) (Goto spec.FalseLabel)
 
-                        let rec rewriteChain assignmentsRev e =
-                            match e with
-                            | LetAtom(v, atom, body) ->
-                                rewriteChain ((v, atom) :: assignmentsRev) body
-                            | Goto label ->
+                        let rewriteSites = rewriteNodes (fun node ->
+                            match node with
+                            | LetAtom(v, atom, Goto label) ->
                                 match Map.tryFind label specs with
-                                | Some spec ->
-                                    match splitAssignments spec (List.rev assignmentsRev) with
-                                    | Some(prefix, atom) ->
-                                        let target = branchToSpec spec atom
-                                        List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) prefix target
-                                    | None ->
-                                        List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (Goto label)
-                                | None ->
-                                    List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (Goto label)
-                            | GotoArgs(label, args) ->
-                                let edge =
-                                    match Map.tryFind label specs, Map.tryFind label blockParams with
-                                    | Some spec, Some [p] when p = spec.Param && args.Length = 1 ->
-                                        branchToSpec spec args.Head
-                                    | _ ->
-                                        GotoArgs(label, args)
-                                List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) edge
-                            | other ->
-                                List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (rewriteSites other)
-
-                        and rewriteSites e =
-                            match e with
-                            | LetAtom(v, atom, body) -> rewriteChain [v, atom] body
-                            | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, rewriteSites body)
-                            | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, rewriteSites body)
-                            | Store(width, ptr, value, body) -> Store(width, ptr, value, rewriteSites body)
-                            | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, rewriteSites body)
-                            | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, rewriteSites body)
-                            | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, rewriteSites body)
-                            | LetAllocPtr(v, body) -> LetAllocPtr(v, rewriteSites body)
-                            | SetAllocPtr(atom, body) -> SetAllocPtr(atom, rewriteSites body)
-                            | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, rewriteSites body)
-                            | LetArgCount(v, body) -> LetArgCount(v, rewriteSites body)
-                            | LetArgsBase(v, body) -> LetArgsBase(v, rewriteSites body)
-                            | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, rewriteSites body)
-                            | Call(v, func, args, body) -> Call(v, func, args, rewriteSites body)
-                            | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, rewriteSites body)
-                            | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteSites body)
-                            | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, rewriteSites body)
-                            | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, rewriteSites body)
-                            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, rewriteSites thn, rewriteSites els)
-                            | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, rewriteSites thn, rewriteSites els)
-                            | Label(name, body) -> Label(name, rewriteSites body)
-                            | MultiLabel nested -> MultiLabel(nested |> List.map (fun (name, pars, body) -> name, pars, rewriteSites body))
-                            | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, rewriteSites body, rewriteSites after)
-                            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, rewriteSites body, rewriteSites afterBody)
-                            | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
-                            | PopCatch body -> PopCatch(rewriteSites body)
-                            | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
-                            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, rewriteSites body)
-                            | Goto _
-                            | GotoArgs _ ->
-                                rewriteChain [] e
-                            | Return _
-                            | Throw _
-                            | ThrowWithUnwind _ ->
-                                e
+                                | Some spec when v = spec.Param && atom <> Vreg v -> branchToSpec spec atom
+                                | _ -> node
+                            | GotoArgs(label, [arg]) ->
+                                match Map.tryFind label specs with
+                                | Some spec -> branchToSpec spec arg
+                                | None -> node
+                            | _ -> node)
 
                         let blocks' =
                             blocks
@@ -2329,7 +1964,7 @@ let private specializeBoolLabelParams expr =
                                     [name, pars, rewriteSites body])
                         MultiLabel blocks'
 
-        go expr, { emptyStats with LabelBoolParamsSpecialized = specialized }
+        rewriteLabelGroups specializeMultiLabel expr, { emptyStats with LabelBoolParamsSpecialized = specialized }
 
 /// Expose raw comparisons to codegen and propagate their results in the
 /// dominated arms. The pass can be run independently of CSE and label cleanup.
@@ -2668,7 +2303,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
         vars |> List.iter (fun v -> invalidateAtomAlias v aliases)
 
     let dropPrunedGotoArgs (keepByLabel: Map<string, bool list>) expr =
-        let rec go e =
+        rewriteNodes (fun e ->
             match e with
             | GotoArgs(label, args) ->
                 match Map.tryFind label keepByLabel with
@@ -2679,46 +2314,11 @@ let private optimizeExpr foldBranches purePrimDce expr =
                     GotoArgs(label, args')
                 | _ ->
                     e
-            | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
-            | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
-            | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
-            | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
-            | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
-            | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
-            | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
-            | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
-            | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
-            | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-            | LetArgCount(v, body) -> LetArgCount(v, go body)
-            | LetArgsBase(v, body) -> LetArgsBase(v, go body)
-            | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
-            | Call(v, func, args, body) -> Call(v, func, args, go body)
-            | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
-            | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
-            | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
-            | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-            | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-            | Label(name, body) -> Label(name, go body)
-            | MultiLabel blocks ->
-                MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
-            | Loop(loopVars, initValues, condition, body, after) ->
-                Loop(loopVars, initValues, condition, go body, go after)
-            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-                PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-            | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
-            | PopCatch body -> PopCatch(go body)
-            | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
-            | Return _
-            | Goto _
-            | Throw _
-            | ThrowWithUnwind _ ->
-                e
-        go expr
+            | _ -> e) expr
 
-    let rec goWithAliases (initialAliases: System.Collections.Generic.Dictionary<VReg, Atom>) expr =
-        let aliases = copyAtomAliases initialAliases
+    let work = System.Collections.Generic.Stack<unit -> unit>()
+    let results = System.Collections.Generic.Stack<Expr * Set<VReg>>()
+    let rec goWithAliases (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) expr =
         let subst = substAtom aliases
         let substList = substAtoms aliases
         let bind v = invalidateAtomAlias v aliases
@@ -2893,124 +2493,97 @@ let private optimizeExpr foldBranches purePrimDce expr =
                     else
                         LetHeapRecord(v, record, elems', body'), Set.union (atomsUse elems') (Set.remove v bodyFree))
                 current <- body
+            | Label(name, body) ->
+                frames.Add(fun (body', free) -> Label(name, body'), free)
+                current <- body
             | _ ->
                 scanning <- false
 
-        let mutable result =
-            match current with
-            | CaseTaggedBool(Lit cond, thn, els) when foldBranches ->
-                match tryTaggedBoolLiteral cond with
-                | Some true ->
-                    stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
-                    goWithAliases aliases thn
-                | Some false ->
-                    stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
-                    goWithAliases aliases els
-                | None ->
-                    let thn', thnFree = goWithAliases aliases thn
-                    let els', elsFree = goWithAliases aliases els
-                    CaseTaggedBool(Lit cond, thn', els'), Set.union thnFree elsFree
-            | CaseRawBool(Lit cond, thn, els) when foldBranches ->
-                match tryRawBoolLiteral cond with
-                | Some true ->
-                    stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
-                    goWithAliases aliases thn
-                | Some false ->
-                    stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
-                    goWithAliases aliases els
-                | None ->
-                    let thn', thnFree = goWithAliases aliases thn
-                    let els', elsFree = goWithAliases aliases els
-                    CaseRawBool(Lit cond, thn', els'), Set.union thnFree elsFree
-            | CaseTaggedBool(cond, thn, els)
-            | CaseRawBool(cond, thn, els) ->
-                let raw = match current with CaseRawBool _ -> true | _ -> false
+        let finish result =
+            let mutable value = result
+            for i = frames.Count - 1 downto 0 do value <- frames.[i] value
+            results.Push value
+        let pair build first second =
+            work.Push(fun () ->
+                let right = results.Pop()
+                finish (build (results.Pop()) right))
+            work.Push second
+            work.Push first
+        match current with
+        | CaseTaggedBool(cond, thn, els) | CaseRawBool(cond, thn, els) ->
+            let raw = match current with CaseRawBool _ -> true | _ -> false
+            let chosen =
+                match cond with
+                | Lit n when foldBranches -> if raw then tryRawBoolLiteral n else tryTaggedBoolLiteral n
+                | _ -> None
+            match chosen with
+            | Some takeThen ->
+                stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
+                if frames.Count <> 0 then work.Push(fun () -> finish (results.Pop()))
+                work.Push(fun () -> goWithAliases aliases (if takeThen then thn else els))
+            | None ->
                 let cond' = subst cond
-                let thn', thnFree = goWithAliases aliases thn
-                let els', elsFree = goWithAliases aliases els
-                rebuildCase raw cond' thn' els', Set.union (atomUses cond') (Set.union thnFree elsFree)
-            | Return atom ->
-                let atom' = subst atom
-                Return atom', atomUses atom'
-            | Label(name, body) ->
-                let body', bodyFree = goWithAliases aliases body
-                Label(name, body'), bodyFree
-            | Goto _ ->
-                current, Set.empty
-            | GotoArgs(_, args) ->
-                let args' = substList args
-                match current with
-                | GotoArgs(name, _) -> GotoArgs(name, args'), atomsUse args'
-                | _ -> current, atomsUse args'
-            | MultiLabel blocks ->
+                pair (fun (t, tf) (e, ef) -> rebuildCase raw cond' t e, Set.union (atomUses cond') (Set.union tf ef))
+                    (fun () -> goWithAliases (copyAtomAliases aliases) thn)
+                    (fun () -> goWithAliases aliases els)
+        | Return atom ->
+            let atom' = subst atom
+            finish (Return atom', atomUses atom')
+        | Goto _ -> finish (current, Set.empty)
+        | GotoArgs(name, args) ->
+            let args' = substList args
+            finish (GotoArgs(name, args'), atomsUse args')
+        | MultiLabel blocks ->
+            let reversed = List.rev blocks
+            work.Push(fun () ->
                 let mutable free = Set.empty
-                let analyzed =
-                    blocks
-                    |> List.map (fun (name, pars, body) ->
-                        let blockAliases = copyAtomAliases aliases
-                        dropAtomAliasesFor pars blockAliases
-                        let body', bodyFree = goWithAliases blockAliases body
-                        let keepMask = pars |> List.map (fun p -> Set.contains p bodyFree)
-                        let pars' =
-                            List.zip pars keepMask
-                            |> List.choose (fun (p, keep) -> if keep then Some p else None)
-                        let removed = pars.Length - pars'.Length
-                        if removed > 0 then
-                            stats <- { stats with MultiLabelParamsRemoved = stats.MultiLabelParamsRemoved + int64 removed }
-                        free <- Set.union free (Set.difference bodyFree (Set.ofList pars'))
-                        name, pars', keepMask, body')
-                let keepByLabel =
-                    analyzed
-                    |> List.map (fun (name, _, keepMask, _) -> name, keepMask)
-                    |> Map.ofList
-                let blocks' =
-                    analyzed
-                    |> List.map (fun (name, pars, _, body) ->
-                        name, pars, dropPrunedGotoArgs keepByLabel body)
-                MultiLabel blocks', free
-            | Loop(loopVars, initValues, condition, body, after) ->
-                let initValues' = substList initValues
-                let condition' = subst condition
-                let bodyAliases = copyAtomAliases aliases
-                dropAtomAliasesFor loopVars bodyAliases
-                let body', bodyFree = goWithAliases bodyAliases body
-                let after', afterFree = goWithAliases aliases after
-                let loopBound = Set.ofList loopVars
-                let free =
-                    Set.unionMany [
-                        atomsUse initValues'
-                        atomUses condition'
-                        Set.difference bodyFree loopBound
-                        afterFree
-                    ]
-                Loop(loopVars, initValues', condition', body', after'), free
-            | Throw(_, value) ->
-                let value' = subst value
-                match current with
-                | Throw(contLabel, _) -> Throw(contLabel, value'), atomUses value'
-                | _ -> current, atomUses value'
-            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-                let ctxAddr' = subst ctxAddr
-                let body', bodyFree = goWithAliases aliases body
-                let afterBody', afterFree = goWithAliases aliases afterBody
-                PushCatchFrame(ctxAddr', handlerLabel, body', afterBody'), Set.unionMany [ atomUses ctxAddr'; bodyFree; afterFree ]
-            | ThrowWithUnwind(ctxAddr, value) ->
-                let ctxAddr' = subst ctxAddr
-                let value' = subst value
-                ThrowWithUnwind(ctxAddr', value'), Set.union (atomUses ctxAddr') (atomUses value')
-            | _ ->
-                current, Set.empty
+                let mutable rebuilt = []
+                let mutable keepByLabel = Map.empty
+                for name, pars, _ in reversed do
+                    let body', bodyFree = results.Pop()
+                    let pars' = pars |> List.filter (fun p -> Set.contains p bodyFree)
+                    let removed = pars.Length - pars'.Length
+                    if removed <> 0 then
+                        stats <- { stats with MultiLabelParamsRemoved = stats.MultiLabelParamsRemoved + int64 removed }
+                        keepByLabel <- Map.add name (pars |> List.map (fun p -> Set.contains p bodyFree)) keepByLabel
+                    free <- Set.union free (Set.difference bodyFree (Set.ofList pars'))
+                    rebuilt <- (name, pars', body') :: rebuilt
+                if not keepByLabel.IsEmpty then
+                    rebuilt <- rebuilt |> List.map (fun (n, ps, b) -> n, ps, dropPrunedGotoArgs keepByLabel b)
+                finish (MultiLabel rebuilt, free))
+            for _, pars, body in reversed do
+                work.Push(fun () ->
+                    let blockAliases = copyAtomAliases aliases
+                    dropAtomAliasesFor pars blockAliases
+                    goWithAliases blockAliases body)
+        | Loop(loopVars, initValues, condition, body, after) ->
+            let initValues' = substList initValues
+            let condition' = subst condition
+            let bodyAliases = copyAtomAliases aliases
+            dropAtomAliasesFor loopVars bodyAliases
+            pair (fun (body', bodyFree) (after', afterFree) ->
+                Loop(loopVars, initValues', condition', body', after'),
+                Set.unionMany [atomsUse initValues'; atomUses condition'; Set.difference bodyFree (Set.ofList loopVars); afterFree])
+                (fun () -> goWithAliases bodyAliases body)
+                (fun () -> goWithAliases aliases after)
+        | Throw(label, value) ->
+            let value' = subst value
+            finish (Throw(label, value'), atomUses value')
+        | PushCatchFrame(ctxAddr, handlerLabel, body, after) ->
+            let ctxAddr' = subst ctxAddr
+            pair (fun (b, bf) (a, af) ->
+                PushCatchFrame(ctxAddr', handlerLabel, b, a), Set.unionMany [atomUses ctxAddr'; bf; af])
+                (fun () -> goWithAliases (copyAtomAliases aliases) body)
+                (fun () -> goWithAliases aliases after)
+        | ThrowWithUnwind(ctxAddr, value) ->
+            let ctxAddr' = subst ctxAddr
+            let value' = subst value
+            finish (ThrowWithUnwind(ctxAddr', value'), Set.union (atomUses ctxAddr') (atomUses value'))
+        | _ -> finish (current, Set.empty)
 
-        for i = frames.Count - 1 downto 0 do
-            result <- frames.[i] result
-
-        result
-
-    let go expr =
-        goWithAliases (System.Collections.Generic.Dictionary<VReg, Atom>()) expr
-
-    let optimized, _ = go expr
-    optimized, stats
+    goWithAliases (System.Collections.Generic.Dictionary<VReg, Atom>()) expr
+    while work.Count <> 0 do (work.Pop())()
+    fst (results.Pop()), stats
 
 let optionsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPTIMIZE") <> "0"
