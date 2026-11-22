@@ -871,6 +871,10 @@ let private cseExpr expr =
             result <- frames.[i] result
         result
 
+    // Branches and nested label groups can be thousands deep even when each
+    // individual straight-line run is short. Rebuild them in postorder.
+    let work = System.Collections.Generic.Stack<unit -> unit>()
+    let results = System.Collections.Generic.Stack<Expr>()
     let rec go
         (aliases: System.Collections.Generic.Dictionary<VReg, Atom>)
         (cse: System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>)
@@ -1272,27 +1276,27 @@ let private cseExpr expr =
             | _ ->
                 scanning <- false
 
-        let terminal =
-            match current with
+        let finish node = results.Push(rebuildFrames frames node)
+        let pair build first second =
+            work.Push(fun () ->
+                let right = results.Pop()
+                finish (build (results.Pop()) right))
+            work.Push second
+            work.Push first
+        let fresh body = go (System.Collections.Generic.Dictionary()) (System.Collections.Generic.Dictionary())
+                             (System.Collections.Generic.Dictionary()) (System.Collections.Generic.Dictionary()) body
+        match current with
             | CaseTaggedBool(cond, thn, els)
             | CaseRawBool(cond, thn, els) ->
                 let raw = match current with CaseRawBool _ -> true | _ -> false
                 let cond' = subst cond
-                rebuildCase
-                    raw
-                    cond'
-                    (go (copyAliases aliases) (copyCse cse) (copyAggregateFields aggregateFields) (copyRanges ranges) thn)
-                    (go (copyAliases aliases) (copyCse cse) (copyAggregateFields aggregateFields) (copyRanges ranges) els)
+                pair (rebuildCase raw cond')
+                    (fun () -> go (copyAliases aliases) (copyCse cse) (copyAggregateFields aggregateFields) (copyRanges ranges) thn)
+                    (fun () -> go aliases cse aggregateFields ranges els)
 
             | Label(name, body) ->
-                Label(
-                    name,
-                    go
-                        (System.Collections.Generic.Dictionary<VReg, Atom>())
-                        (System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>())
-                        (System.Collections.Generic.Dictionary<VReg, Atom array>())
-                        (System.Collections.Generic.Dictionary<VReg, IntRange>())
-                        body)
+                work.Push(fun () -> finish (Label(name, results.Pop())))
+                work.Push(fun () -> fresh body)
 
             | MultiLabel blocks ->
                 let carryAggregateFields =
@@ -1302,9 +1306,14 @@ let private cseExpr expr =
                         inferMultiLabelParamRanges blocks
                     else
                         Map.empty
-                let blocks' =
-                    blocks
-                    |> List.map (fun (name, pars, body) ->
+                let reversed = List.rev blocks
+                work.Push(fun () ->
+                    let mutable rebuilt = []
+                    for name, pars, _ in reversed do
+                        rebuilt <- (name, pars, results.Pop()) :: rebuilt
+                    finish (MultiLabel rebuilt))
+                for name, pars, body in reversed do
+                    work.Push(fun () ->
                         let aliases' = System.Collections.Generic.Dictionary<VReg, Atom>()
                         let cse' = System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>()
                         let aggregateFields' =
@@ -1322,61 +1331,40 @@ let private cseExpr expr =
                         | None ->
                             ()
                         dropAliasesFor pars aliases' cse' aggregateFields'
-                        name, pars, go aliases' cse' aggregateFields' ranges' body)
-                MultiLabel blocks'
+                        go aliases' cse' aggregateFields' ranges' body)
 
             | Loop(loopVars, initValues, condition, body, after) ->
                 let initValues' = substList initValues
                 let condition' = subst condition
-                let emptyAliases () = System.Collections.Generic.Dictionary<VReg, Atom>()
-                let emptyCse () = System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>()
-                let emptyAggregateFields () = System.Collections.Generic.Dictionary<VReg, Atom array>()
-                let emptyRanges () = System.Collections.Generic.Dictionary<VReg, IntRange>()
-                Loop(
-                    loopVars,
-                    initValues',
-                    condition',
-                    go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) (emptyRanges()) body,
-                    go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) (emptyRanges()) after)
+                pair (fun b a -> Loop(loopVars, initValues', condition', b, a))
+                    (fun () -> fresh body) (fun () -> fresh after)
 
             | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
                 let ctxAddr' = subst ctxAddr
-                let emptyAliases () = System.Collections.Generic.Dictionary<VReg, Atom>()
-                let emptyCse () = System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>()
-                let emptyAggregateFields () = System.Collections.Generic.Dictionary<VReg, Atom array>()
-                let emptyRanges () = System.Collections.Generic.Dictionary<VReg, IntRange>()
-                PushCatchFrame(
-                    ctxAddr',
-                    handlerLabel,
-                    go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) (emptyRanges()) body,
-                    go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) (emptyRanges()) afterBody)
+                pair (fun b a -> PushCatchFrame(ctxAddr', handlerLabel, b, a))
+                    (fun () -> fresh body) (fun () -> fresh afterBody)
 
             | Return atom ->
-                Return(subst atom)
+                finish (Return(subst atom))
 
             | Goto _ ->
-                current
+                finish current
             | GotoArgs(name, args) ->
-                GotoArgs(name, args |> List.map subst)
+                finish (GotoArgs(name, args |> List.map subst))
 
             | Throw(contLabel, value) ->
-                Throw(contLabel, subst value)
+                finish (Throw(contLabel, subst value))
 
             | ThrowWithUnwind(ctxAddr, value) ->
-                ThrowWithUnwind(subst ctxAddr, subst value)
+                finish (ThrowWithUnwind(subst ctxAddr, subst value))
 
             | _ ->
-                current
+                finish current
 
-        rebuildFrames frames terminal
-
-    go
-        (System.Collections.Generic.Dictionary<VReg, Atom>())
-        (System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>())
-        (System.Collections.Generic.Dictionary<VReg, Atom array>())
-        (System.Collections.Generic.Dictionary<VReg, IntRange>())
-        expr,
-    stats
+    go (System.Collections.Generic.Dictionary()) (System.Collections.Generic.Dictionary())
+       (System.Collections.Generic.Dictionary()) (System.Collections.Generic.Dictionary()) expr
+    while work.Count > 0 do (work.Pop())()
+    results.Pop(), stats
 
 let private jumpLabelCleanupEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_JUMP_LABELS") <> "0"
