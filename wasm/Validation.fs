@@ -19,7 +19,7 @@ let internal moduleAst (m: ValidatedModule) = m.Ast
 /// Immutable after validation: null slots are -1; an out-of-bounds initializer
 /// makes instantiation fail rather than making the binary invalid.
 let internal initialTable (m: ValidatedModule) : int[] option = m.InitialTable
-/// Fixed work charged on each checked function entry, indexed by function definition.
+/// Fixed work charged on each checked function entry, indexed by module function index.
 let internal functionCharges (m: ValidatedModule) : int[] = m.FunctionCharges
 
 /// In export-section order; several names may refer to the same export target.
@@ -551,6 +551,11 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }
     struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow)
 
+let private boundarySignature (signature: FuncType) =
+    if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
+        reject "Only i32 Wasm parameters and results may be exposed to the host"
+    struct (signature.Params.Length, not signature.Results.IsEmpty)
+
 let private decode (data: byte[]) =
     if isNull data then reject "Null Wasm input"
     if data.Length > MaxBytes then reject "Wasm module exceeds 64 KiB"
@@ -558,6 +563,9 @@ let private decode (data: byte[]) =
     for b in [| 0uy; 97uy; 115uy; 109uy; 1uy; 0uy; 0uy; 0uy |] do
         if r.Byte() <> b then reject "Invalid Wasm magic or version"
     let mutable types = [||]
+    let mutable imports: Import[] = [||]
+    // Function indices always name imports first, even without a function section.
+    let mutable functionTypes = [||]
     let mutable functions = [||]
     let mutable tables: TableType[] = [||]
     let mutable table = Some Array.empty<int>
@@ -584,7 +592,20 @@ let private decode (data: byte[]) =
                 let ps = vec s MaxParameters (fun () -> valueType (s.Byte()))
                 let rs = vec s 1 (fun () -> valueType (s.Byte()))
                 { Params = List.ofArray ps; Results = List.ofArray rs })
-        | 3 -> functions <- vec s MaxFunctions (fun () -> typeIndex types s)
+        | 2 ->
+            let count = s.Count(MaxFunctions)
+            functionTypes <- Array.zeroCreate count
+            imports <- Array.init count (fun index ->
+                let moduleName = s.Name()
+                let name = s.Name()
+                if s.Byte() <> 0uy then reject "Only Wasm function imports are supported"
+                let ti = typeIndex types s
+                boundarySignature types.[ti] |> ignore
+                functionTypes.[index] <- ti
+                { Module = moduleName; Name = name; Desc = ImportFunc ti })
+        | 3 ->
+            functions <- vec s (MaxFunctions - imports.Length) (fun () -> typeIndex types s)
+            functionTypes <- if imports.Length = 0 then functions else Array.append functionTypes functions
         | 4 ->
             tables <- vec s 1 (fun () ->
                 if s.Byte() <> 0x70uy then reject "Only Wasm funcref tables are supported"
@@ -609,7 +630,7 @@ let private decode (data: byte[]) =
                 let desc =
                     match kind with
                     | 0uy ->
-                        if index >= uint32 functions.Length then reject "Invalid Wasm function export index"
+                        if index >= uint32 functionTypes.Length then reject "Invalid Wasm function export index"
                         // Boundary signatures are checked together with final table targets below.
                         ExportFunc(int index)
                     | 1uy ->
@@ -638,7 +659,7 @@ let private decode (data: byte[]) =
                 | _ -> ()
                 let indices = List.init count (fun i ->
                     let index = s.U32()
-                    if index >= uint32 functions.Length then reject "Invalid Wasm element function index"
+                    if index >= uint32 functionTypes.Length then reject "Invalid Wasm element function index"
                     match table with
                     | Some slots -> slots.[int offset + i] <- int index
                     | None -> ()
@@ -660,14 +681,11 @@ let private decode (data: byte[]) =
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
-    let callable = Array.create functions.Length (struct (-1, false))
+    let callable = Array.create functionTypes.Length (struct (-1, false))
     let expose index =
         let struct (arity, _) = callable.[index]
         if arity < 0 then
-            let signature = types.[functions.[index]]
-            if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
-                reject "Only i32 Wasm parameters and results may be exposed to the host"
-            callable.[index] <- struct (signature.Params.Length, not signature.Results.IsEmpty)
+            callable.[index] <- boundarySignature types.[functionTypes.[index]]
     let mutable tableExported = false
     for e in exports do
         match e.Desc with
@@ -679,19 +697,23 @@ let private decode (data: byte[]) =
         for index in slots do
             if index >= 0 then expose index
     | _ -> ()
-    let charges = Array.zeroCreate<int> code.Length
+    let charges = Array.zeroCreate<int> functionTypes.Length
+    for i = 0 to imports.Length - 1 do
+        charges.[i] <- 1 + types.[functionTypes.[i]].Params.Length
     let mutable total = 0
     let mutable usesMemoryGrow = false
     let bodies = List.init code.Length (fun i ->
+        let index = imports.Length + i
         let struct (body, size, charge, grows) =
-            decodeBody types functions globals (memories.Length <> 0) memoryExported (tables.Length <> 0) i code.[i]
+            decodeBody types functionTypes globals (memories.Length <> 0) memoryExported (tables.Length <> 0) index code.[i]
         usesMemoryGrow <- usesMemoryGrow || grows
         total <- total + size
         if total > MaxInstructions then reject "Too many total Wasm instructions"
-        charges.[i] <- charge
+        charges.[index] <- charge
         body)
     let ast = { emptyModule with
                     Types = List.ofArray types
+                    Imports = List.ofArray imports
                     Functions = List.ofArray functions
                     Tables = List.ofArray tables
                     Elements = elements

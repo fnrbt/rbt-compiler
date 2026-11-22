@@ -2085,7 +2085,12 @@ and private injectArguments (parameters: string list) (body: Stmt list) : string
         let aliases =
             cleanParams |> List.mapi (fun i p ->
                 SVar(p, Some (EIndex(EVar "arguments", ENumber(float i)))))
-        (["...arguments"], aliases @ body)
+        // Keep the source directive prologue first. Otherwise reading arguments
+        // turns a strict function into a sloppy one before JS IR sees its body.
+        let rec insert = function
+            | (SExpr(EString _) as directive) :: rest -> directive :: insert rest
+            | rest -> aliases @ rest
+        (["...arguments"], insert body)
     else (parameters, body)
 
 and private parseFunctionDecl state =

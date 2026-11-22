@@ -350,6 +350,23 @@ let testExecution() =
     assertEqual "validated signed underflow" Int32.MaxValue (nativeAdd.Invoke(0, [|Int32.MinValue; -1|]))
     rejectsArgument "validated bad export" (fun () -> nativeAdd.Invoke(1, [|20; 22|]) |> ignore)
     rejectsArgument "validated bad arity" (fun () -> nativeAdd.Invoke(0, [|20|]) |> ignore)
+    // f(x) = imported h(x) + x. A nested invocation must preserve the outer x and
+    // share its depth budget, even when h dispatches into a different instance.
+    let importBytes = Convert.FromHexString("0061736d0100000001060160017f017f02070101650168000003020100070501016600010a0b0109002000100020006a0b")
+    use importModule = compile "reentrant native function import" importBytes
+    let mutable again : int32 -> int32 = id
+    use firstImport = importModule.Instantiate(fun i args ->
+        assertEqual "callback ordinal" 0 i
+        if args.[0] = 0 then 42 else again (args.[0]-1))
+    use secondImport = importModule.Instantiate(fun _ args -> firstImport.Invoke(1,args))
+    again <- fun n -> secondImport.Invoke(1,[|n|])
+    assertEqual "nested cross-instance arguments" 46 (firstImport.Invoke(1,[|2|]))
+    let exhausted =
+        try firstImport.Invoke(1,[|1000|]) |> ignore; false
+        with WasmCompile.WasmTrap WasmCompile.Trap.CallDepth -> true
+    assertEqual "callback recursion shares native depth limit" true exhausted
+    assertEqual "callback depth trap does not poison instance" 43 (firstImport.Invoke(1,[|1|]))
+    printfn "PASS checked reentrant Wasm imports"
     use callModule = compile "call_sub" directCall
     use nativeCall = callModule.Instantiate()
     let conditional body = binary [([i32], [i32])] [0] true "f" 0 [body]
@@ -402,6 +419,14 @@ let testExecution() =
         with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> true
     assertEqual "loop budget interrupts an otherwise finite call" true exhausted
     assertEqual "fresh budget after a trap" 42 (countdown.Invoke(0, [|1|]))
+    use budgetImport = importModule.Instantiate(fun _ args ->
+        countdown.Invoke(0,args) |> ignore
+        countdown.Invoke(0,args))
+    let sharedFuel =
+        try budgetImport.Invoke(1,[|55000|]) |> ignore; false
+        with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> true
+    assertEqual "sibling calls from one callback share execution fuel" true sharedFuel
+    assertEqual "fresh fuel on next imported call" 43 (budgetImport.Invoke(1,[|1|]))
     let twice = binary [([i32], [i32])] [0; 0] false "twice" 1
                     [countdownBody; [32uy; 0uy; 16uy; 0uy; 26uy; 32uy; 0uy; 16uy; 0uy; 15uy; 0uy]]
     use twiceModule = compile "shared fuel" twice

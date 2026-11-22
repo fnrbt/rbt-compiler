@@ -20,8 +20,15 @@ let private requireWasmHighLangModule context (module': HL.Module) =
 /// Native pointers and the invocation's fuel and work counters precede the JIT context.
 /// The common context itself must still end exactly where the JIT heap begins.
 module internal InstanceLayout =
+    /// A module-local native adapter implements this builtin for checked instances.
     [<Literal>]
-    let PrefixSize = 64
+    let ImportBuiltin = "wasm_import_call"
+    [<Literal>]
+    let PrefixSize = 80
+    [<Literal>]
+    let DepthOffset = -80
+    [<Literal>]
+    let ImportBridgeOffset = -72
     [<Literal>]
     let MemoryLengthOffset = -64
     [<Literal>]
@@ -60,6 +67,8 @@ module internal TrapReason =
     let InvalidConversion = 9L
     [<Literal>]
     let CallDepth = 10L
+    [<Literal>]
+    let ImportFailure = 11L
 
 let private instancePointer instance (offset: int) =
     HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.PtrAdd(instance, HL.Const (int64 offset)))
@@ -171,9 +180,8 @@ let private trapPending (memory: CheckedMemory) =
 
 /// The same slot is used by every callee. Putting this guard inside HL.Loop
 /// charges the first iteration and every Continue, whatever its label depth.
-let private chargeFuel ctx (memory: CheckedMemory) body =
+let private chargeFuel fuel (memory: CheckedMemory) body =
     let slot = HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.FuelOffset))
-    let fuel = Ident.genStated (fresh ctx "remaining_fuel") ValueKind.Int
     let decrement = HL.Op(ISub W64, [HL.Var fuel; HL.Const 1L])
     HL.Let([fuel], HL.Load(W64, LoadKind.stated ValueKind.Int, slot),
            HL.IfRawBool(HL.Var fuel, HL.Seq(HL.Store(W64, slot, decrement), body),
@@ -181,15 +189,16 @@ let private chargeFuel ctx (memory: CheckedMemory) body =
 
 /// Depth belongs to the call chain, not the instance: sibling calls see the
 /// same allowance even when a callee returns early. Work is shared by all calls.
-let private guardEntry ctx memory weight body =
+let private guardEntry memory weight body =
     let slot = HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.WorkOffset))
-    let work = Ident.genStated (fresh ctx "remaining_work") ValueKind.Int
+    let work = Ident.genStated "entry_work" ValueKind.Int
+    let fuel = Ident.genStated "entry_fuel" ValueKind.Int
     let cost = HL.Const (int64 weight)
     let enough = HL.Op(ICmp(W64, Ge), [HL.Var work; cost])
     let debit = HL.Store(W64, slot, HL.Op(ISub W64, [HL.Var work; cost]))
     HL.IfRawBool(HL.Var memory.RemainingDepth,
                  HL.Let([work], HL.Load(W64, LoadKind.stated ValueKind.Int, slot),
-                        HL.IfRawBool(enough, HL.Seq(debit, chargeFuel ctx memory body),
+                        HL.IfRawBool(enough, HL.Seq(debit, chargeFuel fuel memory body),
                                      trap memory TrapReason.FuelExhausted)),
                  trap memory TrapReason.CallDepth)
 
@@ -434,6 +443,14 @@ let private callArgs (ctx: Context) args =
     | Some memory ->
         memory.Instance :: HL.Op(ISub W64, [HL.Var memory.RemainingDepth; HL.Const 1L]) :: args
     | None -> ctx.MemBase :: args
+
+let private importFunctionTypes (m: Wasm.Module) =
+    m.Imports |> List.choose (fun imp ->
+        match imp.Desc with Wasm.ImportFunc ti -> Some ti | _ -> None)
+
+let private functionName importCount index =
+    if index < importCount then Ident.genStated (sprintf "__wasm_import_%d" index) ValueKind.Int
+    else Ident.genStated (sprintf "__wasm_func_%d" (index - importCount)) ValueKind.Int
 
 /// A callee's guard returns from that callee only. Every direct caller must
 /// inspect the shared flag before any continuation (including another store).
@@ -935,30 +952,13 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         id, { ctx with Stack = [HL.Return [value]] }
 
     | Wasm.Call funcIdx ->
-        // Check if calling imported function or defined function
-        if funcIdx < ctx.NumImportedFuncs then
-            // Calling an import - use stub
-            let funcName = Ident.gen (sprintf "__wasm_import_%d" funcIdx)
-            let typeIdx = ctx.ImportFuncTypes.[funcIdx]
-            let funcType = ctx.FuncTypes.[typeIdx]
-            let arity = funcType.Params.Length
-
-            let args, ctx1 = popN arity ctx
-            let callExpr = HL.WasmCall(HL.Var funcName, callArgs ctx args)
-
-            translateCall ctx1 funcType callExpr
-        else
-            // Calling defined function
-            let actualIdx = funcIdx - ctx.NumImportedFuncs
-            let funcName = Ident.gen (sprintf "__wasm_func_%d" actualIdx)
-            let typeIdx = ctx.FuncTypeIndices.[actualIdx]
-            let funcType = ctx.FuncTypes.[typeIdx]
-            let arity = funcType.Params.Length
-
-            let args, ctx1 = popN arity ctx
-            let callExpr = HL.WasmCall(HL.Var funcName, callArgs ctx args)
-
-            translateCall ctx1 funcType callExpr
+        let typeIdx =
+            if funcIdx < ctx.NumImportedFuncs then ctx.ImportFuncTypes.[funcIdx]
+            else ctx.FuncTypeIndices.[funcIdx - ctx.NumImportedFuncs]
+        let funcType = ctx.FuncTypes.[typeIdx]
+        let args, rest = popN funcType.Params.Length ctx
+        let callee = HL.Var (functionName ctx.NumImportedFuncs funcIdx)
+        translateCall rest funcType (HL.WasmCall(callee, callArgs ctx args))
 
     | Wasm.CallIndirect(typeIdx, _tableIdx) ->
         let funcType = ctx.FuncTypes.[typeIdx]
@@ -1379,7 +1379,8 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
             frame ctx bt (fun exit body -> HL.Block(body exit instructions))
         | Wasm.Loop(bt, instructions) ->
             // Wasm fallthrough exits; only a branch to the loop label repeats.
-            frame ctx bt (fun _ body -> HL.Loop(chargeFuel ctx memory (body Restart instructions)))
+            let fuel = Ident.genStated (fresh ctx "remaining_fuel") ValueKind.Int
+            frame ctx bt (fun _ body -> HL.Loop(chargeFuel fuel memory (body Restart instructions)))
         | Wasm.If(bt, yes, no) ->
             let cond, outer = pop ctx
             frame outer bt (fun exit body ->
@@ -1467,11 +1468,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispa
             imported @ defined
 
     // Get imported function type indices
-    let importFuncTypes =
-        m.Imports |> List.choose (fun imp ->
-            match imp.Desc with
-            | Wasm.ImportFunc typeIdx -> Some typeIdx
-            | _ -> None)
+    let importFuncTypes = importFunctionTypes m
 
     let numImportedFuncs = importFuncTypes.Length
 
@@ -1511,7 +1508,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispa
 
     let finalBody =
         match checkedMemory with
-        | Some memory -> guardEntry ctx memory checkedModule.Value.Charges.[funcIdx] withLocals
+        | Some memory -> guardEntry memory checkedModule.Value.Charges.[numImportedFuncs + funcIdx] withLocals
         | None when hasResult -> HL.Return [withLocals]
         | None -> HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
@@ -1523,39 +1520,48 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispa
 let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) =
     translateFuncWithMemory None Map.empty m funcIdx func
 
-/// Generate stub functions for imports (return 0) as LetRec-compatible tuples
-let generateImportStubs (m: Wasm.Module) : (Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr) list =
-    let mutable idx = 0
-    m.Imports |> List.choose (fun imp ->
-        match imp.Desc with
-        | Wasm.ImportFunc typeIdx ->
-            let funcType = m.Types.[typeIdx]
-            let paramNames =
-                Ident.genStated "mem_base" ValueKind.RawAddr ::
-                (funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int))
-            let stub =
-                (Ident.genStated (sprintf "__wasm_import_%d" idx) ValueKind.Int,
-                 HL.Params.plain paramNames,
-                 None,
-                 HL.Return [HL.Const 0L])
-            idx <- idx + 1
-            Some stub
-        | _ -> None)
+let private requireNoUnlinkedImports (m: Wasm.Module) =
+    if not m.Imports.IsEmpty then invalidArg (nameof m) "Wasm imports require a linked instance"
+
+/// The checked boundary passes only untraced integer bits and a native context.
+/// Slot zero selects the import; the managed callback copies its arguments before
+/// entering user code (which may reenter Wasm and reuse these slots).
+let private generateCheckedImports (layout: CheckedModule) (m: Wasm.Module) importTypes =
+    importTypes |> List.mapi (fun index typeIdx ->
+        let signature = m.Types.[typeIdx]
+        let instance = Ident.genStated "instance" ValueKind.RawAddr
+        let depth = Ident.genStated "depth" ValueKind.Int
+        let args = Ident.genStated "import_args" ValueKind.RawAddr
+        let result = Ident.genStated "import_result" ValueKind.Int
+        let parameters = signature.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
+        let memory = { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
+                       Instance = HL.Var instance; RemainingDepth = depth }
+        let store i value =
+            HL.Store(W64, HL.PtrAdd(HL.Var args, HL.Const (8L * int64 i)), value)
+        let call = HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics InstanceLayout.ImportBuiltin [memory.Instance]
+        let returnValue = if signature.Results.IsEmpty then HL.Const 0L else unsignedI32 (HL.Var result)
+        let invoke =
+            HL.Let([result], call,
+                   HL.IfRawBool(trapPending memory, HL.Return [HL.Const 0L], HL.Return [returnValue]))
+        let rec marshalArgs slot = function
+            | [] -> invoke
+            | p :: rest -> HL.Seq(store slot (HL.Var p), marshalArgs (slot + 1) rest)
+        let publishDepth =
+            HL.Store(W64, HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.DepthOffset)),
+                     HL.Op(ISub W64, [HL.Var depth; HL.Const 1L]))
+        let body =
+            HL.Let([args], instancePointer memory.Instance InstanceLayout.ArgsOffset,
+                   HL.Seq(store 0 (HL.Const (int64 index)), HL.Seq(publishDepth, marshalArgs 1 parameters)))
+        Ident.genStated (sprintf "__wasm_import_%d" index) ValueKind.Int,
+        HL.Params.plain (instance :: depth :: parameters), None, guardEntry memory layout.Charges.[index] body)
 
 /// Translate with test arguments for the main function
 let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int64) : HL.Module =
-    // Generate stubs for imports
-    let importStubs = generateImportStubs m
+    requireNoUnlinkedImports m
 
     // Translate defined functions
     let funcs = m.Code |> List.mapi (translateFunc m)
 
-    // Count imported functions for proper export index calculation
-    let numImportedFuncs =
-        m.Imports |> List.filter (fun imp ->
-            match imp.Desc with Wasm.ImportFunc _ -> true | _ -> false) |> List.length
-
-    // Memory base pointer baked into the IR as a constant
     let memBase = HL.Const memPtr
 
     // Find start function or use first export
@@ -1569,19 +1575,12 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
             match m.Exports |> List.tryPick (fun e ->
                 match e.Desc with Wasm.ExportFunc i -> Some i | _ -> None) with
             | Some exportedIdx ->
-                // exportedIdx includes imports - need to adjust for our naming
-                let actualIdx = exportedIdx - numImportedFuncs
-                let funcName =
-                    if exportedIdx < numImportedFuncs then
-                        Ident.gen (sprintf "__wasm_import_%d" exportedIdx)
-                    else
-                        Ident.gen (sprintf "__wasm_func_%d" actualIdx)
-                // mem_base + test arguments
+                let funcName = Ident.gen (sprintf "__wasm_func_%d" exportedIdx)
                 let args = memBase :: (testArgs |> List.map HL.Const)
                 HL.Return [HL.WasmCall(HL.Var funcName, args)]
             | None -> HL.Return [HL.Const 0L]
 
-    let allFuncs = importStubs @ funcs
+    let allFuncs = funcs
     let module' =
         if List.isEmpty allFuncs then
             { HL.Module.Main = mainBody }
@@ -1604,7 +1603,7 @@ let private indirectSignatures (m: Wasm.Module) =
             | _ -> [])
     m.Code |> List.collect (fun func -> used func.Body) |> List.distinct
 
-let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) =
+let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) importCount (functionTypes: int list) =
     let tableLength =
         match m.Tables with
         | tableType :: _ -> tableType.Limits.Min
@@ -1629,7 +1628,7 @@ let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) =
             let mismatch = trap memory TrapReason.SignatureMismatch
             let candidates =
                 initialized
-                |> Array.filter (fun funcIdx -> m.Types.[m.Functions.[funcIdx]] = signature)
+                |> Array.filter (fun funcIdx -> m.Types.[functionTypes.[funcIdx]] = signature)
             let rec dispatch first last =
                 if first = last then mismatch
                 elif last = first + 1 then
@@ -1637,7 +1636,7 @@ let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) =
                     let matches =
                         HL.Op(ICmp(W32, Eq), [HL.Var target; HL.Const (int64 funcIdx)])
                     let direct =
-                        HL.WasmCall(HL.Var(Ident.gen (sprintf "__wasm_func_%d" funcIdx)),
+                        HL.WasmCall(HL.Var(functionName importCount funcIdx),
                                     HL.Var instance :: HL.Var depth :: List.map HL.Var args)
                     HL.IfRawBool(matches, HL.Return [direct], mismatch)
                 else
@@ -1665,42 +1664,34 @@ let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) =
 /// Slot 0 selects a host-callable function; slots 1..N hold its arguments.
 /// readSlot loads from the trusted fixed buffer or from the invocation.
 let private translateCallableWithMemory checkedModule table entries (m: Wasm.Module) contextArg readSlot : HL.Module =
-    let importStubs = generateImportStubs m
+    let importTypes = importFunctionTypes m
+    let importCount = importTypes.Length
+    let functionTypes = importTypes @ m.Functions
+    let imports =
+        match checkedModule with
+        | Some layout -> generateCheckedImports layout m importTypes
+        | None -> requireNoUnlinkedImports m; []
     let dispatchers, indirectHelpers =
         match checkedModule with
-        | Some _ -> generateIndirectDispatchers m table
+        | Some _ -> generateIndirectDispatchers m table importCount functionTypes
         | None -> Map.empty, []
     let funcs = m.Code |> List.mapi (translateFuncWithMemory checkedModule dispatchers m)
-
-    let numImportedFuncs =
-        m.Imports |> List.filter (fun imp ->
-            match imp.Desc with Wasm.ImportFunc _ -> true | _ -> false) |> List.length
 
     let funcIdxExpr = readSlot 0
 
     let dispatch =
         entries
         |> List.fold (fun elseExpr exportedIdx ->
-            let actualIdx = exportedIdx - numImportedFuncs
-            let funcName =
-                if exportedIdx < numImportedFuncs then
-                    Ident.gen (sprintf "__wasm_import_%d" exportedIdx)
-                else
-                    Ident.gen (sprintf "__wasm_func_%d" actualIdx)
-            let typeIdx =
-                if exportedIdx < numImportedFuncs then
-                    let importFuncTypes =
-                        m.Imports |> List.choose (fun imp ->
-                            match imp.Desc with Wasm.ImportFunc ti -> Some ti | _ -> None)
-                    importFuncTypes.[exportedIdx]
-                else
-                    m.Functions.[actualIdx]
-            let funcType = m.Types.[typeIdx]
+            let funcName = functionName importCount exportedIdx
+            let funcType = m.Types.[functionTypes.[exportedIdx]]
             // Load args from buffer: slot i+1 for param i
             let params' = [for i in 1..funcType.Params.Length -> readSlot i]
             let args =
                 match checkedModule with
-                | Some _ -> contextArg :: HL.Const 32L :: params'
+                | Some _ ->
+                    let depth = HL.Load(W64, LoadKind.stated ValueKind.Int,
+                                        HL.PtrAdd(contextArg, HL.Const (int64 InstanceLayout.DepthOffset)))
+                    contextArg :: depth :: params'
                 | None -> contextArg :: params'
             // No Wasm continuation here: Invoke checks the trap flag on return.
             let call = HL.Return [HL.WasmCall(HL.Var funcName, args)]
@@ -1708,7 +1699,7 @@ let private translateCallableWithMemory checkedModule table entries (m: Wasm.Mod
                   call, elseExpr)
         ) (HL.Return [HL.Const 0L])
 
-    let allFuncs = importStubs @ funcs @ indirectHelpers
+    let allFuncs = imports @ funcs @ indirectHelpers
     let module' =
         if List.isEmpty allFuncs then { HL.Module.Main = dispatch }
         else { HL.Module.Main = HL.LetRec(allFuncs, dispatch) }
