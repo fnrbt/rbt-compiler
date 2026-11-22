@@ -1,0 +1,277 @@
+/// Strict, resource-bounded decoder for the native-callable i32 Wasm subset.
+module WasmEngine.Validation
+
+open System
+open System.Collections.Generic
+open System.Text
+open WasmEngine.Ast
+
+[<Sealed>]
+type ValidatedModule internal (ast: WasmEngine.Ast.Module) =
+    member internal _.Ast = ast
+
+let internal moduleAst (m: ValidatedModule) = m.Ast
+
+/// Export metadata without instantiating native code.
+let exports (m: ValidatedModule) : (string * int * int * bool)[] =
+    let ast = moduleAst m
+    let types = List.toArray ast.Types
+    let functions = List.toArray ast.Functions
+    ast.Exports
+    |> List.map (fun e ->
+        match e.Desc with
+        | ExportFunc i ->
+            let signature = types.[functions.[i]]
+            e.Name, i, signature.Params.Length, not signature.Results.IsEmpty
+        | _ -> invalidOp "Validated module contains non-function export")
+    |> List.toArray
+
+exception private InvalidWasm of string
+let private reject message = raise (InvalidWasm message)
+
+[<Literal>]
+let private MaxBytes = 65536
+[<Literal>]
+let private MaxFunctions = 64
+[<Literal>]
+let private MaxTypes = 64
+[<Literal>]
+let private MaxExports = 64
+[<Literal>]
+let private MaxNames = 8192
+[<Literal>]
+let private MaxLocals = 64
+[<Literal>]
+let private MaxParameters = 16
+[<Literal>]
+let private MaxInstructions = 4096
+[<Literal>]
+let private MaxBodyInstructions = 128
+[<Literal>]
+let private MaxStack = 128
+[<Literal>]
+let private MaxDynamicCost = 100000L
+[<Literal>]
+let private MaxCallDepth = 32
+
+/// Bounds are absolute positions in the original input, so no section/body copies occur.
+type private Reader(data: byte[], first: int, last: int) =
+    let mutable pos = first
+    member _.Remaining = last - pos
+    member _.Byte() =
+        if pos >= last then reject "Truncated Wasm input"
+        let b = data.[pos]
+        pos <- pos + 1
+        b
+    member this.U32() =
+        let mutable value = 0u
+        let mutable doneReading = false
+        let mutable index = 0
+        while not doneReading do
+            let b = this.Byte()
+            let bits = uint32 (b &&& 0x7fuy)
+            if index = 4 && (bits > 15u || b &&& 0x80uy <> 0uy) then reject "Invalid u32 LEB"
+            value <- value ||| (bits <<< (7 * index))
+            doneReading <- b &&& 0x80uy = 0uy
+            index <- index + 1
+        value
+    member this.Count(limit: int) =
+        let count = this.U32()
+        if count > uint32 limit then reject "Wasm count exceeds limit"
+        int count
+    member this.I32() =
+        let mutable value = 0u
+        let mutable byteValue = 0uy
+        let mutable index = 0
+        let mutable doneReading = false
+        while not doneReading do
+            byteValue <- this.Byte()
+            let bits = uint32 (byteValue &&& 0x7fuy)
+            if index = 4 && (byteValue &&& 0x80uy <> 0uy ||
+                            (bits &&& 0x70u) <> (if bits &&& 8u <> 0u then 0x70u else 0u)) then
+                reject "Invalid i32 LEB"
+            value <- value ||| (bits <<< (7 * index))
+            doneReading <- byteValue &&& 0x80uy = 0uy
+            index <- index + 1
+        let width = 7 * index
+        if width < 32 && byteValue &&& 0x40uy <> 0uy then value <- value ||| (UInt32.MaxValue <<< width)
+        int32 value
+    member this.Name() =
+        let length = this.Count(MaxNames)
+        if length > this.Remaining then reject "Truncated Wasm name"
+        let decoder = UTF8Encoding(false, true)
+        let text =
+            try decoder.GetString(data, pos, length)
+            with :? DecoderFallbackException -> reject "Invalid UTF-8 name"
+        pos <- pos + length
+        text
+    member this.Slice(length: int) =
+        if length > this.Remaining then reject "Truncated Wasm section"
+        let slice = Reader(data, pos, pos + length)
+        pos <- pos + length
+        slice
+    member _.SkipRemaining() = pos <- last
+    member _.Finish() =
+        if pos <> last then reject "Trailing bytes in Wasm section or body"
+
+let private vec (r: Reader) limit readElement =
+    let count = r.Count(limit)
+    Array.init count (fun _ -> readElement ())
+
+let private typeIndex (types: FuncType[]) (r: Reader) =
+    let index = r.U32()
+    if index >= uint32 types.Length then reject "Invalid function type index"
+    int index
+
+let private decodeBody (types: FuncType[]) (functionTypes: int[]) (index: int) (r: Reader) =
+    let signature = types.[functionTypes.[index]]
+    let locals = vec r MaxLocals (fun () ->
+        let count = r.Count(MaxLocals)
+        if r.Byte() <> 0x7fuy then reject "Only i32 locals are supported"
+        { Count = count; Type = I32 })
+    let localCount = Array.sumBy (fun l -> l.Count) locals
+    if localCount + signature.Params.Length > MaxLocals then reject "Too many Wasm locals"
+    let mutable stack = 0
+    let mutable instructions = 0
+    let calls = ResizeArray<int>()
+    let body = ResizeArray<Instr>()
+    let mutable ended = false
+    while not ended do
+        instructions <- instructions + 1
+        if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
+        let op = r.Byte()
+        let emit instr = body.Add instr
+        let pop count =
+            if stack < count then reject "Wasm operand stack underflow"
+            stack <- stack - count
+        let push () =
+            stack <- stack + 1
+            if stack > MaxStack then reject "Wasm operand stack exceeds limit"
+        let local () =
+            let n = r.U32()
+            if n >= uint32 (localCount + signature.Params.Length) then reject "Invalid Wasm local index"
+            int n
+        match op with
+        | 0x0buy ->
+            ended <- true
+            if stack <> signature.Results.Length then reject "Wrong Wasm function result stack"
+        | 0x01uy -> emit Nop
+        | 0x1auy -> pop 1; emit Drop
+        | 0x20uy -> let n = local () in push (); emit (LocalGet n)
+        | 0x21uy -> let n = local () in pop 1; emit (LocalSet n)
+        | 0x22uy -> let n = local () in pop 1; push (); emit (LocalTee n)
+        | 0x41uy -> let n = r.I32() in push (); emit (I32Const n)
+        | 0x10uy ->
+            let target = r.U32()
+            if target >= uint32 functionTypes.Length then reject "Invalid direct call index"
+            let target = int target
+            let callee = types.[functionTypes.[target]]
+            pop callee.Params.Length
+            stack <- stack + callee.Results.Length
+            if stack > MaxStack then reject "Wasm operand stack exceeds limit"
+            calls.Add target
+            emit (Call target)
+        | 0x45uy -> pop 1; push (); emit I32Eqz
+        | 0x46uy -> pop 2; push (); emit I32Eq
+        | 0x47uy -> pop 2; push (); emit I32Ne
+        | 0x48uy -> pop 2; push (); emit I32LtS
+        | 0x49uy -> pop 2; push (); emit I32LtU
+        | 0x4auy -> pop 2; push (); emit I32GtS
+        | 0x4buy -> pop 2; push (); emit I32GtU
+        | 0x4cuy -> pop 2; push (); emit I32LeS
+        | 0x4duy -> pop 2; push (); emit I32LeU
+        | 0x4euy -> pop 2; push (); emit I32GeS
+        | 0x4fuy -> pop 2; push (); emit I32GeU
+        | 0x6auy -> pop 2; push (); emit I32Add
+        | 0x6buy -> pop 2; push (); emit I32Sub
+        | 0x6cuy -> pop 2; push (); emit I32Mul
+        | 0x71uy -> pop 2; push (); emit I32And
+        | 0x72uy -> pop 2; push (); emit I32Or
+        | 0x73uy -> pop 2; push (); emit I32Xor
+        | _ -> reject (sprintf "Unsupported Wasm opcode 0x%02x" op)
+    r.Finish()
+    { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }, calls.ToArray(), instructions + localCount + signature.Params.Length
+
+let private validateCalls (edges: int[][]) (weights: int[]) =
+    let state = Array.zeroCreate<byte> edges.Length
+    let cost = Array.zeroCreate<int64> edges.Length
+    let depth = Array.zeroCreate<int> edges.Length
+    let rec visit index =
+        if state.[index] = 1uy then reject "Recursive Wasm direct calls are unsupported"
+        if state.[index] = 0uy then
+            state.[index] <- 1uy
+            let mutable total = int64 weights.[index]
+            let mutable maxDepth = 1
+            for target in edges.[index] do
+                visit target
+                maxDepth <- max maxDepth (1 + depth.[target])
+                if maxDepth > MaxCallDepth then reject "Wasm call depth exceeds limit"
+                total <- total + cost.[target]
+                if total > MaxDynamicCost then reject "Wasm expanded call cost exceeds limit"
+            cost.[index] <- total
+            depth.[index] <- maxDepth
+            state.[index] <- 2uy
+    for i = 0 to edges.Length - 1 do visit i
+
+let private decode (data: byte[]) =
+    if isNull data then reject "Null Wasm input"
+    if data.Length > MaxBytes then reject "Wasm module exceeds 64 KiB"
+    let r = Reader(data, 0, data.Length)
+    for b in [| 0uy; 97uy; 115uy; 109uy; 1uy; 0uy; 0uy; 0uy |] do
+        if r.Byte() <> b then reject "Invalid Wasm magic or version"
+    let mutable types = [||]
+    let mutable functions = [||]
+    let mutable exports = [||]
+    let mutable code = [||]
+    let mutable lastSection = 0
+    while r.Remaining > 0 do
+        let section = int (r.Byte())
+        let length = r.Count(MaxBytes)
+        let s = r.Slice(length)
+        if section <> 0 then
+            if section > 11 || section <= lastSection then reject "Unsupported, duplicate, or unordered Wasm section"
+            lastSection <- section
+        match section with
+        | 0 -> ignore (s.Name()); s.SkipRemaining() // Custom metadata is inert.
+        | 1 ->
+            types <- vec s MaxTypes (fun () ->
+                if s.Byte() <> 0x60uy then reject "Invalid Wasm function type"
+                let ps = vec s MaxParameters (fun () -> if s.Byte() = 0x7fuy then I32 else reject "Only i32 parameters are supported")
+                let rs = vec s 1 (fun () -> if s.Byte() = 0x7fuy then I32 else reject "Only i32 results are supported")
+                { Params = List.ofArray ps; Results = List.ofArray rs })
+        | 3 -> functions <- vec s MaxFunctions (fun () -> typeIndex types s)
+        | 7 ->
+            let names = HashSet<string>(StringComparer.Ordinal)
+            exports <- vec s MaxExports (fun () ->
+                let name = s.Name()
+                if not (names.Add name) then reject "Duplicate Wasm export name"
+                if s.Byte() <> 0uy then reject "Only function exports are supported"
+                let index = s.U32()
+                if index >= uint32 functions.Length then reject "Invalid Wasm export index"
+                { Name = name; Desc = ExportFunc(int index) })
+        | 10 ->
+            code <- vec s MaxFunctions (fun () ->
+                let length = s.Count(MaxBytes)
+                s.Slice(length))
+        | _ -> reject (sprintf "Unsupported Wasm section %d" section)
+        s.Finish()
+    if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
+    let edges = Array.zeroCreate<int[]> code.Length
+    let weights = Array.zeroCreate<int> code.Length
+    let bodies = Array.init code.Length (fun i ->
+        let body, calls, weight = decodeBody types functions i code.[i]
+        edges.[i] <- calls
+        weights.[i] <- weight
+        body)
+    if Array.sumBy int64 weights > int64 MaxInstructions then reject "Too many total Wasm instructions"
+    validateCalls edges weights
+    ValidatedModule { emptyModule with
+                        Types = List.ofArray types
+                        Functions = List.ofArray functions
+                        Exports = List.ofArray exports
+                        Code = List.ofArray bodies }
+
+/// Decode and fully validate before a module can reach the native compiler.
+let validate (data: byte[]) : Result<ValidatedModule, string> =
+    try Ok (decode data)
+    with InvalidWasm message -> Error message

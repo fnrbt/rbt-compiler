@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="WasmAst.fs" />
     <Compile Include="WasmParser.fs" />
+    <Compile Include="Validation.fs" />
     <Compile Include="WasmToIR.fs" />
     <Compile Include="WasmGen.fs" />
     <Compile Include="Compile.fs" />

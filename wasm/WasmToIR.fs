@@ -132,12 +132,14 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let wrap body = HL.Seq(HL.Set(local, value), body)
         wrap, ctx1
 
-    // local.tee is like set but keeps value on stack
+    // Evaluate the value exactly once: a later local.set must not change the
+    // value left on the operand stack by tee.
     | Wasm.LocalTee idx ->
         let local = ctx.Locals.[idx]
-        let value = peek ctx  // Don't pop
-        let wrap body = HL.Seq(HL.Set(local, value), body)
-        wrap, ctx
+        let value, ctx1 = pop ctx
+        let captured = Ident.genStated (fresh ctx "tee") ValueKind.Int
+        let wrap body = HL.Let([captured], value, HL.Seq(HL.Set(local, HL.Var captured), body))
+        wrap, push ctx1 (HL.Var captured)
 
     // ========== Global Variables ==========
     | Wasm.GlobalGet idx ->

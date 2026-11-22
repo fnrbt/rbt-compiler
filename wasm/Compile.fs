@@ -60,21 +60,16 @@ let freeRuntime (rt: WasmRuntime) =
 // Compilation Pipeline
 // ============================================================================
 
-/// Compile HighLang Module to machine code
-let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    // HighLang -> CPS -> Linearity -> LowIR
+/// Compile HighLang Module to machine-code bytes.
+let private compileProgramBytes (backend: IBackend) (prog: HL.Module) : byte[] =
     let cpsModule = Pipeline.compile prog
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule false false
+    LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule false
 
-    // Generic barriers test whether a store targets the JS heap's old generation.
-    // Linear memory is a separately pinned allocation, so the guard skips it.
-    // Do not toggle LowCodeGen's process-wide barrier flag: concurrent JS
-    // compilation must continue to emit its write barriers.
-    let code = LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule false
-
-    // Write to executable memory
-    jit.WriteCode(code)
+/// Compile HighLang Module to machine code
+let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
+    jit.WriteCode(compileProgramBytes backend prog)
 
 /// Compile WASM bytes with test arguments, using a specific memory pointer baked into the IR
 let compileWasmWithArgs (jit: JitCompiler) (wasmBytes: byte[]) (testArgs: int64 list) (memPtr: int64) : CompiledFunc =
@@ -105,6 +100,79 @@ let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (
     let irProgram = translateModuleCallable wasmModule memPtr argsPtr
     let addr = compileProgramToMachineCode backend jit irProgram
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
+
+/// Owns the executable code, argument storage, and JIT context for one validated
+/// module. The only entry to the generated dispatcher is through Invoke.
+type ValidatedInstance(validated: WasmEngine.Validation.ValidatedModule) =
+    let module' = WasmEngine.Validation.moduleAst validated
+    let exports =
+        module'.Exports
+        |> List.choose (fun e ->
+            match e.Desc with
+            | Wasm.ExportFunc index ->
+                let signature = module'.Types.[module'.Functions.[index]]
+                Some(e.Name, index, signature.Params.Length, not signature.Results.IsEmpty)
+            | _ -> None)
+        |> List.toArray
+    let maxArity = exports |> Array.fold (fun n (_, _, arity, _) -> max n arity) 0
+    let argumentSlots = maxArity + 1
+    let args = Marshal.AllocHGlobal(argumentSlots * 8)
+    let contextSize = Js.IR.RuntimeContextLayout.ContextSize
+    let heapSize = 4096
+    let context =
+        try Marshal.AllocHGlobal(contextSize + heapSize)
+        with _ ->
+            Marshal.FreeHGlobal args
+            reraise()
+    let mutable code: Js.Asm.Memory.DualMappedRegion option = None
+    let mutable entry: CompiledFunc = null
+    let mutable disposed = false
+
+    do
+        try
+            for offset in 0 .. contextSize + heapSize - 1 do
+                Marshal.WriteByte(context + nativeint offset, 0uy)
+            let heap = context + nativeint contextSize
+            Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocPtr, int64 heap)
+            Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
+            Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.HeapBase, int64 heap)
+            let program = translateModuleCallable module' 0L (int64 args)
+            let bytes = compileProgramBytes (X64Backend() :> IBackend) program
+            let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
+            code <- Some region
+            entry <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
+        with _ ->
+            code |> Option.iter (fun region -> (region :> System.IDisposable).Dispose())
+            Marshal.FreeHGlobal context
+            Marshal.FreeHGlobal args
+            reraise()
+
+    member _.Exports = Array.copy exports
+
+    member _.Invoke(index: int, values: int32[]) : int32 =
+        lock exports (fun () ->
+            if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
+            if isNull values then nullArg (nameof values)
+            let mutable arity = -1
+            for (_, candidate, count, _) in exports do
+                if candidate = index then arity <- count
+            if arity < 0 then invalidArg (nameof index) "Function is not exported"
+            if values.Length <> arity then
+                invalidArg (nameof values) "Incorrect WebAssembly function arity"
+            Marshal.WriteInt64(args, int64 index)
+            for i = 0 to arity - 1 do
+                Marshal.WriteInt64(args + nativeint ((i + 1) * 8), int64 values.[i])
+            int32 (entry.Invoke(context)))
+
+    interface System.IDisposable with
+        member _.Dispose() =
+            lock exports (fun () ->
+                if not disposed then
+                    disposed <- true
+                    entry <- null
+                    code |> Option.iter (fun region -> (region :> System.IDisposable).Dispose())
+                    Marshal.FreeHGlobal context
+                    Marshal.FreeHGlobal args)
 
 /// Get exported function names and indices from parsed WASM bytes
 let getExports (wasmBytes: byte[]) : (string * int) list =

@@ -326,6 +326,39 @@ let testExecution() =
         [LocalGet 0; If(BlockEmpty, [I32Const 19; Return], []); I32Const 23]
         parsedNoElse.Code.Head.Body
 
+    let validated name bytes =
+        match WasmEngine.Validation.validate bytes with
+        | Ok module' -> module'
+        | Error message -> failwithf "%s: validation failed: %s" name message
+    let rejected name bytes =
+        match WasmEngine.Validation.validate bytes with
+        | Error _ -> printfn "PASS %s rejected" name
+        | Ok _ -> failwithf "%s: expected validation failure" name
+    let rejectsArgument name action =
+        let rejected =
+            try
+                action()
+                false
+            with :? ArgumentException -> true
+        assertEqual name true rejected
+
+    use nativeAdd = new WasmCompile.ValidatedInstance(validated "add" add)
+    assertEqual "validated native add" 42 (nativeAdd.Invoke(0, [|20; 22|]))
+    assertEqual "validated signed overflow" Int32.MinValue (nativeAdd.Invoke(0, [|Int32.MaxValue; 1|]))
+    assertEqual "validated signed underflow" Int32.MaxValue (nativeAdd.Invoke(0, [|Int32.MinValue; -1|]))
+    rejectsArgument "validated bad export" (fun () -> nativeAdd.Invoke(1, [|20; 22|]) |> ignore)
+    rejectsArgument "validated bad arity" (fun () -> nativeAdd.Invoke(0, [|20|]) |> ignore)
+    use nativeCall = new WasmCompile.ValidatedInstance(validated "call_sub" directCall)
+    assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
+    assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
+    rejected "malformed binary" add.[0..add.Length - 2]
+    rejected "unsupported memory" memory
+    let unsupportedInstruction =
+        binary [ ([i32; i32], [i32]) ] [0] false "div" 0
+            [ [0x20uy; 0uy; 0x20uy; 1uy; 0x6duy] ]
+    rejected "unsupported instruction" unsupportedInstruction
+    printfn "PASS validated native execution"
+
 
     use jit = new JitCompiler(1024 * 1024)
     let runtime = WasmCompile.createRuntime 1
