@@ -17,11 +17,26 @@ let private requireWasmHighLangModule context (module': HL.Module) =
 // expression trees. We recover the tree structure by "executing" at compile
 // time with Expr as the domain instead of values.
 
+/// Three private native pointer slots immediately before the JIT entry context.
+/// The common context itself must still end exactly where the JIT heap begins.
+module internal InstanceLayout =
+    [<Literal>]
+    let PrefixSize = 24
+    [<Literal>]
+    let MemoryOffset = -24
+    [<Literal>]
+    let ArgsOffset = -16
+    [<Literal>]
+    let TrapOffset = -8
+
+let private instancePointer instance (offset: int) =
+    HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.PtrAdd(instance, HL.Const (int64 offset)))
+
 /// Only validated native instances use checked memory. Legacy translation keeps
 /// its existing pointer-based behavior for the trusted compiler tests.
 type CheckedMemory = {
     Length: int64
-    TrapPtr: int64
+    Instance: HL.Expr
 }
 
 /// Block kind for control flow
@@ -108,11 +123,11 @@ let private memAddr (ctx: Context) (memArg: Wasm.MemArg) (addr: HL.Expr) =
     else
         HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
 let private trap (memory: CheckedMemory) =
-    HL.Seq(HL.Store(W32, HL.Const memory.TrapPtr, HL.Const 1L),
+    HL.Seq(HL.Store(W32, instancePointer memory.Instance InstanceLayout.TrapOffset, HL.Const 1L),
            HL.Return [HL.Const 0L])
 
 let private trapPending (memory: CheckedMemory) =
-    HL.Load(W32, LoadKind.stated ValueKind.Int, HL.Const memory.TrapPtr)
+    HL.Load(W32, LoadKind.stated ValueKind.Int, instancePointer memory.Instance InstanceLayout.TrapOffset)
 
 /// Mask the dynamic address before adding the full unsigned u32 offset. The
 /// resulting u64 is compared before pointer arithmetic (including on a fault).
@@ -150,6 +165,12 @@ let private translateStore (ctx: Context) memArg width widthBytes addr value =
             checkedAddress ctx memory memArg widthBytes addr (fun ptr ->
                 HL.Seq(HL.Store(width, ptr, value), body))
     wrap
+
+/// Checked functions pass their entry context unchanged, trusted functions their memory base.
+let private callContext (ctx: Context) =
+    match ctx.CheckedMemory with
+    | Some memory -> memory.Instance
+    | None -> ctx.MemBase
 
 /// A callee's guard returns from that callee only. Every direct caller must
 /// inspect the shared flag before any continuation (including another store).
@@ -648,7 +669,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let arity = funcType.Params.Length
 
             let args, ctx1 = popN arity ctx
-            let callExpr = HL.WasmCall(HL.Var funcName, ctx.MemBase :: args)
+            let callExpr = HL.WasmCall(HL.Var funcName, callContext ctx :: args)
 
             translateCall ctx1 funcType callExpr
         else
@@ -660,7 +681,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let arity = funcType.Params.Length
 
             let args, ctx1 = popN arity ctx
-            let callExpr = HL.WasmCall(HL.Var funcName, ctx.MemBase :: args)  // Include mem_base as first arg
+            let callExpr = HL.WasmCall(HL.Var funcName, callContext ctx :: args)
 
             translateCall ctx1 funcType callExpr
 
@@ -1062,12 +1083,19 @@ and translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
 // ============================================================================
 
 /// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
-let private translateFuncWithMemory (checkedMemory: CheckedMemory option) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
+let private translateFuncWithMemory (memoryLength: int64 option) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
     let funcType = m.Types.[func.TypeIdx]
 
     // Wasm numeric values (including floating-point bit patterns) are untagged integers
-    // in this IR. The linear-memory base, unlike a Wasm value, is a raw address.
-    let memBase = Ident.genStated "mem_base" ValueKind.RawAddr
+    // in this IR. The implicit first argument is always an untraced native address.
+    let contextParam =
+        Ident.genStated (if Option.isSome memoryLength then "instance" else "mem_base") ValueKind.RawAddr
+    let memBase, checkedMemory =
+        match memoryLength with
+        | Some length ->
+            let instance = HL.Var contextParam
+            instancePointer instance InstanceLayout.MemoryOffset, Some { Length = length; Instance = instance }
+        | None -> HL.Var contextParam, None
     let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
     let bodyLocalCount = func.Locals |> List.sumBy (fun local -> local.Count)
     let bodyLocals = [0..bodyLocalCount-1] |> List.map (fun i -> Ident.genStated (sprintf "local_%d" i) ValueKind.Int)
@@ -1097,7 +1125,7 @@ let private translateFuncWithMemory (checkedMemory: CheckedMemory option) (m: Wa
         Stack = []
         Locals = allLocals
         Globals = globals
-        MemBase = HL.Var memBase
+        MemBase = memBase
         CheckedMemory = checkedMemory
         FuncTable = HL.Var (Ident.genStated "func_table" ValueKind.RawAddr)
         FuncTypes = m.Types
@@ -1129,7 +1157,7 @@ let private translateFuncWithMemory (checkedMemory: CheckedMemory option) (m: Wa
             HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
     (Ident.genStated (sprintf "__wasm_func_%d" funcIdx) ValueKind.Int,
-     HL.Params.plain (memBase :: paramLocals),
+     HL.Params.plain (contextParam :: paramLocals),
      None,
      finalBody)
 
@@ -1206,19 +1234,17 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
 let translateModule (m: Wasm.Module) : HL.Module =
     translateModuleWithArgs m [] 0L
 
-/// Translate module for callable exports.
-/// Arguments are read from a pinned buffer at argsPtr:
-///   slot 0 = function index, slots 1..N = arguments
-let private translateCallableWithMemory (checkedMemory: CheckedMemory option) (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
+/// Slot 0 selects an export; slots 1..N hold its arguments. The caller supplies
+/// either loads from the trusted fixed buffer or loads from the invocation.
+let private translateCallableWithMemory memoryLength (m: Wasm.Module) contextArg readSlot : HL.Module =
     let importStubs = generateImportStubs m
-    let funcs = m.Code |> List.mapi (translateFuncWithMemory checkedMemory m)
+    let funcs = m.Code |> List.mapi (translateFuncWithMemory memoryLength m)
 
     let numImportedFuncs =
         m.Imports |> List.filter (fun imp ->
             match imp.Desc with Wasm.ImportFunc _ -> true | _ -> false) |> List.length
 
-    let memBase = HL.Const memPtr
-    let funcIdxExpr = HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Const argsPtr)
+    let funcIdxExpr = readSlot 0
 
     // Build dispatch chain: check funcIdx against each exported function
     let dispatch =
@@ -1242,20 +1268,9 @@ let private translateCallableWithMemory (checkedMemory: CheckedMemory option) (m
                     m.Functions.[actualIdx]
             let funcType = m.Types.[typeIdx]
             // Load args from buffer: slot i+1 for param i
-            let paramArgs =
-                [for i in 0..funcType.Params.Length-1 ->
-                     HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Const(argsPtr + int64((i+1)*8)))]
-            let args = memBase :: paramArgs
-            let callExpr = HL.WasmCall(HL.Var funcName, args)
-            let call =
-                match checkedMemory with
-                | None -> HL.Return [callExpr]
-                | Some memory ->
-                    let result = Ident.genStated "export_result" ValueKind.Int
-                    HL.Let([result], callExpr,
-                           HL.IfRawBool(trapPending memory,
-                                        HL.Return [HL.Const 0L],
-                                        HL.Return [HL.Var result]))
+            let args = contextArg :: [for i in 1..funcType.Params.Length -> readSlot i]
+            // No Wasm continuation here: Invoke checks the trap flag on return.
+            let call = HL.Return [HL.WasmCall(HL.Var funcName, args)]
             HL.IfRawBool(HL.Op(ICmp(W64, Eq), [funcIdxExpr; HL.Const (int64 exportedIdx)]),
                   call, elseExpr)
         ) (HL.Return [HL.Const 0L])
@@ -1266,18 +1281,31 @@ let private translateCallableWithMemory (checkedMemory: CheckedMemory option) (m
         else { HL.Module.Main = HL.LetRec(allFuncs, dispatch) }
     requireWasmHighLangModule "WASM callable frontend" module'
 
-/// Checked entry point used only after strict validation. Bounds and trap
-/// storage belong to the instance, not the process or a shared runtime.
-let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.ValidatedModule)
-                                            (memPtr: int64) (argsPtr: int64)
-                                            (trapPtr: int64) : HL.Module =
+/// Only the native entry adapter reads the ambient JIT context. The Wasm
+/// dispatcher and every direct callee receive it as an ordinary raw address.
+let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.ValidatedModule) : HL.Module =
     let m = WasmEngine.Validation.moduleAst validated
     let pages =
         match m.Memories with
         | [] -> 0
         | memory :: _ -> memory.Min
-    let memory = { Length = int64 pages * 65536L; TrapPtr = trapPtr }
-    translateCallableWithMemory (Some memory) m memPtr argsPtr
+    let instance = Ident.genStated "entry_context" ValueKind.RawAddr
+    let args = Ident.genStated "invocation_args" ValueKind.RawAddr
+    let index = Ident.genStated "export_index" ValueKind.Int
+    let loadSlot i =
+        HL.Load(W64, LoadKind.stated ValueKind.Int,
+                HL.PtrAdd(HL.Var args, HL.Const (int64 i * 8L)))
+    let readSlot i = if i = 0 then HL.Var index else loadSlot i
+
+    // CtxPtr is a runtime operation, not a Wasm operation. Validate the whole
+    // source translation first, then bind its inputs at the native boundary.
+    let wasm = translateCallableWithMemory (Some (int64 pages * 65536L)) m (HL.Var instance) readSlot
+    { HL.Module.Main =
+        HL.Let([instance], HL.CtxPtr,
+               HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset,
+                      HL.Let([index], loadSlot 0, wasm.Main))) }
 
 let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
-    translateCallableWithMemory None m memPtr argsPtr
+    let readSlot i =
+        HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Const(argsPtr + int64 i * 8L))
+    translateCallableWithMemory None m (HL.Const memPtr) readSlot

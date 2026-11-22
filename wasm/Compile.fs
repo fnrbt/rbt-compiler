@@ -104,83 +104,76 @@ let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (
     let addr = compileProgramToMachineCode backend jit irProgram
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
-/// Owns the executable code, argument storage, and JIT context for one validated
-/// module. The only entry to the generated dispatcher is through Invoke.
-type ValidatedInstance(validated: WasmEngine.Validation.ValidatedModule) =
-    let module' = WasmEngine.Validation.moduleAst validated
-    let memoryPages =
-        match module'.Memories with
-        | [] -> 0
-        | memory :: _ -> memory.Min
-    let memoryBytes = memoryPages * 65536
-    let exports =
-        module'.Exports
-        |> List.choose (fun e ->
-            match e.Desc with
-            | Wasm.ExportFunc index ->
-                let signature = module'.Types.[module'.Functions.[index]]
-                Some(e.Name, index, signature.Params.Length, not signature.Results.IsEmpty)
-            | _ -> None)
-        |> List.toArray
-    let maxArity = exports |> Array.fold (fun n (_, _, arity, _) -> max n arity) 0
-    let argumentSlots = maxArity + 1
-    let args = Marshal.AllocHGlobal(argumentSlots * 8)
+/// One executable region shared by a module and all of its live instances.
+/// The module owns the initial reference; each instance owns another.
+type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
+                           entry: CompiledFunc,
+                           exports: (string * int * int * bool)[],
+                           memoryBytes: int) =
+    let sync = obj()
+    let mutable references = 1
+
+    member _.Entry = entry
+    member _.Exports = exports
+    member _.MemoryBytes = memoryBytes
+    member _.ArgumentSlots =
+        1 + (exports |> Array.fold (fun n (_, _, arity, _) -> max n arity) 0)
+
+    member _.AddReference() =
+        lock sync (fun () ->
+            if references = 0 then invalidOp "Compiled WebAssembly code is disposed"
+            references <- references + 1)
+
+    member _.Release() =
+        lock sync (fun () ->
+            references <- references - 1
+            if references = 0 then (region :> System.IDisposable).Dispose())
+
+/// A private memory, argument buffer, trap flag, and JIT context for one
+/// instance. Only a CompiledModule can acquire the executable it invokes.
+type ValidatedInstance internal (code: CompiledCode) =
+    let exports = code.Exports
+    let memoryBytes = code.MemoryBytes
     let contextSize = Js.IR.RuntimeContextLayout.ContextSize
     let heapSize = 4096
-    let context =
-        try Marshal.AllocHGlobal(contextSize + heapSize)
-        with _ ->
-            Marshal.FreeHGlobal args
-            reraise()
-    let memory =
-        try
-            if memoryBytes = 0 then nativeint 0
-            else Marshal.AllocHGlobal(memoryBytes)
-        with _ ->
-            Marshal.FreeHGlobal context
-            Marshal.FreeHGlobal args
-            reraise()
-    let trapPtr =
-        try Marshal.AllocHGlobal(8)
-        with _ ->
-            if memory <> nativeint 0 then Marshal.FreeHGlobal memory
-            Marshal.FreeHGlobal context
-            Marshal.FreeHGlobal args
-            reraise()
-    let mutable code: Js.Asm.Memory.DualMappedRegion option = None
-    let mutable entry: CompiledFunc = null
+    let sync = obj()
+    let mutable args = nativeint 0
+    let mutable allocation = nativeint 0
+    let mutable context = nativeint 0
+    let mutable memory = nativeint 0
+    let mutable trap = nativeint 0
     let mutable disposed = false
 
     do
         try
+            args <- Marshal.AllocHGlobal(code.ArgumentSlots * 8)
+            allocation <- Marshal.AllocHGlobal(WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize)
+            context <- allocation + nativeint WasmEngine.ToIR.InstanceLayout.PrefixSize
+            if memoryBytes <> 0 then memory <- Marshal.AllocHGlobal(memoryBytes)
+            trap <- Marshal.AllocHGlobal(8)
+            Marshal.WriteInt64(trap, 0L)
             for offset in 0 .. memoryBytes - 1 do
                 Marshal.WriteByte(memory + nativeint offset, 0uy)
-            Marshal.WriteInt64(trapPtr, 0L)
-            for offset in 0 .. contextSize + heapSize - 1 do
-                Marshal.WriteByte(context + nativeint offset, 0uy)
+            for offset in 0 .. WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize - 1 do
+                Marshal.WriteByte(allocation + nativeint offset, 0uy)
             let heap = context + nativeint contextSize
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocPtr, int64 heap)
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.HeapBase, int64 heap)
-            let program =
-                translateModuleValidatedCallable validated (int64 memory)
-                                                 (int64 args) (int64 trapPtr)
-            let bytes = compileProgramBytes (X64Backend() :> IBackend) program
-            let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
-            code <- Some region
-            entry <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset, int64 memory)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.ArgsOffset, int64 args)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TrapOffset, int64 trap)
         with _ ->
-            code |> Option.iter (fun region -> (region :> System.IDisposable).Dispose())
-            Marshal.FreeHGlobal trapPtr
+            if trap <> nativeint 0 then Marshal.FreeHGlobal trap
             if memory <> nativeint 0 then Marshal.FreeHGlobal memory
-            Marshal.FreeHGlobal context
-            Marshal.FreeHGlobal args
+            if allocation <> nativeint 0 then Marshal.FreeHGlobal allocation
+            if args <> nativeint 0 then Marshal.FreeHGlobal args
             reraise()
 
     member _.Exports = Array.copy exports
 
     member _.Invoke(index: int, values: int32[]) : int32 =
-        lock exports (fun () ->
+        lock sync (fun () ->
             if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
             if isNull values then nullArg (nameof values)
             let mutable arity = -1
@@ -192,23 +185,64 @@ type ValidatedInstance(validated: WasmEngine.Validation.ValidatedModule) =
             Marshal.WriteInt64(args, int64 index)
             for i = 0 to arity - 1 do
                 Marshal.WriteInt64(args + nativeint ((i + 1) * 8), int64 values.[i])
-            Marshal.WriteInt64(trapPtr, 0L)
-            let result = entry.Invoke(context)
-            if Marshal.ReadInt64(trapPtr) <> 0L then
+            Marshal.WriteInt64(trap, 0L)
+            let result = code.Entry.Invoke(context)
+            if Marshal.ReadInt64(trap) <> 0L then
                 raise (WasmTrap "Out of bounds memory access")
             int32 result)
 
     interface System.IDisposable with
         member _.Dispose() =
-            lock exports (fun () ->
+            lock sync (fun () ->
                 if not disposed then
                     disposed <- true
-                    entry <- null
-                    code |> Option.iter (fun region -> (region :> System.IDisposable).Dispose())
-                    Marshal.FreeHGlobal context
-                    Marshal.FreeHGlobal trapPtr
                     if memory <> nativeint 0 then Marshal.FreeHGlobal memory
-                    Marshal.FreeHGlobal args)
+                    Marshal.FreeHGlobal trap
+                    Marshal.FreeHGlobal allocation
+                    Marshal.FreeHGlobal args
+                    code.Release())
+
+/// Compile a validated module once. Disposing this wrapper prevents new
+/// instances, but code remains executable until its last instance is disposed.
+type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
+    let code =
+        if isNull (box validated) then nullArg (nameof validated)
+        let module' = WasmEngine.Validation.moduleAst validated
+        let memoryBytes =
+            match module'.Memories with
+            | [] -> 0
+            | memory :: _ -> memory.Min * 65536
+        let exports = WasmEngine.Validation.exports validated
+        let program = translateModuleValidatedCallable validated
+        let bytes = compileProgramBytes (X64Backend() :> IBackend) program
+        let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
+        try
+            let entry = Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
+            CompiledCode(region, entry, exports, memoryBytes)
+        with _ ->
+            (region :> System.IDisposable).Dispose()
+            reraise()
+    let sync = obj()
+    let mutable disposed = false
+
+    member _.ExportCount = code.Exports.Length
+    member _.ExportAt(index: int) : string * int * int * bool = code.Exports.[index]
+
+    member _.Instantiate() : ValidatedInstance =
+        lock sync (fun () ->
+            if disposed then raise (System.ObjectDisposedException(nameof CompiledModule))
+            code.AddReference()
+            try new ValidatedInstance(code)
+            with _ ->
+                code.Release()
+                reraise())
+
+    interface System.IDisposable with
+        member _.Dispose() =
+            lock sync (fun () ->
+                if not disposed then
+                    disposed <- true
+                    code.Release())
 
 /// Get exported function names and indices from parsed WASM bytes
 let getExports (wasmBytes: byte[]) : (string * int) list =

@@ -342,13 +342,16 @@ let testExecution() =
             with :? ArgumentException -> true
         assertEqual name true rejected
 
-    use nativeAdd = new WasmCompile.ValidatedInstance(validated "add" add)
+    let compile name bytes = new WasmCompile.CompiledModule(validated name bytes)
+    use addModule = compile "add" add
+    use nativeAdd = addModule.Instantiate()
     assertEqual "validated native add" 42 (nativeAdd.Invoke(0, [|20; 22|]))
     assertEqual "validated signed overflow" Int32.MinValue (nativeAdd.Invoke(0, [|Int32.MaxValue; 1|]))
     assertEqual "validated signed underflow" Int32.MaxValue (nativeAdd.Invoke(0, [|Int32.MinValue; -1|]))
     rejectsArgument "validated bad export" (fun () -> nativeAdd.Invoke(1, [|20; 22|]) |> ignore)
     rejectsArgument "validated bad arity" (fun () -> nativeAdd.Invoke(0, [|20|]) |> ignore)
-    use nativeCall = new WasmCompile.ValidatedInstance(validated "call_sub" directCall)
+    use callModule = compile "call_sub" directCall
+    use nativeCall = callModule.Instantiate()
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]
@@ -357,9 +360,9 @@ let testExecution() =
             [ [0x20uy; 0uy; 0x28uy; 2uy; 0uy] // local.get 0; i32.load
               [0x20uy; 0uy; 0x10uy; 0uy // keep the loaded value as the result
                0x41uy; 0uy; 0x20uy; 1uy; 0x36uy; 2uy; 0uy] ]
-    let checkedModule = validated "checked memory" exchange
-    use firstMemory = new WasmCompile.ValidatedInstance(checkedModule)
-    use secondMemory = new WasmCompile.ValidatedInstance(checkedModule)
+    use checkedModule = compile "checked memory" exchange
+    use firstMemory = checkedModule.Instantiate()
+    use secondMemory = checkedModule.Instantiate()
     assertEqual "first memory starts zeroed" 0 (firstMemory.Invoke(1, [|0; 29|]))
     assertEqual "instances own separate memory" 0 (secondMemory.Invoke(1, [|0; 7|]))
     for address in [-1; Int32.MinValue; 65533] do
@@ -372,10 +375,21 @@ let testExecution() =
     assertEqual "trap skips caller store and next call recovers" 29 (firstMemory.Invoke(1, [|0; 42|]))
     assertEqual "other instance unaffected by traps" 7 (secondMemory.Invoke(1, [|0; 0|]))
     assertEqual "last complete word is readable" 0 (firstMemory.Invoke(1, [|65532; 43|]))
+    (checkedModule :> IDisposable).Dispose()
+    let refused =
+        try
+            use unexpected = checkedModule.Instantiate()
+            false
+        with :? ObjectDisposedException -> true
+    assertEqual "disposed module refuses new instances" true refused
+    (secondMemory :> IDisposable).Dispose()
+    assertEqual "surviving instance keeps executable code and memory" 43 (firstMemory.Invoke(1, [|0; 44|]))
+    printfn "PASS shared module independent lifetimes"
     let hugeOffset =
         binary [([i32], [i32])] [0] true "huge_offset" 0
             [ [0x20uy; 0uy; 0x28uy; 2uy; 0xffuy; 0xffuy; 0xffuy; 0xffuy; 0x0fuy] ]
-    use offsetMemory = new WasmCompile.ValidatedInstance(validated "unsigned offset" hugeOffset)
+    use offsetModule = compile "unsigned offset" hugeOffset
+    use offsetMemory = offsetModule.Instantiate()
     let overflowTrapped =
         try
             offsetMemory.Invoke(0, [|1|]) |> ignore
@@ -384,7 +398,8 @@ let testExecution() =
     assertEqual "unsigned address plus unsigned offset cannot wrap" true overflowTrapped
     let emptyMemory =
         Convert.FromHexString("0061736d010000000105016000017f0304030000000503010000070d0301730000016c0001017700020a1a0304003f000b070041002802000b0b004100410036020041000b")
-    use zeroPages = new WasmCompile.ValidatedInstance(validated "zero-page memory" emptyMemory)
+    use emptyModule = compile "zero-page memory" emptyMemory
+    use zeroPages = emptyModule.Instantiate()
     assertEqual "zero-page memory.size" 0 (zeroPages.Invoke(0, [||]))
     for index in [1; 2] do
         let trapped =
