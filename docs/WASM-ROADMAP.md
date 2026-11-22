@@ -15,7 +15,7 @@
 | Managed and typed-worker indirect calls and wide values | Both printed `WASM TABLE PASS`, `WASM I64 PASS` and `WASM FLOAT PASS`. The public table fixture also passed in Node and in managed browse under GC stress. | Checked indirect dispatch; exported tables support JS `get` and `length`. Numeric arguments/results can be wide inside Wasm; JS-callable signatures are still i32/void only. |
 | Linked function imports | Both `test_wasm_imports.html` and `test_wasm_import_float.html` passed in Node, GC-stressed managed browse, and typed-worker replay. | Real direct and indirect callbacks, same- and cross-instance reentry, thrown JS values, f64 result coercion including signed zero, and a native load after callback-driven memory growth. |
 | Typed-worker binary fetch | `--engine-vm-replay-test` delivers recorded `.wasm` bytes to `fetch`, runs `response.arrayBuffer()` → `WebAssembly.instantiate`, and checks the page title `sum:42` after the export returns. | Tests binary response delivery and execution, not codec initialization or decoding. |
-| Real decoder page | The independent Chrome reference loaded the unmodified package and posted all 2,957,312 RGBA bytes; the digest matched Node. Our browser fetched the image and decoder binary after executing the real module graph. | Our browser rejected the full module before instantiation. No pixels from our browser yet. |
+| Real decoder page | Chrome returned 2,957,312 matching RGBA bytes. Our managed browser loads the unmodified module graph, image and decoder; the page reports `AVIF binary validation: true` for the full binary. | Native compilation is rejected before instantiation. No pixels from our browser. |
 
 The typed-worker replay includes dedicated import, table and memory pages; it does not yet run the full decoder page.
 
@@ -29,7 +29,7 @@ Run the actual page gate with `tools/heavy.sh -t 100 -m 4 node tools/wasm-avif-p
 
 Static census of the pinned 1,170,930-byte binary (`SHA-256 5c35dde23dfd862088a49a6b8a9fe81f9f9a1a46aaa27de7efd7baa7611c4b47`), not an execution trace:
 
-| Dimension | Current validated path | Decoder |
+| Dimension | Current native compilation path | Decoder |
 |---|---:|---:|
 | Input size | 65,536 bytes/module | 1,170,930 bytes |
 | Defined functions | 64 | 898 |
@@ -37,6 +37,8 @@ Static census of the pinned 1,170,930-byte binary (`SHA-256 5c35dde23dfd862088a4
 | Locals | 64 including parameters | up to 410 declared locals before parameters |
 | Parameters per function | 64 native (within locals limit), 16 at JS boundaries | 19 maximum in type section |
 | Initial memory | up to 4 pages, private or exported | 256 pages (16 MiB), exported |
+
+Structural validation is separate from native admission. `Validation.isValidBinary` checks sections, declared types, every instruction and branch target with a bounded operand stack and a 2 MiB input ceiling. The original 1,170,930 bytes pass; removing the final byte fails. This neither allocates the decoder's linear memory nor emits or runs native code. The executable path still uses the stricter limits above.
 
 The code section has 406,348 instructions including structural markers, 136 distinct primary opcodes, 1,713 loops, 201 `br_table`s and 635 indirect call sites. The separate bounded FSI census using the legacy AST reader timed out at 60 s; those counts come from scanning code bodies and immediates directly. Neither parser throughput nor successful validation proves correct lowering. There are 31 function imports, 11 exports, a 648-entry table and 374 data segments. SIMD, threads and streaming compilation are not prerequisites established by this binary.
 

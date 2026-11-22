@@ -46,7 +46,7 @@ exception private InvalidWasm of string
 let private reject message = raise (InvalidWasm message)
 
 [<Literal>]
-let private MaxBytes = 65536
+let MaxCompilationBytes = 65536
 [<Literal>]
 let private MaxFunctions = 64
 [<Literal>]
@@ -84,9 +84,10 @@ let MaxValidationBytes = 2097152
 type private DecodeMode =
     | Native
     | CheckOnly
-    member m.Bytes = if m = Native then MaxBytes else MaxValidationBytes
+    member m.Bytes = if m = Native then MaxCompilationBytes else MaxValidationBytes
     member m.Functions = if m = Native then MaxFunctions else 4096
     member m.Locals = if m = Native then MaxLocals else 1024
+    member m.OperandSlots = if m = Native then MaxStack else 4096
     member m.BodyWork = if m = Native then MaxBodyInstructions else 262144
     member m.TotalWork = if m = Native then MaxInstructions else 2 * MaxValidationBytes
     member m.MemoryPages = if m = Native then MaxMemoryPages else 65536
@@ -219,7 +220,7 @@ type private ControlFrame = {
     mutable ElseSeen: bool
 }
 
-let private decodeBody (mode: DecodeMode) (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) hasMemory memoryExported hasTable (index: int) (r: Reader) =
+let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType list[]) (functionTypes: int[]) (globals: Global[]) hasMemory memoryExported hasTable (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
     let locals = vec r mode.Locals (fun () ->
         let count = r.Count(mode.Locals)
@@ -266,7 +267,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (functionTypes: in
         | ValueSome actual when actual <> expected -> reject "Wasm operand type mismatch"
         | _ -> ()
     let pushOperand t =
-        if stack.Count >= MaxStack then reject "Wasm operand stack exceeds limit"
+        if stack.Count >= mode.OperandSlots then reject "Wasm operand stack exceeds limit"
         stack.Add t
     let push t = pushOperand (ValueSome t)
     let popResult = function ValueSome t -> pop t | ValueNone -> ()
@@ -295,12 +296,13 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (functionTypes: in
         let n = r.U32()
         if n >= uint32 globals.Length then reject "Invalid Wasm global index"
         int n
-    let rec popParams = function
-        | [] -> ()
-        | t :: rest -> popParams rest; pop t
-    let call (callee: FuncType) =
-        popParams callee.Params
-        for t in callee.Results do push t
+    let call ti =
+        let rec consume = function
+            | [] -> ()
+            | _ when polymorphic && stack.Count = floor () -> ()
+            | t :: rest -> pop t; consume rest
+        consume popOrder.[ti]
+        for t in types.[ti].Results do push t
     let memarg naturalAlignment =
         if not hasMemory then reject "Wasm memory instruction requires a memory"
         let alignment = r.U32()
@@ -452,14 +454,13 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (functionTypes: in
             let target = r.U32()
             if target >= uint32 functionTypes.Length then reject "Invalid direct call index"
             let target = int target
-            let callee = types.[functionTypes.[target]]
-            call callee
+            call functionTypes.[target]
             emit (Call target)
         | 0x11uy ->
             let signatureIndex = typeIndex types r
             if r.U32() <> 0u || not hasTable then reject "Invalid Wasm call_indirect table index"
             pop I32 // table slot, above the arguments
-            call types.[signatureIndex]
+            call signatureIndex
             emit (CallIndirect(signatureIndex, 0))
         | 0x45uy -> unary I32 I32 I32Eqz
         | 0x46uy -> binary I32 I32 I32Eq
@@ -735,10 +736,13 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         charges.[i] <- 1 + types.[functionTypes.[i]].Params.Length
     let mutable total = 0
     let mutable usesMemoryGrow = false
+    // Pop only concrete operands; many unreachable calls of the same wide
+    // type must not repeatedly walk its entire parameter list.
+    let popOrder = if code.Length = 0 then [||] else Array.map (fun (t: FuncType) -> List.rev t.Params) types
     let bodies = List.init code.Length (fun i ->
         let index = imports.Length + i
         let struct (body, size, charge, grows) =
-            decodeBody mode types functionTypes globals (memories.Length <> 0) memoryExported (tables.Length <> 0) index code.[i]
+            decodeBody mode types popOrder functionTypes globals (memories.Length <> 0) memoryExported (tables.Length <> 0) index code.[i]
         usesMemoryGrow <- usesMemoryGrow || grows
         total <- total + size
         if total > mode.TotalWork then reject "Too many total Wasm instructions"
