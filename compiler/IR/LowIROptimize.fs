@@ -142,149 +142,6 @@ let private rebuildCase raw cond thn els =
 let private atomsUse atoms =
     atoms |> List.fold (fun acc atom -> Set.union acc (atomUses atom)) Set.empty
 
-let private replaceAtom target replacement atom =
-    match atom with
-    | Vreg v when v = target -> replacement
-    | _ -> atom
-
-let rec private exprBindsVReg target expr =
-    match expr with
-    | LetAtom(v, _, body)
-    | LetPrim(v, _, _, body)
-    | LetLoad(v, _, _, body)
-    | LetPtrAdd(v, _, _, body)
-    | LetHeapLoad(v, _, _, _, body)
-    | LetAllocPtr(v, body)
-    | LetFuncAddr(v, _, body)
-    | LetArgCount(v, body)
-    | LetArgsBase(v, body)
-    | LetICGet(v, _, _, _, body)
-    | Call(v, _, _, body)
-    | CallIndirect(v, _, _, body)
-    | CallDirect(v, _, _, body)
-    | JsCall(v, _, _, _, body)
-    | JsCallIndirect(v, _, _, _, body)
-    | LetJsNewArray(v, _, body)
-    | LetHeapRecord(v, _, _, body) ->
-        v = target || exprBindsVReg target body
-    | Store(_, _, _, body)
-    | HeapStore(_, _, _, _, body)
-    | SetAllocPtr(_, body)
-    | PushCatch(_, body)
-    | PopCatch body
-    | Label(_, body) ->
-        exprBindsVReg target body
-    | CaseTaggedBool(_, thn, els)
-    | CaseRawBool(_, thn, els) ->
-        exprBindsVReg target thn || exprBindsVReg target els
-    | MultiLabel blocks ->
-        blocks |> List.exists (fun (_, pars, body) -> List.contains target pars || exprBindsVReg target body)
-    | Loop(loopVars, _, _, body, after) ->
-        List.contains target loopVars || exprBindsVReg target body || exprBindsVReg target after
-    | PushCatchFrame(_, _, body, afterBody) ->
-        exprBindsVReg target body || exprBindsVReg target afterBody
-    | Return _
-    | Goto _
-    | GotoArgs _
-    | Throw _
-    | ThrowWithUnwind _ ->
-        false
-
-let private substituteVReg target replacement expr =
-    let rec go e =
-        match e with
-        | LetAtom(v, atom, body) ->
-            let atom' = replaceAtom target replacement atom
-            if v = target then LetAtom(v, atom', body) else LetAtom(v, atom', go body)
-        | LetPrim(v, prim, args, body) ->
-            let args' = args |> List.map (replaceAtom target replacement)
-            if v = target then LetPrim(v, prim, args', body) else LetPrim(v, prim, args', go body)
-        | LetLoad(v, width, ptr, body) ->
-            let ptr' = replaceAtom target replacement ptr
-            if v = target then LetLoad(v, width, ptr', body) else LetLoad(v, width, ptr', go body)
-        | Store(width, ptr, value, body) ->
-            Store(width, replaceAtom target replacement ptr, replaceAtom target replacement value, go body)
-        | LetPtrAdd(v, ptr, offset, body) ->
-            let ptr' = replaceAtom target replacement ptr
-            let offset' = replaceAtom target replacement offset
-            if v = target then LetPtrAdd(v, ptr', offset', body) else LetPtrAdd(v, ptr', offset', go body)
-        | LetHeapLoad(v, width, ptr, offset, body) ->
-            let ptr' = replaceAtom target replacement ptr
-            if v = target then LetHeapLoad(v, width, ptr', offset, body) else LetHeapLoad(v, width, ptr', offset, go body)
-        | HeapStore(width, ptr, offset, value, body) ->
-            HeapStore(width, replaceAtom target replacement ptr, offset, replaceAtom target replacement value, go body)
-        | LetAllocPtr(v, body) ->
-            if v = target then e else LetAllocPtr(v, go body)
-        | SetAllocPtr(atom, body) ->
-            SetAllocPtr(replaceAtom target replacement atom, go body)
-        | LetFuncAddr(v, funcName, body) ->
-            if v = target then e else LetFuncAddr(v, funcName, go body)
-        | LetArgCount(v, body) ->
-            if v = target then e else LetArgCount(v, go body)
-        | LetArgsBase(v, body) ->
-            if v = target then e else LetArgsBase(v, go body)
-        | LetICGet(v, obj, propHash, icDataAddr, body) ->
-            let obj' = replaceAtom target replacement obj
-            if v = target then LetICGet(v, obj', propHash, icDataAddr, body) else LetICGet(v, obj', propHash, icDataAddr, go body)
-        | Call(v, func, args, body) ->
-            let args' = args |> List.map (replaceAtom target replacement)
-            if v = target then Call(v, func, args', body) else Call(v, func, args', go body)
-        | CallIndirect(v, addr, args, body) ->
-            let addr' = replaceAtom target replacement addr
-            let args' = args |> List.map (replaceAtom target replacement)
-            if v = target then CallIndirect(v, addr', args', body) else CallIndirect(v, addr', args', go body)
-        | CallDirect(v, addr, args, body) ->
-            let args' = args |> List.map (replaceAtom target replacement)
-            if v = target then CallDirect(v, addr, args', body) else CallDirect(v, addr, args', go body)
-        | JsCall(v, func, thisArg, args, body) ->
-            let thisArg' = replaceAtom target replacement thisArg
-            let args' = args |> List.map (replaceAtom target replacement)
-            if v = target then JsCall(v, func, thisArg', args', body) else JsCall(v, func, thisArg', args', go body)
-        | JsCallIndirect(v, addr, thisArg, args, body) ->
-            let addr' = replaceAtom target replacement addr
-            let thisArg' = replaceAtom target replacement thisArg
-            let args' = args |> List.map (replaceAtom target replacement)
-            if v = target then JsCallIndirect(v, addr', thisArg', args', body) else JsCallIndirect(v, addr', thisArg', args', go body)
-        | CaseTaggedBool(cond, thn, els) ->
-            CaseTaggedBool(replaceAtom target replacement cond, go thn, go els)
-        | CaseRawBool(cond, thn, els) ->
-            CaseRawBool(replaceAtom target replacement cond, go thn, go els)
-        | Return atom ->
-            Return(replaceAtom target replacement atom)
-        | Label(name, body) ->
-            Label(name, go body)
-        | Goto _ ->
-            e
-        | GotoArgs(name, args) ->
-            GotoArgs(name, args |> List.map (replaceAtom target replacement))
-        | MultiLabel blocks ->
-            MultiLabel(
-                blocks
-                |> List.map (fun (name, pars, body) ->
-                    if List.contains target pars then name, pars, body else name, pars, go body))
-        | Loop(loopVars, initValues, condition, body, after) ->
-            let initValues' = initValues |> List.map (replaceAtom target replacement)
-            let condition' = replaceAtom target replacement condition
-            let body' = if List.contains target loopVars then body else go body
-            Loop(loopVars, initValues', condition', body', go after)
-        | Throw(contLabel, value) ->
-            Throw(contLabel, replaceAtom target replacement value)
-        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-            PushCatchFrame(replaceAtom target replacement ctxAddr, handlerLabel, go body, go afterBody)
-        | PushCatch(handlerLabel, body) ->
-            PushCatch(handlerLabel, go body)
-        | PopCatch body ->
-            PopCatch(go body)
-        | ThrowWithUnwind(ctxAddr, value) ->
-            ThrowWithUnwind(replaceAtom target replacement ctxAddr, replaceAtom target replacement value)
-        | LetJsNewArray(v, elems, body) ->
-            let elems' = elems |> List.map (replaceAtom target replacement)
-            if v = target then LetJsNewArray(v, elems', body) else LetJsNewArray(v, elems', go body)
-        | LetHeapRecord(v, record, elems, body) ->
-            let elems' = elems |> List.map (replaceAtom target replacement)
-            if v = target then LetHeapRecord(v, record, elems', body) else LetHeapRecord(v, record, elems', go body)
-    go expr
-
 let private purePrimitiveCanDrop = function
     | LowOp op ->
         match op with
@@ -1524,7 +1381,7 @@ let private cseExpr expr =
 let private jumpLabelCleanupEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_JUMP_LABELS") <> "0"
 
-let private collectProtectedLabels expr =
+let private collectReferencedLabels includeJumps expr =
     let labels = System.Collections.Generic.HashSet<string>()
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push expr
@@ -1571,6 +1428,7 @@ let private collectProtectedLabels expr =
         | Loop(_, _, _, body, after) ->
             work.Push after
             work.Push body
+        | Goto name | GotoArgs(name, _) when includeJumps -> labels.Add name |> ignore
         | Return _
         | Goto _
         | GotoArgs _
@@ -1579,7 +1437,7 @@ let private collectProtectedLabels expr =
     labels
 
 let private simplifyJumpLabels expr =
-    let protectedLabels = collectProtectedLabels expr
+    let protectedLabels = collectReferencedLabels false expr
     let mutable stats = emptyStats
 
     let rec go e =
@@ -1747,72 +1605,187 @@ let private isDirectBranchComparePrim = function
     | LowOp(ICmpU(W64, _)) -> true
     | _ -> false
 
-let private computeLabelRefCounts expr =
-    let counts = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
-    let add name =
-        match counts.TryGetValue name with
-        | true, count -> counts.[name] <- count + 1
-        | false, _ -> counts.[name] <- 1
+// Operands only: a binder at this node shadows an outer fact in its body,
+// not in the operands used to compute the new value.
+let private anyOperand test = function
+    | LetAtom(_, a, _) | LetLoad(_, _, a, _) | LetHeapLoad(_, _, a, _, _)
+    | SetAllocPtr(a, _) | LetICGet(_, a, _, _, _) | Return a | Throw(_, a)
+    | CaseRawBool(a, _, _) | CaseTaggedBool(a, _, _) | PushCatchFrame(a, _, _, _) -> test a
+    | Store(_, a, b, _) | HeapStore(_, a, _, b, _) | LetPtrAdd(_, a, b, _) | ThrowWithUnwind(a, b) ->
+        test a || test b
+    | Call(_, _, args, _) | CallDirect(_, _, args, _) | LetPrim(_, _, args, _)
+    | LetJsNewArray(_, args, _) | LetHeapRecord(_, _, args, _) | GotoArgs(_, args) -> List.exists test args
+    | CallIndirect(_, a, args, _) | JsCall(_, _, a, args, _) | Loop(_, args, a, _, _) ->
+        test a || List.exists test args
+    | JsCallIndirect(_, a, b, args, _) -> test a || test b || List.exists test args
+    | LetAllocPtr _ | LetFuncAddr _ | LetArgCount _ | LetArgsBase _ | Label _ | PushCatch _ | PopCatch _
+    | MultiLabel _ | Goto _ -> false
 
+let private exprUsesVReg target expr =
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push expr
-    while work.Count > 0 do
-        match work.Pop() with
-        | LetAtom(_, _, body)
-        | LetPrim(_, _, _, body)
-        | LetLoad(_, _, _, body)
-        | Store(_, _, _, body)
-        | LetPtrAdd(_, _, _, body)
-        | LetHeapLoad(_, _, _, _, body)
-        | HeapStore(_, _, _, _, body)
-        | LetAllocPtr(_, body)
-        | SetAllocPtr(_, body)
-        | LetFuncAddr(_, _, body)
-        | LetArgCount(_, body)
-        | LetArgsBase(_, body)
-        | LetICGet(_, _, _, _, body)
-        | Call(_, _, _, body)
-        | CallIndirect(_, _, _, body)
-        | CallDirect(_, _, _, body)
-        | JsCall(_, _, _, _, body)
-        | JsCallIndirect(_, _, _, _, body)
-        | Label(_, body)
-        | PopCatch body
-        | LetJsNewArray(_, _, body)
-        | LetHeapRecord(_, _, _, body) ->
-            work.Push body
-        | PushCatch(handlerLabel, body) ->
-            add handlerLabel
-            work.Push body
-        | PushCatchFrame(_, handlerLabel, body, afterBody) ->
-            add handlerLabel
-            work.Push afterBody
-            work.Push body
-        | Throw(contLabel, _) ->
-            add contLabel
-        | Goto name ->
-            add name
-        | GotoArgs(name, _) ->
-            add name
-        | CaseTaggedBool(_, thn, els)
-        | CaseRawBool(_, thn, els) ->
-            work.Push els
-            work.Push thn
-        | MultiLabel blocks ->
-            blocks |> List.iter (fun (_, _, body) -> work.Push body)
-        | Loop(_, _, _, body, after) ->
-            work.Push after
-            work.Push body
-        | Return _
-        | ThrowWithUnwind _ ->
-            ()
+    let matches = function Vreg v -> v = target | Lit _ -> false
+    let mutable found = false
+    while not found && work.Count <> 0 do
+        let node = work.Pop()
+        if anyOperand matches node then found <- true
+        else
+            match node with
+            | MultiLabel blocks ->
+                for _, pars, body in blocks do
+                    if List.contains target pars then found <- true else work.Push body
+            | Loop(vars, _, _, body, after) ->
+                if not (List.contains target vars) then work.Push body
+                work.Push after
+            | _ ->
+                let binder, children = exprStep node
+                if binder <> ValueSome target then
+                    for child in children do work.Push child
+    found
 
-    counts
-    |> Seq.map (fun kv -> kv.Key, kv.Value)
-    |> Map.ofSeq
+let private literalOperand (facts: Map<VReg, int64>) = function
+    | Vreg v -> Map.containsKey v facts
+    | Lit _ -> false
+
+let private withLiteral facts atom =
+    match atom with
+    | Vreg v ->
+        match Map.tryFind v facts with
+        | Some n -> Lit n
+        | None -> atom
+    | Lit _ -> atom
+
+let private withLiterals facts args =
+    if Map.isEmpty facts || not (List.exists (literalOperand facts) args) then args
+    else List.map (withLiteral facts) args
+
+// Called only on a changed path. Children were visited last-to-first, so
+// popping them in constructor order also handles arbitrarily wide MultiLabels.
+let private rebuildLiteralNode facts (children: ResizeArray<Expr>) node =
+    let mutable i = children.Count
+    let child () = i <- i - 1; children.[i]
+    let atom = withLiteral facts
+    let atoms = withLiterals facts
+    match node with
+    | LetAtom(v, a, _) -> LetAtom(v, atom a, child())
+    | LetPrim(v, p, args, _) -> LetPrim(v, p, atoms args, child())
+    | LetLoad(v, w, p, _) -> LetLoad(v, w, atom p, child())
+    | Store(w, p, a, _) -> Store(w, atom p, atom a, child())
+    | LetPtrAdd(v, p, off, _) -> LetPtrAdd(v, atom p, atom off, child())
+    | LetHeapLoad(v, w, p, off, _) -> LetHeapLoad(v, w, atom p, off, child())
+    | HeapStore(w, p, off, a, _) -> HeapStore(w, atom p, off, atom a, child())
+    | LetAllocPtr(v, _) -> LetAllocPtr(v, child())
+    | SetAllocPtr(a, _) -> SetAllocPtr(atom a, child())
+    | LetFuncAddr(v, f, _) -> LetFuncAddr(v, f, child())
+    | LetArgCount(v, _) -> LetArgCount(v, child())
+    | LetArgsBase(v, _) -> LetArgsBase(v, child())
+    | LetICGet(v, a, h, ic, _) -> LetICGet(v, atom a, h, ic, child())
+    | Call(v, f, args, _) -> Call(v, f, atoms args, child())
+    | CallDirect(v, addr, args, _) -> CallDirect(v, addr, atoms args, child())
+    | CallIndirect(v, a, args, _) -> CallIndirect(v, atom a, atoms args, child())
+    | JsCall(v, f, t, args, _) -> JsCall(v, f, atom t, atoms args, child())
+    | JsCallIndirect(v, a, t, args, _) -> JsCallIndirect(v, atom a, atom t, atoms args, child())
+    | LetJsNewArray(v, args, _) -> LetJsNewArray(v, atoms args, child())
+    | LetHeapRecord(v, record, args, _) -> LetHeapRecord(v, record, atoms args, child())
+    | CaseTaggedBool(c, _, _) -> CaseTaggedBool(atom c, child(), child())
+    | CaseRawBool(c, _, _) -> CaseRawBool(atom c, child(), child())
+    | Label(name, _) -> Label(name, child())
+    | Goto _ -> node
+    | GotoArgs(name, args) -> GotoArgs(name, atoms args)
+    | Return a -> Return(atom a)
+    | MultiLabel blocks ->
+        MultiLabel(blocks |> List.map (fun ((name, pars, body) as block) ->
+            let body' = child()
+            if obj.ReferenceEquals(body, body') then block else name, pars, body'))
+    | Loop(vars, inits, cond, _, _) -> Loop(vars, atoms inits, atom cond, child(), child())
+    | Throw(name, a) -> Throw(name, atom a)
+    | PushCatchFrame(ctx, name, _, _) -> PushCatchFrame(atom ctx, name, child(), child())
+    | PushCatch(name, _) -> PushCatch(name, child())
+    | PopCatch _ -> PopCatch(child())
+    | ThrowWithUnwind(ctx, a) -> ThrowWithUnwind(atom ctx, atom a)
+
+[<Struct>]
+type private LiteralWork =
+    | VisitLiterals of input: Expr * scope: Map<VReg, int64>
+    | FinishLiterals of original: Expr * incoming: Map<VReg, int64> * resultBase: int * revision: int
+
+// A compare gives its two arms different facts. Carry them to operand uses
+// instead of copying each entire arm before descending into the next compare.
+// Constant label parameters use the same walk, all parameters at once; only
+// compare exposure (labelRefs = Some) introduces new facts and folds branches.
+let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<string> option) initial expr =
+    let work = System.Collections.Generic.Stack<LiteralWork>()
+    let results = ResizeArray<Expr>()
+    let mutable revision = 0
+    let mutable exposed = 0L
+    let mutable folded = 0L
+    let visit facts node = work.Push(VisitLiterals(node, facts))
+    let finish facts node = work.Push(FinishLiterals(node, facts, results.Count, revision))
+    let shadow facts v = if Map.containsKey v facts then Map.remove v facts else facts
+    let expose = Option.isSome labelRefs
+    visit initial expr
+    while work.Count <> 0 do
+        match work.Pop() with
+        | FinishLiterals(node, facts, start, before) ->
+            let result =
+                if before <> revision || (not facts.IsEmpty && anyOperand (literalOperand facts) node) then
+                    revision <- revision + 1
+                    rebuildLiteralNode facts results node
+                else node
+            results.RemoveRange(start, results.Count - start)
+            results.Add result
+        | VisitLiterals(node, facts) ->
+            match node with
+            | _ when not expose && facts.IsEmpty -> results.Add node
+            | LetPrim(v, prim, _, (CaseRawBool(Vreg cond, thn, els) as branch))
+                when expose && cond = v && isDirectBranchComparePrim prim ->
+                exposed <- exposed + 1L
+                finish facts node
+                finish Map.empty branch  // the branch still tests the compare register
+                visit (Map.add v 1L facts) thn
+                visit (Map.add v 0L facts) els
+            | LetPrim(v, prim, args, MultiLabel((entry, pars, (CaseRawBool(Vreg cond, thn, els) as branch)) :: rest))
+                when expose && cond = v && isDirectBranchComparePrim prim
+                     && not (labelRefs.Value.Contains entry)
+                     && not (List.contains v pars)
+                     && not (exprUsesVReg v thn || exprUsesVReg v els)
+                     && not (rest |> List.exists (fun (_, ps, b) -> List.contains v ps || exprUsesVReg v b)) ->
+                // Evaluate compare operands in their original scope. Its binder
+                // shadows any outer fact about v in every block, not just entry.
+                let moved = LetPrim(v, prim, withLiterals facts args, branch)
+                revision <- revision + 1
+                visit (shadow facts v) (MultiLabel((entry, pars, moved) :: rest))
+            | CaseTaggedBool(cond, thn, els) | CaseRawBool(cond, thn, els) when expose ->
+                let chosen =
+                    match withLiteral facts cond, node with
+                    | Lit n, CaseRawBool _ -> tryRawBoolLiteral n
+                    | Lit n, _ -> tryTaggedBoolLiteral n
+                    | _ -> None
+                match chosen with
+                | Some takeThen ->
+                    folded <- folded + 1L
+                    revision <- revision + 1
+                    visit facts (if takeThen then thn else els)
+                | None ->
+                    finish facts node
+                    visit facts thn
+                    visit facts els
+            | MultiLabel blocks ->
+                finish facts node
+                for _, pars, body in blocks do visit (List.fold shadow facts pars) body
+            | Loop(vars, _, _, body, after) ->
+                finish facts node
+                visit (List.fold shadow facts vars) body
+                visit facts after
+            | _ ->
+                finish facts node
+                let binder, children = exprStep node
+                let bodyFacts = match binder with ValueSome v -> shadow facts v | ValueNone -> facts
+                for child in children do visit bodyFacts child
+    struct (results.[0], exposed, folded)
 
 let private specializeConstantLabelParams expr =
-    let protectedLabels = collectProtectedLabels expr
+    let protectedLabels = collectReferencedLabels false expr
     let mutable specialized = 0L
 
     let rec go e =
@@ -2063,9 +2036,7 @@ let private specializeConstantLabelParams expr =
                     match Map.tryFind name labelSpecs with
                     | Some specs ->
                         specialized <- specialized + int64 specs.Count
-                        let body' =
-                            (body, specs)
-                            ||> Map.fold (fun acc p lit -> substituteVReg p (Lit lit) acc)
+                        let struct (body', _, _) = rewriteKnownLiterals None specs body
                         let pars' = pars |> List.filter (fun p -> not (Map.containsKey p specs))
                         name, pars', rewriteSites body'
                     | None ->
@@ -2073,80 +2044,6 @@ let private specializeConstantLabelParams expr =
             MultiLabel blocks'
 
     go expr, { emptyStats with LabelConstParamsSpecialized = specialized }
-
-let private atomUsesVReg target = function
-    | Lit _ -> false
-    | Vreg v -> v = target
-
-let private atomsUseVReg target atoms =
-    atoms |> List.exists (atomUsesVReg target)
-
-let private exprUsesVReg target expr =
-    let rec go e =
-        match e with
-        | LetAtom(v, atom, body) ->
-            atomUsesVReg target atom || (v <> target && go body)
-        | LetPrim(v, _, args, body) ->
-            atomsUseVReg target args || (v <> target && go body)
-        | LetLoad(v, _, ptr, body) ->
-            atomUsesVReg target ptr || (v <> target && go body)
-        | Store(_, ptr, value, body) ->
-            atomUsesVReg target ptr || atomUsesVReg target value || go body
-        | LetPtrAdd(v, ptr, offset, body) ->
-            atomUsesVReg target ptr || atomUsesVReg target offset || (v <> target && go body)
-        | LetHeapLoad(v, _, ptr, _, body) ->
-            atomUsesVReg target ptr || (v <> target && go body)
-        | HeapStore(_, ptr, _, value, body) ->
-            atomUsesVReg target ptr || atomUsesVReg target value || go body
-        | LetAllocPtr(v, body)
-        | LetFuncAddr(v, _, body)
-        | LetArgCount(v, body)
-        | LetArgsBase(v, body) ->
-            v <> target && go body
-        | SetAllocPtr(atom, body) ->
-            atomUsesVReg target atom || go body
-        | LetICGet(v, obj, _, _, body) ->
-            atomUsesVReg target obj || (v <> target && go body)
-        | Call(v, _, args, body)
-        | CallDirect(v, _, args, body) ->
-            atomsUseVReg target args || (v <> target && go body)
-        | CallIndirect(v, addr, args, body) ->
-            atomUsesVReg target addr || atomsUseVReg target args || (v <> target && go body)
-        | JsCall(v, _, thisArg, args, body) ->
-            atomUsesVReg target thisArg || atomsUseVReg target args || (v <> target && go body)
-        | JsCallIndirect(v, addr, thisArg, args, body) ->
-            atomUsesVReg target addr || atomUsesVReg target thisArg || atomsUseVReg target args || (v <> target && go body)
-        | CaseTaggedBool(cond, thn, els)
-        | CaseRawBool(cond, thn, els) ->
-            atomUsesVReg target cond || go thn || go els
-        | Return atom ->
-            atomUsesVReg target atom
-        | Label(_, body)
-        | PushCatch(_, body)
-        | PopCatch body ->
-            go body
-        | Goto _ ->
-            false
-        | GotoArgs(_, args) ->
-            atomsUseVReg target args
-        | MultiLabel blocks ->
-            blocks |> List.exists (fun (_, pars, body) -> List.contains target pars || go body)
-        | Loop(loopVars, initValues, condition, body, after) ->
-            atomsUseVReg target initValues
-            || atomUsesVReg target condition
-            || (not (List.contains target loopVars) && go body)
-            || go after
-        | Throw(_, value) ->
-            atomUsesVReg target value
-        | PushCatchFrame(ctxAddr, _, body, afterBody) ->
-            atomUsesVReg target ctxAddr || go body || go afterBody
-        | ThrowWithUnwind(ctxAddr, value) ->
-            atomUsesVReg target ctxAddr || atomUsesVReg target value
-        | LetJsNewArray(v, elems, body) ->
-            atomsUseVReg target elems || (v <> target && go body)
-        | LetHeapRecord(v, _, elems, body) ->
-            atomsUseVReg target elems || (v <> target && go body)
-    go expr
 
 let private labelBoolParamSpecializationEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_BOOL_LABEL_PARAMS") <> "0"
@@ -2162,7 +2059,7 @@ let private specializeBoolLabelParams expr =
     if not (labelBoolParamSpecializationEnabled()) then
         expr, emptyStats
     else
-        let protectedLabels = collectProtectedLabels expr
+        let protectedLabels = collectReferencedLabels false expr
         let mutable specialized = 0L
 
         let rec go e =
@@ -2446,103 +2343,14 @@ let private specializeBoolLabelParams expr =
 
         go expr, { emptyStats with LabelBoolParamsSpecialized = specialized }
 
-let private exposeCompareBranches expr =
-    if not (compareBranchExposureEnabled()) then
-        expr, emptyStats
+/// Expose raw comparisons to codegen and propagate their results in the
+/// dominated arms. The pass can be run independently of CSE and label cleanup.
+let exposeCompareBranches expr =
+    if compareBranchExposureEnabled() then
+        let struct (body, exposed, folded) = rewriteKnownLiterals (Some(collectReferencedLabels true expr)) Map.empty expr
+        body, { emptyStats with CompareBranchesExposed = exposed; BranchesFolded = folded }
     else
-        let labelRefs = computeLabelRefCounts expr
-        let labelRefCount name = Map.tryFind name labelRefs |> Option.defaultValue 0
-        let mutable exposed = 0L
-        let mutable folded = 0L
-
-        let rec go e =
-            match e with
-            | CaseTaggedBool(Lit cond, thn, els) ->
-                match tryTaggedBoolLiteral cond with
-                | Some true ->
-                    folded <- folded + 1L
-                    go thn
-                | Some false ->
-                    folded <- folded + 1L
-                    go els
-                | None ->
-                    CaseTaggedBool(Lit cond, go thn, go els)
-            | CaseRawBool(Lit cond, thn, els) ->
-                match tryRawBoolLiteral cond with
-                | Some true ->
-                    folded <- folded + 1L
-                    go thn
-                | Some false ->
-                    folded <- folded + 1L
-                    go els
-                | None ->
-                    CaseRawBool(Lit cond, go thn, go els)
-            | LetPrim(v, prim, args, CaseRawBool(Vreg cond, thn, els))
-                when cond = v && isDirectBranchComparePrim prim ->
-                exposed <- exposed + 1L
-                LetPrim(
-                    v,
-                    prim,
-                    args,
-                    CaseRawBool(
-                        Vreg v,
-                        substituteVReg v (Lit 1L) thn |> go,
-                        substituteVReg v (Lit 0L) els |> go))
-            | LetPrim(v, prim, args, MultiLabel((entryName, entryParams, CaseRawBool(Vreg cond, thn, els)) :: rest))
-                when cond = v
-                     && isDirectBranchComparePrim prim
-                     && labelRefCount entryName = 0
-                     && not (List.contains v entryParams)
-                     && not (exprUsesVReg v thn)
-                     && not (exprUsesVReg v els)
-                     && not (rest |> List.exists (fun (_, pars, body) -> List.contains v pars || exprUsesVReg v body)) ->
-                exposed <- exposed + 1L
-                MultiLabel(
-                    (entryName, entryParams,
-                     LetPrim(
-                         v,
-                         prim,
-                         args,
-                         CaseRawBool(
-                             Vreg v,
-                             substituteVReg v (Lit 1L) thn |> go,
-                             substituteVReg v (Lit 0L) els |> go)))
-                    :: (rest |> List.map (fun (name, pars, body) -> name, pars, go body)))
-            | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
-            | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
-            | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
-            | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
-            | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
-            | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
-            | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
-            | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
-            | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
-            | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-            | LetArgCount(v, body) -> LetArgCount(v, go body)
-            | LetArgsBase(v, body) -> LetArgsBase(v, go body)
-            | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
-            | Call(v, func, args, body) -> Call(v, func, args, go body)
-            | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
-            | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
-            | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
-            | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-            | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-            | Return _ -> e
-            | Label(name, body) -> Label(name, go body)
-            | Goto _ -> e
-            | GotoArgs _ -> e
-            | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
-            | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
-            | Throw _ -> e
-            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-            | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
-            | PopCatch body -> PopCatch(go body)
-            | ThrowWithUnwind _ -> e
-            | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
-
-        go expr, { emptyStats with CompareBranchesExposed = exposed; BranchesFolded = folded }
+        expr, emptyStats
 
 let rec private exprSize expr =
     match expr with
