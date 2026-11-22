@@ -114,7 +114,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
                            entry: CompiledFunc,
                            exports: ExportDescriptor[],
                            functionCount: int,
-                           memoryBytes: int,
+                           initialMemoryBytes: int,
+                           memoryCapacityBytes: int,
                            initialGlobals: int64[],
                            initialData: (uint64 * byte[])[],
                            initialTable: int[] option) =
@@ -129,13 +130,15 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
             | ExportDescriptor.Function(_, index, arity, _) ->
                 arities.[index] <- arity
                 argumentSlots <- max argumentSlots (arity + 1)
-            | ExportDescriptor.Memory _ -> exportedMemoryBytes <- ValueSome memoryBytes
+            | ExportDescriptor.Memory _ -> exportedMemoryBytes <- ValueSome initialMemoryBytes
+    let ownedMemoryBytes =
+        if exportedMemoryBytes.IsSome then initialMemoryBytes * sizeof<int32> else memoryCapacityBytes
     let dataFits =
         initialData
         |> Array.forall (fun (offset, payload) ->
             let length = uint64 payload.Length
             length <= System.UInt64.MaxValue - offset
-            && offset + length <= uint64 memoryBytes)
+            && offset + length <= uint64 initialMemoryBytes)
     // A private table cannot be mutated or exported in this subset. All instances
     // may read the same initialized indices for as long as they retain the code.
     let mutable tableHandle =
@@ -145,7 +148,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
 
     member _.Entry = entry
     member _.Exports = exports
-    member _.MemoryBytes = memoryBytes
+    member _.InitialMemoryBytes = initialMemoryBytes
+    member _.OwnedMemoryBytes = ownedMemoryBytes
     member _.InitialGlobals = initialGlobals
     member _.InitialData = initialData
     member _.DataFits = dataFits
@@ -156,7 +160,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
     member _.ExportedMemoryBytes = exportedMemoryBytes
     member _.CheckBorrowedMemory(words: nativeint, byteLength: int) =
         if exportedMemoryBytes.IsNone then invalidOp "Only exported memory can use borrowed storage"
-        if byteLength <> memoryBytes then invalidArg (nameof byteLength) "Incorrect Wasm memory backing length"
+        if byteLength <> initialMemoryBytes then invalidArg (nameof byteLength) "Incorrect Wasm memory backing length"
         if words = 0n && byteLength <> 0 then nullArg (nameof words)
 
     member _.AddReference() =
@@ -175,7 +179,6 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
 /// invocation. It may move between them; this instance never owns its address.
 type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nativeint * int) voption) =
     let borrowed = initialBacking.IsSome
-    let memoryBytes = code.MemoryBytes
     let contextSize = Js.IR.RuntimeContextLayout.ContextSize
     let heapSize = 4096
     let sync = obj()
@@ -198,10 +201,10 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             args <- Marshal.AllocHGlobal(code.ArgumentSlots * 8)
             allocation <- Marshal.AllocHGlobal(WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize)
             context <- allocation + nativeint WasmEngine.ToIR.InstanceLayout.PrefixSize
-            if not borrowed && memoryBytes <> 0 then
-                let physicalBytes = if code.ExportedMemoryBytes.IsSome then memoryBytes * sizeof<int32> else memoryBytes
-                ownedMemory <- Marshal.AllocHGlobal(physicalBytes)
-                NativeMemory.Clear(ownedMemory.ToPointer(), unativeint physicalBytes)
+            if not borrowed && code.OwnedMemoryBytes <> 0 then
+                // Zero the reserve once: growth only exposes a previously inaccessible suffix.
+                ownedMemory <- Marshal.AllocHGlobal(code.OwnedMemoryBytes)
+                NativeMemory.Clear(ownedMemory.ToPointer(), unativeint code.OwnedMemoryBytes)
             if code.InitialGlobals.Length <> 0 then
                 globals <- Marshal.AllocHGlobal(code.InitialGlobals.Length * 8)
             trap <- Marshal.AllocHGlobal(8)
@@ -224,6 +227,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.HeapBase, int64 heap)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset, int64 ownedMemory)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset, int64 code.InitialMemoryBytes)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.ArgsOffset, int64 args)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TrapOffset, int64 trap)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.GlobalsOffset, int64 globals)
@@ -303,10 +307,12 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
     let code =
         if isNull (box validated) then nullArg (nameof validated)
         let module' = WasmEngine.Validation.moduleAst validated
-        let memoryBytes =
+        let initialMemoryBytes =
             match module'.Memories with
             | [] -> 0
             | memory :: _ -> memory.Min * 65536
+        let memoryCapacityBytes =
+            if validated.UsesMemoryGrow then memoryMaxPages validated * 65536 else initialMemoryBytes
         let initialGlobals =
             module'.Globals
             |> List.map (fun global' ->
@@ -328,7 +334,7 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
         try
             let entry = Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
             CompiledCode(region, entry, exports, (WasmEngine.Validation.functionCharges validated).Length,
-                         memoryBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)
+                         initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)
         with _ ->
             (region :> System.IDisposable).Dispose()
             reraise()

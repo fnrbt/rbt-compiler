@@ -7,10 +7,11 @@ open System.Text
 open WasmEngine.Ast
 
 [<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, charges: int[]) =
+type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, charges: int[], usesMemoryGrow: bool) =
     member internal _.Ast = ast
     member internal _.InitialTable = table
     member internal _.FunctionCharges = charges
+    member internal _.UsesMemoryGrow = usesMemoryGrow
 
 let internal moduleAst (m: ValidatedModule) = m.Ast
 /// Immutable after validation: null slots are -1; an out-of-bounds initializer
@@ -72,6 +73,12 @@ let private MaxDataSegments = 512
 let private MaxTableEntries = 1024
 [<Literal>]
 let private MaxElementSegments = 512
+
+/// Explicit maxima have already been checked against the sandbox ceiling.
+let internal memoryMaxPages (m: ValidatedModule) =
+    match m.Ast.Memories with
+    | [] -> 0
+    | memory :: _ -> defaultArg memory.Max MaxMemoryPages
 
 /// Bounds are absolute positions in the original input, so no section/body copies occur.
 type private Reader(data: byte[], first: int, last: int) =
@@ -195,7 +202,7 @@ type private ControlFrame = {
     mutable ElseSeen: bool
 }
 
-let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) hasMemory hasTable (index: int) (r: Reader) =
+let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Global[]) hasMemory memoryExported hasTable (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
     let locals = vec r MaxLocals (fun () ->
         let count = r.Count(MaxLocals)
@@ -218,6 +225,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     let frames = ResizeArray<ControlFrame>()
     let mutable body = ResizeArray<Instr>()
     let mutable ended = false
+    let mutable usesMemoryGrow = false
     // One per AST instruction, including each completed block/loop/if but not
     // its delimiters or immediate bytes. The separate decoder limits count those.
     let emit instr =
@@ -402,10 +410,15 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         | 0x3cuy -> store 0 I64 I64Store8
         | 0x3duy -> store 1 I64 I64Store16
         | 0x3euy -> store 2 I64 I64Store32
-        | 0x3fuy ->
+        | 0x3fuy | 0x40uy ->
             if not hasMemory then reject "Wasm memory instruction requires a memory"
             if r.Byte() <> 0uy then reject "Invalid Wasm memory index"
-            push I32; emit MemorySize
+            if op = 0x3fuy then
+                push I32; emit MemorySize
+            else
+                if memoryExported then reject "memory.grow is not supported on exported Wasm memory"
+                usesMemoryGrow <- true
+                unary I32 I32 MemoryGrow
         | 0x10uy ->
             let target = r.U32()
             if target >= uint32 functionTypes.Length then reject "Invalid direct call index"
@@ -523,7 +536,7 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
         if instructions > MaxBodyInstructions then reject "Too many Wasm instructions in one function"
     r.Finish()
     let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }
-    struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length))
+    struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow)
 
 let private decode (data: byte[]) =
     if isNull data then reject "Null Wasm input"
@@ -540,6 +553,7 @@ let private decode (data: byte[]) =
     let mutable globals: Global[] = [||]
     let mutable segments: Data list = []
     let mutable exports = [||]
+    let mutable memoryExported = false
     let mutable code = [||]
     let mutable lastSection = 0
     while r.Remaining > 0 do
@@ -591,6 +605,7 @@ let private decode (data: byte[]) =
                         if index <> 0u || memories.Length = 0 then reject "Invalid Wasm memory export index"
                         if memories.[0].Max <> Some memories.[0].Min then
                             reject "An exported Wasm memory requires an explicit maximum equal to its minimum"
+                        memoryExported <- true
                         ExportMem 0
                     | _ -> reject "Only function and fixed memory exports are supported"
                 { Name = name; Desc = desc })
@@ -635,8 +650,11 @@ let private decode (data: byte[]) =
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
     let charges = Array.zeroCreate<int> code.Length
     let mutable total = 0
+    let mutable usesMemoryGrow = false
     let bodies = List.init code.Length (fun i ->
-        let struct (body, size, charge) = decodeBody types functions globals (memories.Length <> 0) (tables.Length <> 0) i code.[i]
+        let struct (body, size, charge, grows) =
+            decodeBody types functions globals (memories.Length <> 0) memoryExported (tables.Length <> 0) i code.[i]
+        usesMemoryGrow <- usesMemoryGrow || grows
         total <- total + size
         if total > MaxInstructions then reject "Too many total Wasm instructions"
         charges.[i] <- charge
@@ -651,7 +669,7 @@ let private decode (data: byte[]) =
                     Data = segments
                     Exports = List.ofArray exports
                     Code = bodies }
-    ValidatedModule(ast, table, charges)
+    ValidatedModule(ast, table, charges, usesMemoryGrow)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =

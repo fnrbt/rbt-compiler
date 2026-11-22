@@ -537,6 +537,16 @@ let testExecution() =
         rejectsArgument "wrong backing length" (fun () -> borrowed.Invoke(0,[|1|],words,logicalLength-1) |> ignore)
     finally Marshal.FreeHGlobal words
     printfn "PASS shared exported memory backing"
+    let growThenSize = binary [([i32],[i32])] [0] true "grow" 0
+                           [[63uy;0uy;32uy;0uy;64uy;0uy;26uy;63uy;0uy;107uy]]
+    use growModule = compile "ordered memory.size and dropped memory.grow" growThenSize
+    use growInstance = growModule.Instantiate()
+    // Return old minus new. Delaying the first memory.size across the growth
+    // or optimizing away the dropped grow would incorrectly produce zero.
+    assertEqual "ordered sizes around dropped grow" -3 (growInstance.Invoke(0,[|3|]))
+    assertEqual "implicit max is the page policy cap" 0 (growInstance.Invoke(0,[|1|]))
+    rejected "reserved memory index on grow" (conditional [32uy;0uy;64uy;1uy])
+    printfn "PASS bounded private Wasm growth"
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]

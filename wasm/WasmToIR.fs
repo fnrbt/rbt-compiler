@@ -23,6 +23,8 @@ module internal InstanceLayout =
     [<Literal>]
     let PrefixSize = 64
     [<Literal>]
+    let MemoryLengthOffset = -64
+    [<Literal>]
     let WorkOffset = -56
     [<Literal>]
     let TableOffset = -48
@@ -68,7 +70,7 @@ let private globalSlot instance index =
 /// Only validated native instances use checked memory. Legacy translation keeps
 /// its existing pointer-based behavior for the trusted compiler tests.
 type CheckedMemory = {
-    Length: int64
+    MaxPages: int
     TaggedBytes: bool
     Instance: HL.Expr
     RemainingDepth: Ident.Ident
@@ -342,6 +344,14 @@ let private checkedDivision ctx memory width signed remainder next =
            HL.Let([rhs], operand b,
                   HL.IfRawBool(eq y 0L, trap memory TrapReason.DivideByZero, nonzero)))
 
+let private memoryLengthSlot memory =
+    HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.MemoryLengthOffset))
+
+let private memoryLength memory =
+    HL.Load(W64, LoadKind.stated ValueKind.Int, memoryLengthSlot memory)
+
+let private memoryPages memory = HL.Op(IShrU W64, [memoryLength memory; HL.Const 16L])
+
 /// Mask the dynamic address before adding the full unsigned u32 offset. The
 /// resulting u64 is compared before pointer arithmetic (including on a fault).
 let private checkedAddress (ctx: Context) (memory: CheckedMemory)
@@ -353,7 +363,7 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
     let lastByteExclusive =
         HL.Op(IAdd W64, [HL.Var effective; HL.Const (int64 widthBytes)])
     let inBounds =
-        HL.Op(ICmpU(W64, Le), [lastByteExclusive; HL.Const memory.Length])
+        HL.Op(ICmpU(W64, Le), [lastByteExclusive; memoryLength memory])
     let displacement =
         if memory.TaggedBytes then HL.Op(IShl W64, [HL.Var effective; HL.Const 2L])
         else HL.Var effective
@@ -790,16 +800,27 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         translateStore ctx2 memArg W32 4 addr value, ctx2
 
     | Wasm.MemorySize ->
-        let pages =
-            match ctx.CheckedMemory with
-            | Some memory -> memory.Length / 65536L
-            | None -> 1L  // Legacy translator's fixed-size memory.
-        id, push ctx (HL.Const pages)
+        match ctx.CheckedMemory with
+        | Some memory -> pushEvaluated ctx (memoryPages memory)
+        | None -> id, push ctx (HL.Const 1L)
 
     | Wasm.MemoryGrow ->
-        // Cannot grow at runtime — return -1 (failure)
-        let _, ctx1 = pop ctx
-        id, push ctx1 (HL.Const -1L)
+        let delta, rest = pop ctx
+        match ctx.CheckedMemory with
+        | None -> id, push rest (HL.Const -1L)
+        | Some memory ->
+            let old = Ident.genStated (fresh ctx "old_pages") ValueKind.Int
+            let requested = Ident.genStated (fresh ctx "requested_pages") ValueKind.Int
+            // A bounded page count plus a zero-extended u32 cannot overflow u64.
+            let sum = HL.Op(IAdd W64, [HL.Var old; unsignedI32 delta])
+            let fits = HL.Op(ICmpU(W64, Le), [HL.Var requested; HL.Const (int64 memory.MaxPages)])
+            let bytes = HL.Op(IShl W64, [HL.Var requested; HL.Const 16L])
+            let publish = HL.Store(W64, memoryLengthSlot memory, bytes)
+            let result =
+                HL.Let([old], memoryPages memory,
+                       HL.Let([requested], sum,
+                              HL.IfRawBool(fits, HL.Seq(publish, HL.Var old), HL.Const -1L)))
+            pushEvaluated rest result
 
     // ========== Parametric ==========
     | Wasm.Drop ->
@@ -1409,7 +1430,7 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
 // Function Translation
 // ============================================================================
 
-type private CheckedModule = { ByteLength: int64; TaggedBytes: bool; Charges: int[] }
+type private CheckedModule = { MaxPages: int; TaggedBytes: bool; Charges: int[] }
 
 /// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
 let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispatchers: Map<Wasm.FuncType, Ident.Ident>) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
@@ -1424,7 +1445,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispa
         | Some layout ->
             let instance = HL.Var contextParam
             instancePointer instance InstanceLayout.MemoryOffset,
-            Some { Length = layout.ByteLength; TaggedBytes = layout.TaggedBytes
+            Some { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
                    Instance = instance; RemainingDepth = Ident.genStated "depth" ValueKind.Int }
         | None -> HL.Var contextParam, None
     let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
@@ -1604,7 +1625,7 @@ let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) =
             let args =
                 signature.Params
                 |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
-            let memory = { Length = 0L; TaggedBytes = false; Instance = HL.Var instance; RemainingDepth = depth }
+            let memory = { MaxPages = 0; TaggedBytes = false; Instance = HL.Var instance; RemainingDepth = depth }
             let mismatch = trap memory TrapReason.SignatureMismatch
             let candidates =
                 initialized
@@ -1700,10 +1721,6 @@ let private translateCallableWithMemory checkedModule table (m: Wasm.Module) con
 /// dispatcher and every direct callee receive it as an ordinary raw address.
 let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.ValidatedModule) : HL.Module =
     let m = WasmEngine.Validation.moduleAst validated
-    let pages =
-        match m.Memories with
-        | [] -> 0
-        | memory :: _ -> memory.Min
     let instance = Ident.genStated "entry_context" ValueKind.RawAddr
     let args = Ident.genStated "invocation_args" ValueKind.RawAddr
     let index = Ident.genStated "export_index" ValueKind.Int
@@ -1716,7 +1733,7 @@ let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.
     // source translation first, then bind its inputs at the native boundary.
     let table = WasmEngine.Validation.initialTable validated |> Option.defaultValue [||]
     let checkedModule =
-        Some { ByteLength = int64 pages * 65536L
+        Some { MaxPages = WasmEngine.Validation.memoryMaxPages validated
                TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
                Charges = WasmEngine.Validation.functionCharges validated }
     let wasm = translateCallableWithMemory checkedModule table m (HL.Var instance) readSlot
