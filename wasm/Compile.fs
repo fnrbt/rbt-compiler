@@ -151,7 +151,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
                            entry: CompiledFunc,
                            exports: ExportDescriptor[],
                            signatures: struct (int * bool)[],
-                           imports: struct (string * string * int * bool)[],
+                           imports: struct (string * string * int * Wasm.ValType voption)[],
                            initialMemoryBytes: int,
                            memoryCapacityBytes: int,
                            initialGlobals: int64[],
@@ -243,7 +243,7 @@ let private noBacking () : struct (nativeint * int) voption = ValueNone
 /// A borrowed backing is supplied only to initialization and to each native
 /// invocation. It may move between them; this instance never owns its address.
 type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nativeint * int) voption,
-                                 callback: (int -> int32[] -> int32) option) =
+                                 callback: (int -> int32[] -> int64) option) =
     let borrowed = initialBacking.IsSome
     let contextSize = Js.IR.RuntimeContextLayout.ContextSize
     let heapSize = 4096
@@ -274,11 +274,11 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
 
     // The stack slots referenced by this context belong to the current entry.
     // No exception may cross the generated code, including a failed refresh.
-    let invokeImport (host: int -> int32[] -> int32) (ctx: nativeint) =
+    let invokeImport (host: int -> int32[] -> int64) (ctx: nativeint) =
         try
             let args = Marshal.ReadIntPtr(ctx, InstanceLayout.ArgsOffset)
             let index = int (Marshal.ReadInt64(args))
-            let struct (_, _, arity, hasResult) = code.ImportAt(index)
+            let struct (_, _, arity, _) = code.ImportAt(index)
             let argv = if arity = 0 then Array.empty else Array.zeroCreate<int32> arity
             for i = 0 to arity - 1 do
                 argv.[i] <- Marshal.ReadInt32(args, (i + 1) * 8)
@@ -286,9 +286,9 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             let parent = ImportChain.Context
             ImportChain.Context <- ctx
             try
-                let result: int32 = host index argv
+                let result = host index argv
                 bindBacking ()
-                if hasResult then int64 (uint32 result) else 0L
+                result
             finally
                 ImportChain.Context <- parent
         with error ->
@@ -471,7 +471,8 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
                 match import.Desc with
                 | Wasm.ImportFunc typeIndex ->
                     let signature = module'.Types.[typeIndex]
-                    struct (import.Module, import.Name, signature.Params.Length, not signature.Results.IsEmpty)
+                    let result = match signature.Results with [] -> ValueNone | t :: _ -> ValueSome t
+                    struct (import.Module, import.Name, signature.Params.Length, result)
                 | _ -> invalidOp "Validated WebAssembly import is not a function")
             |> List.toArray
         let memoryCapacityBytes =
@@ -522,13 +523,13 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
                 reraise())
 
     member this.Instantiate() = this.InstantiateCore(ValueNone, None)
-    member this.Instantiate(callback: int -> int32[] -> int32) = this.InstantiateCore(ValueNone, Some callback)
+    member this.Instantiate(callback: int -> int32[] -> int64) = this.InstantiateCore(ValueNone, Some callback)
 
     /// Initialize active segments in a fresh, zeroed JS backing store. byteLength
     /// is the number of int32 slots, not the physical size of the allocation.
     member this.Instantiate(words: nativeint, byteLength: int) =
         this.InstantiateCore(ValueSome(struct (words, byteLength)), None)
-    member this.Instantiate(words: nativeint, byteLength: int, callback: int -> int32[] -> int32) =
+    member this.Instantiate(words: nativeint, byteLength: int, callback: int -> int32[] -> int64) =
         this.InstantiateCore(ValueSome(struct (words, byteLength)), Some callback)
 
     interface System.IDisposable with

@@ -350,6 +350,13 @@ let testExecution() =
     assertEqual "validated signed underflow" Int32.MaxValue (nativeAdd.Invoke(0, [|Int32.MinValue; -1|]))
     rejectsArgument "validated bad export" (fun () -> nativeAdd.Invoke(1, [|20; 22|]) |> ignore)
     rejectsArgument "validated bad arity" (fun () -> nativeAdd.Invoke(0, [|20|]) |> ignore)
+    let manyArgs exportIndex =
+        binary [(List.replicate 19 i32,[i32]); ([],[i32])] [0;1] false "f" exportIndex
+            [[32uy;18uy;32uy;0uy;107uy]; [for i in 1..19 do yield! [65uy;byte i]] @ [16uy;0uy]]
+    use manyModule = compile "19 native parameters" (manyArgs 1)
+    use many = manyModule.Instantiate()
+    assertEqual "native argument order beyond JS packet limit" 18 (many.Invoke(1,[||]))
+    rejected "host call wider than JS packet" (manyArgs 0)
     // f(x) = imported h(x) + x. A nested invocation must preserve the outer x and
     // share its depth budget, even when h dispatches into a different instance.
     let importBytes = Convert.FromHexString("0061736d0100000001060160017f017f02070101650168000003020100070501016600010a0b0109002000100020006a0b")
@@ -357,8 +364,8 @@ let testExecution() =
     let mutable again : int32 -> int32 = id
     use firstImport = importModule.Instantiate(fun i args ->
         assertEqual "callback ordinal" 0 i
-        if args.[0] = 0 then 42 else again (args.[0]-1))
-    use secondImport = importModule.Instantiate(fun _ args -> firstImport.Invoke(1,args))
+        if args.[0] = 0 then 42L else int64 (again (args.[0]-1)))
+    use secondImport = importModule.Instantiate(fun _ args -> int64 (firstImport.Invoke(1,args)))
     again <- fun n -> secondImport.Invoke(1,[|n|])
     assertEqual "nested cross-instance arguments" 46 (firstImport.Invoke(1,[|2|]))
     let exhausted =
@@ -421,7 +428,7 @@ let testExecution() =
     assertEqual "fresh budget after a trap" 42 (countdown.Invoke(0, [|1|]))
     use budgetImport = importModule.Instantiate(fun _ args ->
         countdown.Invoke(0,args) |> ignore
-        countdown.Invoke(0,args))
+        int64 (countdown.Invoke(0,args)))
     let sharedFuel =
         try budgetImport.Invoke(1,[|55000|]) |> ignore; false
         with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> true

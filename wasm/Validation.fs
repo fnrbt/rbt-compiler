@@ -58,7 +58,7 @@ let private MaxNames = 8192
 [<Literal>]
 let private MaxLocals = 64
 [<Literal>]
-let private MaxParameters = 16
+let private MaxHostParameters = 16
 [<Literal>]
 let private MaxInstructions = 4096
 [<Literal>]
@@ -551,7 +551,11 @@ let private decodeBody (types: FuncType[]) (functionTypes: int[]) (globals: Glob
     let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }
     struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow)
 
+let private checkHostArity (signature: FuncType) =
+    if signature.Params.Length > MaxHostParameters then reject "Too many parameters at the Wasm host boundary"
+
 let private boundarySignature (signature: FuncType) =
+    checkHostArity signature
     if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
         reject "Only i32 Wasm parameters and results may be exposed to the host"
     struct (signature.Params.Length, not signature.Results.IsEmpty)
@@ -589,7 +593,9 @@ let private decode (data: byte[]) =
         | 1 ->
             types <- vec s MaxTypes (fun () ->
                 if s.Byte() <> 0x60uy then reject "Invalid Wasm function type"
-                let ps = vec s MaxParameters (fun () -> valueType (s.Byte()))
+                // Native calls pass arguments on the stack. The smaller packet limit
+                // applies only to functions actually exposed to or invoked from JS.
+                let ps = vec s MaxLocals (fun () -> valueType (s.Byte()))
                 let rs = vec s 1 (fun () -> valueType (s.Byte()))
                 { Params = List.ofArray ps; Results = List.ofArray rs })
         | 2 ->
@@ -600,7 +606,12 @@ let private decode (data: byte[]) =
                 let name = s.Name()
                 if s.Byte() <> 0uy then reject "Only Wasm function imports are supported"
                 let ti = typeIndex types s
-                boundarySignature types.[ti] |> ignore
+                let signature = types.[ti]
+                checkHostArity signature
+                if List.exists ((<>) I32) signature.Params then reject "Only i32 Wasm import parameters are supported"
+                match signature.Results with
+                | [] | [I32] | [F64] -> ()
+                | _ -> reject "Only i32 and f64 Wasm import results are supported"
                 functionTypes.[index] <- ti
                 { Module = moduleName; Name = name; Desc = ImportFunc ti })
         | 3 ->

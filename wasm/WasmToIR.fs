@@ -1539,7 +1539,12 @@ let private generateCheckedImports (layout: CheckedModule) (m: Wasm.Module) impo
         let store i value =
             HL.Store(W64, HL.PtrAdd(HL.Var args, HL.Const (8L * int64 i)), value)
         let call = HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics InstanceLayout.ImportBuiltin [memory.Instance]
-        let returnValue = if signature.Results.IsEmpty then HL.Const 0L else unsignedI32 (HL.Var result)
+        let returnValue =
+            match signature.Results with
+            | [] -> HL.Const 0L
+            | [Wasm.I32] -> unsignedI32 (HL.Var result)
+            | [Wasm.F64] -> HL.Var result
+            | _ -> invalidOp "Unsupported validated Wasm import result"
         let invoke =
             HL.Let([result], call,
                    HL.IfRawBool(trapPending memory, HL.Return [HL.Const 0L], HL.Return [returnValue]))
