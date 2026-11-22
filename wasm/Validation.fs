@@ -19,8 +19,13 @@ let internal initialTable (m: ValidatedModule) : int[] option = m.InitialTable
 /// Fixed work charged on each checked function entry, indexed by function definition.
 let internal functionCharges (m: ValidatedModule) : int[] = m.FunctionCharges
 
-/// Export metadata without instantiating native code.
-let exports (m: ValidatedModule) : (string * int * int * bool)[] =
+/// In export-section order; several names may refer to the same function or memory.
+[<RequireQualifiedAccess>]
+type ExportDescriptor =
+    | Function of name: string * index: int * arity: int * hasResult: bool
+    | Memory of name: string
+
+let exports (m: ValidatedModule) : ExportDescriptor[] =
     let ast = moduleAst m
     let types = List.toArray ast.Types
     let functions = List.toArray ast.Functions
@@ -29,8 +34,9 @@ let exports (m: ValidatedModule) : (string * int * int * bool)[] =
         match e.Desc with
         | ExportFunc i ->
             let signature = types.[functions.[i]]
-            e.Name, i, signature.Params.Length, not signature.Results.IsEmpty
-        | _ -> invalidOp "Validated module contains non-function export")
+            ExportDescriptor.Function(e.Name, i, signature.Params.Length, not signature.Results.IsEmpty)
+        | ExportMem 0 -> ExportDescriptor.Memory e.Name
+        | _ -> invalidOp "Validated module contains an unsupported export")
     |> List.toArray
 
 exception private InvalidWasm of string
@@ -571,13 +577,23 @@ let private decode (data: byte[]) =
             exports <- vec s MaxExports (fun () ->
                 let name = s.Name()
                 if not (names.Add name) then reject "Duplicate Wasm export name"
-                if s.Byte() <> 0uy then reject "Only function exports are supported"
+                let kind = s.Byte()
                 let index = s.U32()
-                if index >= uint32 functions.Length then reject "Invalid Wasm export index"
-                let signature = types.[functions.[int index]]
-                if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
-                    reject "Only i32 Wasm parameters and results may be exported"
-                { Name = name; Desc = ExportFunc(int index) })
+                let desc =
+                    match kind with
+                    | 0uy ->
+                        if index >= uint32 functions.Length then reject "Invalid Wasm function export index"
+                        let signature = types.[functions.[int index]]
+                        if List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results then
+                            reject "Only i32 Wasm parameters and results may be exported"
+                        ExportFunc(int index)
+                    | 2uy ->
+                        if index <> 0u || memories.Length = 0 then reject "Invalid Wasm memory export index"
+                        if memories.[0].Max <> Some memories.[0].Min then
+                            reject "An exported Wasm memory requires an explicit maximum equal to its minimum"
+                        ExportMem 0
+                    | _ -> reject "Only function and fixed memory exports are supported"
+                { Name = name; Desc = desc })
         | 9 ->
             elements <- List.init (s.Count(MaxElementSegments)) (fun _ ->
                 if tables.Length = 0 then reject "Active Wasm element segment requires a table"

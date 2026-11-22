@@ -521,6 +521,22 @@ let testExecution() =
     rejected "non-i32 float export" (binary [([], [0x7duy])] [0] false "f" 0 [[67uy;0uy;0uy;0uy;0uy]])
     rejected "short float immediate" (conditional [68uy; 0uy; 0uy])
     printfn "PASS checked internal float execution"
+    let liveBytes = Convert.FromHexString("0061736d0100000001060160017f017f03020100050401010101070902016d0200016600000a1801160041012000ac4220863700004101290000422088a70b")
+    use liveModule = compile "fixed exported memory" liveBytes
+    use ownedLive = liveModule.Instantiate()
+    assertEqual "owned exported words preserve high half" Int32.MinValue (ownedLive.Invoke(0,[|Int32.MinValue|]))
+    let logicalLength = 65536
+    let words = Marshal.AllocHGlobal(logicalLength * sizeof<int>)
+    try
+        // Model the JS raw array: untouched bytes are zero, stored bytes are Smis.
+        for i = 0 to logicalLength - 1 do Marshal.WriteInt32(words, 4*i, 0)
+        use borrowed = liveModule.Instantiate(words, logicalLength)
+        assertEqual "borrowed wide unaligned store/load" -2147483647 (borrowed.Invoke(0,[|-2147483647|],words,logicalLength))
+        let slots = [|for i in 1..8 -> Marshal.ReadInt32(words, i*4)|]
+        assertEqual "Wasm stores real Smi bytes" [|1;1;1;1;9;1;1;1025|] slots
+        rejectsArgument "wrong backing length" (fun () -> borrowed.Invoke(0,[|1|],words,logicalLength-1) |> ignore)
+    finally Marshal.FreeHGlobal words
+    printfn "PASS shared exported memory backing"
     assertEqual "validated direct subtraction" 12 (nativeCall.Invoke(1, [|19; 7|]))
     assertEqual "validated direct subtraction negative" -12 (nativeCall.Invoke(1, [|7; 19|]))
     rejected "malformed binary" add.[0..add.Length - 2]

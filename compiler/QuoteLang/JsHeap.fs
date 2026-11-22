@@ -372,6 +372,9 @@ module HiddenSlot =
     let globalLexicalEnvironment = 207L
     /// Private constructor implementation; not an observable function property.
     let constructImplementation = 208L
+    /// Private [realm, instance] brand on an exported Wasm ArrayBuffer. The
+    /// privileged JS shim passes this raw slot key as a tagged Smi argument.
+    let wasmMemoryOwner = 209L
     let animationTimeline = 12L
     let keyframeEffectKeyframes = 13L
     let keyframeEffectTiming = 14L

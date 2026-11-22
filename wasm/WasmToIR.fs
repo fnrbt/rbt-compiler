@@ -69,6 +69,7 @@ let private globalSlot instance index =
 /// its existing pointer-based behavior for the trusted compiler tests.
 type CheckedMemory = {
     Length: int64
+    TaggedBytes: bool
     Instance: HL.Expr
     RemainingDepth: Ident.Ident
 }
@@ -353,10 +354,46 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
         HL.Op(IAdd W64, [HL.Var effective; HL.Const (int64 widthBytes)])
     let inBounds =
         HL.Op(ICmpU(W64, Le), [lastByteExclusive; HL.Const memory.Length])
+    let displacement =
+        if memory.TaggedBytes then HL.Op(IShl W64, [HL.Var effective; HL.Const 2L])
+        else HL.Var effective
     HL.Let([effective], sum,
            HL.IfRawBool(inBounds,
-                        success (HL.PtrAdd(ctx.MemBase, HL.Var effective)),
+                        success (HL.PtrAdd(ctx.MemBase, displacement)),
                         trap memory TrapReason.OutOfBounds))
+
+// An exported ArrayBuffer stores each logical byte in a 32-bit Smi slot.
+// Bind the backing address only inside the checked operation, after its guard.
+let private withByteSlots ctx ptr emit =
+    let baseId = Ident.genStated (fresh ctx "byte_slots") ValueKind.RawAddr
+    let slot i =
+        if i = 0 then HL.Var baseId
+        else HL.PtrAdd(HL.Var baseId, HL.Const (int64 i * 4L))
+    HL.Let([baseId], ptr, emit slot)
+
+let private loadTaggedBytes ctx ptr count =
+    withByteSlots ctx ptr (fun slot ->
+        let byte i =
+            let word = HL.Load(W32, LoadKind.stated ValueKind.Int, slot i)
+            HL.Op(IShrU W32, [word; HL.Const 3L]) // a zero-filled slot also decodes to zero
+        let mutable bits = byte 0
+        for i = 1 to count - 1 do
+            let shifted = HL.Op(IShl W64, [byte i; HL.Const (int64 i * 8L)])
+            bits <- HL.Op(IOr W64, [bits; shifted])
+        bits)
+
+let private storeTaggedBytes ctx ptr count value body =
+    let bits = Ident.genStated (fresh ctx "store_bits") ValueKind.Int
+    withByteSlots ctx ptr (fun slot ->
+        let mutable stores = body
+        for i = count - 1 downto 0 do
+            let shifted =
+                if i = 0 then HL.Var bits
+                else HL.Op(IShrU W64, [HL.Var bits; HL.Const (int64 i * 8L)])
+            let b = HL.Op(IAnd W32, [shifted; HL.Const 255L])
+            let smi = HL.Op(IOr W32, [HL.Op(IShl W32, [b; HL.Const 3L]); HL.Const 1L])
+            stores <- HL.Seq(HL.Store(W32, slot i, smi), stores)
+        HL.Let([bits], value, stores))
 
 let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
     let kind = LoadKind.stated ValueKind.Int
@@ -366,7 +403,10 @@ let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
         let value = Ident.genStated (fresh ctx "operand") ValueKind.Int
         let wrap body =
             checkedAddress ctx memory memArg widthBytes addr (fun ptr ->
-                HL.Let([value], extend (HL.Load(width, kind, ptr)), body))
+                let bits =
+                    if memory.TaggedBytes then loadTaggedBytes ctx ptr widthBytes
+                    else HL.Load(width, kind, ptr)
+                HL.Let([value], extend bits, body))
         wrap, push ctx (HL.Var value)
 
 let private translateStore (ctx: Context) memArg width widthBytes addr value =
@@ -375,7 +415,8 @@ let private translateStore (ctx: Context) memArg width widthBytes addr value =
         | None -> HL.Seq(HL.Store(width, memAddr ctx memArg addr, value), body)
         | Some memory ->
             checkedAddress ctx memory memArg widthBytes addr (fun ptr ->
-                HL.Seq(HL.Store(width, ptr, value), body))
+                if memory.TaggedBytes then storeTaggedBytes ctx ptr widthBytes value body
+                else HL.Seq(HL.Store(width, ptr, value), body))
     wrap
 
 let private callArgs (ctx: Context) args =
@@ -1368,8 +1409,10 @@ let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
 // Function Translation
 // ============================================================================
 
+type private CheckedModule = { ByteLength: int64; TaggedBytes: bool; Charges: int[] }
+
 /// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
-let private translateFuncWithMemory (checkedModule: (int64 * int[]) option) (dispatchers: Map<Wasm.FuncType, Ident.Ident>) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
+let private translateFuncWithMemory (checkedModule: CheckedModule option) (dispatchers: Map<Wasm.FuncType, Ident.Ident>) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
     let funcType = m.Types.[func.TypeIdx]
 
     // Wasm numeric values (including floating-point bit patterns) are untagged integers
@@ -1378,10 +1421,11 @@ let private translateFuncWithMemory (checkedModule: (int64 * int[]) option) (dis
         Ident.genStated (if Option.isSome checkedModule then "instance" else "mem_base") ValueKind.RawAddr
     let memBase, checkedMemory =
         match checkedModule with
-        | Some (length, _) ->
+        | Some layout ->
             let instance = HL.Var contextParam
             instancePointer instance InstanceLayout.MemoryOffset,
-            Some { Length = length; Instance = instance; RemainingDepth = Ident.genStated "depth" ValueKind.Int }
+            Some { Length = layout.ByteLength; TaggedBytes = layout.TaggedBytes
+                   Instance = instance; RemainingDepth = Ident.genStated "depth" ValueKind.Int }
         | None -> HL.Var contextParam, None
     let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
     let bodyLocalCount = func.Locals |> List.sumBy (fun local -> local.Count)
@@ -1446,7 +1490,7 @@ let private translateFuncWithMemory (checkedModule: (int64 * int[]) option) (dis
 
     let finalBody =
         match checkedMemory with
-        | Some memory -> guardEntry ctx memory (snd checkedModule.Value).[funcIdx] withLocals
+        | Some memory -> guardEntry ctx memory checkedModule.Value.Charges.[funcIdx] withLocals
         | None when hasResult -> HL.Return [withLocals]
         | None -> HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
@@ -1560,7 +1604,7 @@ let private generateIndirectDispatchers (m: Wasm.Module) (table: int[]) =
             let args =
                 signature.Params
                 |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
-            let memory = { Length = 0L; Instance = HL.Var instance; RemainingDepth = depth }
+            let memory = { Length = 0L; TaggedBytes = false; Instance = HL.Var instance; RemainingDepth = depth }
             let mismatch = trap memory TrapReason.SignatureMismatch
             let candidates =
                 initialized
@@ -1671,7 +1715,10 @@ let internal translateModuleValidatedCallable (validated: WasmEngine.Validation.
     // CtxPtr is a runtime operation, not a Wasm operation. Validate the whole
     // source translation first, then bind its inputs at the native boundary.
     let table = WasmEngine.Validation.initialTable validated |> Option.defaultValue [||]
-    let checkedModule = Some (int64 pages * 65536L, WasmEngine.Validation.functionCharges validated)
+    let checkedModule =
+        Some { ByteLength = int64 pages * 65536L
+               TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
+               Charges = WasmEngine.Validation.functionCharges validated }
     let wasm = translateCallableWithMemory checkedModule table m (HL.Var instance) readSlot
     { HL.Module.Main =
         HL.Let([instance], HL.CtxPtr,

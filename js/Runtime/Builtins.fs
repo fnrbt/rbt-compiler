@@ -15479,7 +15479,7 @@ let createJsArrayBufferSliceBuiltin (ctxAddr: int64) : Builtin =
                     let live = normalizeHeapBits bits
                     if live <> 0L && (live &&& 7L) = 0L then
                         let numHdr = heapPtr<JsNumberHeader> live
-                        if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                        if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                     else
                         0L
                 elif bits = int64 jsTrue then
@@ -15992,7 +15992,7 @@ let createJsDataViewGetInt8Builtin () : Builtin =
                 if tag = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif tag = 0L && bits <> 0L then
                     let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 else 0L
             let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
             let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
@@ -16065,7 +16065,7 @@ let createJsDataViewSetInt8Builtin () : Builtin =
                 if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif (bits &&& 7L) = 0L && bits <> 0L then
                     let numHdr = heapPtr<JsNumberHeader> bits
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 elif bits = int64 jsTrue then 1L
                 else 0L
             let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
@@ -16189,7 +16189,7 @@ let createJsDataViewGetInt16Builtin () : Builtin =
                 if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif (bits &&& 7L) = 0L && bits <> 0L then
                     let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 else 0L
             let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
             let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
@@ -16355,7 +16355,7 @@ let createJsDataViewGetInt32Builtin () : Builtin =
                 if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif (bits &&& 7L) = 0L && bits <> 0L then
                     let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 else 0L
             let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
             let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
@@ -16445,7 +16445,7 @@ let createJsDataViewGetFloat64Builtin () : Builtin =
                 if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif (bits &&& 7L) = 0L && bits <> 0L then
                     let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 else 0L
             let bufferBits = Val (int32 (normalizeHeapBits (int64 (obj_get_by_name thisArg (Str.literal "buffer")))))
             let baseBits = obj_get_by_name (thisArg) ((Str.literal "byteOffset"))
@@ -16528,7 +16528,7 @@ let createJsDataViewGetFloat32Builtin () : Builtin =
                 if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif (bits &&& 7L) = 0L && bits <> 0L then
                     let numHdr = JsNumber.header (toAbsolute (Val (int32 bits)))
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 else 0L
             let floatBitsToDoubleBits (bits32: int64) =
                 let sign = (bits32 >>> 31) &&& 1L
@@ -16639,7 +16639,7 @@ let createJsDataViewSetUint16Builtin () : Builtin =
                 if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif (bits &&& 7L) = 0L && bits <> 0L then
                     let numHdr = heapPtr<JsNumberHeader> bits
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 elif bits = int64 jsTrue then 1L
                 else 0L
             let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
@@ -16668,7 +16668,7 @@ let createJsDataViewSetInt16Builtin () : Builtin =
                 if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif (bits &&& 7L) = 0L && bits <> 0L then
                     let numHdr = heapPtr<JsNumberHeader> bits
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 elif bits = int64 jsTrue then 1L
                 else 0L
             let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))
@@ -16697,7 +16697,7 @@ let createJsDataViewSetInt32Builtin () : Builtin =
                 if (bits &&& 7L) = 1L then int64 (decodeSmi (Val (int32 bits)))
                 elif (bits &&& 7L) = 0L && bits <> 0L then
                     let numHdr = heapPtr<JsNumberHeader> bits
-                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                    if (int64 ((numHdr .*-> fun h -> h.Tag) |> deref) &&& 255L) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
                 elif bits = int64 jsTrue then 1L
                 else 0L
             let bufferBits = obj_get_by_name (thisArg) ((Str.literal "buffer"))

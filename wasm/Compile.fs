@@ -8,6 +8,7 @@ open Js.Asm.BackendInterface
 open Js.Asm.Jit
 open WasmEngine.Parser
 open WasmEngine.ToIR
+open WasmEngine.Validation
 open Js.IR.Types
 module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
@@ -111,13 +112,24 @@ let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (
 /// The module owns the initial reference; each instance owns another.
 type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
                            entry: CompiledFunc,
-                           exports: (string * int * int * bool)[],
+                           exports: ExportDescriptor[],
+                           functionCount: int,
                            memoryBytes: int,
                            initialGlobals: int64[],
                            initialData: (uint64 * byte[])[],
                            initialTable: int[] option) =
     let sync = obj()
     let mutable references = 1
+    let arities = Array.create functionCount -1
+    let mutable argumentSlots = 1
+    let mutable exportedMemoryBytes = ValueNone
+    do
+        for descriptor in exports do
+            match descriptor with
+            | ExportDescriptor.Function(_, index, arity, _) ->
+                arities.[index] <- arity
+                argumentSlots <- max argumentSlots (arity + 1)
+            | ExportDescriptor.Memory _ -> exportedMemoryBytes <- ValueSome memoryBytes
     let dataFits =
         initialData
         |> Array.forall (fun (offset, payload) ->
@@ -139,8 +151,13 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
     member _.DataFits = dataFits
     member _.TableFits = initialTable.IsSome
     member _.TablePointer = if tableHandle.IsAllocated then tableHandle.AddrOfPinnedObject() else 0n
-    member _.ArgumentSlots =
-        1 + (exports |> Array.fold (fun n (_, _, arity, _) -> max n arity) 0)
+    member _.ArgumentSlots = argumentSlots
+    member _.FunctionArity index = if uint index < uint arities.Length then arities.[index] else -1
+    member _.ExportedMemoryBytes = exportedMemoryBytes
+    member _.CheckBorrowedMemory(words: nativeint, byteLength: int) =
+        if exportedMemoryBytes.IsNone then invalidOp "Only exported memory can use borrowed storage"
+        if byteLength <> memoryBytes then invalidArg (nameof byteLength) "Incorrect Wasm memory backing length"
+        if words = 0n && byteLength <> 0 then nullArg (nameof words)
 
     member _.AddReference() =
         lock sync (fun () ->
@@ -154,10 +171,10 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion,
                 if tableHandle.IsAllocated then tableHandle.Free()
                 (region :> System.IDisposable).Dispose())
 
-/// A private memory, globals, argument buffer, trap flag, and JIT context for one
-/// instance. Only a CompiledModule can acquire the executable it invokes.
-type ValidatedInstance internal (code: CompiledCode) =
-    let exports = code.Exports
+/// A borrowed backing is supplied only to initialization and to each native
+/// invocation. It may move between them; this instance never owns its address.
+type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nativeint * int) voption) =
+    let borrowed = initialBacking.IsSome
     let memoryBytes = code.MemoryBytes
     let contextSize = Js.IR.RuntimeContextLayout.ContextSize
     let heapSize = 4096
@@ -165,38 +182,48 @@ type ValidatedInstance internal (code: CompiledCode) =
     let mutable args = nativeint 0
     let mutable allocation = nativeint 0
     let mutable context = nativeint 0
-    let mutable memory = nativeint 0
+    let mutable ownedMemory = nativeint 0
     let mutable globals = nativeint 0
     let mutable trap = nativeint 0
     let mutable disposed = false
     do
         if not code.TableFits then raise (WasmTrap Trap.TableBounds)
         if not code.DataFits then raise (WasmTrap Trap.OutOfBounds)
+        match initialBacking with
+        | ValueSome(struct (words, length)) -> code.CheckBorrowedMemory(words, length)
+        | ValueNone -> ()
 
     do
         try
             args <- Marshal.AllocHGlobal(code.ArgumentSlots * 8)
             allocation <- Marshal.AllocHGlobal(WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize)
             context <- allocation + nativeint WasmEngine.ToIR.InstanceLayout.PrefixSize
-            if memoryBytes <> 0 then memory <- Marshal.AllocHGlobal(memoryBytes)
+            if not borrowed && memoryBytes <> 0 then
+                let physicalBytes = if code.ExportedMemoryBytes.IsSome then memoryBytes * sizeof<int32> else memoryBytes
+                ownedMemory <- Marshal.AllocHGlobal(physicalBytes)
+                NativeMemory.Clear(ownedMemory.ToPointer(), unativeint physicalBytes)
             if code.InitialGlobals.Length <> 0 then
                 globals <- Marshal.AllocHGlobal(code.InitialGlobals.Length * 8)
             trap <- Marshal.AllocHGlobal(8)
             Marshal.WriteInt64(trap, 0L)
-            for offset in 0 .. memoryBytes - 1 do
-                Marshal.WriteByte(memory + nativeint offset, 0uy)
-            for offset in 0 .. WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize - 1 do
-                Marshal.WriteByte(allocation + nativeint offset, 0uy)
+            NativeMemory.Clear(allocation.ToPointer(), unativeint (WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize))
             for i = 0 to code.InitialGlobals.Length - 1 do
                 Marshal.WriteInt64(globals + nativeint (i * 8), code.InitialGlobals.[i])
-            for offset, payload in code.InitialData do
-                if payload.Length <> 0 then
-                    Marshal.Copy(payload, 0, memory + nativeint offset, payload.Length)
+            if code.ExportedMemoryBytes.IsSome then
+                let words = match initialBacking with ValueSome(struct (p, _)) -> p | ValueNone -> ownedMemory
+                for offset, payload in code.InitialData do
+                    let segment = words + nativeint offset * nativeint sizeof<int32>
+                    for i = 0 to payload.Length - 1 do
+                        Marshal.WriteInt32(segment, i * sizeof<int32>, (int payload.[i] <<< 3) ||| int Tag.Smi)
+            else
+                for offset, payload in code.InitialData do
+                    if payload.Length <> 0 then
+                        Marshal.Copy(payload, 0, ownedMemory + nativeint offset, payload.Length)
             let heap = context + nativeint contextSize
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocPtr, int64 heap)
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.HeapBase, int64 heap)
-            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset, int64 memory)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset, int64 ownedMemory)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.ArgsOffset, int64 args)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TrapOffset, int64 trap)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.GlobalsOffset, int64 globals)
@@ -204,20 +231,19 @@ type ValidatedInstance internal (code: CompiledCode) =
         with _ ->
             if trap <> nativeint 0 then Marshal.FreeHGlobal trap
             if globals <> nativeint 0 then Marshal.FreeHGlobal globals
-            if memory <> nativeint 0 then Marshal.FreeHGlobal memory
+            if ownedMemory <> nativeint 0 then Marshal.FreeHGlobal ownedMemory
             if allocation <> nativeint 0 then Marshal.FreeHGlobal allocation
             if args <> nativeint 0 then Marshal.FreeHGlobal args
             reraise()
 
-    member _.Exports = Array.copy exports
+    member _.Exports = Array.copy code.Exports
 
-    member _.Invoke(index: int, values: int32[]) : int32 =
+    member private _.InvokeCore(index: int, values: int32[], backing: struct (nativeint * int) voption) : int32 =
         lock sync (fun () ->
             if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
             if isNull values then nullArg (nameof values)
-            let mutable arity = -1
-            for (_, candidate, count, _) in exports do
-                if candidate = index then arity <- count
+            if backing.IsSome <> borrowed then invalidOp "Wasm instance backing does not match invocation"
+            let arity = code.FunctionArity index
             if arity < 0 then invalidArg (nameof index) "Function is not exported"
             if values.Length <> arity then
                 invalidArg (nameof values) "Incorrect WebAssembly function arity"
@@ -227,7 +253,17 @@ type ValidatedInstance internal (code: CompiledCode) =
             Marshal.WriteInt64(trap, 0L)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.FuelOffset, 100000L)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.WorkOffset, 100000L)
-            let result = code.Entry.Invoke(context)
+            let result =
+                match backing with
+                | ValueNone -> code.Entry.Invoke(context)
+                | ValueSome(struct (words, length)) ->
+                    code.CheckBorrowedMemory(words, length)
+                    // This Wasm subset has no imports or other calls into JS.
+                    // The bridge resolves words again after any possible JS collection.
+                    let slot = context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset
+                    Marshal.WriteInt64(slot, int64 words)
+                    try code.Entry.Invoke(context)
+                    finally Marshal.WriteInt64(slot, 0L)
             match Marshal.ReadInt64(trap) with
             | 0L -> ()
             | WasmEngine.ToIR.TrapReason.OutOfBounds -> raise (WasmTrap Trap.OutOfBounds)
@@ -243,12 +279,18 @@ type ValidatedInstance internal (code: CompiledCode) =
             | reason -> invalidOp (sprintf "Unexpected native WebAssembly trap %d" reason)
             int32 result)
 
+    member this.Invoke(index: int, values: int32[]) = this.InvokeCore(index, values, ValueNone)
+
+    /// words points to byteLength consecutive int32 slots, one per logical Wasm byte.
+    member this.Invoke(index: int, values: int32[], words: nativeint, byteLength: int) =
+        this.InvokeCore(index, values, ValueSome(struct (words, byteLength)))
+
     interface System.IDisposable with
         member _.Dispose() =
             lock sync (fun () ->
                 if not disposed then
                     disposed <- true
-                    if memory <> nativeint 0 then Marshal.FreeHGlobal memory
+                    if ownedMemory <> nativeint 0 then Marshal.FreeHGlobal ownedMemory
                     if globals <> nativeint 0 then Marshal.FreeHGlobal globals
                     Marshal.FreeHGlobal trap
                     Marshal.FreeHGlobal allocation
@@ -285,7 +327,8 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
         let region = new Js.Asm.Memory.DualMappedRegion(max 4096 bytes.Length)
         try
             let entry = Marshal.GetDelegateForFunctionPointer<CompiledFunc>(region.Write(bytes))
-            CompiledCode(region, entry, exports, memoryBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)
+            CompiledCode(region, entry, exports, (WasmEngine.Validation.functionCharges validated).Length,
+                         memoryBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)
         with _ ->
             (region :> System.IDisposable).Dispose()
             reraise()
@@ -293,16 +336,24 @@ type CompiledModule(validated: WasmEngine.Validation.ValidatedModule) =
     let mutable disposed = false
 
     member _.ExportCount = code.Exports.Length
-    member _.ExportAt(index: int) : string * int * int * bool = code.Exports.[index]
+    member _.ExportAt(index: int) = code.Exports.[index]
+    member _.ExportedMemoryBytes = code.ExportedMemoryBytes
 
-    member _.Instantiate() : ValidatedInstance =
+    member private _.InstantiateCore(backing: struct (nativeint * int) voption) : ValidatedInstance =
         lock sync (fun () ->
             if disposed then raise (System.ObjectDisposedException(nameof CompiledModule))
             code.AddReference()
-            try new ValidatedInstance(code)
+            try new ValidatedInstance(code, backing)
             with _ ->
                 code.Release()
                 reraise())
+
+    member this.Instantiate() = this.InstantiateCore(ValueNone)
+
+    /// Initialize active segments in a fresh, zeroed JS backing store. byteLength
+    /// is the number of int32 slots, not the physical size of the allocation.
+    member this.Instantiate(words: nativeint, byteLength: int) =
+        this.InstantiateCore(ValueSome(struct (words, byteLength)))
 
     interface System.IDisposable with
         member _.Dispose() =
