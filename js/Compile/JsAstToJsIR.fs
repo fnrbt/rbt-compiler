@@ -870,7 +870,8 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
     let positional, rest = splitParameters parameters
     let paramNames = parameters |> List.map stripRestPrefix |> Set.ofList
     let functionScopedNames = collectFunctionScopedNamesInBody body
-    let directLexicalNames = lexicalNamesInStmtList body |> Set.ofList
+    let directLexicalList = lexicalNamesInStmtList body
+    let directLexicalNames = Set.ofList directLexicalList
     let thisAlias =
         if isArrow then None
         elif bodyNeedsArrowThisCapture body then Some(freshSynthetic "arrowThis")
@@ -896,7 +897,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
             IsStrict = enclosingScope.IsStrict || hasUseStrict body
             SyntheticVars = syntheticVars
         }
-        |> withLexicalBindings (lexicalNamesInStmtList body)
+        |> withLexicalBindings directLexicalList
     // A generator's parameter-binding statements are lowered on their own so that the
     // number of statements they become is known (FuncDef.PrologueLength).
     let splitPrologue = kind = JIR.FuncKind.Generator && prologueLength > 0 && prologueLength <= List.length body
@@ -1073,7 +1074,12 @@ and private lowerStmtMany (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt list =
     | _ -> [lowerStmt scope stmt]
 
 and private lowerStmtList (scope: LowerScope) (stmts: AST.Stmt list) : JIR.Stmt list =
-    stmts |> List.collect (lowerStmtMany scope)
+    let lowered = ResizeArray<JIR.Stmt>()
+    let rec appendStmt = function
+        | AST.SSeq body -> for item in body do appendStmt item
+        | stmt -> lowered.Add(lowerStmt scope stmt)
+    for stmt in stmts do appendStmt stmt
+    List.ofSeq lowered
 
 and private lhsReadForCompound (lhs: AST.Expr) : AST.Expr =
     match lhs with

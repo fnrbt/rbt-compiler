@@ -170,7 +170,7 @@ type private ThreadedEmitter = {
     /// (negative) displacements. Caller-pushed slots in the table - `this` - arrive
     /// initialised and must not be overwritten.
     LocalRootInitCountPatches: ResizeArray<int>
-    LocalRootDisps: ResizeArray<int32>
+    LocalRootDisps: HashSet<int32>
     /// Rest elements read by constant index without materialising the rest array:
     /// index -> the rooted frame slot the prologue copies the argument into.
     RestFrameReads: System.Collections.Generic.SortedDictionary<int, int32>
@@ -717,8 +717,8 @@ let private localDisp (emitter: ThreadedEmitter) name =
         emitter.NextLocalDisp <- emitter.NextLocalDisp + 8
         let disp = -emitter.NextLocalDisp
         emitter.Locals.[name] <- disp
-        if emitter.Suspend.IsSome && name <> callerBaselineFtTemp && not (emitter.LocalRootDisps.Contains disp) then
-            emitter.LocalRootDisps.Add disp
+        if emitter.Suspend.IsSome && name <> callerBaselineFtTemp then
+            emitter.LocalRootDisps.Add disp |> ignore
         disp
 
 let private rootDispTableFor (rootDisps: int32 list) =
@@ -743,8 +743,7 @@ let private rootDispTableFor (rootDisps: int32 list) =
         ptr
 
 let private markLocalRootDisp (emitter: ThreadedEmitter) disp =
-    if not (emitter.LocalRootDisps.Contains disp) then
-        emitter.LocalRootDisps.Add disp
+    emitter.LocalRootDisps.Add disp |> ignore
 
 let private localRootDisp (emitter: ThreadedEmitter) name =
     let disp = localDisp emitter name
@@ -1994,18 +1993,14 @@ let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (bod
             let childFns, directRefs = collectLayoutBodyInfo body
             if not hasParent && childFns.Length = 0 then [||], emptyNameHashSet() else childFns, directRefs
         let children = childFns |> Array.map (fun fn -> analyze true (Some fn) (localNamesOfFuncFast fn) fn.Body)
-        let localLookup = locals
-        let childUpward = newNameHashSet()
         let capturedLocals = newNameHashSet()
-        for child in children do
-            for name in child.UpwardRefs do
-                childUpward.Add name |> ignore
-                if localLookup.Contains name then capturedLocals.Add name |> ignore
         let upwardRefs = newNameHashSet()
         for name in directRefs do
-            if not (localLookup.Contains name) then upwardRefs.Add name |> ignore
-        for name in childUpward do
-            if not (localLookup.Contains name) then upwardRefs.Add name |> ignore
+            if not (locals.Contains name) then upwardRefs.Add name |> ignore
+        for child in children do
+            for name in child.UpwardRefs do
+                if locals.Contains name then capturedLocals.Add name |> ignore
+                else upwardRefs.Add name |> ignore
         {
             Id = id
             Fn = fnOpt
@@ -8428,7 +8423,6 @@ let private patchStackFrameSize emitter =
     emitter.StackBytes <- frameBytes
     let localRootDisps =
         emitter.LocalRootDisps
-        |> Seq.distinct
         |> Seq.sort
         |> Seq.toList
     let localRootCount = localRootDisps.Length
@@ -9515,7 +9509,7 @@ and private compileFunctionBodyIntoSlot
         LocalRootTablePatches = ResizeArray()
         LocalRootCountPatches = ResizeArray()
         LocalRootInitCountPatches = ResizeArray()
-        LocalRootDisps = ResizeArray()
+        LocalRootDisps = HashSet()
         RestFrameReads = System.Collections.Generic.SortedDictionary<int, int32>()
         RestFrameCopyJump = None
         ValueStackSlots = valueStackSlots
@@ -10871,7 +10865,7 @@ let compileProgramWithOptions
         LocalRootTablePatches = ResizeArray()
         LocalRootCountPatches = ResizeArray()
         LocalRootInitCountPatches = ResizeArray()
-        LocalRootDisps = ResizeArray()
+        LocalRootDisps = HashSet()
         RestFrameReads = System.Collections.Generic.SortedDictionary<int, int32>()
         RestFrameCopyJump = None
         ValueStackSlots = valueStackSlots + 1

@@ -39,6 +39,19 @@ type Chunk() =
     member _.Position = code.Count
     member _.Emit(bytes: byte[]) = code.AddRange bytes
 
+    /// Fixed RBP-relative slot moves need no intermediate instruction array.
+    member _.EmitSlot(reg: Reg, index: int, is64: bool, isLoad: bool) =
+        let high = int reg >= 8
+        if is64 then code.Add(if high then 0x4Cuy else 0x48uy)
+        elif high then code.Add 0x44uy
+        code.Add(if isLoad then 0x8Buy else 0x89uy)
+        code.Add(modrm 0b10 (Reg.low3 reg) 5)
+        let disp = uint32 (-16 - 8 * index)
+        code.Add(byte disp)
+        code.Add(byte (disp >>> 8))
+        code.Add(byte (disp >>> 16))
+        code.Add(byte (disp >>> 24))
+
     member _.Label(name: string) =
         if labels.ContainsKey name then failwithf "Duplicate baseline label %s" name
         labels.[name] <- code.Count
@@ -122,16 +135,16 @@ type EmitContext =
 let slotOffset (index: int) = -16 - 8 * index
 
 let loadRaw (ctx: EmitContext) (reg: Reg) (index: int) =
-    ctx.Chunk.Emit(movRegMemDisp32 reg Reg.RBP (slotOffset index))
+    ctx.Chunk.EmitSlot(reg, index, true, true)
 
 let loadRaw32 (ctx: EmitContext) (reg: Reg) (index: int) =
-    ctx.Chunk.Emit(mov32RegMemDisp32 reg Reg.RBP (slotOffset index))
+    ctx.Chunk.EmitSlot(reg, index, false, true)
 
 let storeRaw (ctx: EmitContext) (reg: Reg) (index: int) =
-    ctx.Chunk.Emit(movMemDisp32Reg Reg.RBP (slotOffset index) reg)
+    ctx.Chunk.EmitSlot(reg, index, true, false)
 
 let storeRaw32 (ctx: EmitContext) (reg: Reg) (index: int) =
-    ctx.Chunk.Emit(movMemDisp32Reg32 Reg.RBP (slotOffset index) reg)
+    ctx.Chunk.EmitSlot(reg, index, false, false)
 
 /// Width-aware slot load/store driven by the recorded slot type.
 let loadValue (ctx: EmitContext) (reg: Reg) (index: int) =

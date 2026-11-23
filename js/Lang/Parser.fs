@@ -374,6 +374,72 @@ let private copyPropertiesExpr (target: Expr) (source: Expr) : Expr =
 let private syntheticName (prefix: string) (n: int) : string =
     "%" + prefix + string n
 
+/// Only the "arguments" bit of free-variable analysis is needed while building
+/// functions. Respect local bindings and nested non-arrow function boundaries
+/// without constructing a Set of every identifier in each function body.
+let rec private exprUsesArguments (expr: Expr) : bool =
+    match expr with
+    | EVar name -> name = "arguments"
+    | EBinary(_, a, b) | EIndex(a, b) | EAssign(a, b) | ECompoundAssign(_, a, b) ->
+        exprUsesArguments a || exprUsesArguments b
+    | EUnary(_, e) | EProperty(e, _) | EAwait e | EYield e | EYieldStar e | ESpread e ->
+        exprUsesArguments e
+    | ECall(fn, args) | ENew(fn, args) ->
+        exprUsesArguments fn || List.exists exprUsesArguments args
+    | EObject props ->
+        List.exists (fun (key, value) ->
+            (match key with PropExpr e -> exprUsesArguments e | _ -> false)
+            || exprUsesArguments value) props
+    | EArray items | EComma items | EBuiltinCall(_, items) | ETemplateLiteral(_, items) ->
+        List.exists exprUsesArguments items
+    | ETernary(cond, yes, no) ->
+        exprUsesArguments cond || exprUsesArguments yes || exprUsesArguments no
+    | EArrowFunction(parameters, body) | EAsyncArrowFunction(parameters, body) ->
+        not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters)
+        && List.exists stmtUsesArguments body
+    | EFunction _ | EAsyncFunction _ | EGeneratorFunction _ ->
+        false // These functions bind their own arguments.
+    | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis
+    | ERegex _ | EPrivateSymbol _ | EIntrinsic _ -> false
+
+and private stmtUsesArguments (stmt: Stmt) : bool =
+    match stmt with
+    | SVar(name, Some e) | SLet(name, Some e) ->
+        name <> "arguments" && exprUsesArguments e
+    | SConst(name, e) | SSyntheticDecl(name, e) ->
+        name <> "arguments" && exprUsesArguments e
+    | SVar(_, None) | SLet(_, None) | SBreak _ | SContinue _ | SEmpty
+    | SImport _ -> false
+    | SExpr e | SThrow e | SExportDefault e -> exprUsesArguments e
+    | SReturn value -> Option.exists exprUsesArguments value
+    | SBlock stmts | SSeq stmts -> List.exists stmtUsesArguments stmts
+    | SWith(e, stmts) -> exprUsesArguments e || List.exists stmtUsesArguments stmts
+    | SIf(cond, thenBranch, elseBranch) ->
+        exprUsesArguments cond || stmtUsesArguments thenBranch
+        || Option.exists stmtUsesArguments elseBranch
+    | SWhile(cond, body) | SDoWhile(body, cond) ->
+        exprUsesArguments cond || stmtUsesArguments body
+    | SFor(init, cond, incr, body) ->
+        Option.exists stmtUsesArguments init || Option.exists exprUsesArguments cond
+        || Option.exists exprUsesArguments incr || stmtUsesArguments body
+    | SForIn(decl, source, body) | SForOf(decl, source, body) ->
+        exprUsesArguments source
+        || ((match decl with ForVar n | ForLet n | ForConst n | ForExisting n -> n <> "arguments")
+            && stmtUsesArguments body)
+    | SFunction _ | SAsyncFunction _ | SGeneratorFunction _ ->
+        false // The function's own binding excludes "arguments" from its free variables.
+    | SLabel(_, inner) -> stmtUsesArguments inner
+    | STry(tryBody, exnVar, catchBody, finallyBody) ->
+        List.exists stmtUsesArguments tryBody
+        || (exnVar <> "arguments" && List.exists stmtUsesArguments catchBody)
+        || Option.exists (List.exists stmtUsesArguments) finallyBody
+    | SSwitch(expr, cases) ->
+        exprUsesArguments expr
+        || List.exists (fun c ->
+            Option.exists exprUsesArguments c.Test || List.exists stmtUsesArguments c.Body) cases
+    | SExport(ExportDecl decl) -> stmtUsesArguments decl
+    | SExport _ -> false
+
 let rec private parsePrimary state =
     // Try arrow function first (handles x => and (x) => cases)
     match tryParseArrowFunction state with
@@ -2092,11 +2158,11 @@ and private parseConstDecl state =
 /// Rewrite function when `arguments` is used: replace named params with rest param,
 /// alias named params from the rest array. Returns (newParams, newBody).
 and private injectArguments (parameters: string list) (body: Stmt list) : string list * Stmt list =
-    let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-    let bodyFreeVars = body |> List.collect stmtFreeVars |> Set.ofList
-    let usesArguments = Set.contains "arguments" bodyFreeVars && not (List.contains "arguments" cleanParams)
+    let usesArguments =
+        not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters)
+        && List.exists stmtUsesArguments body
     if usesArguments then
-        // Replace all named params with a single rest param "...arguments"
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         // Alias named params: var a = arguments[0]; var b = arguments[1]; ...
         let aliases =
             cleanParams |> List.mapi (fun i p ->

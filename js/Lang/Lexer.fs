@@ -149,15 +149,21 @@ let private isHexDigit c =
 
 /// Digits, then at most one '.' and its fraction digits. A second '.' is not part of the
 /// literal: `1..toString` is the number `1.` followed by a member access.
-let private readDecimalDigits state (sb: StringBuilder) =
-    while not (atEnd state) && isDigit (peek state) do
-        sb.Append(advance state) |> ignore
-    if not (atEnd state) && peek state = '.' then
-        sb.Append(advance state) |> ignore
-        while not (atEnd state) && isDigit (peek state) do
-            sb.Append(advance state) |> ignore
+let private readDecimalDigits state =
+    while isDigit (peek state) do
+        advance state |> ignore
+    if peek state = '.' then
+        advance state |> ignore
+        while isDigit (peek state) do
+            advance state |> ignore
 
-/// Read a number
+let private readExponent state =
+    if peek state = 'e' || peek state = 'E' then
+        advance state |> ignore
+        if peek state = '+' || peek state = '-' then advance state |> ignore
+        while isDigit (peek state) do advance state |> ignore
+
+/// Read a number without building an intermediate string character by character.
 let private readNumber state =
     let start = state.Pos
     let finish number =
@@ -171,55 +177,39 @@ let private readNumber state =
             advance state |> ignore
             if isIdentPart (peek state) then failwith "Invalid character after BigInt literal"
             TBigInt digits
-    // Check for hex literal (0x or 0X)
+    let decimal () =
+        readDecimalDigits state
+        readExponent state
+        match Double.TryParse(state.Input.AsSpan(start, state.Pos - start)) with
+        | true, n -> finish n
+        | false, _ ->
+            failwithf "Invalid number: %s" (state.Input.Substring(start, state.Pos - start))
     if peek state = '0' then
-        let sb = StringBuilder()
-        sb.Append(advance state) |> ignore  // consume '0'
-        if not (atEnd state) && (peek state = 'x' || peek state = 'X') then
-            advance state |> ignore  // skip 'x'
+        advance state |> ignore
+        if peek state = 'x' || peek state = 'X' then
+            advance state |> ignore
             let mutable hexVal = 0.0
-            while not (atEnd state) && isHexDigit (peek state) do
+            while isHexDigit (peek state) do
                 let c = advance state
                 let d = if c >= '0' && c <= '9' then int c - int '0'
                         elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
                         else int c - int 'A' + 10
                 hexVal <- hexVal * 16.0 + float d
             finish hexVal
-        elif not (atEnd state) && (peek state = 'o' || peek state = 'O') then
-            advance state |> ignore  // skip 'o'
+        elif peek state = 'o' || peek state = 'O' then
+            advance state |> ignore
             let mutable octVal = 0.0
-            while not (atEnd state) && (peek state >= '0' && peek state <= '7') do
+            while peek state >= '0' && peek state <= '7' do
                 octVal <- octVal * 8.0 + float (int (advance state) - int '0')
             finish octVal
-        elif not (atEnd state) && (peek state = 'b' || peek state = 'B') then
-            advance state |> ignore  // skip 'b'
+        elif peek state = 'b' || peek state = 'B' then
+            advance state |> ignore
             let mutable binVal = 0.0
-            while not (atEnd state) && (peek state = '0' || peek state = '1') do
+            while peek state = '0' || peek state = '1' do
                 binVal <- binVal * 2.0 + float (int (advance state) - int '0')
             finish binVal
-        else
-            readDecimalDigits state sb
-            if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
-                sb.Append(advance state) |> ignore
-                if not (atEnd state) && (peek state = '+' || peek state = '-') then
-                    sb.Append(advance state) |> ignore
-                while not (atEnd state) && isDigit (peek state) do
-                    sb.Append(advance state) |> ignore
-            match Double.TryParse(sb.ToString()) with
-            | true, n -> finish n
-            | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
-    else
-        let sb = StringBuilder()
-        readDecimalDigits state sb
-        if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
-            sb.Append(advance state) |> ignore
-            if not (atEnd state) && (peek state = '+' || peek state = '-') then
-                sb.Append(advance state) |> ignore
-            while not (atEnd state) && isDigit (peek state) do
-                sb.Append(advance state) |> ignore
-        match Double.TryParse(sb.ToString()) with
-        | true, n -> finish n
-        | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
+        else decimal ()
+    else decimal ()
 
 /// Parse a hex digit character to its value (0-15), or -1 if not hex
 let private hexVal (c: char) =
@@ -584,17 +574,9 @@ let nextToken state : TokenInfo =
                     advance state |> ignore; advance state |> ignore; TDotDotDot
                 elif not (atEnd state) && isDigit (peek state) then
                     // .1 style numeric literal
-                    let sb = StringBuilder()
-                    sb.Append('.') |> ignore
-                    while not (atEnd state) && isDigit (peek state) do
-                        sb.Append(advance state) |> ignore
-                    if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
-                        sb.Append(advance state) |> ignore
-                        if not (atEnd state) && (peek state = '+' || peek state = '-') then
-                            sb.Append(advance state) |> ignore
-                        while not (atEnd state) && isDigit (peek state) do
-                            sb.Append(advance state) |> ignore
-                    match Double.TryParse(sb.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    while isDigit (peek state) do advance state |> ignore
+                    readExponent state
+                    match Double.TryParse(state.Input.AsSpan(offset, state.Pos - offset), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                     | true, n -> TNumber n
                     | false, _ -> TNumber 0.0
                 else TDot
