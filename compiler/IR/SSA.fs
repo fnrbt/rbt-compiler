@@ -127,9 +127,9 @@ let private iterStmtDefVars f = function
     | SPushCatch _
     | SPopCatch -> ()
 
-// Index definitions and upward-exposed uses in the same pass. For each
-// variable with a frontier, walk backwards until a definition kills its
-// incoming value. Keep only the current variable's live blocks.
+// Upward-exposed uses and definitions are indexed once, in CFG block order.
+// A block with both a use and a definition is a use seed only when the use
+// precedes the definition; its own definition still kills paths from below.
 let private indexVariables (cfg: FunCFG) =
     let uses = System.Collections.Generic.Dictionary<Var, ResizeArray<BlockId>>()
     let allDefs = System.Collections.Generic.Dictionary<Var, ResizeArray<BlockId>>()
@@ -164,25 +164,124 @@ let private indexVariables (cfg: FunCFG) =
                 addDef bid v) stmt
         iterTermVars note block.Term
 
-    let live = System.Collections.Generic.HashSet<BlockId>()
-    let kills = System.Collections.Generic.HashSet<BlockId>()
-    let pending = System.Collections.Generic.Stack<BlockId>()
-    allDefs,
-    uses,
-    (fun v definitions ->
-        live.Clear()
-        match uses.TryGetValue v with
-        | false, _ -> ()
-        | true, seeds ->
-            kills.Clear()
-            for b in definitions do kills.Add b |> ignore
-            for b in seeds do
-                live.Add b |> ignore
-                pending.Push b
-            while pending.Count > 0 do
-                for p in cfg.Blocks.[pending.Pop()].Preds do
-                    if not (kills.Contains p) && live.Add p then pending.Push p
-        live)
+    allDefs, uses
+
+// Contract maximal single-predecessor/single-successor paths. Their interior
+// cannot branch, so a backwards liveness walk only needs to visit their
+// endpoints and the (sparse, variable-specific) uses/definitions on the path.
+type private LiveSegment = { Preds: BlockId list }
+
+type private LiveGraph = {
+    Segments: LiveSegment array
+    Position: System.Collections.Generic.Dictionary<BlockId, struct (int * int)>
+    FirstDef: int array
+    DefEpoch: int array
+    LiveEpoch: int array
+    Pending: System.Collections.Generic.Stack<int>
+    mutable Epoch: int
+}
+
+let private liveSegments (cfg: FunCFG) =
+    let next = System.Collections.Generic.Dictionary<BlockId, BlockId>()
+    for KeyValue(bid, block) in cfg.Blocks do
+        match block.Succs, block.ExnSucc with
+        | [succ], None
+        | [], Some succ -> next.Add(bid, succ)
+        | _ -> ()
+
+    let starts = System.Collections.Generic.HashSet<BlockId>()
+    for KeyValue(bid, block) in cfg.Blocks do
+        let insidePath =
+            if bid = cfg.Entry then false
+            else
+                match block.Preds with
+                | [pred] ->
+                    match next.TryGetValue pred with
+                    | true, succ -> succ = bid
+                    | _ -> false
+                | _ -> false
+        if not insidePath then starts.Add bid |> ignore
+
+    let segments = ResizeArray<LiveSegment>()
+    let position = System.Collections.Generic.Dictionary<BlockId, struct (int * int)>()
+    let addSegment start =
+        let id = segments.Count
+        let mutable length = 0
+        let mutable current = start
+        let mutable following = true
+        while following do
+            position.Add(current, struct (id, length))
+            length <- length + 1
+            match next.TryGetValue current with
+            | true, succ when not (starts.Contains succ) && not (position.ContainsKey succ) ->
+                current <- succ
+            | _ -> following <- false
+        segments.Add { Preds = cfg.Blocks.[start].Preds }
+
+    for KeyValue(bid, _) in cfg.Blocks do
+        if starts.Contains bid && not (position.ContainsKey bid) then addSegment bid
+    // A disconnected single-predecessor cycle has no natural start. Start
+    // each remaining component arbitrarily and stop before revisiting it.
+    for KeyValue(bid, _) in cfg.Blocks do
+        if not (position.ContainsKey bid) then
+            starts.Add bid |> ignore
+            addSegment bid
+    let count = segments.Count
+    { Segments = segments.ToArray()
+      Position = position
+      FirstDef = Array.zeroCreate count
+      DefEpoch = Array.zeroCreate count
+      LiveEpoch = Array.zeroCreate count
+      Pending = System.Collections.Generic.Stack<int>()
+      Epoch = 0 }
+
+// Only join blocks occur in dominance frontiers; each has >= 2 predecessors
+// and therefore starts a segment. We need liveness at segment starts, not at
+// every interior block. A local upward-exposed use at offset i makes the
+// start live exactly when i <= the first definition offset (the use wins when
+// both occur in one block). Liveness arriving from a successor reaches the
+// segment start exactly when the segment has no definition at all.
+//
+// Proof: a corridor has one path from start to end, so a definition before
+// the use kills it, and any definition kills an incoming live edge. Once its
+// start is live, each predecessor segment receives a live edge at its end.
+// The worklist computes the least fixed point even on cycles. Epoch-marked
+// starts are expanded once, independent of the order of variable footprints.
+// Per variable: O(D + U + S + E_S + Q), with D/U def/use occurrences,
+// S/E_S reached compressed segments/edges, and Q frontier queries.
+// Contraction scans the graph once, with one CFG map lookup per segment.
+// A corridor's length is not multiplied by the number of variables.
+let private sparseLiveIn (graph: LiveGraph) (definitions: BlockId list)
+                         (seeds: ResizeArray<BlockId>) =
+    if graph.Epoch = System.Int32.MaxValue then
+        System.Array.Clear(graph.DefEpoch, 0, graph.DefEpoch.Length)
+        System.Array.Clear(graph.LiveEpoch, 0, graph.LiveEpoch.Length)
+        graph.Epoch <- 0
+    graph.Epoch <- graph.Epoch + 1
+    let epoch = graph.Epoch
+    for bid in definitions do
+        let struct (sid, offset) = graph.Position.[bid]
+        if graph.DefEpoch.[sid] <> epoch then
+            graph.DefEpoch.[sid] <- epoch
+            graph.FirstDef.[sid] <- offset
+        elif offset < graph.FirstDef.[sid] then
+            graph.FirstDef.[sid] <- offset
+
+    let activate sid =
+        if graph.LiveEpoch.[sid] <> epoch then
+            graph.LiveEpoch.[sid] <- epoch
+            for pred in graph.Segments.[sid].Preds do
+                let struct (predSegment, _) = graph.Position.[pred]
+                graph.Pending.Push predSegment
+
+    for bid in seeds do
+        let struct (sid, offset) = graph.Position.[bid]
+        if graph.DefEpoch.[sid] <> epoch || offset <= graph.FirstDef.[sid] then
+            activate sid
+    while graph.Pending.Count > 0 do
+        let sid = graph.Pending.Pop()
+        if graph.DefEpoch.[sid] <> epoch then activate sid
+    epoch
 
 // ============================================================================
 // Phi placement (Cytron et al.)
@@ -195,16 +294,20 @@ let private indexVariables (cfg: FunCFG) =
 let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let mutable phis: Map<BlockId, Map<Var, Phi>> =
         cfg.Blocks |> Map.map (fun _ _ -> Map.empty)
-    let allDefs, uses, liveIn = indexVariables cfg
+    let allDefs, uses = indexVariables cfg
+    let mutable compressed: LiveGraph option = None
+    let getSegments () =
+        match compressed with
+        | Some cached -> cached
+        | None ->
+            let graph = liveSegments cfg
+            compressed <- Some graph
+            graph
 
     let mutable counter = 0
     let freshSSA (v: Var) =
         counter <- counter + 1
         Ident.renamed v (Ident.name v + "_phi" + string counter) Ident.Gen
-
-    let lowerBound (times: int array) point =
-        let i = System.Array.BinarySearch(times, point)
-        if i < 0 then ~~~i else i
 
     // Single-def variables can need loop-header phis. Preserve the parameter-
     // first, block-order definition worklist while sorting variable keys for
@@ -215,77 +318,8 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
             let mutable worklist = defBlocks
             let processed = System.Collections.Generic.HashSet<BlockId>(defBlocks)
             let hasPhiAt = System.Collections.Generic.HashSet<BlockId>()
-            // A variable with no frontier needs no liveness walk. Dominance
-            // intervals prove two common cases without walking a shared tail:
-            // a read reachable without any downstream definition (live), or
-            // every read strictly dominated by a downstream definition (dead).
-            // Otherwise retain the exact predecessor walk below.
-            let mutable intervals: (int array * int array) option = None
-            let getIntervals () =
-                match intervals with
-                | Some cached -> cached
-                | None ->
-                    let times bids =
-                        let result =
-                            bids |> Seq.choose (fun b -> Map.tryFind b dom.DomIn) |> Seq.toArray
-                        Array.sortInPlace result
-                        result
-                    let result = times defBlocks, times uses.[v]
-                    intervals <- Some result
-                    result
-            let definitelyLive d =
-                match Map.tryFind d dom.DomIn, Map.tryFind d dom.DomOut with
-                | Some first, Some last ->
-                    let defTimes, useTimes = getIntervals ()
-                    let useIndex = lowerBound useTimes first
-                    if defTimes.Length <> defBlocks.Length || useTimes.Length <> uses.[v].Count
-                       || useIndex >= useTimes.Length || useTimes.[useIndex] >= last then false
-                    elif useTimes.[useIndex] = first then true // read before a local definition
-                    else
-                        let defIndex = lowerBound defTimes first
-                        defIndex >= defTimes.Length || defTimes.[defIndex] >= last
-                | _ -> false
-            let mutable nearestStrictKill: int option = None
-            let definitelyDead d =
-                match Map.tryFind d dom.DomIn, Map.tryFind d dom.DomOut with
-                | Some first, Some last ->
-                    let _, useTimes = getIntervals ()
-                    if useTimes.Length <> uses.[v].Count || useTimes.Length = 0
-                       || useTimes.[0] < first || useTimes.[useTimes.Length - 1] >= last then false
-                    else
-                        let nearest =
-                            match nearestStrictKill with
-                            | Some cached -> cached
-                            | None ->
-                                let defs =
-                                    defBlocks
-                                    |> List.choose (fun b ->
-                                        match Map.tryFind b dom.DomIn, Map.tryFind b dom.DomOut with
-                                        | Some start, Some finish -> Some(start, finish)
-                                        | _ -> None)
-                                    |> List.toArray
-                                Array.sortInPlaceBy fst defs
-                                let mutable minimum = System.Int32.MaxValue
-                                if defs.Length <> defBlocks.Length then minimum <- -1
-                                else
-                                    let active = System.Collections.Generic.Stack<int * int>()
-                                    let mutable next = 0
-                                    for seed in useTimes do
-                                        while next < defs.Length && fst defs.[next] < seed do
-                                            let start, finish = defs.[next]
-                                            while active.Count > 0 && snd (active.Peek()) <= start do
-                                                active.Pop() |> ignore
-                                            active.Push((start, finish))
-                                            next <- next + 1
-                                        while active.Count > 0 && snd (active.Peek()) <= seed do
-                                            active.Pop() |> ignore
-                                        if active.Count = 0 then minimum <- -1
-                                        else minimum <- min minimum (fst (active.Peek()))
-                                nearestStrictKill <- Some minimum
-                                minimum
-                        nearest >= first
-                | _ -> false
-            let mutable live: System.Collections.Generic.HashSet<BlockId> = null
+            // Construct sparse liveness only when a frontier is actually queried.
+            let mutable live: (LiveGraph * int) option = None
 
             while not worklist.IsEmpty do
                 let b = List.head worklist
@@ -294,11 +328,17 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
                 let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
                 for d in df do
                     let needed =
-                        if definitelyLive d then true
-                        elif definitelyDead d then false
-                        else
-                            if isNull live then live <- liveIn v defBlocks
-                            live.Contains d
+                        let graph, epoch =
+                            match live with
+                            | Some cached -> cached
+                            | None ->
+                                let graph = getSegments ()
+                                let stamp = sparseLiveIn graph defBlocks uses.[v]
+                                let cached = graph, stamp
+                                live <- Some cached
+                                cached
+                        let struct (sid, _) = graph.Position.[d]
+                        graph.LiveEpoch.[sid] = epoch
                     if needed && hasPhiAt.Add d then
                         let phiName = freshSSA v
                         let phi = { Var = v; Result = phiName; Args = Map.empty }
