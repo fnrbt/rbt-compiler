@@ -2722,6 +2722,64 @@ let private backedgeTransferBody () =
     withModeledMemory (fun words ->
         let (outcome, _) = runBackedge baselineModule words 4 host
         assertEqual "baseline module recovers after fuel trap" (Ok recoveryResult) outcome)
+    // Exercise checked exits inside nested control flow after a live transfer.
+    // Each iteration leaves an observable mark before the failing operation;
+    // the suffix must not run and a crossing store must not partially write.
+    let ma = { Align = 0; Offset = 0 }
+    let nestedBytes =
+        { emptyModule with
+            Types = [ { Params = [ I32 ]; Results = [ I32 ] }
+                      { Params = []; Results = [ I32 ] } ]
+            Functions = [ 0; 1; 1 ]
+            Memories = [ { Min = 1; Max = Some 1 } ]
+            Globals = [ { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] } ]
+            Code =
+                [ { TypeIdx = 0; Locals = [ { Count = 1; Type = I32 } ]
+                    Body =
+                        [ I32Const 0; LocalSet 1
+                          Block(BlockEmpty,
+                            [ Loop(BlockEmpty,
+                                [ GlobalGet 0; I32Const 1; I32Add; GlobalSet 0
+                                  LocalGet 1; I32Const 3; I32Eq
+                                  If(BlockEmpty,
+                                    [ LocalGet 0; I32Eqz
+                                      If(BlockEmpty, [ I32Const 65535; I32Load ma; Drop ],
+                                        [ LocalGet 0; I32Const 1; I32Eq
+                                          If(BlockEmpty, [ I32Const 65535; I32Const 0x1234; I32Store ma ],
+                                            [ LocalGet 0; I32Const 2; I32Eq
+                                              If(BlockEmpty, [ Unreachable ],
+                                                [ LocalGet 0; I32Const 3; I32Eq
+                                                  If(BlockEmpty, [ I32Const 1; I32Const 0; I32DivS; Drop ], []) ]) ]) ]) ],
+                                    [])
+                                  LocalGet 1; I32Const 1; I32Add; LocalSet 1
+                                  LocalGet 1; I32Const 4; I32LtS; BrIf 0 ]) ])
+                          I32Const 99; GlobalSet 0
+                          LocalGet 1 ] }
+                  { TypeIdx = 1; Locals = []; Body = [ GlobalGet 0 ] }
+                  { TypeIdx = 1; Locals = []; Body = [ I32Const 65535; I32Load8U ma ] } ]
+            Exports = [ { Name = "run"; Desc = ExportFunc 0 }
+                        { Name = "count"; Desc = ExportFunc 1 }
+                        { Name = "last"; Desc = ExportFunc 2 } ] }
+        |> WasmEngine.Gen.generate
+    for tier, threshold in [ "baseline", None; "cps", None; "baseline", Some "1" ] do
+        for mode in 0 .. 4 do
+            use module' =
+                if Option.isSome threshold then
+                    promotionCompile (Some tier) (Some "0") threshold "nested checked exit" nestedBytes
+                else
+                    promotionCompile (Some tier) None None "nested checked exit" nestedBytes
+            use instance = module'.Instantiate()
+            let label = sprintf "%s backedge=%A mode=%d" tier threshold mode
+            match mode with
+            | 0 -> assertTrap label WasmCompile.Trap.OutOfBounds (fun () -> instance.Invoke(0, [| int64 mode |]) |> ignore)
+            | 1 -> assertTrap label WasmCompile.Trap.OutOfBounds (fun () -> instance.Invoke(0, [| int64 mode |]) |> ignore)
+            | 2 -> assertTrap label WasmCompile.Trap.Unreachable (fun () -> instance.Invoke(0, [| int64 mode |]) |> ignore)
+            | 3 -> assertTrap label WasmCompile.Trap.DivideByZero (fun () -> instance.Invoke(0, [| int64 mode |]) |> ignore)
+            | _ -> assertEqual label 4L (instance.Invoke(0, [| int64 mode |]))
+            assertEqual (label + " side effects") (if mode = 4 then 99L else 4L) (instance.Invoke(1, [||]))
+            assertEqual (label + " no partial store") 0L (instance.Invoke(2, [||]))
+            if Option.isSome threshold then
+                assertEqual (label + " transferred into optimized loop") true (module'.TierBackedgeEntryCount 0 > 0L)
     printfn "PASS live-loop transfer (single call|typed state|no replay|fuel boundary|recovery)"
 
 let testBackedgeTransfer () =

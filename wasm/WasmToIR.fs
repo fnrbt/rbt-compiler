@@ -95,6 +95,8 @@ type CheckedMemory = {
     TaggedBytes: bool
     Instance: HL.Expr
     RemainingDepth: Ident.Ident
+    /// Set during translation; functions with no checked accesses need no exit.
+    mutable HasBoundsGuard: bool
 }
 
 /// Block kind for control flow
@@ -115,6 +117,9 @@ type Context = {
     MemBase: HL.Expr
     /// Bounds and per-instance trap flag for validated native execution.
     CheckedMemory: CheckedMemory option
+    /// Number of enclosing HL.Block/HL.Loop scopes between a checked memory
+    /// access and its function's shared out-of-bounds exit.
+    ColdExitDepth: int
     CanonicalTypes: int[]
     TableLength: int
 
@@ -184,6 +189,14 @@ let private memAddr (ctx: Context) (memArg: Wasm.MemArg) (addr: HL.Expr) =
 let private trap (memory: CheckedMemory) reason =
     HL.Seq(HL.Store(W32, instancePointer memory.Instance InstanceLayout.TrapOffset, HL.Const reason),
            HL.Return [HL.Const 0L])
+
+/// Only an out-of-bounds Break may reach the trap after this block. A
+/// fallthrough from the translated body must not masquerade as a bounds fault.
+let private withColdExit memory body =
+    if memory.HasBoundsGuard then
+        HL.Seq(HL.Block(HL.Seq(body, HL.Return [HL.Const 0L])),
+               trap memory TrapReason.OutOfBounds)
+    else body
 
 let private trapPending (memory: CheckedMemory) =
     HL.Load(W32, LoadKind.stated ValueKind.Int, instancePointer memory.Instance InstanceLayout.TrapOffset)
@@ -375,6 +388,7 @@ let private memoryPages memory = HL.Op(IShrU W64, [memoryLength memory; HL.Const
 /// resulting u64 is compared before pointer arithmetic (including on a fault).
 let private checkedAddress (ctx: Context) (memory: CheckedMemory)
                            (memArg: Wasm.MemArg) widthBytes addr success =
+    memory.HasBoundsGuard <- true
     let effective = Ident.genStated (fresh ctx "effective") ValueKind.Int
     let dynamicBits = unsignedI32 addr
     let offset = HL.Const (int64 (uint32 memArg.Offset))
@@ -389,7 +403,7 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
     HL.Let([effective], sum,
            HL.IfRawBool(inBounds,
                         success (HL.PtrAdd(ctx.MemBase, displacement)),
-                        trap memory TrapReason.OutOfBounds))
+                        HL.Break(ctx.ColdExitDepth, [])))
 
 // A checked exported backing holds each logical byte in a 32-bit Smi slot.
 // Bounds and 4x scaling are established by checkedAddress before either
@@ -1389,7 +1403,8 @@ and private translateCheckedControl memory hasResult labels ctx instrs finish =
                     Some (Ident.genStated (fresh ctx "frame_result") ValueKind.Int)
                 | _ -> invalidOp "Unexpected validated Wasm block type"
             let body label instructions =
-                translateCheckedSeq memory hasResult (label :: labels) { outer with Stack = [] }
+                translateCheckedSeq memory hasResult (label :: labels)
+                                    { outer with Stack = []; ColdExitDepth = outer.ColdExitDepth + 1 }
                                     instructions (leaveFrame result 0)
             let scope = makeBody (Exit result) body
             match result with
@@ -1491,7 +1506,8 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
             let instance = HL.Var contextParam
             instancePointer instance InstanceLayout.MemoryOffset,
             Some { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
-                   Instance = instance; RemainingDepth = Ident.genStated "depth" ValueKind.Int }
+                   Instance = instance; RemainingDepth = Ident.genStated "depth" ValueKind.Int
+                   HasBoundsGuard = false }
         | None -> HL.Var contextParam, None
     let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
     let bodyLocalCount = func.Locals |> List.sumBy (fun local -> local.Count)
@@ -1519,6 +1535,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
         Globals = globals
         MemBase = memBase
         CheckedMemory = checkedMemory
+        ColdExitDepth = 0
         CanonicalTypes = types.Canonical
         TableLength = types.TableLength
         FuncTable = HL.Var (Ident.genStated "func_table" ValueKind.RawAddr)
@@ -1549,7 +1566,8 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
 
     let finalBody =
         match checkedMemory with
-        | Some memory -> guardEntry memory checkedModule.Value.Charges.[numImportedFuncs + funcIdx] withLocals
+        | Some memory ->
+            withColdExit memory (guardEntry memory checkedModule.Value.Charges.[numImportedFuncs + funcIdx] withLocals)
         | None when hasResult -> HL.Return [withLocals]
         | None -> HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
@@ -1576,7 +1594,7 @@ let private checkedImport (layout: CheckedModule) index (signature: Wasm.FuncTyp
         let result = Ident.genStated "import_result" ValueKind.Int
         let parameters = signature.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
         let memory = { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
-                       Instance = HL.Var instance; RemainingDepth = depth }
+                       Instance = HL.Var instance; RemainingDepth = depth; HasBoundsGuard = false }
         let store i value =
             HL.Store(W64, HL.PtrAdd(HL.Var args, HL.Const (8L * int64 i)), value)
         let call = HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics InstanceLayout.ImportBuiltin [memory.Instance]
@@ -1855,7 +1873,7 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                     let depth = Ident.genStated "depth" ValueKind.Int
                     let memory =
                         { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
-                          Instance = HL.Var instance; RemainingDepth = depth }
+                          Instance = HL.Var instance; RemainingDepth = depth; HasBoundsGuard = false }
                     let paramLocals =
                         funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
                     let bodyLocals =
@@ -1864,7 +1882,7 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                     let baseCtx =
                         { Stack = []; Locals = [| yield! paramLocals; yield! bodyLocals |]; Globals = []
                           MemBase = instancePointer (HL.Var instance) InstanceLayout.MemoryOffset
-                          CheckedMemory = Some memory
+                          CheckedMemory = Some memory; ColdExitDepth = 0
                           CanonicalTypes = types.Canonical; TableLength = types.TableLength
                           FuncTable = HL.Var (Ident.genStated "func_table" ValueKind.RawAddr)
                           FuncTypes = types.Types; FuncTypeIndices = types.Indices
@@ -1903,7 +1921,11 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                         stackRange lo hi
                     let length = ancestors.Length
                     let innerLo = if length = 0 then 0 else ancestors.[length - 1].Floor
-                    let ctxInner = { baseCtx with Stack = fullStack innerLo site.StackHeight }
+                    // The resumed target executes inside one scope per
+                    // reconstructed ancestor, before the shared exit block.
+                    let ctxInner =
+                        { baseCtx with Stack = fullStack innerLo site.StackHeight
+                                       ColdExitDepth = length }
                     let mutable resumed =
                         translateCheckedSeq memory hasResult (labelsBelow length) ctxInner
                             (target :: targetRest) (finishBelow length)
@@ -1942,7 +1964,9 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                             match resultSlots.[j] with
                             | Some slot -> HL.Var slot :: restStack
                             | None -> restStack
-                        let restCtx = { baseCtx with Stack = ctxAfter }
+                        // This suffix runs after ancestor j's scope, inside
+                        // only its j enclosing ancestors.
+                        let restCtx = { baseCtx with Stack = ctxAfter; ColdExitDepth = j }
                         let rest =
                             translateCheckedSeq memory hasResult (labelsBelow j) restCtx
                                 ancestor.Rest (finishBelow j)
@@ -1952,7 +1976,7 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                             | ResumeLoop ->
                                 if needsRestart.[j] then
                                     let flag = Ident.genStated (fresh baseCtx "osr_restart") ValueKind.Int
-                                    let loopCtx = { baseCtx with Stack = [] }
+                                    let loopCtx = { baseCtx with Stack = []; ColdExitDepth = j + 1 }
                                     let full =
                                         translateCheckedSeq memory hasResult
                                             (Restart :: labelsBelow j) loopCtx ancestor.Body
@@ -1991,7 +2015,7 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                     let withPacket = HL.Let([packet], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset, withLocals)
                     let name = sprintf "__wasm_osr_%d_%d" functionIndex site.SiteId
                     let label = Ident.genStated name ValueKind.Int
-                    let binding = (label, checkedParams instance depth [], None, withPacket)
+                    let binding = (label, checkedParams instance depth [], None, withColdExit memory withPacket)
                     // The synthetic unit's host entry mirrors the checked unit
                     // shape and keeps the body reachable; publishing selects
                     // the body label, never this entry.

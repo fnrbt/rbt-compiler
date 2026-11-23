@@ -1061,17 +1061,40 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     let work = System.Collections.Generic.Stack<ConvertStep>()
     let mutable result = AUndefined
     work.Push(VisitTerm(ctx, t))
+    // A valueless break within the same try region has no edge work:
+    // branch directly to its existing block instead of building a trampoline.
+    // Value-carrying and catch-unwinding edges use normal term conversion.
+    let directArm branchCtx = function
+        | C.TBreak(depth, []) when uint depth < uint branchCtx.CtrlDepth ->
+            match branchCtx.CtrlStack.[depth] with
+            | BlockFrame(target, _, td) | LoopFrame(_, target, _, td) when td = branchCtx.TryDepth ->
+                ValueSome target
+            | _ -> ValueNone
+        | _ -> ValueNone
     let visitBranch branchCtx test cond yes no =
         let value = exprToAtom branchCtx cond
-        let join = bb.NewBlock()
-        let yesId = bb.NewBlock()
-        let noId = bb.NewBlock()
-        let dest = bb.FreshVar("if_r")
-        bb.FinishAndStartBlock(test(value, yesId, noId), yesId)
-        work.Push(FinishArm(dest, join, join))
-        work.Push(VisitTerm(branchCtx, no))
-        work.Push(FinishArm(dest, join, noId))
-        work.Push(VisitTerm(branchCtx, yes))
+        match directArm branchCtx yes, directArm branchCtx no with
+        | ValueSome y, ValueSome n ->
+            bb.FinishAndStartBlock(test(value, y, n), bb.NewBlock())
+            result <- AUndefined
+        | ValueSome y, ValueNone ->
+            let n = bb.NewBlock()
+            bb.FinishAndStartBlock(test(value, y, n), n)
+            work.Push(VisitTerm(branchCtx, no))
+        | ValueNone, ValueSome n ->
+            let y = bb.NewBlock()
+            bb.FinishAndStartBlock(test(value, y, n), y)
+            work.Push(VisitTerm(branchCtx, yes))
+        | ValueNone, ValueNone ->
+            let join = bb.NewBlock()
+            let yesId = bb.NewBlock()
+            let noId = bb.NewBlock()
+            let dest = bb.FreshVar("if_r")
+            bb.FinishAndStartBlock(test(value, yesId, noId), yesId)
+            work.Push(FinishArm(dest, join, join))
+            work.Push(VisitTerm(branchCtx, no))
+            work.Push(FinishArm(dest, join, noId))
+            work.Push(VisitTerm(branchCtx, yes))
     while work.Count > 0 do
         match work.Pop() with
         | VisitTerm(ctx, C.TSeq(stmts, tail)) ->

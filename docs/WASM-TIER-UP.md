@@ -142,6 +142,12 @@ These primitives use the same additive pack interface as JS and F#. Neither
 the generic optimizer nor the other frontends need to know the slot layout.
 Private raw memory and the Wasm baseline compiler do not use these primitives.
 
+Checked loads and stores keep their individual bounds checks in execution
+order. Failure branches to one out-of-bounds exit in the current function
+or OSR entry; it sets the trap reason and returns zero. A unit without
+checked accesses has no such exit. Core-to-CFG branches directly to a
+valueless break target when the edge need not unwind a catch frame.
+
 ## Artifact identity
 
 Prepared artifacts stay on the selected tier. A cold baseline writer emits no
