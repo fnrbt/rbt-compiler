@@ -46,59 +46,70 @@ type SSACFG = {
 // SSA use collection
 // ============================================================================
 
-let private atomVars = function
-    | AVar v -> Set.singleton v
-    | AInt _ | AFloat _ | ABool _ | AString _ | ANull | AUndefined -> Set.empty
+let private iterAtomVars f = function
+    | AVar v -> f v
+    | AInt _ | AFloat _ | ABool _ | AString _ | ANull | AUndefined -> ()
 
-let private atomsVars atoms =
-    atoms |> List.fold (fun acc atom -> Set.union acc (atomVars atom)) Set.empty
+let private iterAtomsVars f atoms =
+    for atom in atoms do iterAtomVars f atom
 
-let private exprVars = function
-    | EAtom atom -> atomVars atom
+let private iterExprVars f = function
+    | EAtom atom -> iterAtomVars f atom
     | EOp(_, args)
     | EJsOp(_, args)
     | EJsNewArray args
-    | EMakeClosure(_, args) -> atomsVars args
+    | EMakeClosure(_, args) -> iterAtomsVars f args
     | ELoad(_, _, ptr)
     | EJsPropGet(ptr, _)
     | EICGet(ptr, _, _)
     | EAllocBox ptr
-    | ELoadBox ptr -> atomVars ptr
-    | EJsPropGetDyn(obj, key) -> atomsVars [obj; key]
+    | ELoadBox ptr -> iterAtomVars f ptr
+    | EJsPropGetDyn(obj, key) ->
+        iterAtomVars f obj
+        iterAtomVars f key
     | EFuncAddr _
-    | EEnvGet _ -> Set.empty
+    | EEnvGet _ -> ()
 
-let private stmtUseVars = function
-    | SLet(_, expr) -> exprVars expr
-    | SSet(_, atom) -> atomVars atom
+let private iterStmtUseVars f = function
+    | SLet(_, expr) -> iterExprVars f expr
+    | SSet(_, atom) -> iterAtomVars f atom
     | SStore(_, ptr, value)
-    | SStoreBox(ptr, value) -> atomsVars [ptr; value]
-    | SJsPropSet(obj, _, value) -> atomsVars [obj; value]
-    | SJsPropSetDyn(obj, key, value) -> atomsVars [obj; key; value]
+    | SStoreBox(ptr, value) ->
+        iterAtomVars f ptr
+        iterAtomVars f value
+    | SJsPropSet(obj, _, value) ->
+        iterAtomVars f obj
+        iterAtomVars f value
+    | SJsPropSetDyn(obj, key, value) ->
+        iterAtomVars f obj
+        iterAtomVars f key
+        iterAtomVars f value
     | SCall(_, _, args)
     | SJsCall(_, _, args)
     | SSemanticBuiltin(_, _, args)
-    | SIntrinsic(_, _, args) -> atomsVars args
+    | SIntrinsic(_, _, args) -> iterAtomsVars f args
     | SBuiltin(_, name, _) ->
-        legacyBuiltinError "SSA.stmtUseVars" name
+        legacyBuiltinError "SSA.iterStmtUseVars" name
     | SCallIndirect(_, addr, args)
     | SJsCallIndirect(_, addr, args)
     | SJsClosureCall(_, addr, args)
-    | SInternalClosureCall(_, addr, args) -> Set.union (atomVars addr) (atomsVars args)
+    | SInternalClosureCall(_, addr, args) ->
+        iterAtomVars f addr
+        iterAtomsVars f args
     | SPushCatch _
-    | SPopCatch -> Set.empty
+    | SPopCatch -> ()
 
-let private termVars = function
-    | TGoto _ -> Set.empty
+let private iterTermVars f = function
+    | TGoto _ -> ()
     | TIfTaggedBool(cond, _, _)
-    | TIfRawBool(cond, _, _) -> atomVars cond
+    | TIfRawBool(cond, _, _) -> iterAtomVars f cond
     | TReturn atom
-    | THalt atom -> atomVars atom
-    | TThrow(_, payload) -> atomsVars payload
+    | THalt atom -> iterAtomVars f atom
+    | TThrow(_, payload) -> iterAtomsVars f payload
 
-let private stmtDefVars = function
-    | SLet(vars, _) -> Set.ofList vars
-    | SSet(v, _) -> Set.singleton v
+let private iterStmtDefVars f = function
+    | SLet(vars, _) -> for v in vars do f v
+    | SSet(v, _) -> f v
     | SCall(r, _, _)
     | SCallIndirect(r, _, _)
     | SJsCall(r, _, _)
@@ -106,25 +117,33 @@ let private stmtDefVars = function
     | SJsClosureCall(r, _, _)
     | SInternalClosureCall(r, _, _)
     | SSemanticBuiltin(r, _, _)
-    | SIntrinsic(r, _, _) -> Set.singleton r
+    | SIntrinsic(r, _, _) -> f r
     | SBuiltin(_, name, _) ->
-        legacyBuiltinError "SSA.stmtDefVars" name
+        legacyBuiltinError "SSA.iterStmtDefVars" name
     | SStore _
     | SStoreBox _
     | SJsPropSet _
     | SJsPropSetDyn _
     | SPushCatch _
-    | SPopCatch -> Set.empty
+    | SPopCatch -> ()
 
-let private phiArgVars (phi: Phi) =
-    phi.Args
-    |> Seq.fold (fun acc kv -> Set.union acc (atomVars kv.Value)) Set.empty
-
-// Index upward-exposed uses once. For each variable, walk backwards until
-// a definition kills its incoming value. Keep only the current variable's
-// live blocks: memoizing (variable,block) across the function is quadratic.
-let private liveInByVariable (cfg: FunCFG) =
+// Index definitions and upward-exposed uses in the same pass. For each
+// variable with a frontier, walk backwards until a definition kills its
+// incoming value. Keep only the current variable's live blocks.
+let private indexVariables (cfg: FunCFG) =
     let uses = System.Collections.Generic.Dictionary<Var, ResizeArray<BlockId>>()
+    let allDefs = System.Collections.Generic.Dictionary<Var, ResizeArray<BlockId>>()
+    let addDef bid v =
+        match allDefs.TryGetValue v with
+        | true, blocks when blocks.[0] <> bid && blocks.[blocks.Count - 1] <> bid ->
+            blocks.Add bid
+        | true, _ -> ()
+        | false, _ ->
+            let blocks = ResizeArray<BlockId>()
+            blocks.Add bid
+            allDefs.Add(v, blocks)
+    for p in cfg.Params do addDef cfg.Entry p
+
     let defined = System.Collections.Generic.HashSet<Var>()
     let seen = System.Collections.Generic.HashSet<Var>()
     for KeyValue(bid, block) in cfg.Blocks do
@@ -139,14 +158,18 @@ let private liveInByVariable (cfg: FunCFG) =
                     blocks.Add bid
                     uses.Add(var, blocks)
         for stmt in block.Stmts do
-            for v in stmtUseVars stmt do note v
-            for v in stmtDefVars stmt do defined.Add v |> ignore
-        for v in termVars block.Term do note v
+            iterStmtUseVars note stmt
+            iterStmtDefVars (fun v ->
+                defined.Add v |> ignore
+                addDef bid v) stmt
+        iterTermVars note block.Term
 
     let live = System.Collections.Generic.HashSet<BlockId>()
     let kills = System.Collections.Generic.HashSet<BlockId>()
     let pending = System.Collections.Generic.Stack<BlockId>()
-    fun v definitions ->
+    allDefs,
+    uses,
+    (fun v definitions ->
         live.Clear()
         match uses.TryGetValue v with
         | false, _ -> ()
@@ -159,7 +182,7 @@ let private liveInByVariable (cfg: FunCFG) =
             while pending.Count > 0 do
                 for p in cfg.Blocks.[pending.Pop()].Preds do
                     if not (kills.Contains p) && live.Add p then pending.Push p
-        live
+        live)
 
 // ============================================================================
 // Phi placement (Cytron et al.)
@@ -170,66 +193,120 @@ let private liveInByVariable (cfg: FunCFG) =
 /// then for each def block B, for each D in B's dominance frontier,
 /// insert phi for v at D if not already there, add D to worklist.
 let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
-    let mutable phis: Map<BlockId, Map<Var, Phi>> = Map.empty
-    let liveIn = liveInByVariable cfg
-    for KeyValue(id, _) in cfg.Blocks do
-        phis <- Map.add id Map.empty phis
+    let mutable phis: Map<BlockId, Map<Var, Phi>> =
+        cfg.Blocks |> Map.map (fun _ _ -> Map.empty)
+    let allDefs, uses, liveIn = indexVariables cfg
 
     let mutable counter = 0
     let freshSSA (v: Var) =
         counter <- counter + 1
         Ident.renamed v (Ident.name v + "_phi" + string counter) Ident.Gen
 
-    // Collect all variables that have definitions (SLet or SSet)
-    // Also include function parameters as definitions at the entry block
-    let allDefs =
-        let paramDefs = cfg.Params |> List.map (fun p -> (p, [cfg.Entry]))
-        let blockDefs =
-            cfg.Blocks |> Map.toList |> List.collect (fun (bid, block) ->
-                block.Stmts |> List.collect (fun s ->
-                    match s with
-                    | SLet(vars, _) -> vars |> List.map (fun v -> (v, [bid]))
-                    | SSet(v, _) -> [(v, [bid])]
-                    | SCall(r, _, _) | SCallIndirect(r, _, _)
-                    | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
-                    | SJsClosureCall(r, _, _)
-                    | SInternalClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
-                    | SIntrinsic(r, _, _) -> [(r, [bid])]
-                    | SBuiltin(_, name, _) ->
-                        legacyBuiltinError "SSA.defBlocks" name
-                    | _ -> []))
-        (paramDefs @ blockDefs)
-        |> List.groupBy fst
-        |> List.map (fun (v, pairs) -> (v, pairs |> List.collect snd |> List.distinct))
-        |> Map.ofList
+    let lowerBound (times: int array) point =
+        let i = System.Array.BinarySearch(times, point)
+        if i < 0 then ~~~i else i
 
-    // For each variable, place phis at dominance frontiers.
-    // Even single-def variables need phis when defined inside loops,
-    // since their dominance frontier includes the loop header.
-    for KeyValue(v, defBlocks) in allDefs do
-        let live = liveIn v defBlocks
-        let mutable worklist = defBlocks
-        let mutable processed = Set.ofList defBlocks
-        let mutable hasPhiAt = Set.empty
+    // Single-def variables can need loop-header phis. Preserve the parameter-
+    // first, block-order definition worklist while sorting variable keys for
+    // deterministic generated names.
+    for v in allDefs.Keys |> Seq.sort do
+        if uses.ContainsKey v then
+            let defBlocks = allDefs.[v] |> Seq.toList
+            let mutable worklist = defBlocks
+            let processed = System.Collections.Generic.HashSet<BlockId>(defBlocks)
+            let hasPhiAt = System.Collections.Generic.HashSet<BlockId>()
+            // A variable with no frontier needs no liveness walk. Dominance
+            // intervals prove two common cases without walking a shared tail:
+            // a read reachable without any downstream definition (live), or
+            // every read strictly dominated by a downstream definition (dead).
+            // Otherwise retain the exact predecessor walk below.
+            let mutable intervals: (int array * int array) option = None
+            let getIntervals () =
+                match intervals with
+                | Some cached -> cached
+                | None ->
+                    let times bids =
+                        let result =
+                            bids |> Seq.choose (fun b -> Map.tryFind b dom.DomIn) |> Seq.toArray
+                        Array.sortInPlace result
+                        result
+                    let result = times defBlocks, times uses.[v]
+                    intervals <- Some result
+                    result
+            let definitelyLive d =
+                match Map.tryFind d dom.DomIn, Map.tryFind d dom.DomOut with
+                | Some first, Some last ->
+                    let defTimes, useTimes = getIntervals ()
+                    let useIndex = lowerBound useTimes first
+                    if defTimes.Length <> defBlocks.Length || useTimes.Length <> uses.[v].Count
+                       || useIndex >= useTimes.Length || useTimes.[useIndex] >= last then false
+                    elif useTimes.[useIndex] = first then true // read before a local definition
+                    else
+                        let defIndex = lowerBound defTimes first
+                        defIndex >= defTimes.Length || defTimes.[defIndex] >= last
+                | _ -> false
+            let mutable nearestStrictKill: int option = None
+            let definitelyDead d =
+                match Map.tryFind d dom.DomIn, Map.tryFind d dom.DomOut with
+                | Some first, Some last ->
+                    let _, useTimes = getIntervals ()
+                    if useTimes.Length <> uses.[v].Count || useTimes.Length = 0
+                       || useTimes.[0] < first || useTimes.[useTimes.Length - 1] >= last then false
+                    else
+                        let nearest =
+                            match nearestStrictKill with
+                            | Some cached -> cached
+                            | None ->
+                                let defs =
+                                    defBlocks
+                                    |> List.choose (fun b ->
+                                        match Map.tryFind b dom.DomIn, Map.tryFind b dom.DomOut with
+                                        | Some start, Some finish -> Some(start, finish)
+                                        | _ -> None)
+                                    |> List.toArray
+                                Array.sortInPlaceBy fst defs
+                                let mutable minimum = System.Int32.MaxValue
+                                if defs.Length <> defBlocks.Length then minimum <- -1
+                                else
+                                    let active = System.Collections.Generic.Stack<int * int>()
+                                    let mutable next = 0
+                                    for seed in useTimes do
+                                        while next < defs.Length && fst defs.[next] < seed do
+                                            let start, finish = defs.[next]
+                                            while active.Count > 0 && snd (active.Peek()) <= start do
+                                                active.Pop() |> ignore
+                                            active.Push((start, finish))
+                                            next <- next + 1
+                                        while active.Count > 0 && snd (active.Peek()) <= seed do
+                                            active.Pop() |> ignore
+                                        if active.Count = 0 then minimum <- -1
+                                        else minimum <- min minimum (fst (active.Peek()))
+                                nearestStrictKill <- Some minimum
+                                minimum
+                        nearest >= first
+                | _ -> false
+            let mutable live: System.Collections.Generic.HashSet<BlockId> = null
 
-        while not worklist.IsEmpty do
-            let b = List.head worklist
-            worklist <- List.tail worklist
+            while not worklist.IsEmpty do
+                let b = List.head worklist
+                worklist <- List.tail worklist
 
-            let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
-            for d in df do
-                if live.Contains d && not (Set.contains d hasPhiAt) then
-                    hasPhiAt <- Set.add d hasPhiAt
-                    let phiName = freshSSA v
-                    let phi = { Var = v; Result = phiName; Args = Map.empty }
-                    let blockPhis = Map.find d phis
-                    phis <- Map.add d (Map.add v phi blockPhis) phis
+                let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
+                for d in df do
+                    let needed =
+                        if definitelyLive d then true
+                        elif definitelyDead d then false
+                        else
+                            if isNull live then live <- liveIn v defBlocks
+                            live.Contains d
+                    if needed && hasPhiAt.Add d then
+                        let phiName = freshSSA v
+                        let phi = { Var = v; Result = phiName; Args = Map.empty }
+                        let blockPhis = Map.find d phis
+                        phis <- Map.add d (Map.add v phi blockPhis) phis
 
-                    if not (Set.contains d processed) then
-                        processed <- Set.add d processed
-                        worklist <- d :: worklist
-
-    // Convert to lists
+                        if processed.Add d then
+                            worklist <- d :: worklist
     phis |> Map.map (fun _ phiMap -> phiMap |> Map.toList |> List.map snd)
 
 // ============================================================================
@@ -247,18 +324,18 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
     // Per-variable stack of current SSA name
     let stacks = System.Collections.Generic.Dictionary<Ident, Ident list>()
     let pushVar (v: Ident) (ssaName: Ident) =
-        if stacks.ContainsKey(v) then
-            stacks.[v] <- ssaName :: stacks.[v]
-        else
-            stacks.[v] <- [ssaName]
+        match stacks.TryGetValue v with
+        | true, names -> stacks.[v] <- ssaName :: names
+        | false, _ -> stacks.[v] <- [ssaName]
     let popVar (v: Ident) =
-        if stacks.ContainsKey(v) && not stacks.[v].IsEmpty then
-            stacks.[v] <- List.tail stacks.[v]
+        match stacks.TryGetValue v with
+        | true, _ :: tail when tail.IsEmpty -> stacks.Remove v |> ignore
+        | true, _ :: tail -> stacks.[v] <- tail
+        | _ -> ()
     let currentName (v: Ident) : Ident =
-        if stacks.ContainsKey(v) && not stacks.[v].IsEmpty then
-            List.head stacks.[v]
-        else
-            v  // If not renamed, use original (may be external/parameter)
+        match stacks.TryGetValue v with
+        | true, name :: _ -> name
+        | _ -> v  // If not renamed, use original (may be external/parameter)
 
     // Initialize parameter names
     for p in cfg.Params do
@@ -298,13 +375,13 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
                 let n = freshSSA v
                 pushVar v n
                 n)
-            SLet(ssaNames, expr'), ssaNames
+            SLet(ssaNames, expr'), vars
         | SSet(v, a) ->
             let a' = renameAtom a
             let n = freshSSA v
             pushVar v n
             // SSA: SSet becomes SLet (single assignment)
-            SLet([n], EAtom a'), [n]
+            SLet([n], EAtom a'), [v]
         | SStore(w, p, v) -> SStore(w, renameAtom p, renameAtom v), []
         | SJsPropSet(o, p, v) -> SJsPropSet(renameAtom o, p, renameAtom v), []
         | SJsPropSetDyn(o, k, v) -> SJsPropSetDyn(renameAtom o, renameAtom k, renameAtom v), []
@@ -313,48 +390,48 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SCall(n, f, args'), [n]
+            SCall(n, f, args'), [r]
         | SCallIndirect(r, addr, args) ->
             let addr' = renameAtom addr
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SCallIndirect(n, addr', args'), [n]
+            SCallIndirect(n, addr', args'), [r]
         | SJsCall(r, f, args) ->
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SJsCall(n, f, args'), [n]
+            SJsCall(n, f, args'), [r]
         | SJsCallIndirect(r, addr, args) ->
             let addr' = renameAtom addr
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SJsCallIndirect(n, addr', args'), [n]
+            SJsCallIndirect(n, addr', args'), [r]
         | SJsClosureCall(r, clo, args) ->
             let clo' = renameAtom clo
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SJsClosureCall(n, clo', args'), [n]
+            SJsClosureCall(n, clo', args'), [r]
         | SInternalClosureCall(r, clo, args) ->
             let clo' = renameAtom clo
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SInternalClosureCall(n, clo', args'), [n]
+            SInternalClosureCall(n, clo', args'), [r]
         | SBuiltin(_, name, _) ->
             legacyBuiltinError "SSA" name
         | SSemanticBuiltin(r, builtin, args) ->
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SSemanticBuiltin(n, builtin, args'), [n]
+            SSemanticBuiltin(n, builtin, args'), [r]
         | SIntrinsic(r, intr, args) ->
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SIntrinsic(n, intr, args'), [n]
+            SIntrinsic(n, intr, args'), [r]
         | SPushCatch(hb) -> SPushCatch(hb), []
         | SPopCatch -> SPopCatch, []
 
@@ -368,100 +445,58 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         | TThrow(tag, payload) -> TThrow(tag, payload |> List.map renameAtom)
         | THalt a -> THalt(renameAtom a)
 
-    // Walk dominator tree
-    let rec walkBlock (bid: BlockId) =
-        let block = Map.find bid cfg.Blocks
-        let blockPhis = Map.tryFind bid phiMap |> Option.defaultValue []
+    // Enter/exit events avoid consuming the managed stack for deep dominator
+    // trees. The exit event restores precisely the definitions made here.
+    let pending = System.Collections.Generic.Stack<BlockId * ResizeArray<Var> option>()
+    pending.Push((cfg.Entry, None))
+    while pending.Count > 0 do
+        let bid, cleanup = pending.Pop()
+        match cleanup with
+        | Some pushed ->
+            for i = pushed.Count - 1 downto 0 do popVar pushed.[i]
+        | None ->
+            let block = Map.find bid cfg.Blocks
+            let blockPhis = Map.tryFind bid phiMap |> Option.defaultValue []
+            let pushed = ResizeArray<Var>()
 
-        // Track pushes for cleanup
-        let pushed = System.Collections.Generic.Dictionary<Var, int>()
-        let trackPush (v: Var) =
-            match pushed.TryGetValue(v) with
-            | true, n -> pushed.[v] <- n + 1
-            | false, _ -> pushed.[v] <- 1
+            for phi in blockPhis do
+                pushVar phi.Var phi.Result
+                pushed.Add phi.Var
 
-        // Process phis: define new SSA names for phi results
-        let phis' = blockPhis |> List.map (fun phi ->
-            pushVar phi.Var phi.Result
-            trackPush phi.Var
-            phi)
+            let stmts' = block.Stmts |> List.map (fun s ->
+                let s', defs = renameStmt s
+                for v in defs do pushed.Add v
+                s')
 
-        // Process statements
-        let stmts' = block.Stmts |> List.map (fun s ->
-            let (s', defs) = renameStmt s
-            for _ in defs do
-                // renameStmt already pushed; we just track for cleanup
-                ()
-            s')
+            let term' = renameTerm block.Term
 
-        // Track stmt defs for cleanup
-        let stmtDefs = block.Stmts |> List.collect (fun s ->
-            match s with
-            | SLet(vars, _) -> vars
-            | SSet(v, _) -> [v]
-            | SCall(r, _, _) | SCallIndirect(r, _, _)
-            | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
-            | SJsClosureCall(r, _, _)
-            | SInternalClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
-            | SIntrinsic(r, _, _) -> [r]
-            | SBuiltin(_, name, _) ->
-                legacyBuiltinError "SSA.stmtDefs" name
-            | _ -> [])
-        for v in stmtDefs do
-            trackPush v
+            let fillArgs succ =
+                let succPhis = Map.tryFind succ phiMap |> Option.defaultValue []
+                for phi in succPhis do
+                    let value =
+                        match stacks.TryGetValue phi.Var with
+                        | true, name :: _ -> AVar name
+                        | _ -> AUndefined
+                    phi.Args <- Map.add bid value phi.Args
+            for succ in block.Succs do fillArgs succ
+            match block.ExnSucc with
+            | Some handler -> fillArgs handler
+            | None -> ()
 
-        // Rename terminator
-        let term' = renameTerm block.Term
+            resultBlocks.[bid] <- {
+                Id = bid
+                Phis = blockPhis
+                Stmts = stmts'
+                Term = term'
+                Succs = block.Succs
+                ExnSucc = block.ExnSucc
+                Preds = block.Preds
+            }
 
-        // Fill phi args in successor blocks
-        // When a variable has no definition on the current path (empty stack),
-        // use AUndefined instead of the raw name. This happens with nested
-        // if-expressions where inner result variables are only defined in
-        // inner branches but phis propagate to outer join points.
-        for succ in block.Succs do
-            let succPhis = Map.tryFind succ phiMap |> Option.defaultValue []
-            for phi in succPhis do
-                let value =
-                    if stacks.ContainsKey(phi.Var) && not stacks.[phi.Var].IsEmpty then
-                        AVar(List.head stacks.[phi.Var])
-                    else
-                        AUndefined
-                phi.Args <- Map.add bid value phi.Args
+            pending.Push((bid, Some pushed))
+            let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
+            for child in List.rev children do pending.Push((child, None))
 
-        // Also fill for exception successor
-        match block.ExnSucc with
-        | Some handler ->
-            let handlerPhis = Map.tryFind handler phiMap |> Option.defaultValue []
-            for phi in handlerPhis do
-                let value =
-                    if stacks.ContainsKey(phi.Var) && not stacks.[phi.Var].IsEmpty then
-                        AVar(List.head stacks.[phi.Var])
-                    else
-                        AUndefined
-                phi.Args <- Map.add bid value phi.Args
-        | None -> ()
-
-        // Store result block
-        resultBlocks.[bid] <- {
-            Id = bid
-            Phis = phis'
-            Stmts = stmts'
-            Term = term'
-            Succs = block.Succs
-            ExnSucc = block.ExnSucc
-            Preds = block.Preds
-        }
-
-        // Recurse into dominator tree children
-        let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
-        for child in children do
-            walkBlock child
-
-        // Pop all pushed names
-        for KeyValue(v, count) in pushed do
-            for _ in 1..count do popVar v
-
-    walkBlock cfg.Entry
 
     { Name = cfg.Name
       Params = cfg.Params
@@ -490,30 +525,23 @@ let private pruneDeadPhis (ssa: SSACFG) : SSACFG =
         ssa
     else
         let work = System.Collections.Generic.Stack<Ident>()
-        let mutable live = Set.empty
+        let live = System.Collections.Generic.HashSet<Ident>()
 
         let addLive v =
-            if not (Set.contains v live) then
-                live <- Set.add v live
-                work.Push v
+            if phiByResult.ContainsKey v && live.Add v then work.Push v
 
         for KeyValue(_, block) in ssa.Blocks do
-            for stmt in block.Stmts do
-                for v in stmtUseVars stmt do addLive v
-            for v in termVars block.Term do addLive v
+            for stmt in block.Stmts do iterStmtUseVars addLive stmt
+            iterTermVars addLive block.Term
 
         while work.Count > 0 do
-            let v = work.Pop()
-            match phiByResult.TryGetValue v with
-            | true, phi ->
-                for argVar in phiArgVars phi do
-                    addLive argVar
-            | false, _ -> ()
+            let phi = phiByResult.[work.Pop()]
+            for KeyValue(_, arg) in phi.Args do iterAtomVars addLive arg
 
         let blocks' =
             ssa.Blocks
             |> Map.map (fun _ block ->
-                { block with Phis = block.Phis |> List.filter (fun phi -> Set.contains phi.Result live) })
+                { block with Phis = block.Phis |> List.filter (fun phi -> live.Contains phi.Result) })
 
         { ssa with Blocks = blocks' }
 

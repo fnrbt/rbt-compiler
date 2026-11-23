@@ -72,19 +72,6 @@ let private contName (bid: BlockId) : Ident =
     Ident.gen ("K_B" + string bid)
 
 // ============================================================================
-// Detect loop headers (blocks with back-edge predecessors)
-// ============================================================================
-
-let private findLoopHeaders (ssa: SSACFG) (dom: DomInfo) : Set<BlockId> =
-    let mutable headers = Set.empty
-    for KeyValue(bid, block) in ssa.Blocks do
-        for pred in block.Preds do
-            // A back-edge: pred is dominated by bid (or pred == bid)
-            if pred = bid || dominates dom ssa.Entry bid pred then
-                headers <- Set.add bid headers
-    headers
-
-// ============================================================================
 // Statement → CpsExpr (thread body as continuation)
 // ============================================================================
 
@@ -191,280 +178,76 @@ let private emitTerm (ssa: SSACFG) (bid: BlockId) (t: Term) : CpsExpr =
     | THalt a -> CpsHalt(atomToValue a)
     | TThrow(tag, payload) -> CpsThrow(tag, atomsToValues payload)
 
-// ============================================================================
-// Escape analysis: promote continuations referenced from lifted bodies
-// ============================================================================
-
-/// Collect all continuation definitions: name -> (kind, contBody, params)
-let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ident list> =
-    let mutable defs = Map.empty
-    let worklist = System.Collections.Generic.Stack<CpsExpr>()
-    worklist.Push(e)
-    while worklist.Count > 0 do
-        let mutable cur = worklist.Pop()
-        let mutable linear = true
-        while linear do
-            match cur with
-            | CpsLetCont(name, pars, kind, contBody, body) ->
-                defs <- Map.add name (kind, contBody, pars) defs
-                worklist.Push(contBody)
-                cur <- body
-            | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
-            | CpsLetLoad(_, _, _, _, body) | CpsStore(_, _, _, body)
-            | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
-            | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
-            | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
-            | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
-            | CpsLetJsNewArray(_, _, body)
-            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
-            | CpsPushCatch(_, body) | CpsPopCatch body ->
-                cur <- body
-            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
-                linear <- false
-            | CpsIfTaggedBool(_, thn, els)
-            | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
-            | CpsTry(body, catches, catchAll) ->
-                for (_, _, h) in catches do worklist.Push(h)
-                match catchAll with Some c -> worklist.Push(c) | None -> ()
-                cur <- body
-            | CpsLetRec(funs, body) ->
-                for f in funs do worklist.Push(f.Body)
-                cur <- body
-            | CpsAppCont _ | CpsHalt _ | CpsThrow _ -> linear <- false
-    defs
-
-/// Collect AppCont targets in an expression
-let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
-    let mutable targets = Set.empty
-    let worklist = System.Collections.Generic.Stack<CpsExpr>()
-    worklist.Push(e)
-    while worklist.Count > 0 do
-        let mutable cur = worklist.Pop()
-        let mutable linear = true
-        while linear do
-            match cur with
-            | CpsAppCont(cont, _) -> targets <- Set.add cont targets; linear <- false
-            | CpsLetCont(_, _, _, contBody, body) ->
-                worklist.Push(contBody); cur <- body
-            | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
-            | CpsLetLoad(_, _, _, _, body) | CpsStore(_, _, _, body)
-            | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
-            | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
-            | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
-            | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
-            | CpsLetJsNewArray(_, _, body)
-            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
-            | CpsPushCatch(_, body) | CpsPopCatch body ->
-                cur <- body
-            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
-                linear <- false
-            | CpsIfTaggedBool(_, thn, els)
-            | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
-            | CpsTry(body, catches, catchAll) ->
-                for (_, _, h) in catches do worklist.Push(h)
-                match catchAll with Some c -> worklist.Push(c) | None -> ()
-                cur <- body
-            | CpsLetRec(funs, body) ->
-                for f in funs do worklist.Push(f.Body)
-                cur <- body
-            | CpsHalt _ | CpsThrow _ -> linear <- false
-    targets
-
-/// Compute the set of continuations that must become Escaping.
-/// A cont must escape if referenced via AppCont from inside a lifted body (Escaping).
-/// Computed transitively via fixed-point.
-let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident list>) : Set<Ident> =
-    let mutable mustEscape = Set.empty
-    let mutable changed = true
-    while changed do
-        changed <- false
-        for KeyValue(name, (kind, contBody, _)) in defs do
-            if kind = Escaping || Set.contains name mustEscape then
-                let localDefs : Set<Ident> =
-                    let mutable local = Set.empty
-                    let wl = System.Collections.Generic.Stack<CpsExpr>()
-                    wl.Push(contBody)
-                    while wl.Count > 0 do
-                        let mutable cur = wl.Pop()
-                        let mutable lin = true
-                        while lin do
-                            match cur with
-                            | CpsLetCont(n, _, _, cb, b) ->
-                                local <- Set.add n local
-                                wl.Push(cb); cur <- b
-                            | CpsLetVal(_, _, b) | CpsLetPrim(_, _, _, b)
-                            | CpsLetLoad(_, _, _, _, b) | CpsStore(_, _, _, b)
-                            | CpsLetAllocBox(_, _, b) | CpsLetLoadBox(_, _, b) | CpsStoreBox(_, _, b)
-                            | CpsLetMakeClosure(_, _, _, b) | CpsLetEnvGet(_, _, b)
-                            | CpsLetJsPropGet(_, _, _, b) | CpsJsPropSet(_, _, _, b)
-                            | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
-                            | CpsLetJsNewArray(_, _, b)
-                            | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
-                            | CpsPushCatch(_, b) | CpsPopCatch b ->
-                                cur <- b
-                            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
-                                lin <- false
-                            | CpsIfTaggedBool(_, t, e)
-                            | CpsIfRawBool(_, t, e) -> wl.Push(e); cur <- t
-                            | CpsTry(b, catches, catchAll) ->
-                                for (_, _, h) in catches do wl.Push(h)
-                                match catchAll with Some c -> wl.Push(c) | None -> ()
-                                cur <- b
-                            | CpsLetRec(funs, body) ->
-                                for f in funs do wl.Push(f.Body)
-                                cur <- body
-                            | CpsAppCont _ | CpsHalt _ | CpsThrow _ -> lin <- false
-                    local
-                let targets = collectAppContTargets contBody
-                for t in targets do
-                    if not (Set.contains t localDefs) && Map.containsKey t defs && not (Set.contains t mustEscape) then
-                        mustEscape <- Set.add t mustEscape
-                        changed <- true
-    mustEscape
-
-/// Rewrite CPS tree: promote must-escape conts to Escaping, convert their AppCont to ClosureCall
-/// Uses iterative traversal for linear chains to avoid stack overflow.
-/// `owner`: the function whose body `e` is (its name states what it returns), None for main.
-let rec private rewriteEscaping (owner: Ident option) (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr =
-    // Collect linear chain of "wrap body" frames, then rebuild iteratively
-    let frames = ResizeArray<CpsExpr -> CpsExpr>()
-    let mutable cur = e
-    let mutable iterating = true
-    while iterating do
-        match cur with
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            let newKind = if Set.contains name mustEscape then Escaping else kind
-            let rewrittenContBody = rewriteEscaping owner mustEscape contBody
-            frames.Add(fun b -> CpsLetCont(name, pars, newKind, rewrittenContBody, b))
-            cur <- body
-        | CpsLetVal(v, value, body) -> frames.Add(fun b -> CpsLetVal(v, value, b)); cur <- body
-        | CpsLetPrim(v, p, args, body) -> frames.Add(fun b -> CpsLetPrim(v, p, args, b)); cur <- body
-        | CpsLetLoad(v, w, kind, ptr, body) -> frames.Add(fun b -> CpsLetLoad(v, w, kind, ptr, b)); cur <- body
-        | CpsStore(w, ptr, value, body) -> frames.Add(fun b -> CpsStore(w, ptr, value, b)); cur <- body
-        | CpsLetAllocBox(v, init, body) -> frames.Add(fun b -> CpsLetAllocBox(v, init, b)); cur <- body
-        | CpsLetLoadBox(v, bx, body) -> frames.Add(fun b -> CpsLetLoadBox(v, bx, b)); cur <- body
-        | CpsStoreBox(bx, v, body) -> frames.Add(fun b -> CpsStoreBox(bx, v, b)); cur <- body
-        | CpsLetMakeClosure(v, f, caps, body) -> frames.Add(fun b -> CpsLetMakeClosure(v, f, caps, b)); cur <- body
-        | CpsLetEnvGet(v, s, body) -> frames.Add(fun b -> CpsLetEnvGet(v, s, b)); cur <- body
-        | CpsLetJsPropGet(v, obj, p, body) -> frames.Add(fun b -> CpsLetJsPropGet(v, obj, p, b)); cur <- body
-        | CpsJsPropSet(obj, p, v, body) -> frames.Add(fun b -> CpsJsPropSet(obj, p, v, b)); cur <- body
-        | CpsLetJsPropGetDyn(v, obj, k, body) -> frames.Add(fun b -> CpsLetJsPropGetDyn(v, obj, k, b)); cur <- body
-        | CpsJsPropSetDyn(obj, k, v, body) -> frames.Add(fun b -> CpsJsPropSetDyn(obj, k, v, b)); cur <- body
-        | CpsLetJsNewArray(v, elems, body) -> frames.Add(fun b -> CpsLetJsNewArray(v, elems, b)); cur <- body
-        | CpsLetFuncAddr(v, f, body) -> frames.Add(fun b -> CpsLetFuncAddr(v, f, b)); cur <- body
-        | CpsLetICGet(v, obj, h, ic, body) -> frames.Add(fun b -> CpsLetICGet(v, obj, h, ic, b)); cur <- body
-        | CpsPushCatch(handler, body) -> frames.Add(fun b -> CpsPushCatch(handler, b)); cur <- body
-        | CpsPopCatch body -> frames.Add(fun b -> CpsPopCatch b); cur <- body
-        | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
-            iterating <- false
-        | _ -> iterating <- false
-    // Handle the tail (non-linear) node
-    let mutable result =
-        match cur with
-        | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
-            // What the continuation returns is what the function returns: its name states it.
-            let retVar =
-                let name = "_esc_" + Ident.toLabel cont
-                match owner with
-                | Some f -> Ident.renamed f name Ident.Gen
-                | None -> Ident.gen name
-            let k = callGen.Fresh("K_app")
-            // Internal closure calls carry user arguments only; lowering supplies
-            // the closure object as the env argument.
-            CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppInternalClosure(CpsVar cont, args, k))
-        | CpsIfTaggedBool(c, thn, els) -> CpsIfTaggedBool(c, rewriteEscaping owner mustEscape thn, rewriteEscaping owner mustEscape els)
-        | CpsIfRawBool(c, thn, els) -> CpsIfRawBool(c, rewriteEscaping owner mustEscape thn, rewriteEscaping owner mustEscape els)
-        | CpsTry(body, catches, catchAll) ->
-            CpsTry(rewriteEscaping owner mustEscape body,
-                   catches |> List.map (fun (tag, pars, h) -> (tag, pars, rewriteEscaping owner mustEscape h)),
-                   catchAll |> Option.map (rewriteEscaping owner mustEscape))
-        | CpsPushCatch(handler, body) ->
-            CpsPushCatch(handler, rewriteEscaping owner mustEscape body)
-        | CpsPopCatch body ->
-            CpsPopCatch(rewriteEscaping owner mustEscape body)
-        | CpsLetRec(funs, body) ->
-            CpsLetRec(
-                funs |> List.map (fun f -> { f with Body = rewriteEscaping (Some f.Name) mustEscape f.Body }),
-                rewriteEscaping owner mustEscape body)
-        | _ -> cur  // CpsAppCont, CpsHalt, CpsThrow — unchanged
-    // Rebuild chain from frames in reverse
-    for i = frames.Count - 1 downto 0 do
-        result <- frames.[i] result
-    result
-
-/// Run escape analysis and rewrite on a CPS expression
-let private fixupEscaping (owner: Ident option) (e: CpsExpr) : CpsExpr =
-    let defs = collectContDefs e
-    let mustEscape = computeMustEscape defs
-    if Set.isEmpty mustEscape then e
-    else rewriteEscaping owner mustEscape e
 
 // ============================================================================
 // Sort dom-tree children to respect CPS scoping
 // ============================================================================
 
-/// Sort dom-tree siblings so that if child A's subtree has CFG edges to sibling B,
-/// B comes before A in the list (making B outermost in the CpsLetCont chain,
-/// visible to A's contBody). Uses Kahn's topological sort.
-let private sortDomChildren (ssa: SSACFG) (dom: DomInfo) (children: BlockId list) : BlockId list =
+/// Sort dom-tree siblings so that a continuation is in scope at every jump to
+/// it from a different child's subtree. Inspect the target child's incoming
+/// CFG edges instead of repeatedly walking entire dominator subtrees.
+let private sortDomChildren (ssa: SSACFG) (dom: DomInfo) (parent: BlockId) (children: BlockId list) : BlockId list =
     if children.Length <= 1 then children
     else
-        let childSet = System.Collections.Generic.HashSet<BlockId>(children)
-        // Collect all CFG successors from bid's dom subtree that are siblings
-        // Uses iterative DFS with ResizeArray accumulator instead of list append
-        let subtreeTargets (root: BlockId) : BlockId list =
-            let result = System.Collections.Generic.HashSet<BlockId>()
-            let stack = System.Collections.Generic.Stack<BlockId>()
-            stack.Push(root)
-            while stack.Count > 0 do
-                let bid = stack.Pop()
-                let succs = (Map.find bid ssa.Blocks).Succs
-                for s in succs do
-                    if childSet.Contains(s) then
-                        result.Add(s) |> ignore
-                let sub = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
-                for c in sub do stack.Push(c)
-            result |> Seq.toList
-        // Build edges: if A's subtree targets B (A≠B), B must come before A
-        let fwd = System.Collections.Generic.Dictionary<BlockId, ResizeArray<BlockId>>()
-        let inDeg = System.Collections.Generic.Dictionary<BlockId, int>()
-        for c in children do
-            let targets = subtreeTargets c
-            for t in targets do
-                if t <> c then
-                    match fwd.TryGetValue(t) with
-                    | true, lst -> lst.Add(c)
-                    | false, _ ->
-                        let lst = ResizeArray()
-                        lst.Add(c)
-                        fwd.[t] <- lst
-                    match inDeg.TryGetValue(c) with
-                    | true, d -> inDeg.[c] <- d + 1
-                    | false, _ -> inDeg.[c] <- 1
-        // Kahn's algorithm with Queue instead of list append
-        let queue = System.Collections.Generic.Queue<BlockId>()
-        for c in children do
-            match inDeg.TryGetValue(c) with
-            | true, d when d > 0 -> ()
-            | _ -> queue.Enqueue(c)
-        let sorted = ResizeArray<BlockId>(children.Length)
+        let indexed = children |> List.toArray
+        let byDomIn = Array.copy indexed
+        Array.sortInPlaceBy (fun bid -> dom.DomIn.[bid]) byDomIn
+        let childIn = byDomIn |> Array.map (fun bid -> dom.DomIn.[bid])
+        let parentIn = dom.DomIn.[parent]
+        let parentOut = dom.DomOut.[parent]
+        let childIndex = System.Collections.Generic.Dictionary<BlockId, int>(indexed.Length)
+        for i = 0 to indexed.Length - 1 do
+            childIndex.[indexed.[i]] <- i
+
+        // Each predecessor belongs to at most one child subtree. DomIn/Out
+        // let us identify that child in logarithmic time without walking the
+        // subtree once for every branching ancestor (quadratic on a comb).
+        let ownerOf (pred: BlockId) =
+            match Map.tryFind pred dom.DomIn with
+            | Some predIn when parentIn < predIn && predIn < parentOut ->
+                let mutable lo = 0
+                let mutable hi = childIn.Length
+                while lo < hi do
+                    let mid = lo + (hi - lo) / 2
+                    if childIn.[mid] <= predIn then lo <- mid + 1
+                    else hi <- mid
+                let owner = byDomIn.[lo - 1]
+                if predIn < dom.DomOut.[owner] then Some owner else None
+            | _ -> None
+
+        // target -> sources, ordered by the original child order so that
+        // Kahn's FIFO tie-break and the cycle fallback remain deterministic.
+        let fwd = Array.init indexed.Length (fun _ -> ResizeArray<int>())
+        let inDeg = Array.zeroCreate indexed.Length
+        let seen = System.Collections.Generic.HashSet<struct (int * int)>()
+        for targetIndex = 0 to indexed.Length - 1 do
+            let target = indexed.[targetIndex]
+            for pred in ssa.Blocks.[target].Preds do
+                match ownerOf pred with
+                | Some source when source <> target ->
+                    let sourceIndex = childIndex.[source]
+                    if seen.Add(struct (targetIndex, sourceIndex)) then
+                        fwd.[targetIndex].Add(sourceIndex)
+                        inDeg.[sourceIndex] <- inDeg.[sourceIndex] + 1
+                | _ -> ()
+        for neighbors in fwd do
+            neighbors.Sort()
+
+        let queue = System.Collections.Generic.Queue<int>()
+        for i = 0 to indexed.Length - 1 do
+            if inDeg.[i] = 0 then queue.Enqueue(i)
+        let sorted = ResizeArray<BlockId>(indexed.Length)
         while queue.Count > 0 do
             let n = queue.Dequeue()
-            sorted.Add(n)
-            match fwd.TryGetValue(n) with
-            | true, neighbors ->
-                for m in neighbors do
-                    match inDeg.TryGetValue(m) with
-                    | true, d ->
-                        let d' = d - 1
-                        inDeg.[m] <- d'
-                        if d' = 0 then queue.Enqueue(m)
-                    | false, _ -> ()
-            | false, _ -> ()
-        // Append any cycle members in original order (shouldn't happen with valid CFGs)
-        if sorted.Count < children.Length then
+            sorted.Add(indexed.[n])
+            for m in fwd.[n] do
+                inDeg.[m] <- inDeg.[m] - 1
+                if inDeg.[m] = 0 then queue.Enqueue(m)
+        // Cyclic dependencies cannot be nested lexically; retain the existing
+        // fallback of appending the remaining children in their input order.
+        if sorted.Count < indexed.Length then
             let sortedSet = System.Collections.Generic.HashSet<BlockId>(sorted)
-            for c in children do
+            for c in indexed do
                 if not (sortedSet.Contains(c)) then sorted.Add(c)
         Seq.toList sorted
 
@@ -472,73 +255,70 @@ let private sortDomChildren (ssa: SSACFG) (dom: DomInfo) (children: BlockId list
 // Main readoff: walk dominator tree, emit CpsExpr
 // ============================================================================
 
+/// Pending sibling chain while constructing one block's CPS body.
+type private EmitFrame = {
+    Block: SSABlock
+    After: CpsExpr option
+    Children: BlockId array
+    mutable NextChild: int
+    mutable ChildrenBody: CpsExpr
+}
+
+/// Read off CPS without recursing down a deep dominator tree or a wide sibling
+/// list. Process siblings from right to left, exactly as the old foldBack did.
+let private emitBody (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
+    let frames = System.Collections.Generic.Stack<EmitFrame>()
+    let mutable nextBlock = Some(ssa.Entry, None)
+    let mutable completed: CpsExpr option = None
+    while Option.isSome nextBlock || frames.Count > 0 do
+        match nextBlock with
+        | Some (bid, after) ->
+            let block = ssa.Blocks.[bid]
+            let term = emitTerm ssa bid block.Term
+            let children =
+                Map.tryFind bid dom.DomChildren
+                |> Option.defaultValue []
+                |> sortDomChildren ssa dom bid
+                |> List.toArray
+            frames.Push {
+                Block = block
+                After = after
+                Children = children
+                NextChild = children.Length - 1
+                ChildrenBody = term
+            }
+            nextBlock <- None
+        | None ->
+            let frame = frames.Peek()
+            match completed with
+            | Some childBody ->
+                frame.ChildrenBody <- childBody
+                completed <- None
+            | None -> ()
+            if frame.NextChild >= 0 then
+                let child = frame.Children.[frame.NextChild]
+                frame.NextChild <- frame.NextChild - 1
+                nextBlock <- Some(child, Some frame.ChildrenBody)
+            else
+                frames.Pop() |> ignore
+                let body = emitStmts frame.Block.Stmts frame.ChildrenBody
+                completed <-
+                    Some(
+                        match frame.After with
+                        | Some after ->
+                            let pars = frame.Block.Phis |> List.map (fun p -> p.Result)
+                            CpsLetCont(contName frame.Block.Id, pars, OneShot, body, after)
+                        | None -> body)
+    completed.Value
+
 /// Read off CPS from an SSA CFG by walking the dominator tree.
 /// Each block becomes a CpsLetCont; children in the dom tree are nested.
 let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
-    let loopHeaders = findLoopHeaders ssa dom
-
-    /// Emit block B as a CpsLetCont, with its dom-tree children nested inside.
-    let rec emitBlock (bid: BlockId) (inBody: CpsExpr) : CpsExpr =
-        let block = Map.find bid ssa.Blocks
-        let kName = contName bid
-        let phiParams = block.Phis |> List.map (fun p -> p.Result)
-        let kind = if Set.contains bid loopHeaders then OneShot else OneShot
-
-        let termCps = emitTerm ssa bid block.Term
-        let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
-                       |> sortDomChildren ssa dom
-
-        let childrenBody =
-            List.foldBack (fun childId innerBody ->
-                emitBlock childId innerBody) children termCps
-        let blockBody = emitStmts block.Stmts childrenBody
-
-        CpsLetCont(kName, phiParams, kind, blockBody, inBody)
-
-    // The entry block is special: its body is the function body.
-    let entryBlock = Map.find ssa.Entry ssa.Blocks
-    let entryTerm = emitTerm ssa ssa.Entry entryBlock.Term
-    let entryChildren = Map.tryFind ssa.Entry dom.DomChildren |> Option.defaultValue []
-                        |> sortDomChildren ssa dom
-
-    let childrenBody =
-        List.foldBack (fun childId innerBody ->
-            emitBlock childId innerBody) entryChildren entryTerm
-    let body = emitStmts entryBlock.Stmts childrenBody
-
     { Name = ssa.Name
       Params = ssa.Params
       Conv = ssa.Conv
-      Body = fixupEscaping (Some ssa.Name) body }
+      Body = emitBody ssa dom }
 
-/// Read off CPS for main code (no function wrapper)
+/// Read off CPS for main code (no function wrapper).
 let emitMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
-    let loopHeaders = findLoopHeaders ssa dom
-
-    let rec emitBlock (bid: BlockId) (inBody: CpsExpr) : CpsExpr =
-        let block = Map.find bid ssa.Blocks
-        let kName = contName bid
-        let phiParams = block.Phis |> List.map (fun p -> p.Result)
-        let kind = if Set.contains bid loopHeaders then OneShot else OneShot
-
-        let termCps = emitTerm ssa bid block.Term
-        let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
-                       |> sortDomChildren ssa dom
-
-        let childrenBody =
-            List.foldBack (fun childId innerBody ->
-                emitBlock childId innerBody) children termCps
-        let blockBody = emitStmts block.Stmts childrenBody
-
-        CpsLetCont(kName, phiParams, kind, blockBody, inBody)
-
-    let entryBlock = Map.find ssa.Entry ssa.Blocks
-    let entryTerm = emitTerm ssa ssa.Entry entryBlock.Term
-    let entryChildren = Map.tryFind ssa.Entry dom.DomChildren |> Option.defaultValue []
-                        |> sortDomChildren ssa dom
-
-    let childrenBody =
-        List.foldBack (fun childId innerBody ->
-            emitBlock childId innerBody) entryChildren entryTerm
-    let body = emitStmts entryBlock.Stmts childrenBody
-    fixupEscaping None body
+    emitBody ssa dom

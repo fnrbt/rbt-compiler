@@ -33,8 +33,6 @@ type FunCFG = {
     Conv: FunConv
     Entry: BlockId
     Blocks: Map<BlockId, Block>
-    /// Where each variable is defined (block IDs)
-    Defs: Map<Var, BlockId list>
 }
 
 // ============================================================================
@@ -53,26 +51,6 @@ let termSuccs (t: Term) : BlockId list =
     | TReturn _ | THalt _ | TThrow _ -> []
 
 // ============================================================================
-// Collect variable definitions from a block
-// ============================================================================
-
-let blockDefs (b: CoreBlock) : Var list =
-    b.Stmts |> List.collect (fun s ->
-        match s with
-        | SLet(vars, _) -> vars
-        | SSet(v, _) -> [v]
-        | SCall(r, _, _) | SCallIndirect(r, _, _)
-        | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
-        | SJsClosureCall(r, _, _)
-        | SInternalClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
-        | SIntrinsic(r, _, _) -> [r]
-        | SBuiltin(_, name, _) ->
-            legacyBuiltinError "CFG.blockDefs" name
-        | SStore _ | SJsPropSet _ | SJsPropSetDyn _
-        | SStoreBox _
-        | SPushCatch _ | SPopCatch -> [])
-
-// ============================================================================
 // Build CFG from Core blocks
 // ============================================================================
 
@@ -83,6 +61,10 @@ let buildCFG (name: Ident) (params: Var list) (conv: FunConv) (entry: BlockId)
              (coreBlocks: CoreBlock list) : FunCFG =
     let blocks =
         coreBlocks |> List.map (fun cb ->
+            for stmt in cb.Stmts do
+                match stmt with
+                | SBuiltin(_, name, _) -> legacyBuiltinError "CFG.blockDefs" name
+                | _ -> ()
             let succs = termSuccs cb.Term
             cb.Id, {
                 Id = cb.Id
@@ -94,16 +76,8 @@ let buildCFG (name: Ident) (params: Var list) (conv: FunConv) (entry: BlockId)
             })
         |> Map.ofList
 
-    // Compute variable definitions
-    let defs =
-        coreBlocks |> List.collect (fun cb ->
-            let vars = blockDefs cb
-            vars |> List.map (fun v -> (v, cb.Id)))
-        |> List.groupBy fst
-        |> List.map (fun (v, pairs) -> (v, pairs |> List.map snd))
-        |> Map.ofList
 
-    { Name = name; Params = params; Conv = conv; Entry = entry; Blocks = blocks; Defs = defs }
+    { Name = name; Params = params; Conv = conv; Entry = entry; Blocks = blocks }
 
 // ============================================================================
 // Predecessor computation
@@ -144,23 +118,20 @@ let computePreds (cfg: FunCFG) : FunCFG =
 /// Remove blocks not reachable from entry via DFS
 let pruneUnreachable (cfg: FunCFG) : FunCFG =
     let visited = System.Collections.Generic.HashSet<BlockId>()
-    let rec dfs bid =
+    let pending = System.Collections.Generic.Stack<BlockId>()
+    pending.Push(cfg.Entry)
+    while pending.Count > 0 do
+        let bid = pending.Pop()
         if visited.Add(bid) then
             match Map.tryFind bid cfg.Blocks with
             | Some block ->
-                for succ in block.Succs do dfs succ
+                for succ in block.Succs do pending.Push(succ)
                 match block.ExnSucc with
-                | Some h -> dfs h
+                | Some h -> pending.Push(h)
                 | None -> ()
             | None -> ()
-    dfs cfg.Entry
     let blocks' = cfg.Blocks |> Map.filter (fun id _ -> visited.Contains(id))
-    // Rebuild defs with only reachable blocks
-    let defs' =
-        cfg.Defs |> Map.map (fun _ blockIds ->
-            blockIds |> List.filter (fun bid -> visited.Contains(bid)))
-        |> Map.filter (fun _ blockIds -> not blockIds.IsEmpty)
-    { cfg with Blocks = blocks'; Defs = defs' }
+    { cfg with Blocks = blocks' }
 
 // ============================================================================
 // Exception edge insertion

@@ -80,26 +80,64 @@ type BlockBuilder(gen: FreshGen) =
 // Free variable computation for Core terms
 // ============================================================================
 
-/// Collect all variable references in a Core.Expr
-let rec private freeVarsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
-    match e with
-    | C.EVar v -> Set.add v acc
-    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> acc
+/// Walk expression trees without using the managed call stack. Set/max collectors
+/// below are order-independent; each child is visited exactly once.
+let private isExprLeaf = function
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull
+    | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> true
+    | _ -> false
+
+let private foldExpr (visit: 'a -> C.Expr -> 'a) (initial: 'a) (expr: C.Expr) : 'a =
+    match expr with
+    | _ when isExprLeaf expr -> visit initial expr
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun a e -> freeVarsExpr e a) acc
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr acc
-    | C.EJsPropGet(obj, _) -> freeVarsExpr obj acc
-    | C.EJsPropGetDyn(obj, key) -> freeVarsExpr key (freeVarsExpr obj acc)
-    | C.EFuncAddr _ | C.EEnvGet _ -> acc
-    | C.EICGet(obj, _, _) -> freeVarsExpr obj acc
-    | C.ECall(f, args)
-    | C.ERuntimeCall(f, args)
-    | C.EJsCall(f, args)
-    | C.EJsClosureCall(f, args)
-    | C.EInternalClosureCall(f, args, _)
-    | C.EPlainClosureCall(f, args, _) -> args |> List.fold (fun a e -> freeVarsExpr e a) (freeVarsExpr f acc)
-    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a e -> freeVarsExpr e a) acc
+    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args)
+    | C.EIntrinsic(_, args) | C.EMakeClosure(_, args)
+        when List.forall isExprLeaf args ->
+        let mutable result = visit initial expr
+        for child in args do result <- visit result child
+        result
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args)
+    | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _)
+    | C.EPlainClosureCall(f, args, _)
+        when isExprLeaf f && List.forall isExprLeaf args ->
+        let mutable result = visit (visit initial expr) f
+        for child in args do result <- visit result child
+        result
+    | C.ELoad(_, _, child) | C.EJsPropGet(child, _) | C.EICGet(child, _, _)
+    | C.EAllocBox child | C.ELoadBox child when isExprLeaf child ->
+        visit (visit initial expr) child
+    | C.EJsPropGetDyn(obj, key) when isExprLeaf obj && isExprLeaf key ->
+        visit (visit (visit initial expr) obj) key
+    | _ ->
+        let work = System.Collections.Generic.Stack<C.Expr>()
+        work.Push expr
+        let mutable result = initial
+        while work.Count > 0 do
+            let node = work.Pop()
+            result <- visit result node
+            match node with
+            | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+            | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args)
+            | C.EIntrinsic(_, args) | C.EMakeClosure(_, args) ->
+                for child in args do work.Push child
+            | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args)
+            | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _)
+            | C.EPlainClosureCall(f, args, _) ->
+                work.Push f
+                for child in args do work.Push child
+            | C.ELoad(_, _, child) | C.EJsPropGet(child, _) | C.EICGet(child, _, _)
+            | C.EAllocBox child | C.ELoadBox child -> work.Push child
+            | C.EJsPropGetDyn(obj, key) ->
+                work.Push obj
+                work.Push key
+            | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull
+            | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> ()
+        result
+
+/// Collect all variable references in a Core.Expr.
+let private freeVarsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
+    foldExpr (fun vars -> function C.EVar v -> Set.add v vars | _ -> vars) acc e
 
 /// Collect free variables in a Core.Stmt, returning (freeVars, definedVars)
 let private freeVarsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> * Set<Ident> =
@@ -115,24 +153,6 @@ let private freeVarsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> * Set<Ident>
     | C.SJsPropSetDyn(obj, key, v) -> (freeVarsExpr v (freeVarsExpr key (freeVarsExpr obj acc)), Set.empty)
     | C.SStoreBox(b, v) -> (freeVarsExpr v (freeVarsExpr b acc), Set.empty)
 
-/// Collect all variables defined (SLet/SSet targets) in a term (conservative over-approximation)
-let rec private definedVarsTerm (t: C.Term) : Set<Ident> =
-    match t with
-    | C.THalt _ -> Set.empty
-    | C.TSeq(stmts, term) ->
-        let mutable defs = Set.empty
-        for s in stmts do
-            match s with
-            | C.SLet(v, _) -> defs <- Set.add v defs
-            | _ -> ()
-        Set.union defs (definedVarsTerm term)
-    | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
-    | C.TIfTaggedBool(_, thn, els)
-    | C.TIfRawBool(_, thn, els) -> Set.union (definedVarsTerm thn) (definedVarsTerm els)
-    | C.TBlock body | C.TLoop body -> definedVarsTerm body
-    | C.TLetRec(_, body) -> definedVarsTerm body
-    | C.TTry(body, _, handler) -> Set.union (definedVarsTerm body) (definedVarsTerm handler)
-    | _ -> Set.empty
 
 /// Variables defined on every normal path through a term. This is deliberately
 /// an under-approximation for sequence binding: branch-local definitions must
@@ -171,11 +191,23 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
             free <- Set.union free (refs |> Set.filter (fun v -> not (Set.contains v b)))
             b <- Set.union b defs
         Set.union free (freeVarsTerm term b)
-    | C.TSeqTerm(t1, t2) ->
-        let t1Defs = definitelyDefinedVarsTerm t1
-        let t1Free = freeVarsTerm t1 bound
-        let t2Free = freeVarsTerm t2 (Set.union bound t1Defs)
-        Set.union t1Free t2Free
+    | C.TSeqTerm _ ->
+        // Flatten the sequence before analyzing it. In a left-deep tree,
+        // recomputing the definitions of every left prefix at each parent
+        // revisits the same nodes quadratically.
+        let work = System.Collections.Generic.Stack<C.Term>()
+        work.Push t
+        let mutable b = bound
+        let mutable free = Set.empty
+        while work.Count > 0 do
+            match work.Pop() with
+            | C.TSeqTerm(first, next) ->
+                work.Push next
+                work.Push first
+            | term ->
+                free <- Set.union free (freeVarsTerm term b)
+                b <- Set.union b (definitelyDefinedVarsTerm term)
+        free
     | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) ->
         let condFree = freeVarsExpr cond Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
@@ -207,19 +239,10 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
         |> Set.filter (fun v -> not (Set.contains v bound))
 
 /// Collect all EFuncAddr name references in a Core.Expr
-let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
-    match e with
-    | C.EFuncAddr name -> Set.add name acc
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-        args |> List.fold (fun a e -> collectFuncAddrsExpr e a) (collectFuncAddrsExpr f acc)
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectFuncAddrsExpr ptr acc
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectFuncAddrsExpr obj acc
-    | C.EJsPropGetDyn(obj, key) -> collectFuncAddrsExpr key (collectFuncAddrsExpr obj acc)
-    | C.EMakeClosure(name, caps) -> caps |> List.fold (fun a e -> collectFuncAddrsExpr e a) (Set.add name acc)
-    | _ -> acc
+let private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
+    foldExpr (fun names -> function
+        | C.EFuncAddr name | C.EMakeClosure(name, _) -> Set.add name names
+        | _ -> names) acc e
 
 /// Collect all EFuncAddr name references in a Core.Stmt
 let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
@@ -265,52 +288,55 @@ let rec private collectShallowFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<
         vs |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
 
-/// Compute free variables of a Core.FunDef (vars used in body but not in params).
+/// Compute direct captures once, then propagate them only along affected call edges.
+/// A full sweep for each newly discovered capture makes a reverse-ordered call chain
+/// quadratic even when every function has just one capture.
 let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, LambdaLiftedInfo>) : Map<Ident, Set<Ident>> =
+    let functions = List.toArray funs
+    let count = functions.Length
     let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-    let directFreeVars =
-        funs |> List.map (fun f ->
-            let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
-            let bound = Set.union funNames (Set.union (Set.ofList f.Params) restBound)
-            let fv = freeVarsTerm f.Body bound
-            (f.Name, fv))
-        |> Map.ofList
-    // Transitive capture propagation: if function A calls function B (via EFuncAddr)
-    // and B has free vars, A will need those vars at B's call site (lambda-lifting
-    // appends captures as extra arguments). Propagate transitively to fixpoint.
-    // Also propagate captures from outer lambda-lifted functions — when A calls
-    // an outer lambda-lifted function C, A needs C's captures available at the call site.
-    let funcAddrsMap =
-        funs |> List.map (fun f -> (f.Name, collectFuncAddrsTerm f.Body Set.empty)) |> Map.ofList
-    let mutable fvMap = directFreeVars
-    let mutable changed = true
-    while changed do
-        changed <- false
-        for f in funs do
-            let callees = Map.find f.Name funcAddrsMap
-            let mutable extra = Set.empty
-            for callee in callees do
-                // Check sibling (same TLetRec) captures
-                match Map.tryFind callee fvMap with
-                | Some calleeFv when not (Set.isEmpty calleeFv) ->
-                    extra <- Set.union extra calleeFv
-                | _ ->
-                // Check outer lambda-lifted captures
+    let indices = System.Collections.Generic.Dictionary<Ident, int>(count)
+    for i = 0 to count - 1 do
+        indices.Add(functions.[i].Name, i)
+    let bound = Array.init count (fun i ->
+        let f = functions.[i]
+        let locals = match f.Rest with Some r -> Set.add r (Set.ofList f.Params) | None -> Set.ofList f.Params
+        if Set.isEmpty locals then funNames else Set.union funNames locals)
+    let captures = Array.init count (fun i -> freeVarsTerm functions.[i].Body bound.[i])
+    let callers = Array.init count (fun _ -> ResizeArray<int>())
+    for i = 0 to count - 1 do
+        for callee in collectFuncAddrsTerm functions.[i].Body Set.empty do
+            match indices.TryGetValue callee with
+            | true, calleeIndex -> callers.[calleeIndex].Add i
+            | _ ->
                 match Map.tryFind callee outerLambdaLifted with
-                | Some info -> extra <- info.Captures |> List.fold (fun s c -> Set.add c s) extra
+                | Some info ->
+                    let extra = info.Captures |> List.fold (fun acc c ->
+                        if Set.contains c bound.[i] then acc else Set.add c acc) Set.empty
+                    captures.[i] <- Set.union captures.[i] extra
                 | None -> ()
-            if not (Set.isEmpty extra) then
-                let bound = Set.union funNames (Set.union (Set.ofList f.Params) (match f.Rest with Some r -> Set.singleton r | None -> Set.empty))
-                let extra = Set.difference extra bound
-                let cur = Map.find f.Name fvMap
-                let newFv = Set.union cur extra
-                if Set.count newFv > Set.count cur then
-                    fvMap <- Map.add f.Name newFv fvMap
-                    changed <- true
-    fvMap
+    let queue = System.Collections.Generic.Queue<int>()
+    let queued = Array.create count true
+    for i = 0 to count - 1 do queue.Enqueue i
+    while queue.Count > 0 do
+        let callee = queue.Dequeue()
+        queued.[callee] <- false
+        if not (Set.isEmpty captures.[callee]) then
+            for caller in callers.[callee] do
+                let current = captures.[caller]
+                // Iterate the callee's captures, not the (often much larger) set
+                // of all sibling names plus caller parameters.
+                let extra = captures.[callee] |> Set.filter (fun v -> not (Set.contains v bound.[caller]))
+                let next = Set.union current extra
+                if next <> current then
+                    captures.[caller] <- next
+                    if not queued.[caller] then
+                        queued.[caller] <- true
+                        queue.Enqueue caller
+    functions |> Array.mapi (fun i f -> f.Name, captures.[i]) |> Map.ofArray
 
 // ============================================================================
-// Variable renaming for inline dispatch bodies
+// Variable renaming for extracted function bodies
 // ============================================================================
 
 /// Collect all SLet-defined variable names in a Core.Term
@@ -405,10 +431,9 @@ let private renamedVar (gen: FreshGen) (v: Ident) : Ident =
     let fresh = gen.FreshVar(Ident.name v)
     Ident.renamed v (Ident.name fresh) (Ident.ns fresh)
 
-/// Prefix all locally-defined variables in a function body to avoid name collisions
-/// when multiple inline dispatch bodies share the same CFG.
-/// `excludeVars` are variables that must NOT be renamed (e.g., capture variables that
-/// become params — renaming them would break the param/body reference link).
+/// Prefix locally-defined variables in an extracted function body so its
+/// binders cannot collide with captures or outer-scope names.
+/// `excludeVars` become parameters and must keep their names.
 let private prefixLocalVars (gen: FreshGen) (excludeVars: Set<Ident>) (body: C.Term) : C.Term =
     let locals = Set.difference (collectSLetVarsTerm body) excludeVars
     if Set.isEmpty locals then body
@@ -417,19 +442,8 @@ let private prefixLocalVars (gen: FreshGen) (excludeVars: Set<Ident>) (body: C.T
         renameTerm m body
 
 /// Find the maximum EEnvGet slot index used in a Core.Expr (-1 if none)
-let rec private maxEnvGetExpr (e: C.Expr) : int =
-    match e with
-    | C.EEnvGet slot -> slot
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EPlainClosureCall(f, args, _) | C.EInternalClosureCall(f, args, _) ->
-        args |> List.fold (fun a x -> max a (maxEnvGetExpr x)) (maxEnvGetExpr f)
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun a x -> max a (maxEnvGetExpr x)) -1
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxEnvGetExpr ptr
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> maxEnvGetExpr obj
-    | C.EJsPropGetDyn(obj, key) -> max (maxEnvGetExpr obj) (maxEnvGetExpr key)
-    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a x -> max a (maxEnvGetExpr x)) -1
-    | _ -> -1
+let private maxEnvGetExpr (e: C.Expr) : int =
+    foldExpr (fun maximum -> function C.EEnvGet slot -> max maximum slot | _ -> maximum) -1 e
 
 let private maxEnvGetStmt (s: C.Stmt) : int =
     match s with
@@ -568,20 +582,8 @@ let private dumpCoreTermEnvGetStmts (prefix: string) (t: C.Term) =
     loop t
 
 /// Collect all EMakeClosure target names in a Core.Expr
-let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
-    match e with
-    | C.EMakeClosure(name, caps) ->
-        caps |> List.fold (fun a x -> collectClosureTargetsExpr x a) (Set.add name acc)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-        args |> List.fold (fun a x -> collectClosureTargetsExpr x a) (collectClosureTargetsExpr f acc)
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun a x -> collectClosureTargetsExpr x a) acc
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectClosureTargetsExpr ptr acc
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectClosureTargetsExpr obj acc
-    | C.EJsPropGetDyn(obj, key) -> collectClosureTargetsExpr key (collectClosureTargetsExpr obj acc)
-    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
-    | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> acc
+let private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
+    foldExpr (fun names -> function C.EMakeClosure(name, _) -> Set.add name names | _ -> names) acc e
 
 /// Collect all EMakeClosure target names in a Core.Stmt
 let private collectClosureTargetsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
@@ -628,23 +630,12 @@ let rec private collectShallowClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) :
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
 
 /// Collect direct label calls that use an explicit function address.
-let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
-    match e with
-    | C.ECall(C.EFuncAddr name, args)
-    | C.ERuntimeCall(C.EFuncAddr name, args)
-    | C.EJsCall(C.EFuncAddr name, args) ->
-        args |> List.fold (fun a x -> collectDirectCallsExpr x a) (Set.add name acc)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-        args |> List.fold (fun a x -> collectDirectCallsExpr x a) (collectDirectCallsExpr f acc)
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun a x -> collectDirectCallsExpr x a) acc
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectDirectCallsExpr ptr acc
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectDirectCallsExpr obj acc
-    | C.EJsPropGetDyn(obj, key) -> collectDirectCallsExpr key (collectDirectCallsExpr obj acc)
-    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a x -> collectDirectCallsExpr x a) acc
-    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
-    | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> acc
+let private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
+    foldExpr (fun names -> function
+        | C.ECall(C.EFuncAddr name, _)
+        | C.ERuntimeCall(C.EFuncAddr name, _)
+        | C.EJsCall(C.EFuncAddr name, _) -> Set.add name names
+        | _ -> names) acc e
 
 let private collectDirectCallsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
     match s with
@@ -672,9 +663,8 @@ let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident
         vs |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
 
-/// Like collectDirectCallsTerm but does NOT recurse into nested LetRec function
-/// bodies. Those functions get compiled separately and can't reach inline
-/// dispatch blocks, so their calls shouldn't influence the inline classification.
+/// Unlike collectDirectCallsTerm, ignore nested LetRec function bodies. They
+/// compile separately, so their calls are not direct calls from this CFG.
 let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
     match t with
     | C.THalt e -> collectDirectCallsExpr e acc
@@ -712,46 +702,20 @@ type TryInfo = {
     HandlerBlock: BlockId
 }
 
-// ============================================================================
-// LetRec binding info
-// ============================================================================
-
-type LetRecBinding = {
-    EntryBlock: BlockId
-    DispatchBlock: BlockId
-    RetAddrVar: Ident
-    RetValVar: Ident
-    Params: Ident list
-    CallSites: ResizeArray<int64 * BlockId>
-}
-
-// ============================================================================
-// Conversion context
-// ============================================================================
-
-/// When inside a LetRec function body, Return should set the return value
-/// variable and jump to the dispatch block instead of emitting TReturn.
-type LetRecReturnInfo = {
-    RetValVar: Ident
-    DispatchBlock: BlockId
-    /// Try regions enclosing the inlined function body (not entered by it).
-    TryDepth: int
-}
 
 type ConvertCtx = {
     Gen: FreshGen
     Builder: BlockBuilder
     CtrlStack: CtrlFrame list
+    CtrlDepth: int
     TryStack: TryInfo list
+    TryDepth: int
     ExtraFunctions: ResizeArray<CoreFunDef>
-    LetRecBindings: Map<Ident, LetRecBinding>
     /// Lambda-lifted functions: name → capture params and original call-shape metadata.
     LambdaLifted: Map<Ident, LambdaLiftedInfo>
     /// Extra captures to append to EMakeClosure for closure-only functions
     /// that call lambda-lifted siblings. Maps function name → captures list.
     ClosureExtraCaptures: Map<Ident, Ident list>
-    /// When set, we're inside a LetRec function body — Return redirects here
-    LetRecReturn: LetRecReturnInfo option
     /// Renamed extracted functions: original name → unique name (prevents label collisions
     /// when multiple LetRec scopes define functions with the same name, e.g. inner "get")
     FuncRenames: Map<Ident, Ident>
@@ -786,21 +750,110 @@ let private callResultTemp (ctx: ConvertCtx) (e: C.Expr) : Ident option =
         Some (ctx.Builder.FreshVar "r" |> Ident.withKind kind)
     | _ -> None
 
+let private atomicExpr = function
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ -> true
+    | _ -> false
+
+let private atomExpr = function
+    | AInt n -> C.ELit n
+    | AFloat f -> C.EFloat f
+    | AString s -> C.EString s
+    | ABool b -> C.EBool b
+    | ANull -> C.ENull
+    | AUndefined -> C.EUndefined
+    | AVar v -> C.EVar v
+
+/// The direct-call address is syntax, not an evaluated argument: preserve it
+/// while evaluating the remaining children in source order.
+let private exprChildren = function
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) | C.EMakeClosure(_, args) -> args
+    | C.ECall(C.EFuncAddr _, args) | C.ERuntimeCall(C.EFuncAddr _, args)
+    | C.EJsCall(C.EFuncAddr _, args) -> args
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args)
+    | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _)
+    | C.EPlainClosureCall(f, args, _) -> f :: args
+    | C.ELoad(_, _, ptr) | C.EJsPropGet(ptr, _) | C.EICGet(ptr, _, _)
+    | C.EAllocBox ptr | C.ELoadBox ptr -> [ptr]
+    | C.EJsPropGetDyn(obj, key) -> [obj; key]
+    | _ -> []
+
+let private withAtomicChildren (e: C.Expr) (atoms: Atom list) : C.Expr =
+    let xs = List.map atomExpr atoms
+    match e with
+    | C.EPrim(op, _) -> C.EPrim(op, xs)
+    | C.EJsPrim(op, _) -> C.EJsPrim(op, xs)
+    | C.EJsNewArray _ -> C.EJsNewArray xs
+    | C.ESemanticBuiltin(b, _) -> C.ESemanticBuiltin(b, xs)
+    | C.EIntrinsic(intr, _) -> C.EIntrinsic(intr, xs)
+    | C.EMakeClosure(f, _) -> C.EMakeClosure(f, xs)
+    | C.ECall(C.EFuncAddr f, _) -> C.ECall(C.EFuncAddr f, xs)
+    | C.ERuntimeCall(C.EFuncAddr f, _) -> C.ERuntimeCall(C.EFuncAddr f, xs)
+    | C.EJsCall(C.EFuncAddr f, _) -> C.EJsCall(C.EFuncAddr f, xs)
+    | C.ECall _ -> C.ECall(List.head xs, List.tail xs)
+    | C.ERuntimeCall _ -> C.ERuntimeCall(List.head xs, List.tail xs)
+    | C.EJsCall _ -> C.EJsCall(List.head xs, List.tail xs)
+    | C.EJsClosureCall _ -> C.EJsClosureCall(List.head xs, List.tail xs)
+    | C.EInternalClosureCall(_, _, kind) -> C.EInternalClosureCall(List.head xs, List.tail xs, kind)
+    | C.EPlainClosureCall(_, _, kind) -> C.EPlainClosureCall(List.head xs, List.tail xs, kind)
+    | C.ELoad(w, k, _) -> C.ELoad(w, k, List.head xs)
+    | C.EJsPropGet(_, prop) -> C.EJsPropGet(List.head xs, prop)
+    | C.EICGet(_, h, ic) -> C.EICGet(List.head xs, h, ic)
+    | C.EAllocBox _ -> C.EAllocBox(List.head xs)
+    | C.ELoadBox _ -> C.ELoadBox(List.head xs)
+    | C.EJsPropGetDyn _ -> C.EJsPropGetDyn(List.head xs, List.head (List.tail xs))
+    | _ -> invalidOp "Expected a complex Core expression with children"
+
+type private ExprStep =
+    | EvaluateExpr of C.Expr
+    | FinishExpr of Ident * C.Expr * int
+
 let rec exprToAtom (ctx: ConvertCtx) (e: C.Expr) : Atom =
     let bb = ctx.Builder
-    match e with
-    | C.ELit n -> AInt n
-    | C.EFloat f -> AFloat f
-    | C.EString s -> AString s
-    | C.EBool b -> ABool b
-    | C.ENull -> ANull
-    | C.EUndefined -> AUndefined
-    | C.EVar v -> AVar v
-    | _ ->
-        // Complex expression: evaluate to a temp.
-        let r = defaultArg (callResultTemp ctx e) (bb.FreshVar("r"))
-        emitExprAsStmt ctx r e
-        AVar r
+    let simple = function
+        | C.ELit n -> AInt n
+        | C.EFloat f -> AFloat f
+        | C.EString s -> AString s
+        | C.EBool b -> ABool b
+        | C.ENull -> ANull
+        | C.EUndefined -> AUndefined
+        | C.EVar v -> AVar v
+        | _ -> invalidOp "Expected an atomic Core expression"
+    if atomicExpr e then simple e
+    else
+        let children = exprChildren e
+        if List.forall atomicExpr children then
+            let r = defaultArg (callResultTemp ctx e) (bb.FreshVar "r")
+            emitExprAsStmt ctx r e
+            AVar r
+        else
+            // Only nested expressions need this work stack. Flat calls/argument
+            // lists keep the direct path without rebuilding their operands.
+            let work = System.Collections.Generic.Stack<ExprStep>()
+            let values = System.Collections.Generic.Stack<Atom>()
+            work.Push(EvaluateExpr e)
+            while work.Count > 0 do
+                match work.Pop() with
+                | EvaluateExpr child when atomicExpr child -> values.Push(simple child)
+                | EvaluateExpr child ->
+                    match child with
+                    | C.EBuiltin(name, _) ->
+                        failwithf "CoreToCFG requires explicit ESemanticBuiltin nodes before lowering; found legacy builtin '%s'" name
+                    | _ ->
+                        let r = defaultArg (callResultTemp ctx child) (bb.FreshVar "r")
+                        let children = exprChildren child
+                        if List.forall atomicExpr children then
+                            emitExprAsStmt ctx r child
+                            values.Push(AVar r)
+                        else
+                            work.Push(FinishExpr(r, child, children.Length))
+                            for operand in List.rev children do work.Push(EvaluateExpr operand)
+                | FinishExpr(r, child, count) ->
+                    let mutable atoms = []
+                    for _ in 1 .. count do atoms <- values.Pop() :: atoms
+                    emitExprAsStmt ctx r (withAtomicChildren child atoms)
+                    values.Push(AVar r)
+            values.Pop()
 
 /// Emit a Core.Expr as a CfgIR statement that binds the result to `r`.
 and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
@@ -834,86 +887,62 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
         bb.Emit(SLet([r], EICGet(o, h, ic)))
     | C.ECall(C.EFuncAddr func, args)
     | C.ERuntimeCall(C.EFuncAddr func, args) ->
-        match Map.tryFind func ctx.LetRecBindings with
+        let resolvedFunc = resolveFunc ctx func
+        let argAtoms = args |> List.map (exprToAtom ctx)
+        // Lambda-lifted functions have captures appended after original params.
+        // For JS-shaped functions the first original param is this; F#-shaped
+        // functions have only user params. Padding keeps captures in their
+        // trailing positions when a call supplies fewer args than the callee has.
+        match Map.tryFind func ctx.LambdaLifted with
         | Some info ->
-            let argAtoms = args |> List.map (exprToAtom ctx)
-            for param, arg in List.zip info.Params argAtoms do
-                bb.Emit(SSet(param, arg))
-            let callSiteId = int64 info.CallSites.Count
-            bb.Emit(SSet(info.RetAddrVar, AInt callSiteId))
-            let contBlock = bb.NewBlock()
-            info.CallSites.Add(callSiteId, contBlock)
-            bb.FinishAndStartBlock(TGoto info.EntryBlock, contBlock)
-            bb.Emit(SLet([r], EAtom(AVar info.RetValVar)))
+            let captureAtoms = info.Captures |> List.map (fun c -> AVar c)
+            let padTo expected filler (supplied: Atom list) =
+                if supplied.Length >= expected then
+                    supplied
+                else
+                    supplied @ List.replicate (expected - supplied.Length) filler
+            let paddedArgs =
+                if info.HasThisParam then
+                    let thisAtom, userArgs =
+                        match argAtoms with
+                        | thisAtom :: userArgs -> thisAtom, userArgs
+                        | [] -> AUndefined, []
+                    let userParamCount = max 0 (info.OriginalParamCount - 1)
+                    thisAtom :: (padTo userParamCount AUndefined userArgs @ captureAtoms)
+                else
+                    padTo info.OriginalParamCount (AInt 0L) argAtoms @ captureAtoms
+            bb.Emit(SCall(r, resolvedFunc, paddedArgs))
         | None ->
-            let resolvedFunc = resolveFunc ctx func
-            let argAtoms = args |> List.map (exprToAtom ctx)
-            // Lambda-lifted functions have captures appended after original params.
-            // For JS-shaped functions the first original param is this; F#-shaped
-            // functions have only user params. Padding keeps captures in their
-            // trailing positions when a call supplies fewer args than the callee has.
-            match Map.tryFind func ctx.LambdaLifted with
-            | Some info ->
-                let captureAtoms = info.Captures |> List.map (fun c -> AVar c)
-                let padTo expected filler (supplied: Atom list) =
-                    if supplied.Length >= expected then
-                        supplied
-                    else
-                        supplied @ List.replicate (expected - supplied.Length) filler
-                let paddedArgs =
-                    if info.HasThisParam then
-                        let thisAtom, userArgs =
-                            match argAtoms with
-                            | thisAtom :: userArgs -> thisAtom, userArgs
-                            | [] -> AUndefined, []
-                        let userParamCount = max 0 (info.OriginalParamCount - 1)
-                        thisAtom :: (padTo userParamCount AUndefined userArgs @ captureAtoms)
-                    else
-                        padTo info.OriginalParamCount (AInt 0L) argAtoms @ captureAtoms
-                bb.Emit(SCall(r, resolvedFunc, paddedArgs))
-            | None ->
-                bb.Emit(SCall(r, resolvedFunc, argAtoms))
+            bb.Emit(SCall(r, resolvedFunc, argAtoms))
     | C.ECall(addr, args)
     | C.ERuntimeCall(addr, args) ->
         let a = exprToAtom ctx addr
         let argAtoms = args |> List.map (exprToAtom ctx)
         bb.Emit(SCallIndirect(r, a, argAtoms))
     | C.EJsCall(C.EFuncAddr func, args) ->
-        match Map.tryFind func ctx.LetRecBindings with
+        let resolvedFunc = resolveFunc ctx func
+        let argAtoms = args |> List.map (exprToAtom ctx)
+        match Map.tryFind func ctx.LambdaLifted with
         | Some info ->
-            let argAtoms = args |> List.map (exprToAtom ctx)
-            for param, arg in List.zip info.Params argAtoms do
-                bb.Emit(SSet(param, arg))
-            let callSiteId = int64 info.CallSites.Count
-            bb.Emit(SSet(info.RetAddrVar, AInt callSiteId))
-            let contBlock = bb.NewBlock()
-            info.CallSites.Add(callSiteId, contBlock)
-            bb.FinishAndStartBlock(TGoto info.EntryBlock, contBlock)
-            bb.Emit(SLet([r], EAtom(AVar info.RetValVar)))
+            let captureAtoms = info.Captures |> List.map (fun c -> AVar c)
+            let padTo expected filler (supplied: Atom list) =
+                if supplied.Length >= expected then
+                    supplied
+                else
+                    supplied @ List.replicate (expected - supplied.Length) filler
+            let paddedArgs =
+                if info.HasThisParam then
+                    let thisAtom, userArgs =
+                        match argAtoms with
+                        | thisAtom :: userArgs -> thisAtom, userArgs
+                        | [] -> AUndefined, []
+                    let userParamCount = max 0 (info.OriginalParamCount - 1)
+                    thisAtom :: (padTo userParamCount AUndefined userArgs @ captureAtoms)
+                else
+                    AUndefined :: (padTo info.OriginalParamCount AUndefined argAtoms @ captureAtoms)
+            bb.Emit(SJsCall(r, resolvedFunc, paddedArgs))
         | None ->
-            let resolvedFunc = resolveFunc ctx func
-            let argAtoms = args |> List.map (exprToAtom ctx)
-            match Map.tryFind func ctx.LambdaLifted with
-            | Some info ->
-                let captureAtoms = info.Captures |> List.map (fun c -> AVar c)
-                let padTo expected filler (supplied: Atom list) =
-                    if supplied.Length >= expected then
-                        supplied
-                    else
-                        supplied @ List.replicate (expected - supplied.Length) filler
-                let paddedArgs =
-                    if info.HasThisParam then
-                        let thisAtom, userArgs =
-                            match argAtoms with
-                            | thisAtom :: userArgs -> thisAtom, userArgs
-                            | [] -> AUndefined, []
-                        let userParamCount = max 0 (info.OriginalParamCount - 1)
-                        thisAtom :: (padTo userParamCount AUndefined userArgs @ captureAtoms)
-                    else
-                        AUndefined :: (padTo info.OriginalParamCount AUndefined argAtoms @ captureAtoms)
-                bb.Emit(SJsCall(r, resolvedFunc, paddedArgs))
-            | None ->
-                bb.Emit(SJsCall(r, resolvedFunc, argAtoms))
+            bb.Emit(SJsCall(r, resolvedFunc, argAtoms))
     | C.EJsCall(addr, args) ->
         let a = exprToAtom ctx addr
         let argAtoms = args |> List.map (exprToAtom ctx)
@@ -1013,99 +1042,112 @@ let emitStmt (ctx: ConvertCtx) (s: C.Stmt) : unit =
 /// target. (A lexical throw pops its own region's frame at the throw site; a normal
 /// fall-through pops it at the end of the try body.)
 let private popCatchFramesDownTo (ctx: ConvertCtx) (targetTryDepth: int) =
-    for _ in 1 .. ctx.TryStack.Length - targetTryDepth do
+    for _ in 1 .. ctx.TryDepth - targetTryDepth do
         ctx.Builder.Emit(SPopCatch)
 
 type private ConvertStep =
-    | VisitTerm of C.Term
+    | VisitTerm of ConvertCtx * C.Term
     | FinishArm of Ident * BlockId * BlockId
+    | FinishBlock of Ident * BlockId
+    | FinishLoop of Ident * BlockId * BlockId
+    | FinishTryBody of ConvertCtx * Ident * Ident * Ident * BlockId * BlockId * C.Term
+    | FinishTryHandler of Ident * Ident * BlockId
 
 let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
-    match t with
-    | C.TSeq _ | C.TSeqTerm _ | C.TIfRawBool _ | C.TIfTaggedBool _ ->
-        let bb = ctx.Builder
-        let work = System.Collections.Generic.Stack<ConvertStep>()
-        let mutable result = AUndefined
-        work.Push(VisitTerm t)
-        while work.Count > 0 do
-            match work.Pop() with
-            | VisitTerm(C.TSeq(stmts, tail)) ->
-                for stmt in stmts do emitStmt ctx stmt
-                work.Push(VisitTerm tail)
-            | VisitTerm(C.TSeqTerm(first, next)) ->
-                work.Push(VisitTerm next)
-                work.Push(VisitTerm first)
-            | VisitTerm((C.TIfTaggedBool(cond, yes, no) | C.TIfRawBool(cond, yes, no)) as branch) ->
-                let value = exprToAtom ctx cond
-                let join = bb.NewBlock()
-                let yesId = bb.NewBlock()
-                let noId = bb.NewBlock()
-                let dest = bb.FreshVar("if_r")
-                let test = match branch with C.TIfRawBool _ -> TIfRawBool | _ -> TIfTaggedBool
-                bb.FinishAndStartBlock(test(value, yesId, noId), yesId)
-                work.Push(FinishArm(dest, join, join))
-                work.Push(VisitTerm no)
-                work.Push(FinishArm(dest, join, noId))
-                work.Push(VisitTerm yes)
-            | FinishArm(dest, join, next) ->
-                bb.Emit(SSet(dest, result))
-                bb.FinishAndStartBlock(TGoto join, next)
-                result <- AVar dest
-            | VisitTerm term -> result <- convertOtherTerm ctx term
-        result
-    | _ -> convertOtherTerm ctx t
+    let bb = ctx.Builder
+    let work = System.Collections.Generic.Stack<ConvertStep>()
+    let mutable result = AUndefined
+    work.Push(VisitTerm(ctx, t))
+    let visitBranch branchCtx test cond yes no =
+        let value = exprToAtom branchCtx cond
+        let join = bb.NewBlock()
+        let yesId = bb.NewBlock()
+        let noId = bb.NewBlock()
+        let dest = bb.FreshVar("if_r")
+        bb.FinishAndStartBlock(test(value, yesId, noId), yesId)
+        work.Push(FinishArm(dest, join, join))
+        work.Push(VisitTerm(branchCtx, no))
+        work.Push(FinishArm(dest, join, noId))
+        work.Push(VisitTerm(branchCtx, yes))
+    while work.Count > 0 do
+        match work.Pop() with
+        | VisitTerm(ctx, C.TSeq(stmts, tail)) ->
+            for stmt in stmts do emitStmt ctx stmt
+            work.Push(VisitTerm(ctx, tail))
+        | VisitTerm(ctx, C.TSeqTerm(first, next)) ->
+            work.Push(VisitTerm(ctx, next))
+            work.Push(VisitTerm(ctx, first))
+        | VisitTerm(branchCtx, C.TIfTaggedBool(cond, yes, no)) ->
+            visitBranch branchCtx TIfTaggedBool cond yes no
+        | VisitTerm(branchCtx, C.TIfRawBool(cond, yes, no)) ->
+            visitBranch branchCtx TIfRawBool cond yes no
+        | VisitTerm(ctx, C.TBlock body) ->
+            let target = bb.NewBlock()
+            let dest = bb.FreshVar("block_r")
+            bb.Emit(SLet([dest], EAtom AUndefined))
+            let frame = BlockFrame(target, dest, ctx.TryDepth)
+            work.Push(FinishBlock(dest, target))
+            work.Push(VisitTerm({ ctx with CtrlStack = frame :: ctx.CtrlStack; CtrlDepth = ctx.CtrlDepth + 1 }, body))
+        | VisitTerm(ctx, C.TLoop body) ->
+            let head = bb.NewBlock()
+            let target = bb.NewBlock()
+            let dest = bb.FreshVar("loop_r")
+            bb.Emit(SLet([dest], EAtom AUndefined))
+            bb.FinishAndStartBlock(TGoto head, head)
+            let frame = LoopFrame(head, target, dest, ctx.TryDepth)
+            work.Push(FinishLoop(dest, head, target))
+            work.Push(VisitTerm({ ctx with CtrlStack = frame :: ctx.CtrlStack; CtrlDepth = ctx.CtrlDepth + 1 }, body))
+        | VisitTerm(ctx, C.TTry(body, exnVar, handler)) ->
+            let join = bb.NewBlock()
+            let dest = bb.FreshVar("try_r")
+            let box = bb.FreshVar("try_r_box")
+            let handlerId = bb.NewBlock()
+            bb.Emit(SLet([box], EAllocBox AUndefined))
+            bb.Emit(SPushCatch handlerId)
+            let bodyCtx = { ctx with TryStack = { HandlerBlock = handlerId } :: ctx.TryStack; TryDepth = ctx.TryDepth + 1 }
+            work.Push(FinishTryBody(ctx, exnVar, dest, box, join, handlerId, handler))
+            work.Push(VisitTerm(bodyCtx, body))
+        | FinishArm(dest, join, next) ->
+            bb.Emit(SSet(dest, result))
+            bb.FinishAndStartBlock(TGoto join, next)
+            result <- AVar dest
+        | FinishBlock(dest, target) ->
+            bb.Emit(SSet(dest, result))
+            bb.FinishAndStartBlock(TGoto target, target)
+            result <- AVar dest
+        | FinishLoop(dest, head, target) ->
+            bb.Emit(SSet(dest, result))
+            bb.FinishAndStartBlock(TGoto head, target)
+            result <- AVar dest
+        | FinishTryBody(ctx, exnVar, dest, box, join, handlerId, handler) ->
+            bb.Emit(SStoreBox(AVar box, result))
+            bb.Emit(SPopCatch)
+            bb.FinishAndStartBlock(TGoto join, handlerId)
+            bb.Emit(SSemanticBuiltin(exnVar, HighLang.semanticBuiltinRef RuntimeSemantics "load_exn_value", []))
+            work.Push(FinishTryHandler(dest, box, join))
+            work.Push(VisitTerm(ctx, handler))
+        | FinishTryHandler(dest, box, join) ->
+            bb.Emit(SStoreBox(AVar box, result))
+            bb.FinishAndStartBlock(TGoto join, join)
+            bb.Emit(SLet([dest], ELoadBox(AVar box)))
+            result <- AVar dest
+        | VisitTerm(ctx, term) -> result <- convertOtherTerm ctx term
+    result
 
 and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     let bb = ctx.Builder
     match t with
-    | C.TSeq _ | C.TSeqTerm _ | C.TIfTaggedBool _ | C.TIfRawBool _ ->
-        invalidOp "Sequential and conditional terms are handled by the work stack"
+    | C.TSeq _ | C.TSeqTerm _ | C.TIfTaggedBool _ | C.TIfRawBool _
+    | C.TBlock _ | C.TLoop _ | C.TTry _ ->
+        invalidOp "Structured control terms are handled by the work stack"
 
-    | C.THalt(C.ECall(C.EFuncAddr func, args))
-    | C.THalt(C.ERuntimeCall(C.EFuncAddr func, args)) when ctx.LetRecReturn.IsSome && Map.containsKey func ctx.LetRecBindings ->
-        // Tail call to LetRec binding from inside a LetRec body:
-        // Set params and jump directly to entry (no return-address dispatch)
-        let info = Map.find func ctx.LetRecBindings
-        let argAtoms = args |> List.map (exprToAtom ctx)
-        for param, arg in List.zip info.Params argAtoms do
-            bb.Emit(SSet(param, arg))
-        bb.FinishAndStartBlock(TGoto info.EntryBlock, bb.NewBlock())
-        AUndefined
 
     | C.THalt e ->
         exprToAtom ctx e
 
-    | C.TBlock(body) ->
-        let breakTarget = bb.NewBlock()
-        let resultVar = bb.FreshVar("block_r")
-        let frame = BlockFrame(breakTarget, resultVar, ctx.TryStack.Length)
-        let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
-        // Initialize result var before body (for SSA: ensures definition dominates use
-        // even when body always exits via Break without carrying a value)
-        bb.Emit(SLet([resultVar], EAtom AUndefined))
-        let bodyVal = convertTerm ctx' body
-        bb.Emit(SSet(resultVar, bodyVal))
-        bb.FinishAndStartBlock(TGoto breakTarget, breakTarget)
-        AVar resultVar
-
-    | C.TLoop(body) ->
-        let loopHead = bb.NewBlock()
-        let breakTarget = bb.NewBlock()
-        let resultVar = bb.FreshVar("loop_r")
-        let frame = LoopFrame(loopHead, breakTarget, resultVar, ctx.TryStack.Length)
-        // Initialize result var before loop (for SSA: ensures definition dominates use)
-        bb.Emit(SLet([resultVar], EAtom AUndefined))
-        // Jump to loop header
-        bb.FinishAndStartBlock(TGoto loopHead, loopHead)
-        let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
-        let bodyVal = convertTerm ctx' body
-        // Fall-through at end of body: go back to loop head (implicit continue)
-        bb.Emit(SSet(resultVar, bodyVal))
-        bb.FinishAndStartBlock(TGoto loopHead, breakTarget)
-        AVar resultVar
 
     | C.TBreak(depth, values) ->
-        if depth >= ctx.CtrlStack.Length then
+        if depth >= ctx.CtrlDepth then
             // Defensive fallback: keep compilation moving even if an upstream pass
             // emitted an out-of-scope break.
             AUndefined
@@ -1123,7 +1165,7 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             AUndefined
 
     | C.TContinue(depth, _) ->
-        if depth >= ctx.CtrlStack.Length then
+        if depth >= ctx.CtrlDepth then
             // Defensive fallback: keep compilation moving even if an upstream pass
             // emitted an out-of-scope continue.
             AUndefined
@@ -1135,7 +1177,7 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                            | BlockFrame _ ->
                                // Continue targeting a Block — search for nearest Loop instead (safety fallback)
                                let rec findLoop d =
-                                   if d >= ctx.CtrlStack.Length then bb.NewBlock(), ctx.TryStack.Length
+                                   if d >= ctx.CtrlDepth then bb.NewBlock(), ctx.TryDepth
                                    else match ctx.CtrlStack.[d] with
                                         | LoopFrame(lh, _, _, td) -> lh, td
                                         | BlockFrame _ -> findLoop (d + 1)
@@ -1147,55 +1189,21 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     | C.TReturn(values) ->
         let v = if values.IsEmpty then AUndefined
                 else exprToAtom ctx (List.head values)
-        match ctx.LetRecReturn with
-        | Some info ->
-            // Inside LetRec function body: set return value and jump to dispatch
-            bb.Emit(SSet(info.RetValVar, v))
-            popCatchFramesDownTo ctx info.TryDepth
-            bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
-            AUndefined
-        | None ->
-            popCatchFramesDownTo ctx 0
-            bb.FinishAndStartBlock(TReturn v, bb.NewBlock())
-            AUndefined
+        popCatchFramesDownTo ctx 0
+        bb.FinishAndStartBlock(TReturn v, bb.NewBlock())
+        AUndefined
 
     | C.TLetRec(funs, body) ->
         // Compute free variables for each binding.
         let freeVarsMap = funDefFreeVars funs ctx.LambdaLifted
-        // Split: extractable (no free vars) → separate CoreFunDef
-        //        capturable (has free vars) → inline dispatch
-        let initialExtractable, initialCapturable =
+        // Split extractable functions from functions that need captures.
+        // Call-edge propagation in funDefFreeVars already makes every caller
+        // of a capturable sibling capturable, even through transitive calls.
+        let extractable, capturable =
             funs |> List.partition (fun f ->
                 Set.isEmpty (Map.find f.Name freeVarsMap))
-        // Promote extractable → capturable if they call capturable siblings by label.
-        // EFuncAddr references aren't counted as free vars, but extracted functions
-        // can't do inline dispatch to capturable siblings (they lack LetRecBindings).
-        // Must iterate to fixpoint: if A calls B and B calls C (capturable), then
-        // promoting B to capturable means A must also be promoted.
-        let extractable, capturable =
-            if initialCapturable.IsEmpty then
-                initialExtractable, initialCapturable
-            else
-                // Pre-compute func addr references for each function body
-                let funcAddrsMap =
-                    funs |> List.map (fun f -> (f.Name, collectFuncAddrsTerm f.Body Set.empty)) |> Map.ofList
-                let mutable capNames = initialCapturable |> List.map (fun f -> f.Name) |> Set.ofList
-                let mutable changed = true
-                while changed do
-                    changed <- false
-                    for f in funs do
-                        if not (Set.contains f.Name capNames) then
-                            let addrs = Map.find f.Name funcAddrsMap
-                            if not (Set.isEmpty (Set.intersect addrs capNames)) then
-                                capNames <- Set.add f.Name capNames
-                                changed <- true
-                let ext = initialExtractable |> List.filter (fun f -> not (Set.contains f.Name capNames))
-                let cap = funs |> List.filter (fun f -> Set.contains f.Name capNames)
-                ext, cap
-        // Determine which capturable functions can be inlined as dispatch blocks.
-        // Use shallow collection for the body: don't recurse into nested LetRec
-        // function bodies, because those get compiled separately and can't reach
-        // inline dispatch blocks via CallLabel.
+        // Distinguish calls from this CFG from calls inside separately compiled
+        // functions; the latter need captures passed at their own call sites.
         let directCallNamesShallow =
             collectShallowDirectCallsTerm body Set.empty
         // Deep collection to find ALL direct calls (including from nested LetRec bodies).
@@ -1228,63 +1236,19 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 let refs t =
                     Set.intersect names (Set.union (collectFuncAddrsTerm t Set.empty) (freeVarsTerm t Set.empty))
                 let dependencies = funs |> List.map (fun f -> f.Name, refs f.Body) |> Map.ofList
-                let mutable reachable = refs body
-                let mutable changed = true
-                while changed do
-                    let next = reachable |> Set.fold (fun acc name -> Set.union acc (Map.find name dependencies)) reachable
-                    changed <- next <> reachable
-                    reachable <- next
-                closureOnly |> List.partition (fun f -> not (Set.contains f.Name reachable))
+                let reachable = System.Collections.Generic.HashSet<Ident>(refs body)
+                let queue = System.Collections.Generic.Queue<Ident>(reachable)
+                while queue.Count > 0 do
+                    let name = queue.Dequeue()
+                    for dependency in Map.find name dependencies do
+                        if reachable.Add dependency then queue.Enqueue dependency
+                closureOnly |> List.partition (fun f -> not (reachable.Contains f.Name))
         let capturableExtractable = closureEntries @ closureOnly
 
-        // Detect cycles among capturableInline functions.
-        // Inline dispatch uses a single retAddr per function, so re-entrant calls
-        // (mutual recursion) would corrupt the return address. Lambda-lift cyclic
-        // functions instead: pass captures as extra params, emit as standalone functions.
-        let cyclicLifted, capturableInline =
-            if capturableInlineCandidates.Length <= 1 then
-                [], capturableInlineCandidates
-            else
-                let inlineNames = capturableInlineCandidates |> List.map (fun f -> f.Name) |> Set.ofList
-                let callGraph =
-                    capturableInlineCandidates |> List.map (fun f ->
-                        let callees = collectFuncAddrsTerm f.Body Set.empty |> Set.intersect inlineNames
-                        (f.Name, callees)) |> Map.ofList
-                let rec reachable (visited: Set<Ident>) (node: Ident) : Set<Ident> =
-                    if Set.contains node visited then visited
-                    else
-                        let visited = Set.add node visited
-                        match Map.tryFind node callGraph with
-                        | Some callees -> Set.fold reachable visited callees
-                        | None -> visited
-                let cyclic =
-                    inlineNames |> Set.filter (fun name ->
-                        match Map.tryFind name callGraph with
-                        | Some callees -> callees |> Set.exists (fun c -> Set.contains name (reachable Set.empty c))
-                        | None -> false)
-                if Set.isEmpty cyclic then
-                    [], capturableInlineCandidates
-                else
-                    let lifted = capturableInlineCandidates |> List.filter (fun f -> Set.contains f.Name cyclic)
-                    let kept = capturableInlineCandidates |> List.filter (fun f -> not (Set.contains f.Name cyclic))
-                    lifted, kept
-
-        // Functions with rest params can't use inline dispatch because
-        // the body reads args from the call frame (js_arg_count/js_args_base),
-        // but inline dispatch passes args via SSet — no call frame exists.
-        let restLifted, capturableInline =
-            capturableInline |> List.partition (fun f -> f.Rest.IsSome)
-
-        // Lambda-lift ALL capturable functions instead of inline dispatch.
-        // Inline dispatch has variable renaming bugs that cause "used but not defined"
-        // warnings and runtime crashes with complex code (e.g., Vue 3).
-        let allInlineLifted = capturableInline
-        let capturableInline : C.FunDef list = []
-
-        // Merge lambda-lifted functions that are called directly from compiled code.
-        // capturableExtractable functions are compiled separately below because they are
-        // reached via closures and still need env-based capture access.
-        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ unusedLifted @ restLifted @ allInlineLifted
+        // Inline dispatch is disabled: every directly called capturable function
+        // is emitted as a standalone lambda-lifted function. Do not build a call
+        // graph or search for cycles in candidates that will never be inlined.
+        let lambdaLifted = extraLambdaLifted @ unusedLifted @ capturableInlineCandidates
         // Lambda-lifted functions: extract as standalone with captures as extra params
         let lambdaLiftedRenames =
             lambdaLifted |> List.fold (fun acc (f: C.FunDef) ->
@@ -1322,8 +1286,12 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 let captures = Set.toList needed
                 sharedClosureEntries |> List.map (fun f -> f.Name, captures) |> Map.ofList
 
-        let appendDistinct existing extras =
-            extras |> List.fold (fun acc v -> if List.contains v acc then acc else acc @ [v]) existing
+        let appendDistinct (existing: Ident list) (extras: Ident list) : Ident list =
+            let seen = System.Collections.Generic.HashSet<Ident>(existing)
+            let result = ResizeArray<Ident>(existing)
+            for v in extras do
+                if seen.Add v then result.Add v
+            Seq.toList result
 
         let augmentLambdaLiftedCaptures capExtExtraCaps (map: Map<Ident, LambdaLiftedInfo>) =
             lambdaLifted
@@ -1372,12 +1340,12 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 Gen = ctx.Gen
                 Builder = innerBb
                 CtrlStack = []
+                CtrlDepth = 0
                 TryStack = []
+                TryDepth = 0
                 ExtraFunctions = ctx.ExtraFunctions
-                LetRecBindings = Map.empty
                 LambdaLifted = mergedLambdaLifted
                 ClosureExtraCaptures = mergedClosureExtraCaps
-                LetRecReturn = None
                 FuncRenames = allRenames
                 UsedFuncNames = ctx.UsedFuncNames
             }
@@ -1418,12 +1386,12 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 Gen = ctx.Gen
                 Builder = innerBb
                 CtrlStack = []
+                CtrlDepth = 0
                 TryStack = []
+                TryDepth = 0
                 ExtraFunctions = ctx.ExtraFunctions
-                LetRecBindings = Map.empty
                 LambdaLifted = mergedLambdaLifted
                 ClosureExtraCaptures = mergedClosureExtraCaps
-                LetRecReturn = None
                 FuncRenames = Map.foldBack Map.add lambdaLiftedRenames extractCtxRenames
                 UsedFuncNames = ctx.UsedFuncNames
             }
@@ -1474,12 +1442,12 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 Gen = ctx.Gen
                 Builder = innerBb
                 CtrlStack = []
+                CtrlDepth = 0
                 TryStack = []
+                TryDepth = 0
                 ExtraFunctions = ctx.ExtraFunctions
-                LetRecBindings = Map.empty
                 LambdaLifted = mergedLambdaLifted
                 ClosureExtraCaptures = mergedClosureExtraCaps
-                LetRecReturn = None
                 FuncRenames = allRenames
                 UsedFuncNames = ctx.UsedFuncNames
             }
@@ -1497,128 +1465,12 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 CaptureCount = 0
             })
 
-        // Handle remaining capturable functions with inline dispatch
-        let ctx = { ctx with
-                        LambdaLifted = if lambdaLiftedMap.IsEmpty then ctx.LambdaLifted
-                                       else Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
-                        ClosureExtraCaptures = mergedClosureExtraCaps
-                        FuncRenames = allRenames }
-        if capturableInline.IsEmpty then
-            convertTerm ctx body
-        else
-            // Generate fresh names for inline dispatch parameters to avoid
-            // collisions with hoisted variables in the enclosing function.
-            // E.g. function push(val) { ... } where the enclosing function
-            // also has var val — both produce SSet("val", ...) in the CFG.
-            let paramRenameMap = System.Collections.Generic.Dictionary<Ident, Map<Ident, Ident>>()
-            let bindingInfos =
-                capturableInline |> List.map (fun f ->
-                    let fName = Ident.name f.Name
-                    let freshParams =
-                        f.Params |> List.map (fun p ->
-                            let fresh = bb.FreshVar(fName + "_p_" + Ident.name p)
-                            Ident.renamed p (Ident.name fresh) (Ident.ns fresh))
-                    let renameMap = List.zip f.Params freshParams |> Map.ofList
-                    paramRenameMap.[f.Name] <- renameMap
-                    let info = {
-                        EntryBlock = bb.NewBlock()
-                        DispatchBlock = bb.NewBlock()
-                        // The call site's number, and what the function returns (its name states it).
-                        RetAddrVar = bb.FreshVar(fName + "_ra") |> Ident.withKind ValueKind.Int
-                        RetValVar =
-                            let rv = bb.FreshVar(fName + "_rv")
-                            Ident.renamed f.Name (Ident.name rv) (Ident.ns rv)
-                        Params = freshParams
-                        CallSites = ResizeArray()
-                    }
-                    (f.Name, info))
-            let bindingMap = bindingInfos |> Map.ofList
-            let mergedLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
-            let innerCtx = { ctx with LetRecBindings = Map.foldBack Map.add bindingMap ctx.LetRecBindings; LambdaLifted = mergedLifted }
+        let bodyCtx = { ctx with
+                          LambdaLifted = mergedLambdaLifted
+                          ClosureExtraCaptures = mergedClosureExtraCaps
+                          FuncRenames = allRenames }
+        convertTerm bodyCtx body
 
-            // Jump past binding bodies
-            let mainBlock = bb.NewBlock()
-            bb.FinishAndStartBlock(TGoto mainBlock, bb.NewBlock())
-
-            // Emit each binding body — TReturn inside redirects to dispatch block
-            // Rename local variables AND parameters in each body to avoid collisions
-            // between inline dispatch functions sharing the same CFG, and between
-            // inline function parameters and enclosing function variables.
-            for f in capturableInline do
-                let info = Map.find f.Name bindingMap
-                let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock; TryDepth = innerCtx.TryStack.Length } }
-                bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)
-                // Rename both parameters and SLet-defined locals in the body
-                let paramRename = paramRenameMap.[f.Name]
-                let localVars = collectSLetVarsTerm f.Body
-                let localRename = localVars |> Set.fold (fun acc v ->
-                    if Map.containsKey v paramRename then acc  // param already renamed
-                    else Map.add v (renamedVar ctx.Gen v) acc) paramRename
-                let renamedBody = if Map.isEmpty localRename then f.Body else renameTerm localRename f.Body
-                let result = convertTerm bodyCtx renamedBody
-                bb.Emit(SSet(info.RetValVar, result))
-                bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
-
-            // Emit main body
-            bb.FinishAndStartBlock(TGoto mainBlock, mainBlock)
-            let mainResult = convertTerm innerCtx body
-
-            // Build dispatch blocks
-            let afterBlock = bb.NewBlock()
-            bb.FinishAndStartBlock(TGoto afterBlock, bb.NewBlock())
-            for (_, info) in bindingInfos do
-                let sites = Seq.toList info.CallSites
-                bb.FinishAndStartBlock(TGoto info.DispatchBlock, info.DispatchBlock)
-                match sites with
-                | [] ->
-                    bb.FinishAndStartBlock(TGoto afterBlock, bb.NewBlock())
-                | [(_, cont)] ->
-                    bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
-                | _ ->
-                    let rec emitChain = function
-                        | [(_, cont)] ->
-                            bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
-                        | (id, cont) :: rest ->
-                            let cmpVar = bb.FreshVar("_racmp") |> Ident.withKind ValueKind.Int
-                            bb.Emit(SLet([cmpVar], EOp(ICmp(W64, Eq), [AVar info.RetAddrVar; AInt id])))
-                            let nextBlock = bb.NewBlock()
-                            bb.FinishAndStartBlock(TIfRawBool(AVar cmpVar, cont, nextBlock), nextBlock)
-                            emitChain rest
-                        | [] -> ()
-                    emitChain sites
-
-            bb.FinishAndStartBlock(TGoto afterBlock, afterBlock)
-            mainResult
-
-    | C.TTry(body, exnVar, handler) ->
-        let joinBlock = bb.NewBlock()
-        let resultVar = bb.FreshVar("try_r")
-        let resultBoxVar = bb.FreshVar("try_r_box")
-        let handlerBlock = bb.NewBlock()
-
-        // Allocate box for try result (needed because both try body and handler assign it,
-        // and the try block has an exception edge — manual boxing bypasses BoxingDecision)
-        bb.Emit(SLet([resultBoxVar], EAllocBox(AUndefined)))
-
-        let tryInfo = { HandlerBlock = handlerBlock }
-        let bodyCtx = { ctx with TryStack = tryInfo :: ctx.TryStack }
-        // Emit SPushCatch before try body (for runtime throws like IC TypeError)
-        bb.Emit(SPushCatch(handlerBlock))
-        let bodyVal = convertTerm bodyCtx body
-        bb.Emit(SStoreBox(AVar resultBoxVar, bodyVal))
-        // Emit SPopCatch after try body (normal exit)
-        bb.Emit(SPopCatch)
-        bb.FinishAndStartBlock(TGoto joinBlock, handlerBlock)
-
-        // Load exception from context field (written by ThrowWithUnwind or store_exn_value)
-        bb.Emit(SSemanticBuiltin(exnVar, HighLang.semanticBuiltinRef RuntimeSemantics "load_exn_value", []))
-        let hVal = convertTerm ctx handler
-        bb.Emit(SStoreBox(AVar resultBoxVar, hVal))
-        bb.FinishAndStartBlock(TGoto joinBlock, joinBlock)
-
-        // In join block, load result from box
-        bb.Emit(SLet([resultVar], ELoadBox(AVar resultBoxVar)))
-        AVar resultVar
 
     | C.TThrow(tag, payload) ->
         match ctx.TryStack with
@@ -1649,12 +1501,12 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
         Gen = gen
         Builder = bb
         CtrlStack = []
+        CtrlDepth = 0
         TryStack = []
+        TryDepth = 0
         ExtraFunctions = extras
-        LetRecBindings = Map.empty
         LambdaLifted = Map.empty
         ClosureExtraCaptures = Map.empty
-        LetRecReturn = None
         FuncRenames = Map.empty
         UsedFuncNames = System.Collections.Generic.HashSet<Ident>()
     }
@@ -1679,12 +1531,12 @@ let convert (m: C.Module) : CoreModule =
         Gen = gen
         Builder = bb
         CtrlStack = []
+        CtrlDepth = 0
         TryStack = []
+        TryDepth = 0
         ExtraFunctions = extras
-        LetRecBindings = Map.empty
         LambdaLifted = Map.empty
         ClosureExtraCaptures = Map.empty
-        LetRecReturn = None
         FuncRenames = Map.empty
         UsedFuncNames = System.Collections.Generic.HashSet<Ident>()
     }

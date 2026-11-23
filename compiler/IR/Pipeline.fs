@@ -44,11 +44,19 @@ let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
             match handlers with
             | [] -> block
             | _ ->
-                let succs =
-                    handlers |> List.fold (fun acc h ->
-                        if List.contains h acc then acc else h :: acc) block.Succs
+                let seen = System.Collections.Generic.HashSet<BlockId>(block.Succs)
+                let mutable succs = block.Succs
+                for h in handlers do
+                    if seen.Add(h) then succs <- h :: succs
                 { block with CFG.Block.ExnSucc = Some (List.last handlers); Succs = succs })
     { cfg with CFG.FunCFG.Blocks = blocks' }
+
+/// Prepare a CFG for dominance and SSA, including catch edges and reachability.
+let prepareCFG name parameters conv entry blocks =
+    CFG.buildCFG name parameters conv entry blocks
+    |> addCatchExnEdges
+    |> CFG.pruneUnreachable
+    |> CFG.computePreds
 
 // ============================================================================
 // Per-function compilation
@@ -61,14 +69,9 @@ let private compileFunctionBlocks (name: Ident) (params: Var list) (conv: FunCon
     let mark () = sw.ElapsedMilliseconds
 
     // Build CFG
-    let cfg = CFG.buildCFG name params conv entry blocks
-              |> addCatchExnEdges
-              |> CFG.pruneUnreachable
-              |> CFG.computePreds
+    let cfg = prepareCFG name params conv entry blocks
     let tCfg = mark ()
 
-    let cfg = cfg
-              |> CFG.computePreds
     let tBox = mark ()
 
     // Dominator analysis (after boxing, which may rewrite statements)
@@ -103,13 +106,8 @@ let private compileFunctionBlocks (name: Ident) (params: Var list) (conv: FunCon
 let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExpr =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let mark () = sw.ElapsedMilliseconds
-    let cfg = CFG.buildCFG (Ident.gen "main") [] FunConv.plain entry blocks
-              |> addCatchExnEdges
-              |> CFG.pruneUnreachable
-              |> CFG.computePreds
+    let cfg = prepareCFG (Ident.gen "main") [] FunConv.plain entry blocks
     let tCfg = mark ()
-    let cfg = cfg
-              |> CFG.computePreds
     let tBox = mark ()
     let dom = Dominators.computeDominators cfg
     let tDom = mark ()
