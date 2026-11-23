@@ -589,31 +589,37 @@ let private inferMultiLabelParamRanges blocks =
     let incoming =
         System.Collections.Generic.Dictionary<string, ResizeArray<System.Collections.Generic.Dictionary<VReg, SimpleDef> * Set<VReg>>>(System.StringComparer.Ordinal)
 
-    let addIncoming label defs guards =
+    let addIncoming label defs guards assigned =
         if Set.contains label targetLabels then
+            // Snapshot only at a jump. Straight-line bindings update their
+            // private block environment in place, rather than copying the
+            // entire live table once per binding.
+            let snapshot = copySimpleDefs defs
+            match assigned with
+            | Some (pars, args) ->
+                (pars, args) ||> List.iter2 (fun p atom -> snapshot.[p] <- SimpleAlias atom)
+            | None -> ()
             match incoming.TryGetValue label with
-            | true, entries -> entries.Add(copySimpleDefs defs, guards)
+            | true, entries -> entries.Add(snapshot, guards)
             | false, _ ->
                 let entries = ResizeArray()
-                entries.Add(copySimpleDefs defs, guards)
+                entries.Add(snapshot, guards)
                 incoming.[label] <- entries
 
     let rec collectSites (defs: System.Collections.Generic.Dictionary<VReg, SimpleDef>) guards e =
         let bindAlias v atom =
-            let defs' = copySimpleDefs defs
-            defs'.[v] <- SimpleAlias atom
-            defs'
+            defs.[v] <- SimpleAlias atom
+            defs
         let bindPrim v prim args =
-            let defs' = copySimpleDefs defs
-            defs'.[v] <- SimplePrim(prim, args)
-            defs'
+            defs.[v] <- SimplePrim(prim, args)
+            defs
         match e with
         | LetAtom(v, atom, body) ->
             collectSites (bindAlias v atom) guards body
         | LetPrim(cond, (LowOp(ICmp(W32, Lt)) as prim), ([Vreg param; _] as args), CaseRawBool(Vreg cond', thn, els))
             when cond = cond' ->
             let defs' = bindPrim cond prim args
-            collectSites defs' (Set.add param guards) thn
+            collectSites (copySimpleDefs defs') (Set.add param guards) thn
             collectSites defs' guards els
         | LetPrim(v, prim, args, body)
             when purePrimitiveCanCse prim || primitivePreservesLocalFacts prim ->
@@ -621,7 +627,7 @@ let private inferMultiLabelParamRanges blocks =
         | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             collectSites (copySimpleDefs defs) guards thn
-            collectSites (copySimpleDefs defs) guards els
+            collectSites defs guards els
         | Label(_, body)
         | PopCatch body ->
             collectSites defs guards body
@@ -633,16 +639,13 @@ let private inferMultiLabelParamRanges blocks =
         | Throw(contLabel, _) ->
             protectedLabels.Add contLabel |> ignore
         | Goto label ->
-            addIncoming label defs guards
+            addIncoming label defs guards None
         | GotoArgs(label, args) ->
             match Map.tryFind label labelParams with
             | Some pars when pars.Length = args.Length ->
-                let defs' = copySimpleDefs defs
-                (pars, args)
-                ||> List.iter2 (fun p atom -> defs'.[p] <- SimpleAlias atom)
-                addIncoming label defs' guards
+                addIncoming label defs guards (Some(pars, args))
             | _ ->
-                addIncoming label defs guards
+                addIncoming label defs guards None
         | MultiLabel _
         | LetPrim _
         | LetLoad _
@@ -906,6 +909,7 @@ let private invalidateVReg
 
 let private cseExpr expr =
     let mutable stats = emptyStats
+    let mutable uncountedRewrite = false
     let forwardFSharpAggregateFields = fsharpAggregateFieldForwardEnabled()
     let foldSignClean = signCleanFoldEnabled()
 
@@ -928,8 +932,11 @@ let private cseExpr expr =
         =
         let aliases = aliasState.Data
         let ranges = rangeState.Data
-        let subst = substAtom aliases
-        let substList = substAtoms aliases
+        let subst atom =
+            let result = substAtom aliases atom
+            if result <> atom then uncountedRewrite <- true
+            result
+        let substList atoms = List.map subst atoms
         let bind v =
             invalidateVReg v aliasState cseState aggregateState
             rangeState.Remove v
@@ -977,7 +984,9 @@ let private cseExpr expr =
                     match prim with
                     | LowOp op ->
                         match tryRewriteLowOpWithRanges ranges op args' with
-                        | Some(prim', args'') -> prim', args''
+                        | Some(prim', args'') ->
+                            uncountedRewrite <- true
+                            prim', args''
                         | None -> prim, args'
                     | _ ->
                         prim, args'
@@ -1422,7 +1431,8 @@ let private cseExpr expr =
 
     go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newRangeFacts()) expr
     while work.Count > 0 do (work.Pop())()
-    results.Pop(), stats
+    let result = results.Pop()
+    (if not uncountedRewrite && stats = emptyStats then expr else result), stats
 
 let private jumpLabelCleanupEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_JUMP_LABELS") <> "0"
@@ -1517,21 +1527,35 @@ let private simplifyJumpLabels expr =
             if directJumps.Count = 0 then
                 group
             else
-                let rec resolve seen name =
-                    if Set.contains name seen then
-                        None
-                    else
-                        match directJumps.TryGetValue name with
-                        | true, target -> resolve (Set.add name seen) target
-                        | false, _ -> Some name
-
+                // Every suffix has one answer. Cache it for all predecessors
+                // instead of re-walking a shared tail for each jump block.
+                let resolved = System.Collections.Generic.Dictionary<string, string option>()
                 let retargets = System.Collections.Generic.Dictionary<string, string>()
                 for name in directJumps.Keys do
-                    match resolve Set.empty name with
-                    | Some target when target <> name ->
-                        retargets.[name] <- target
-                    | _ ->
-                        ()
+                    if not (resolved.ContainsKey name) then
+                        let path = ResizeArray<string>()
+                        let seen = System.Collections.Generic.HashSet<string>()
+                        let mutable current = name
+                        let mutable answer : string option = None
+                        let mutable doneWalking = false
+                        while not doneWalking do
+                            match resolved.TryGetValue current with
+                            | true, cached ->
+                                answer <- cached
+                                doneWalking <- true
+                            | _ when not (seen.Add current) ->
+                                doneWalking <- true
+                            | _ ->
+                                path.Add current
+                                match directJumps.TryGetValue current with
+                                | true, next -> current <- next
+                                | false, _ ->
+                                    answer <- Some current
+                                    doneWalking <- true
+                        for source in path do resolved.[source] <- answer
+                    match resolved.[name] with
+                    | Some target when target <> name -> retargets.[name] <- target
+                    | _ -> ()
 
                 if retargets.Count = 0 then
                     group
@@ -1773,10 +1797,61 @@ let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<
                 for child in children do visit bodyFacts child
     struct (results.[0], exposed, folded)
 
+// The original jump positions bound nested groups. A newly rewritten group
+// has no interval and falls back to an exact scan.
+type private LabelEdgeIndex = {
+    Intervals: System.Collections.Generic.Dictionary<Expr, struct (int * int)>
+    Positions: System.Collections.Generic.Dictionary<string, ResizeArray<int>>
+}
+
+let private indexLabelEdges expr =
+    let intervals =
+        System.Collections.Generic.Dictionary<Expr, struct (int * int)>(HashIdentity.Reference)
+    let positions = System.Collections.Generic.Dictionary<string, ResizeArray<int>>(System.StringComparer.Ordinal)
+    let work = System.Collections.Generic.Stack<struct (Expr * int)>()
+    let mutable position = 0
+    work.Push(struct (expr, -1))
+    while work.Count > 0 do
+        let struct (node, start) = work.Pop()
+        if start >= 0 then
+            intervals.[node] <- struct (start, position)
+        else
+            match node with
+            | MultiLabel _ ->
+                work.Push(struct (node, position))
+            | Goto label | GotoArgs(label, _) ->
+                match positions.TryGetValue label with
+                | true, entries -> entries.Add position
+                | false, _ ->
+                    let entries = ResizeArray()
+                    entries.Add position
+                    positions.[label] <- entries
+                position <- position + 1
+            | _ -> ()
+            let _, children = exprStep node
+            for child in children do work.Push(struct (child, -1))
+    { Intervals = intervals; Positions = positions }
+
+let private edgeIndexMayTarget (index: LabelEdgeIndex) (paramsByLabel: Map<string, VReg list>) nested =
+    match index.Intervals.TryGetValue nested with
+    | false, _ -> true
+    | true, struct (first, last) ->
+        paramsByLabel
+        |> Map.exists (fun label _ ->
+            match index.Positions.TryGetValue label with
+            | false, _ -> false
+            | true, positions ->
+                let mutable lo, hi = 0, positions.Count
+                while lo < hi do
+                    let mid = lo + (hi - lo) / 2
+                    if positions.[mid] < first then lo <- mid + 1
+                    else hi <- mid
+                lo < positions.Count && positions.[lo] < last)
+
 // Only consecutive LetAtoms immediately before a jump are implicit argument
 // assignments. Explicit GotoArgs are assigned afterwards (in parallel).
 // Return assignments newest first so boolean selectors need only the head.
-let private iterLabelEdges (blockParams: Map<string, VReg list>) blocks visit =
+let private iterLabelEdges getIndex (blockParams: Map<string, VReg list>) blocks visit =
     let work = System.Collections.Generic.Stack<Expr>()
     for _, _, body in blocks do work.Push body
     while work.Count > 0 do
@@ -1797,11 +1872,20 @@ let private iterLabelEdges (blockParams: Map<string, VReg list>) blocks visit =
                 visit label (List.fold2 (fun acc p arg -> (p, arg) :: acc) assignmentsRev pars args)
             | Some _ -> visit label assignmentsRev
             | None -> ()
+        | MultiLabel _ when not (edgeIndexMayTarget (getIndex()) blockParams node) -> ()
         | _ -> for child in snd (exprStep node) do work.Push child
 
 let private specializeConstantLabelParams expr =
     let protectedLabels = collectReferencedLabels false expr
     let mutable specialized = 0L
+    let mutable edgeIndex : LabelEdgeIndex option = None
+    let getIndex () =
+        match edgeIndex with
+        | Some index -> index
+        | None ->
+            let index = indexLabelEdges expr
+            edgeIndex <- Some index
+            index
 
     let specializeMultiLabel group blocks =
         let blockParams =
@@ -1811,7 +1895,7 @@ let private specializeConstantLabelParams expr =
             |> Map.ofList
         let sites = System.Collections.Generic.Dictionary<string, ResizeArray<Map<VReg, Atom>>>(System.StringComparer.Ordinal)
         if not blockParams.IsEmpty then
-            iterLabelEdges blockParams blocks (fun label assignmentsRev ->
+            iterLabelEdges getIndex blockParams blocks (fun label assignmentsRev ->
                 let map = Map.ofList (List.rev assignmentsRev)
                 match sites.TryGetValue label with
                 | true, entries -> entries.Add map
@@ -1916,6 +2000,14 @@ let private specializeBoolLabelParams expr =
     else
         let protectedLabels = collectReferencedLabels false expr
         let mutable specialized = 0L
+        let mutable edgeIndex : LabelEdgeIndex option = None
+        let getIndex () =
+            match edgeIndex with
+            | Some index -> index
+            | None ->
+                let index = indexLabelEdges expr
+                edgeIndex <- Some index
+                index
 
         let specializeMultiLabel group blocks =
             match blocks with
@@ -1967,7 +2059,7 @@ let private specializeBoolLabelParams expr =
                             if Map.containsKey name candidates then Some(name, pars) else None)
                         |> Map.ofList
 
-                    iterLabelEdges blockParams blocks (fun label assignmentsRev ->
+                    iterLabelEdges getIndex blockParams blocks (fun label assignmentsRev ->
                         seen.Add label |> ignore
                         let param = candidates.[label].Param
                         match assignmentsRev with
@@ -2343,6 +2435,7 @@ let private literalAtomForwardingEnabled () =
 let private optimizeExpr foldBranches purePrimDce expr =
     let protectedVRegs = collectProtectedVRegs expr
     let mutable stats = emptyStats
+    let mutable uncountedRewrite = false
     let forwardLiteralAtoms = literalAtomForwardingEnabled()
 
     let isProtected v = protectedVRegs.Contains v
@@ -2408,6 +2501,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
                         stats <- { stats with LiteralBindingsForwarded = stats.LiteralBindingsForwarded + 1L }
                         addAlias v (Lit lit)
                     | Some lit ->
+                        uncountedRewrite <- true
                         frames.Add(fun (body', bodyFree) ->
                             if bindingIsDead v bodyFree then
                                 stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
@@ -2639,7 +2733,8 @@ let private optimizeExpr foldBranches purePrimDce expr =
 
     goWithAliases (newAliasFacts()) expr
     while work.Count <> 0 do (work.Pop())()
-    fst (results.Pop()), stats
+    let result = fst (results.Pop())
+    (if not uncountedRewrite && stats = emptyStats then expr else result), stats
 
 let optionsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPTIMIZE") <> "0"
@@ -2673,15 +2768,52 @@ let private optimizeBodyOnce foldBranches purePrimDce body =
     body',
     addStats preCseStats (addStats cseStats (addStats postCseStats (addStats constParamStats (addStats boolParamStats (addStats bodyStats (addStats exposeStats jumpStats))))))
 
-let private optimizeProgramOnce foldBranches purePrimDce (program: Program) : Program * OptimizeStats =
-    let functions, funStats =
-        (([], emptyStats), program.Functions)
-        ||> List.fold (fun (acc, stats) f ->
-            let body', bodyStats = optimizeBodyOnce foldBranches purePrimDce f.Body
-            ({ f with Body = body' } :: acc, addStats stats bodyStats))
-    let main, mainStats = optimizeBodyOnce foldBranches purePrimDce program.Main
-    { Functions = List.rev functions
-      Main = main },
+let private optimizeProgramOnce foldBranches purePrimDce (previous: Program option) (program: Program) : Program * OptimizeStats =
+    let profile = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_PROFILE") = "1"
+    let mutable visited = 0L
+    let mutable rewritten = 0L
+    let mutable reused = 0L
+    let optimize old body =
+        if old |> Option.exists (fun prior -> obj.ReferenceEquals(prior, body)) then
+            reused <- reused + 1L
+            body, emptyStats
+        else
+            visited <- visited + 1L
+            let result, stats = optimizeBodyOnce foldBranches purePrimDce body
+            if obj.ReferenceEquals(result, body) then reused <- reused + 1L
+            else rewritten <- rewritten + 1L
+            result, stats
+    let mutable prior = previous |> Option.map (fun p -> p.Functions)
+    let mutable remaining = program.Functions
+    let mutable functions : ResizeArray<FunDef> = null
+    let mutable funStats = emptyStats
+    let mutable functionRebuilds = 0L
+    while not (List.isEmpty remaining) do
+        let f = remaining.Head
+        let old =
+            match prior with
+            | Some (p :: rest) ->
+                prior <- Some rest
+                Some p.Body
+            | _ -> None
+        let body, stats = optimize old f.Body
+        if not (obj.ReferenceEquals(body, f.Body)) then
+            functionRebuilds <- functionRebuilds + 1L
+            if isNull functions then
+                functions <- ResizeArray()
+                let mutable prefix = program.Functions
+                while not (obj.ReferenceEquals(prefix, remaining)) do
+                    functions.Add prefix.Head
+                    prefix <- prefix.Tail
+            functions.Add { f with Body = body }
+        elif not (isNull functions) then functions.Add f
+        funStats <- addStats funStats stats
+        remaining <- remaining.Tail
+    let main, mainStats = optimize (previous |> Option.map (fun p -> p.Main)) program.Main
+    if profile then
+        eprintfn "[lowir-opt-profile] bodyVisits=%d bodyRewrites=%d functionRebuilds=%d bodyReuses=%d" visited rewritten functionRebuilds reused
+    (if isNull functions && obj.ReferenceEquals(main, program.Main) then program
+     else { Functions = (if isNull functions then program.Functions else List.ofSeq functions); Main = main }),
     addStats funStats mainStats
 
 let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
@@ -2693,9 +2825,12 @@ let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) 
             program, emptyStats
         else
             inlineSmallDirectCalls contract program
-    let pass1, stats1 = optimizeProgramOnce foldBranches purePrimDce inlined
-    let pass2, stats2 = optimizeProgramOnce foldBranches purePrimDce pass1
-    pass2, addStats inlineStats (addStats stats1 stats2)
+    let pass1, stats1 = optimizeProgramOnce foldBranches purePrimDce None inlined
+    if obj.ReferenceEquals(pass1, inlined) then
+        pass1, addStats inlineStats stats1
+    else
+        let pass2, stats2 = optimizeProgramOnce foldBranches purePrimDce (Some inlined) pass1
+        pass2, addStats inlineStats (addStats stats1 stats2)
 
 let optimizeProgramWithStats (program: Program) : Program * OptimizeStats =
     optimizeProgramWithContractAndStats ProgramOptimizationContract.openWorld program

@@ -16,6 +16,9 @@ type S =
     | Nil
     | Seq of S * S
     | Instr of byte[]
+    /// JIT frame spill accesses, encoded only when emitted.
+    | SpillLoad of Reg * int
+    | SpillStore of int * Reg
     | Goto of string
     | Br of Cond * tLabel:string * fLabel:string
     | Ret
@@ -25,6 +28,19 @@ type S =
     | CallAddr of int64    // Direct call to absolute address
     | MovAddrSlot of Reg * int64  // Fixed-size movabs slot, optionally rewritten to RIP-relative LEA
     | LeaLabel of Reg * string  // Load address of label into register (LEA with RIP-relative)
+
+/// Encode the JIT's RBP-relative spill accesses at the point of emission.
+let spillLoadBytes (dst: Reg) (offset: int) =
+    if offset >= -128 && offset <= 127 then
+        Js.Asm.X64Codec.movRegMemDisp8 dst Reg.RBP (int8 offset)
+    else
+        Js.Asm.X64Codec.movRegMemDisp32 dst Reg.RBP offset
+
+let spillStoreBytes (offset: int) (src: Reg) =
+    if offset >= -128 && offset <= 127 then
+        Js.Asm.X64Codec.movMemDisp8Reg Reg.RBP (int8 offset) src
+    else
+        Js.Asm.X64Codec.movMemDisp32Reg Reg.RBP offset src
 
 /// Helper: sequence statements, dropping Nil
 let rec seqList (stmts: S list) : S =
@@ -188,6 +204,13 @@ let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
         | Instr bytes ->
             appendInstr ctx c (CRaw bytes)
             running <- false
+        | SpillLoad(reg, offset) ->
+            appendInstr ctx c (CRaw (spillLoadBytes reg offset))
+            running <- false
+        | SpillStore(offset, reg) ->
+            appendInstr ctx c (CRaw (spillStoreBytes offset reg))
+            running <- false
+
 
         | CallSym name ->
             if not (ctx.ModuleFuncs.ContainsKey(name)) then
@@ -310,7 +333,7 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
     while countStack.Count > 0 do
         sNodeCount <- sNodeCount + 1
         match countStack.Pop() with
-        | Nil | Instr _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallAddr _ | MovAddrSlot _ | LeaLabel _ -> ()
+        | Nil | Instr _ | SpillLoad _ | SpillStore _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallAddr _ | MovAddrSlot _ | LeaLabel _ -> ()
         | Br _ -> ()
         | Seq(a, b) -> countStack.Push(a); countStack.Push(b)
         | LabelBlock items ->

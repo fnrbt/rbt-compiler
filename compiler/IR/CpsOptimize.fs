@@ -1032,7 +1032,7 @@ let private substituteExpr subst expr =
         let struct (result, _, _, _) = rewriteValues neverDrop neverDrop false true subst expr
         result
 
-let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
+let private cleanupExprs profile foldBranches purePrimDce (program: CpsProgram) =
     let counts = collectValueUseCounts program
     let canRemoveLetValue v value =
         not (valueUses v value)
@@ -1046,8 +1046,14 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
         | CpsIfRawBool(CpsConst n, _, _) -> foldBranches && (tryRawBoolLiteral n).IsSome
         | _ -> false
     let mutable lets, prims, branches = 0L, 0L, 0L
+    let mutable candidateVisits = 0L
     let rewrite body =
-        if not (existsNode candidate body) then body
+        let found =
+            if not profile then existsNode candidate body
+            else existsNode (fun node ->
+                candidateVisits <- candidateVisits + 1L
+                candidate node) body
+        if not found then body
         else
             let struct (result, l, p, b) = rewriteValues canRemoveLetValue canDropPrimitive foldBranches false Map.empty body
             lets <- lets + l
@@ -1055,7 +1061,7 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
             branches <- branches + b
             result
     let result = mapProgramBodies rewrite program
-    result, lets, prims, branches
+    result, lets, prims, branches, candidateVisits
 
 let private inlineSingleUseContinuations factsFor maxInlineNodes (program: CpsProgram) =
     let facts = factsFor program
@@ -1165,7 +1171,7 @@ let private eliminateAdminContinuations (program: CpsProgram) =
     let result = mapProgramBodies rewrite program
     result, removed
 
-let private optimizeOneIteration factsFor trace iteration options program =
+let private optimizeOneIteration factsFor cleanupFor trace iteration options program =
     let mutable current = program
     let mutable stats = emptyPassStats
     let runPass name apply describe =
@@ -1230,12 +1236,12 @@ let private optimizeOneIteration factsFor trace iteration options program =
         stats <- addPassStats stats { emptyPassStats with ContinuationParamsRemoved = prunedParams; ContinuationArgsRemoved = prunedArgs }
 
     if options.Cleanup then
-        let optimized, letsRemoved, primsRemoved, branchesFolded =
+        let optimized, letsRemoved, primsRemoved, branchesFolded, _ =
             runPass
                 "cleanup"
-                (fun () -> cleanupExprs options.FoldConstantBranches options.PurePrimitiveDce current)
-                (fun (_, letsRemoved, primsRemoved, branchesFolded) ->
-                    sprintf "lets=%d prims=%d branches=%d" letsRemoved primsRemoved branchesFolded)
+                (fun () -> cleanupFor current)
+                (fun (_, letsRemoved, primsRemoved, branchesFolded, visits) ->
+                    sprintf "lets=%d prims=%d branches=%d visits=%d" letsRemoved primsRemoved branchesFolded visits)
         current <- optimized
         stats <- addPassStats stats {
             emptyPassStats with
@@ -1274,6 +1280,31 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
             cachedProgram <- ValueSome p
             cachedFacts <- ValueSome facts
             facts
+    // A negative cleanup scan is stable for the exact same immutable program.
+    // Other passes may return it unchanged, including across fixed-point rounds.
+    let mutable noCleanupCandidate : CpsProgram voption = ValueNone
+    let profile = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_PROFILE") = "1"
+    let mutable cleanupVisits = 0L
+    let mutable cleanupRewrites = 0L
+    let mutable cleanupRebuilds = 0L
+    let mutable cleanupReuses = 0L
+    let cleanupFor (p: CpsProgram) =
+        match noCleanupCandidate with
+        | ValueSome previous when obj.ReferenceEquals(previous, p) ->
+            cleanupReuses <- cleanupReuses + 1L
+            p, 0L, 0L, 0L, 0L
+        | _ ->
+            let result, lets, prims, branches, visits =
+                cleanupExprs profile options.FoldConstantBranches options.PurePrimitiveDce p
+            cleanupVisits <- cleanupVisits + visits
+            cleanupRewrites <- cleanupRewrites + lets + prims + branches
+            if obj.ReferenceEquals(p, result) then
+                noCleanupCandidate <- ValueSome p
+                cleanupReuses <- cleanupReuses + 1L
+            else
+                noCleanupCandidate <- ValueNone
+                cleanupRebuilds <- cleanupRebuilds + 1L
+            result, lets, prims, branches, visits
 
     if anyPassEnabled options then
         let maxIterations = max 1 options.MaxIterations
@@ -1281,7 +1312,7 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
         let mutable keepGoing = true
         while keepGoing && iterations < maxIterations do
             iterations <- iterations + 1
-            let optimized, iterationStats = optimizeOneIteration factsFor trace iterations options current
+            let optimized, iterationStats = optimizeOneIteration factsFor cleanupFor trace iterations options current
             current <- optimized
             totalStats <- addPassStats totalStats iterationStats
             keepGoing <- shouldContinueIteration minResidualProgress iterationStats
@@ -1292,6 +1323,8 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
                     (residualCleanupProgress iterationStats)
                     minResidualProgress
 
+    if profile then
+        eprintfn "[cps-opt-profile] visits=%d rewrites=%d rebuilds=%d reused=%d" cleanupVisits cleanupRewrites cleanupRebuilds cleanupReuses
     let after = if obj.ReferenceEquals(program, current) then before else measureProgram current
     current,
     { Before = before

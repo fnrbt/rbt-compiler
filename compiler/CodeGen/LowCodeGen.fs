@@ -182,6 +182,8 @@ type AllocCtx = {
     /// Number of active bindings at each location, including copy aliases.
     LocUsers: System.Collections.Generic.Dictionary<Location, int>
     VRegBindCounts: System.Collections.Generic.Dictionary<VReg, int>
+    /// Single-definition registers whose low word is provably not a heap reference.
+    NonReferenceWords: System.Collections.Generic.HashSet<VReg>
     KnownAllocPtrs: System.Collections.Generic.HashSet<VReg>
     KnownFreshHeapRefs: System.Collections.Generic.HashSet<VReg>
     GcHomes: System.Collections.Generic.Dictionary<VReg, int>
@@ -887,6 +889,13 @@ type RawCodeBuilder() =
                 bytes.[patch.Pos + 1] <- byte (rel &&& 0xFF)
         bytes
 
+/// Preserve spill identity until CFG emission, before branch sizing.
+let private spillLoad (dst: Reg) (offset: int) =
+    SpillLoad(dst, offset)
+
+let private spillStore (offset: int) (src: Reg) =
+    SpillStore(offset, src)
+
 /// Load atom into RAX
 let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
     match atom with
@@ -897,7 +906,7 @@ let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
             if reg = Reg.RAX then Nil
             else Instr(X64.movRegReg Reg.RAX reg)
         | true, Stack offset ->
-            Frame.loadSlot Reg.RAX offset
+            spillLoad Reg.RAX offset
         | false, _ ->
             // VReg not yet allocated — allocate on the stack as fallback
             eprintfn "WARNING: VReg %O not allocated in loadAtom, allocating fallback" vr
@@ -905,7 +914,7 @@ let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
             match loc with
             | InReg reg -> Instr(X64.movRegReg Reg.RAX reg)
             | Stack offset ->
-                Frame.loadSlot Reg.RAX offset
+                spillLoad Reg.RAX offset
 
 /// Load atom into specific register
 let loadAtomTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
@@ -917,7 +926,7 @@ let loadAtomTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
             if reg = dest then Nil
             else Instr(X64.movRegReg dest reg)
         | true, Stack offset ->
-            Frame.loadSlot dest offset
+            spillLoad dest offset
         | false, _ ->
             // VReg not yet allocated — allocate on the stack as fallback
             eprintfn "WARNING: VReg %O not allocated in loadAtomTo, allocating fallback" vr
@@ -925,7 +934,7 @@ let loadAtomTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
             match loc with
             | InReg reg -> Instr(X64.movRegReg dest reg)
             | Stack offset ->
-                Frame.loadSlot dest offset
+                spillLoad dest offset
 
 let private loadCallTargetTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
     match atom with
@@ -939,6 +948,7 @@ let loadAtomToBytes (ctx: AllocCtx) (atom: Atom) (dest: Reg) =
     match loadAtomTo ctx atom dest with
     | Nil -> [||]
     | Instr bytes -> bytes
+    | SpillLoad(reg, offset) -> spillLoadBytes reg offset
     | other -> failwithf "unexpected structured loadAtomTo result in raw fast path: %A" other
 
 let private callArgSource (ctx: AllocCtx) (atom: Atom) =
@@ -962,13 +972,13 @@ let storeTo (ctx: AllocCtx) (loc: Location) : S =
         if reg = Reg.RAX then Nil
         else Instr(X64.movRegReg reg Reg.RAX)
     | Stack offset ->
-        Frame.storeSlot offset Reg.RAX
+        spillStore offset Reg.RAX
 
 let private loadStackSlotToReg (offset: int) (dst: Reg) : S =
-    Frame.loadSlot dst offset
+    spillLoad dst offset
 
 let private storeRegToStackSlot (offset: int) (src: Reg) : S =
-    Frame.storeSlot offset src
+    spillStore offset src
 
 let private directRegParamLoad (ctx: AllocCtx) (pars: VReg list) =
     let items = ResizeArray<S>()
@@ -3167,7 +3177,7 @@ let private genBranchTest ctx test thenLabel elseLabel =
                 fail, Goto elseLabel
             ]
 
-let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dictionary<VReg, int> =
+let private computeVRegBindCounts (nonRefs: System.Collections.Generic.HashSet<VReg>) (expr: Expr) =
     let counts = System.Collections.Generic.Dictionary<VReg, int>()
     let add v =
         match counts.TryGetValue(v) with
@@ -3180,6 +3190,12 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
         let mutable linear = true
         while linear do
             match cur with
+            | LetPrim(v, LowOp(IOr (W32 | W64)), [Lit mask; _], body)
+            | LetPrim(v, LowOp(IOr (W32 | W64)), [_; Lit mask], body)
+                when not (isNull nonRefs) && mask &&& 7L <> 0L ->
+                nonRefs.Add v |> ignore
+                add v
+                cur <- body
             | LetAtom(v, _, body)
             | LetPrim(v, _, _, body)
             | LetLoad(v, _, _, body)
@@ -3229,6 +3245,16 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
             | ThrowWithUnwind _ ->
                 linear <- false
     counts
+
+let private bindingFacts pars body =
+    let nonRefs = System.Collections.Generic.HashSet<VReg>()
+    let counts = computeVRegBindCounts nonRefs body
+    // Inputs (including block and loop parameters) need not have the tag of a
+    // later assignment. Only trust words whose sole producer proves a set tag bit.
+    if nonRefs.Count <> 0 then
+        for p in pars do nonRefs.Remove p |> ignore
+        nonRefs.RemoveWhere(fun v -> counts.[v] <> 1) |> ignore
+    struct (counts, nonRefs)
 
 type private SafepointWorkItem =
     | VisitSafepoint of Expr
@@ -3956,7 +3982,7 @@ let private rematerializeAddressesInBody
             let bySite = System.Collections.Generic.Dictionary<Expr, string * VReg list>(HashIdentity.Reference)
             for (node, kind, live) in sites do bySite.[node] <- (kind, live)
             let mutable nextVReg =
-                let counts = computeVRegBindCounts body
+                let counts = computeVRegBindCounts null body
                 let mutable m = pars.Length - 1
                 for kv in counts do if kv.Key.Id > m then m <- kv.Key.Id
                 for kv in classes do if kv.Key.Id > m then m <- kv.Key.Id
@@ -4371,6 +4397,9 @@ let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value:
         || (match value with Lit _ -> true | _ -> false)
         || (match ptr with Lit _ -> true | _ -> false)
         || atomIsKnownAllocPtr ctx ptr
+        // Only the low word is proven. A wide write can cover a second traced
+        // slot, regardless of the tag in its low word.
+        || (width = W32 && (match value with Vreg v -> ctx.NonReferenceWords.Contains v | _ -> false))
     if provablyNoReference then [||]
     elif noStoreBarrierBuiltins.Contains (builtinNameOfFunction currentCompileFuncName) then [||]
     else
@@ -8715,6 +8744,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let initialStackOffset = Frame.firstInternalSpillSlot
     let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
     let labelLiveIns = labelLiveInsForEdges true func.Body
+    let struct (bindCounts, nonRefs) = bindingFacts func.Params func.Body
     let ctx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -8724,7 +8754,8 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
-        VRegBindCounts = computeVRegBindCounts func.Body
+        VRegBindCounts = bindCounts
+        NonReferenceWords = nonRefs
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
@@ -8970,6 +9001,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let initialStackOffset = Frame.firstInternalSpillSlot
             let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
             let labelLiveIns = labelLiveInsForEdges true func.Body
+            let struct (bindCounts, nonRefs) = bindingFacts func.Params func.Body
             let ctx = {
                 FreeRegs = allocatableRegs
                 FreeStackSlots = []
@@ -8979,7 +9011,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
                 VRegLoc = System.Collections.Generic.Dictionary()
                 LocUsers = System.Collections.Generic.Dictionary()
-                VRegBindCounts = computeVRegBindCounts func.Body
+                VRegBindCounts = bindCounts
+                NonReferenceWords = nonRefs
                 KnownAllocPtrs = System.Collections.Generic.HashSet()
                 KnownFreshHeapRefs = System.Collections.Generic.HashSet()
                 GcHomes = System.Collections.Generic.Dictionary()
@@ -9051,6 +9084,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let mainInitialStackOffset2 = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let mainExnChainSlot2 = exnChainSlotFor mainInitialStackOffset2 prog.Main
     let mainLabelLiveIns2 = labelLiveInsForEdges true prog.Main
+    let struct (bindCounts, nonRefs) = bindingFacts [] prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -9060,7 +9094,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
-        VRegBindCounts = computeVRegBindCounts prog.Main
+        VRegBindCounts = bindCounts
+        NonReferenceWords = nonRefs
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
@@ -9191,6 +9226,9 @@ type JitCfg = {
     Blocks: ResizeArray<CBlock>
     Labels: System.Collections.Generic.Dictionary<string, int>  // name → block index
     RootLabels: System.Collections.Generic.HashSet<string>
+    mutable LastSpillBlock: int
+    mutable LastSpillOffset: int
+    mutable LastSpillReg: Reg
     mutable GcTrampolineHelper: int option
 }
 
@@ -9205,6 +9243,7 @@ let private jitScopedLabelKey (name: string) =
 
 let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
     let b = cfg.Blocks.[block]
+    cfg.LastSpillBlock <- -1
     match instr with
     | CCallLabel target
     | CLeaLabel(_, target) ->
@@ -9212,7 +9251,22 @@ let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
     | _ -> ()
     b.Insns.Add(instr)
 
+// Only a physically adjacent store and reload in one block are equivalent.
+// All other instructions and terminators invalidate the fact.
+let private jitEmitSpillStore (cfg: JitCfg) block offset reg =
+    jitEmit cfg block (CRaw (spillStoreBytes offset reg))
+    cfg.LastSpillBlock <- block
+    cfg.LastSpillOffset <- offset
+    cfg.LastSpillReg <- reg
+
+let private jitEmitSpillLoad (cfg: JitCfg) block reg offset =
+    if cfg.LastSpillBlock = block && cfg.LastSpillOffset = offset && cfg.LastSpillReg = reg then
+        cfg.LastSpillBlock <- -1
+    else
+        jitEmit cfg block (CRaw (spillLoadBytes reg offset))
+
 let private jitTerm (cfg: JitCfg) (block: int) (term: CTerm) =
+    cfg.LastSpillBlock <- -1
     let b = cfg.Blocks.[block]
     if b.Term.IsNone then b.Term <- Some term
     // If already terminated, silently skip (dead code after Goto/Ret)
@@ -9323,6 +9377,12 @@ let rec private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
         | Instr bytes ->
             jitEmit cfg cur (CRaw bytes)
             running <- false
+        | SpillLoad(reg, offset) ->
+            jitEmitSpillLoad cfg cur reg offset
+            running <- false
+        | SpillStore(offset, reg) ->
+            jitEmitSpillStore cfg cur offset reg
+            running <- false
         | CallAddr addr ->
             jitEmit cfg cur (CCallAddr addr)
             running <- false
@@ -9358,6 +9418,8 @@ and private jitLowerSScoped (cfg: JitCfg) (scopes: ResizeArray<System.Collection
         match stmt with
         | Nil -> running <- false
         | Instr bytes -> jitEmit cfg cur (CRaw bytes); running <- false
+        | SpillLoad(reg, offset) -> jitEmitSpillLoad cfg cur reg offset; running <- false
+        | SpillStore(offset, reg) -> jitEmitSpillStore cfg cur offset reg; running <- false
         | Seq(a, b) ->
             cur <- jitLowerSScoped cfg scopes cur a
             stmt <- b  // tail iterate
@@ -9805,7 +9867,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | HeapStore(width, ptr, offset, value, body) ->
             diagHeapStore <- diagHeapStore + 1
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
-            let valueLoadBytes = match loadAtomTo ctx value Reg.RCX with | Nil -> [||] | Instr b -> b | s -> failwithf "unexpected non-linear S from loadAtomTo in HeapStore: %A" s
+            let valueLoadBytes = loadAtomToBytes ctx value Reg.RCX
             let guardBytes =
                 if atomIsKnownFreshHeapRef ctx ptr then
                     let addOff = if offset <> 0L then X64.addImmBest Reg.RAX (int offset) else [||]
@@ -10580,6 +10642,9 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         { Blocks = ResizeArray<CBlock>()
           Labels = System.Collections.Generic.Dictionary<string, int>()
           RootLabels = System.Collections.Generic.HashSet<string>()
+          LastSpillBlock = -1
+          LastSpillOffset = 0
+          LastSpillReg = Reg.RAX
           GcTrampolineHelper = None }
 
     // Pre-allocate entry blocks for main + all functions
@@ -10626,7 +10691,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let tExn = markFunc ()
         let labelLiveIns = labelLiveInsForEdges true func.Body
         let tLabelLiveIns = markFunc ()
-        let vregBindCounts = computeVRegBindCounts func.Body
+        let struct (vregBindCounts, nonRefs) = bindingFacts func.Params func.Body
         let tBindCounts = markFunc ()
         let labelRefCounts = computeLabelRefCounts func.Body
         let tLabelRefs = markFunc ()
@@ -10644,6 +10709,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             VRegLoc = System.Collections.Generic.Dictionary()
             LocUsers = System.Collections.Generic.Dictionary()
             VRegBindCounts = vregBindCounts
+            NonReferenceWords = nonRefs
             KnownAllocPtrs = System.Collections.Generic.HashSet()
             KnownFreshHeapRefs = System.Collections.Generic.HashSet()
             GcHomes = System.Collections.Generic.Dictionary()
@@ -10781,6 +10847,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let mainInitialStackOffset = -40
     let mainExnChainSlot = exnChainSlotFor mainInitialStackOffset prog.Main
     let mainLabelLiveIns = labelLiveInsForEdges true prog.Main
+    let struct (bindCounts, nonRefs) = bindingFacts [] prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -10790,7 +10857,8 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
-        VRegBindCounts = computeVRegBindCounts prog.Main
+        VRegBindCounts = bindCounts
+        NonReferenceWords = nonRefs
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
