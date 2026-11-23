@@ -8,6 +8,7 @@
 ///
 ///   * The JS engine installs Js.JavaScriptBackend.Pack.pack (compiler/JavaScript/).
 ///   * The F# compiler also installs Js.FSharpBackend.Pack.pack (compiler/FSharp/).
+///   * Wasm CPS compilation installs WasmEngine.WasmPack.pack (wasm/).
 ///
 /// The configuration is process-wide, like the rest of the backend's wiring
 /// (LowerToLowIR.funcTableBaseAddr and friends): install before the first
@@ -62,6 +63,7 @@ let generic : LanguagePack =
       LowIrRules = { ForwardPackedAggregateFields = false } }
 
 let mutable private installed : LanguagePack list = []
+let private installGate = obj()
 
 /// The installed packs as one configuration: lists in install order, the first
 /// answer of a recognizer or hook. Names are sorted, so the order of install does
@@ -86,19 +88,25 @@ let private combined (packs: LanguagePack list) : LanguagePack =
                 packs |> List.exists _.LowIrRules.ForwardPackedAggregateFields } }
 
 /// The installed configuration (`generic` until a front-end installs a pack).
-let current () : LanguagePack = combined installed
+let current () : LanguagePack = combined (System.Threading.Volatile.Read(&installed))
 
 /// Add a language pack. Installing one already present does nothing.
 let install (pack: LanguagePack) : unit =
-    if not (installed |> List.exists (fun other -> other.Name = pack.Name)) then
-        installed <- installed @ [ pack ]
-        let all = combined installed
-        BuiltinMetadata.setPackBuiltinFacts all.BuiltinFacts
-        BuiltinMetadata.setPackHeapRecords all.HeapRecords
-        HLToCore.packBuiltinLowering <- all.CoreLowering
-        LowCodeGen.setPackInlineBuiltins all.InlineBuiltins
-        ClosureConvert.packRawBoxValueHook <- all.RawBoxValues
-        Linearity.packProgramPasses <- all.LinearPasses
-        LowIROptimize.packPassesBeforeCse <- all.LowIrPassesBeforeCse
-        LowIROptimize.packPassesAfterCse <- all.LowIrPassesAfterCse
-        LowIROptimize.packRules <- all.LowIrRules
+    let contains packs = packs |> List.exists (fun other -> other.Name = pack.Name)
+    if not (contains (System.Threading.Volatile.Read(&installed))) then
+        lock installGate (fun () ->
+            if not (contains installed) then
+                let next = installed @ [pack]
+                let all = combined next
+                BuiltinMetadata.setPackBuiltinFacts all.BuiltinFacts
+                BuiltinMetadata.setPackHeapRecords all.HeapRecords
+                HLToCore.packBuiltinLowering <- all.CoreLowering
+                LowCodeGen.setPackInlineBuiltins all.InlineBuiltins
+                ClosureConvert.packRawBoxValueHook <- all.RawBoxValues
+                Linearity.packProgramPasses <- all.LinearPasses
+                LowIROptimize.packPassesBeforeCse <- all.LowIrPassesBeforeCse
+                LowIROptimize.packPassesAfterCse <- all.LowIrPassesAfterCse
+                LowIROptimize.packRules <- all.LowIrRules
+                // A concurrent first use must not return before its emitters and
+                // metadata are ready. Only registration is serialized here.
+                System.Threading.Volatile.Write(&installed, next))

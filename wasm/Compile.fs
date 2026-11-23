@@ -78,6 +78,7 @@ let freeRuntime (rt: WasmRuntime) =
 // ============================================================================
 
 let private compileProgramBytes builtins (backend: IBackend) (prog: HL.Module) =
+    WasmEngine.WasmPack.install ()
     let cps = Pipeline.compile prog
     let linear = Linearity.linearizeProgram cps
     let low = LowerToLowIR.lowerProgram linear false false
@@ -114,6 +115,7 @@ let private checkAdapterSlot (bytes: byte[]) offset target =
         invalidOp "Invalid Wasm adapter call slot"
 
 let inline private checkedUnits profile (output: BinaryWriter option) builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: ValidatedModule) =
+    WasmEngine.WasmPack.install ()
     let count = validated.CallableSignatures.Length
     if count <> typeIds.Length then invalidOp "Inconsistent Wasm function descriptors"
     let chunks = if output.IsSome then Array.empty else Array.zeroCreate<struct (byte[] * int * int)> count
@@ -415,6 +417,7 @@ type private TierHook = delegate of nativeint * int64 -> int64
 /// accepts may appear as relocations. Returns the emitted bytes and the
 /// entry's byte offset; the caller owns mapping and budget accounting.
 let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideEntry: bool) : struct (byte[] * int) =
+    WasmEngine.WasmPack.install ()
     let _, builtins, linkAddr, importAddr = checkedBuiltins.Value
     let backend = X64Backend() :> IBackend
     let cps = Pipeline.compile unit

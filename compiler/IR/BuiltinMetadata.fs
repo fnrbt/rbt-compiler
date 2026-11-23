@@ -83,14 +83,16 @@ let packBuiltinFactsOf (domain: SemanticDomain) : PackBuiltinFacts =
       DirectInlineEffect = false
       IntegerRange = None }
 
-let private packBuiltinFacts =
+let mutable private packBuiltinFacts =
     Collections.Generic.Dictionary<string, PackBuiltinFacts>(StringComparer.Ordinal)
 
 /// Replace the installed pack builtin facts. Called by Js.IR.Backend.install.
 let setPackBuiltinFacts (facts: (string * PackBuiltinFacts) list) =
-    packBuiltinFacts.Clear()
-    for (name, fact) in facts do
-        packBuiltinFacts.[name] <- fact
+    // Existing compilations may still read the prior pack's facts. Publish
+    // a complete additive table instead of clearing one visible to readers.
+    let next = Collections.Generic.Dictionary<string, PackBuiltinFacts>(facts.Length, StringComparer.Ordinal)
+    for (name, fact) in facts do next.[name] <- fact
+    packBuiltinFacts <- next
 
 let private tryPackBuiltinFacts (name: string) =
     match packBuiltinFacts.TryGetValue name with

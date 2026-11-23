@@ -128,12 +128,26 @@ The baseline trampoline never counts or traces the transfer it performs.
   hotness counters (they share code-level policy), which only affects *when*
   promotion happens, never correctness.
 
+## Checked memory in CPS
+
+The Wasm frontend emits one memory operation per scalar access to an exported
+tagged-byte backing. Its unsigned bounds check covers the **whole** access
+before the first physical slot is read or written. The Wasm pack owns the
+little-endian x64 emitters for 1, 2, 4 and 8 bytes; sign extension remains
+explicit in the frontend. A load is not reusable across a write or host
+call. A store writes only tagged integers, not heap references. Neither
+operation allocates or calls out while holding the backing address.
+
+These primitives use the same additive pack interface as JS and F#. Neither
+the generic optimizer nor the other frontends need to know the slot layout.
+Private raw memory and the Wasm baseline compiler do not use these primitives.
+
 ## Artifact identity
 
-Prepared artifacts remain pure baseline: the cold writer calls the historical
-no-hot compile entry points, so its bytes contain no counter, hook or tier-up
-check. The artifact header still carries only the tier tag (`cps`/`baseline`)
-and the compiler assembly identity; hook mode is deliberately not serialized.
+Prepared artifacts stay on the selected tier. A cold baseline writer emits no
+counter, hook or tier-up check; a cold CPS writer emits CPS bodies directly.
+The header carries the tier tag (`cps`/`baseline`) and the compiler assembly
+identities; hook mode is deliberately not serialized.
 Consequently:
 
 * the baseline-only AVIF proof is unaffected and must stay forced baseline

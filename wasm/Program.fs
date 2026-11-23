@@ -1619,6 +1619,66 @@ let testStateDifferential () =
             Marshal.FreeHGlobal words
             Marshal.FreeHGlobal grown)
 
+    // Exercise wide tagged-byte accesses and intervening overlapping stores
+    // within a single CPS invocation, alongside the shared narrow tier cases.
+    let wideStoreMemory =
+        stateModule
+            [ ([ I32; I64 ], []); ([], [ I32 ]); ([ I32 ], [ I64 ]); ([], [ I64 ]) ]
+            [ (0, [ LocalGet 0; LocalGet 1; I64Store ma ])
+              (1, [ I32Const 32; I32Const 0x11223344; I32Store ma
+                    I32Const 33; I32Const 0xAA; I32Store8 ma
+                    I32Const 32; I32Load ma
+                    I32Const 34; I32Const 0xBB; I32Store8 ma ])
+              (2, [ LocalGet 0; I64Load ma ])
+              (3, [ I32Const 19; I64Load ma
+                    I32Const 20; I32Const 0x10; I32Store8 ma
+                    I32Const 19; I64Load ma; I64Xor ]) ]
+            [] [ { Min = 1; Max = Some 1 } ]
+            [ ("m", ExportMem 0); ("wide", ExportFunc 0); ("ordered", ExportFunc 1)
+              ("load", ExportFunc 2); ("loadAfterStore", ExportFunc 3) ]
+    use wideModule = compileTier "cps" "exported wide stores" wideStoreMemory
+    assertEqual "exported wide stores cps tier" "cps" wideModule.CompilationTier
+    let wideLen = 65536
+    let wideWords = Marshal.AllocHGlobal((wideLen + 8) * sizeof<int>)
+    try
+        NativeMemory.Clear(wideWords.ToPointer(), unativeint ((wideLen + 8) * sizeof<int>))
+        use instance = wideModule.Instantiate(wideWords, wideLen)
+        let call index args = instance.Invoke(index, args, wideWords, wideLen)
+        let slot address = Marshal.ReadInt32(wideWords, address * sizeof<int>)
+        let tagged byte = (byte <<< 3) ||| 1
+        call 0 [| 3L; -81985529216486896L |] |> ignore
+        for index, byte in [ 0x10; 0x32; 0x54; 0x76; 0x98; 0xBA; 0xDC; 0xFE ] |> List.indexed do
+            assertEqual (sprintf "cps unaligned i64 store tagged byte %d" index)
+                (tagged byte) (slot (3 + index))
+        assertEqual "cps overlapping store is visible to intervening load"
+            0x1122AA44L (call 1 [||])
+        for index, byte in [ 0x44; 0xAA; 0xBB; 0x11 ] |> List.indexed do
+            assertEqual (sprintf "cps ordered stores tagged byte %d" index)
+                (tagged byte) (slot (32 + index))
+        // Initialize through the JS-format backing, not through a Wasm store.
+        for index, byte in [ 0x10; 0x32; 0x54; 0x76; 0x98; 0xBA; 0xDC; 0xFE ] |> List.indexed do
+            Marshal.WriteInt32(wideWords, (19 + index) * sizeof<int>, tagged byte)
+        assertEqual "cps unaligned i64 load preserves high bits"
+            -81985529216486896L (call 2 [| 19L |])
+        Marshal.WriteInt32(wideWords, 26 * sizeof<int>, tagged 0x80)
+        assertEqual "cps i64 load sees backing mutation"
+            (Int64.MinValue + 0x00DCBA9876543210L) (call 2 [| 19L |])
+        assertEqual "cps repeated i64 load observes overlapping store"
+            0x2200L (call 3 [||])
+        assertTrap "cps crossing-end i64 load traps" WasmCompile.Trap.OutOfBounds
+            (fun () -> call 2 [| int64 (wideLen - 7) |] |> ignore)
+        // Include allocated slots beyond the logical end so an erroneous
+        // partial or unchecked write is observable on either side.
+        for index in 0 .. 11 do
+            Marshal.WriteInt32(wideWords, (wideLen - 4 + index) * sizeof<int>, tagged (0x40 + index))
+        assertTrap "cps crossing-end i64 store traps" WasmCompile.Trap.OutOfBounds
+            (fun () -> call 0 [| int64 (wideLen - 4); -81985529216486896L |] |> ignore)
+        for index in 0 .. 11 do
+            assertEqual (sprintf "cps crossing-end i64 leaves sentinel %d" index)
+                (tagged (0x40 + index)) (slot (wideLen - 4 + index))
+    finally
+        Marshal.FreeHGlobal wideWords
+
     // Private memory reuses the exported module's bodies and exports, only
     // without a memory export: the same movsx/movzx narrow loads and raw
     // 8/16-bit stores must run against private native backing, and its bytes

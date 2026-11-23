@@ -391,38 +391,17 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
                         success (HL.PtrAdd(ctx.MemBase, displacement)),
                         trap memory TrapReason.OutOfBounds))
 
-// An exported ArrayBuffer stores each logical byte in a 32-bit Smi slot.
-// Bind the backing address only inside the checked operation, after its guard.
-let private withByteSlots ctx ptr emit =
-    let baseId = Ident.genStated (fresh ctx "byte_slots") ValueKind.RawAddr
-    let slot i =
-        if i = 0 then HL.Var baseId
-        else HL.PtrAdd(HL.Var baseId, HL.Const (int64 i * 4L))
-    HL.Let([baseId], ptr, emit slot)
+// A checked exported backing holds each logical byte in a 32-bit Smi slot.
+// Bounds and 4x scaling are established by checkedAddress before either
+// primitive runs. Narrow-load sign/zero extension stays with the caller.
+let private loadTaggedBytes ptr count =
+    HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+        (WasmEngine.WasmPack.loadBuiltinName count) [ptr]
 
-let private loadTaggedBytes ctx ptr count =
-    withByteSlots ctx ptr (fun slot ->
-        let byte i =
-            let word = HL.Load(W32, LoadKind.stated ValueKind.Int, slot i)
-            HL.Op(IShrU W32, [word; HL.Const 3L]) // a zero-filled slot also decodes to zero
-        let mutable bits = byte 0
-        for i = 1 to count - 1 do
-            let shifted = HL.Op(IShl W64, [byte i; HL.Const (int64 i * 8L)])
-            bits <- HL.Op(IOr W64, [bits; shifted])
-        bits)
-
-let private storeTaggedBytes ctx ptr count value body =
-    let bits = Ident.genStated (fresh ctx "store_bits") ValueKind.Int
-    withByteSlots ctx ptr (fun slot ->
-        let mutable stores = body
-        for i = count - 1 downto 0 do
-            let shifted =
-                if i = 0 then HL.Var bits
-                else HL.Op(IShrU W64, [HL.Var bits; HL.Const (int64 i * 8L)])
-            let b = HL.Op(IAnd W32, [shifted; HL.Const 255L])
-            let smi = HL.Op(IOr W32, [HL.Op(IShl W32, [b; HL.Const 3L]); HL.Const 1L])
-            stores <- HL.Seq(HL.Store(W32, slot i, smi), stores)
-        HL.Let([bits], value, stores))
+let private storeTaggedBytes ptr count value body =
+    HL.Seq(HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+               (WasmEngine.WasmPack.storeBuiltinName count) [ptr; value],
+           body)
 
 let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
     let kind = LoadKind.stated ValueKind.Int
@@ -433,7 +412,7 @@ let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
         let wrap body =
             checkedAddress ctx memory memArg widthBytes addr (fun ptr ->
                 let bits =
-                    if memory.TaggedBytes then loadTaggedBytes ctx ptr widthBytes
+                    if memory.TaggedBytes then loadTaggedBytes ptr widthBytes
                     else HL.Load(width, kind, ptr)
                 HL.Let([value], extend bits, body))
         wrap, push ctx (HL.Var value)
@@ -444,7 +423,7 @@ let private translateStore (ctx: Context) memArg width widthBytes addr value =
         | None -> HL.Seq(HL.Store(width, memAddr ctx memArg addr, value), body)
         | Some memory ->
             checkedAddress ctx memory memArg widthBytes addr (fun ptr ->
-                if memory.TaggedBytes then storeTaggedBytes ctx ptr widthBytes value body
+                if memory.TaggedBytes then storeTaggedBytes ptr widthBytes value body
                 else HL.Seq(HL.Store(width, ptr, value), body))
     wrap
 
@@ -1688,6 +1667,8 @@ let private makeValidatedUnit (validated: WasmEngine.Validation.ValidatedModule)
 /// definitions share the module index space; only the requested function is
 /// translated here, so a single hot function can be recompiled without
 /// rebuilding every unit of the module.
+/// Call WasmEngine.WasmPack.install() before passing this checked module
+/// directly to Pipeline.compile; translation itself never mutates backend packs.
 let internal translateValidatedUnit (validated: WasmEngine.Validation.ValidatedModule)
                                     (functionIndex: int) : HL.Module =
     let m = WasmEngine.Validation.moduleAst validated
@@ -1704,6 +1685,8 @@ let internal translateValidatedUnit (validated: WasmEngine.Validation.ValidatedM
             (translateFuncWithMemory (Some layout) types m i m.Code.[i]) functionIndex
 
 /// Each unit owns one closed function; only its native host entry reads CtxPtr.
+/// Direct Pipeline.compile consumers must call WasmEngine.WasmPack.install()
+/// first. Compile.fs does this on every CPS entry, including cold and tier-up.
 let internal translateValidatedUnits (validated: WasmEngine.Validation.ValidatedModule) : seq<HL.Module> =
     let m = WasmEngine.Validation.moduleAst validated
     let types = moduleTypes true m
@@ -2040,6 +2023,7 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
 /// The side entry's HL module, raising for a declined site so a caller that
 /// already committed to publishing that site fails loudly instead of silently
 /// falling back.
+/// A direct Pipeline.compile consumer must install WasmEngine.WasmPack first.
 let internal translateValidatedOsr (validated: WasmEngine.Validation.ValidatedModule)
                                    (functionIndex: int) (loopOrdinal: int) : HL.Module =
     match translateOsrEntry validated functionIndex loopOrdinal with
