@@ -208,53 +208,35 @@ module X64 =
            0x85uy
            modrm 0b11 (Reg.low3 b) (Reg.low3 a) |]
 
-    /// JE rel32 (jump if equal)
-    let jeRel32 (offset: int32) =
+    /// Jcc rel32: 0F <cc> <rel32>. The condition is the low byte of the 0F xx
+    /// pair (0x84 JE, 0x85 JNE, 0x80 JO, 0x8C JL, 0x8D JGE, 0x8E JLE, 0x83 JAE).
+    let private jccRel32 (opcode: byte) (offset: int32) =
         let arr = Array.zeroCreate<byte> 6
         arr.[0] <- 0x0Fuy
-        arr.[1] <- 0x84uy
+        arr.[1] <- opcode
         writeInt32LE arr 2 offset
         arr
+
+    /// JE rel32 (jump if equal)
+    let jeRel32 (offset: int32) = jccRel32 0x84uy offset
 
     /// JNE rel32 (jump if not equal)
-    let jneRel32 (offset: int32) =
-        let arr = Array.zeroCreate<byte> 6
-        arr.[0] <- 0x0Fuy
-        arr.[1] <- 0x85uy
-        writeInt32LE arr 2 offset
-        arr
+    let jneRel32 (offset: int32) = jccRel32 0x85uy offset
 
     /// JO rel32 (jump if overflow)
-    let joRel32 (offset: int32) =
-        let arr = Array.zeroCreate<byte> 6
-        arr.[0] <- 0x0Fuy
-        arr.[1] <- 0x80uy
-        writeInt32LE arr 2 offset
-        arr
+    let joRel32 (offset: int32) = jccRel32 0x80uy offset
 
     /// JL rel32 (jump if less, signed)
-    let jlRel32 (offset: int32) =
-        let arr = Array.zeroCreate<byte> 6
-        arr.[0] <- 0x0Fuy
-        arr.[1] <- 0x8Cuy
-        writeInt32LE arr 2 offset
-        arr
+    let jlRel32 (offset: int32) = jccRel32 0x8Cuy offset
 
     /// JGE rel32 (jump if greater or equal, signed)
-    let jgeRel32 (offset: int32) =
-        let arr = Array.zeroCreate<byte> 6
-        arr.[0] <- 0x0Fuy
-        arr.[1] <- 0x8Duy
-        writeInt32LE arr 2 offset
-        arr
+    let jgeRel32 (offset: int32) = jccRel32 0x8Duy offset
 
     /// JLE rel32 (jump if less or equal, signed)
-    let jleRel32 (offset: int32) =
-        let arr = Array.zeroCreate<byte> 6
-        arr.[0] <- 0x0Fuy
-        arr.[1] <- 0x8Euy
-        writeInt32LE arr 2 offset
-        arr
+    let jleRel32 (offset: int32) = jccRel32 0x8Euy offset
+
+    /// JAE rel32 (jump if above or equal, unsigned; carry clear)
+    let jaeRel32 (offset: int32) = jccRel32 0x83uy offset
 
     /// IMUL r64, r64
     let imulRegReg (dst: Reg) (src: Reg) =

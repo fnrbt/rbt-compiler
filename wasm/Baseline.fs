@@ -17,10 +17,15 @@
 /// and grow publishes a new length only when the unsigned page request is
 /// within this module's checked maximum, so the reserved backing (the same
 /// policy the checked tier relies on) is never addressed past its allocation.
-/// A direct call uses the module descriptor slot
-/// of its (exported or private) target; imports and indirect calls are
-/// rejected. Anything else is rejected by name; there is no lowering through
-/// IR, CPS or the optimizing code generator, and no fallback to those tiers.
+/// A direct call uses the module descriptor slot of its (exported or private)
+/// target. A fixed table (one funcref table, active constant-offset element
+/// segments of defined functions, no imports) is admitted too: `call_indirect`
+/// checks the u32 table index against the fixed length, reads the slot as a
+/// 32-bit module function index, rejects -1, then compares the target
+/// descriptor's canonical structural type id with the site's before entering
+/// the same body entry a direct call uses. Imports are rejected. Anything else
+/// is rejected by name; there is no lowering through IR, CPS or the optimizing
+/// code generator, and no fallback to those tiers.
 ///
 /// Loop headers consume the validated loop-site metadata produced by
 /// WasmEngine.Validation (stable per-function site ids plus the operand-stack
@@ -116,6 +121,56 @@ type private CallInfo =
     { Arity: int
       HasResult: bool }
 
+/// Compile-time facts of one type entry. `Admitted` is false for a signature
+/// this emitter cannot call indirectly; it is not a module-level rejection, so
+/// a wide type that no `call_indirect` names never blocks admission.
+type private TypeShape =
+    { Arity: int
+      HasResult: bool
+      Admitted: bool }
+
+/// Module-wide data an indirect call needs at compile time: the validated type
+/// list (for named rejection messages), one precomputed shape per type entry,
+/// its canonical structural ids (`WasmEngine.ToIR.canonicalTypeIds`, the same
+/// mapping the descriptor table carries) and the fixed table length. Shapes and
+/// canonical ids are resolved once per module, so an indirect site walks no
+/// parameter list and bakes one imm32; no search happens per call.
+type private ModuleShape =
+    { Types: FuncType[]
+      Canonical: int[]
+      Shapes: TypeShape[]
+      TableLength: int }
+
+let private resultAdmitted (results: ValType list) =
+    match results with
+    | [] | [ I32 ] -> true
+    | _ -> false
+
+let private typeShapes (types: FuncType[]) : TypeShape[] =
+    types
+    |> Array.map (fun signature ->
+        { Arity = signature.Params.Length
+          HasResult = not signature.Results.IsEmpty
+          Admitted =
+            List.forall ((=) I32) signature.Params
+            && resultAdmitted signature.Results })
+
+/// Resolve and admit the static signature of a `call_indirect` site. Runs for
+/// dead code too, so a wide signature named only by an unreachable indirect
+/// call fails closed instead of being silently dropped.
+let private indirectSignature (shape: ModuleShape) (typeIdx: int) (tableIdx: int) : TypeShape =
+    if tableIdx <> 0 then
+        reject (sprintf "call_indirect table index %d is not admitted" tableIdx)
+    if typeIdx < 0 || typeIdx >= shape.Shapes.Length then
+        reject (sprintf "call_indirect type index %d is out of range" typeIdx)
+    let target = shape.Shapes.[typeIdx]
+    if not target.Admitted then
+        let signature = shape.Types.[typeIdx]
+        if not (List.forall ((=) I32) signature.Params) then
+            reject "call_indirect signature declares a non-i32 parameter"
+        reject "call_indirect signature must return nothing or a single i32"
+    target
+
 type private Analysis =
     { MaxDepth: int
       DeclaredLocals: int
@@ -154,6 +209,8 @@ type private ScanState =
       Sites: LoopSite[]
       /// Shape of every defined function, indexed by module function index.
       Calls: CallInfo[]
+      /// Types, canonical ids and fixed table length for indirect calls.
+      Shape: ModuleShape
       /// Declared globals in module index order (imports are rejected).
       Globals: GlobalType[]
       /// Whether the module declares linear memory.
@@ -236,6 +293,7 @@ let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (i
     | I32Store _ | I32Store8 _ | I32Store16 _ -> checkMemory state
     | MemorySize | MemoryGrow -> checkMemory state
     | Call target -> callInfo state target |> ignore
+    | CallIndirect(typeIdx, tableIdx) -> indirectSignature state.Shape typeIdx tableIdx |> ignore
     | Block(bt, body) ->
         blockResult bt |> ignore
         for nested in body do scanDead state paramCount declared nested
@@ -365,6 +423,12 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
                 if info.HasResult then
                     d <- d + 1
                     bumpDepth state d
+            | CallIndirect(typeIdx, tableIdx) ->
+                let target = indirectSignature state.Shape typeIdx tableIdx
+                d <- d - target.Arity - 1
+                if target.HasResult then
+                    d <- d + 1
+                    bumpDepth state d
             | Return -> live <- false
             | Unreachable -> live <- false
             | other -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
@@ -373,12 +437,14 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
     d, live
 
 let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (calls: CallInfo[])
-                        (globals: GlobalType[]) (hasMemory: bool) (hasResult: bool) (body: Instr list) : Analysis =
+                        (shape: ModuleShape) (globals: GlobalType[]) (hasMemory: bool) (hasResult: bool)
+                        (body: Instr list) : Analysis =
     let state =
         { MaxDepth = 0
           SiteCursor = 0
           Sites = sites
           Calls = calls
+          Shape = shape
           Globals = globals
           HasMemory = hasMemory
           Loops = Dictionary<Instr, LoopSiteUse>(HashIdentity.Reference)
@@ -423,6 +489,8 @@ type private EmitState =
       ParamCount: int
       /// Shape of every defined function, indexed by module function index.
       Calls: CallInfo[]
+      /// Types, canonical ids and fixed table length for indirect calls.
+      Shape: ModuleShape
       /// Whether this body's function returns one i32 (false for void).
       HasResult: bool
       /// An exported memory backs each logical byte with a tagged Smi slot.
@@ -436,7 +504,10 @@ type private EmitState =
       /// Active construct frames; innermost at Frames.[top-1].
       Frames: FrameInfo[]
       mutable Depth: int
-      mutable NextLabel: int }
+      mutable NextLabel: int
+      /// Set when this body actually enters a `call_indirect`; gating keeps the
+      /// three indirect trap stubs out of bodies that cannot reach them.
+      mutable IndirectUsed: bool }
 
 let private pushEmitFrame (state: EmitState) (top: int) (frame: FrameInfo) =
     if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
@@ -772,27 +843,15 @@ let private emitBranchAction (state: EmitState) (top: int) (depth: int) (valueSl
                 storeSlot state Reg.RAX frame.Floor
             state.Chunk.Jump(X64.jmpRel32 0, frame.EndLabel)
 
-/// Checked direct call to a *defined* function (imports are rejected at
-/// admission, indirect calls are not lowered). The callee's native body entry
-/// is read from the module descriptor table -- 16-byte slots of (body pointer,
-/// canonical type id) published at [instance + LinkTableOffset] -- and entered
-/// with the checked internal convention: unused target slot, instance,
-/// depth-1, then the arguments. Entry work/fuel are charged by the callee's
-/// own guard, which is the same accounting as the checked tier's guardEntry.
-///
-/// Arguments are pushed straight from this frame's operand slots; there is no
-/// scratch area, so a recursive caller's operands stay in its own frame. After
-/// return the invocation's trap cell is checked *before* any following
-/// instruction; a callee trap jumps to the function's `trapPropagate` stub,
-/// which returns 0 without rewriting the reason (the callee already stored it).
-let private emitCall (state: EmitState) (target: int) =
-    let info =
-        if target < 0 || target >= state.Calls.Length then
-            reject (sprintf "call target %d is out of range" target)
-        state.Calls.[target]
-    let baseDepth = state.Depth - info.Arity
-    // Reverse order matches the body's [rbp+40+8i] parameter slots.
-    for index in info.Arity - 1 .. -1 .. 0 do
+/// The checked internal call frame, shared by direct and indirect calls:
+/// arguments pushed in reverse (so parameter 0 lands at [rbp+40]), then
+/// depth-1, the instance and the unused target slot. Arguments come straight
+/// from this frame's operand slots; there is no scratch area, so a recursive
+/// caller's operands stay in its own frame. Entry work/fuel are charged by the
+/// callee's own guard, which is the same accounting as the checked tier's
+/// guardEntry.
+let private emitCallArguments (state: EmitState) (baseDepth: int) (arity: int) =
+    for index in arity - 1 .. -1 .. 0 do
         state.Chunk.Emit(mov32RegMemDisp32 Reg.R10 Reg.RBP (slotOffset (baseDepth + index)))
         state.Chunk.Emit(X64.push Reg.R10)
     // Depth belongs to the call chain: the callee receives depth-1 and its
@@ -801,14 +860,15 @@ let private emitCall (state: EmitState) (target: int) =
     state.Chunk.Emit(X64.subImmBest Reg.R10 1)
     state.Chunk.Emit(X64.push Reg.R10)
     state.Chunk.Emit(X64.push Reg.RBX)
-    // The callee never reads its target slot; the descriptor pointer is only
-    // used here to find the body entry.
+    // The callee never reads its target slot.
     state.Chunk.Emit(pushImm8 0y)
-    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.LinkTableOffset))
-    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 (target * 16)))
-    state.Chunk.Emit(X64.callReg Reg.RAX)
-    // Skipping the rsp cleanup on the trap path is safe: emitEpilogue resets
-    // RSP from RBP, so the pushed argument area is discarded.
+
+/// Complete a call after the `call` instruction: check the invocation's trap
+/// cell before any following instruction, propagate a callee trap, otherwise
+/// discard the argument area and leave the result (if any) in its slot.
+/// Skipping the rsp cleanup on the trap path is safe: emitEpilogue resets RSP
+/// from RBP, so the pushed argument area is discarded.
+let private emitCallResult (state: EmitState) (baseDepth: int) (arity: int) (hasResult: bool) =
     let ok = newLabel state "call_ok"
     state.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
     state.Chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
@@ -816,11 +876,65 @@ let private emitCall (state: EmitState) (target: int) =
     state.Chunk.Jump(X64.jeRel32 0, ok)
     state.Chunk.Jump(X64.jmpRel32 0, "trapPropagate")
     state.Chunk.Label ok
-    state.Chunk.Emit(X64.addImm32 Reg.RSP (int32 (8 * (info.Arity + 3))))
+    state.Chunk.Emit(X64.addImm32 Reg.RSP (int32 (8 * (arity + 3))))
     state.Depth <- baseDepth
-    if info.HasResult then
+    if hasResult then
         storeSlot state Reg.RAX baseDepth
         state.Depth <- baseDepth + 1
+
+/// Checked direct call to a *defined* function (imports are rejected at
+/// admission). The callee's body entry is read from the module descriptor
+/// table at [instance + LinkTableOffset], 16-byte slots of (body pointer,
+/// canonical type id), and entered with the shared call frame.
+let private emitCall (state: EmitState) (target: int) =
+    let info =
+        if target < 0 || target >= state.Calls.Length then
+            reject (sprintf "call target %d is out of range" target)
+        state.Calls.[target]
+    let baseDepth = state.Depth - info.Arity
+    emitCallArguments state baseDepth info.Arity
+    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.LinkTableOffset))
+    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 (target * 16)))
+    state.Chunk.Emit(X64.callReg Reg.RAX)
+    emitCallResult state baseDepth info.Arity info.HasResult
+
+/// Checked indirect call through the fixed instance table. The table holds
+/// 32-bit module function indices (-1 for null); the descriptor table holds
+/// 16-byte (body entry, canonical type id) slots indexed by that function
+/// index. Checks run before the value they guard touches: u32 bounds before
+/// the table read, null before the descriptor, the canonical signature id
+/// before the target entry is loaded. Traps use the same shared cell as a
+/// callee trap and propagate exactly like a direct call.
+let private emitCallIndirect (state: EmitState) (typeIdx: int) (tableIdx: int) =
+    let target = indirectSignature state.Shape typeIdx tableIdx
+    let arity = target.Arity
+    let hasResult = target.HasResult
+    let baseDepth = state.Depth - arity - 1
+    state.IndirectUsed <- true
+    // The table index is the top operand and its bit pattern is a u32: one
+    // unsigned compare rejects 0xFFFFFFFF and every index at or past the end
+    // of a zero-length table.
+    loadSlot state Reg.RAX (state.Depth - 1)
+    state.Chunk.Emit(X64.cmpImm32 Reg.RAX (int32 state.Shape.TableLength))
+    state.Chunk.Jump(X64.jaeRel32 0, "trapTableBounds")
+    state.Chunk.Emit(movRegMemDisp32 Reg.RCX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.TableOffset))
+    state.Chunk.Emit(movsxdRegMemSibDisp8 Reg.R10 Reg.RCX Reg.RAX 4 0y)
+    // -1 is the null element; any real entry is a small non-negative index.
+    state.Chunk.Emit(X64.cmpImm32 Reg.R10 -1)
+    state.Chunk.Jump(X64.jeRel32 0, "trapNullElement")
+    // descriptor = link table base + target*16
+    state.Chunk.Emit(X64.shlImm Reg.R10 4)
+    state.Chunk.Emit(movRegMemDisp32 Reg.RDX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.LinkTableOffset))
+    state.Chunk.Emit(X64.addRegReg Reg.RDX Reg.R10)
+    // The stored id is the callee's canonical structural type, so duplicate
+    // equal type entries match; the static id is this site's canonical index.
+    state.Chunk.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 8)
+    state.Chunk.Emit(X64.cmpImm32 Reg.R11 (int32 state.Shape.Canonical.[typeIdx]))
+    state.Chunk.Jump(X64.jneRel32 0, "trapSignatureMismatch")
+    emitCallArguments state baseDepth arity
+    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RDX 0)
+    state.Chunk.Emit(X64.callReg Reg.RAX)
+    emitCallResult state baseDepth arity hasResult
 
 let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : bool =
     let mutable live = true
@@ -882,6 +996,8 @@ let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : boo
                 live <- false
             | Call target ->
                 emitCall state target
+            | CallIndirect(typeIdx, tableIdx) ->
+                emitCallIndirect state typeIdx tableIdx
             | Return ->
                 if state.HasResult then loadSlot state Reg.RAX (state.Depth - 1)
                 emitEpilogue state.Chunk
@@ -968,7 +1084,8 @@ and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallb
         emitBranchAction state top depth valueSlot
 
 let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (hasResult: bool)
-                         (hostArity: int voption) (calls: CallInfo[]) (tagged: bool) (maxPages: int)
+                         (hostArity: int voption) (calls: CallInfo[]) (shape: ModuleShape)
+                         (tagged: bool) (maxPages: int)
                          (analysis: Analysis) (body: Instr list) : byte[] * int * int =
     let frameBytes = ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + 15) / 16) * 16
     if frameBytes > maxFrameBytes then
@@ -987,6 +1104,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
           MaxDepth = analysis.MaxDepth
           ParamCount = paramCount
           Calls = calls
+          Shape = shape
           HasResult = hasResult
           Tagged = tagged
           MaxPages = maxPages
@@ -994,7 +1112,8 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
           Exits = analysis.Exits
           Frames = Array.zeroCreate<FrameInfo> MaxControlNesting
           Depth = 0
-          NextLabel = 0 }
+          NextLabel = 0
+          IndirectUsed = false }
     emitSeq state 0 body |> ignore
     // A reachable fallthrough has exactly the declared result in slot 0.
     if hasResult then loadSlot state Reg.RAX 0
@@ -1009,6 +1128,10 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
     emitTrap chunk "trapFuel" WasmEngine.ToIR.TrapReason.FuelExhausted
     emitTrap chunk "trapUnreachable" WasmEngine.ToIR.TrapReason.Unreachable
     emitTrap chunk "trapOutOfBounds" WasmEngine.ToIR.TrapReason.OutOfBounds
+    if state.IndirectUsed then
+        emitTrap chunk "trapTableBounds" WasmEngine.ToIR.TrapReason.TableBounds
+        emitTrap chunk "trapNullElement" WasmEngine.ToIR.TrapReason.NullElement
+        emitTrap chunk "trapSignatureMismatch" WasmEngine.ToIR.TrapReason.SignatureMismatch
     // Callee traps are propagated, never rewritten: the failing body already
     // stored the reason in the invocation's shared trap cell.
     chunk.Label "trapPropagate"
@@ -1035,8 +1158,21 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
     if isNull (box validated) then nullArg (nameof validated)
     let module' = WasmEngine.Validation.moduleAst validated
     if not module'.Imports.IsEmpty then reject "function imports are not admitted by the baseline emitter"
-    if not module'.Tables.IsEmpty || not module'.Elements.IsEmpty then
-        reject "tables and element segments are not admitted by the baseline emitter"
+    // MVP has at most one funcref table, already enforced by the decoder. The
+    // instance table is fixed for its lifetime (no table.grow), so its length
+    // is a compile-time constant carried in ModuleShape. Active element
+    // segments are admitted as validated: constant i32 offsets into table 0 of
+    // defined function indices. An element range past the declared minimum
+    // leaves initialTable None; instantiation then raises TableBounds before
+    // any body runs, exactly as the checked tier does.
+    if module'.Tables.Length > 1 then
+        reject "multiple tables are not admitted by the baseline emitter"
+    for element in module'.Elements do
+        if element.TableIdx <> 0 then
+            reject (sprintf "element segment for table %d is not admitted" element.TableIdx)
+        match element.Offset with
+        | [ I32Const _ ] -> ()
+        | _ -> reject "only constant element segment offsets are admitted"
     // MVP allows at most one memory; a second would make every access ambiguous.
     if module'.Memories.Length > 1 then
         reject "multiple memories are not admitted by the baseline emitter"
@@ -1056,6 +1192,17 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
     let charges = WasmEngine.Validation.functionCharges validated
     let code = module'.Code
     let types = List.toArray module'.Types
+    let tableLength =
+        match WasmEngine.Validation.initialTable validated with
+        | Some slots -> slots.Length
+        | None -> 0
+    // Canonical structural ids, computed once per module by the same helper
+    // the descriptor table uses (first index of each equal signature).
+    let shape : ModuleShape =
+        { Types = types
+          Canonical = WasmEngine.ToIR.canonicalTypeIds types
+          Shapes = typeShapes types
+          TableLength = tableLength }
     let count = code.Length
     if signatures.Length <> count then
         reject "baseline unit count does not match defined function count"
@@ -1104,9 +1251,9 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
         if charge <= 0 then reject (sprintf "function %d has no entry charge" index)
         let hasResult = not signature.Results.IsEmpty
         let sites = WasmEngine.Validation.functionLoopSites validated index
-        let analysis = analyzeBody paramCount declared sites calls globals hasMemory hasResult func.Body
+        let analysis = analyzeBody paramCount declared sites calls shape globals hasMemory hasResult func.Body
         let bytes, body, main =
-            emitFunction maxFrameBytes charge paramCount hasResult hostArity calls tagged maxPages analysis func.Body
+            emitFunction maxFrameBytes charge paramCount hasResult hostArity calls shape tagged maxPages analysis func.Body
         total <- total + bytes.Length
         if total > maxEmittedBytes then
             reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)

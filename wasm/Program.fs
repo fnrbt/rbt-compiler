@@ -1673,6 +1673,271 @@ let testStateDifferential () =
 
     printfn "PASS state differential (globals|memory|narrow|unaligned|offsets|traps|views|size|grow|cap)"
 
+// ============================================================================
+// Fixed tables and call_indirect through the shared descriptors
+// ============================================================================
+
+/// One validated module with a fixed funcref table, one mutable i32 global and
+/// function exports. The page fixture in tests/compat/test_wasm_tier.html
+/// encodes the same shapes independently.
+let private tableModule (types: (ValType list * ValType list) list)
+                        (bodies: (int * Locals list * Instr list) list)
+                        (globals: Global list) (tableMin: int) (elements: Elem list)
+                        (exports: (string * ExportDesc) list) =
+    { emptyModule with
+        Types = [ for parameters, results in types -> { Params = parameters; Results = results } ]
+        Functions = bodies |> List.map (fun (typeIndex, _, _) -> typeIndex)
+        Code = [ for typeIndex, locals, body in bodies -> { TypeIdx = typeIndex; Locals = locals; Body = body } ]
+        Globals = globals
+        Tables = [ { ElemType = 0x70uy; Limits = { Min = tableMin; Max = None } } ]
+        Elements = elements
+        Exports = [ for exportName, desc in exports -> { Name = exportName; Desc = desc } ] }
+    |> generate
+
+/// Independent differential proof for fixed tables and call_indirect. The same
+/// validated bytes run under forced baseline and forced CPS and must agree on
+/// values, exported-table reads and trap kinds.
+///
+/// One callsite selects two type-0 targets; the callsite's immediate names a
+/// duplicate of type 0, so structurally equal signatures must compare by the
+/// canonical id. A void target and a void callsite stay supported while a
+/// same-arity/different-result target traps SignatureMismatch in both
+/// directions. The mutable counter makes dispatch checks observable: a null,
+/// out-of-bounds or mismatched slot must run neither the target body nor the
+/// caller suffix, and the next root call recovers. Indirect recursion checks
+/// the 32-frame depth boundary; a branching indirect tree checks the shared
+/// work counter. A zero-length table reports TableBounds for every index, and
+/// table.get exposes unexported but table-visible functions (a private
+/// non-table function has no host wrapper).
+let testTableDifferential () =
+    let compileTier tier name bytes =
+        withTier tier (fun () -> new WasmCompile.CompiledModule(validatedOrFail name bytes))
+    let bothTiers name bytes
+            (run: string -> WasmCompile.CompiledModule -> unit) =
+        use cpsModule = compileTier "cps" name bytes
+        use baselineModule = compileTier "baseline" name bytes
+        assertEqual (name + " cps tier") "cps" cpsModule.CompilationTier
+        assertEqual (name + " baseline tier") "baseline" baselineModule.CompilationTier
+        run "cps" cpsModule
+        run "baseline" baselineModule
+
+    let counter : Global = { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] }
+    // Types: 0 (i32,i32)->i32, 1 (i32,i32)->void, 2 (i32)->i32,
+    // 3 duplicate of 0, 4 (i32,i32,i32)->i32, 5 ()->i32, 6 (i32,i32,i32)->void.
+    let mainTypes =
+        [ ([ I32; I32 ], [ I32 ])
+          ([ I32; I32 ], [])
+          ([ I32 ], [ I32 ])
+          ([ I32; I32 ], [ I32 ])
+          ([ I32; I32; I32 ], [ I32 ])
+          ([], [ I32 ])
+          ([ I32; I32; I32 ], []) ]
+    let mainBodies =
+        // 0 run: base stays live under the call; arguments are reversed.
+        [ (0, [], [ LocalGet 0; I32Const 7; I32Mul
+                    LocalGet 1; LocalGet 0
+                    LocalGet 0; I32Const 1; I32And
+                    CallIndirect(3, 0)
+                    I32Sub
+                    GlobalGet 0; I32Const 100; I32Add; GlobalSet 0
+                    GlobalGet 0; I32Add ])
+          (0, [], [ GlobalGet 0; I32Const 1; I32Add; GlobalSet 0
+                    LocalGet 0; LocalGet 1; I32Sub ])
+          (3, [], [ GlobalGet 0; I32Const 1; I32Add; GlobalSet 0
+                    LocalGet 0; I32Const 10; I32Mul; LocalGet 1; I32Sub ])
+          (1, [], [ GlobalGet 0; I32Const 1; I32Add; GlobalSet 0 ])
+          (4, [], [ LocalGet 1; LocalGet 2; LocalGet 0; CallIndirect(0, 0)
+                    GlobalGet 0; I32Const 100; I32Add; GlobalSet 0
+                    GlobalGet 0; I32Add ])
+          (5, [], [ GlobalGet 0 ])
+          (5, [], [ I32Const 0; GlobalSet 0; GlobalGet 0 ])
+          (2, [], [ LocalGet 0; I32Eqz
+                    If(BlockVal I32, [ I32Const 0 ]
+                       , [ LocalGet 0; I32Const 1; I32Sub
+                           I32Const 5; CallIndirect(2, 0) ]) ])
+          (2, [ { Count = 1; Type = I32 } ],
+                [ LocalGet 0; I32Eqz
+                  If(BlockVal I32, [ I32Const 1 ]
+                     , [ LocalGet 0; I32Const 1; I32Sub; LocalTee 1
+                         I32Const 6; CallIndirect(2, 0)
+                         LocalGet 1
+                         I32Const 6; CallIndirect(2, 0)
+                         I32Add ]) ])
+          (0, [], [ LocalGet 0; LocalGet 1; I32Add ])
+          (0, [], [ Loop(BlockEmpty, [ Br 0 ]); I32Const 0 ])
+          (0, [], [ LocalGet 0; LocalGet 1; I32Add ])
+          (6, [], [ LocalGet 1; LocalGet 2; LocalGet 0; CallIndirect(1, 0)
+                    GlobalGet 0; I32Const 100; I32Add; GlobalSet 0 ]) ]
+    let mainTable =
+        tableModule mainTypes mainBodies [ counter ] 9
+            [ { TableIdx = 0; Offset = [ I32Const 0 ]; FuncIdxs = [ 1; 2 ] }
+              { TableIdx = 0; Offset = [ I32Const 3 ]; FuncIdxs = [ 3; 10; 7; 8; 9 ] } ]
+            [ ("run", ExportFunc 0); ("sub", ExportFunc 1)
+              ("callAt", ExportFunc 4); ("count", ExportFunc 5); ("reset", ExportFunc 6)
+              ("rec", ExportFunc 7); ("tree", ExportFunc 8); ("callVoidAt", ExportFunc 12)
+              ("t", ExportTable 0) ]
+    bothTiers "fixed table differential" mainTable (fun tier module' ->
+        use first = module'.Instantiate()
+        use second = module'.Instantiate()
+        // Exported table: fixed slots, null holes, and out-of-range reads.
+        assertEqual (tier + " table length") 9 first.TableLength
+        assertEqual (tier + " table slots")
+            [| 1; 2; -1; 3; 10; 7; 8; 9; -1 |]
+            [| for slot in 0 .. 8 -> first.TableFunction slot |]
+        assertTrap (tier + " table read past the end") WasmCompile.Trap.TableBounds
+            (fun () -> first.TableFunction(9) |> ignore)
+        // A table-visible function that is not a named export still has a host
+        // wrapper; a private non-table function does not.
+        let tableOnly = first.CallableSignature(9)
+        assertEqual (tier + " table-only callable signature") (2, 0, true)
+            (tableOnly.Arity, tableOnly.F64ParameterMask, tableOnly.ReturnsI32)
+        assertEqual (tier + " table-only function arguments") 5L (first.Invoke(9, [| 2; 3 |]))
+        assertNotExposed (tier + " private non-table function") first 11
+        // One callsite, two targets, reversed arguments and a live base. The
+        // callsite names type 3 while the targets declare type 0 and type 3.
+        assertEqual (tier + " reset counter") 0L (first.Invoke(6, [||]))
+        assertEqual (tier + " callsite target B order") 183L (first.Invoke(0, [| 19; 7 |]))
+        assertEqual (tier + " target and suffix ran once") 101L (first.Invoke(5, [||]))
+        assertEqual (tier + " reset before target A") 0L (first.Invoke(6, [||]))
+        assertEqual (tier + " callsite target A order") 238L (first.Invoke(0, [| 18; 7 |]))
+        assertEqual (tier + " target A counter and suffix") 101L (first.Invoke(5, [||]))
+        // Directly addressed slots prove argument order independently.
+        assertEqual (tier + " reset before direct slots") 0L (first.Invoke(6, [||]))
+        assertEqual (tier + " slot zero argument order") 89L (first.Invoke(4, [| 0; 7; 19 |]))
+        assertEqual (tier + " reset before slot one") 0L (first.Invoke(6, [||]))
+        assertEqual (tier + " slot one argument order") 152L (first.Invoke(4, [| 1; 7; 19 |]))
+        assertEqual (tier + " direct slots counter") 101L (first.Invoke(5, [||]))
+        // Each trap kind leaves the counter untouched: neither the would-be
+        // target nor the caller suffix ran, and dispatch recovered afterwards.
+        let trappedCounter reason name run =
+            assertEqual (tier + " reset before " + name) 0L (first.Invoke(6, [||]))
+            assertTrap (tier + " " + name) reason run
+            assertEqual (tier + " " + name + " skipped target and suffix") 0L (first.Invoke(5, [||]))
+        trappedCounter WasmCompile.Trap.NullElement "null slot"
+            (fun () -> first.Invoke(4, [| 2; 7; 19 |]) |> ignore)
+        trappedCounter WasmCompile.Trap.TableBounds "out-of-range slot"
+            (fun () -> first.Invoke(4, [| 9; 7; 19 |]) |> ignore)
+        trappedCounter WasmCompile.Trap.TableBounds "negative u32 slot"
+            (fun () -> first.Invoke(4, [| -1; 7; 19 |]) |> ignore)
+        trappedCounter WasmCompile.Trap.SignatureMismatch "void target at i32 callsite"
+            (fun () -> first.Invoke(4, [| 3; 7; 19 |]) |> ignore)
+        trappedCounter WasmCompile.Trap.SignatureMismatch "i32 target at void callsite"
+            (fun () -> first.Invoke(12, [| 0; 7; 19 |]) |> ignore)
+        assertEqual (tier + " recovery after dispatch traps") 89L (first.Invoke(4, [| 0; 7; 19 |]))
+        assertEqual (tier + " recovery counter") 101L (first.Invoke(5, [||]))
+        // The void signature stays supported on a matching target.
+        assertEqual (tier + " reset before void success") 0L (first.Invoke(6, [||]))
+        first.Invoke(12, [| 3; 5; 6 |]) |> ignore
+        assertEqual (tier + " void target and suffix") 101L (first.Invoke(5, [||]))
+        // A target that never returns propagates its own reason and skips the
+        // caller suffix; the instance recovers on the next root call.
+        assertEqual (tier + " reset before fuel burn") 0L (first.Invoke(6, [||]))
+        assertTrap (tier + " indirect target exhausts fuel") WasmCompile.Trap.FuelExhausted
+            (fun () -> first.Invoke(4, [| 4; 0; 0 |]) |> ignore)
+        assertEqual (tier + " fuel trap skipped caller suffix") 0L (first.Invoke(5, [||]))
+        assertEqual (tier + " recovery after fuel trap") 89L (first.Invoke(4, [| 0; 7; 19 |]))
+        // Indirect recursion shares the same 32-frame depth boundary.
+        assertEqual (tier + " depth 31 succeeds") 0L (first.Invoke(7, [| 31 |]))
+        assertTrap (tier + " depth 32 traps CallDepth") WasmCompile.Trap.CallDepth
+            (fun () -> first.Invoke(7, [| 32 |]) |> ignore)
+        assertEqual (tier + " depth recovers") 0L (first.Invoke(7, [| 1 |]))
+        // The branching indirect tree shares the work counter.
+        assertEqual (tier + " indirect work tree n=8") 256L (first.Invoke(8, [| 8 |]))
+        assertTrap (tier + " indirect work exhausts") WasmCompile.Trap.FuelExhausted
+            (fun () -> first.Invoke(8, [| 14 |]) |> ignore)
+        assertEqual (tier + " indirect work recovers") 256L (first.Invoke(8, [| 8 |]))
+        // Instances share the fixed table and code but not the mutable global.
+        assertEqual (tier + " sibling counter starts at its own initializer") 0L (second.Invoke(5, [||]))
+        assertEqual (tier + " sibling indirect call") 183L (second.Invoke(0, [| 19; 7 |]))
+        assertEqual (tier + " sibling counter") 101L (second.Invoke(5, [||]))
+        assertEqual (tier + " sibling table length") 9 second.TableLength
+        assertEqual (tier + " first instance keeps its counter") 101L (first.Invoke(5, [||]))
+        second.Invoke(6, [||]) |> ignore
+        assertEqual (tier + " first instance unaffected by sibling reset") 101L (first.Invoke(5, [||])))
+
+    // A declared table of length zero: every index, including zero and the
+    // wrapped negative index, is an unsigned out-of-range read.
+    let zeroTable =
+        tableModule
+            [ ([ I32 ], [ I32 ]); ([], [ I32 ]) ]
+            [ (0, [], [ LocalGet 0; LocalGet 0; CallIndirect(0, 0) ])
+              (1, [], [ I32Const 7 ]) ]
+            [] 0 []
+            [ ("f", ExportFunc 0); ("g", ExportFunc 1); ("t", ExportTable 0) ]
+    bothTiers "zero-length table" zeroTable (fun tier module' ->
+        use instance = module'.Instantiate()
+        assertEqual (tier + " zero-length table length") 0 instance.TableLength
+        assertTrap (tier + " zero-length table read") WasmCompile.Trap.TableBounds
+            (fun () -> instance.TableFunction(0) |> ignore)
+        assertTrap (tier + " zero-length index zero") WasmCompile.Trap.TableBounds
+            (fun () -> instance.Invoke(0, [| 0 |]) |> ignore)
+        assertTrap (tier + " zero-length negative index") WasmCompile.Trap.TableBounds
+            (fun () -> instance.Invoke(0, [| -1 |]) |> ignore)
+        assertEqual (tier + " zero-length instance still executes") 7L (instance.Invoke(1, [||])))
+
+    // Native admission edge. An unused wide type entry (no indirect site names
+    // it) must not block compilation. A wide signature named by a
+    // `call_indirect` site fails closed on the baseline emitter even when the
+    // site is statically unreachable: admission scans dead instructions, so a
+    // wide type is never silently dropped. The CPS tier admits both and the
+    // dead call never runs.
+    let wideTypes = [ ([ I32 ], [ I32 ]); ([ I64 ], [ I32 ]); ([ I32 ], [ I64 ]) ]
+    let unusedWide =
+        tableModule wideTypes [ (0, [], [ I32Const 7 ]) ] [] 1 []
+            [ ("f", ExportFunc 0); ("t", ExportTable 0) ]
+    bothTiers "unused wide type" unusedWide (fun tier module' ->
+        use instance = module'.Instantiate()
+        assertEqual (tier + " unused wide type does not block admission") 7L (instance.Invoke(0, [| 0 |])))
+    let deadWide =
+        tableModule wideTypes [ (0, [], [ Unreachable; CallIndirect(1, 0) ]) ] [] 1 []
+            [ ("f", ExportFunc 0) ]
+    use cpsDeadWide = compileTier "cps" "unreachable wide indirect type" deadWide
+    use cpsDeadWideInstance = cpsDeadWide.Instantiate()
+    assertTrap "CPS unreachable wide callsite stays dead" WasmCompile.Trap.Unreachable
+        (fun () -> cpsDeadWideInstance.Invoke(0, [| 0 |]) |> ignore)
+    let baselineDeadWide =
+        try
+            use rejected = compileTier "baseline" "unreachable wide indirect type" deadWide
+            rejected.CompilationTier |> ignore
+            None
+        with ex -> Some ex
+    match baselineDeadWide with
+    | Some ex when ex.Message.StartsWith "WASM baseline unsupported: " ->
+        assertEqual "baseline unreachable wide rejection type" "BaselineUnsupported" (ex.GetType().Name)
+        assertEqual "baseline unreachable wide rejection names the callsite" true
+            (ex.Message.Contains "call_indirect signature")
+    | Some ex -> failwithf "baseline unreachable wide rejection message: %s" ex.Message
+    | None -> failwith "baseline admitted an unreachable wide call_indirect instead of failing closed"
+    // The reachable callsite names a wide-result signature but needs no wide
+    // operand: `local.get 0; i32.const 0` supplies its two i32 operands, so
+    // the only unsupported instruction is the indirect site itself (the wide
+    // result is dropped). That isolates the admission rejection from an
+    // `i64.const`.
+    let reachableWide =
+        tableModule wideTypes
+            [ (0, [], [ LocalGet 0; I32Const 0; CallIndirect(2, 0); Drop; I32Const 0 ]) ] [] 1 []
+            [ ("f", ExportFunc 0) ]
+    use cpsWide = compileTier "cps" "reachable wide indirect type" reachableWide
+    use cpsWideInstance = cpsWide.Instantiate()
+    assertTrap "CPS reachable wide callsite dispatches to the null slot"
+        WasmCompile.Trap.NullElement
+        (fun () -> cpsWideInstance.Invoke(0, [| 0 |]) |> ignore)
+    let baselineWide =
+        try
+            use rejectedWide = compileTier "baseline" "reachable wide indirect type" reachableWide
+            rejectedWide.CompilationTier |> ignore
+            None
+        with ex -> Some ex
+    match baselineWide with
+    | Some ex when ex.Message.StartsWith "WASM baseline unsupported: " ->
+        assertEqual "baseline wide indirect rejection type" "BaselineUnsupported" (ex.GetType().Name)
+        assertEqual "baseline wide indirect rejection names the callsite" true
+            (ex.Message.Contains "call_indirect signature")
+    | Some ex -> failwithf "baseline wide indirect rejection message: %s" ex.Message
+    | None -> failwith "baseline admitted a reachable wide call_indirect instead of failing closed"
+
+    printfn "PASS fixed tables and indirect calls (targets|dup|void|order|live|traps|counter|depth|work|table|instances|wide-edge)"
+
 let testTierContract () =
     // Validation and tier contract are both narrowed behind --tier-test; the
     // default suite reaches them once through testExecution's final call.
@@ -1786,6 +2051,7 @@ let testTierContract () =
     testTierGuards()
     testControlDifferential()
     testCallDifferential()
+    testTableDifferential()
     testStateDifferential()
     printfn "PASS compiler tier contract (baseline|cps)"
 
