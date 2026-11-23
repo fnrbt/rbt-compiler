@@ -107,8 +107,8 @@ type BlockKind =
 type Context = {
     /// Expression stack (top = head) - the key insight is we track Expr, not variables
     Stack: HL.Expr list
-    /// Local variable names
-    Locals: Js.IR.Ident.Ident list
+    /// Indexed by local.get, local.set and local.tee in every translated body.
+    Locals: Js.IR.Ident.Ident[]
     /// Global variable names
     Globals: Js.IR.Ident.Ident list
     /// Memory base pointer expression
@@ -1517,7 +1517,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
     let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
     let bodyLocalCount = func.Locals |> List.sumBy (fun local -> local.Count)
     let bodyLocals = [0..bodyLocalCount-1] |> List.map (fun i -> Ident.genStated (sprintf "local_%d" i) ValueKind.Int)
-    let allLocals = paramLocals @ bodyLocals
+    let allLocals = [| yield! paramLocals; yield! bodyLocals |]
 
     // Count imported globals
     let numImportedGlobals =
@@ -1879,14 +1879,14 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                         [ 0 .. List.sumBy (fun (l: Wasm.Locals) -> l.Count) func.Locals - 1 ]
                         |> List.map (fun i -> Ident.genStated (sprintf "local_%d" i) ValueKind.Int)
                     let baseCtx =
-                        { Stack = []; Locals = paramLocals @ bodyLocals; Globals = []
+                        { Stack = []; Locals = [| yield! paramLocals; yield! bodyLocals |]; Globals = []
                           MemBase = instancePointer (HL.Var instance) InstanceLayout.MemoryOffset
                           CheckedMemory = Some memory
                           CanonicalTypes = types.Canonical; TableLength = types.TableLength
                           FuncTable = HL.Var (Ident.genStated "func_table" ValueKind.RawAddr)
                           FuncTypes = types.Types; FuncTypeIndices = types.Indices
                           NumImportedFuncs = types.Imports; Blocks = []; FreshCounter = ref 0 }
-                    let localCount = (paramLocals @ bodyLocals).Length
+                    let localCount = baseCtx.Locals.Length
                     // The packet pointer is fixed for this invocation; every
                     // local and header operand is read from it exactly once.
                     let packet = Ident.genStated "osr_packet" ValueKind.RawAddr
@@ -2001,9 +2001,10 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                         |> List.fold (fun body (j, var) ->
                             HL.Let([var], word (16 + 8 * (localCount + j)), body)) body
                     let withLocals =
-                        (paramLocals @ bodyLocals |> List.indexed |> List.rev)
-                        |> List.fold (fun body (i, local) ->
-                            HL.Let([local], word (16 + 8 * i), body)) withStack
+                        let mutable body = withStack
+                        for i = localCount - 1 downto 0 do
+                            body <- HL.Let([baseCtx.Locals.[i]], word (16 + 8 * i), body)
+                        body
                     let withPacket = HL.Let([packet], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset, withLocals)
                     let name = sprintf "__wasm_osr_%d_%d" functionIndex site.SiteId
                     let label = Ident.genStated name ValueKind.Int

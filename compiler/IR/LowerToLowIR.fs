@@ -163,6 +163,9 @@ type LowerCtx = {
     CatchHandlerConts: System.Collections.Generic.HashSet<string>
     /// When true, lower one-shot continuations as labels/gotos (no inlining).
     ForceOneShotLabels: bool
+    /// Decisions for original continuation nodes, shared by relocated and
+    /// lifted continuation bodies.
+    OneShotCanInline: System.Collections.Generic.Dictionary<LExpr, bool>
 }
 
 type private LinearPrimCseKey = {
@@ -203,99 +206,119 @@ let private pureLinearCsePrim =
         | Some name -> pureLinearCseBuiltin name
         | None -> false
 
-/// Check if an expression contains AppCont to a specific continuation
-let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
-    match e with
-    | LAppCont(name, _) -> name = contName
-    | LLetVal(_, _, body) -> containsAppCont contName body
-    | LLetPrim(_, _, _, body) -> containsAppCont contName body
-    | LLetLoad(_, _, _, _, body) -> containsAppCont contName body
-    | LStore(_, _, _, body) -> containsAppCont contName body
-    | LLetAllocBox(_, _, body) -> containsAppCont contName body
-    | LLetLoadBox(_, _, body) -> containsAppCont contName body
-    | LStoreBox(_, _, body) -> containsAppCont contName body
-    | LLetMakeClosure(_, _, _, body) -> containsAppCont contName body
-    | LLetEnvGet(_, _, _, body) -> containsAppCont contName body
-    | LLetJsPropGet(_, _, _, body) -> containsAppCont contName body
-    | LJsPropSet(_, _, _, body) -> containsAppCont contName body
-    | LLetJsPropGetDyn(_, _, _, body) -> containsAppCont contName body
-    | LJsPropSetDyn(_, _, _, body) -> containsAppCont contName body
-    | LLetJsNewArray(_, _, body) -> containsAppCont contName body
-    | LLetFuncAddr(_, _, body) -> containsAppCont contName body
-    | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
-    | LPushCatch(_, body) -> containsAppCont contName body
-    | LPopCatch body -> containsAppCont contName body
-    | LLetCont(_, _, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
-    | LIfTaggedBool(_, thn, els)
-    | LIfRawBool(_, thn, els) -> containsAppCont contName thn || containsAppCont contName els
-    | LCall(_, _, _, body) -> containsAppCont contName body
-    | LCallIndirect(_, _, _, body) -> containsAppCont contName body
-    | LJsCall(_, _, _, body) -> containsAppCont contName body
-    | LJsCallIndirect(_, _, _, body) -> containsAppCont contName body
-    | LJsClosureCall(_, _, _, body) -> containsAppCont contName body
-    | LInternalClosureCall(_, _, _, body) -> containsAppCont contName body
-    | LTry(body, catches, catchAll) ->
-        containsAppCont contName body ||
-        catches |> List.exists (fun (_, _, h) -> containsAppCont contName h) ||
-        catchAll |> Option.exists (containsAppCont contName)
-    | LThrow _ | LHalt _ -> false
 
-/// Count how many times a continuation name appears in AppCont calls within an expression
-let rec countAppCont (contName: Ident) (e: LExpr) : int =
-    match e with
-    | LAppCont(name, _) -> if name = contName then 1 else 0
-    | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-    | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-    | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-    | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
-    | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-    | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-    | LLetJsNewArray(_, _, body)
-    | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
-    | LPushCatch(_, body) | LPopCatch body
-    | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-    | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
-    | LJsClosureCall(_, _, _, body)
-    | LInternalClosureCall(_, _, _, body) ->
-        countAppCont contName body
-    | LLetCont(_, _, _, contBody, body) ->
-        countAppCont contName contBody + countAppCont contName body
-    | LIfTaggedBool(_, thn, els)
-    | LIfRawBool(_, thn, els) ->
-        countAppCont contName thn + countAppCont contName els
-    | LTry(body, catches, catchAll) ->
-        countAppCont contName body +
-        (catches |> List.sumBy (fun (_, _, h) -> countAppCont contName h)) +
-        (catchAll |> Option.map (countAppCont contName) |> Option.defaultValue 0)
-    | LThrow _ | LHalt _ -> 0
+[<Struct>]
+type private ContSite = { Position: int; Owner: int }
 
-let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) : int =
-    match e with
-    | LAppCont(name, _) -> if name = contName then 1 else 0
-    | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-    | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-    | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-    | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
-    | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-    | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-    | LLetJsNewArray(_, _, body)
-    | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
-    | LPushCatch(_, body) | LPopCatch body
-    | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-    | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
-    | LJsClosureCall(_, _, _, body)
-    | LInternalClosureCall(_, _, _, body) ->
-        countAppContInCurrentContinuation contName body
-    | LLetCont(_, _, _, _nestedContBody, body) ->
-        countAppContInCurrentContinuation contName body
-    | LIfTaggedBool(_, thn, els)
-    | LIfRawBool(_, thn, els) ->
-        countAppContInCurrentContinuation contName thn + countAppContInCurrentContinuation contName els
-    | LTry(body, catches, catchAll) ->
-        countAppContInCurrentContinuation contName body +
-        (catches |> List.sumBy (fun (_, _, h) -> countAppContInCurrentContinuation contName h)) +
-        (catchAll |> Option.map (countAppContInCurrentContinuation contName) |> Option.defaultValue 0)
-    | LThrow _ | LHalt _ -> 0
+type private OneShotCandidate = {
+    Node: LExpr
+    Name: Ident
+    Owner: int
+    mutable ContStart: int
+    mutable ContEnd: int
+    mutable BodyStart: int
+    mutable BodyEnd: int
+}
+
+type private ContIndexWork =
+    | VisitContNode of LExpr * int
+    | StartContPart of OneShotCandidate * LExpr * int * bool
+    | EndContPart of OneShotCandidate * bool
+
+/// Pre-index each application once. A continuation body starts a new owner;
+/// its enclosing continuation's ordinary body retains the old owner. DFS
+/// intervals then answer both the total-use and current-continuation-use tests
+/// without rescanning the subtree for every enclosing continuation.
+let private indexOneShotContinuationUses (root: LExpr) =
+    let decisions = System.Collections.Generic.Dictionary<LExpr, bool>(HashIdentity.Reference)
+    let sites = System.Collections.Generic.Dictionary<Ident, ResizeArray<ContSite>>()
+    let candidates = ResizeArray<OneShotCandidate>()
+    let work = System.Collections.Generic.Stack<ContIndexWork>()
+    let mutable position = 0
+    let mutable nextOwner = 0
+    work.Push(VisitContNode(root, 0))
+    while work.Count <> 0 do
+        match work.Pop() with
+        | StartContPart(candidate, body, owner, isContBody) ->
+            if isContBody then candidate.ContStart <- position
+            else candidate.BodyStart <- position
+            work.Push(EndContPart(candidate, isContBody))
+            work.Push(VisitContNode(body, owner))
+        | EndContPart(candidate, isContBody) ->
+            if isContBody then candidate.ContEnd <- position
+            else candidate.BodyEnd <- position
+        | VisitContNode(expr, owner) ->
+            let here = position
+            position <- position + 1
+            match expr with
+            | LAppCont(name, _) ->
+                match sites.TryGetValue name with
+                | true, occurrences -> occurrences.Add({ Position = here; Owner = owner })
+                | false, _ ->
+                    let occurrences = ResizeArray<ContSite>()
+                    occurrences.Add({ Position = here; Owner = owner })
+                    sites.[name] <- occurrences
+            | LLetCont(name, _, kind, contBody, body) ->
+                nextOwner <- nextOwner + 1
+                let contOwner = nextOwner
+                match kind with
+                | OneShot ->
+                    let candidate = {
+                        Node = expr; Name = name; Owner = owner
+                        ContStart = 0; ContEnd = 0; BodyStart = 0; BodyEnd = 0 }
+                    candidates.Add candidate
+                    work.Push(StartContPart(candidate, body, owner, false))
+                    work.Push(StartContPart(candidate, contBody, contOwner, true))
+                | Escaping _ ->
+                    work.Push(VisitContNode(body, owner))
+                    work.Push(VisitContNode(contBody, contOwner))
+            | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
+            | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
+            | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+            | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
+            | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+            | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+            | LLetJsNewArray(_, _, body)
+            | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+            | LPushCatch(_, body) | LPopCatch body
+            | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
+            | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
+            | LJsClosureCall(_, _, _, body)
+            | LInternalClosureCall(_, _, _, body) ->
+                work.Push(VisitContNode(body, owner))
+            | LIfTaggedBool(_, thn, els)
+            | LIfRawBool(_, thn, els) ->
+                work.Push(VisitContNode(els, owner))
+                work.Push(VisitContNode(thn, owner))
+            | LTry(body, catches, catchAll) ->
+                match catchAll with Some h -> work.Push(VisitContNode(h, owner)) | None -> ()
+                for (_, _, h) in catches do work.Push(VisitContNode(h, owner))
+                work.Push(VisitContNode(body, owner))
+            | LThrow _ | LHalt _ -> ()
+
+    let lowerBound (occurrences: ResizeArray<ContSite>) bound =
+        let mutable lo = 0
+        let mutable hi = occurrences.Count
+        while lo < hi do
+            let mid = lo + (hi - lo) / 2
+            let at = occurrences.[mid].Position
+            if at < bound then lo <- mid + 1 else hi <- mid
+        lo
+    for candidate in candidates do
+        let valid =
+            match sites.TryGetValue candidate.Name with
+            | false, _ -> false
+            | true, occurrences ->
+                let start = lowerBound occurrences candidate.BodyStart
+                let finish = lowerBound occurrences candidate.BodyEnd
+                let contStart = lowerBound occurrences candidate.ContStart
+                let contEnd = lowerBound occurrences candidate.ContEnd
+                if finish <> start + 1 || contStart <> contEnd then false
+                else
+                    let owner = occurrences.[start].Owner
+                    owner = candidate.Owner
+        decisions.[candidate.Node] <- valid
+    decisions
 
 /// Pre-scan LExpr to find handler continuation names from structured catch pushes.
 let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
@@ -714,6 +737,8 @@ let private computeDirectCallAbiCandidates (prog: LProgram) =
     result
 
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
+    let linearCse = linearPrimCseEnabled()
+    let inlineOneShot = inlineSingleUseOneShotContsEnabled()
     let applyFrames (result: Low.Expr) (frames: ResizeArray<Low.Expr -> Low.Expr>) =
         let mutable r = result
         for i = frames.Count - 1 downto 0 do
@@ -825,7 +850,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 | LLetPrim(var, prim, args, body) ->
                     let prim' = lowerPrim prim
                     let largs = lowerValues ctx args
-                    if linearPrimCseEnabled() && pureLinearCsePrim prim' then
+                    if linearCse && pureLinearCsePrim prim' then
                         match tryBindLinearPrimCse ctx cse var prim' largs with
                         | Some _ ->
                             cur <- body
@@ -1120,12 +1145,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 match kind with
                 | Linearity.OneShot ->
                     let canInline =
-                        inlineSingleUseOneShotContsEnabled()
+                        inlineOneShot
                         && not ctx.ForceOneShotLabels
                         && not (ctx.CatchHandlerConts.Contains(nameLabel))
-                        && countAppCont name body = 1
-                        && countAppContInCurrentContinuation name body = 1
-                        && not (containsAppCont name contBody)
+                        && (match ctx.OneShotCanInline.TryGetValue cur with
+                            | true, singleUse -> singleUse
+                            | false, _ -> failwithf "Missing one-shot use index for %s" nameLabel)
                     if canInline then
                         ctx.PendingConts.[name] <- (pars, contBody)
                         push ctx body (fun lowBody ->
@@ -1191,6 +1216,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         // continuation cannot find its handler label.
                         CatchHandlerConts = scanCatchHandlers contBody
                         ForceOneShotLabels = ctx.ForceOneShotLabels
+                        OneShotCanInline = ctx.OneShotCanInline
                     }
                     // The closure env of an escaping continuation is its closure; the others
                     // receive what the continuation is applied to.
@@ -1410,6 +1436,9 @@ let lowerProgramWithOptimizationContract
             UninitVRegs = ResizeArray<Low.VReg>()
             CatchHandlerConts = scanCatchHandlers f.Body
             ForceOneShotLabels = forceOneShotLabels
+            OneShotCanInline =
+                if not forceOneShotLabels && inlineSingleUseOneShotContsEnabled() then indexOneShotContinuationUses f.Body
+                else System.Collections.Generic.Dictionary<LExpr, bool>(HashIdentity.Reference)
         }
         let callConvention = ctx.JsCallConvention
         let hasThisParam = callConvention && f.Conv.HasThis
@@ -1469,6 +1498,9 @@ let lowerProgramWithOptimizationContract
         UninitVRegs = ResizeArray<Low.VReg>()
         CatchHandlerConts = scanCatchHandlers prog.Main
         ForceOneShotLabels = forceOneShotLabels
+        OneShotCanInline =
+            if not forceOneShotLabels && inlineSingleUseOneShotContsEnabled() then indexOneShotContinuationUses prog.Main
+            else System.Collections.Generic.Dictionary<LExpr, bool>(HashIdentity.Reference)
     }
 
     let loweredFunctions =

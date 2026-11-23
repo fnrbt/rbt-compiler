@@ -1863,30 +1863,41 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
 
     let parentBoxedNames = ctx.BoxedVars |> Map.toList |> List.map fst |> Set.ofList
 
-    let rec fixpoint (escaping: Set<Ident>) =
-        let escFreeVars =
-            escaping |> Set.fold (fun acc name ->
-                Set.union acc (Map.find name freeVarsMap)) Set.empty
-        let needsBoxing =
-            if Set.isEmpty escFreeVars then
-                Set.empty
-            else
-                Set.intersect escFreeVars allMutated.Value
-                |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
-        let allBoxedNames = Set.union needsBoxing parentBoxedNames
-        if Set.isEmpty allBoxedNames then escaping
+    // An escaping function exposes its mutated captures; a newly boxed name
+    // promotes all functions that capture it. Index that reverse relation
+    // only if there is a box to propagate, and expand each name once.
+    let captureUsers = lazy (
+        let users = System.Collections.Generic.Dictionary<Ident, ResizeArray<Ident>>()
+        for KeyValue(f, captures) in freeVarsMap do
+            for v in captures do
+                match users.TryGetValue v with
+                | true, names -> names.Add f
+                | _ ->
+                    let names = ResizeArray()
+                    names.Add f
+                    users.Add(v, names)
+        users)
+    let fixpoint (escaping: Set<Ident>) =
+        if escaping.IsEmpty && parentBoxedNames.IsEmpty then escaping
         else
-            // Promote non-escaping functions that reference any boxed variable
-            let promoted =
-                funs |> List.fold (fun acc f ->
-                    if Set.contains f.Name acc then acc
-                    else
-                        let fv = Map.find f.Name freeVarsMap
-                        if Set.isEmpty (Set.intersect fv allBoxedNames) then acc
-                        else Set.add f.Name acc
-                ) escaping
-            if promoted = escaping then escaping  // stable
-            else fixpoint promoted
+            let pending = System.Collections.Generic.Queue<Ident>()
+            let seen = System.Collections.Generic.HashSet<Ident>()
+            let box v = if seen.Add v then pending.Enqueue v
+            let expose name =
+                for v in Map.find name freeVarsMap do
+                    if allMutated.Value.Contains v then box v
+            for v in parentBoxedNames do box v
+            for name in escaping do expose name
+            let mutable promoted = escaping
+            while pending.Count > 0 do
+                match captureUsers.Value.TryGetValue(pending.Dequeue()) with
+                | true, names ->
+                    for name in names do
+                        if not (promoted.Contains name) then
+                            promoted <- promoted.Add name
+                            expose name
+                | _ -> ()
+            promoted
 
     let allEscaping =
         let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
@@ -1944,19 +1955,13 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                 let intraGroupRefs =
                     funs |> List.map (fun f ->
                         (f.Name, sibAllFuncAddrsWithin ctx f.Body funcNames)) |> Map.ofList
-                let mutable changed = true
-                while changed do
-                    changed <- false
-                    let currentEscaping = Set.union allEscaping promoted
-                    for name in currentEscaping do
-                        match Map.tryFind name intraGroupRefs with
-                        | Some callees ->
-                            for callee in callees do
-                                if not (Set.contains callee currentEscaping)
-                                   && not (Set.isEmpty (Map.find callee freeVarsMap)) then
-                                    promoted <- Set.add callee promoted
-                                    changed <- true
-                        | None -> ()
+                let queue = System.Collections.Generic.Queue<Ident>(Set.union allEscaping promoted)
+                while queue.Count > 0 do
+                    for callee in Map.find (queue.Dequeue()) intraGroupRefs do
+                        if not (allEscaping.Contains callee || promoted.Contains callee)
+                           && not (Map.find callee freeVarsMap).IsEmpty then
+                            promoted <- promoted.Add callee
+                            queue.Enqueue callee
             if Set.isEmpty promoted then allEscaping
             else
                 if traceCC then
@@ -2128,9 +2133,9 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         let siblingClosureBoxSlots =
             if closureBoxMap.IsEmpty then Map.empty
             else
-                let boxNames = closureBoxMap |> Map.toList |> List.map snd |> List.sort
-                closureBoxMap |> Map.map (fun _ boxName ->
-                    sharedCaptureList0 |> List.findIndex (fun v -> v = boxName))
+                let slots = System.Collections.Generic.Dictionary<Ident, int>()
+                sharedCaptureList0 |> List.iteri (fun i v -> slots.TryAdd(v, i) |> ignore)
+                closureBoxMap |> Map.map (fun _ boxName -> slots.[boxName])
 
         // Build escaping sibling captures map — all siblings share same capture list
         let escapingSiblingCaptures =

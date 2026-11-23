@@ -120,6 +120,91 @@ type PackRules = {
 
 let mutable packRules : PackRules = { ForwardPackedAggregateFields = false }
 
+[<Struct>]
+type private ScopedChange<'K, 'V when 'K: equality> =
+    | Entry of key: 'K * previous: 'V voption
+    | Reset of entries: System.Collections.Generic.Dictionary<'K, 'V>
+             * reverse: System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.HashSet<'K>>
+
+// A branch reads its parent's facts and records only writes made in that arm.
+// Rolling the arm back restores exactly the incoming environment; no dictionary
+// is cloned just because a branch was encountered.
+type private ScopedDictionary<'K, 'V when 'K: equality>
+    (dependencies: 'K -> 'V -> (VReg -> unit) -> unit) as this =
+    let mutable data = System.Collections.Generic.Dictionary<'K, 'V>()
+    let mutable reverse = System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.HashSet<'K>>()
+    let changes = ResizeArray<ScopedChange<'K, 'V>>()
+    let mutable depth = 0
+    let addDependency key v =
+        match reverse.TryGetValue v with
+        | true, keys -> keys.Add key |> ignore
+        | false, _ ->
+            let keys = System.Collections.Generic.HashSet<'K>()
+            keys.Add key |> ignore
+            reverse.[v] <- keys
+    let removeDependency key v =
+        match reverse.TryGetValue v with
+        | true, keys ->
+            keys.Remove key |> ignore
+            if keys.Count = 0 then reverse.Remove v |> ignore
+        | false, _ -> ()
+    let setRaw key value =
+        match data.TryGetValue key with
+        | true, old -> dependencies key old (removeDependency key)
+        | false, _ -> ()
+        data.[key] <- value
+        dependencies key value (addDependency key)
+    let removeRaw key =
+        match data.TryGetValue key with
+        | true, old ->
+            dependencies key old (removeDependency key)
+            data.Remove key |> ignore
+        | false, _ -> ()
+    member _.Data = data
+    member _.Checkpoint() =
+        depth <- depth + 1
+        changes.Count
+    member _.Rollback(mark) =
+        for i = changes.Count - 1 downto mark do
+            match changes.[i] with
+            | Entry(key, previous) ->
+                match previous with
+                | ValueSome value -> setRaw key value
+                | ValueNone -> removeRaw key
+            | Reset(previousData, previousReverse) ->
+                data <- previousData
+                reverse <- previousReverse
+        changes.RemoveRange(mark, changes.Count - mark)
+        depth <- depth - 1
+    member _.Set(key, value) =
+        if depth <> 0 then
+            let previous =
+                match data.TryGetValue key with true, old -> ValueSome old | false, _ -> ValueNone
+            changes.Add(Entry(key, previous))
+        setRaw key value
+    member _.Remove(key) =
+        match data.TryGetValue key with
+        | true, old ->
+            if depth <> 0 then changes.Add(Entry(key, ValueSome old))
+            removeRaw key
+        | false, _ -> ()
+    member _.Clear() =
+        if depth <> 0 then
+            changes.Add(Reset(data, reverse))
+            data <- System.Collections.Generic.Dictionary<'K, 'V>()
+            reverse <- System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.HashSet<'K>>()
+        else
+            data.Clear()
+            reverse.Clear()
+    member _.Invalidate(v) =
+        match reverse.TryGetValue v with
+        | true, keys ->
+            // Removing a fact edits its reverse set. Snapshot only the affected
+            // keys, never the entire live fact table.
+            let affected = System.Collections.Generic.List<'K>(keys)
+            for key in affected do this.Remove key
+        | false, _ -> ()
+
 let private atomUses = function
     | Lit _ -> Set.empty
     | Vreg v -> Set.singleton v
@@ -286,6 +371,24 @@ type private IntRange = {
     Max: int64
 }
 
+let private newAliasFacts () =
+    ScopedDictionary<VReg, Atom>(fun _ atom visit ->
+        match atom with Vreg v -> visit v | Lit _ -> ())
+
+let private newCseFacts () =
+    ScopedDictionary<PrimitiveCseKey, VReg>(fun key value visit ->
+        visit value
+        for atom in key.Args do
+            match atom with Vreg v -> visit v | Lit _ -> ())
+
+let private newAggregateFacts () =
+    ScopedDictionary<VReg, Atom array>(fun _ fields visit ->
+        for atom in fields do
+            match atom with Vreg v -> visit v | Lit _ -> ())
+
+let private newRangeFacts () =
+    ScopedDictionary<VReg, IntRange>(fun _ _ _ -> ())
+
 let private exactRange n = { Min = n; Max = n }
 
 let private rangeIsWithin lower upper range =
@@ -308,8 +411,6 @@ let private nonNegativeInt32Range =
 let private rangeWithin bounds range =
     range.Min >= bounds.Min && range.Max <= bounds.Max
 
-let private copyRanges (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>) =
-    System.Collections.Generic.Dictionary<VReg, IntRange>(ranges)
 
 let private atomRange (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>) =
     function
@@ -331,14 +432,10 @@ let private tryFSharpByteArrayForwardedU8 ranges (fields: Atom array) index =
     else
         None
 
-let private bindRange
-    (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>)
-    v
-    range
-    =
+let private bindRange (ranges: ScopedDictionary<VReg, IntRange>) v range =
     match range with
-    | Some r -> ranges.[v] <- r
-    | None -> ranges.Remove v |> ignore
+    | Some r -> ranges.Set(v, r)
+    | None -> ranges.Remove v
 
 let private tryInferLowOpRange ranges op args =
     let argRanges = args |> List.map (atomRange ranges)
@@ -636,13 +733,6 @@ let private canRemoveDeadHeapRecord (record: HeapRecord) =
     | BuiltinMetadata.RecordSlots -> record.RootMask = Some 0L
     | BuiltinMetadata.WeakKeyRecord -> false
 
-let private atomMentionsVReg target = function
-    | Lit _ -> false
-    | Vreg v -> v = target
-
-let private keyMentionsVReg target key =
-    key.Args |> List.exists (atomMentionsVReg target)
-
 let private substAtom (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) atom =
     let rec go seen current =
         match current with
@@ -802,63 +892,17 @@ let rec smiFoldExprUsesVReg target expr =
     | LetHeapRecord(v, _, elems, body) ->
         atomsUseTarget elems || (v <> target && smiFoldExprUsesVReg target body)
 
-let private copyAliases (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) =
-    System.Collections.Generic.Dictionary<VReg, Atom>(aliases)
-
-let private copyCse (cse: System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>) =
-    System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>(cse)
-
-let private copyAggregateFields (fields: System.Collections.Generic.Dictionary<VReg, Atom array>) =
-    System.Collections.Generic.Dictionary<VReg, Atom array>(fields)
-
-let private clearCse (cse: System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>) =
-    if cse.Count <> 0 then
-        cse.Clear()
-
-let private clearAggregateFields (fields: System.Collections.Generic.Dictionary<VReg, Atom array>) =
-    if fields.Count <> 0 then
-        fields.Clear()
-
-let private atomArrayMentionsVReg target (fields: Atom array) =
-    fields |> Array.exists (atomMentionsVReg target)
-
 let private invalidateVReg
     target
-    (aliases: System.Collections.Generic.Dictionary<VReg, Atom>)
-    (cse: System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>)
-    (aggregateFields: System.Collections.Generic.Dictionary<VReg, Atom array>)
+    (aliasState: ScopedDictionary<VReg, Atom>)
+    (cseState: ScopedDictionary<PrimitiveCseKey, VReg>)
+    (aggregateState: ScopedDictionary<VReg, Atom array>)
     =
-    if aliases.Count <> 0 then
-        let aliasKeys = ResizeArray<VReg>()
-        for kv in aliases do
-            if kv.Key = target || atomMentionsVReg target kv.Value then
-                aliasKeys.Add kv.Key
-        for key in aliasKeys do
-            aliases.Remove key |> ignore
-
-    if cse.Count <> 0 then
-        let cseKeys = ResizeArray<PrimitiveCseKey>()
-        for kv in cse do
-            if kv.Value = target || keyMentionsVReg target kv.Key then
-                cseKeys.Add kv.Key
-        for key in cseKeys do
-            cse.Remove key |> ignore
-
-    if aggregateFields.Count <> 0 then
-        let aggregateKeys = ResizeArray<VReg>()
-        for kv in aggregateFields do
-            if kv.Key = target || atomArrayMentionsVReg target kv.Value then
-                aggregateKeys.Add kv.Key
-        for key in aggregateKeys do
-            aggregateFields.Remove key |> ignore
-
-let private dropAliasesFor
-    (vars: VReg list)
-    (aliases: System.Collections.Generic.Dictionary<VReg, Atom>)
-    (cse: System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>)
-    (aggregateFields: System.Collections.Generic.Dictionary<VReg, Atom array>)
-    =
-    vars |> List.iter (fun v -> invalidateVReg v aliases cse aggregateFields)
+    aliasState.Remove target
+    aliasState.Invalidate target
+    cseState.Invalidate target
+    aggregateState.Remove target
+    aggregateState.Invalidate target
 
 let private cseExpr expr =
     let mutable stats = emptyStats
@@ -876,22 +920,27 @@ let private cseExpr expr =
     let work = System.Collections.Generic.Stack<unit -> unit>()
     let results = System.Collections.Generic.Stack<Expr>()
     let rec go
-        (aliases: System.Collections.Generic.Dictionary<VReg, Atom>)
-        (cse: System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>)
-        (aggregateFields: System.Collections.Generic.Dictionary<VReg, Atom array>)
-        (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>)
+        (aliasState: ScopedDictionary<VReg, Atom>)
+        (cseState: ScopedDictionary<PrimitiveCseKey, VReg>)
+        (aggregateState: ScopedDictionary<VReg, Atom array>)
+        (rangeState: ScopedDictionary<VReg, IntRange>)
         expr
         =
+        let aliases = aliasState.Data
+        let ranges = rangeState.Data
         let subst = substAtom aliases
         let substList = substAtoms aliases
         let bind v =
-            invalidateVReg v aliases cse aggregateFields
-            ranges.Remove v |> ignore
+            invalidateVReg v aliasState cseState aggregateState
+            rangeState.Remove v
         let bindInferredRange v prim args =
-            bindRange ranges v (tryInferRange ranges prim args)
+            bindRange rangeState v (tryInferRange ranges prim args)
         let clearEffectFacts () =
-            clearCse cse
-            clearAggregateFields aggregateFields
+            cseState.Clear()
+            aggregateState.Clear()
+        let addAlias v atom = aliasState.Set(v, atom)
+        let addCse key v = cseState.Set(key, v)
+        let addAggregate v fields = aggregateState.Set(v, fields)
 
         let frames = ResizeArray<Expr -> Expr>()
         let mutable current = expr
@@ -902,7 +951,7 @@ let private cseExpr expr =
             | LetAtom(v, atom, body) ->
                 let atom' = subst atom
                 bind v
-                bindRange ranges v (atomRange ranges atom')
+                bindRange rangeState v (atomRange ranges atom')
                 frames.Add(fun b -> LetAtom(v, atom', b))
                 current <- body
 
@@ -916,8 +965,8 @@ let private cseExpr expr =
                 bind shifted
                 bind cleaned
                 stats <- { stats with SignCleansFolded = stats.SignCleansFolded + 1L }
-                aliases.[cleaned] <- source'
-                bindRange ranges cleaned (atomRange ranges source')
+                addAlias cleaned source'
+                bindRange rangeState cleaned (atomRange ranges source')
                 frames.Add(fun b -> LetAtom(cleaned, source', b))
                 current <- rest
 
@@ -936,13 +985,13 @@ let private cseExpr expr =
                     bindInferredRange v prim' args''
                     if purePrimitiveCanCse prim' then
                         let key = { Prim = prim'; Args = args'' }
-                        match cse.TryGetValue key with
+                        match cseState.Data.TryGetValue key with
                         | true, existing ->
                             stats <- { stats with PrimitiveCseReuses = stats.PrimitiveCseReuses + 1L }
-                            bindRange ranges v (atomRange ranges (Vreg existing))
+                            bindRange rangeState v (atomRange ranges (Vreg existing))
                             frames.Add(fun b -> LetAtom(v, Vreg existing, b))
                         | false, _ ->
-                            cse.[key] <- v
+                            addCse key v
                             frames.Add(fun b -> LetPrim(v, prim', args'', b))
                     else
                         if not (primitivePreservesLocalFacts prim') then
@@ -951,14 +1000,14 @@ let private cseExpr expr =
                     current <- body
                 let forwardAtom replacement fieldStat =
                     stats <- fieldStat stats
-                    aliases.[v] <- replacement
-                    bindRange ranges v (atomRange ranges replacement)
+                    addAlias v replacement
+                    bindRange rangeState v (atomRange ranges replacement)
                     frames.Add(fun b -> LetAtom(v, replacement, b))
                     current <- body
                 match primopBuiltinName prim, args' with
                 | Some "fsharp_array_len_smi", [Vreg aggregate]
                     when forwardFSharpAggregateFields ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields ->
                         let replacement = Lit((int64 fields.Length <<< 3) ||| Tag.Smi)
                         forwardAtom replacement (fun s -> { s with FSharpAggregateLengthsForwarded = s.FSharpAggregateLengthsForwarded + 1L })
@@ -966,7 +1015,7 @@ let private cseExpr expr =
                         continueWithLetPrim prim args'
                 | Some "fsharp_byte_array_len_smi", [Vreg aggregate]
                     when forwardFSharpAggregateFields ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields ->
                         let replacement = Lit((int64 fields.Length <<< 3) ||| Tag.Smi)
                         forwardAtom replacement (fun s -> { s with FSharpAggregateLengthsForwarded = s.FSharpAggregateLengthsForwarded + 1L })
@@ -976,7 +1025,7 @@ let private cseExpr expr =
                     when forwardFSharpAggregateFields
                          && BuiltinMetadata.isFSharpImmutableFieldGetBuiltinName name
                          && index >= 0L ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields when index < int64 fields.Length ->
                         let replacement = fields.[int index]
                         forwardAtom replacement (fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L })
@@ -986,7 +1035,7 @@ let private cseExpr expr =
                     when forwardFSharpAggregateFields
                          && BuiltinMetadata.isFSharpByteArrayGetU8RawOrUncheckedBuiltinName name
                          && index >= 0L ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields ->
                         match tryFSharpByteArrayForwardedU8 ranges fields index with
                         | Some replacement ->
@@ -1000,7 +1049,7 @@ let private cseExpr expr =
                          && BuiltinMetadata.isFSharpByteArrayGetU8KnownLengthBuiltinName name
                          && index >= 0L
                          && length >= 0L ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields when length = int64 fields.Length ->
                         match tryFSharpByteArrayForwardedU8 ranges fields index with
                         | Some replacement ->
@@ -1015,7 +1064,7 @@ let private cseExpr expr =
                              BuiltinMetadata.ByteArrayReadU16BE
                              BuiltinMetadata.ByteArrayUncheckedBounds
                              name ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields ->
                         match tryFSharpByteArrayLiteralU16BE fields index with
                         | Some replacement ->
@@ -1030,7 +1079,7 @@ let private cseExpr expr =
                              BuiltinMetadata.ByteArrayReadU32BE
                              BuiltinMetadata.ByteArrayUncheckedBounds
                              name ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields ->
                         match tryFSharpByteArrayLiteralU32BE fields index with
                         | Some replacement ->
@@ -1045,7 +1094,7 @@ let private cseExpr expr =
                              BuiltinMetadata.ArrayReadRawValue
                              BuiltinMetadata.ArrayRawBounds
                              name ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields ->
                         let length = int64 fields.Length
                         match atomRange ranges index with
@@ -1072,7 +1121,7 @@ let private cseExpr expr =
                              BuiltinMetadata.ArrayReadRawValue
                              BuiltinMetadata.ArrayKnownLengthBounds
                              name ->
-                    match aggregateFields.TryGetValue aggregate, atomRange ranges index with
+                    match aggregateState.Data.TryGetValue aggregate, atomRange ranges index with
                     | (true, fields), Some range
                         when int64 fields.Length = length
                              && rangeIsWithin 0L length range ->
@@ -1090,7 +1139,7 @@ let private cseExpr expr =
                              BuiltinMetadata.ByteArrayReadU8
                              BuiltinMetadata.ByteArrayRawBounds
                              name ->
-                    match aggregateFields.TryGetValue aggregate with
+                    match aggregateState.Data.TryGetValue aggregate with
                     | true, fields ->
                         let length = int64 fields.Length
                         match atomRange ranges index with
@@ -1117,7 +1166,7 @@ let private cseExpr expr =
                              BuiltinMetadata.ByteArrayReadU8
                              BuiltinMetadata.ByteArrayKnownLengthBounds
                              name ->
-                    match aggregateFields.TryGetValue aggregate, atomRange ranges index with
+                    match aggregateState.Data.TryGetValue aggregate, atomRange ranges index with
                     | (true, fields), Some range
                         when int64 fields.Length = length
                              && rangeIsWithin 0L length range ->
@@ -1258,7 +1307,7 @@ let private cseExpr expr =
                 clearEffectFacts()
                 bind v
                 if forwardFSharpAggregateFields then
-                    aggregateFields.[v] <- elems' |> List.toArray
+                    addAggregate v (elems' |> List.toArray)
                 frames.Add(fun b -> LetHeapRecord(v, record, elems', b))
                 current <- body
 
@@ -1283,16 +1332,28 @@ let private cseExpr expr =
                 finish (build (results.Pop()) right))
             work.Push second
             work.Push first
-        let fresh body = go (System.Collections.Generic.Dictionary()) (System.Collections.Generic.Dictionary())
-                             (System.Collections.Generic.Dictionary()) (System.Collections.Generic.Dictionary()) body
+        let fresh body =
+            go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newRangeFacts()) body
+        let withRollback visit =
+            fun () ->
+                let aliasMark = aliasState.Checkpoint()
+                let cseMark = cseState.Checkpoint()
+                let aggregateMark = aggregateState.Checkpoint()
+                let rangeMark = rangeState.Checkpoint()
+                work.Push(fun () ->
+                    aliasState.Rollback aliasMark
+                    cseState.Rollback cseMark
+                    aggregateState.Rollback aggregateMark
+                    rangeState.Rollback rangeMark)
+                visit()
         match current with
             | CaseTaggedBool(cond, thn, els)
             | CaseRawBool(cond, thn, els) ->
                 let raw = match current with CaseRawBool _ -> true | _ -> false
                 let cond' = subst cond
                 pair (rebuildCase raw cond')
-                    (fun () -> go (copyAliases aliases) (copyCse cse) (copyAggregateFields aggregateFields) (copyRanges ranges) thn)
-                    (fun () -> go aliases cse aggregateFields ranges els)
+                    (withRollback (fun () -> go aliasState cseState aggregateState rangeState thn))
+                    (fun () -> go aliasState cseState aggregateState rangeState els)
 
             | Label(name, body) ->
                 work.Push(fun () -> finish (Label(name, results.Pop())))
@@ -1314,23 +1375,21 @@ let private cseExpr expr =
                     finish (MultiLabel rebuilt))
                 for name, pars, body in reversed do
                     work.Push(fun () ->
-                        let aliases' = System.Collections.Generic.Dictionary<VReg, Atom>()
-                        let cse' = System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>()
+                        let aliases' = newAliasFacts()
+                        let cse' = newCseFacts()
+                        let ranges' = newRangeFacts()
                         let aggregateFields' =
-                            if carryAggregateFields then
-                                copyAggregateFields aggregateFields
-                            else
-                                System.Collections.Generic.Dictionary<VReg, Atom array>()
-                        let ranges' = System.Collections.Generic.Dictionary<VReg, IntRange>()
+                            if carryAggregateFields then aggregateState else newAggregateFacts()
+                        let aggregateMark = aggregateFields'.Checkpoint()
+                        work.Push(fun () -> aggregateFields'.Rollback aggregateMark)
                         match Map.tryFind name labelParamRanges with
                         | Some paramRanges ->
                             paramRanges
                             |> Map.iter (fun p range ->
-                                if List.contains p pars then
-                                    ranges'.[p] <- range)
-                        | None ->
-                            ()
-                        dropAliasesFor pars aliases' cse' aggregateFields'
+                                if List.contains p pars then ranges'.Set(p, range))
+                        | None -> ()
+                        for p in pars do
+                            invalidateVReg p aliases' cse' aggregateFields'
                         go aliases' cse' aggregateFields' ranges' body)
 
             | Loop(loopVars, initValues, condition, body, after) ->
@@ -1361,8 +1420,7 @@ let private cseExpr expr =
             | _ ->
                 finish current
 
-    go (System.Collections.Generic.Dictionary()) (System.Collections.Generic.Dictionary())
-       (System.Collections.Generic.Dictionary()) (System.Collections.Generic.Dictionary()) expr
+    go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newRangeFacts()) expr
     while work.Count > 0 do (work.Pop())()
     results.Pop(), stats
 
@@ -2289,16 +2347,9 @@ let private optimizeExpr foldBranches purePrimDce expr =
 
     let isProtected v = protectedVRegs.Contains v
     let bindingIsDead v free = not (isProtected v) && not (Set.contains v free)
-    let copyAtomAliases (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) =
-        System.Collections.Generic.Dictionary<VReg, Atom>(aliases)
-    let invalidateAtomAlias target (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) =
-        if aliases.Count <> 0 then
-            let keys = ResizeArray<VReg>()
-            for kv in aliases do
-                if kv.Key = target || atomMentionsVReg target kv.Value then
-                    keys.Add kv.Key
-            for key in keys do
-                aliases.Remove key |> ignore
+    let invalidateAtomAlias target (aliases: ScopedDictionary<VReg, Atom>) =
+        aliases.Remove target
+        aliases.Invalidate target
     let dropAtomAliasesFor vars aliases =
         vars |> List.iter (fun v -> invalidateAtomAlias v aliases)
 
@@ -2318,9 +2369,10 @@ let private optimizeExpr foldBranches purePrimDce expr =
 
     let work = System.Collections.Generic.Stack<unit -> unit>()
     let results = System.Collections.Generic.Stack<Expr * Set<VReg>>()
-    let rec goWithAliases (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) expr =
-        let subst = substAtom aliases
-        let substList = substAtoms aliases
+    let rec goWithAliases (aliases: ScopedDictionary<VReg, Atom>) expr =
+        let addAlias v atom = aliases.Set(v, atom)
+        let subst = substAtom aliases.Data
+        let substList = substAtoms aliases.Data
         let bind v = invalidateAtomAlias v aliases
         let frames = ResizeArray<(Expr * Set<VReg> -> Expr * Set<VReg>)>()
         let mutable current = expr
@@ -2334,10 +2386,10 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 match atom' with
                 | Lit lit when forwardLiteralAtoms && not (isProtected v) ->
                     stats <- { stats with LiteralBindingsForwarded = stats.LiteralBindingsForwarded + 1L }
-                    aliases.[v] <- Lit lit
+                    addAlias v (Lit lit)
                 | Vreg src when v <> src && not (isProtected v) ->
                     stats <- { stats with AliasBindingsForwarded = stats.AliasBindingsForwarded + 1L }
-                    aliases.[v] <- Vreg src
+                    addAlias v (Vreg src)
                 | _ ->
                     frames.Add(fun (body', bodyFree) ->
                         if bindingIsDead v bodyFree then
@@ -2354,7 +2406,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
                     match tryEvalLiteralLowOp op args' with
                     | Some lit when forwardLiteralAtoms && not (isProtected v) ->
                         stats <- { stats with LiteralBindingsForwarded = stats.LiteralBindingsForwarded + 1L }
-                        aliases.[v] <- Lit lit
+                        addAlias v (Lit lit)
                     | Some lit ->
                         frames.Add(fun (body', bodyFree) ->
                             if bindingIsDead v bodyFree then
@@ -2509,6 +2561,11 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 finish (build (results.Pop()) right))
             work.Push second
             work.Push first
+        let withRollback visit =
+            fun () ->
+                let mark = aliases.Checkpoint()
+                work.Push(fun () -> aliases.Rollback mark)
+                visit()
         match current with
         | CaseTaggedBool(cond, thn, els) | CaseRawBool(cond, thn, els) ->
             let raw = match current with CaseRawBool _ -> true | _ -> false
@@ -2524,7 +2581,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
             | None ->
                 let cond' = subst cond
                 pair (fun (t, tf) (e, ef) -> rebuildCase raw cond' t e, Set.union (atomUses cond') (Set.union tf ef))
-                    (fun () -> goWithAliases (copyAtomAliases aliases) thn)
+                    (withRollback (fun () -> goWithAliases aliases thn))
                     (fun () -> goWithAliases aliases els)
         | Return atom ->
             let atom' = subst atom
@@ -2552,19 +2609,18 @@ let private optimizeExpr foldBranches purePrimDce expr =
                     rebuilt <- rebuilt |> List.map (fun (n, ps, b) -> n, ps, dropPrunedGotoArgs keepByLabel b)
                 finish (MultiLabel rebuilt, free))
             for _, pars, body in reversed do
-                work.Push(fun () ->
-                    let blockAliases = copyAtomAliases aliases
-                    dropAtomAliasesFor pars blockAliases
-                    goWithAliases blockAliases body)
+                work.Push(withRollback (fun () ->
+                    dropAtomAliasesFor pars aliases
+                    goWithAliases aliases body))
         | Loop(loopVars, initValues, condition, body, after) ->
             let initValues' = substList initValues
             let condition' = subst condition
-            let bodyAliases = copyAtomAliases aliases
-            dropAtomAliasesFor loopVars bodyAliases
             pair (fun (body', bodyFree) (after', afterFree) ->
                 Loop(loopVars, initValues', condition', body', after'),
                 Set.unionMany [atomsUse initValues'; atomUses condition'; Set.difference bodyFree (Set.ofList loopVars); afterFree])
-                (fun () -> goWithAliases bodyAliases body)
+                (withRollback (fun () ->
+                    dropAtomAliasesFor loopVars aliases
+                    goWithAliases aliases body))
                 (fun () -> goWithAliases aliases after)
         | Throw(label, value) ->
             let value' = subst value
@@ -2573,7 +2629,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
             let ctxAddr' = subst ctxAddr
             pair (fun (b, bf) (a, af) ->
                 PushCatchFrame(ctxAddr', handlerLabel, b, a), Set.unionMany [atomUses ctxAddr'; bf; af])
-                (fun () -> goWithAliases (copyAtomAliases aliases) body)
+                (withRollback (fun () -> goWithAliases aliases body))
                 (fun () -> goWithAliases aliases after)
         | ThrowWithUnwind(ctxAddr, value) ->
             let ctxAddr' = subst ctxAddr
@@ -2581,7 +2637,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
             finish (ThrowWithUnwind(ctxAddr', value'), Set.union (atomUses ctxAddr') (atomUses value'))
         | _ -> finish (current, Set.empty)
 
-    goWithAliases (System.Collections.Generic.Dictionary<VReg, Atom>()) expr
+    goWithAliases (newAliasFacts()) expr
     while work.Count <> 0 do (work.Pop())()
     fst (results.Pop()), stats
 

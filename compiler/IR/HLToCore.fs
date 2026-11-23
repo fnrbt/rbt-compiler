@@ -25,6 +25,32 @@ type FreshGen() =
     let mutable declaredVars = Set.empty<Ident>
     let mutable renames = Map.empty<Ident, Ident list>
     let scopeStack = System.Collections.Generic.Stack<Set<Ident> * Set<Ident> * Map<Ident, Ident list>>()
+    // Identity keys: the lowering pre-pass rebuilds nodes but shares their descendants.
+    // The same suffix of a Seq/Let chain is queried at every parent; remembering
+    // each answer makes that analysis linear rather than quadratic in chain length.
+    let flowCache = System.Collections.Generic.Dictionary<HL.Expr, bool>(HashIdentity.Reference)
+    member _.HasControlFlow(e: HL.Expr) =
+        let rec check e =
+            match e with
+            | HL.IfTaggedBool _ | HL.IfRawBool _ | HL.Block _ | HL.Loop _
+            | HL.Break _ | HL.Continue _ | HL.Return _ | HL.LetRec _
+            | HL.Throw _ | HL.Try _ | HL.Lambda _ -> true
+            | HL.Seq(a, b) | HL.Let(_, a, b) ->
+                match flowCache.TryGetValue e with
+                | true, result -> result
+                | false, _ ->
+                    let result = check a || check b
+                    flowCache.Add(e, result)
+                    result
+            | HL.Set(_, value) ->
+                match flowCache.TryGetValue e with
+                | true, result -> result
+                | false, _ ->
+                    let result = check value
+                    flowCache.Add(e, result)
+                    result
+            | _ -> false
+        check e
     member _.Fresh(prefix: string) : Ident =
         counter <- counter + 1
         Ident.gen (prefix + "_" + string counter)
@@ -117,16 +143,6 @@ let rec isSimple (e: HL.Expr) : bool =
     | HL.Let _ | HL.Set _ | HL.Seq _ -> false
     | _ -> false
 
-/// Check if an HL expression contains control flow (can't be flattened to Stmt list)
-let rec hasControlFlow (e: HL.Expr) : bool =
-    match e with
-    | HL.IfTaggedBool _ | HL.IfRawBool _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
-    | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _
-    | HL.Lambda _ -> true
-    | HL.Seq(e1, e2) -> hasControlFlow e1 || hasControlFlow e2
-    | HL.Let(_, rhs, body) -> hasControlFlow rhs || hasControlFlow body
-    | HL.Set(_, value) -> hasControlFlow value
-    | _ -> false
 
 /// Replace all THalt(x) in a term with cont(x).
 /// Used to graft continuations onto control-flow exits.
@@ -270,7 +286,7 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
 /// Lift a single arg: if it has control flow, bind to a temp var
 and liftArg (gen: FreshGen) (e: HL.Expr) : HL.Expr * (Ident * HL.Expr) list =
     let e' = liftCF gen e
-    if hasControlFlow e' then
+    if gen.HasControlFlow e' then
         let tmp = gen.Fresh("_cf")
         (HL.Var tmp, [(tmp, e')])
     else
@@ -359,7 +375,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         ss, C.EIntrinsic(intr, es)
 
     // Bindings in value position
-    | HL.Let(names, rhs, body) when not (hasControlFlow rhs) && not (hasControlFlow body) ->
+    | HL.Let(names, rhs, body) when not (gen.HasControlFlow rhs) && not (gen.HasControlFlow body) ->
         let name = List.head names
         let s1, rhsE = exprOf gen rhs
         gen.PushScope()
@@ -368,7 +384,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         gen.PopScope()
         s1 @ [C.SLet(name', rhsE)] @ s2, bodyE
 
-    | HL.Set(name, value) when not (hasControlFlow value) ->
+    | HL.Set(name, value) when not (gen.HasControlFlow value) ->
         let ss, valE = exprOf gen value
         if gen.IsDeclared(name) then
             let name' = gen.Lookup name
@@ -377,7 +393,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
             let name' = gen.DeclareVar(name)
             ss @ [C.SLet(name', valE)], C.EVar name'
 
-    | HL.Seq(e1, e2) when not (hasControlFlow e1) ->
+    | HL.Seq(e1, e2) when not (gen.HasControlFlow e1) ->
         let s1 = stmtsOf gen e1
         let s2, resultE = exprOf gen e2
         s1 @ s2, resultE
@@ -420,9 +436,20 @@ and argsOf (gen: FreshGen) (args: HL.Expr list) : C.Stmt list * C.Expr list =
 /// Control-flow Seq/Let cases are handled by convertTerm before calling stmtsOf.
 and stmtsOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list =
     match e with
-    | HL.Seq(e1, e2) when not (hasControlFlow e1) && not (hasControlFlow e2) ->
-        stmtsOf gen e1 @ stmtsOf gen e2
-    | HL.Let(names, rhs, body) when not (hasControlFlow rhs) && not (hasControlFlow body) ->
+    | HL.Seq(_, _) when not (gen.HasControlFlow e) ->
+        // A left-deep Seq used to copy every statement in its left prefix
+        // at each parent (and a long right-deep Seq exhausted the stack).
+        let pending = System.Collections.Generic.Stack<HL.Expr>()
+        let stmts = ResizeArray<C.Stmt>()
+        pending.Push e
+        while pending.Count > 0 do
+            match pending.Pop() with
+            | HL.Seq(first, second) ->
+                pending.Push second
+                pending.Push first
+            | part -> stmts.AddRange(stmtsOf gen part)
+        List.ofSeq stmts
+    | HL.Let(names, rhs, body) when not (gen.HasControlFlow rhs) && not (gen.HasControlFlow body) ->
         let name = List.head names
         let ss, rhsE = exprOf gen rhs
         gen.PushScope()
@@ -430,7 +457,7 @@ and stmtsOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list =
         let bodyStmts = stmtsOf gen body
         gen.PopScope()
         ss @ [C.SLet(name', rhsE)] @ bodyStmts
-    | HL.Set(name, value) when not (hasControlFlow value) ->
+    | HL.Set(name, value) when not (gen.HasControlFlow value) ->
         let ss, valE = exprOf gen value
         if gen.IsDeclared(name) then
             ss @ [C.SSet(gen.Lookup name, valE)]
@@ -450,7 +477,7 @@ and stmtsOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list =
         let s2, k = exprOf gen key
         let s3, v = exprOf gen value
         s1 @ s2 @ s3 @ [C.SJsPropSetDyn(o, k, v)]
-    | _ when not (hasControlFlow e) ->
+    | _ when not (gen.HasControlFlow e) ->
         let ss, expr = exprOf gen e
         match expr with
         | C.ELit _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _
@@ -476,7 +503,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.Let(names, rhs, body) ->
         let name = List.head names
-        if hasControlFlow rhs then
+        if gen.HasControlFlow rhs then
             // RHS has control flow — use result var + TSeqTerm to avoid duplication
             let rhsTerm = convertTerm gen rhs
             gen.PushScope()
@@ -498,7 +525,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.Set(name, value) ->
         let isDeclared = gen.IsDeclared(name)
-        if hasControlFlow value then
+        if gen.HasControlFlow value then
             let valTerm = convertTerm gen value
             let name' =
                 if isDeclared then gen.Lookup name
@@ -528,7 +555,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         let mutable keepFlattening = true
         while keepFlattening do
             match cur with
-            | HL.Seq(e1, e2) when not (hasControlFlow e1) ->
+            | HL.Seq(e1, e2) when not (gen.HasControlFlow e1) ->
                 stmts.AddRange(stmtsOf gen e1)
                 cur <- e2
             | _ ->
@@ -536,7 +563,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         // cur is either a control-flow Seq or a terminal — recurse (bounded depth)
         let result =
             match cur with
-            | HL.Seq(e1, e2) when hasControlFlow e1 ->
+            | HL.Seq(e1, e2) when gen.HasControlFlow e1 ->
                 let t1 = convertTerm gen e1
                 let t1' = replaceHalt (fun e ->
                     match e with
@@ -643,7 +670,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.Let(names, rhs, body) ->
         let name = List.head names
-        if hasControlFlow rhs then
+        if gen.HasControlFlow rhs then
             let rhsTerm = convertTerm gen rhs
             gen.PushScope()
             let name' = gen.DeclareVar(name)
@@ -663,7 +690,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.Set(name, value) ->
         let isDeclared = gen.IsDeclared(name)
-        if hasControlFlow value then
+        if gen.HasControlFlow value then
             let valTerm = convertTerm gen value
             let name' =
                 if isDeclared then gen.Lookup name
@@ -689,14 +716,14 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
         let mutable keepFlattening = true
         while keepFlattening do
             match cur with
-            | HL.Seq(e1, e2) when not (hasControlFlow e1) ->
+            | HL.Seq(e1, e2) when not (gen.HasControlFlow e1) ->
                 stmts.AddRange(stmtsOf gen e1)
                 cur <- e2
             | _ ->
                 keepFlattening <- false
         let result =
             match cur with
-            | HL.Seq(e1, e2) when hasControlFlow e1 ->
+            | HL.Seq(e1, e2) when gen.HasControlFlow e1 ->
                 let t1 = convertTerm gen e1
                 let t1' = replaceHalt (fun e ->
                     match e with

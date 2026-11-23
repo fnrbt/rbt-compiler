@@ -691,8 +691,7 @@ type private ContParamInfo = {
     Keep: bool list
 }
 
-let private collectContinuationParamInfo (program: CpsProgram) =
-    let facts = collectContinuationFacts program
+let private collectContinuationParamInfo (facts: ContinuationFacts) =
     let result = System.Collections.Generic.Dictionary<Ident, ContParamInfo>()
     for KeyValue(name, def) in facts.Defs do
         if safeOneShotContinuation facts name def.Kind then
@@ -701,8 +700,15 @@ let private collectContinuationParamInfo (program: CpsProgram) =
                 result.[name] <- { Params = def.Params; Keep = keep }
     result
 
-let private pruneContinuationParams (program: CpsProgram) =
-    let info = collectContinuationParamInfo program
+let private pruneContinuationParams factsFor (program: CpsProgram) =
+    // Most generated continuations have no parameters. Do not build use counts
+    // and scan every continuation body when there is nothing to prune.
+    let hasParams body =
+        existsNode (function CpsLetCont(_, _ :: _, _, _, _) -> true | _ -> false) body
+    let info =
+        if not (program.Functions |> List.exists (fun f -> hasParams f.Body)) && not (hasParams program.Main) then
+            null
+        else collectContinuationParamInfo (factsFor program)
     let mutable paramsRemoved = 0L
     let mutable argsRemoved = 0L
 
@@ -732,7 +738,7 @@ let private pruneContinuationParams (program: CpsProgram) =
             if obj.ReferenceEquals(kept, args) then e else CpsAppCont(name, kept)
         | _ -> e
     let result =
-        if info.Count = 0 then program
+        if isNull info || info.Count = 0 then program
         else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
     result, paramsRemoved, argsRemoved
 
@@ -751,7 +757,10 @@ let private substituteValue (subst: Map<Ident, CpsValue>) value =
         | None -> value
 
 let private removeSubst name subst =
-    if Map.containsKey name subst then Map.remove name subst else subst
+    // A missing binding must retain the same persistent map: removing it
+    // would create another Map wrapper for every non-alias CPS binder.
+    if Map.isEmpty subst || not (Map.containsKey name subst) then subst
+    else Map.remove name subst
 
 let private removeManySubst names subst =
     names |> List.fold (fun acc name -> removeSubst name acc) subst
@@ -797,8 +806,14 @@ let private rewriteApps name maxReplacements replace body =
     let result, _ = rewriteTree enter rewrite body
     changed, result
 
-let private forwardJumpContinuations (program: CpsProgram) =
-    let facts = collectContinuationFacts program
+let private forwardJumpContinuations factsFor (program: CpsProgram) =
+    let facts = factsFor program
+    let hasCandidate =
+        facts.Defs |> Seq.exists (fun (KeyValue(name, def)) ->
+            match def.Body with
+            | CpsAppCont(target, _) ->
+                target <> name && safeOneShotContinuation facts name def.Kind && directCallCount facts name > 0
+            | _ -> false)
     let mutable retargeted = 0L
     let mutable forwarded = 0L
     let rewrite e =
@@ -815,11 +830,14 @@ let private forwardJumpContinuations (program: CpsProgram) =
                 result
         | _ -> e
     let result =
-        if facts.Defs.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
+        if not hasCandidate then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
     result, forwarded, retargeted
 
-let private removeUnusedContinuations (program: CpsProgram) =
-    let facts = collectContinuationFacts program
+let private removeUnusedContinuations factsFor (program: CpsProgram) =
+    let facts = factsFor program
+    let hasCandidate =
+        facts.Defs |> Seq.exists (fun (KeyValue(name, def)) ->
+            safeOneShotContinuation facts name def.Kind && directCallCount facts name = 0)
     let mutable removed = 0L
     let rec enter e =
         match e with
@@ -829,7 +847,7 @@ let private removeUnusedContinuations (program: CpsProgram) =
             enter body
         | _ -> struct (e, true)
     let result =
-        if facts.Defs.Count = 0 then program else mapProgramBodies (rewriteTree enter id >> fst) program
+        if not hasCandidate then program else mapProgramBodies (rewriteTree enter id >> fst) program
     result, removed
 
 let private purePrimitiveCanDrop = function
@@ -1039,15 +1057,22 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
     let result = mapProgramBodies rewrite program
     result, lets, prims, branches
 
-let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
-    let facts = collectContinuationFacts program
+let private inlineSingleUseContinuations factsFor maxInlineNodes (program: CpsProgram) =
+    let facts = factsFor program
+    // A fixed-point iteration often has no remaining single-use continuation;
+    // avoid rebuilding its entire CPS tree when no definition can be inlined.
+    let candidates = System.Collections.Generic.HashSet<Ident>()
+    for KeyValue(name, def) in facts.Defs do
+        if safeOneShotContinuation facts name def.Kind
+           && directCallCount facts name = 1
+           && withinNodeBudget maxInlineNodes def.Body
+           && not (recExprUsesContOrValue name def.Body) then
+            candidates.Add name |> ignore
     let mutable inlined = 0L
     let mutable substitutions = 0L
     let rewrite e =
         match e with
-        | CpsLetCont(name, pars, kind, contBody, body)
-            when safeOneShotContinuation facts name kind && directCallCount facts name = 1
-                 && withinNodeBudget maxInlineNodes contBody && not (recExprUsesContOrValue name contBody) ->
+        | CpsLetCont(name, pars, _, contBody, body) when candidates.Contains name ->
             let replace args =
                 tryBuildSubstitution pars args |> Option.map (fun subst -> substituteExpr subst contBody)
             let count, result = rewriteApps name 1 replace body
@@ -1058,7 +1083,7 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
                 result
         | _ -> e
     let result =
-        if facts.Defs.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
+        if candidates.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
     result, inlined, substitutions
 
 let private continuationBodyCanDuplicate expr =
@@ -1068,29 +1093,36 @@ let private continuationBodyCanDuplicate expr =
         | CpsAppCont _ | CpsThrow _ | CpsHalt _ -> false
         | _ -> true) expr)
 
-let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUses (program: CpsProgram) =
-    let facts = collectContinuationFacts program
+let private inlineSmallMultiUseContinuations factsFor maxInlineNodes maxTotalNodes maxUses (program: CpsProgram) =
+    let facts = factsFor program
+    // Multi-use inlining is rare in generated code. Check definitions before
+    // traversing and rebuilding every node, then reuse the eligibility result.
+    let candidates = System.Collections.Generic.HashSet<Ident>()
+    for KeyValue(name, def) in facts.Defs do
+        let calls = directCallCount facts name
+        if safeOneShotContinuation facts name def.Kind
+           && calls > 1 && calls <= maxUses
+           && withinNodeBudget (min maxInlineNodes (maxTotalNodes / int64 calls)) def.Body
+           && continuationBodyCanDuplicate def.Body
+           && not (recExprUsesContOrValue name def.Body) then
+            candidates.Add name |> ignore
     let mutable inlined = 0L
     let mutable substitutions = 0L
     let rewrite e =
         match e with
-        | CpsLetCont(name, pars, kind, contBody, body) when safeOneShotContinuation facts name kind ->
+        | CpsLetCont(name, pars, _, contBody, body) when candidates.Contains name ->
             let calls = directCallCount facts name
-            if calls > 1 && calls <= maxUses
-               && withinNodeBudget (min maxInlineNodes (maxTotalNodes / int64 calls)) contBody
-               && continuationBodyCanDuplicate contBody && not (recExprUsesContOrValue name contBody) then
-                let replace args =
-                    tryBuildSubstitution pars args |> Option.map (fun subst -> substituteExpr subst contBody)
-                let count, result = rewriteApps name System.Int32.MaxValue replace body
-                if count = calls then
-                    inlined <- inlined + 1L
-                    substitutions <- substitutions + int64 count * int64 pars.Length
-                    result
-                else e
+            let replace args =
+                tryBuildSubstitution pars args |> Option.map (fun subst -> substituteExpr subst contBody)
+            let count, result = rewriteApps name System.Int32.MaxValue replace body
+            if count = calls then
+                inlined <- inlined + 1L
+                substitutions <- substitutions + int64 count * int64 pars.Length
+                result
             else e
         | _ -> e
     let result =
-        if facts.Defs.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
+        if candidates.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
     result, inlined, substitutions
 
 let optionsFromEnvironment () =
@@ -1133,7 +1165,7 @@ let private eliminateAdminContinuations (program: CpsProgram) =
     let result = mapProgramBodies rewrite program
     result, removed
 
-let private optimizeOneIteration trace iteration options program =
+let private optimizeOneIteration factsFor trace iteration options program =
     let mutable current = program
     let mutable stats = emptyPassStats
     let runPass name apply describe =
@@ -1160,7 +1192,7 @@ let private optimizeOneIteration trace iteration options program =
         let optimized, forwarded, retargeted =
             runPass
                 "forward"
-                (fun () -> forwardJumpContinuations current)
+                (fun () -> forwardJumpContinuations factsFor current)
                 (fun (_, forwarded, retargeted) -> sprintf "forwarded=%d retargeted=%d" forwarded retargeted)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsForwarded = forwarded; ContinuationAppsRetargeted = retargeted }
@@ -1169,7 +1201,7 @@ let private optimizeOneIteration trace iteration options program =
         let optimized, inlined, substitutions =
             runPass
                 "inline"
-                (fun () -> inlineSingleUseContinuations options.MaxInlineNodes current)
+                (fun () -> inlineSingleUseContinuations factsFor options.MaxInlineNodes current)
                 (fun (_, inlined, substitutions) -> sprintf "inlined=%d substitutions=%d" inlined substitutions)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsInlined = inlined; ContinuationBetaSubstitutions = substitutions }
@@ -1180,7 +1212,7 @@ let private optimizeOneIteration trace iteration options program =
                 "multi-inline"
                 (fun () ->
                     inlineSmallMultiUseContinuations
-                        options.MaxMultiInlineNodes
+                        factsFor options.MaxMultiInlineNodes
                         options.MaxMultiInlineTotalNodes
                         options.MaxMultiInlineUses
                         current)
@@ -1192,7 +1224,7 @@ let private optimizeOneIteration trace iteration options program =
         let optimized, prunedParams, prunedArgs =
             runPass
                 "prune"
-                (fun () -> pruneContinuationParams current)
+                (fun () -> pruneContinuationParams factsFor current)
                 (fun (_, prunedParams, prunedArgs) -> sprintf "params=%d args=%d" prunedParams prunedArgs)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationParamsRemoved = prunedParams; ContinuationArgsRemoved = prunedArgs }
@@ -1216,7 +1248,7 @@ let private optimizeOneIteration trace iteration options program =
         let optimized, removed =
             runPass
                 "unused"
-                (fun () -> removeUnusedContinuations current)
+                (fun () -> removeUnusedContinuations factsFor current)
                 (fun (_, removed) -> sprintf "removed=%d" removed)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsRemoved = removed }
@@ -1229,6 +1261,19 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
     let mutable totalStats = emptyPassStats
     let mutable iterations = 0
     let trace = optTraceEnabled()
+    // A pass returning the very same immutable program has not invalidated
+    // continuation topology or uses. Reuse its facts across those passes and
+    // fixed-point iterations; a changed program identity forces a fresh scan.
+    let mutable cachedProgram : CpsProgram voption = ValueNone
+    let mutable cachedFacts : ContinuationFacts voption = ValueNone
+    let factsFor (p: CpsProgram) =
+        match cachedProgram, cachedFacts with
+        | ValueSome previous, ValueSome facts when obj.ReferenceEquals(p, previous) -> facts
+        | _ ->
+            let facts = collectContinuationFacts p
+            cachedProgram <- ValueSome p
+            cachedFacts <- ValueSome facts
+            facts
 
     if anyPassEnabled options then
         let maxIterations = max 1 options.MaxIterations
@@ -1236,7 +1281,7 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
         let mutable keepGoing = true
         while keepGoing && iterations < maxIterations do
             iterations <- iterations + 1
-            let optimized, iterationStats = optimizeOneIteration trace iterations options current
+            let optimized, iterationStats = optimizeOneIteration factsFor trace iterations options current
             current <- optimized
             totalStats <- addPassStats totalStats iterationStats
             keepGoing <- shouldContinueIteration minResidualProgress iterationStats

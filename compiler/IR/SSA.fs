@@ -127,7 +127,8 @@ let private iterStmtDefVars f = function
     | SPushCatch _
     | SPopCatch -> ()
 
-// Upward-exposed uses and definitions are indexed once, in CFG block order.
+// Index upward-exposed uses first. A variable used only after its definition
+// in the same block can never need a phi: do not index or sort its definitions.
 // A block with both a use and a definition is a use seed only when the use
 // precedes the definition; its own definition still kills paths from below.
 let private indexVariables (cfg: FunCFG) =
@@ -142,7 +143,6 @@ let private indexVariables (cfg: FunCFG) =
             let blocks = ResizeArray<BlockId>()
             blocks.Add bid
             allDefs.Add(v, blocks)
-    for p in cfg.Params do addDef cfg.Entry p
 
     let defined = System.Collections.Generic.HashSet<Var>()
     let seen = System.Collections.Generic.HashSet<Var>()
@@ -159,10 +159,13 @@ let private indexVariables (cfg: FunCFG) =
                     uses.Add(var, blocks)
         for stmt in block.Stmts do
             iterStmtUseVars note stmt
-            iterStmtDefVars (fun v ->
-                defined.Add v |> ignore
-                addDef bid v) stmt
+            iterStmtDefVars (fun v -> defined.Add v |> ignore) stmt
         iterTermVars note block.Term
+    let noteDef bid v = if uses.ContainsKey v then addDef bid v
+    for p in cfg.Params do noteDef cfg.Entry p
+    for KeyValue(bid, block) in cfg.Blocks do
+        let note = noteDef bid
+        for stmt in block.Stmts do iterStmtDefVars note stmt
 
     allDefs, uses
 
@@ -313,40 +316,31 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     // first, block-order definition worklist while sorting variable keys for
     // deterministic generated names.
     for v in allDefs.Keys |> Seq.sort do
-        if uses.ContainsKey v then
-            let defBlocks = allDefs.[v] |> Seq.toList
-            let mutable worklist = defBlocks
-            let processed = System.Collections.Generic.HashSet<BlockId>(defBlocks)
-            let hasPhiAt = System.Collections.Generic.HashSet<BlockId>()
-            // Construct sparse liveness only when a frontier is actually queried.
-            let mutable live: (LiveGraph * int) option = None
+        let defBlocks = allDefs.[v] |> Seq.toList
+        let mutable worklist = defBlocks
+        let processed = System.Collections.Generic.HashSet<BlockId>(defBlocks)
+        let hasPhiAt = System.Collections.Generic.HashSet<BlockId>()
+        let mutable live: (LiveGraph * int) option = None
 
-            while not worklist.IsEmpty do
-                let b = List.head worklist
-                worklist <- List.tail worklist
-
-                let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
-                for d in df do
-                    let needed =
-                        let graph, epoch =
-                            match live with
-                            | Some cached -> cached
-                            | None ->
-                                let graph = getSegments ()
-                                let stamp = sparseLiveIn graph defBlocks uses.[v]
-                                let cached = graph, stamp
-                                live <- Some cached
-                                cached
-                        let struct (sid, _) = graph.Position.[d]
-                        graph.LiveEpoch.[sid] = epoch
-                    if needed && hasPhiAt.Add d then
-                        let phiName = freshSSA v
-                        let phi = { Var = v; Result = phiName; Args = Map.empty }
-                        let blockPhis = Map.find d phis
-                        phis <- Map.add d (Map.add v phi blockPhis) phis
-
-                        if processed.Add d then
-                            worklist <- d :: worklist
+        while not worklist.IsEmpty do
+            let b = List.head worklist
+            worklist <- List.tail worklist
+            let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
+            for d in df do
+                let graph, epoch =
+                    match live with
+                    | Some cached -> cached
+                    | None ->
+                        let graph = getSegments ()
+                        let cached = graph, sparseLiveIn graph defBlocks uses.[v]
+                        live <- Some cached
+                        cached
+                let struct (sid, _) = graph.Position.[d]
+                if graph.LiveEpoch.[sid] = epoch && hasPhiAt.Add d then
+                    let phi = { Var = v; Result = freshSSA v; Args = Map.empty }
+                    let blockPhis = Map.find d phis
+                    phis <- Map.add d (Map.add v phi blockPhis) phis
+                    if processed.Add d then worklist <- d :: worklist
     phis |> Map.map (fun _ phiMap -> phiMap |> Map.toList |> List.map snd)
 
 // ============================================================================

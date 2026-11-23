@@ -135,28 +135,23 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 // Full pipeline
 // ============================================================================
 
-let private requireCoreBoundarySemantics context (m: HL.Module) : HL.Module =
-    { m with Main = HL.requireCoreBoundarySemantics context m.Main }
-
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     // Lower HighLang → Core (tree) → CFG (flat)
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let trace = traceEnabled()
-    if trace then eprintfn "[cps] hlUniquify start..."
     // HLUniquify still overflows on very large real-world modules (e.g. YouTube's
     // player bundles). Keep CoreUniquify as the active safety net in the runtime
     // pipeline until HLUniquify is rewritten to be fully iterative.
-    let hl = requireCoreBoundarySemantics "cps-core-boundary" m
-    let t0 = sw.ElapsedMilliseconds
+    // HLToCore validates this exact tree at its entry.
     if trace then eprintfn "[cps] hlToCore start..."
-    let core = HLToCore.convert hl
+    let core = HLToCore.convert m
     let t1 = sw.ElapsedMilliseconds
     // Temporary safety net: remove this once HL lowering/uniquify guarantees
     // all source binders are uniquely identified before Core.
     let core = CoreUniquify.convert core
     let t1b = sw.ElapsedMilliseconds
-    if trace then eprintfn "[cps] hlUniquify done in %dms, hlToCore done in %dms, coreUniquify done in %dms, closureConvert start..." t0 (t1-t0) (t1b-t1)
+    if trace then eprintfn "[cps] hlToCore done in %dms, coreUniquify done in %dms, closureConvert start..." t1 (t1b-t1)
     let core = ClosureConvert.convert core
     let t2 = sw.ElapsedMilliseconds
     if trace then eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1b)
@@ -165,7 +160,7 @@ let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     if t3 > 500L || System.Environment.GetEnvironmentVariable("JS_CPS_PRECFG_TIMING") = "1" then
         eprintfn
             "[cps-precfg] hlToCore=%dms coreUniquify=%dms closureConvert=%dms coreToCfg=%dms total=%dms functions=%d mainBlocks=%d"
-            (t1 - t0)
+            t1
             (t1b - t1)
             (t2 - t1b)
             (t3 - t2)

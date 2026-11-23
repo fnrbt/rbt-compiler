@@ -110,6 +110,13 @@ type private ExprReferenceComparer() =
 let private emptyFreeVRegsCache () =
     System.Collections.Generic.Dictionary<Expr, Set<VReg>>(ExprReferenceComparer())
 
+type private SafepointKeyComparer() =
+    interface System.Collections.Generic.IEqualityComparer<struct (VReg * Expr)> with
+        member _.Equals(struct (leftV, leftBody), struct (rightV, rightBody)) =
+            leftV = rightV && obj.ReferenceEquals(leftBody, rightBody)
+        member _.GetHashCode(struct (v, body)) =
+            (System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(body) * 397) ^^^ v.GetHashCode()
+
 /// Allocation context
 /// The live roots at each safepoint of a function, computed before code
 /// generation. Looked up by the node that is being compiled - the vreg it binds
@@ -122,20 +129,15 @@ let private emptyFreeVRegsCache () =
 /// root set).
 type SafepointRootTable =
     { Entries: VReg array array
-      ByBody: System.Collections.Generic.Dictionary<Expr, ResizeArray<VReg * VReg array>> }
+      ByKey: System.Collections.Generic.Dictionary<struct (VReg * Expr), VReg array> }
     static member Build (pairs: (Expr * VReg array) array) =
-        let byBody = System.Collections.Generic.Dictionary<Expr, ResizeArray<VReg * VReg array>>(HashIdentity.Reference)
+        let byKey = System.Collections.Generic.Dictionary<struct (VReg * Expr), VReg array>(SafepointKeyComparer())
         for (node, roots) in pairs do
             match SafepointRootTable.KeyOf node with
             | Some (v, body) ->
-                match byBody.TryGetValue body with
-                | true, list -> list.Add((v, roots))
-                | _ ->
-                    let list = ResizeArray()
-                    list.Add((v, roots))
-                    byBody.[body] <- list
+                byKey.TryAdd(struct (v, body), roots) |> ignore
             | None -> ()
-        { Entries = pairs |> Array.map snd; ByBody = byBody }
+        { Entries = pairs |> Array.map snd; ByKey = byKey }
     static member KeyOf (node: Expr) : (VReg * Expr) option =
         match node with
         | LetPrim(v, _, _, b)
@@ -151,12 +153,8 @@ type SafepointRootTable =
     member this.TryFind (key: (VReg * Expr) option) : VReg array option =
         match key with
         | Some (v, body) ->
-            match this.ByBody.TryGetValue body with
-            | true, list ->
-                let mutable found = None
-                for (vv, roots) in list do
-                    if found.IsNone && vv = v then found <- Some roots
-                found
+            match this.ByKey.TryGetValue(struct (v, body)) with
+            | true, roots -> Some roots
             | _ -> None
         | None -> None
 
@@ -177,7 +175,12 @@ type AllocCtx = {
     mutable FreeRegs: Reg list
     mutable FreeStackSlots: int list
     mutable SpillColors: SpillColors option
+    LocalRaEnabled: bool
+    DirectCompareBranchEnabled: bool
+    DirectCompareBranchW32Enabled: bool
     VRegLoc: System.Collections.Generic.Dictionary<VReg, Location>
+    /// Number of active bindings at each location, including copy aliases.
+    LocUsers: System.Collections.Generic.Dictionary<Location, int>
     VRegBindCounts: System.Collections.Generic.Dictionary<VReg, int>
     KnownAllocPtrs: System.Collections.Generic.HashSet<VReg>
     KnownFreshHeapRefs: System.Collections.Generic.HashSet<VReg>
@@ -276,16 +279,22 @@ let private insertFreeStackSlot (ctx: AllocCtx) (offset: int) =
         // Prefer near-RBP slots first; those usually encode with shorter disp8 forms.
         ctx.FreeStackSlots <- (offset :: ctx.FreeStackSlots) |> List.sortDescending
 
-let private locStillReferenced (ctx: AllocCtx) (owner: VReg) (loc: Location) =
-    match ctx.SpillColors with
-    | Some plan ->
-        // Only register bindings can be released in this mode. Colored
-        // locations are permanent mappings (even when two names share one).
-        plan.RegisterBindings |> Seq.exists (fun v -> ctx.VRegLoc.[v] = loc)
-    | None -> ctx.VRegLoc |> Seq.exists (fun kv -> kv.Key <> owner && kv.Value = loc)
+let private noteLocBinding (ctx: AllocCtx) (loc: Location) =
+    match ctx.LocUsers.TryGetValue loc with
+    | true, count -> ctx.LocUsers.[loc] <- count + 1
+    | false, _ -> ctx.LocUsers.Add(loc, 1)
+
+let private releaseLocBinding (ctx: AllocCtx) (loc: Location) =
+    let remaining = ctx.LocUsers.[loc] - 1
+    if remaining = 0 then
+        ctx.LocUsers.Remove loc |> ignore
+        false
+    else
+        ctx.LocUsers.[loc] <- remaining
+        true
 
 let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
-    if localRaEnabled() && not (ctx.ReleaseProtected.Contains vr) then
+    if ctx.LocalRaEnabled && not (ctx.ReleaseProtected.Contains vr) then
         match ctx.VRegLoc.TryGetValue vr with
         | true, loc ->
             let releasable =
@@ -296,7 +305,7 @@ let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
                 ctx.VRegLoc.Remove vr |> ignore
                 ctx.KnownAllocPtrs.Remove vr |> ignore
                 ctx.KnownFreshHeapRefs.Remove vr |> ignore
-                if not (locStillReferenced ctx vr loc) then
+                if not (releaseLocBinding ctx loc) then
                     match loc with
                     | InReg reg -> insertFreeReg ctx reg
                     | Stack offset -> insertFreeStackSlot ctx offset
@@ -758,6 +767,7 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
             ctx.FreeRegs <- rest
             let loc = InReg reg
             ctx.VRegLoc.[vr] <- loc
+            noteLocBinding ctx loc
             match ctx.SpillColors with Some plan -> plan.RegisterBindings.Add vr |> ignore | None -> ()
             if callerSavedRegSet.Contains(reg) then
                 ctx.AllocatedCallerSaved.Add(reg) |> ignore
@@ -789,6 +799,7 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
                     fresh
             let loc = Stack offset
             ctx.VRegLoc.[vr] <- loc
+            noteLocBinding ctx loc
             loc
 
 let movImmBest (dst: Reg) (value: int64) =
@@ -1517,6 +1528,7 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
         | true, Stack _ when ctx.SpillColors |> Option.exists (fun plan -> plan.Colors.ContainsKey src) -> false
         | true, loc ->
             ctx.VRegLoc.[dst] <- loc
+            noteLocBinding ctx loc
             match ctx.SpillColors, loc with
             | Some plan, InReg _ -> plan.RegisterBindings.Add dst |> ignore
             | _ -> ()
@@ -1868,7 +1880,6 @@ let private atomsUse (atoms: Atom list) : Set<VReg> =
 let private freeVRegsWithLabelsCached
     (cache: System.Collections.Generic.Dictionary<Expr, Set<VReg>>)
     (labelLiveIns: Map<string, Set<VReg>>)
-    (visitAllBlocks: bool)
     (expr: Expr) =
     match cache.TryGetValue expr with
     | true, live -> live
@@ -1915,17 +1926,13 @@ let private freeVRegsWithLabelsCached
                     | Js.IR.LowIR.GotoArgs(name, args) -> uses (label name) args
             elif not (cache.ContainsKey e) then
                 work.Push(struct (e, true))
-                // A MultiLabel enters only its first block. The other blocks
-                // have their own label live-ins; inspecting them here does not
-                // affect this answer. Codegen's cache still visits every block.
-                match e with
-                | MultiLabel ((_, _, entry) :: _) when not visitAllBlocks -> visit entry
-                | MultiLabel [] when not visitAllBlocks -> ()
-                | _ -> for child in snd (exprStep e) do visit child
+                // Even though a MultiLabel enters through its first body,
+                // codegen also needs cached liveness for its other blocks.
+                for child in snd (exprStep e) do visit child
         live expr
 
 let private freeVRegsCached (ctx: AllocCtx) expr =
-    freeVRegsWithLabelsCached ctx.FreeVRegsCache ctx.LabelLiveIns true expr
+    freeVRegsWithLabelsCached ctx.FreeVRegsCache ctx.LabelLiveIns expr
 
 let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
     let defs = ResizeArray<string * VReg list * Expr>()
@@ -1968,65 +1975,237 @@ let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
                 linear <- false
     defs |> Seq.toList
 
+/// A label body is a transfer from successor live-ins to its own free vregs.
+/// Keep only local uses and the referenced labels; the bound set at an edge
+/// excludes values defined on the path before that edge. Persistent sets share
+/// prefixes across branches, so fan-out does not copy the locals at every edge.
+type private LabelEdgeKind =
+    | ImplicitEntry
+    | ExplicitJump
+
+type private LabelFreeSummary = {
+    Uses: Set<VReg>
+    Edges: (string * Set<VReg> * LabelEdgeKind) array
+}
+
+let private summarizeLabelFree (expr: Expr) : LabelFreeSummary =
+    let uses = System.Collections.Generic.HashSet<VReg>()
+    let edges = ResizeArray<string * Set<VReg> * LabelEdgeKind>()
+    let work = System.Collections.Generic.Stack<struct (Expr * Set<VReg>)>()
+    work.Push(struct (expr, Set.empty))
+    let useAtom bound = function
+        | Vreg v when not (Set.contains v bound) -> uses.Add v |> ignore
+        | _ -> ()
+    let useAtoms bound atoms =
+        for atom in atoms do useAtom bound atom
+    while work.Count <> 0 do
+        let struct (node, bound) = work.Pop()
+        let visit body = work.Push(struct (body, bound))
+        let bind v body = work.Push(struct (body, Set.add v bound))
+        let edge kind name = edges.Add(name, bound, kind)
+        match node with
+        | LetAtom(v, atom, body) | LetLoad(v, _, atom, body)
+        | LetHeapLoad(v, _, atom, _, body) | LetICGet(v, atom, _, _, body) ->
+            useAtom bound atom
+            bind v body
+        | LetPrim(v, _, args, body) | Call(v, _, args, body)
+        | CallDirect(v, _, args, body) | LetJsNewArray(v, args, body)
+        | LetHeapRecord(v, _, args, body) ->
+            useAtoms bound args
+            bind v body
+        | CallIndirect(v, addr, args, body) | JsCall(v, _, addr, args, body) ->
+            useAtom bound addr
+            useAtoms bound args
+            bind v body
+        | JsCallIndirect(v, addr, thisArg, args, body) ->
+            useAtom bound addr
+            useAtom bound thisArg
+            useAtoms bound args
+            bind v body
+        | LetPtrAdd(v, ptr, offset, body) ->
+            useAtom bound ptr
+            useAtom bound offset
+            bind v body
+        | LetAllocPtr(v, body) | LetFuncAddr(v, _, body)
+        | LetArgCount(v, body) | LetArgsBase(v, body) ->
+            bind v body
+        | Store(_, ptr, value, body) | HeapStore(_, ptr, _, value, body) ->
+            useAtom bound ptr
+            useAtom bound value
+            visit body
+        | SetAllocPtr(atom, body) ->
+            useAtom bound atom
+            visit body
+        | CaseTaggedBool(cond, thn, els) | CaseRawBool(cond, thn, els)
+        | PushCatchFrame(cond, _, thn, els) ->
+            useAtom bound cond
+            visit els
+            visit thn
+        | MultiLabel ((name, _, _) :: _) -> edge ImplicitEntry name
+        | MultiLabel [] -> ()
+        | Loop(vars, init, cond, body, after) ->
+            useAtoms bound init
+            useAtom bound cond
+            visit after
+            let bodyBound = List.fold (fun acc v -> Set.add v acc) bound vars
+            work.Push(struct (body, bodyBound))
+        | Label(name, _) ->
+            // The nested label has its own summary and live-in worklist entry.
+            edge ImplicitEntry name
+        | PushCatch(handler, body) ->
+            edge ExplicitJump handler
+            visit body
+        | PopCatch body -> visit body
+        | Js.IR.LowIR.Return atom -> useAtom bound atom
+        | ThrowWithUnwind(ctxAddr, atom) ->
+            useAtom bound ctxAddr
+            useAtom bound atom
+        | Throw(name, atom) ->
+            useAtom bound atom
+            edge ExplicitJump name
+        | Js.IR.LowIR.Goto name -> edge ExplicitJump name
+        | Js.IR.LowIR.GotoArgs(name, args) ->
+            useAtoms bound args
+            edge ExplicitJump name
+    { Uses = Set.ofSeq uses; Edges = edges.ToArray() }
+
+/// Iterative Kosaraju walk: avoid recursion on generated functions with tens
+/// of thousands of labels. Identity edges inside a component make every
+/// member's raw live-in the same set, including on a reverse-ordered cycle.
+let private identityComponents (forward: ResizeArray<int>[]) (reverse: ResizeArray<int>[]) =
+    let n = forward.Length
+    let visited = Array.zeroCreate<bool> n
+    let finished = ResizeArray<int>(n)
+    let walk = System.Collections.Generic.Stack<struct (int * bool)>()
+    for root = 0 to n - 1 do
+        if not visited.[root] then
+            walk.Push(struct (root, false))
+            while walk.Count <> 0 do
+                let struct (v, doneVisit) = walk.Pop()
+                if doneVisit then finished.Add v
+                elif not visited.[v] then
+                    visited.[v] <- true
+                    walk.Push(struct (v, true))
+                    let edges = forward.[v]
+                    if not (isNull edges) then
+                        for i = edges.Count - 1 downto 0 do
+                            if not visited.[edges.[i]] then walk.Push(struct (edges.[i], false))
+
+    let component = Array.create n -1
+    let walkBack = System.Collections.Generic.Stack<int>()
+    let mutable count = 0
+    for i = finished.Count - 1 downto 0 do
+        let root = finished.[i]
+        if component.[root] < 0 then
+            component.[root] <- count
+            walkBack.Push root
+            while walkBack.Count <> 0 do
+                let v = walkBack.Pop()
+                let edges = reverse.[v]
+                if not (isNull edges) then
+                    for next in edges do
+                        if component.[next] < 0 then
+                            component.[next] <- count
+                            walkBack.Push next
+            count <- count + 1
+    component, count
+
 let private labelLiveInsForEdges lowered (expr: Expr) : Map<string, Set<VReg>> =
     let defs =
         collectLabelDefs expr
-        |> List.map (fun (name, pars, body) -> name, Set.ofList pars, body)
+        |> List.map (fun (name, pars, body) -> name, Set.ofList pars, summarizeLabelFree body)
         |> List.rev
         |> List.toArray
 
-    // A label's live-ins depend only on the labels referenced by its body.
-    // Revisit that label when one of those targets changes, rather than
-    // rescanning every block for each turn around a back edge.
-    let dependents = System.Collections.Generic.Dictionary<string, ResizeArray<int>>(System.StringComparer.Ordinal)
-    let targets = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
-    let pending = System.Collections.Generic.Stack<Expr>()
+    let byName = System.Collections.Generic.Dictionary<string, int>(defs.Length, System.StringComparer.Ordinal)
     for i = 0 to defs.Length - 1 do
-        let _, _, body = defs.[i]
-        pending.Push body
-        while pending.Count <> 0 do
-            match pending.Pop() with
-            | Js.IR.LowIR.Goto name | GotoArgs(name, _) | Throw(name, _) -> targets.Add name |> ignore
-            | PushCatch(name, rest) ->
-                targets.Add name |> ignore
-                pending.Push rest
-            | PushCatchFrame(_, name, body, after) ->
-                targets.Add name |> ignore
-                pending.Push body
-                pending.Push after
-            | MultiLabel ((_, _, entry) :: _) -> pending.Push entry
-            | MultiLabel [] -> ()
-            | node -> for child in snd (exprStep node) do pending.Push child
-        for target in targets do
-            match dependents.TryGetValue target with
-            | true, users -> users.Add i
-            | false, _ ->
-                let users = ResizeArray<int>()
-                users.Add i
-                dependents.Add(target, users)
-        targets.Clear()
+        let name, _, _ = defs.[i]
+        byName.[name] <- i
 
-    let queued = Array.create defs.Length true
-    let work = System.Collections.Generic.Queue<int>(seq { 0 .. defs.Length - 1 })
-    let mutable liveIns = Map.empty
+    // An unfiltered edge makes the source contain the target's entire raw
+    // live-in. Every member of an identity-edge SCC therefore has the same
+    // raw set; solve it once rather than materializing one set per label.
+    let forward: ResizeArray<int>[] = Array.zeroCreate defs.Length
+    let reverse: ResizeArray<int>[] = Array.zeroCreate defs.Length
+    let mutable identityEdgeCount = 0
+    for i = 0 to defs.Length - 1 do
+        let _, _, summary = defs.[i]
+        for (target, bound, kind) in summary.Edges do
+            match byName.TryGetValue target with
+            | true, targetIdx ->
+                let _, targetParams, _ = defs.[targetIdx]
+                if bound.IsEmpty && (lowered || kind = ImplicitEntry || targetParams.IsEmpty) then
+                    if isNull forward.[i] then forward.[i] <- ResizeArray()
+                    if isNull reverse.[targetIdx] then reverse.[targetIdx] <- ResizeArray()
+                    forward.[i].Add targetIdx
+                    reverse.[targetIdx].Add i
+                    identityEdgeCount <- identityEdgeCount + 1
+            | false, _ -> ()
+    let component, componentCount =
+        if identityEdgeCount = 0 then Array.init defs.Length id, defs.Length
+        else identityComponents forward reverse
+
+    // Reverse the remaining edges between components. Internal filtered edges
+    // cannot add anything to the shared raw set and need not be propagated.
+    let dependents: ResizeArray<struct (int * Set<VReg> * Set<VReg>)>[] =
+        Array.zeroCreate componentCount
+    for i = 0 to defs.Length - 1 do
+        let _, _, summary = defs.[i]
+        for (target, bound, kind) in summary.Edges do
+            match byName.TryGetValue target with
+            | true, targetIdx ->
+                let source = component.[i]
+                let targetComponent = component.[targetIdx]
+                if source <> targetComponent then
+                    let _, targetParams, _ = defs.[targetIdx]
+                    let blockedParams =
+                        if lowered || kind = ImplicitEntry then Set.empty else targetParams
+                    if isNull dependents.[targetComponent] then
+                        dependents.[targetComponent] <- ResizeArray()
+                    dependents.[targetComponent].Add(struct (source, bound, blockedParams))
+            | false, _ -> ()
+
+    // Propagate only newly discovered facts. Queue order, including a reverse
+    // ring, changes scheduling but not the number of facts stored or forwarded.
+    let facts = Array.init componentCount (fun _ -> System.Collections.Generic.HashSet<VReg>())
+    let pending = Array.init componentCount (fun _ -> ResizeArray<VReg>())
+    let queued = Array.zeroCreate<bool> componentCount
+    let work = System.Collections.Generic.Queue<int>()
+    let addFact i v =
+        if facts.[i].Add v then
+            pending.[i].Add v
+            if not queued.[i] then
+                queued.[i] <- true
+                work.Enqueue i
+
+    for i = 0 to defs.Length - 1 do
+        let _, _, summary = defs.[i]
+        for v in summary.Uses do addFact component.[i] v
+
     while work.Count <> 0 do
         let i = work.Dequeue()
+        let delta = pending.[i]
+        let users = dependents.[i]
+        if not (isNull users) then
+            let mutable j = 0
+            while j < delta.Count do
+                let v = delta.[j]
+                for struct (user, bound, blockedParams) in users do
+                    if not (Set.contains v bound) && not (Set.contains v blockedParams) then
+                        addFact user v
+                j <- j + 1
+        delta.Clear()
         queued.[i] <- false
-        let name, pars, body = defs.[i]
-        // GotoArgs defines destination parameters on the edge. Once lowered,
-        // the explicit assignments do that, and Goto must USE the parameters.
-        let live = freeVRegsWithLabelsCached (emptyFreeVRegsCache()) liveIns false body
-        let computed = if lowered then live else Set.difference live pars
-        let old = Map.tryFind name liveIns |> Option.defaultValue Set.empty
-        if old <> computed then
-            liveIns <- Map.add name computed liveIns
-            match dependents.TryGetValue name with
-            | true, users ->
-                for user in users do
-                    if not queued.[user] then
-                        queued.[user] <- true
-                        work.Enqueue user
-            | false, _ -> ()
+
+    let rawByComponent = facts |> Array.map (fun values -> Set.ofSeq values)
+    let mutable liveIns = Map.empty
+    for i = 0 to defs.Length - 1 do
+        let name, pars, _ = defs.[i]
+        let raw = rawByComponent.[component.[i]]
+        let exposed =
+            if lowered || pars.IsEmpty then raw
+            else Set.difference raw pars
+        if not exposed.IsEmpty then liveIns <- Map.add name exposed liveIns
     liveIns
 
 let private computeLabelLiveIns expr = labelLiveInsForEdges false expr
@@ -2049,7 +2228,7 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
     for KeyValue(_, live) in ctx.LabelLiveIns do
         for v in live do
             if not (isRootReg v) then ctx.ReleaseProtected.Add v |> ignore
-    if localRaEnabled() && ctx.VRegBindCounts.Count + pars.Length > 4096 / sizeof<int64> then
+    if ctx.LocalRaEnabled && ctx.VRegBindCounts.Count + pars.Length > 4096 / sizeof<int64> then
         freeVRegsCached ctx expr |> ignore
         let lifetimes = System.Collections.Generic.Dictionary<VReg, SpillLifetime>()
         let pinned = System.Collections.Generic.HashSet<VReg>()
@@ -2150,7 +2329,7 @@ let private allocateLabelInputs (ctx: AllocCtx) name =
     | None -> ()
 
 let private releaseDeadAtomUsesWithLive (ctx: AllocCtx) (liveAfter: Set<VReg>) (atoms: Atom list) =
-    if localRaEnabled() then
+    if ctx.LocalRaEnabled then
         for atom in atoms do
             match atom with
             | Vreg vr when not (Set.contains vr liveAfter) ->
@@ -2161,7 +2340,7 @@ let private releaseDeadAtomUsesWithLive (ctx: AllocCtx) (liveAfter: Set<VReg>) (
             | _ -> ()
 
 let private releaseDeadAtomUses (ctx: AllocCtx) (body: Expr) (atoms: Atom list) =
-    if localRaEnabled() && atoms.Length > 0 then
+    if ctx.LocalRaEnabled && atoms.Length > 0 then
         let liveAfter = freeVRegsCached ctx body
         releaseDeadAtomUsesWithLive ctx liveAfter atoms
 
@@ -2710,7 +2889,7 @@ type private LinearTerminal =
     | TerminalExpr of Expr
     | TerminalBranch of BranchTest * thenBranch: Expr * elseBranch: Expr
 
-let private tryDirectBranchTest primop args =
+let private tryDirectBranchTest (ctx: AllocCtx) primop args =
     match primop, args with
     | LowBuiltin name, [value] when asciiPredicateBranchEnabled() && Option.isSome (tryAsciiPredicateSpec name) ->
         Some(BranchAsciiPredicate(name, value))
@@ -2718,15 +2897,15 @@ let private tryDirectBranchTest primop args =
         when directPrimBranchEnabled() && Option.isSome (tryStringLitPredicateFlavor name) ->
         tryLiteralStringPredicateArgs length charAtoms
         |> Option.map (fun chars -> BranchFSharpStringLitPredicate(name, value, length, chars))
-    | LowOp(ICmp(W64, cmpOp)), [left; right] when directCompareBranchEnabled() ->
+    | LowOp(ICmp(W64, cmpOp)), [left; right] when ctx.DirectCompareBranchEnabled ->
         Some(BranchIntCmp(W64, false, cmpOp, left, right))
-    | LowOp(ICmpU(W64, cmpOp)), [left; right] when directCompareBranchEnabled() ->
+    | LowOp(ICmpU(W64, cmpOp)), [left; right] when ctx.DirectCompareBranchEnabled ->
         Some(BranchIntCmp(W64, true, cmpOp, left, right))
     | LowOp(ICmp(W32, cmpOp)), [left; right]
-        when directCompareBranchEnabled() && directCompareBranchW32Enabled() ->
+        when ctx.DirectCompareBranchEnabled && ctx.DirectCompareBranchW32Enabled ->
         Some(BranchIntCmp(W32, false, cmpOp, left, right))
     | LowOp(ICmpU(W32, cmpOp)), [left; right]
-        when directCompareBranchEnabled() && directCompareBranchW32Enabled() ->
+        when ctx.DirectCompareBranchEnabled && ctx.DirectCompareBranchW32Enabled ->
         Some(BranchIntCmp(W32, true, cmpOp, left, right))
     | _ ->
         None
@@ -2866,12 +3045,12 @@ let private tryBranchFromExpr ctx expr =
         Some(BranchRawBool cond, thn, els)
     | LetPrim(vr, primop, args, CaseTaggedBool(Vreg condVr, thn, els))
         when condVr = vr && not (primReturnsScalarBool primop) && canBranchOnFreshPrimResult ctx vr thn els ->
-        match tryDirectBranchTest primop args with
+        match tryDirectBranchTest ctx primop args with
         | Some test -> Some(test, thn, els)
         | None -> None
     | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
         when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
-        match tryDirectBranchTest primop args with
+        match tryDirectBranchTest ctx primop args with
         | Some test -> Some(test, thn, els)
         | None -> None
     | _ ->
@@ -3054,6 +3233,18 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
 type private SafepointWorkItem =
     | VisitSafepoint of Expr
     | ReduceSafepoint of Expr
+// A subtree's safepoints can be joined in O(1); copying its list at every
+// enclosing branch makes deeply nested branches quadratic in their entries.
+type private SafepointNode = {
+    Entry: Expr * VReg array
+    mutable Next: SafepointNode option
+}
+
+type private SafepointChain = {
+    mutable Head: SafepointNode option
+    mutable Tail: SafepointNode option
+}
+
 
 let private computeSafepointRoots
     (recordSafepoint: Expr -> Set<VReg> -> VReg array option)
@@ -3063,10 +3254,22 @@ let private computeSafepointRoots
     let recordSafepoint (node: Expr) (bodyFree: Set<VReg>) =
         recordSafepoint node bodyFree |> Option.map (fun roots -> (node, roots))
     let work = System.Collections.Generic.Stack<SafepointWorkItem>()
-    let results = System.Collections.Generic.Stack<Set<VReg> * ((Expr * VReg array) list)>()
-
+    let results = System.Collections.Generic.Stack<Set<VReg> * SafepointChain>()
+    let emptySafepoints () = { Head = None; Tail = None }
     let popResult () = results.Pop()
-    let mergeLists left right = left @ right
+    let prependSafepoint entry (chain: SafepointChain) =
+        let node = { Entry = entry; Next = chain.Head }
+        chain.Head <- Some node
+        if chain.Tail.IsNone then chain.Tail <- Some node
+        chain
+    let appendSafepoints (left: SafepointChain) (right: SafepointChain) =
+        match left.Tail, right.Head with
+        | None, _ -> right
+        | _, None -> left
+        | Some tail, Some head ->
+            tail.Next <- Some head
+            left.Tail <- right.Tail
+            left
 
     work.Push(VisitSafepoint expr)
 
@@ -3127,7 +3330,7 @@ let private computeSafepointRoots
                 let free = Set.union (atomsUse args) (Set.remove v bodyFree)
                 let safepoints =
                     match recordSafepoint node bodyFree with
-                    | Some roots -> roots :: safepoints
+                    | Some roots -> prependSafepoint roots safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
             | CaseTaggedBool(cond, _, _)
@@ -3136,29 +3339,30 @@ let private computeSafepointRoots
                 let (thnFree, thnSafepoints) = popResult ()
                 results.Push(
                     Set.union (atomUses cond) (Set.union thnFree elsFree),
-                    mergeLists thnSafepoints elsSafepoints)
+                    appendSafepoints thnSafepoints elsSafepoints)
             | Js.IR.LowIR.Return a ->
-                results.Push(atomUses a, [])
+                results.Push(atomUses a, emptySafepoints ())
             | Label(_, _) ->
                 let child = popResult ()
                 results.Push child
             | Js.IR.LowIR.Goto name ->
                 let live = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
-                results.Push(live, [])
+                results.Push(live, emptySafepoints ())
             | Js.IR.LowIR.GotoArgs(name, args) ->
                 let live = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
-                results.Push(Set.union (atomsUse args) live, [])
+                results.Push(Set.union (atomsUse args) live, emptySafepoints ())
             | MultiLabel blocks ->
-                // Only the first body is reached at group entry.
-                let mutable safepoints = []
+                // Only the first body is reached at group entry. Join all
+                // blocks without copying any subtree's safepoint entries.
                 let blockResults =
                     blocks
                     |> List.rev
                     |> List.map (fun _ -> popResult ())
                     |> List.rev
                 let free = match blockResults with (live, _) :: _ -> live | [] -> Set.empty
-                for (_, bodySafepoints) in blockResults do
-                    safepoints <- mergeLists safepoints bodySafepoints
+                let mutable safepoints = emptySafepoints ()
+                for (_, entries) in blockResults do
+                    safepoints <- appendSafepoints safepoints entries
                 results.Push(free, safepoints)
             | Loop(loopVars, initValues, condition, _, _) ->
                 let (afterFree, afterSafepoints) = popResult ()
@@ -3171,7 +3375,7 @@ let private computeSafepointRoots
                         Set.difference bodyFree loopBound
                         afterFree
                 ]
-                results.Push(free, mergeLists bodySafepoints afterSafepoints)
+                results.Push(free, appendSafepoints bodySafepoints afterSafepoints)
             | Call(v, _, args, _)
             | CallDirect(v, _, args, _) ->
                 let (bodyFree, safepoints) = popResult ()
@@ -3180,14 +3384,14 @@ let private computeSafepointRoots
                 // currentRootVRegs at the call).
                 let safepoints =
                     match recordSafepoint node bodyFree with
-                    | Some roots -> roots :: safepoints
+                    | Some roots -> prependSafepoint roots safepoints
                     | None -> safepoints
                 results.Push(Set.union (atomsUse args) (Set.remove v bodyFree), safepoints)
             | CallIndirect(v, addr, args, _) ->
                 let (bodyFree, safepoints) = popResult ()
                 let safepoints =
                     match recordSafepoint node bodyFree with
-                    | Some roots -> roots :: safepoints
+                    | Some roots -> prependSafepoint roots safepoints
                     | None -> safepoints
                 results.Push(Set.unionMany [atomUses addr; atomsUse args; Set.remove v bodyFree], safepoints)
             | JsCall(v, _, thisArg, args, _)
@@ -3196,7 +3400,7 @@ let private computeSafepointRoots
                 let free = Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v bodyFree]
                 let safepoints =
                     match recordSafepoint node bodyFree with
-                    | Some roots -> roots :: safepoints
+                    | Some roots -> prependSafepoint roots safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
             | JsCallIndirect(v, addr, thisArg, args, _) ->
@@ -3204,7 +3408,7 @@ let private computeSafepointRoots
                 let free = Set.unionMany [atomUses addr; atomUses thisArg; atomsUse args; Set.remove v bodyFree]
                 let safepoints =
                     match recordSafepoint node bodyFree with
-                    | Some roots -> roots :: safepoints
+                    | Some roots -> prependSafepoint roots safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
             | LetAllocPtr(v, _) ->
@@ -3212,7 +3416,7 @@ let private computeSafepointRoots
                 let free = Set.remove v bodyFree
                 let safepoints =
                     match recordSafepoint node bodyFree with
-                    | Some roots -> roots :: safepoints
+                    | Some roots -> prependSafepoint roots safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
             | SetAllocPtr(a, _) ->
@@ -3243,7 +3447,7 @@ let private computeSafepointRoots
                 results.Push(Set.remove v bodyFree, safepoints)
             | Throw(label, value) ->
                 let live = Map.tryFind label labelLiveIns |> Option.defaultValue Set.empty
-                results.Push(Set.union live (atomUses value), [])
+                results.Push(Set.union live (atomUses value), emptySafepoints ())
             | PushCatchFrame(ctxAddr, _, _, _) ->
                 let (afterFree, afterSafepoints) = popResult ()
                 let (bodyFree, bodySafepoints) = popResult ()
@@ -3251,7 +3455,7 @@ let private computeSafepointRoots
                 // not in each body safepoint (where a register may be clobbered).
                 results.Push(
                     Set.unionMany [atomUses ctxAddr; bodyFree; afterFree],
-                    mergeLists bodySafepoints afterSafepoints)
+                    appendSafepoints bodySafepoints afterSafepoints)
             | PushCatch(handler, _) ->
                 let (bodyFree, bodySafepoints) = popResult ()
                 let handlerLive =
@@ -3261,13 +3465,13 @@ let private computeSafepointRoots
                 let child = popResult ()
                 results.Push child
             | ThrowWithUnwind(ctxAddr, value) ->
-                results.Push(Set.union (atomUses ctxAddr) (atomUses value), [])
+                results.Push(Set.union (atomUses ctxAddr) (atomUses value), emptySafepoints ())
             | LetJsNewArray(v, elems, _) ->
                 let (bodyFree, safepoints) = popResult ()
                 let free = Set.union (atomsUse elems) (Set.remove v bodyFree)
                 let safepoints =
                     match recordSafepoint node bodyFree with
-                    | Some roots -> roots :: safepoints
+                    | Some roots -> prependSafepoint roots safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
             | LetHeapRecord(v, _, elems, _) ->
@@ -3275,12 +3479,18 @@ let private computeSafepointRoots
                 let free = Set.union (atomsUse elems) (Set.remove v bodyFree)
                 let safepoints =
                     match recordSafepoint node bodyFree with
-                    | Some roots -> roots :: safepoints
+                    | Some roots -> prependSafepoint roots safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
 
     let (_, safepoints) = results.Pop()
-    safepoints |> List.toArray
+    let entries = ResizeArray<Expr * VReg array>()
+    let mutable next = safepoints.Head
+    while next.IsSome do
+        let node = next.Value
+        entries.Add node.Entry
+        next <- node.Next
+    entries.ToArray()
 
 let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr) : SafepointRootTable =
     computeSafepointRoots
@@ -7200,7 +7410,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | LetPrim(vr, primop, args, CaseTaggedBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
             let body = CaseTaggedBool(Vreg condVr, thn, els)
-            match tryDirectBranchTest primop args with
+            match tryDirectBranchTest ctx primop args with
             | Some test when not (primReturnsScalarBool primop) ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
@@ -7220,7 +7430,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
             let body = CaseRawBool(Vreg condVr, thn, els)
-            match tryDirectBranchTest primop args with
+            match tryDirectBranchTest ctx primop args with
             | Some test ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
@@ -8509,7 +8719,11 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         FreeRegs = allocatableRegs
         FreeStackSlots = []
         SpillColors = None
+        LocalRaEnabled = localRaEnabled()
+        DirectCompareBranchEnabled = directCompareBranchEnabled()
+        DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         VRegLoc = System.Collections.Generic.Dictionary()
+        LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts func.Body
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -8760,7 +8974,11 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 FreeRegs = allocatableRegs
                 FreeStackSlots = []
                 SpillColors = None
+                LocalRaEnabled = localRaEnabled()
+                DirectCompareBranchEnabled = directCompareBranchEnabled()
+                DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
                 VRegLoc = System.Collections.Generic.Dictionary()
+                LocUsers = System.Collections.Generic.Dictionary()
                 VRegBindCounts = computeVRegBindCounts func.Body
                 KnownAllocPtrs = System.Collections.Generic.HashSet()
                 KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -8837,7 +9055,11 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         FreeRegs = allocatableRegs
         FreeStackSlots = []
         SpillColors = None
+        LocalRaEnabled = localRaEnabled()
+        DirectCompareBranchEnabled = directCompareBranchEnabled()
+        DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         VRegLoc = System.Collections.Generic.Dictionary()
+        LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts prog.Main
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -9169,7 +9391,9 @@ and private jitLowerLabelBlockScoped (cfg: JitCfg) (scopes: ResizeArray<System.C
     else
         // Create scoped labels — each LabelBlock gets its own scope
         // Also add to global cfg.Labels (like lowerToCfg's TopLevelLabels) for cross-scope access
-        let scope = System.Collections.Generic.Dictionary<string, int>()
+        // Indexing a list once per label is quadratic for large generated functions.
+        let items = List.toArray items
+        let scope = System.Collections.Generic.Dictionary<string, int>(items.Length)
         for (label, _) in items do
             let blockIdx = jitNewBlock cfg
             scope.[label] <- blockIdx
@@ -9184,7 +9408,7 @@ and private jitLowerLabelBlockScoped (cfg: JitCfg) (scopes: ResizeArray<System.C
         for i = 0 to items.Length - 1 do
             let (label, body) = items.[i]
             let blockIdx = scope.[label]
-            let mutable bodyCur = jitLowerSScoped cfg scopes blockIdx body
+            let bodyCur = jitLowerSScoped cfg scopes blockIdx body
             let isLast = i = items.Length - 1
             if cfg.Blocks.[bodyCur].Term.IsNone then
                 if not isLast then
@@ -9444,7 +9668,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetPrim(vr, primop, args, CaseTaggedBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
             let body = CaseTaggedBool(Vreg condVr, thn, els)
-            match tryDirectBranchTest primop args with
+            match tryDirectBranchTest ctx primop args with
             | Some test when not (primReturnsScalarBool primop) ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
@@ -9464,7 +9688,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
             let body = CaseRawBool(Vreg condVr, thn, els)
-            match tryDirectBranchTest primop args with
+            match tryDirectBranchTest ctx primop args with
             | Some test ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
@@ -10124,25 +10348,23 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     | [] ->
                         deliver itemCont curBlock
                     | _ ->
+                        // The continuation walks this group by index; materialize it once.
+                        let blocks = List.toArray blocks
                         for (_, paramVregs, _) in blocks do
                             for vr in paramVregs do
                                 allocate ctx vr |> ignore
-                        let firstName =
-                            match blocks with
-                            | (name, _, _) :: _ -> name
-                            | [] -> ""
+                        let firstName, _, _ = blocks.[0]
                         let inlineFirst =
                             inlineUnreferencedMultiLabelEntryEnabled()
                             && cfg.Blocks.[curBlock].Term.IsNone
                             && labelRefCount ctx firstName = 0
                         let labelBlocks =
                             blocks
-                            |> List.mapi (fun i (name, _, _) ->
+                            |> Array.mapi (fun i (name, _, _) ->
                                 if i = 0 && inlineFirst then
                                     curBlock
                                 else
                                     jitLabel cfg (jitScopedLabelKey name))
-                            |> List.toArray
                         if not inlineFirst && cfg.Blocks.[curBlock].Term.IsNone then
                             jitTerm cfg curBlock (CJmp labelBlocks.[0])
                         let continuation = ref (jitNewBlock cfg)
@@ -10416,7 +10638,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             FreeRegs = allocatableRegs
             FreeStackSlots = []
             SpillColors = None
+            LocalRaEnabled = localRaEnabled()
+            DirectCompareBranchEnabled = directCompareBranchEnabled()
+            DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
             VRegLoc = System.Collections.Generic.Dictionary()
+            LocUsers = System.Collections.Generic.Dictionary()
             VRegBindCounts = vregBindCounts
             KnownAllocPtrs = System.Collections.Generic.HashSet()
             KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -10559,7 +10785,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         FreeRegs = allocatableRegs
         FreeStackSlots = []
         SpillColors = None
+        LocalRaEnabled = localRaEnabled()
+        DirectCompareBranchEnabled = directCompareBranchEnabled()
+        DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         VRegLoc = System.Collections.Generic.Dictionary()
+        LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts prog.Main
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()

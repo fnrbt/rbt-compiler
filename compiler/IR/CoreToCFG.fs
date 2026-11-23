@@ -206,7 +206,7 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
                 work.Push first
             | term ->
                 free <- Set.union free (freeVarsTerm term b)
-                b <- Set.union b (definitelyDefinedVarsTerm term)
+                if work.Count <> 0 then b <- Set.union b (definitelyDefinedVarsTerm term)
         free
     | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) ->
@@ -304,17 +304,20 @@ let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, 
         if Set.isEmpty locals then funNames else Set.union funNames locals)
     let captures = Array.init count (fun i -> freeVarsTerm functions.[i].Body bound.[i])
     let callers = Array.init count (fun _ -> ResizeArray<int>())
-    for i = 0 to count - 1 do
-        for callee in collectFuncAddrsTerm functions.[i].Body Set.empty do
-            match indices.TryGetValue callee with
-            | true, calleeIndex -> callers.[calleeIndex].Add i
-            | _ ->
-                match Map.tryFind callee outerLambdaLifted with
-                | Some info ->
-                    let extra = info.Captures |> List.fold (fun acc c ->
-                        if Set.contains c bound.[i] then acc else Set.add c acc) Set.empty
-                    captures.[i] <- Set.union captures.[i] extra
-                | None -> ()
+    // A lone function cannot acquire any new captures from its own calls.
+    // Only scan for callees if a sibling or an outer lifted function exists.
+    if count > 1 || not outerLambdaLifted.IsEmpty then
+        for i = 0 to count - 1 do
+            for callee in collectFuncAddrsTerm functions.[i].Body Set.empty do
+                match indices.TryGetValue callee with
+                | true, calleeIndex -> callers.[calleeIndex].Add i
+                | _ ->
+                    match Map.tryFind callee outerLambdaLifted with
+                    | Some info ->
+                        let extra = info.Captures |> List.fold (fun acc c ->
+                            if Set.contains c bound.[i] then acc else Set.add c acc) Set.empty
+                        captures.[i] <- Set.union captures.[i] extra
+                    | None -> ()
     let queue = System.Collections.Generic.Queue<int>()
     let queued = Array.create count true
     for i = 0 to count - 1 do queue.Enqueue i
@@ -1202,14 +1205,6 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let extractable, capturable =
             funs |> List.partition (fun f ->
                 Set.isEmpty (Map.find f.Name freeVarsMap))
-        // Distinguish calls from this CFG from calls inside separately compiled
-        // functions; the latter need captures passed at their own call sites.
-        let directCallNamesShallow =
-            collectShallowDirectCallsTerm body Set.empty
-        // Deep collection to find ALL direct calls (including from nested LetRec bodies).
-        // Functions called deeply but not shallowly need lambda-lifting.
-        let directCallNamesDeep =
-            funs |> List.fold (fun a f -> collectDirectCallsTerm f.Body a) (collectDirectCallsTerm body Set.empty)
 
         // A closure entry can also have direct callers, including a recursive call from a
         // nested function. Its indirect callers pass only the closure and declared arguments:
@@ -1219,12 +1214,18 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             capturable |> List.partition (fun f -> f.Conv.HasEnv)
         // Functions directly called from same-CFG code → capturableInline candidates
         let capturableInlineCandidates, capturableRest =
-            directCandidates |> List.partition (fun f -> Set.contains f.Name directCallNamesShallow)
+            if directCandidates.IsEmpty then [], []
+            else
+                let shallow = collectShallowDirectCallsTerm body Set.empty
+                directCandidates |> List.partition (fun f -> Set.contains f.Name shallow)
 
         // Functions called from separately-compiled code → lambda-lift
         // Functions not directly called at all → standalone (captures via closure env)
         let extraLambdaLifted, closureOnly =
-            capturableRest |> List.partition (fun f -> Set.contains f.Name directCallNamesDeep)
+            if capturableRest.IsEmpty then [], []
+            else
+                let deep = funs |> List.fold (fun a f -> collectDirectCallsTerm f.Body a) (collectDirectCallsTerm body Set.empty)
+                capturableRest |> List.partition (fun f -> Set.contains f.Name deep)
         // An unreferenced non-closure function still needs a valid standalone
         // body: it has no environment from which to load its free variables.
         // Reachability, rather than a raw reference count, also handles dead

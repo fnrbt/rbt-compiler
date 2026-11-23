@@ -399,7 +399,8 @@ let coreBoundarySemanticValidationOptions = {
     WarnOnRuntimeCall = false
 }
 
-let rec private semanticChildren (expr: Expr) : (string * Expr) list =
+let private semanticChildren (labels: bool) (expr: Expr) : (string * Expr) list =
+    let numbered prefix i = if labels then sprintf "%s%d" prefix i else ""
     match expr with
     | Lit _ | Var _ | Continue _ -> []
     | Let(_, value, body) -> ["value", value; "body", body]
@@ -408,19 +409,19 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
         ("body", body)
         :: (bindings
             |> List.mapi (fun i (name, _, _, bindingBody) ->
-                sprintf "binding%d:%s" i (Ident.toLabel name), bindingBody))
+                (if labels then sprintf "binding%d:%s" i (Ident.toLabel name) else ""), bindingBody))
     | Lambda(_, _, body) -> ["body", body]
     | Seq(a, b) -> ["first", a; "second", b]
     | IfTaggedBool(c, t, e)
     | IfRawBool(c, t, e) -> ["cond", c; "then", t; "else", e]
     | Block body | Loop body -> ["body", body]
     | Break(_, values) | Return values ->
-        values |> List.mapi (fun i value -> sprintf "value%d" i, value)
+        values |> List.mapi (fun i value -> numbered "value" i, value)
     | Op(_, args)
     | JsOp(_, args)
     | SemanticBuiltin(_, args)
     | Intrinsic(_, args) ->
-        args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg)
+        args |> List.mapi (fun i arg -> numbered "arg" i, arg)
     | Load(_, _, ptr) -> ["ptr", ptr]
     | Store(_, ptr, value) -> ["ptr", ptr; "value", value]
     | JsPropGet(obj, _) | ICGet(obj, _, _) -> ["obj", obj]
@@ -428,17 +429,17 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
     | JsPropGetDyn(obj, key) -> ["obj", obj; "key", key]
     | JsPropSetDyn(obj, key, value) -> ["obj", obj; "key", key; "value", value]
     | JsNewArray elems ->
-        elems |> List.mapi (fun i elem -> sprintf "elem%d" i, elem)
+        elems |> List.mapi (fun i elem -> numbered "elem" i, elem)
     | RuntimeCall(func, args)
     | JsCall(func, args)
     | PlainClosureCall(func, args)
     | WasmCall(func, args) ->
-        ("func", func) :: (args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg))
+        ("func", func) :: (args |> List.mapi (fun i arg -> numbered "arg" i, arg))
     | Throw(_, payload) ->
-        payload |> List.mapi (fun i value -> sprintf "payload%d" i, value)
+        payload |> List.mapi (fun i value -> numbered "payload" i, value)
     | Try(body, catches, catchAll) ->
         let catchChildren =
-            catches |> List.mapi (fun i (_, _, handler) -> sprintf "catch%d" i, handler)
+            catches |> List.mapi (fun i (_, _, handler) -> numbered "catch" i, handler)
         match catchAll with
         | Some handler -> ("body", body) :: catchChildren @ ["catchAll", handler]
         | None -> ("body", body) :: catchChildren
@@ -446,7 +447,7 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
 let collectSemanticDomains (expr: Expr) =
     let rec loop acc expr =
         let acc' = Set.add (exprNodeSemanticDomain expr) acc
-        semanticChildren expr
+        semanticChildren false expr
         |> List.fold (fun state (_, child) -> loop state child) acc'
     loop Set.empty expr
 
@@ -484,80 +485,90 @@ let semanticNodeName = function
     | Try _ -> "Try"
     | ICGet(_, prop, _) -> sprintf "ICGet(%A)" prop
 
-let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
-    // The path and the node name are only formatted for a warning: built for every node, they made
-    // validation quadratic in the depth of the tree (a path string per node) and slow per node
-    // (`%A` formatting), which on a whole-engine program never finished.
+let private validateSemanticsPass (options: SemanticValidationOptions) detailed (expr: Expr) =
     let warnings = ResizeArray<SemanticWarning>()
     let work = System.Collections.Generic.Stack<struct (string list * Expr)>()
-    work.Push(struct (["root"], expr))
-    while work.Count > 0 do
+    work.Push(struct ((if detailed then ["root"] else []), expr))
+    let mutable found = false
+    while work.Count > 0 && (detailed || not found) do
         let struct (pathRev, expr) = work.Pop()
         let domain = exprNodeSemanticDomain expr
-        let path = lazy (String.concat "." (List.rev pathRev))
-        let node = lazy (semanticNodeName expr)
-        let domainWarnings =
-            [ if not (Set.contains domain options.AllowedDomains) then
-                  yield {
-                      Kind = DisallowedSemanticDomain
-                      Path = path.Value
-                      Node = node.Value
-                      Domain = Some domain
-                      Message = sprintf "node has %s semantics outside the allowed semantic set" (semanticDomainName domain)
-                  }
-              match expr with
-              | SemanticBuiltin(builtin, _) when options.WarnOnUnknownBuiltin && domain = UnknownSemantics ->
-                  yield {
-                      Kind = UnknownBuiltinSemanticDomain
-                      Path = path.Value
-                      Node = node.Value
-                      Domain = Some domain
-                      Message = sprintf "builtin '%s' has explicit unknown semantic domain" builtin.Name
-                  }
-              | _ -> ()
-              match expr with
-              | SemanticBuiltin(builtin, _) when options.WarnOnBuiltinDomainMismatch ->
-                  let classifiedDomain = builtinSemanticDomain builtin.Name
-                  if classifiedDomain <> UnknownSemantics && classifiedDomain <> domain then
-                      yield {
-                          Kind = BuiltinSemanticDomainMismatch
-                          Path = path.Value
-                          Node = node.Value
-                          Domain = Some domain
-                          Message =
-                              sprintf
-                                  "builtin '%s' has explicit %s semantics but is classified as %s"
-                                  builtin.Name
-                                  (semanticDomainName domain)
-                                  (semanticDomainName classifiedDomain)
-                      }
-              | _ -> ()
-              match expr with
-              | IfTaggedBool _ when options.WarnOnTaggedBoolIf ->
-                  yield {
-                      Kind = TaggedBoolConditionWarning
-                      Path = path.Value
-                      Node = node.Value
-                      Domain = Some JavaScriptSemantics
-                      Message = "tagged-bool branch in this semantic context; use IfRawBool for F# source booleans and helper/machine scalar booleans"
-                  }
-              | RuntimeCall _ when options.WarnOnRuntimeCall ->
-                  yield {
-                      Kind = RuntimeCallSemanticWarning
-                      Path = path.Value
-                      Node = node.Value
-                      Domain = Some RuntimeSemantics
-                      Message = "RuntimeCall is an internal ABI call and is not valid source-language call semantics"
-                  }
-              | _ -> () ]
-        for warning in domainWarnings do warnings.Add warning
-        let push (label, child) = work.Push(struct (label :: pathRev, child))
-        match semanticChildren expr with
-        | [] -> ()
-        | [a] -> push a
-        | [a; b] -> push b; push a
-        | children -> for child in List.rev children do push child
-    List.ofSeq warnings
+        if not (Set.contains domain options.AllowedDomains) then
+            found <- true
+            if detailed then
+                warnings.Add {
+                    Kind = DisallowedSemanticDomain
+                    Path = String.concat "." (List.rev pathRev)
+                    Node = semanticNodeName expr
+                    Domain = Some domain
+                    Message = sprintf "node has %s semantics outside the allowed semantic set" (semanticDomainName domain)
+                }
+        match expr with
+        | SemanticBuiltin(builtin, _) when options.WarnOnUnknownBuiltin && domain = UnknownSemantics ->
+            found <- true
+            if detailed then
+                warnings.Add {
+                    Kind = UnknownBuiltinSemanticDomain
+                    Path = String.concat "." (List.rev pathRev)
+                    Node = semanticNodeName expr
+                    Domain = Some domain
+                    Message = sprintf "builtin '%s' has explicit unknown semantic domain" builtin.Name
+                }
+        | _ -> ()
+        match expr with
+        | SemanticBuiltin(builtin, _) when options.WarnOnBuiltinDomainMismatch ->
+            let classifiedDomain = builtinSemanticDomain builtin.Name
+            if classifiedDomain <> UnknownSemantics && classifiedDomain <> domain then
+                found <- true
+                if detailed then
+                    warnings.Add {
+                        Kind = BuiltinSemanticDomainMismatch
+                        Path = String.concat "." (List.rev pathRev)
+                        Node = semanticNodeName expr
+                        Domain = Some domain
+                        Message =
+                            sprintf
+                                "builtin '%s' has explicit %s semantics but is classified as %s"
+                                builtin.Name
+                                (semanticDomainName domain)
+                                (semanticDomainName classifiedDomain)
+                    }
+        | _ -> ()
+        match expr with
+        | IfTaggedBool _ when options.WarnOnTaggedBoolIf ->
+            found <- true
+            if detailed then
+                warnings.Add {
+                    Kind = TaggedBoolConditionWarning
+                    Path = String.concat "." (List.rev pathRev)
+                    Node = semanticNodeName expr
+                    Domain = Some JavaScriptSemantics
+                    Message = "tagged-bool branch in this semantic context; use IfRawBool for F# source booleans and helper/machine scalar booleans"
+                }
+        | RuntimeCall _ when options.WarnOnRuntimeCall ->
+            found <- true
+            if detailed then
+                warnings.Add {
+                    Kind = RuntimeCallSemanticWarning
+                    Path = String.concat "." (List.rev pathRev)
+                    Node = semanticNodeName expr
+                    Domain = Some RuntimeSemantics
+                    Message = "RuntimeCall is an internal ABI call and is not valid source-language call semantics"
+                }
+        | _ -> ()
+        if detailed || not found then
+            let push (label, child) =
+                work.Push(struct ((if detailed then label :: pathRev else []), child))
+            match semanticChildren detailed expr with
+            | [] -> ()
+            | [a] -> push a
+            | [a; b] -> push b; push a
+            | children -> for child in List.rev children do push child
+    found, List.ofSeq warnings
+
+let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
+    let found, _ = validateSemanticsPass options false expr
+    if found then snd (validateSemanticsPass options true expr) else []
 
 let formatSemanticWarning (warning: SemanticWarning) =
     let domain =
