@@ -120,8 +120,6 @@ let private phiArgVars (phi: Phi) =
     phi.Args
     |> Seq.fold (fun acc kv -> Set.union acc (atomVars kv.Value)) Set.empty
 
-let private livenessPrunedPhiMinBlocks () = 20000
-
 // Index upward-exposed uses once. For each variable, walk backwards until
 // a definition kills its incoming value. Keep only the current variable's
 // live blocks: memoizing (variable,block) across the function is quadratic.
@@ -173,9 +171,7 @@ let private liveInByVariable (cfg: FunCFG) =
 /// insert phi for v at D if not already there, add D to worklist.
 let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let mutable phis: Map<BlockId, Map<Var, Phi>> = Map.empty
-    let liveness =
-        if cfg.Blocks.Count >= livenessPrunedPhiMinBlocks () then Some(liveInByVariable cfg)
-        else None
+    let liveIn = liveInByVariable cfg
     for KeyValue(id, _) in cfg.Blocks do
         phis <- Map.add id Map.empty phis
 
@@ -211,7 +207,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     // Even single-def variables need phis when defined inside loops,
     // since their dominance frontier includes the loop header.
     for KeyValue(v, defBlocks) in allDefs do
-        let live = match liveness with Some collect -> collect v defBlocks | None -> null
+        let live = liveIn v defBlocks
         let mutable worklist = defBlocks
         let mutable processed = Set.ofList defBlocks
         let mutable hasPhiAt = Set.empty
@@ -222,7 +218,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
 
             let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
             for d in df do
-                if (isNull live || live.Contains d) && not (Set.contains d hasPhiAt) then
+                if live.Contains d && not (Set.contains d hasPhiAt) then
                     hasPhiAt <- Set.add d hasPhiAt
                     let phiName = freshSSA v
                     let phi = { Var = v; Result = phiName; Args = Map.empty }

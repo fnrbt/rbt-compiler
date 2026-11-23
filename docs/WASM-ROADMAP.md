@@ -57,6 +57,32 @@ For a fresh process per measurement, append `list`, `body:128` or `batch:64`; se
 
 The loader is part of the contract: `decode.js:init(module)` accepts a precompiled module; `utils.js` instantiates with real imports. `avif_dec.js` reads exported memory `F`, creates eight heap views, takes table `K`, and schedules initializer `G`. Embind uses table callables to register `module.decode`. There is no plain two-integer `exports.decode` entry. The default loader has a non-streaming byte fallback. Use those names to describe this fixture, never to implement engine behavior.
 
+## Compiler throughput on x64
+
+Measured against `0308628a3a`, same Debug configuration, original decoder and admission limits. The cold writer validates and serializes all 929 units; timings exclude .NET process startup, linking, instantiation and decoding.
+
+| Pinned AVIF decoder | Before | After | Measurement |
+|---|---:|---:|---|
+| Wasm baseline cold writer | 922 ms | 734 ms | Median of three fresh processes per revision, interleaved |
+| Checked CPS cold writer | 366.6 s | 172.3 s | One full compile per revision |
+| Checked CPS peak RSS | 2.25 GiB | 1.03 GiB | Same full compiles, `/usr/bin/time` |
+
+Both tiers' complete artifacts matched their respective references byte-for-byte after the 58-byte version/tier/assembly stamp, including entries, code and relocations. The baseline emitter avoids temporary arrays for operand-slot moves and the shared x64 `mov32RegMemDisp32` encoder now allocates only its result.
+
+Two distinct scaling problems dominated CPS. In function 800, applying use-based SSA phi pruning independently of function size reduced 550,905 phi candidates to 1,599 and the targeted CFG-to-CPS phase from 21.5 s to 1.8 s. Native label liveness now revisits only blocks that depend on changed successors. In function 317 that pass fell from 99.6 s to 3.6 s. On a 1,024-label forward chain, the median fell from 666 ms to 24 ms; on the reverse chain it rose from 14 ms to 25 ms. The worklist removes the pathological ordering cost, not every constant factor.
+
+Cross-pack check: runtime (31 hashes) and FCS (186) matched exactly. The raw HL hash gate was not byte-identical: 132 of 1,511 rows differed. Disassembly of all differing modules found 1,601 `movabs` pointer immediates shifted by the same −24 MiB; no other instruction bytes changed. All 891 HL conformance case outcomes matched the original, including its existing failures.
+
+To reproduce a full cold measurement, choose a **new** output path each time:
+
+```sh
+tools/heavy.sh -t 900 -m 4 env DOTNET_gcServer=0 WASM_TIER=cps dotnet app/bin/Debug/net10.0/App.dll --engine-compile-cold-wasm /path/to/avif_dec.wasm /tmp/fresh-cps.units
+```
+
+Set `WASM_TIER=baseline` to measure baseline. `WASM_COMPILE_PROFILE=1` gives a separate CPS stage breakdown. The whole-module CPS compile is still an offline workload, not a reasonable synchronous page operation.
+
+For the JS front end, `tools/js-baseline-compile-profile.fsx` times source through callable baseline entry, including parsing, after runtime initialization. On the vendored 131,835-byte `react-dom.production.min.js`, deferred bodies enabled, samples 1–9 had a median of **117.5 → 93.9 ms** and **38,766,960 → 17,301,248 bytes** allocated on the compiling thread. Sample zero is excluded from both medians; these are not page-load times or an eager compile of every function body. An isolated tokenize-plus-parse comparison on the same input measured **72.6 → 37.1 ms**.
+
 ## Implementation order and merge gates
 
 **Native linking now compiles one function at a time.** Every import and definition has a private descriptor containing its native entry and structural type ID. Indirect dispatch checks bounds, null and type before calling it. Instances retain the shared code mapping and descriptors after the module is released. The aggregate native code limit is 64 MiB; it is checked before mapping, not a bound on peak compilation memory. The cold 57-function profile now reports 239.65 MiB cumulative allocations, 262.07 MiB whole-process peak working set and 1.32 s wall time. The standalone gate executes forward calls preserving the high 32 bits, indirect calls and nested imports.

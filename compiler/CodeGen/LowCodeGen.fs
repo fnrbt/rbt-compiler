@@ -1868,6 +1868,7 @@ let private atomsUse (atoms: Atom list) : Set<VReg> =
 let private freeVRegsWithLabelsCached
     (cache: System.Collections.Generic.Dictionary<Expr, Set<VReg>>)
     (labelLiveIns: Map<string, Set<VReg>>)
+    (visitAllBlocks: bool)
     (expr: Expr) =
     match cache.TryGetValue expr with
     | true, live -> live
@@ -1914,11 +1915,17 @@ let private freeVRegsWithLabelsCached
                     | Js.IR.LowIR.GotoArgs(name, args) -> uses (label name) args
             elif not (cache.ContainsKey e) then
                 work.Push(struct (e, true))
-                for child in snd (exprStep e) do visit child
+                // A MultiLabel enters only its first block. The other blocks
+                // have their own label live-ins; inspecting them here does not
+                // affect this answer. Codegen's cache still visits every block.
+                match e with
+                | MultiLabel ((_, _, entry) :: _) when not visitAllBlocks -> visit entry
+                | MultiLabel [] when not visitAllBlocks -> ()
+                | _ -> for child in snd (exprStep e) do visit child
         live expr
 
 let private freeVRegsCached (ctx: AllocCtx) expr =
-    freeVRegsWithLabelsCached ctx.FreeVRegsCache ctx.LabelLiveIns expr
+    freeVRegsWithLabelsCached ctx.FreeVRegsCache ctx.LabelLiveIns true expr
 
 let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
     let defs = ResizeArray<string * VReg list * Expr>()
@@ -1962,25 +1969,64 @@ let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
     defs |> Seq.toList
 
 let private labelLiveInsForEdges lowered (expr: Expr) : Map<string, Set<VReg>> =
-    let defs = collectLabelDefs expr
-    let defsWithParamSets =
-        defs
+    let defs =
+        collectLabelDefs expr
         |> List.map (fun (name, pars, body) -> name, Set.ofList pars, body)
+        |> List.rev
+        |> List.toArray
+
+    // A label's live-ins depend only on the labels referenced by its body.
+    // Revisit that label when one of those targets changes, rather than
+    // rescanning every block for each turn around a back edge.
+    let dependents = System.Collections.Generic.Dictionary<string, ResizeArray<int>>(System.StringComparer.Ordinal)
+    let targets = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    let pending = System.Collections.Generic.Stack<Expr>()
+    for i = 0 to defs.Length - 1 do
+        let _, _, body = defs.[i]
+        pending.Push body
+        while pending.Count <> 0 do
+            match pending.Pop() with
+            | Js.IR.LowIR.Goto name | GotoArgs(name, _) | Throw(name, _) -> targets.Add name |> ignore
+            | PushCatch(name, rest) ->
+                targets.Add name |> ignore
+                pending.Push rest
+            | PushCatchFrame(_, name, body, after) ->
+                targets.Add name |> ignore
+                pending.Push body
+                pending.Push after
+            | MultiLabel ((_, _, entry) :: _) -> pending.Push entry
+            | MultiLabel [] -> ()
+            | node -> for child in snd (exprStep node) do pending.Push child
+        for target in targets do
+            match dependents.TryGetValue target with
+            | true, users -> users.Add i
+            | false, _ ->
+                let users = ResizeArray<int>()
+                users.Add i
+                dependents.Add(target, users)
+        targets.Clear()
+
+    let queued = Array.create defs.Length true
+    let work = System.Collections.Generic.Queue<int>(seq { 0 .. defs.Length - 1 })
     let mutable liveIns = Map.empty
-    let mutable changed = true
-    while changed do
-        let freeCache = emptyFreeVRegsCache()
-        changed <- false
-        for (name, pars, body) in defsWithParamSets do
-            // GotoArgs defines its destination's parameters on the edge. Once
-            // lowered, the explicit assignments do that, and Goto must USE the
-            // parameters along with the label's other live-ins.
-            let live = freeVRegsWithLabelsCached freeCache liveIns body
-            let computed = if lowered then live else Set.difference live pars
-            let old = Map.tryFind name liveIns |> Option.defaultValue Set.empty
-            if old <> computed then
-                liveIns <- Map.add name computed liveIns
-                changed <- true
+    while work.Count <> 0 do
+        let i = work.Dequeue()
+        queued.[i] <- false
+        let name, pars, body = defs.[i]
+        // GotoArgs defines destination parameters on the edge. Once lowered,
+        // the explicit assignments do that, and Goto must USE the parameters.
+        let live = freeVRegsWithLabelsCached (emptyFreeVRegsCache()) liveIns false body
+        let computed = if lowered then live else Set.difference live pars
+        let old = Map.tryFind name liveIns |> Option.defaultValue Set.empty
+        if old <> computed then
+            liveIns <- Map.add name computed liveIns
+            match dependents.TryGetValue name with
+            | true, users ->
+                for user in users do
+                    if not queued.[user] then
+                        queued.[user] <- true
+                        work.Enqueue user
+            | false, _ -> ()
     liveIns
 
 let private computeLabelLiveIns expr = labelLiveInsForEdges false expr
