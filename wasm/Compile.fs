@@ -18,6 +18,7 @@ open Js.Asm.Jit
 open WasmEngine.Parser
 open WasmEngine.ToIR
 open WasmEngine.Validation
+open WasmEngine.TierUp
 open Js.IR.Types
 module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
@@ -400,6 +401,154 @@ type private DocumentBudget private () =
 /// never use it in the browser process. Disposing it discards all remaining units.
 let beginSupervisedDocumentOperation () = DocumentBudget.Begin()
 
+/// Native hook invoked by opted-in baseline code. `request` packs
+/// kind (bits 0-1), module function index (bits 2-31) and the module-global
+/// loop ordinal (bits 32-63). The managed side never throws across the
+/// boundary; the return value is the current published entry (or 0).
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private TierHook = delegate of nativeint * int64 -> int64
+
+/// Compile one closed Wasm unit through the existing checked CPS pipeline.
+/// The entry must have the checked internal parameter shape: a host/link body
+/// carries [target; instance; depth; args...] and a side entry carries exactly
+/// [target; instance; depth]. Only the same fixed adapters the module loader
+/// accepts may appear as relocations. Returns the emitted bytes and the
+/// entry's byte offset; the caller owns mapping and budget accounting.
+let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideEntry: bool) : struct (byte[] * int) =
+    let _, builtins, linkAddr, importAddr = checkedBuiltins.Value
+    let backend = X64Backend() :> IBackend
+    let cps = Pipeline.compile unit
+    let linear = Linearity.linearizeProgram cps
+    let root =
+        match entryLabel with
+        | ValueSome label -> label
+        | ValueNone ->
+            match linear.Functions with
+            | [f] -> Js.IR.Ident.toLabel f.Name
+            | _ -> invalidOp "Expected one closed Wasm tier-up function"
+    let contract = { ProgramOptimizationContract.openWorld with IsPinnedFunction = ((=) root) }
+    let low = LowerToLowIR.lowerProgramWithOptimizationContract contract linear false false
+    let mutable found = false
+    for f in low.Functions do
+        if f.Name = root then
+            if found || f.ThisParam || f.EnvParam || f.DirectCallAbi then invalidOp "Invalid Wasm tier-up entry"
+            match f.Params with
+            | target :: instance :: depth :: rest ->
+                if target.Kind <> ValueKind.Int || instance.Kind <> ValueKind.RawAddr ||
+                   depth.Kind <> ValueKind.Int then
+                    invalidOp "Wasm tier-up entry parameters do not match its convention"
+                if sideEntry && not rest.IsEmpty then
+                    invalidOp "Wasm OSR entry must not declare arguments"
+                if not sideEntry && List.exists (fun (v: LowIR.VReg) -> v.Kind <> ValueKind.Int) rest then
+                    invalidOp "Wasm tier-up call entry parameters are not raw integers"
+                found <- true
+            | _ -> invalidOp "Wasm tier-up entry is missing its intercepted instance/depth prefix"
+    if not found then invalidOp "Wasm tier-up entry was eliminated"
+    let frameObserver =
+        ValueSome (fun bytes ->
+            if bytes > MaxNativeFrameBytes then
+                invalidOp (sprintf "WebAssembly native frame limit exceeded: %d bytes (limit %d)" bytes MaxNativeFrameBytes))
+    let bytes, patches, labels =
+        LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver
+    for patch in patches do
+        if patch.Kind <> Js.Asm.StructuredAsm.CallRaxSlot ||
+           (patch.Target <> linkAddr && patch.Target <> importAddr) then
+            invalidOp "Unexpected external Wasm tier-up relocation"
+        checkAdapterSlot bytes patch.Offset patch.Target
+    let offset =
+        match Map.tryFind root labels with
+        | Some offset when uint offset < uint bytes.Length -> offset
+        | _ -> invalidOp "Missing native Wasm tier-up entry"
+    struct (bytes, offset)
+
+/// One speculative hot-call compilation. Bounded before any translation by
+/// the function's validated entry work and the module's code budget.
+let private compileCallUnit (validated: ValidatedModule) (index: int) : struct (byte[] * int) voption =
+    let charges = WasmEngine.Validation.functionCharges validated
+    if index < 0 || index >= charges.Length then ValueNone
+    elif charges.[index] <= 0 || charges.[index] > TierUp.MaxSpeculativeWork then ValueNone
+    else
+        let unit = WasmEngine.ToIR.translateValidatedUnit validated index
+        ValueSome(compileCpsUnit unit ValueNone false)
+
+/// One speculative OSR compilation keyed by the validated loop site. The
+/// side-entry unit is selected by its own label because its `<main>` is a
+/// dummy; the snapshot must fit the invocation packet the loader reserved.
+let private compileOsrUnit (validated: ValidatedModule) (site: LoopSite) (ordinal: int) (packetWords: int) :
+        struct (byte[] * int) voption =
+    let charges = WasmEngine.Validation.functionCharges validated
+    if site.FunctionIndex < 0 || site.FunctionIndex >= charges.Length then ValueNone
+    elif charges.[site.FunctionIndex] <= 0 || charges.[site.FunctionIndex] > TierUp.MaxSpeculativeWork then ValueNone
+    else
+        match WasmEngine.ToIR.translateOsrEntry validated site.FunctionIndex ordinal with
+        | ValueSome entry when entry.SnapshotWords + 2 <= packetWords ->
+            ValueSome(compileCpsUnit entry.Module (ValueSome entry.EntryLabel) true)
+        | _ -> ValueNone
+
+/// The witness prefix prepended to one published CPS entry. The entry is
+/// reached by a tail transfer from the baseline body or the OSR trampoline
+/// with the original checked call frame intact ([rsp]=return address,
+/// [rsp+8]=target, [rsp+16]=instance, [rsp+24]=depth, [rsp+32+]=arguments),
+/// and the CPS function loads every parameter from that frame, so no register
+/// carries an argument. The prefix therefore uses only caller-saved registers
+/// and leaves the frame untouched.
+type private TierEnter =
+    { /// Tier-table word index of the (function or loop) record.
+      RecordWord: int
+      /// Trace notification kind: 2 for a call entry, 3 for an OSR side entry.
+      Kind: int
+      FunctionIndex: int
+      Ordinal: int }
+
+/// Emit the counter (and, with tracing on, the one-shot first-entry witness)
+/// at the actual published entry. The count is a native atomic increment of
+/// the record's `EnterWord`, so several entry threads and several instances
+/// share it without a managed call. Only when the atomic result shows this is
+/// the first entry and `WASM_TIER_TRACE=1` is the managed hook called; with
+/// tracing off the prefix is a load, a test and one `lock xadd`, and no
+/// trace-only call exists. `bodyOffset` is the root label's offset inside the
+/// compiled bytes that follow the prefix, so the last instruction jumps there
+/// when that offset is not zero.
+let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) : byte[] =
+    let chunk = WasmEngine.BaselineCore.Chunk()
+    let through = "tier_enter_through"
+    chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 16y)
+    chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 WasmEngine.ToIR.InstanceLayout.HotOffset))
+    chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+    chunk.Jump(X64.jeRel32 0, through)
+    // lock xadd qword [rax+disp32], rcx: rcx receives the pre-increment value.
+    chunk.Emit(X64.movImm32 Reg.RCX 1u)
+    chunk.Emit(Array.append [| 0xF0uy; 0x48uy; 0x0Fuy; 0xC1uy; 0x88uy |]
+                           (BitConverter.GetBytes(int32 (enter.RecordWord * 8 + TierUp.EnterWord * 8))))
+    chunk.Emit(testRegReg Reg.RCX Reg.RCX)
+    chunk.Jump(X64.jneRel32 0, through)
+    if trace then
+        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 16y)
+        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RAX (int8 WasmEngine.ToIR.InstanceLayout.HotHookOffset))
+        chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+        chunk.Jump(X64.jeRel32 0, through)
+        let request =
+            (int64 (enter.Kind &&& 3))
+            ||| (int64 (enter.FunctionIndex &&& 0x3FFFFFFF) <<< 2)
+            ||| (int64 enter.Ordinal <<< 32)
+        if OperatingSystem.IsWindows() then
+            chunk.Emit(movRegMemDisp8 Reg.RCX Reg.RSP 16y)
+            chunk.Emit(X64.movImm64 Reg.RDX (uint64 request))
+        else
+            chunk.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 16y)
+            chunk.Emit(X64.movImm64 Reg.RSI (uint64 request))
+        chunk.Emit(X64.callReg Reg.RAX)
+    chunk.Label through
+    // The prefix is prepended to the whole unit image; the entry lives at
+    // `prefix.Length + bodyOffset`, which is exactly `bodyOffset` bytes past
+    // the end of this jmp. The displacement is independent of the mapping
+    // base, so the prefix needs no absolute address.
+    chunk.Emit(X64.jmpRel32 0)
+    let _, bytes = chunk.Finish()
+    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+        bytes.AsSpan(bytes.Length - 4, 4), int32 bodyOffset)
+    bytes
+
 /// One executable region shared by a module and all of its live instances.
 /// The module owns the initial reference; each instance owns another.
 type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
@@ -413,17 +562,71 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            initialGlobals: int64[],
                            initialData: (uint64 * byte[])[],
                            initialTable: int[] option,
-                           tier: string) =
+                           tier: string,
+                           sites: LoopSite[],
+                           hot: HotOptions voption,
+                           validatedForTierUp: ValidatedModule option,
+                           argumentReserve: int,
+                           baselineBytes: int) =
     let sync = obj()
     let mutable references = 1
     let mutable exposedSlots = Array.empty<int>
     let mutable argumentSlots = 1
     let mutable exportedMemoryBytes = ValueNone
+    let hotOptions = hot
+    let hotEnabled = hot.IsSome && hot.Value.Enabled
+    let functionCount = signatures.Length
+    let loopCount = sites.Length
+    let traceTier = Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1"
+    // One shared table: N function records then S loop records, four words
+    // each. A disabled mechanism keeps countdown -1 so a baseline hook skips
+    // it; a published entry is a single aligned 64-bit store. -2 means one
+    // speculative attempt was made (success or decline).
+    let tierTable =
+        if hotEnabled then
+            let size = max 8 (TierUp.tableBytes functionCount loopCount)
+            let table = Marshal.AllocHGlobal size
+            NativeMemory.Clear(table.ToPointer(), unativeint size)
+            for f in 0 .. functionCount - 1 do
+                let record = table + nativeint (TierUp.functionRecordWord f * 8)
+                let countdown = if hot.Value.CallEnabled then int64 hot.Value.CallThreshold else -1L
+                Marshal.WriteInt64(record, TierUp.CountdownWord * 8, countdown)
+                Marshal.WriteInt64(record, TierUp.KeyWord * 8, int64 f)
+            for ordinal in 0 .. loopCount - 1 do
+                let site = sites.[ordinal]
+                let record = table + nativeint (TierUp.loopRecordWord functionCount ordinal * 8)
+                let countdown =
+                    if hot.Value.BackedgeEnabled && site.Reachable then int64 hot.Value.BackedgeThreshold
+                    else -1L
+                Marshal.WriteInt64(record, TierUp.CountdownWord * 8, countdown)
+                Marshal.WriteInt64(record, TierUp.KeyWord * 8, (int64 site.FunctionIndex <<< 32) ||| int64 site.SiteId)
+            table
+        else 0n
+    let mutable hookDelegate : TierHook = null
+    let mutable hookThunk : Js.Asm.Memory.DualMappedRegion option = None
+    let mutable hookThunkAddress = 0L
+    let promoted = ResizeArray<Js.Asm.Memory.DualMappedRegion>()
+    let mutable promotedBytes = 0
+    let mutable publicationCount = 0
+    let compileGate = obj()
+    // One speculative attempt per record, decided under compileGate. The
+    // countdown is only a baseline hint (several entry threads may observe
+    // zero at once) and its -2 marker is a diagnostic; neither may decide
+    // whether a compilation is attempted, or a racing decline could retry.
+    let attemptedCalls = if hotEnabled then Array.zeroCreate<bool> functionCount else Array.empty
+    let attemptedBackedges = if hotEnabled then Array.zeroCreate<bool> loopCount else Array.empty
+    let readWord (word: int) = Marshal.ReadInt64(tierTable + nativeint (word * 8))
+    let writeWord (word: int) (value: int64) = Marshal.WriteInt64(tierTable + nativeint (word * 8), value)
+    let functionBase f = TierUp.functionRecordWord f
+    let loopBase ordinal = TierUp.loopRecordWord functionCount ordinal
     do
         for signature in signatures do
             argumentSlots <- max argumentSlots (signature.Arity + 1)
         for struct (_, _, arity, _) in imports do
             argumentSlots <- max argumentSlots (arity + 1)
+        // OSR snapshots use the invocation packet, so it must hold the
+        // largest locals-plus-header-prefix state of any admitted loop.
+        argumentSlots <- max argumentSlots argumentReserve
         for descriptor in exports do
             match descriptor with
             | ExportDescriptor.Function _ -> ()
@@ -469,6 +672,191 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
         exposedSlots.[index]
     member _.ExportedMemoryBytes = exportedMemoryBytes
 
+    // ========================================================================
+    // Opt-in tier-up: shared table, speculative publication and witnesses
+    // ========================================================================
+
+    member _.HotEnabled = hotEnabled
+    member _.TierTablePointer = if tierTable = 0n then 0L else int64 tierTable
+    member _.TierPacketReserve = argumentReserve
+    member _.TierUpMode =
+        match hotOptions with
+        | ValueSome options when options.HotCall && options.HotBackedge -> "both"
+        | ValueSome options when options.HotCall -> "call"
+        | ValueSome options when options.HotBackedge -> "backedge"
+        | _ -> "off"
+    member _.TierPublicationCount = lock compileGate (fun () -> publicationCount)
+    member _.TierCallPublished(index: int) =
+        hotEnabled && index >= 0 && index < functionCount &&
+        readWord (functionBase index + TierUp.EntryWord) <> 0L
+    member _.TierBackedgePublished(ordinal: int) =
+        hotEnabled && ordinal >= 0 && ordinal < loopCount &&
+        readWord (loopBase ordinal + TierUp.EntryWord) <> 0L
+    member _.TierCallAttempted(index: int) =
+        hotEnabled && index >= 0 && index < functionCount &&
+        readWord (functionBase index + TierUp.CountdownWord) = -2L
+    member _.TierBackedgeAttempted(ordinal: int) =
+        hotEnabled && ordinal >= 0 && ordinal < loopCount &&
+        readWord (loopBase ordinal + TierUp.CountdownWord) = -2L
+    member _.TierCallEntryCount(index: int) =
+        if hotEnabled && index >= 0 && index < functionCount then
+            readWord (functionBase index + TierUp.EnterWord)
+        else 0L
+    member _.TierBackedgeEntryCount(ordinal: int) =
+        if hotEnabled && ordinal >= 0 && ordinal < loopCount then
+            readWord (loopBase ordinal + TierUp.EnterWord)
+        else 0L
+
+    /// Map one speculative product and publish its entry with a single aligned
+    /// 64-bit store. The baseline body is never modified. `enter` is the
+    /// witness record: the published pointer targets a prefix that counts the
+    /// actual entry (and, with tracing on, prints the first one) and then
+    /// jumps to the compiled body entry. Returns 0 when the aggregate
+    /// retained bytes would pass `MaxEmittedBytes`.
+    member private _.PublishTierEntry(word: int, bytes: byte[], offset: int, enter: TierEnter) : int64 =
+        let prefix = tierEnterPrefix traceTier enter offset
+        let total = prefix.Length + bytes.Length
+        let remaining = MaxEmittedBytes - baselineBytes - promotedBytes
+        if bytes.Length <= 0 || offset < 0 || uint offset >= uint bytes.Length || total > remaining then
+            0L
+        else
+            let combined = Array.zeroCreate<byte> total
+            Buffer.BlockCopy(prefix, 0, combined, 0, prefix.Length)
+            Buffer.BlockCopy(bytes, 0, combined, prefix.Length, bytes.Length)
+            let mapped = new Js.Asm.Memory.DualMappedRegion(total)
+            try
+                let baseAddress = mapped.Write combined
+                promoted.Add mapped
+                promotedBytes <- promotedBytes + total
+                // Publish the prefix, not the body: the prefix counts the
+                // actual entry (and traces the first one) and then jumps to
+                // the compiled entry at `prefix.Length + offset`.
+                writeWord (word + TierUp.EntryWord) (int64 baseAddress)
+                publicationCount <- publicationCount + 1
+                int64 baseAddress
+            with _ ->
+                (mapped :> System.IDisposable).Dispose()
+                0L
+
+    member private this.TryPublishCall(index: int) : int64 =
+        match hotOptions with
+        | ValueSome options when hotEnabled && options.CallEnabled && index >= 0 && index < functionCount ->
+            lock compileGate (fun () ->
+                let record = functionBase index
+                let existing = readWord (record + TierUp.EntryWord)
+                if existing <> 0L then existing
+                elif attemptedCalls.[index] then 0L
+                else
+                    // The first arrival here owns the one attempt, whatever a
+                    // racing thread saw in the shared countdown. A decline
+                    // marks the record attempted and never retries.
+                    attemptedCalls.[index] <- true
+                    writeWord (record + TierUp.CountdownWord) -2L
+                    match validatedForTierUp with
+                    | Some validated ->
+                        let compiled =
+                            try compileCallUnit validated index
+                            with _ -> ValueNone
+                        match compiled with
+                        | ValueSome(struct (bytes, offset)) ->
+                            let enter =
+                                { RecordWord = record; Kind = 2; FunctionIndex = index; Ordinal = 0 }
+                            let entry = this.PublishTierEntry(record, bytes, offset, enter)
+                            if entry <> 0L && traceTier then
+                                eprintfn "[wasm-tier] promote call FuncId=%d" index
+                            entry
+                        | _ -> 0L
+                    | None -> 0L)
+        | _ -> 0L
+
+    member private this.TryPublishBackedge(ordinal: int) : int64 =
+        match hotOptions with
+        | ValueSome options when hotEnabled && options.BackedgeEnabled && ordinal >= 0 && ordinal < loopCount ->
+            lock compileGate (fun () ->
+                let record = loopBase ordinal
+                let existing = readWord (record + TierUp.EntryWord)
+                if existing <> 0L then existing
+                elif attemptedBackedges.[ordinal] then 0L
+                else
+                    attemptedBackedges.[ordinal] <- true
+                    writeWord (record + TierUp.CountdownWord) -2L
+                    let site = sites.[ordinal]
+                    match validatedForTierUp with
+                    | Some validated when site.Reachable ->
+                        let compiled =
+                            try compileOsrUnit validated site ordinal argumentReserve
+                            with _ -> ValueNone
+                        match compiled with
+                        | ValueSome(struct (bytes, offset)) ->
+                            let enter =
+                                { RecordWord = record; Kind = 3
+                                  FunctionIndex = site.FunctionIndex; Ordinal = ordinal }
+                            let entry = this.PublishTierEntry(record, bytes, offset, enter)
+                            if entry <> 0L && traceTier then
+                                eprintfn "[wasm-tier] promote backedge FuncId=%d site=%d" site.FunctionIndex site.SiteId
+                            entry
+                        | _ -> 0L
+                    | _ -> 0L)
+        | _ -> 0L
+
+    /// The published-entry prefix calls this only for the first native entry
+    /// it observes (the atomic count went 0 -> 1), so it prints at most once
+    /// per record and only when tracing is on. No baseline route calls it.
+    member private _.NoteEnter(kind: int, functionIndex: int, ordinal: int) =
+        if traceTier then
+            if kind = 2 && functionIndex >= 0 && functionIndex < functionCount then
+                eprintfn "[wasm-tier] enter call FuncId=%d" functionIndex
+            elif kind = 3 && ordinal >= 0 && ordinal < loopCount then
+                let site = sites.[ordinal]
+                eprintfn "[wasm-tier] enter backedge FuncId=%d site=%d" site.FunctionIndex site.SiteId
+
+    member private this.HandleTierHook(_instance: nativeint, request: int64) : int64 =
+        try
+            let kind = int (request &&& 3L)
+            let functionIndex = int ((request >>> 2) &&& 0x3FFFFFFFL)
+            let ordinal = int (request >>> 32)
+            match kind with
+            | 0 -> this.TryPublishCall functionIndex
+            | 1 -> this.TryPublishBackedge ordinal
+            | 2 ->
+                this.NoteEnter(2, functionIndex, ordinal)
+                0L
+            | 3 ->
+                this.NoteEnter(3, functionIndex, ordinal)
+                0L
+            | _ -> 0L
+        with ex ->
+            // A decline is a normal 0; an escaped exception is a defect and
+            // must not be silent when tracing is on.
+            if traceTier then eprintfn "[wasm-tier] hook failure: %s" ex.Message
+            0L
+
+    /// Native thunk called by opted-in baseline code. It aligns the stack for
+    /// the managed callback and preserves the caller's argument registers.
+    member this.TierHookAddress =
+        lock sync (fun () ->
+            if not hotEnabled then 0L
+            elif hookThunkAddress <> 0L then hookThunkAddress
+            else
+                let handler = TierHook(fun instance request -> this.HandleTierHook(instance, request))
+                hookDelegate <- handler
+                let target = Marshal.GetFunctionPointerForDelegate handler
+                let bytes =
+                    Array.concat [
+                        X64.push Reg.RBX
+                        X64.movRegReg Reg.RBX Reg.RSP
+                        andImm32 Reg.RSP -16
+                        if System.OperatingSystem.IsWindows() then X64.subImmBest Reg.RSP 32
+                        X64.movImm64 Reg.RAX (uint64 (int64 target))
+                        X64.callReg Reg.RAX
+                        X64.movRegReg Reg.RSP Reg.RBX
+                        X64.pop Reg.RBX
+                        X64.ret () ]
+                let thunk = new Js.Asm.Memory.DualMappedRegion(4096)
+                hookThunk <- Some thunk
+                hookThunkAddress <- int64 (thunk.Write(bytes))
+                hookThunkAddress)
+
     member _.AddReference() =
         lock sync (fun () ->
             if references = 0 then invalidOp "Compiled WebAssembly code is disposed"
@@ -480,6 +868,13 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
             if references = 0 then
                 if tableHandle.IsAllocated then tableHandle.Free()
                 Marshal.FreeHGlobal descriptors
+                // Speculative products are never unmapped while frames or
+                // retained wrappers can reach them; they die with the code.
+                for mapped in promoted do (mapped :> System.IDisposable).Dispose()
+                promoted.Clear()
+                match hookThunk with Some thunk -> (thunk :> System.IDisposable).Dispose() | None -> ()
+                hookDelegate <- null
+                if tierTable <> 0n then Marshal.FreeHGlobal tierTable
                 match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ())
 
 let private checkTrap reason =
@@ -607,6 +1002,11 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.GlobalsOffset, int64 globals)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TableOffset, int64 code.TablePointer)
             Marshal.WriteIntPtr(context, InstanceLayout.LinkTableOffset, code.Descriptors)
+            // Zero for a module that never opted in (the allocation starts
+            // cleared), so opted-out baseline code is byte-identical.
+            if code.HotEnabled then
+                Marshal.WriteInt64(context + nativeint TierUp.HotOffset, code.TierTablePointer)
+                Marshal.WriteInt64(context + nativeint TierUp.HotHookOffset, code.TierHookAddress)
         with _ ->
             if globals <> nativeint 0 then Marshal.FreeHGlobal globals
             if ownedMemory <> nativeint 0 then Marshal.FreeHGlobal ownedMemory
@@ -617,6 +1017,14 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
     member _.CallableSignature(index: int) = code.CallableSignature index
     member _.TableLength = code.TableLength
     member _.TableFunction(index: int) = code.TableFunction index
+    member _.TierUpMode = code.TierUpMode
+    member _.TierPublicationCount = code.TierPublicationCount
+    member _.TierCallEntryCount(functionIndex: int) = code.TierCallEntryCount functionIndex
+    member _.TierBackedgeEntryCount(ordinal: int) = code.TierBackedgeEntryCount ordinal
+    member _.TierCallPublished(functionIndex: int) = code.TierCallPublished functionIndex
+    member _.TierBackedgePublished(ordinal: int) = code.TierBackedgePublished ordinal
+    member _.TierCallAttempted(functionIndex: int) = code.TierCallAttempted functionIndex
+    member _.TierBackedgeAttempted(ordinal: int) = code.TierBackedgeAttempted ordinal
 
     /// Preflight before allocating a JS replacement. Only the checked logical size
     /// is shared with native code; neither a JS object nor a payload address is retained.
@@ -777,6 +1185,30 @@ let private createCompiledCode (validated: ValidatedModule) (prepared: PreparedU
         if Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1" then
             eprintfn "[wasm-tier] selected=%s functions=%d source=%s"
                 tierLabel typeIds.Length (if prepared.IsSome then "prepared" else "compiled")
+        // Tier-up is process-local and opt-in. It needs the baseline tier as
+        // its base and a freshly compiled module: a prepared artifact is pure
+        // baseline by construction and never promotes.
+        let requestedHot = TierUp.readOptions()
+        let hot =
+            if not requestedHot.Enabled then ValueNone
+            elif prepared.IsSome then ValueNone
+            else
+                match tier with
+                | ValueSome WasmEngine.Baseline.Tier.Baseline -> ValueSome requestedHot
+                | _ ->
+                    invalidOp "WASM_HOT_CALL/WASM_HOT_BACKEDGE require WASM_TIER=baseline and a freshly compiled module"
+        let sites =
+            if hot.IsSome then WasmEngine.Validation.loopSites validated else Array.empty
+        let argumentReserve =
+            match hot with
+            | ValueSome options when options.BackedgeEnabled ->
+                let mutable reserve = 1
+                for site in sites do
+                    if site.Reachable then
+                        let locals = WasmEngine.Validation.loopLocalTypes validated site
+                        reserve <- max reserve (2 + locals.Length + site.StackHeight)
+                reserve
+            | _ -> 1
         let chunks, size =
             match tier with
             | ValueSome WasmEngine.Baseline.Tier.Baseline ->
@@ -793,7 +1225,11 @@ let private createCompiledCode (validated: ValidatedModule) (prepared: PreparedU
                             let _, _, _, bridge = checkedBuiltins.Value
                             bridge
                     let units, _ =
-                        WasmEngine.Baseline.compileUnits validated MaxNativeFrameBytes MaxEmittedBytes
+                        match hot with
+                        | ValueSome options ->
+                            WasmEngine.Baseline.compileUnitsWithHot validated MaxNativeFrameBytes MaxEmittedBytes options
+                        | ValueNone ->
+                            WasmEngine.Baseline.compileUnits validated MaxNativeFrameBytes MaxEmittedBytes
                     WasmEngine.Baseline.relocateUnits importAddr units
             | _ ->
                 let builtins, linkAddr, importAddr =
@@ -828,7 +1264,9 @@ let private createCompiledCode (validated: ValidatedModule) (prepared: PreparedU
                         entries.[i] <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(baseAddr + nativeint main)
             CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, imports,
                          initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData,
-                         WasmEngine.Validation.initialTable validated, tierLabel)
+                         WasmEngine.Validation.initialTable validated, tierLabel,
+                         sites, hot, (if hot.IsSome then Some validated else None),
+                         argumentReserve, size)
         with _ ->
             Marshal.FreeHGlobal descriptors
             match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ()
@@ -848,6 +1286,14 @@ type CompiledModule internal (code: CompiledCode) =
     member _.ImportAt(index: int) = code.ImportAt(index)
     member _.ExportedMemoryBytes = code.ExportedMemoryBytes
     member _.OwnedMemoryBytes = code.OwnedMemoryBytes
+    member _.TierUpMode = code.TierUpMode
+    member _.TierPublicationCount = code.TierPublicationCount
+    member _.TierCallEntryCount(functionIndex: int) = code.TierCallEntryCount functionIndex
+    member _.TierBackedgeEntryCount(ordinal: int) = code.TierBackedgeEntryCount ordinal
+    member _.TierCallPublished(functionIndex: int) = code.TierCallPublished functionIndex
+    member _.TierBackedgePublished(ordinal: int) = code.TierBackedgePublished ordinal
+    member _.TierCallAttempted(functionIndex: int) = code.TierCallAttempted functionIndex
+    member _.TierBackedgeAttempted(ordinal: int) = code.TierBackedgeAttempted ordinal
 
     member private _.InstantiateCore(backing, callback) : ValidatedInstance =
         lock sync (fun () ->

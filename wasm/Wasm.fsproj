@@ -11,6 +11,7 @@
     <Compile Include="WasmParser.fs" />
     <Compile Include="Validation.fs" />
     <Compile Include="WasmToIR.fs" />
+    <Compile Include="TierUp.fs" />
     <Compile Include="BaselineCore.fs" />
     <Compile Include="BaselineInteger.fs" />
     <Compile Include="BaselineFloat.fs" />

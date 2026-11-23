@@ -27,8 +27,10 @@ module internal InstanceLayout =
     let LinkBuiltin = "wasm_link_call"
     [<Literal>]
     let LinkTableOffset = -88
+    /// Prefix plus the common context start exactly where the JIT heap begins.
+    /// Also a multiple of 16 and covers the two tier-up pointers below.
     [<Literal>]
-    let PrefixSize = 96
+    let PrefixSize = 112
     [<Literal>]
     let DepthOffset = -80
     [<Literal>]
@@ -49,6 +51,12 @@ module internal InstanceLayout =
     let ArgsOffset = -16
     [<Literal>]
     let TrapOffset = -8
+    /// Shared per-module tier table (int64 pointer, 0 = tier-up off).
+    [<Literal>]
+    let HotOffset = -96
+    /// Native hot-hook thunk (0 = tier-up off).
+    [<Literal>]
+    let HotHookOffset = -104
 
 module internal TrapReason =
     [<Literal>]
@@ -1651,35 +1659,392 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
 let translateModule (m: Wasm.Module) : HL.Module =
     translateModuleWithArgs m [] 0L
 
+let private validatedLayout (validated: WasmEngine.Validation.ValidatedModule) (m: Wasm.Module) =
+    { MaxPages = WasmEngine.Validation.memoryMaxPages validated
+      TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
+      Charges = WasmEngine.Validation.functionCharges validated }
+
+/// One closed native unit. Only its host entry reads CtxPtr; the unit's
+/// function is reachable by its own label and through the module descriptors.
+let private makeValidatedUnit (validated: WasmEngine.Validation.ValidatedModule)
+                              (types: ModuleTypes) ((name, _, _, _) as binding) (index: int) =
+    let instance = Ident.genStated "entry_context" ValueKind.RawAddr
+    let args = Ident.genStated "invocation_args" ValueKind.RawAddr
+    let depth = HL.Load(W64, LoadKind.stated ValueKind.Int,
+                        HL.PtrAdd(HL.Var instance, HL.Const (int64 InstanceLayout.DepthOffset)))
+    let arity = validated.CallableSignatures.[index].Arity
+    let parameters =
+        [ for i in 1 .. types.Types.[types.Indices.[index]].Params.Length ->
+            if arity < 0 then HL.Const 0L // Not a host entry: never read beyond the packet.
+            else HL.Load(W64, LoadKind.stated ValueKind.Int, HL.PtrAdd(HL.Var args, HL.Const (8L * int64 i))) ]
+    let call = HL.Return [HL.WasmCall(HL.Var name, HL.Const 0L :: HL.Var instance :: depth :: parameters)]
+    let body = HL.LetRec([binding], call) |> HL.requireWasmSemantics "WASM linked frontend"
+    { HL.Module.Main =
+        HL.Let([instance], HL.CtxPtr,
+               HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset, body)) }
+
+/// One module function translated as its own closed unit, exactly as
+/// translateValidatedUnits yields it at that module function index. Imports and
+/// definitions share the module index space; only the requested function is
+/// translated here, so a single hot function can be recompiled without
+/// rebuilding every unit of the module.
+let internal translateValidatedUnit (validated: WasmEngine.Validation.ValidatedModule)
+                                    (functionIndex: int) : HL.Module =
+    let m = WasmEngine.Validation.moduleAst validated
+    let types = moduleTypes true m
+    let layout = validatedLayout validated m
+    if functionIndex < 0 || functionIndex >= types.Imports + m.Code.Length then
+        invalidArg (nameof functionIndex) "Invalid Wasm module function index"
+    if functionIndex < types.Imports then
+        makeValidatedUnit validated types
+            (checkedImport layout functionIndex types.Types.[types.Indices.[functionIndex]]) functionIndex
+    else
+        let i = functionIndex - types.Imports
+        makeValidatedUnit validated types
+            (translateFuncWithMemory (Some layout) types m i m.Code.[i]) functionIndex
+
 /// Each unit owns one closed function; only its native host entry reads CtxPtr.
 let internal translateValidatedUnits (validated: WasmEngine.Validation.ValidatedModule) : seq<HL.Module> =
     let m = WasmEngine.Validation.moduleAst validated
     let types = moduleTypes true m
-    let layout =
-        { MaxPages = WasmEngine.Validation.memoryMaxPages validated
-          TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
-          Charges = WasmEngine.Validation.functionCharges validated }
-    let makeUnit index ((name, _, _, _) as binding) =
-        let instance = Ident.genStated "entry_context" ValueKind.RawAddr
-        let args = Ident.genStated "invocation_args" ValueKind.RawAddr
-        let depth = HL.Load(W64, LoadKind.stated ValueKind.Int,
-                            HL.PtrAdd(HL.Var instance, HL.Const (int64 InstanceLayout.DepthOffset)))
-        let arity = validated.CallableSignatures.[index].Arity
-        let parameters =
-            [ for i in 1 .. types.Types.[types.Indices.[index]].Params.Length ->
-                if arity < 0 then HL.Const 0L // Not a host entry: never read beyond the packet.
-                else HL.Load(W64, LoadKind.stated ValueKind.Int, HL.PtrAdd(HL.Var args, HL.Const (8L * int64 i))) ]
-        let call = HL.Return [HL.WasmCall(HL.Var name, HL.Const 0L :: HL.Var instance :: depth :: parameters)]
-        let body = HL.LetRec([binding], call) |> HL.requireWasmSemantics "WASM linked frontend"
-        { HL.Module.Main =
-            HL.Let([instance], HL.CtxPtr,
-                   HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset, body)) }
+    let layout = validatedLayout validated m
     seq {
         for index in 0 .. types.Imports - 1 do
-            yield makeUnit index (checkedImport layout index types.Types.[types.Indices.[index]])
+            yield makeValidatedUnit validated types
+                      (checkedImport layout index types.Types.[types.Indices.[index]]) index
         for i, func in Seq.indexed m.Code do
-            yield makeUnit (types.Imports + i) (translateFuncWithMemory (Some layout) types m i func)
+            yield makeValidatedUnit validated types
+                      (translateFuncWithMemory (Some layout) types m i func) (types.Imports + i)
     }
+
+// ============================================================================
+// Loop side entry (tier-up transfer)
+// ============================================================================
+// A baseline body that reaches a validated loop header can transfer into this
+// synthetic CPS body instead of executing that iteration. The transfer passes
+// the instance, the same logical call depth and a packet the baseline already
+// wrote to [instance+ArgsOffset]:
+//
+//   p[0] = function index        p[1] = global loop ordinal
+//   p[2 .. 2+L-1] = locals, params first then declared, one raw 64-bit word each
+//   then the absolute operand stack at the loop header, bottom to top
+//   (validated StackHeight words; the loop label carries no branch value)
+//
+// The body resumes at the loop header and runs the real continuation of the
+// function. It never replays code before the transfer. The baseline paid the
+// resumed iteration's header charge, so this body credits one fuel unit and
+// then executes the same per-iteration charge: the net charge for the resumed
+// iteration is zero and every later iteration charges normally. No entry work
+// or call depth is charged, and the result is returned to the baseline's
+// caller through the ordinary body epilogue.
+
+type private ResumeKind =
+    | ResumeBlock
+    | ResumeLoop
+    | ResumeIf
+
+/// One construct enclosing the transferred loop. Floor is its absolute operand
+/// stack height (validation.loopFrameFloors); Body and Rest are the lexical
+/// instruction lists the continuation needs.
+type private ResumeAncestor =
+    { Kind: ResumeKind
+      Floor: int
+      Result: Wasm.ValType voption
+      Body: Wasm.Instr list
+      Rest: Wasm.Instr list }
+
+let private resumeResult = function
+    | Wasm.BlockEmpty -> ValueNone
+    | Wasm.BlockVal t -> ValueSome t
+    | Wasm.BlockTypeIdx _ -> invalidOp "Unexpected validated Wasm block type"
+
+/// Locate the loop node with this validated InstructionId and record every
+/// construct between it and the function body. The walk is the same pre-order
+/// numbering the validator uses (container opening positions, no else/end).
+let private locateResumeLoop (body: Wasm.Instr list) (instructionId: int) =
+    let ancestors = ResizeArray<ResumeAncestor>()
+    let mutable nodeId = 0
+    let mutable found : (Wasm.Instr * Wasm.Instr list * ResumeAncestor list) option = None
+    let rec walk (instrs: Wasm.Instr list) =
+        let rec loop (remaining: Wasm.Instr list) =
+            match remaining with
+            | [] -> ()
+            | instr :: tail ->
+                let id = nodeId
+                nodeId <- nodeId + 1
+                match instr with
+                | Wasm.Loop(bt, nested) ->
+                    if id = instructionId then
+                        found <- Some(instr, tail, List.ofSeq ancestors)
+                    else
+                        ancestors.Add { Kind = ResumeLoop; Floor = 0; Result = resumeResult bt
+                                        Body = nested; Rest = tail }
+                        walk nested
+                        ancestors.RemoveAt(ancestors.Count - 1)
+                        if found.IsNone then loop tail
+                | Wasm.Block(bt, nested) ->
+                    ancestors.Add { Kind = ResumeBlock; Floor = 0; Result = resumeResult bt
+                                    Body = nested; Rest = tail }
+                    walk nested
+                    ancestors.RemoveAt(ancestors.Count - 1)
+                    if found.IsNone then loop tail
+                | Wasm.If(bt, yes, no) ->
+                    let result = resumeResult bt
+                    ancestors.Add { Kind = ResumeIf; Floor = 0; Result = result; Body = yes; Rest = tail }
+                    walk yes
+                    ancestors.RemoveAt(ancestors.Count - 1)
+                    if found.IsNone then
+                        ancestors.Add { Kind = ResumeIf; Floor = 0; Result = result; Body = no; Rest = tail }
+                        walk no
+                        ancestors.RemoveAt(ancestors.Count - 1)
+                        if found.IsNone then loop tail
+                | _ -> if found.IsNone then loop tail
+        loop instrs
+    walk body
+    found
+
+/// Every label index a direct branch in this instruction list can target,
+/// counted relative to the list's own labels. One linear walk per list: the
+/// restart analysis asks about several enclosing loops without rescanning.
+let private branchTargets (instrs: Wasm.Instr list) : System.Collections.Generic.HashSet<int> =
+    let targets = System.Collections.Generic.HashSet<int>()
+    let rec walk opens (instrs: Wasm.Instr list) =
+        for instr in instrs do
+            match instr with
+            | Wasm.Br depth -> targets.Add(opens + depth) |> ignore
+            | Wasm.BrIf depth -> targets.Add(opens + depth) |> ignore
+            | Wasm.BrTable(depths, fallback) ->
+                targets.Add(opens + fallback) |> ignore
+                for depth in depths do targets.Add(opens + depth) |> ignore
+            | Wasm.Block(_, nested) | Wasm.Loop(_, nested) -> walk (opens + 1) nested
+            | Wasm.If(_, yes, no) -> walk (opens + 1) yes; walk (opens + 1) no
+            | _ -> ()
+    walk 0 instrs
+    targets
+
+type OsrEntry =
+    { FunctionIndex: int
+      SiteId: int
+      /// Index into Validation.loopSites (per-function sites, function order).
+      LoopOrdinal: int
+      /// HL function label to locate in the compiled unit's label map.
+      EntryLabel: string
+      LocalCount: int
+      StackHeight: int
+      /// Words the baseline writes after the two packet header words.
+      SnapshotWords: int
+      /// Validated types of the packet's locals (params first) and of its
+      /// operand-stack words (bottom to top). All are raw 64-bit slots.
+      LocalTypes: Wasm.ValType[]
+      StackTypes: Wasm.ValType[]
+      Module: HL.Module }
+
+/// Translate the side entry for one validated loop site, or decline it when
+/// the site is unreachable, not in this function, or its metadata is
+/// inconsistent. Never raises for an ordinary unsupported site.
+let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule)
+                               (functionIndex: int) (loopOrdinal: int) : OsrEntry voption =
+    let m = WasmEngine.Validation.moduleAst validated
+    let types = moduleTypes true m
+    let sites = WasmEngine.Validation.loopSites validated
+    if functionIndex < types.Imports || loopOrdinal < 0 || loopOrdinal >= sites.Length then ValueNone
+    else
+        let site = sites.[loopOrdinal]
+        let definition = functionIndex - types.Imports
+        if site.FunctionIndex <> functionIndex || definition >= m.Code.Length || not site.Reachable then ValueNone
+        else
+            let func = m.Code.[definition]
+            let funcType = types.Types.[func.TypeIdx]
+            let floors = WasmEngine.Validation.loopFrameFloors validated site
+            let localTypes = WasmEngine.Validation.functionLocalTypes validated functionIndex
+            let stackTypes = WasmEngine.Validation.loopStackTypes validated site
+            if stackTypes.Length <> site.StackHeight || localTypes.Length <> funcType.Params.Length + List.sumBy (fun (l: Wasm.Locals) -> l.Count) func.Locals
+               || floors.Length <> site.ControlDepth then ValueNone
+            else
+                match locateResumeLoop func.Body site.InstructionId with
+                | None -> ValueNone
+                | Some(target, targetRest, located) when located.Length = site.ControlDepth ->
+                    let ancestors =
+                        located |> List.mapi (fun i ancestor -> { ancestor with Floor = floors.[i] })
+                    let hasResult = not funcType.Results.IsEmpty
+                    let layout = validatedLayout validated m
+                    let instance = Ident.genStated "instance" ValueKind.RawAddr
+                    let depth = Ident.genStated "depth" ValueKind.Int
+                    let memory =
+                        { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
+                          Instance = HL.Var instance; RemainingDepth = depth }
+                    let paramLocals =
+                        funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
+                    let bodyLocals =
+                        [ 0 .. List.sumBy (fun (l: Wasm.Locals) -> l.Count) func.Locals - 1 ]
+                        |> List.map (fun i -> Ident.genStated (sprintf "local_%d" i) ValueKind.Int)
+                    let baseCtx =
+                        { Stack = []; Locals = paramLocals @ bodyLocals; Globals = []
+                          MemBase = instancePointer (HL.Var instance) InstanceLayout.MemoryOffset
+                          CheckedMemory = Some memory
+                          CanonicalTypes = types.Canonical; TableLength = types.TableLength
+                          FuncTable = HL.Var (Ident.genStated "func_table" ValueKind.RawAddr)
+                          FuncTypes = types.Types; FuncTypeIndices = types.Indices
+                          NumImportedFuncs = types.Imports; Blocks = []; FreshCounter = ref 0 }
+                    let localCount = (paramLocals @ bodyLocals).Length
+                    // The packet pointer is fixed for this invocation; every
+                    // local and header operand is read from it exactly once.
+                    let packet = Ident.genStated "osr_packet" ValueKind.RawAddr
+                    let word offset =
+                        HL.Load(W64, LoadKind.stated ValueKind.Int,
+                                HL.PtrAdd(HL.Var packet, HL.Const (int64 offset)))
+                    let stackVars =
+                        [ 0 .. site.StackHeight - 1 ]
+                        |> List.map (fun j -> Ident.genStated (sprintf "osr_stack_%d" j) ValueKind.Int)
+                    let resultSlots =
+                        ancestors
+                        |> List.mapi (fun i ancestor ->
+                            match ancestor.Result with
+                            | ValueSome _ -> Some (Ident.genStated (sprintf "resume_result_%d" i) ValueKind.Int)
+                            | ValueNone -> None)
+                    let labelAt i =
+                        match ancestors.[i].Kind, resultSlots.[i] with
+                        | ResumeLoop, _ -> Restart
+                        | _, slot -> Exit slot
+                    // Labels for code in the function body or in the body of
+                    // ancestor i, innermost first: the function label is last.
+                    let labelsBelow count =
+                        [ for i in count - 1 .. -1 .. 0 -> labelAt i ] @ [ Function hasResult ]
+                    let finishBelow count =
+                        if count = 0 then returnFromFunction hasResult
+                        else leaveFrame resultSlots.[count - 1] 0
+                    let stackRange lo hi =
+                        [ for j in hi - 1 .. -1 .. lo -> HL.Var stackVars.[j] ]
+                    let fullStack (lo: int) (hi: int) =
+                        // Bottom-to-top words become a top-first expression list.
+                        stackRange lo hi
+                    let length = ancestors.Length
+                    let innerLo = if length = 0 then 0 else ancestors.[length - 1].Floor
+                    let ctxInner = { baseCtx with Stack = fullStack innerLo site.StackHeight }
+                    let mutable resumed =
+                        translateCheckedSeq memory hasResult (labelsBelow length) ctxInner
+                            (target :: targetRest) (finishBelow length)
+                    // Which enclosing loops need a restart path (a branch back
+                    // to their header): only a loop that is actually targeted
+                    // gets a full-body restart copy. When an inner loop needs
+                    // one, its full body sits inside every outer loop wrapper
+                    // and may continue an outer loop, so propagate outward.
+                    let needsRestart = Array.zeroCreate<bool> length
+                    let targetBodyTargets =
+                        match target with
+                        | Wasm.Loop(_, nested) -> branchTargets nested
+                        | _ -> System.Collections.Generic.HashSet<int>()
+                    let targetRestTargets = branchTargets targetRest
+                    let innerRestTargets =
+                        ancestors |> List.map (fun inner -> branchTargets inner.Rest) |> Array.ofList
+                    for j = 0 to length - 1 do
+                        if ancestors.[j].Kind = ResumeLoop then
+                            let here = length - 1 - j
+                            let inBody = targetBodyTargets.Contains(1 + here)
+                            let mutable restTarget = targetRestTargets.Contains(here)
+                            for offset in 0 .. length - j - 2 do
+                                if not restTarget && innerRestTargets.[j + 1 + offset].Contains(offset) then
+                                    restTarget <- true
+                            needsRestart.[j] <- inBody || restTarget
+                    let mutable innerRestart = false
+                    for j = length - 1 downto 0 do
+                        if ancestors.[j].Kind = ResumeLoop then
+                            if innerRestart then needsRestart.[j] <- true
+                            innerRestart <- innerRestart || needsRestart.[j]
+                    for j = length - 1 downto 0 do
+                        let ancestor = ancestors.[j]
+                        let parentFloor = if j = 0 then 0 else ancestors.[j - 1].Floor
+                        let ctxAfter =
+                            let restStack = fullStack parentFloor ancestor.Floor
+                            match resultSlots.[j] with
+                            | Some slot -> HL.Var slot :: restStack
+                            | None -> restStack
+                        let restCtx = { baseCtx with Stack = ctxAfter }
+                        let rest =
+                            translateCheckedSeq memory hasResult (labelsBelow j) restCtx
+                                ancestor.Rest (finishBelow j)
+                        let scope =
+                            match ancestor.Kind with
+                            | ResumeBlock | ResumeIf -> HL.Block(resumed)
+                            | ResumeLoop ->
+                                if needsRestart.[j] then
+                                    let flag = Ident.genStated (fresh baseCtx "osr_restart") ValueKind.Int
+                                    let loopCtx = { baseCtx with Stack = [] }
+                                    let full =
+                                        translateCheckedSeq memory hasResult
+                                            (Restart :: labelsBelow j) loopCtx ancestor.Body
+                                            (leaveFrame resultSlots.[j] 0)
+                                    let fuel = Ident.genStated (fresh baseCtx "osr_fuel") ValueKind.Int
+                                    HL.Let([flag], HL.Const 1L,
+                                           HL.Loop(HL.IfRawBool(HL.Var flag,
+                                                               HL.Seq(HL.Set(flag, HL.Const 0L), resumed),
+                                                               chargeFuel fuel memory full)))
+                                else HL.Block(resumed)
+                        resumed <-
+                            match resultSlots.[j] with
+                            | Some slot -> HL.Let([slot], HL.Const 0L, HL.Seq(scope, rest))
+                            | None -> HL.Seq(scope, rest)
+                    // Baseline paid this iteration's header charge; credit it
+                    // back so the normal header charge inside the loop is the
+                    // only one charged, then let later iterations charge.
+                    let fuelSlot =
+                        HL.PtrAdd(HL.Var instance, HL.Const (int64 InstanceLayout.FuelOffset))
+                    let credit =
+                        HL.Store(W64, fuelSlot,
+                                 HL.Op(IAdd W64,
+                                       [ HL.Load(W64, LoadKind.stated ValueKind.Int, fuelSlot)
+                                         HL.Const 1L ]))
+                    let body = HL.Seq(credit, resumed)
+                    let withStack =
+                        (stackVars |> List.mapi (fun j var -> j, var))
+                        |> List.rev
+                        |> List.fold (fun body (j, var) ->
+                            HL.Let([var], word (16 + 8 * (localCount + j)), body)) body
+                    let withLocals =
+                        (paramLocals @ bodyLocals |> List.indexed |> List.rev)
+                        |> List.fold (fun body (i, local) ->
+                            HL.Let([local], word (16 + 8 * i), body)) withStack
+                    let withPacket = HL.Let([packet], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset, withLocals)
+                    let name = sprintf "__wasm_osr_%d_%d" functionIndex site.SiteId
+                    let label = Ident.genStated name ValueKind.Int
+                    let binding = (label, checkedParams instance depth [], None, withPacket)
+                    // The synthetic unit's host entry mirrors the checked unit
+                    // shape and keeps the body reachable; publishing selects
+                    // the body label, never this entry.
+                    let entryContext = Ident.genStated "entry_context" ValueKind.RawAddr
+                    let entryDepth =
+                        HL.Load(W64, LoadKind.stated ValueKind.Int,
+                                HL.PtrAdd(HL.Var entryContext, HL.Const (int64 InstanceLayout.DepthOffset)))
+                    let call =
+                        HL.Return [HL.WasmCall(HL.Var label, [ HL.Const 0L; HL.Var entryContext; entryDepth ])]
+                    // Semantic validation covers the Wasm function itself,
+                    // exactly like makeValidatedUnit: CtxPtr belongs to the
+                    // host entry wrapper outside it.
+                    let body = HL.LetRec([binding], call) |> HL.requireWasmSemantics "WASM OSR frontend"
+                    let module' =
+                        { HL.Module.Main = HL.Let([entryContext], HL.CtxPtr, body) }
+                    ValueSome
+                        { FunctionIndex = functionIndex
+                          SiteId = site.SiteId
+                          LoopOrdinal = loopOrdinal
+                          EntryLabel = Ident.toLabel label
+                          LocalCount = localCount
+                          StackHeight = site.StackHeight
+                          SnapshotWords = localCount + site.StackHeight
+                          LocalTypes = localTypes
+                          StackTypes = stackTypes
+                          Module = module' }
+                | Some _ -> ValueNone
+
+/// The side entry's HL module, raising for a declined site so a caller that
+/// already committed to publishing that site fails loudly instead of silently
+/// falling back.
+let internal translateValidatedOsr (validated: WasmEngine.Validation.ValidatedModule)
+                                   (functionIndex: int) (loopOrdinal: int) : HL.Module =
+    match translateOsrEntry validated functionIndex loopOrdinal with
+    | ValueSome entry -> entry.Module
+    | ValueNone ->
+        invalidOp (sprintf "Wasm loop site %d of function %d has no CPS side entry" loopOrdinal functionIndex)
 
 let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
     let readSlot i =

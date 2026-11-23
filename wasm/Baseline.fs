@@ -44,6 +44,18 @@
 /// plus one linear pre-pass for bounds; operand values live in fixed frame
 /// slots indexed by their absolute stack depth, so no code or stack is copied
 /// per node.
+///
+/// Opt-in tier-up: when `WasmEngine.TierUp.HotOptions` asks for it, a body
+/// gains a pre-prologue published-entry check (hot call), an entry countdown
+/// after the prologue and before the baseline guard (so entry k+1 publishes
+/// and transfers without running that guard), and a per-loop taken-backedge
+/// trampoline that pays the loop's fuel charge, counts taken edges and can
+/// transfer live state to a CPS side entry. The baseline route keeps no enter
+/// count or trace: the published CPS entry observes its own entries.
+/// Everything else - exports, table wrappers, direct and indirect descriptors
+/// - reaches the same `body`, so the published entry is the single stable
+/// dispatch point. With no options those bytes are not emitted at all: forced
+/// baseline is unchanged.
 module WasmEngine.Baseline
 
 open System
@@ -98,6 +110,32 @@ type BaselinePatch = System.ValueTuple<int, int64>
 /// offset (equal to body for a private unit), and the external call sites the
 /// artifact writer must relocate.
 type BaselineUnit = System.ValueTuple<byte[], int, int, BaselinePatch[]>
+
+/// Opt-in runtime tiering facts carried through baseline emission. The managed
+/// tier runtime owns the shared table (pointed to by the instance) and the hook
+/// thunk; the emitter only counts in a record, calls the thunk, and transfers
+/// to a published entry. With no options the emitted bytes are exactly the
+/// ordinary baseline shape and no new instance offset is referenced.
+type private HotEmit =
+    { /// Process-wide opt-in policy (`WASM_HOT_CALL` / `WASM_HOT_BACKEDGE`).
+      Options: WasmEngine.TierUp.HotOptions
+      /// This body's module function index (imports first).
+      FunctionIndex: int
+      /// Module function count, needed to place loop records.
+      FunctionCount: int
+      /// Module-wide loop ordinal keyed by (functionIndex, validated SiteId).
+      LoopOrdinals: Dictionary<struct (int * int), int> }
+
+/// Byte offset of this function's record in the shared tier table. Records are
+/// `TierUp.RecordWords` words: +0 countdown, +8 published entry, +16 key,
+/// +24 enter count (owned by the published CPS entry, never the baseline).
+let private hotFunctionBase (hot: HotEmit) =
+    WasmEngine.TierUp.functionRecordWord hot.FunctionIndex * 8
+/// Byte offset of a loop record: +0 countdown, +8 published side entry,
+/// +16 key, +24 enter count (owned by the published side entry).
+let private hotLoopBase (hot: HotEmit) (ordinal: int) =
+    WasmEngine.TierUp.loopRecordWord hot.FunctionCount ordinal * 8
+
 
 /// A loop site this emitter will use: the validated stable id and the operand
 /// stack height recorded at the header (after the normal loop charge).
@@ -459,6 +497,8 @@ type private FrameInfo =
       Floor: int
       Result: ValType voption
       EndLabel: string
+      /// Branch target. For a loop with an opt-in taken-backedge transfer this
+      /// is the per-loop backedge trampoline, not the header label.
       StartLabel: string }
 
 type private EmitState =
@@ -482,7 +522,9 @@ type private EmitState =
       mutable NextLabel: int
       /// Set when this body actually enters a `call_indirect`; gating keeps the
       /// three indirect trap stubs out of bodies that cannot reach them.
-      mutable IndirectUsed: bool }
+      mutable IndirectUsed: bool
+      /// Opt-in tiering plan for this body; ValueNone emits ordinary bytes.
+      Hot: HotEmit voption }
 
 let private newLabel (state: EmitState) (prefix: string) =
     state.NextLabel <- state.NextLabel + 1
@@ -717,6 +759,191 @@ let private emitFuelGuard (chunk: Chunk) =
     chunk.Jump(X64.jeRel32 0, "trapFuel")
     chunk.Emit(X64.subImmBest Reg.R8 1)
     chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.FuelOffset) Reg.R8)
+
+// ----------------------------------------------------------------------------
+// Opt-in tiering hooks
+// ----------------------------------------------------------------------------
+// All of this is emitted only when the compile-time policy asks for it, so a
+// forced baseline module with no hot options is byte-for-byte the ordinary
+// shape. Every site re-reads the instance: no table or entry pointer is carried
+// across a call, so a frame can never outlive the code/table it used.
+
+/// First two integer argument registers of the hook thunk: arg0 is the
+/// instance, arg1 the packed request word. The thunk owns stack alignment and
+/// shadow space, exactly like the import trampoline; it hands those two values
+/// straight to the managed `TierHook` delegate.
+let private hookArgumentRegisters () =
+    if OperatingSystem.IsWindows() then Reg.RCX, Reg.RDX
+    else Reg.RDI, Reg.RSI
+
+/// Call the installed hook thunk with (instance, request). The request word is
+/// `kind & 3`, function index in bits 2..31, global loop ordinal in bits 32..63
+/// (the same packing `TierUp.HotOptions` consumers read). `instanceReg` holds
+/// the instance; it is still live afterwards because the platform boundary
+/// preserves callee-saved registers. Jumps to `skip` when no thunk is
+/// installed. Returns nothing: the hook's status word is ignored.
+let private emitHookInvoke (chunk: Chunk) (instanceReg: Reg) (kind: int) (functionIndex: int)
+                           (ordinal: int) (skip: string) =
+    let arg0, arg1 = hookArgumentRegisters ()
+    chunk.Emit(movRegMemDisp8 Reg.RAX instanceReg (int8 WasmEngine.ToIR.InstanceLayout.HotHookOffset))
+    chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+    chunk.Jump(X64.jeRel32 0, skip)
+    if instanceReg <> arg0 then chunk.Emit(X64.movRegReg arg0 instanceReg)
+    let request =
+        (int64 (kind &&& 3))
+        ||| (int64 (functionIndex &&& 0x3FFFFFFF) <<< 2)
+        ||| (int64 ordinal <<< 32)
+    chunk.Emit(X64.movImm64 arg1 (uint64 request))
+    chunk.Emit(X64.callReg Reg.RAX)
+
+/// Tail transfer into a published entry held in R9. The original call frame
+/// ([target][instance][depth] above the return address) is left intact, so the
+/// published entry returns straight to the original Invoke/host caller. Shared
+/// by the hot-call counter and the loop-backedge trampoline.
+let private emitHotTransferTail (chunk: Chunk) =
+    chunk.Emit(movRegMemDisp8 Reg.RBX Reg.RBP -8y)
+    chunk.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    chunk.Emit(X64.pop Reg.RBP)
+    chunk.Emit(jmpReg Reg.R9)
+
+/// Body-entry hook, emitted at the `body` label *before* the prologue. At that
+/// point the call frame is [rsp]=return address, [rsp+8]=target and
+/// [rsp+16]=instance, so no frame register exists yet. A published entry is
+/// entered with the untouched frame, which is exactly a checked-tier function
+/// entry: it performs its own depth/work/fuel guard exactly once. The baseline
+/// route keeps no enter count or trace; the published CPS entry observes its
+/// own entries.
+let private emitHotEntry (chunk: Chunk) (hot: HotEmit) =
+    let none = "hotentry_none"
+    let record = hotFunctionBase hot
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RSP 16y)
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.R10 (int8 WasmEngine.ToIR.InstanceLayout.HotOffset))
+    chunk.Emit(testRegReg Reg.R10 Reg.R10)
+    chunk.Jump(X64.jeRel32 0, none)
+    chunk.Emit(movRegMemDisp32 Reg.RAX Reg.R10 (int32 (record + 8)))
+    chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+    chunk.Jump(X64.jeRel32 0, none)
+    chunk.Emit(jmpReg Reg.RAX)
+    chunk.Label none
+
+/// Hot-call counter, emitted after the prologue and before the entry guard.
+/// The countdown lives in the shared record (managed code initialises it to the
+/// threshold): the first k entries decrement it and stay baseline; entry k+1
+/// finds zero, calls the hook to publish, and transfers on that same call.
+/// Transferring here, before the baseline guard, means the CPS entry pays the
+/// only entry guard; the pre-prologue check then covers every later entry.
+/// The baseline route keeps no enter count or trace: the published CPS entry
+/// observes its own entries.
+let private emitHotCallCounter (chunk: Chunk) (hot: HotEmit) =
+    let skip = "hotcall_skip"
+    let fire = "hotcall_fire"
+    let transfer = "hotcall_transfer"
+    let record = hotFunctionBase hot
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.HotOffset))
+    chunk.Emit(testRegReg Reg.R10 Reg.R10)
+    chunk.Jump(X64.jeRel32 0, skip)
+    // A published entry already transferred at the pre-prologue check; take it
+    // here too so a concurrent publication on another thread still transfers.
+    chunk.Emit(movRegMemDisp32 Reg.R9 Reg.R10 (int32 (record + 8)))
+    chunk.Emit(testRegReg Reg.R9 Reg.R9)
+    chunk.Jump(X64.jneRel32 0, transfer)
+    chunk.Emit(movRegMemDisp32 Reg.RAX Reg.R10 (int32 record))
+    chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+    chunk.Jump(X64.jlRel32 0, skip)
+    chunk.Jump(X64.jeRel32 0, fire)
+    chunk.Emit(X64.subImmBest Reg.RAX 1)
+    chunk.Emit(movMemDisp32Reg Reg.R10 (int32 record) Reg.RAX)
+    chunk.Jump(X64.jmpRel32 0, skip)
+    chunk.Label fire
+    emitHookInvoke chunk Reg.RBX 0 hot.FunctionIndex 0 skip
+    // The hook clobbers caller-saved registers: reload table and entry.
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.HotOffset))
+    chunk.Emit(testRegReg Reg.R10 Reg.R10)
+    chunk.Jump(X64.jeRel32 0, skip)
+    chunk.Emit(movRegMemDisp32 Reg.R9 Reg.R10 (int32 (record + 8)))
+    chunk.Emit(testRegReg Reg.R9 Reg.R9)
+    chunk.Jump(X64.jeRel32 0, skip)
+    chunk.Label transfer
+    emitHotTransferTail chunk
+    chunk.Label skip
+
+/// Write the OSR snapshot the side entry reads from [instance+ArgsOffset]:
+/// p[0]=function index, p[1]=global loop ordinal, then the parameters and
+/// declared locals in Wasm local-index order, then the loop header operand
+/// prefix bottom-to-top. One raw 64-bit word each; 32-bit values are
+/// zero-extended so the reader masks by type. Uses R10/R11 only, so the
+/// caller's entry pointer in R9 survives.
+let private emitHotSnapshot (state: EmitState) (hot: HotEmit) (ordinal: int) (floor: int)
+                            (floorTypes: ValType[]) =
+    let chunk = state.Ctx.Chunk
+    chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.ArgsOffset))
+    chunk.Emit(X64.movImm32 Reg.R10 (uint32 hot.FunctionIndex))
+    chunk.Emit(movMemDisp32Reg Reg.R11 0 Reg.R10)
+    chunk.Emit(X64.movImm32 Reg.R10 (uint32 ordinal))
+    chunk.Emit(movMemDisp32Reg Reg.R11 8 Reg.R10)
+    let mutable offset = 16
+    for index in 0 .. state.LocalTypes.Length - 1 do
+        let t = state.LocalTypes.[index]
+        let slot =
+            if index < state.ParamCount then paramOffset index
+            else localOffset state.MaxDepth (index - state.ParamCount)
+        if widthOf t = 4 then chunk.Emit(mov32RegMemDisp32 Reg.R10 Reg.RBP (int32 slot))
+        else chunk.Emit(movRegMemDisp32 Reg.R10 Reg.RBP (int32 slot))
+        chunk.Emit(movMemDisp32Reg Reg.R11 (int32 offset) Reg.R10)
+        offset <- offset + 8
+    for index in floor - 1 .. -1 .. 0 do
+        let t = floorTypes.[index]
+        if widthOf t = 4 then chunk.Emit(mov32RegMemDisp32 Reg.R10 Reg.RBP (int32 (slotOffset index)))
+        else chunk.Emit(movRegMemDisp32 Reg.R10 Reg.RBP (int32 (slotOffset index)))
+        chunk.Emit(movMemDisp32Reg Reg.R11 (int32 offset) Reg.R10)
+        offset <- offset + 8
+
+/// Per-loop taken-backedge trampoline. Branches to a loop label target this
+/// block instead of the header. Every taken edge pays exactly one loop-header
+/// fuel charge first, so no transfer leaves before the charge and a declined
+/// attempt resumes at the loop body (never the header) with that charge
+/// already paid. A published side entry transfers on every later edge;
+/// otherwise the countdown decrements once per taken edge and the hook
+/// publishes on the k-th, transferring on that same edge when it succeeds.
+/// The baseline route keeps no enter count or trace: the published side entry
+/// observes its own entries.
+let private emitHotBackedge (state: EmitState) (hot: HotEmit) (ordinal: int) (bodyLabel: string)
+                            (floor: int) (floorTypes: ValType[]) =
+    let chunk = state.Ctx.Chunk
+    let record = hotLoopBase hot ordinal
+    let count = newLabel state "hotback_count"
+    // Pay this iteration's loop charge exactly once, before any decision or
+    // transfer. Every path below resumes at the post-charge body label.
+    emitFuelGuard chunk
+    // Already published: transfer on this edge.
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.HotOffset))
+    chunk.Emit(testRegReg Reg.R10 Reg.R10)
+    chunk.Jump(X64.jeRel32 0, bodyLabel)
+    chunk.Emit(movRegMemDisp32 Reg.R9 Reg.R10 (int32 (record + 8)))
+    chunk.Emit(testRegReg Reg.R9 Reg.R9)
+    chunk.Jump(X64.jeRel32 0, count)
+    emitHotSnapshot state hot ordinal floor floorTypes
+    emitHotTransferTail chunk
+    // Not published yet: count this taken edge. R10 still holds the table.
+    chunk.Label count
+    chunk.Emit(movRegMemDisp32 Reg.RAX Reg.R10 (int32 record))
+    chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+    chunk.Jump(X64.jlRel32 0, bodyLabel)
+    chunk.Emit(X64.subImmBest Reg.RAX 1)
+    chunk.Emit(movMemDisp32Reg Reg.R10 (int32 record) Reg.RAX)
+    chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+    chunk.Jump(X64.jneRel32 0, bodyLabel)
+    // The k-th taken edge: ask the hook, then transfer only if it published.
+    emitHookInvoke chunk Reg.RBX 1 hot.FunctionIndex ordinal bodyLabel
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.HotOffset))
+    chunk.Emit(testRegReg Reg.R10 Reg.R10)
+    chunk.Jump(X64.jeRel32 0, bodyLabel)
+    chunk.Emit(movRegMemDisp32 Reg.R9 Reg.R10 (int32 (record + 8)))
+    chunk.Emit(testRegReg Reg.R9 Reg.R9)
+    chunk.Jump(X64.jeRel32 0, bodyLabel)
+    emitHotSnapshot state hot ordinal floor floorTypes
+    emitHotTransferTail chunk
+
 
 /// Emit the transfer for a branch to `depth` (0 = innermost control frame).
 /// `valueSlot` is the slot holding the carried value, when the target accepts
@@ -953,12 +1180,49 @@ and private emitLoop (state: EmitState) (top: int) (instr: Instr) (bt: BlockType
         reject (sprintf "loop site %d result type disagrees with the body" site.SiteId)
     let startLabel = sprintf "loop_%d" site.SiteId
     let endLabel = newLabel state "loop_end"
-    let frame = { Kind = FLoop; Floor = floor; Result = result; EndLabel = endLabel; StartLabel = startLabel }
+    // A taken-backedge transfer is only admitted with an enabled policy and a
+    // module-wide ordinal for this validated site.
+    let hotBackedge =
+        match state.Hot with
+        | ValueSome hot when hot.Options.BackedgeEnabled ->
+            match hot.LoopOrdinals.TryGetValue(struct (hot.FunctionIndex, site.SiteId)) with
+            | true, ordinal -> ValueSome (hot, ordinal)
+            | _ -> reject (sprintf "loop site %d has no module-wide tiering ordinal" site.SiteId)
+        | _ -> ValueNone
+    // Capture the header's operand prefix before the body mutates the emitter's
+    // depth/types: a branch to this label keeps exactly those slots intact.
+    let floorTypes =
+        match hotBackedge with
+        | ValueSome _ -> Array.init floor (fun index -> state.Ctx.Types.[index])
+        | ValueNone -> Array.empty
+    let bodyLabel =
+        match hotBackedge with
+        | ValueSome _ -> newLabel state "loop_body"
+        | ValueNone -> startLabel
+    let branchLabel =
+        match hotBackedge with
+        | ValueSome _ -> newLabel state "loop_backedge"
+        | ValueNone -> startLabel
+    let frame =
+        { Kind = FLoop
+          Floor = floor
+          Result = result
+          EndLabel = endLabel
+          StartLabel = branchLabel }
     if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
     state.Frames.[top] <- frame
     state.Ctx.Chunk.Label startLabel
     emitFuelGuard state.Ctx.Chunk
-    emitSeq state (top + 1) body |> ignore
+    if hotBackedge.IsSome then state.Ctx.Chunk.Label bodyLabel
+    let bodyLive = emitSeq state (top + 1) body
+    match hotBackedge with
+    | ValueSome (hot, ordinal) ->
+        // Fallthrough leaves the loop; the backedge trampoline is reachable
+        // only by a branch to this loop's label.
+        if bodyLive then state.Ctx.Chunk.Jump(X64.jmpRel32 0, endLabel)
+        state.Ctx.Chunk.Label branchLabel
+        emitHotBackedge state hot ordinal bodyLabel floor floorTypes
+    | ValueNone -> ()
     // A loop falls out to after the loop; only an explicit branch to its label
     // (or a nested branch) repeats the body.
     state.Ctx.Chunk.Label endLabel
@@ -1095,23 +1359,11 @@ let private emitImportUnit (charge: int) (index: int) (parameters: ValType[]) (r
 let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (localTypes: ValType[])
                          (resultType: ValType voption) (hostArity: int voption) (calls: CallInfo[])
                          (shape: ModuleShape) (globals: GlobalType[]) (tagged: bool) (maxPages: int)
-                         (analysis: Analysis) (body: Instr list) : BaselineUnit =
+                         (analysis: Analysis) (hot: HotEmit voption) (body: Instr list) : BaselineUnit =
     let frameBytes = ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + 15) / 16) * 16
     if frameBytes > maxFrameBytes then
         reject (sprintf "native frame of %d bytes exceeds the %d byte limit" frameBytes maxFrameBytes)
     let chunk = Chunk()
-    // One real body, under the checked internal convention. Host callers and
-    // every direct caller reach this same code through the descriptor table.
-    chunk.Label "body"
-    emitBodyPrologue chunk frameBytes
-    emitEntryGuard chunk charge
-    // The checked tier initialises declared locals to zero after its guard.
-    // Slots are eight bytes, so zero all eight: an f64/i64 local must not see a
-    // stale upper half. Parameters are caller-written and never touched.
-    chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
-    for index in paramCount .. localTypes.Length - 1 do
-        let target = localOffset analysis.MaxDepth (index - paramCount)
-        chunk.Emit(movMemDisp32Reg Reg.RBP target Reg.RAX)
     let ctx : EmitContext =
         { Chunk = chunk
           Depth = 0
@@ -1133,7 +1385,30 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
           Exits = analysis.Exits
           Frames = Array.zeroCreate<FrameInfo> MaxControlNesting
           NextLabel = 0
-          IndirectUsed = false }
+          IndirectUsed = false
+          Hot = hot }
+    // One real body, under the checked internal convention. Host callers and
+    // every direct caller reach this same code through the descriptor table.
+    chunk.Label "body"
+    // The published-entry check runs before the prologue, on the untouched call
+    // frame, so a promoted entry pays exactly one entry guard (its own).
+    match hot with
+    | ValueSome hot when hot.Options.CallEnabled -> emitHotEntry chunk hot
+    | _ -> ()
+    emitBodyPrologue chunk frameBytes
+    // The entry countdown runs before the baseline guard: the transfer entry
+    // pays exactly one entry guard, and that guard is the CPS entry's own.
+    match hot with
+    | ValueSome hot when hot.Options.CallEnabled -> emitHotCallCounter chunk hot
+    | _ -> ()
+    emitEntryGuard chunk charge
+    // The checked tier initialises declared locals to zero after its guard.
+    // Slots are eight bytes, so zero all eight: an f64/i64 local must not see a
+    // stale upper half. Parameters are caller-written and never touched.
+    chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    for index in paramCount .. localTypes.Length - 1 do
+        let target = localOffset analysis.MaxDepth (index - paramCount)
+        chunk.Emit(movMemDisp32Reg Reg.RBP target Reg.RAX)
     emitSeq state 0 body |> ignore
     // A reachable fallthrough has exactly the declared result in slot 0. The
     // value's type is the declared function result even when the emitter took
@@ -1186,8 +1461,9 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
 /// checked unit shape plus relocations. A module with imports needs the
 /// checked import trampoline; its call word is emitted as the import symbol and
 /// resolved by `relocateUnits` (in process) or by the cold artifact reader.
-let compileUnitsTo (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
-                   (sink: int -> BaselineUnit -> unit) : int =
+let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (validated: ValidatedModule)
+                             (maxFrameBytes: int) (maxEmittedBytes: int)
+                             (sink: int -> BaselineUnit -> unit) : int =
     if isNull (box validated) then nullArg (nameof validated)
     let module' = WasmEngine.Validation.moduleAst validated
     let types = List.toArray module'.Types
@@ -1251,6 +1527,20 @@ let compileUnitsTo (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitted
     let count = importCount + code.Length
     if signatures.Length <> count then
         reject "baseline unit count does not match the module function index space"
+    // Module-wide loop ordinals: the tier table flattens Validation.loopSites in
+    // pre-order across functions. Built once per module, only when hooks can be
+    // emitted at all.
+    let hotEnabled =
+        match hot with
+        | ValueSome options -> options.Enabled
+        | ValueNone -> false
+    let loopOrdinals =
+        if hotEnabled then
+            let ordinals = Dictionary<struct (int * int), int>()
+            for ordinal, site in Array.indexed (WasmEngine.Validation.loopSites validated) do
+                ordinals.[struct (site.FunctionIndex, site.SiteId)] <- ordinal
+            ordinals
+        else Dictionary<struct (int * int), int>()
     // A direct call names its target by module function index, where imports
     // occupy the front exactly as they do in the descriptor table.
     let calls = Array.zeroCreate<CallInfo> count
@@ -1308,9 +1598,18 @@ let compileUnitsTo (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitted
         if charge <= 0 then reject (sprintf "function %d has no entry charge" moduleIndex)
         let sites = WasmEngine.Validation.functionLoopSites validated moduleIndex
         let analysis = analyzeBody paramCount declared sites calls shape globals hasMemory result func.Body
+        let hotFor =
+            match hot with
+            | ValueSome options when hotEnabled ->
+                ValueSome
+                    { Options = options
+                      FunctionIndex = moduleIndex
+                      FunctionCount = count
+                      LoopOrdinals = loopOrdinals }
+            | _ -> ValueNone
         let unit =
             emitFunction maxFrameBytes charge paramCount localTypes result hostArity calls shape globals
-                         tagged maxPages analysis func.Body
+                         tagged maxPages analysis hotFor func.Body
         let struct (bytes, _, _, _) = unit
         total <- total + bytes.Length
         if total > maxEmittedBytes then
@@ -1319,12 +1618,38 @@ let compileUnitsTo (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitted
         definedIndex <- definedIndex + 1
     total
 
+/// Compile every function (imports first, then defined bodies) as one checked
+/// unit with symbolic external call sites. `hot` selects the opt-in tiering
+/// hooks; `ValueNone` is the ordinary, byte-identical baseline emission. The
+/// returned tuples are (native bytes, body entry offset, host entry offset,
+/// patches), matching the checked unit shape plus relocations. A module with
+/// imports needs the checked import trampoline; its call word is emitted as the
+/// import symbol and resolved by `relocateUnits` (in process) or by the cold
+/// artifact reader.
+let compileUnitsToWithHot (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+                          (hot: WasmEngine.TierUp.HotOptions)
+                          (sink: int -> BaselineUnit -> unit) : int =
+    compileUnitsCore (ValueSome hot) validated maxFrameBytes maxEmittedBytes sink
+
+/// Ordinary emission: no tiering hooks and no reference to any tiering field.
+let compileUnitsTo (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+                   (sink: int -> BaselineUnit -> unit) : int =
+    compileUnitsCore ValueNone validated maxFrameBytes maxEmittedBytes sink
+
 /// Materialising convenience: compile every unit into one array in module
 /// function index order (imports first). The cold writer can instead stream
 /// each unit at emission time with `compileUnitsTo`.
+let compileUnitsWithHot (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+                        (hot: WasmEngine.TierUp.HotOptions) : BaselineUnit[] * int =
+    let units = Array.zeroCreate<BaselineUnit> validated.CallableSignatures.Length
+    let total =
+        compileUnitsCore (ValueSome hot) validated maxFrameBytes maxEmittedBytes (fun index unit -> units.[index] <- unit)
+    units, total
+
 let compileUnits (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int) : BaselineUnit[] * int =
     let units = Array.zeroCreate<BaselineUnit> validated.CallableSignatures.Length
-    let total = compileUnitsTo validated maxFrameBytes maxEmittedBytes (fun index unit -> units.[index] <- unit)
+    let total =
+        compileUnitsCore ValueNone validated maxFrameBytes maxEmittedBytes (fun index unit -> units.[index] <- unit)
     units, total
 
 /// Resolve one unit's symbolic import call words against this process's checked
@@ -1354,6 +1679,11 @@ let relocateUnits (importAddr: int64) (units: BaselineUnit[]) : struct (byte[] *
 /// In-process convenience: compile and resolve symbolic import calls against
 /// the checked trampoline address. Returns the same chunk shape the checked
 /// tier produces.
+let compileValidatedWithHot (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+                            (importAddr: int64) (hot: WasmEngine.TierUp.HotOptions) =
+    let units, _ = compileUnitsWithHot validated maxFrameBytes maxEmittedBytes hot
+    relocateUnits importAddr units
+
 let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
                      (importAddr: int64) =
     let units, _ = compileUnits validated maxFrameBytes maxEmittedBytes

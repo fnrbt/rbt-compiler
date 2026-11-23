@@ -56,16 +56,29 @@ type LoopSite =
       /// Shared shape of the branch-argument types; -1 when not reachable.
       BranchArgs: int
       /// Declared fallthrough result, independent of reachability.
-      Result: ValType voption }
+      Result: ValType voption
+      /// Innermost enclosing control frame in the function's shared control
+      /// spine; 0 means the loop is directly in the function body. Resolve with
+      /// loopFrameFloors. Never a per-site copy of the enclosing stack.
+      Enclosing: int }
+
+/// One shared enclosing-control-frame record. A loop site stores only the
+/// innermost index; Parent walks outward, so every path shares its prefix and
+/// the retained metadata stays linear in the number of opened constructs.
+[<Struct>]
+type internal ControlFloor =
+    { Floor: int
+      Parent: int }
 
 type private FunctionLoops =
     { Sites: LoopSite[]
       Shapes: StackCell[]
       Locals: ValType[]
+      Control: ControlFloor[]
       Cells: int }
 
 [<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int, loopSitesByFunction: LoopSite[][], stackCells: StackCell[][], localTypes: ValType[][], loopMetadataCells: int) =
+type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int, loopSitesByFunction: LoopSite[][], stackCells: StackCell[][], localTypes: ValType[][], controlFloors: ControlFloor[][], loopMetadataCells: int) =
     member internal _.Ast = ast
     member internal _.InitialTable = table
     // Indexed by function; arity -1 means this function has no host entry.
@@ -76,6 +89,7 @@ type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, 
     member internal _.LoopSitesByFunction = loopSitesByFunction
     member internal _.StackCells = stackCells
     member internal _.LocalTypes = localTypes
+    member internal _.ControlFloors = controlFloors
     member internal _.LoopMetadataCells = loopMetadataCells
     /// Bytes other than active data payloads. Initializer expressions and
     /// segment headers still count against the compiler input budget.
@@ -165,9 +179,37 @@ let functionLocalTypes (m: ValidatedModule) (functionIndex: int) : ValType[] =
     if functionIndex < 0 || functionIndex >= m.LocalTypes.Length then Array.empty
     else m.LocalTypes.[functionIndex]
 
-/// Retained loop-metadata cells (site records, shared stack cells and local
-/// type entries). Grows linearly with validated body size, not per instruction
-/// copies of the operand stack.
+/// Absolute operand-stack heights of the control frames enclosing a loop,
+/// outermost to innermost. Length is site.ControlDepth; a loop directly in the
+/// function body yields an empty array. Allocates exactly ControlDepth entries.
+/// A side entry uses these to split the validated header prefix back into the
+/// continuation stack of each enclosing construct.
+let loopFrameFloors (m: ValidatedModule) (site: LoopSite) : int[] =
+    if site.FunctionIndex < 0 || site.FunctionIndex >= m.ControlFloors.Length then Array.empty
+    else
+        let nodes = m.ControlFloors.[site.FunctionIndex]
+        let depth = site.ControlDepth
+        if depth < 0 || depth = 0 then Array.empty
+        elif site.Enclosing <= 0 || site.Enclosing > nodes.Length then Array.empty
+        else
+            let floors = Array.zeroCreate depth
+            let mutable index = site.Enclosing
+            let mutable slot = depth - 1
+            let mutable ok = true
+            while ok && slot >= 0 do
+                if index <= 0 || index > nodes.Length then ok <- false
+                else
+                    let node = nodes.[index - 1]
+                    floors.[slot] <- node.Floor
+                    slot <- slot - 1
+                    index <- node.Parent
+            // An unreachable loop still has lexical frames; a chain shorter
+            // than ControlDepth would mean the metadata no longer matches.
+            if not ok || slot <> -1 then Array.empty else floors
+
+/// Retained loop-metadata cells (site records, shared stack cells, local type
+/// entries and shared control-spine nodes). Grows linearly with validated body
+/// size, not per instruction copies of the operand stack or control path.
 let loopMetadataCells (m: ValidatedModule) : int = m.LoopMetadataCells
 
 /// Pre-order identities of every Loop node in one function body, in the same
@@ -453,6 +495,22 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             let removed = shapeStack.Count - n
             if removed > 0 then shapeStack.RemoveRange(n, removed)
             shape <- if n = 0 then 0 else shapeStack.[n - 1]
+    // Shared enclosing-control spine: one node per opened construct whose
+    // floor may be needed by a loop site. Sites store only the innermost
+    // index, so retained metadata stays linear rather than copying each
+    // site's control path.
+    let controlNodes = ResizeArray<ControlFloor>()
+    let controlStack = ResizeArray<int>()
+    let mutable controlTop = 0
+    let controlPush frameFloor =
+        if shapesOn then
+            controlNodes.Add { Floor = frameFloor; Parent = controlTop }
+            controlStack.Add controlNodes.Count
+            controlTop <- controlNodes.Count
+    let controlPop () =
+        if shapesOn then
+            controlStack.RemoveAt(controlStack.Count - 1)
+            controlTop <- if controlStack.Count = 0 then 0 else controlStack.[controlStack.Count - 1]
     // One per AST instruction, including each completed block/loop/if but not
     // its delimiters or immediate bytes. The separate decoder limits count those.
     let emit instr =
@@ -572,6 +630,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                     else
                         bodyFallthrough || frame.Exited
                 frames.RemoveAt(frames.Count - 1)
+                controlPop ()
                 let blockType = match frame.Result with ValueNone -> BlockEmpty | ValueSome t -> BlockVal t
                 let nested =
                     if frame.IsIf then
@@ -617,9 +676,11 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                       StackShape = (if parentReachable then shape else -1)
                       BranchArgCount = 0
                       BranchArgs = (if parentReachable then 0 else -1)
-                      Result = result }
+                      Result = result
+                      Enclosing = controlTop }
                 loopCount <- loopCount + 1
             let nested = ResizeArray<Instr>()
+            controlPush stack.Count
             frames.Add { Floor = stack.Count; Result = result; IsIf = isIf; IsLoop = isLoop
                          ParentPolymorphic = polymorphic
                          ParentReachable = parentReachable
@@ -863,12 +924,39 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                             StackShape = (if site.StackShape = 0 then 0 else remap.[site.StackShape])
                             BranchArgs = (if site.BranchArgs = 0 then 0 else remap.[site.BranchArgs]) })
             kept.ToArray(), remapped
+    // Keep only control-spine nodes reachable from a recorded site, then remap
+    // both the parent links and each site's innermost index. Nodes precede
+    // their children, so one ascending pass is enough.
+    let control, sites =
+        if not shapesOn || controlNodes.Count = 0 then Array.empty, sites
+        else
+            let live = Array.zeroCreate<bool> (controlNodes.Count + 1)
+            live.[0] <- true
+            for site in sites do
+                let mutable i = site.Enclosing
+                while i > 0 && not live.[i] do
+                    live.[i] <- true
+                    i <- controlNodes.[i - 1].Parent
+            let remap = Array.zeroCreate<int> (controlNodes.Count + 1)
+            let kept = ResizeArray<ControlFloor>()
+            for old in 1 .. controlNodes.Count do
+                if live.[old] then
+                    let node = controlNodes.[old - 1]
+                    let parent = if node.Parent = 0 then 0 else remap.[node.Parent]
+                    kept.Add { node with Parent = parent }
+                    remap.[old] <- kept.Count
+            let remapped =
+                sites |> Array.map (fun site ->
+                    if site.Enclosing = 0 then site
+                    else { site with Enclosing = remap.[site.Enclosing] })
+            kept.ToArray(), remapped
     let retainedLocals = if mode.Emits then localTypes else Array.empty
     let metadata =
         { Sites = sites
           Shapes = shapes
           Locals = retainedLocals
-          Cells = sites.Length + shapes.Length + retainedLocals.Length }
+          Control = control
+          Cells = sites.Length + shapes.Length + retainedLocals.Length + control.Length }
     let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }
     struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow, metadata)
 
@@ -1063,7 +1151,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     // Pop only concrete operands; many unreachable calls of the same wide
     // type must not repeatedly walk its entire parameter list.
     let popOrder = if code.Length = 0 then [||] else Array.map (fun (t: FuncType) -> List.rev t.Params) types
-    let functionLoops = Array.create functionTypes.Length ({ Sites = Array.empty; Shapes = Array.empty; Locals = Array.empty; Cells = 0 }: FunctionLoops)
+    let functionLoops = Array.create functionTypes.Length ({ Sites = Array.empty; Shapes = Array.empty; Locals = Array.empty; Control = Array.empty; Cells = 0 }: FunctionLoops)
     let bodies = List.init code.Length (fun i ->
         let index = imports.Length + i
         let struct (body, size, charge, grows, loops) =
@@ -1077,6 +1165,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     let loopSitesByFunction = Array.init functionLoops.Length (fun i -> functionLoops.[i].Sites)
     let stackCells = Array.init functionLoops.Length (fun i -> functionLoops.[i].Shapes)
     let functionLocals = Array.init functionLoops.Length (fun i -> functionLoops.[i].Locals)
+    let controlFloors = Array.init functionLoops.Length (fun i -> functionLoops.[i].Control)
     let metadataCells = functionLoops |> Array.sumBy (fun loops -> loops.Cells)
     let ast = { emptyModule with
                     Types = List.ofArray types
@@ -1089,7 +1178,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     Data = segments
                     Exports = List.ofArray exports
                     Code = bodies }
-    ValidatedModule(ast, table, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, metadataCells)
+    ValidatedModule(ast, table, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, controlFloors, metadataCells)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =

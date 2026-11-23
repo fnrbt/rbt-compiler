@@ -2169,6 +2169,560 @@ let private testColdArtifactTiers () =
         IO.File.Delete baselinePath
         IO.File.Delete cpsPath
 
+// ============================================================================
+// Opt-in tier-up: hot-call publication (milestone 4) and live-loop transfer
+// (milestone 5)
+//
+// The flag and trace contract is shared with the browser fixtures
+// (tests/compat/test_wasm_promote.html, test_wasm_osr.html) and the gate
+// (tools/wasm-tier-page-gate.mjs): WASM_HOT_CALL=k / WASM_HOT_BACKEDGE=k are
+// honoured only on the baseline tier, entry k+1 of a function or the k-th taken
+// backedge transfers, and the optimized body is witnessed by its own runtime
+// counter (TierCallEntryCount / TierBackedgeEntryCount), not by publication.
+// ============================================================================
+
+type private TierEvent =
+    { Verb: string; Kind: string; Func: int; Site: int option }
+
+/// Set/clear a fixed set of environment variables for one compilation+run and
+/// restore the previous values afterwards.
+let private withEnvSettings (settings: (string * string option) list) (action: unit -> 'a) =
+    let saved =
+        settings
+        |> List.map (fun (key, _) ->
+            let previous = Environment.GetEnvironmentVariable key
+            key, (if isNull previous then None else Some previous))
+    try
+        for key, value in settings do Environment.SetEnvironmentVariable(key, Option.toObj value)
+        action()
+    finally
+        for key, value in saved do Environment.SetEnvironmentVariable(key, Option.toObj value)
+
+/// Capture the runtime's stderr without changing process-visible behaviour.
+let private captureError (action: unit -> 'a) =
+    let original = Console.Error
+    let writer = new System.IO.StringWriter()
+    Console.SetError writer
+    try
+        let value = action()
+        Console.SetError original
+        value, writer.ToString()
+    finally
+        Console.SetError original
+
+/// Parse `[wasm-tier] promote|enter call|backedge FuncId=<n> [site=<n>]`.
+let private tierEvents (text: string) =
+    text.Split('\n')
+    |> Array.choose (fun raw ->
+        let parts = raw.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        if parts.Length >= 4 && parts.[0] = "[wasm-tier]"
+           && (parts.[1] = "enter" || parts.[1] = "promote")
+           && (parts.[2] = "call" || parts.[2] = "backedge")
+           && parts.[3].StartsWith "FuncId=" then
+            let site =
+                parts
+                |> Array.tryFind (fun part -> part.StartsWith "site=")
+                |> Option.map (fun part -> int (part.Substring 5))
+            Some { Verb = parts.[1]; Kind = parts.[2]
+                   Func = int (parts.[3].Substring 7); Site = site }
+        else None)
+
+let private assertNoTierEvents name text =
+    assertEqual (name + " has no tier-up trace") [] (List.ofArray (tierEvents text))
+
+/// Configure the four tier-up variables for the next compilation. The caller
+/// keeps them set for the run as well (trace emission and any lazily published
+/// body happen after compilation), and the enclosing test restores them.
+let private promotionCompile tier hotCall hotBackedge name bytes =
+    Environment.SetEnvironmentVariable("WASM_TIER", Option.toObj tier)
+    Environment.SetEnvironmentVariable("WASM_HOT_CALL", Option.toObj hotCall)
+    Environment.SetEnvironmentVariable("WASM_HOT_BACKEDGE", Option.toObj hotBackedge)
+    Environment.SetEnvironmentVariable("WASM_TIER_TRACE", "1")
+    new WasmCompile.CompiledModule(validatedOrFail name bytes)
+
+/// The fixture behind every hot-call dispatch route: export, internal direct
+/// call, and call_indirect. `g(x,y) = counter++; 3*x + y`.
+let private hotCallRouteModule (route: string) =
+    let gBody =
+        [ GlobalGet 0; I32Const 1; I32Add; GlobalSet 0
+          LocalGet 0; I32Const 3; I32Mul; LocalGet 1; I32Add ]
+    let types =
+        [ { Params = [ I32; I32 ]; Results = [ I32 ] } // 0: g
+          { Params = [ I32 ]; Results = [ I32 ] }      // 1: f
+          { Params = []; Results = [ I32 ] } ]         // 2: counter
+    let globals = [ { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] } ]
+    let loopCall (invoke: Instr list) =
+        [ I32Const 0; LocalSet 1
+          I32Const 0; LocalSet 2
+          Block(BlockEmpty,
+                [ Loop(BlockEmpty,
+                       [ LocalGet 2; LocalGet 0; I32GeS; BrIf 1
+                         LocalGet 1; LocalGet 2; I32Const 1 ]
+                       @ invoke
+                       @ [ I32Add; LocalSet 1
+                           LocalGet 2; I32Const 1; I32Add; LocalSet 2
+                           Br 0 ]) ])
+          LocalGet 1 ]
+    match route with
+    | "export" ->
+        { emptyModule with
+            Types = types
+            Functions = [ 0; 2 ]
+            Globals = globals
+            Code =
+                [ { TypeIdx = 0; Locals = []; Body = gBody }
+                  { TypeIdx = 2; Locals = []; Body = [ GlobalGet 0 ] } ]
+            Exports = [ { Name = "g"; Desc = ExportFunc 0 }
+                        { Name = "counter"; Desc = ExportFunc 1 } ] }
+        |> WasmEngine.Gen.generate
+    | "direct" ->
+        { emptyModule with
+            Types = types
+            Functions = [ 0; 1; 2 ]
+            Globals = globals
+            Code =
+                [ { TypeIdx = 0; Locals = []; Body = gBody }
+                  { TypeIdx = 1; Locals = [ { Count = 2; Type = I32 } ]
+                    Body = loopCall [ Call 0 ] }
+                  { TypeIdx = 2; Locals = []; Body = [ GlobalGet 0 ] } ]
+            Exports = [ { Name = "f"; Desc = ExportFunc 1 }
+                        { Name = "counter"; Desc = ExportFunc 2 } ] }
+        |> WasmEngine.Gen.generate
+    | "indirect" ->
+        { emptyModule with
+            Types = types
+            Functions = [ 0; 1; 2 ]
+            Tables = [ { ElemType = 0x70uy; Limits = { Min = 1; Max = Some 1 } } ]
+            Elements = [ { TableIdx = 0; Offset = [ I32Const 0 ]; FuncIdxs = [ 0 ] } ]
+            Globals = globals
+            Code =
+                [ { TypeIdx = 0; Locals = []; Body = gBody }
+                  { TypeIdx = 1; Locals = [ { Count = 2; Type = I32 } ]
+                    Body = loopCall [ I32Const 0; CallIndirect(0, 0) ] }
+                  { TypeIdx = 2; Locals = []; Body = [ GlobalGet 0 ] } ]
+            Exports = [ { Name = "f"; Desc = ExportFunc 1 }
+                        { Name = "counter"; Desc = ExportFunc 2 }
+                        { Name = "tbl"; Desc = ExportTable 0 } ] }
+        |> WasmEngine.Gen.generate
+    | other -> failwithf "unknown hot-call route %s" other
+
+/// A live loop with an import before it, an i64 above JS integer precision, a
+/// signed-zero f64, a nested branch around the i64 update, a continue edge and
+/// observable stores. The i64/f64 setup and the final stores live in separate
+/// small functions so the loop body stays inside the validator's per-function
+/// work limit. Matches tests/compat/test_wasm_osr.html.
+let private backedgeModule () =
+    let loopBody =
+        [ LocalGet 1; LocalGet 0; I32GeS; BrIf 1
+          LocalGet 1; I32Const 1; I32And; I32Eqz
+          If(BlockEmpty,
+             [ LocalGet 2; LocalGet 1; I64ExtendI32S; I64Add; LocalSet 2 ],
+             [ LocalGet 2; LocalGet 1; I64ExtendI32S; I64Sub; LocalSet 2 ])
+          LocalGet 1; I32Const 3; I32And; I32Const 2; I32Eq
+          If(BlockEmpty, [ LocalGet 1; I32Const 1; I32Add; LocalSet 1; Br 1 ], [])
+          I32Const 100; I32Const 0xAA; I32Store8 { Align = 0; Offset = 0 }
+          LocalGet 1; I32Const 1; I32Add; LocalSet 1
+          Br 0 ]
+    { emptyModule with
+        Types =
+            [ { Params = [ I32 ]; Results = [ I32 ] }             // f, tick
+              { Params = []; Results = [ I32 ] }                 // entry
+              { Params = []; Results = [ I64 ] }                 // big
+              { Params = []; Results = [ F64 ] }                 // negZero
+              { Params = [ I64; F64; I32 ]; Results = [ I32 ] } ] // finish
+        Imports = [ { Module = "e"; Name = "tick"; Desc = ImportFunc 0 } ]
+        // Module index: tick = 0, f = 1, big = 2, negZero = 3, finish = 4, entry = 5
+        Functions = [ 0; 2; 3; 4; 1 ]
+        Memories = [ { Min = 1; Max = Some 1 } ]
+        Globals = [ { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] } ]
+        Code =
+            [ { TypeIdx = 0
+                Locals = [ { Count = 1; Type = I32 }
+                           { Count = 1; Type = I64 }
+                           { Count = 1; Type = F64 } ]
+                Body =
+                    [ GlobalGet 0; I32Const 1; I32Add; GlobalSet 0
+                      I32Const 0; Call 0; Drop
+                      I32Const 0; LocalSet 1
+                      Call 2; LocalSet 2
+                      Call 3; LocalSet 3
+                      Block(BlockEmpty, [ Loop(BlockEmpty, loopBody) ])
+                      LocalGet 2; LocalGet 3; LocalGet 1; Call 4 ] }
+              { TypeIdx = 2; Locals = []; Body = [ I64Const 9007199254740993L ] }
+              { TypeIdx = 3; Locals = []; Body = [ F64Const -0.0 ] }
+              { TypeIdx = 4; Locals = []
+                Body =
+                    [ I32Const 0; LocalGet 0; I64Store { Align = 3; Offset = 0 }
+                      I32Const 8; LocalGet 1; F64Store { Align = 3; Offset = 0 }
+                      LocalGet 0; I32WrapI64; LocalGet 2; I32Xor ] }
+              { TypeIdx = 1; Locals = []; Body = [ GlobalGet 0 ] } ]
+        Exports =
+            [ { Name = "f"; Desc = ExportFunc 1 }
+              { Name = "entry"; Desc = ExportFunc 5 }
+              { Name = "m"; Desc = ExportMem 0 } ] }
+    |> WasmEngine.Gen.generate
+
+/// Read one modeled JS raw-array byte slot (Smi-encoded byte).
+let private modeledByte (words: nativeint) (address: int) =
+    byte (((Marshal.ReadInt32(words, address * sizeof<int>) >>> 3) &&& 0xff))
+
+let private modeledBytes (words: nativeint) (length: int) =
+    Array.init length (modeledByte words)
+
+let private assertModeledMemory name (expected: byte[]) (words: nativeint) (length: int) =
+    let actual = modeledBytes words length
+    let mutable difference = -1
+    let mutable i = 0
+    while difference < 0 && i < length do
+        if expected.[i] <> actual.[i] then difference <- i
+        i <- i + 1
+    if difference >= 0 then
+        failwithf "%s: first memory difference at byte %d (expected %d, got %d)"
+            name difference expected.[difference] actual.[difference]
+
+/// `f(n)` reference: the alternating i64 sum, the f64 sum and the wrapped
+/// result. Valid where the f64 sum fits an i32 (all fixtures below).
+let private backedgeReference n =
+    let alternating = int64 (List.sum [ for i in 0 .. n - 1 -> (if i % 2 = 0 then i else -i) ])
+    let acc = 9007199254740993L + alternating
+    let low = int (int32 (uint32 (uint64 acc)))
+    let result = int64 (low ^^^ n)
+    let expected = Array.zeroCreate<byte> 65536
+    BitConverter.GetBytes acc |> Array.iteri (fun i b -> expected.[i] <- b)
+    BitConverter.GetBytes -0.0 |> Array.iteri (fun i b -> expected.[8 + i] <- b)
+    // The marker store runs on every iteration that is not `(i & 3) == 2`.
+    expected.[100] <- 0xAAuy
+    result, expected
+
+let private withModeledMemory action =
+    let words = Marshal.AllocHGlobal(65536 * sizeof<int>)
+    NativeMemory.Clear(words.ToPointer(), unativeint (65536 * sizeof<int>))
+    try action words
+    finally Marshal.FreeHGlobal words
+
+/// One borrowed-memory instance per run, so entry state is fresh every time.
+let private runBackedge (module': WasmCompile.CompiledModule) (words: nativeint)
+                        (n: int) (callback: int -> int32[] -> int64) =
+    use instance = module'.Instantiate(words, 65536, callback)
+    // This module imports a JS function, so every borrowed-memory invocation
+    // resolves the current backing through the refreshable overload.
+    let refresh () = ValueSome(struct (words, 65536))
+    let outcome =
+        try Ok(instance.Invoke(1, [| int64 n |], refresh))
+        with WasmCompile.WasmTrap code -> Error code
+    let entry = instance.Invoke(5, [||], refresh)
+    outcome, entry
+
+/// A counted loop that calls one import before every backedge, plus a second
+/// entry that burns fuel without calling the host. The host can spend the
+/// invoked chain's remaining fuel through `drain` (a nested entry on the same
+/// instance) and catch its FuelExhausted trap, so the next taken backedge of an
+/// already published loop is reached with no fuel left for the transfer.
+let private backedgeFuelModule () =
+    let countedLoop (callTick: bool) =
+        let tick = if callTick then [ LocalGet 1; Call 0; Drop ] else []
+        [ I32Const 0; LocalSet 1
+          Block(BlockEmpty,
+                [ Loop(BlockEmpty,
+                       [ LocalGet 1; LocalGet 0; I32GeS; BrIf 1 ]
+                       @ tick
+                       @ [ LocalGet 1; I32Const 1; I32Add; LocalSet 1
+                           Br 0 ]) ])
+          LocalGet 1 ]
+    { emptyModule with
+        Types = [ { Params = [ I32 ]; Results = [ I32 ] } ]
+        // Module index: tick = 0 (import), f = 1, drain = 2.
+        Imports = [ { Module = "e"; Name = "tick"; Desc = ImportFunc 0 } ]
+        Functions = [ 0; 0 ]
+        Code =
+            [ { TypeIdx = 0; Locals = [ { Count = 1; Type = I32 } ]
+                Body = countedLoop true }
+              { TypeIdx = 0; Locals = [ { Count = 1; Type = I32 } ]
+                Body = countedLoop false } ]
+        Exports = [ { Name = "f"; Desc = ExportFunc 1 }
+                    { Name = "drain"; Desc = ExportFunc 2 } ] }
+    |> WasmEngine.Gen.generate
+
+/// Milestone 4: with only hot-call enabled, the baseline call happens first and
+/// a later call executes inside the published optimized body, through every
+/// dispatch route, with wrapper/state identity preserved.
+let private hotCallPromotionBody () =
+    let plainBytes = hotCallRouteModule "export"
+    use plainModule = promotionCompile (Some "baseline") None None "plain export" plainBytes
+    assertEqual "plain compilation tier-up mode" "off" plainModule.TierUpMode
+    assertEqual "plain compilation publishes nothing" 0 plainModule.TierPublicationCount
+    use plainInstance = plainModule.Instantiate()
+    let plainResult, plainTrace =
+        captureError (fun () -> plainInstance.Invoke(0, [| 19L; 7L |]))
+    assertEqual "plain export result" 64L plainResult
+    assertNoTierEvents "plain export" plainTrace
+    assertEqual "plain export attempt" false (plainModule.TierCallAttempted 0)
+    assertEqual "plain export publication" false (plainModule.TierCallPublished 0)
+    assertEqual "plain export optimized entries" 0L (plainModule.TierCallEntryCount 0)
+
+    // Export route: threshold 3, first three calls baseline, fourth optimized.
+    use exportModule = promotionCompile (Some "baseline") (Some "3") None "hot export" plainBytes
+    assertEqual "hot-call mode" "call" exportModule.TierUpMode
+    use exportInstance = exportModule.Instantiate()
+    let results = ResizeArray<int64>()
+    // Calls 1..k are pure baseline: no counter hook fires and nothing is
+    // published. The observed threshold semantics are "first k entries
+    // baseline, entry k+1 publishes and executes optimized".
+    let (), traceBefore = captureError (fun () ->
+        for x in 0L .. 2L do results.Add(exportInstance.Invoke(0, [| x; 7L |])))
+    assertEqual "first k calls stay baseline" [ 7L; 10L; 13L ] (List.ofSeq results)
+    assertEqual "no optimized entry before the threshold" 0L (exportModule.TierCallEntryCount 0)
+    assertEqual "not published before the threshold" false (exportModule.TierCallPublished 0)
+    assertNoTierEvents "pre-threshold export" traceBefore
+    // Entry k+1 publishes and transfers through the published body.
+    let fourth, traceAfter = captureError (fun () -> exportInstance.Invoke(0, [| 3L; 7L |]))
+    assertEqual "fourth call result" 16L fourth
+    assertEqual "fourth call entered optimized code" true (exportModule.TierCallEntryCount 0 >= 1L)
+    assertEqual "fourth call published" true (exportModule.TierCallPublished 0)
+    assertEqual "fourth call attempted" true (exportModule.TierCallAttempted 0)
+    let enters = tierEvents traceAfter |> Array.filter (fun event -> event.Verb = "enter")
+    assertEqual "exactly one execution witness" 1 enters.Length
+    assertEqual "execution witness kind" ("call", 0) (enters.[0].Kind, enters.[0].Func)
+    assertEqual "a retained call still resolves" 28L (exportInstance.Invoke(0, [| 7L; 7L |]))
+    assertEqual "counter shared by hot and baseline calls" 5L (exportInstance.Invoke(1, [||]))
+
+    // Internal defined direct call route: one root call enters g four times.
+    use directModule = promotionCompile (Some "baseline") (Some "3") None "hot direct" (hotCallRouteModule "direct")
+    use directInstance = directModule.Instantiate()
+    let beforeDirect, directTrace0 = captureError (fun () -> directInstance.Invoke(1, [| 3L |]))
+    assertEqual "three internal entries stay baseline" 12L beforeDirect
+    assertEqual "no optimized internal entry yet" 0L (directModule.TierCallEntryCount 0)
+    assertNoTierEvents "pre-threshold internal" directTrace0
+    let afterDirect, directTrace = captureError (fun () -> directInstance.Invoke(1, [| 1L |]))
+    assertEqual "internal call reaches the published body" 1L afterDirect
+    assertEqual "internal route entered optimized code" true (directModule.TierCallEntryCount 0 >= 1L)
+    assertEqual "internal route published" true (directModule.TierCallPublished 0)
+    let directEnters = tierEvents directTrace |> Array.filter (fun event -> event.Verb = "enter")
+    assertEqual "internal execution witness" ("call", 0) (directEnters.[0].Kind, directEnters.[0].Func)
+
+    // Indirect route through the fixed table.
+    use indirectModule = promotionCompile (Some "baseline") (Some "3") None "hot indirect" (hotCallRouteModule "indirect")
+    use indirectInstance = indirectModule.Instantiate()
+    let beforeIndirect, indirectTrace0 = captureError (fun () -> indirectInstance.Invoke(1, [| 3L |]))
+    assertEqual "three indirect entries stay baseline" 12L beforeIndirect
+    assertNoTierEvents "pre-threshold indirect" indirectTrace0
+    let afterIndirect, indirectTrace = captureError (fun () -> indirectInstance.Invoke(1, [| 1L |]))
+    assertEqual "indirect call reaches the published body" 1L afterIndirect
+    assertEqual "indirect route entered optimized code" true (indirectModule.TierCallEntryCount 0 >= 1L)
+    assertEqual "table still resolves the same function" 0 (indirectInstance.TableFunction 0)
+    let indirectEnters = tierEvents indirectTrace |> Array.filter (fun event -> event.Verb = "enter")
+    assertEqual "indirect execution witness" ("call", 0) (indirectEnters.[0].Kind, indirectEnters.[0].Func)
+
+    // Two instances share published code but not globals/memory.
+    use siblingA = exportModule.Instantiate()
+    use siblingB = exportModule.Instantiate()
+    assertEqual "sibling B starts with its own counter" 0L (siblingB.Invoke(1, [||]))
+    for i in 0L .. 3L do siblingA.Invoke(0, [| i; 1L |]) |> ignore
+    assertEqual "sibling A promoted" true (exportModule.TierCallPublished 0)
+    assertEqual "sibling A counter" 4L (siblingA.Invoke(1, [||]))
+    assertEqual "sibling B state independent" 0L (siblingB.Invoke(1, [||]))
+    assertEqual "sibling B executes correctly" 61L (siblingB.Invoke(0, [| 20L; 1L |]))
+    assertEqual "sibling B counter after its call" 1L (siblingB.Invoke(1, [||]))
+    assertEqual "sibling A counter unaffected" 4L (siblingA.Invoke(1, [||]))
+
+    // A re-exported import has no defined body: no attempt, no publication, and
+    // the baseline entry keeps answering.
+    let imported =
+        { emptyModule with
+            Types = [ { Params = [ I32 ]; Results = [ I32 ] } ]
+            Imports = [ { Module = "e"; Name = "h"; Desc = ImportFunc 0 } ]
+            Functions = []
+            Exports = [ { Name = "h"; Desc = ExportFunc 0 } ] }
+        |> WasmEngine.Gen.generate
+    use importModule = promotionCompile (Some "baseline") (Some "2") None "hot import" imported
+    let mutable importedCalls = 0
+    use importInstance = importModule.Instantiate(fun _ args ->
+        importedCalls <- importedCalls + 1
+        int64 (int args.[0] * 10))
+    let (), importTrace = captureError (fun () ->
+        for i in 1L .. 10L do
+            assertEqual "re-exported import result" (i * 10L) (importInstance.Invoke(0, [| i |])))
+    assertEqual "import called every time" 10 importedCalls
+    assertNoTierEvents "re-exported import" importTrace
+    assertEqual "import has no attempted body" false (importModule.TierCallAttempted 0)
+    assertEqual "import publishes nothing" 0 importModule.TierPublicationCount
+
+    // The flag is a baseline-tier option. On any other effective tier (or with
+    // no tier at all) it is a configuration error, not a silent fallback.
+    for tier in [ Some "cps"; None ] do
+        let rejected =
+            try
+                promotionCompile tier (Some "3") None "hot on non-baseline" plainBytes |> ignore
+                false
+            with :? InvalidOperationException -> true
+        assertEqual (sprintf "hot call with tier %A is rejected" tier) true rejected
+    // Explicitly disabled values are off and need no tier.
+    use disabled = promotionCompile None (Some "0") (Some "") "disabled" plainBytes
+    assertEqual "zero threshold disables" "off" disabled.TierUpMode
+    printfn "PASS hot-call promotion (export|direct|indirect|wrapper|siblings|decline|config)"
+
+let testHotCallPromotion () =
+    withEnvSettings
+        [ "WASM_TIER", None; "WASM_HOT_CALL", None
+          "WASM_HOT_BACKEDGE", None; "WASM_TIER_TRACE", None ]
+        hotCallPromotionBody
+
+/// Milestone 5: with only backedge transfer enabled, one call enters the loop
+/// on the baseline body, the k-th taken edge transfers, and the optimized body
+/// finishes with the same result, state and budget as baseline; nothing replays
+/// from function entry.
+let private backedgeTransferBody () =
+    let bytes = backedgeModule ()
+    let tickCalls = ref 0
+    let host _ (args: int32[]) : int64 =
+        tickCalls.Value <- tickCalls.Value + 1
+        int64 args.[0] + 1L
+    let n = 64
+    let expectedResult, expectedBytes = backedgeReference n
+
+    use baselineModule = promotionCompile (Some "baseline") None (Some "0") "pure backedge" bytes
+    assertEqual "pure backedge mode" "off" baselineModule.TierUpMode
+    use hotModule = promotionCompile (Some "baseline") (Some "0") (Some "8") "hot backedge" bytes
+    assertEqual "hot backedge mode" "backedge" hotModule.TierUpMode
+    let mutable baselineSnapshot = [||]
+
+    withModeledMemory (fun words ->
+        tickCalls.Value <- 0
+        let outcome, entry = runBackedge baselineModule words n host
+        assertEqual "baseline fixture returns" (Ok expectedResult) outcome
+        assertEqual "baseline single entry" 1L entry
+        assertEqual "baseline single import call" 1 tickCalls.Value
+        assertModeledMemory "baseline typed state" expectedBytes words 65536
+        baselineSnapshot <- modeledBytes words 65536)
+    assertEqual "baseline did not attempt promotion" false (baselineModule.TierBackedgeAttempted 0)
+
+    let hotTrace =
+        withModeledMemory (fun words ->
+            tickCalls.Value <- 0
+            let (outcome, entry), trace =
+                captureError (fun () -> runBackedge hotModule words n host)
+            assertEqual "hot fixture returns" (Ok expectedResult) outcome
+            assertEqual "hot execution equals baseline"
+                (List.ofArray baselineSnapshot) (List.ofArray (modeledBytes words 65536))
+            assertEqual "hot single entry (no replay)" 1L entry
+            assertEqual "hot single import call (no replay)" 1 tickCalls.Value
+            assertModeledMemory "hot typed state" expectedBytes words 65536
+            assertEqual "backedge published" true (hotModule.TierBackedgePublished 0)
+            assertEqual "backedge attempted" true (hotModule.TierBackedgeAttempted 0)
+            assertEqual "backedge transferred" true (hotModule.TierBackedgeEntryCount 0 >= 1L)
+            trace)
+    let enters = tierEvents hotTrace |> Array.filter (fun event -> event.Verb = "enter")
+    assertEqual "one backedge execution witness" 1 enters.Length
+    assertEqual "witness kind, function and site"
+        ("backedge", 1, Some 0) (enters.[0].Kind, enters.[0].Func, enters.[0].Site)
+
+    // A threshold the loop never reaches leaves the baseline entry untouched.
+    use belowModule = promotionCompile (Some "baseline") (Some "0") (Some "1000") "below backedge" bytes
+    withModeledMemory (fun words ->
+        let (outcome, entry), trace = captureError (fun () -> runBackedge belowModule words n host)
+        assertEqual "below-threshold result" (Ok expectedResult) outcome
+        assertEqual "below-threshold entry" 1L entry
+        assertNoTierEvents "below-threshold backedge" trace
+        assertEqual "below-threshold not published" false (belowModule.TierBackedgePublished 0)
+        assertEqual "below-threshold not entered" 0L (belowModule.TierBackedgeEntryCount 0))
+
+    // Budget: the transfer consumes the target iteration's normal charge and
+    // adds nothing, so a loop that exhausts fuel does so identically on either
+    // side of the transfer and traps the same way.
+    let trapOutcome (module': WasmCompile.CompiledModule) (iterations: int) =
+        withModeledMemory (fun words ->
+            tickCalls.Value <- 0
+            let outcome, entry = runBackedge module' words iterations host
+            outcome, entry, tickCalls.Value, modeledBytes words 65536)
+    let baselineOutcome, baselineEntry, baselineCalls, baselineTrapBytes = trapOutcome baselineModule 200000
+    let hotOutcome, hotEntry, hotCalls, hotTrapBytes = trapOutcome hotModule 200000
+    assertEqual "fuel trap kind agrees" baselineOutcome hotOutcome
+    assertEqual "fuel exhaustion is the shared trap" (Error WasmCompile.Trap.FuelExhausted) hotOutcome
+    assertEqual "fuel trap entry agrees" baselineEntry hotEntry
+    assertEqual "fuel trap does not replay entry" 1L hotEntry
+    assertEqual "fuel trap import count agrees" baselineCalls hotCalls
+    assertEqual "fuel trap state agrees"
+        (List.ofArray baselineTrapBytes) (List.ofArray hotTrapBytes)
+    // Transfer on the first taken edge and never: if the transfer added fuel
+    // or replayed the body, the trap iteration or the bytes would differ.
+    for threshold in [ "1"; "1000000" ] do
+        use boundaryModule = promotionCompile (Some "baseline") (Some "0") (Some threshold) "boundary backedge" bytes
+        let outcome, entry, calls, snapshot = trapOutcome boundaryModule 200000
+        assertEqual (threshold + " boundary trap kind") (Error WasmCompile.Trap.FuelExhausted) outcome
+        assertEqual (threshold + " boundary entry") 1L entry
+        assertEqual (threshold + " boundary import calls") 1 calls
+        assertEqual (threshold + " boundary bytes")
+            (List.ofArray baselineTrapBytes) (List.ofArray snapshot)
+
+    // Recovery on both modules after the trap, with the same result.
+    let recoveryResult, _ = backedgeReference 4
+    withModeledMemory (fun words ->
+        let (outcome, _) = runBackedge hotModule words 4 host
+        assertEqual "hot module recovers after fuel trap" (Ok recoveryResult) outcome)
+    withModeledMemory (fun words ->
+        let (outcome, _) = runBackedge baselineModule words 4 host
+        assertEqual "baseline module recovers after fuel trap" (Ok recoveryResult) outcome)
+    printfn "PASS live-loop transfer (single call|typed state|no replay|fuel boundary|recovery)"
+
+let testBackedgeTransfer () =
+    withEnvSettings
+        [ "WASM_TIER", None; "WASM_HOT_CALL", None
+          "WASM_HOT_BACKEDGE", None; "WASM_TIER_TRACE", None ]
+        backedgeTransferBody
+
+/// Regression: a published OSR backedge whose incoming fuel is spent before the
+/// next transfer point must not report a target entry. The loop body's import
+/// drains the shared budget through a nested entry (catching its trap), so the
+/// taken backedge reaches the transfer trampoline with fuel 0. The transfer
+/// cannot happen, and the optimized-entry counter must not move: an entry that
+/// was never executed is not an optimized run.
+let private backedgeFuelExhaustionBody () =
+    let bytes = backedgeFuelModule ()
+    use hotModule = promotionCompile (Some "baseline") (Some "0") (Some "8") "fuel backedge" bytes
+    assertEqual "fuel backedge mode" "backedge" hotModule.TierUpMode
+    let mutable drain = false
+    let mutable drainTraps = 0
+    let mutable tickCalls = 0
+    let mutable instance = Unchecked.defaultof<WasmCompile.ValidatedInstance>
+    let host _ (args: int32[]) : int64 =
+        tickCalls <- tickCalls + 1
+        if drain then
+            // Nested entry on the same instance: it spends the interrupted
+            // chain's remaining units and traps when they run out. Catching
+            // here leaves the outer body running with fuel 0.
+            try instance.Invoke(2, [| 1_000_000_000L |]) |> ignore
+            with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> drainTraps <- drainTraps + 1
+        int64 args.[0]
+    use inst = hotModule.Instantiate(host)
+    instance <- inst
+    // Publish on the 8th taken edge and transfer; one optimized entry.
+    assertEqual "fuel fixture result" 16L (inst.Invoke(1, [| 16L |]))
+    assertEqual "fuel fixture published" true (hotModule.TierBackedgePublished 0)
+    let entered = hotModule.TierBackedgeEntryCount 0
+    assertEqual "published entry witnessed" true (entered >= 1L)
+    let callsBefore = tickCalls
+    // Same instance, already published: the first iteration's import drains the
+    // whole remaining budget, so the first taken backedge finds no fuel.
+    drain <- true
+    let trap =
+        try inst.Invoke(1, [| 16L |]) |> ignore; None
+        with WasmCompile.WasmTrap code -> Some code
+    assertEqual "fuel exhausted before the transfer" (Some WasmCompile.Trap.FuelExhausted) trap
+    assertEqual "nested drain spent the budget once" 1 drainTraps
+    assertEqual "starved invocation ran the loop body" (callsBefore + 1) tickCalls
+    assertEqual "no target entry without fuel" entered (hotModule.TierBackedgeEntryCount 0)
+    // The published body and its budget are intact for the next invocation.
+    drain <- false
+    assertEqual "published fuel fixture recovers" 16L (inst.Invoke(1, [| 16L |]))
+    assertEqual "recovery transfers exactly once" (entered + 1L) (hotModule.TierBackedgeEntryCount 0)
+    printfn "PASS published-loop fuel exhaustion (no target entry before transfer)"
+
+let testBackedgeFuelExhaustion () =
+    withEnvSettings
+        [ "WASM_TIER", None; "WASM_HOT_CALL", None
+          "WASM_HOT_BACKEDGE", None; "WASM_TIER_TRACE", None ]
+        backedgeFuelExhaustionBody
+
 let testTierContract () =
     // Validation and tier contract are both narrowed behind --tier-test; the
     // default suite reaches them once through testExecution's final call.
@@ -2280,6 +2834,9 @@ let testTierContract () =
     testCallDifferential()
     testTableDifferential()
     testStateDifferential()
+    testHotCallPromotion()
+    testBackedgeTransfer()
+    testBackedgeFuelExhaustion()
     testImportDifferential()
     testColdArtifactTiers()
     printfn "PASS compiler tier contract (baseline|cps)"
