@@ -371,6 +371,23 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         | true, name :: _ -> name
         | _ -> v  // If not renamed, use original (may be external/parameter)
 
+    // A copy must capture the version visible at the copy instruction, not
+    // follow the source variable through a later write. Only names already
+    // bound in this dominator scope are eligible: an unresolved/external name
+    // must retain its explicit binding and its ordinary lookup behavior.
+    let tryForwardCopy (target: Var) (source: Var) =
+        match stacks.TryGetValue source with
+        | true, canonical :: _ ->
+            // A stated binder kind must not be lost by redirecting its uses
+            // to an SSA name of another (or unstated) kind. An unstated binder
+            // takes its source's kind, just as an ordinary CPS alias does.
+            match Ident.kind target with
+            | ValueSome kind when Ident.kind canonical <> ValueSome kind -> false
+            | _ ->
+                pushVar target canonical
+                true
+        | _ -> false
+
     // Initialize parameter names
     for p in cfg.Params do
         pushVar p p  // params keep their original name
@@ -497,10 +514,18 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
                 pushVar phi.Var phi.Result
                 pushed.Add phi.Var
 
-            let stmts' = block.Stmts |> List.map (fun s ->
-                let s', defs = renameStmt s
-                for v in defs do pushed.Add v
-                s')
+            // Forwarded copies capture the version visible here and need no
+            // emitted binder, but must still be popped on dominator exit.
+            let stmts' =
+                [ for s in block.Stmts do
+                    match s with
+                    | SLet([v], EAtom(AVar source))
+                    | SSet(v, AVar source) when tryForwardCopy v source ->
+                        pushed.Add v
+                    | _ ->
+                        let s', defs = renameStmt s
+                        for v in defs do pushed.Add v
+                        yield s' ]
 
             let term' = renameTerm block.Term
 
