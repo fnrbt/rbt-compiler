@@ -15,14 +15,68 @@ type CallableSignature =
       Result: ValType voption }
     member s.ReturnsI32 = s.Result = ValueSome I32
 
+/// One shared operand-stack cell. Cell indices are 1-based; 0 is the empty
+/// stack. A cell's Parent is always a smaller index, so a stack is a shared
+/// prefix, never a per-instruction copy.
+[<Struct>]
+type internal StackCell =
+    { Type: ValType voption
+      Parent: int }
+
+/// A validated loop header. Identity is stable for a given module body:
+/// FunctionIndex is the module function index (imports first) and SiteId is
+/// the per-function pre-order ordinal among Loop nodes. InstructionId is the
+/// pre-order ordinal among all instruction nodes in the same function.
+/// Header state is the operand stack at the loop opcode; the normal loop fuel
+/// charge happens at the header and changes only the counter, so a transfer
+/// keyed by this site must not charge fuel or call depth again.
+[<Struct>]
+type LoopSite =
+    { FunctionIndex: int
+      /// Ordinal among Loop nodes of this function, 0-based, pre-order.
+      SiteId: int
+      /// Pre-order ordinal among all instruction nodes of this function.
+      InstructionId: int
+      /// Number of enclosing block/loop/if frames at the loop opcode.
+      ControlDepth: int
+      /// Absolute byte offset of the loop opcode in the original input.
+      OpcodeOffset: int
+      /// Exact control-flow reachability of the header, not Wasm validator
+      /// stack-polymorphism: false when no path reaches the loop, including
+      /// code after a block/loop/if that cannot fall through and has no
+      /// reachable branch to its end.
+      Reachable: bool
+      /// Operand-stack height at the loop opcode; -1 when not reachable.
+      StackHeight: int
+      /// Shared prefix shape (index into the function's stack cells); -1 when
+      /// not reachable. Resolve with loopStackTypes.
+      StackShape: int
+      /// Loop label parameter count (0 for this Wasm subset).
+      BranchArgCount: int
+      /// Shared shape of the branch-argument types; -1 when not reachable.
+      BranchArgs: int
+      /// Declared fallthrough result, independent of reachability.
+      Result: ValType voption }
+
+type private FunctionLoops =
+    { Sites: LoopSite[]
+      Shapes: StackCell[]
+      Locals: ValType[]
+      Cells: int }
+
 [<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int) =
+type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int, loopSitesByFunction: LoopSite[][], stackCells: StackCell[][], localTypes: ValType[][], loopMetadataCells: int) =
     member internal _.Ast = ast
     member internal _.InitialTable = table
     // Indexed by function; arity -1 means this function has no host entry.
     member internal _.CallableSignatures = callableSignatures
     member internal _.FunctionCharges = charges
     member internal _.UsesMemoryGrow = usesMemoryGrow
+    /// Authoritative per-function site arrays; consumers must not mutate them.
+    member internal _.LoopSitesByFunction = loopSitesByFunction
+    member internal _.StackCells = stackCells
+    member internal _.LocalTypes = localTypes
+    member internal _.LoopMetadataCells = loopMetadataCells
     /// Bytes other than active data payloads. Initializer expressions and
     /// segment headers still count against the compiler input budget.
     member _.CompilationInputBytes = compilationInputBytes
@@ -33,6 +87,111 @@ let internal moduleAst (m: ValidatedModule) = m.Ast
 let internal initialTable (m: ValidatedModule) : int[] option = m.InitialTable
 /// Fixed work charged on each checked function entry, indexed by module function index.
 let internal functionCharges (m: ValidatedModule) : int[] = m.FunctionCharges
+
+/// All validated loop sites, ordered by function index and then pre-order.
+/// Includes control-unreachable loops with Reachable = false.
+/// Allocates the concatenation; the compiler path should use
+/// functionLoopSites or the internal per-function arrays.
+let loopSites (m: ValidatedModule) : LoopSite[] =
+    let sitesByFunction = m.LoopSitesByFunction
+    let total = Array.sumBy (fun (sites: LoopSite[]) -> sites.Length) sitesByFunction
+    let result = Array.create total Unchecked.defaultof<LoopSite>
+    let mutable position = 0
+    for sites in sitesByFunction do
+        Array.blit sites 0 result position sites.Length
+        position <- position + sites.Length
+    result
+
+/// Loop sites of one module function, the shared validated array (do not
+/// mutate); empty for imports or an unknown index. No copy.
+let functionLoopSites (m: ValidatedModule) (functionIndex: int) : LoopSite[] =
+    if functionIndex < 0 || functionIndex >= m.LoopSitesByFunction.Length then Array.empty
+    else m.LoopSitesByFunction.[functionIndex]
+
+/// Assembly-local read of one shared stack cell. A consumer copies a header
+/// prefix by walking Parent exactly StackHeight (or BranchArgCount) times and
+/// writing at height-1-slot, with no allocation and no reverse pass.
+let internal tryStackCell (m: ValidatedModule) (functionIndex: int) (index: int) : StackCell voption =
+    if functionIndex < 0 || functionIndex >= m.StackCells.Length then ValueNone
+    else
+        let cells = m.StackCells.[functionIndex]
+        if index <= 0 || index > cells.Length then ValueNone else ValueSome cells.[index - 1]
+
+/// Fill bottom-to-top from a shared shape chain, allocating exactly `height`
+/// entries. The shape index is an arena ordinal, unrelated to stack height.
+let private shapeTypes (cells: StackCell[]) (top: int) (height: int) : ValType[] =
+    if height <= 0 || top <= 0 || top > cells.Length then Array.empty
+    else
+        let types = Array.zeroCreate<ValType> height
+        let mutable index = top
+        let mutable slot = height - 1
+        let mutable ok = true
+        while ok && slot >= 0 do
+            if index <= 0 || index > cells.Length then ok <- false
+            else
+                let cell = cells.[index - 1]
+                match cell.Type with
+                | ValueSome t ->
+                    types.[slot] <- t
+                    slot <- slot - 1
+                    index <- cell.Parent
+                | ValueNone -> ok <- false
+        if not ok || index <> 0 then Array.empty else types
+
+/// Operand-stack types at the loop header, bottom to top. These are the
+/// operands already present when the loop opcode is reached (the implicit
+/// prefix the body must not disturb); empty for an unreachable loop.
+/// Allocates exactly StackHeight entries; the compiler path may instead walk
+/// the internal shared cells.
+let loopStackTypes (m: ValidatedModule) (site: LoopSite) : ValType[] =
+    if not site.Reachable || site.FunctionIndex < 0 || site.FunctionIndex >= m.StackCells.Length then Array.empty
+    else shapeTypes m.StackCells.[site.FunctionIndex] site.StackShape site.StackHeight
+
+/// Types a branch to this loop label must carry, bottom to top. This Wasm
+/// subset has no loop parameters, so the result is empty; unreachable loops
+/// also report empty.
+let loopBranchArgTypes (m: ValidatedModule) (site: LoopSite) : ValType[] =
+    if not site.Reachable || site.FunctionIndex < 0 || site.FunctionIndex >= m.StackCells.Length then Array.empty
+    else shapeTypes m.StackCells.[site.FunctionIndex] site.BranchArgs site.BranchArgCount
+
+/// Local types (parameters first, then declared locals) of the function that
+/// defines the loop. The array is shared by every loop in that function.
+let loopLocalTypes (m: ValidatedModule) (site: LoopSite) : ValType[] =
+    if site.FunctionIndex < 0 || site.FunctionIndex >= m.LocalTypes.Length then Array.empty
+    else m.LocalTypes.[site.FunctionIndex]
+
+/// Local types of one module function; empty for imports or an unknown index.
+let functionLocalTypes (m: ValidatedModule) (functionIndex: int) : ValType[] =
+    if functionIndex < 0 || functionIndex >= m.LocalTypes.Length then Array.empty
+    else m.LocalTypes.[functionIndex]
+
+/// Retained loop-metadata cells (site records, shared stack cells and local
+/// type entries). Grows linearly with validated body size, not per instruction
+/// copies of the operand stack.
+let loopMetadataCells (m: ValidatedModule) : int = m.LoopMetadataCells
+
+/// Pre-order identities of every Loop node in one function body, in the same
+/// convention the validator records: (InstructionId, SiteId). It lets a
+/// consumer match a source `Loop` node to a validated site without changing
+/// lowering or runtime semantics.
+let loopSiteIds (body: Instr list) : (int * int)[] =
+    let result = ResizeArray<int * int>()
+    let mutable nodeId = 0
+    let mutable siteId = 0
+    let rec walk instrs =
+        for instr in instrs do
+            let id = nodeId
+            nodeId <- nodeId + 1
+            match instr with
+            | Loop(_, nested) ->
+                result.Add((id, siteId))
+                siteId <- siteId + 1
+                walk nested
+            | Block(_, nested) -> walk nested
+            | If(_, thenBody, elseBody) -> walk thenBody; walk elseBody
+            | _ -> ()
+    walk body
+    result.ToArray()
 
 /// In export-section order; several names may refer to the same export target.
 [<RequireQualifiedAccess>]
@@ -231,6 +390,15 @@ type private ControlFrame = {
     IsIf: bool
     IsLoop: bool
     ParentPolymorphic: bool
+    /// Reachability of the enclosing sequence at this frame's opening opcode.
+    /// Unlike Polymorphic, it survives entry into nested blocks so a loop in
+    /// dead code stays marked unreachable at any depth.
+    ParentReachable: bool
+    /// A reachable branch targets this frame's end label (never a loop, whose
+    /// label is a continue).
+    mutable Exited: bool
+    /// Fallthrough of the then arm, captured at `else`, for if exits.
+    mutable ThenFallthrough: bool
     Parent: ResizeArray<Instr>
     ThenBody: ResizeArray<Instr>
     mutable ElseSeen: bool
@@ -261,6 +429,30 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
     let mutable body = ResizeArray<Instr>()
     let mutable ended = false
     let mutable usesMemoryGrow = false
+    let mutable reachable = true
+    let mutable instructionId = 0
+    let mutable loopCount = 0
+    let loopSites = ResizeArray<LoopSite>()
+    // Shared operand-stack spine. A push appends one cell whose Parent is the
+    // previous shape, so every recorded header stack is O(1) and shared.
+    let shapesOn = mode.Emits
+    let shapeNodes = ResizeArray<StackCell>()
+    let shapeStack = ResizeArray<int>()
+    let mutable shape = 0
+    let shapePush (t: ValType voption) =
+        if shapesOn then
+            shapeNodes.Add { Type = t; Parent = shape }
+            shape <- shapeNodes.Count
+            shapeStack.Add shape
+    let shapePop () =
+        if shapesOn then
+            shapeStack.RemoveAt(shapeStack.Count - 1)
+            shape <- if shapeStack.Count = 0 then 0 else shapeStack.[shapeStack.Count - 1]
+    let shapeTruncate (n: int) =
+        if shapesOn then
+            let removed = shapeStack.Count - n
+            if removed > 0 then shapeStack.RemoveRange(n, removed)
+            shape <- if n = 0 then 0 else shapeStack.[n - 1]
     // One per AST instruction, including each completed block/loop/if but not
     // its delimiters or immediate bytes. The separate decoder limits count those.
     let emit instr =
@@ -277,6 +469,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             let top = stack.Count - 1
             let t = stack.[top]
             stack.RemoveAt(top)
+            shapePop ()
             t
     let pop expected =
         match popAny () with
@@ -285,13 +478,24 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
     let pushOperand t =
         if stack.Count >= mode.OperandSlots then reject "Wasm operand stack exceeds limit"
         stack.Add t
+        shapePush t
     let push t = pushOperand (ValueSome t)
     let popResult = function ValueSome t -> pop t | ValueNone -> ()
     let pushResult = function ValueSome t -> push t | ValueNone -> ()
     let terminate () =
         let n = floor ()
         stack.RemoveRange(n, stack.Count - n)
+        shapeTruncate n
         polymorphic <- true
+        reachable <- false
+    // Exact control-graph reachability, separate from Wasm stack-polymorphism:
+    // only a reachable branch to a non-loop label makes that frame's end
+    // reachable. A branch to a loop label is a continue, and branches in dead
+    // code are not executed, so neither contributes an exit.
+    let noteBranch (depth: uint32) =
+        if reachable && depth < uint32 frames.Count then
+            let frame = frames.[frames.Count - 1 - int depth]
+            if not frame.IsLoop then frame.Exited <- true
     let checkEnd result =
         popResult result
         if stack.Count <> floor () then reject "Wrong Wasm block result stack"
@@ -339,6 +543,12 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         if instructions > mode.BodyWork then reject "Too many Wasm instructions in one function"
         let op = r.Byte()
         let immediateStart = r.Position
+        let opOffset = immediateStart - 1
+        // Containers occupy their opening position in pre-order; else/end are
+        // delimiters, not AST nodes.
+        let isNode = op <> 0x0buy && op <> 0x05uy
+        let thisInstructionId = instructionId
+        if isNode then instructionId <- instructionId + 1
         match op with
         | 0x0buy ->
             if frames.Count = 0 then
@@ -349,6 +559,18 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                 checkEnd frame.Result
                 if frame.IsIf && frame.Result.IsSome && not frame.ElseSeen then
                     reject "Value-producing Wasm if requires else"
+                // Exact exit reachability: fallthrough out of the body, or a
+                // reachable branch to this (non-loop) label. An if without an
+                // explicit else also falls through on the implicit empty arm.
+                let bodyFallthrough = reachable
+                let exitReachable =
+                    if frame.IsLoop then bodyFallthrough
+                    elif frame.IsIf && not frame.ElseSeen then
+                        bodyFallthrough || frame.Exited || frame.ParentReachable
+                    elif frame.IsIf then
+                        bodyFallthrough || frame.Exited || frame.ThenFallthrough
+                    else
+                        bodyFallthrough || frame.Exited
                 frames.RemoveAt(frames.Count - 1)
                 let blockType = match frame.Result with ValueNone -> BlockEmpty | ValueSome t -> BlockVal t
                 let nested =
@@ -361,13 +583,16 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                 emit nested
                 pushResult frame.Result
                 polymorphic <- frame.ParentPolymorphic
+                reachable <- exitReachable
         | 0x05uy ->
             if frames.Count = 0 then reject "Unexpected Wasm else"
             let frame = frames.[frames.Count - 1]
             if not frame.IsIf || frame.ElseSeen then reject "Unexpected Wasm else"
             checkEnd frame.Result
             frame.ElseSeen <- true
+            frame.ThenFallthrough <- reachable
             polymorphic <- false
+            reachable <- frame.ParentReachable
             body <- ResizeArray<Instr>()
         | 0x02uy | 0x03uy | 0x04uy ->
             if frames.Count >= 256 then reject "Wasm control nesting exceeds limit"
@@ -378,16 +603,36 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                 | b -> ValueSome (valueType b)
             let isIf = op = 0x04uy
             if isIf then pop I32
+            let parentReachable = reachable
+            let isLoop = op = 0x03uy
+            if isLoop && mode.Emits then
+                loopSites.Add
+                    { FunctionIndex = index
+                      SiteId = loopCount
+                      InstructionId = thisInstructionId
+                      ControlDepth = frames.Count
+                      OpcodeOffset = opOffset
+                      Reachable = parentReachable
+                      StackHeight = (if parentReachable then stack.Count else -1)
+                      StackShape = (if parentReachable then shape else -1)
+                      BranchArgCount = 0
+                      BranchArgs = (if parentReachable then 0 else -1)
+                      Result = result }
+                loopCount <- loopCount + 1
             let nested = ResizeArray<Instr>()
-            frames.Add { Floor = stack.Count; Result = result; IsIf = isIf; IsLoop = op = 0x03uy
+            frames.Add { Floor = stack.Count; Result = result; IsIf = isIf; IsLoop = isLoop
                          ParentPolymorphic = polymorphic
+                         ParentReachable = parentReachable
+                         Exited = false; ThenFallthrough = false
                          Parent = body; ThenBody = nested; ElseSeen = false }
             polymorphic <- false
             body <- nested
         | 0x00uy -> emit Unreachable; terminate ()
         | 0x0cuy ->
             let depth = r.U32()
-            branch (labelResult depth)
+            let result = labelResult depth
+            noteBranch depth
+            branch result
             emit (Br(int depth))
         | 0x0duy ->
             let depth = r.U32()
@@ -395,6 +640,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             pop I32
             popResult result
             pushResult result
+            noteBranch depth
             emit (BrIf(int depth))
         | 0x0euy ->
             let count = r.Count(min mode.BodyWork r.Remaining)
@@ -404,6 +650,8 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             for depth in targets do
                 if labelResult depth <> fallback then reject "Wasm branch table target type mismatch"
             pop I32
+            for depth in targets do noteBranch depth
+            noteBranch defaultTarget
             branch fallback
             if mode.Emits then emit (BrTable(List.ofArray (Array.map int targets), int defaultTarget))
             instructions <- instructions + count
@@ -581,8 +829,48 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         instructions <- instructions + r.Position - immediateStart
         if instructions > mode.BodyWork then reject "Too many Wasm instructions in one function"
     r.Finish()
+    let sites = loopSites.ToArray()
+    // Keep only shared cells reachable from a recorded header prefix. Cell
+    // parents always precede their children, so one ascending pass remaps.
+    let shapes, sites =
+        if not shapesOn || shapeNodes.Count = 0 then Array.empty, sites
+        else
+            let live = Array.zeroCreate<bool> (shapeNodes.Count + 1)
+            live.[0] <- true
+            for site in sites do
+                if site.Reachable then
+                    let mutable i = site.StackShape
+                    while i > 0 && not live.[i] do
+                        live.[i] <- true
+                        i <- shapeNodes.[i - 1].Parent
+                    let mutable b = site.BranchArgs
+                    while b > 0 && not live.[b] do
+                        live.[b] <- true
+                        b <- shapeNodes.[b - 1].Parent
+            let remap = Array.zeroCreate<int> (shapeNodes.Count + 1)
+            let kept = ResizeArray<StackCell>()
+            for old in 1 .. shapeNodes.Count do
+                if live.[old] then
+                    let cell = shapeNodes.[old - 1]
+                    let parent = if cell.Parent = 0 then 0 else remap.[cell.Parent]
+                    kept.Add { cell with Parent = parent }
+                    remap.[old] <- kept.Count
+            let remapped =
+                sites |> Array.map (fun site ->
+                    if not site.Reachable then site
+                    else
+                        { site with
+                            StackShape = (if site.StackShape = 0 then 0 else remap.[site.StackShape])
+                            BranchArgs = (if site.BranchArgs = 0 then 0 else remap.[site.BranchArgs]) })
+            kept.ToArray(), remapped
+    let retainedLocals = if mode.Emits then localTypes else Array.empty
+    let metadata =
+        { Sites = sites
+          Shapes = shapes
+          Locals = retainedLocals
+          Cells = sites.Length + shapes.Length + retainedLocals.Length }
     let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }
-    struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow)
+    struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow, metadata)
 
 let private checkHostArity (signature: FuncType) =
     if signature.Params.Length > MaxHostParameters then reject "Too many parameters at the Wasm host boundary"
@@ -775,15 +1063,21 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     // Pop only concrete operands; many unreachable calls of the same wide
     // type must not repeatedly walk its entire parameter list.
     let popOrder = if code.Length = 0 then [||] else Array.map (fun (t: FuncType) -> List.rev t.Params) types
+    let functionLoops = Array.create functionTypes.Length ({ Sites = Array.empty; Shapes = Array.empty; Locals = Array.empty; Cells = 0 }: FunctionLoops)
     let bodies = List.init code.Length (fun i ->
         let index = imports.Length + i
-        let struct (body, size, charge, grows) =
+        let struct (body, size, charge, grows, loops) =
             decodeBody mode types popOrder functionTypes globals (memories.Length <> 0) memoryExported (tables.Length <> 0) index code.[i]
         usesMemoryGrow <- usesMemoryGrow || grows
         total <- total + size
         if total > mode.TotalWork then reject "Too many total Wasm instructions"
         charges.[index] <- charge
+        functionLoops.[index] <- loops
         body)
+    let loopSitesByFunction = Array.init functionLoops.Length (fun i -> functionLoops.[i].Sites)
+    let stackCells = Array.init functionLoops.Length (fun i -> functionLoops.[i].Shapes)
+    let functionLocals = Array.init functionLoops.Length (fun i -> functionLoops.[i].Locals)
+    let metadataCells = functionLoops |> Array.sumBy (fun loops -> loops.Cells)
     let ast = { emptyModule with
                     Types = List.ofArray types
                     Imports = List.ofArray imports
@@ -795,7 +1089,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     Data = segments
                     Exports = List.ofArray exports
                     Code = bodies }
-    ValidatedModule(ast, table, callable, charges, usesMemoryGrow, compilationInputBytes)
+    ValidatedModule(ast, table, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, metadataCells)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<ValidatedModule, string> =

@@ -291,6 +291,51 @@ let binary (types: (byte list * byte list) list) (functions: int list)
             w.WriteBytes(List.toArray body))
     result.ToArray()
 
+/// One exported (i32,i32)->i32 function with the given i32 locals. Structured
+/// control differential cases keep the baseline's two-parameter admission
+/// shape while declaring the locals a real loop needs.
+let binaryLocals (locals: byte list) (body: byte list) =
+    let result = Writer()
+    result.WriteBytes [| 0x00uy; 0x61uy; 0x73uy; 0x6duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+    let section id (write: Writer -> unit) =
+        let payload = Writer()
+        write payload
+        result.WriteByte id
+        result.WriteU32(uint32 payload.Length)
+        result.WriteBytes(payload.ToArray())
+    section 1uy (fun w ->
+        w.WriteU32 1u
+        w.WriteByte 0x60uy
+        w.WriteU32 2u
+        w.WriteBytes [| 0x7fuy; 0x7fuy |]
+        w.WriteU32 1u
+        w.WriteByte 0x7fuy)
+    section 3uy (fun w ->
+        w.WriteU32 1u
+        w.WriteU32 0u)
+    section 7uy (fun w ->
+        w.WriteU32 1u
+        w.WriteName "f"
+        w.WriteByte 0uy
+        w.WriteU32 0u)
+    section 10uy (fun w ->
+        w.WriteU32 1u
+        // Local declarations are run-length encoded; keep the declared order.
+        let declarations =
+            locals
+            |> List.fold (fun acc ty ->
+                match acc with
+                | (count, previous) :: rest when previous = ty -> (count + 1, ty) :: rest
+                | _ -> (1, ty) :: acc) []
+            |> List.rev
+        let bodyBytes =
+            [ byte declarations.Length ]
+            @ (declarations |> List.collect (fun (count, ty) -> [ byte count; ty ]))
+            @ body @ [ 0x0buy ]
+        w.WriteU32(uint32 bodyBytes.Length)
+        w.WriteBytes(List.toArray bodyBytes))
+    result.ToArray()
+
 let assertEqual name expected actual =
     if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
 
@@ -314,6 +359,188 @@ let private validatedOrFail name bytes =
     | Ok module' -> module'
     | Error message -> failwithf "%s: validation failed: %s" name message
 
+/// Independent checks for the validated loop-site contract: stable identity,
+/// per-site header typing, dead-code distinction, and metadata size that does
+/// not copy the operand stack per instruction.
+let testLoopMetadata () =
+    let validate name bytes = validatedOrFail name bytes
+    let sitesOf name bytes = WasmEngine.Validation.loopSites (validate name bytes)
+    let fingerprint (site: WasmEngine.Validation.LoopSite) =
+        (site.FunctionIndex, site.SiteId, site.InstructionId, site.ControlDepth,
+         site.OpcodeOffset, site.Reachable, site.StackHeight, site.StackShape,
+         site.BranchArgCount, site.BranchArgs, site.Result)
+    let emptyLoop = [ 0x03uy; 0x40uy; 0x0buy ]
+    let padding count = List.replicate count 0x01uy
+    let loopsWithPadding loopCount pad =
+        binaryLocals [] (padding pad @ List.concat (List.replicate loopCount emptyLoop) @ [ 0x41uy; 0uy ])
+
+    // Sibling loops are distinct, dense per-function sites with stable fields.
+    let siblings = loopsWithPadding 3 0
+    let siblingSites = sitesOf "sibling loops" siblings
+    assertEqual "sibling loop count" 3 siblingSites.Length
+    assertEqual "sibling site ids" [ 0; 1; 2 ] (siblingSites |> Array.map (fun s -> s.SiteId) |> List.ofArray)
+    assertEqual "sibling function index" [| 0; 0; 0 |] (siblingSites |> Array.map (fun s -> s.FunctionIndex))
+    assertEqual "sibling instruction ids distinct"
+        true (siblingSites |> Array.map (fun s -> s.InstructionId) |> Array.distinct |> Array.length = 3)
+    assertEqual "sibling headers reachable"
+        true (siblingSites |> Array.forall (fun s -> s.Reachable && s.StackHeight = 0 && s.Result = ValueNone))
+    assertEqual "sibling branch signatures empty"
+        true (siblingSites |> Array.forall (fun s ->
+            WasmEngine.Validation.loopBranchArgTypes (validate "sibling loops" siblings) s |> Array.isEmpty))
+
+    // Re-validating identical bytes reproduces identity and typing exactly.
+    let first = validate "stable first" siblings
+    let second = validate "stable second" siblings
+    assertEqual "stable loop fingerprints"
+        (WasmEngine.Validation.loopSites first |> Array.map fingerprint)
+        (WasmEngine.Validation.loopSites second |> Array.map fingerprint)
+    // The recorded (InstructionId, SiteId) pairs are exactly the AST pre-order.
+    let astIds (module': WasmEngine.Validation.ValidatedModule) =
+        (WasmEngine.Validation.moduleAst module').Code.Head.Body
+        |> WasmEngine.Validation.loopSiteIds
+    assertEqual "sibling ids match AST pre-order"
+        (astIds first)
+        (WasmEngine.Validation.loopSites first |> Array.map (fun s -> s.InstructionId, s.SiteId))
+
+    // Nested loops carry their own header types; the prefix below the frame is
+    // shared, bottom to top, and the local types are function-scoped.
+    let nested =
+        binaryLocals [ 0x7fuy ] [
+            0x41uy; 9uy
+            0x03uy; 0x7fuy
+            0x41uy; 8uy
+            0x03uy; 0x7fuy
+            0x41uy; 7uy
+            0x0buy
+            0x1auy
+            0x0buy
+            0x1auy; 0x1auy
+            0x41uy; 42uy ]
+    let nestedModule = validate "nested loop map" nested
+    let nestedSites = WasmEngine.Validation.loopSites nestedModule
+    assertEqual "nested loop count" 2 nestedSites.Length
+    assertEqual "nested site ids" [ 0; 1 ] (nestedSites |> Array.map (fun s -> s.SiteId) |> List.ofArray)
+    assertEqual "nested control depths" [ 0; 1 ] (nestedSites |> Array.map (fun s -> s.ControlDepth) |> List.ofArray)
+    assertEqual "nested stack heights" [ 1; 2 ] (nestedSites |> Array.map (fun s -> s.StackHeight) |> List.ofArray)
+    assertEqual "outer header types" [| I32 |] (WasmEngine.Validation.loopStackTypes nestedModule nestedSites.[0])
+    assertEqual "inner header types" [| I32; I32 |] (WasmEngine.Validation.loopStackTypes nestedModule nestedSites.[1])
+    assertEqual "loop results declared"
+        [| ValueSome I32; ValueSome I32 |] (nestedSites |> Array.map (fun s -> s.Result))
+    assertEqual "loop locals include parameters"
+        [| I32; I32; I32 |] (WasmEngine.Validation.loopLocalTypes nestedModule nestedSites.[0])
+    assertEqual "loop locals share the function array"
+        (WasmEngine.Validation.functionLocalTypes nestedModule 0)
+        (WasmEngine.Validation.loopLocalTypes nestedModule nestedSites.[1])
+    assertEqual "function loop sites match filtered module sites"
+        (nestedSites |> Array.map fingerprint)
+        (WasmEngine.Validation.functionLoopSites nestedModule 0 |> Array.map fingerprint)
+
+    // A loop in a stack-polymorphic dead suffix stays a site but is marked
+    // unreachable, with -1 shape fields and empty resolved types.
+    let deadBytes = binaryLocals [] ([ 0x00uy ] @ emptyLoop @ [ 0x41uy; 0uy ])
+    let deadSites = sitesOf "dead loop" deadBytes
+    assertEqual "dead loop retained" 1 deadSites.Length
+    let dead = deadSites.[0]
+    assertEqual "dead loop unreachable" false dead.Reachable
+    assertEqual "dead loop shape fields" (-1, -1, -1) (dead.StackHeight, dead.StackShape, dead.BranchArgs)
+    let deadModule = validate "dead loop" deadBytes
+    assertEqual "dead loop stack types empty" [||] (WasmEngine.Validation.loopStackTypes deadModule dead)
+    assertEqual "dead loop branch args empty" [||] (WasmEngine.Validation.loopBranchArgTypes deadModule dead)
+    assertEqual "dead loop keeps syntactic result" ValueNone dead.Result
+
+    // A block whose body returns cannot fall through, so a following loop is
+    // dead even though the block itself is reachable. A branch to that block's
+    // own end revives its fallthrough and keeps the next loop reachable.
+    let afterReturn = binaryLocals [] [
+        0x02uy; 0x40uy
+        0x41uy; 7uy; 0x0fuy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy
+        0x41uy; 42uy ]
+    let returnSites = sitesOf "loop after returning block" afterReturn
+    assertEqual "loop after returning block retained" 1 returnSites.Length
+    assertEqual "loop after returning block unreachable" false returnSites.[0].Reachable
+    assertEqual "loop after returning block -1 shape"
+        (-1, -1) (returnSites.[0].StackHeight, returnSites.[0].BranchArgs)
+    let afterBlockBranch = binaryLocals [] [
+        0x02uy; 0x40uy
+        0x0cuy; 0uy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy
+        0x41uy; 42uy ]
+    let branchSites = sitesOf "loop after block exit branch" afterBlockBranch
+    assertEqual "loop after block exit branch retained" 1 branchSites.Length
+    assertEqual "branch to block end revives fallthrough" true branchSites.[0].Reachable
+    assertEqual "revived loop header height" 0 branchSites.[0].StackHeight
+
+    // Exact control-flow reachability, not stack polymorphism. `br 0` to a
+    // block's own end is an exit; an unconditional continue is not; a dead
+    // branch inside a returning block does not mark an exit; and an if is
+    // reachable after only if some arm can fall through or exits itself.
+    let expectReachability (name: string) (bytes: byte[]) (expected: bool list) =
+        let sites: WasmEngine.Validation.LoopSite[] = sitesOf name bytes
+        assertEqual (name + " site count") expected.Length sites.Length
+        assertEqual (name + " reachability") expected [ for site in sites -> site.Reachable ]
+        sites |> Array.iteri (fun index site ->
+            assertEqual (name + " site id") index site.SiteId
+            if not site.Reachable then
+                assertEqual (name + " dead shape")
+                    (-1, -1, -1) (site.StackHeight, site.StackShape, site.BranchArgs))
+    expectReachability "unconditional continue kills fallthrough" (binaryLocals [] [
+        0x03uy; 0x40uy; 0x0cuy; 0uy; 0x0buy
+        0x03uy; 0x40uy; 0x0buy; 0x41uy; 42uy ]) [ true; false ]
+    expectReachability "conditional continue falls through" (binaryLocals [] [
+        0x03uy; 0x40uy; 0x41uy; 1uy; 0x0duy; 0uy; 0x0buy
+        0x03uy; 0x40uy; 0x0buy; 0x41uy; 42uy ]) [ true; true ]
+    expectReachability "if with both arms returning" (binaryLocals [] [
+        0x20uy; 0uy; 0x04uy; 0x40uy
+        0x41uy; 7uy; 0x0fuy
+        0x05uy
+        0x41uy; 8uy; 0x0fuy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy; 0x41uy; 42uy ]) [ false ]
+    expectReachability "if without else falls through" (binaryLocals [] [
+        0x20uy; 0uy; 0x04uy; 0x40uy
+        0x41uy; 7uy; 0x0fuy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy; 0x41uy; 42uy ]) [ true ]
+    expectReachability "if else nop falls through" (binaryLocals [] [
+        0x20uy; 0uy; 0x04uy; 0x40uy
+        0x41uy; 7uy; 0x0fuy
+        0x05uy; 0x01uy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy; 0x41uy; 42uy ]) [ true ]
+    expectReachability "dead branch is not an exit" (binaryLocals [] [
+        0x02uy; 0x40uy; 0x41uy; 7uy; 0x0fuy; 0x0cuy; 0uy; 0x0buy
+        0x03uy; 0x40uy; 0x0buy; 0x41uy; 42uy ]) [ false ]
+    expectReachability "branch past inner loop marks block exit" (binaryLocals [] [
+        0x02uy; 0x40uy
+        0x03uy; 0x40uy; 0x0cuy; 1uy; 0x0buy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy; 0x41uy; 42uy ]) [ true; true ]
+
+    // Straight-line padding must not create per-instruction stack copies or
+    // site metadata; doubling loop count/depth stays linear and bounded.
+    let baseCells = WasmEngine.Validation.loopMetadataCells (validate "cells base" (loopsWithPadding 2 0))
+    let paddedCells = WasmEngine.Validation.loopMetadataCells (validate "cells padded" (loopsWithPadding 2 40))
+    assertEqual "padding does not grow loop metadata" baseCells paddedCells
+    let doubledCells = WasmEngine.Validation.loopMetadataCells (validate "cells doubled" (loopsWithPadding 4 0))
+    assertEqual "four loops are two times the site records, not quadratic"
+        true (doubledCells <= baseCells + 2 * baseCells)
+    let deep depth =
+        binaryLocals [] (List.concat (List.replicate depth [ 0x03uy; 0x40uy ])
+                         @ List.replicate depth 0x0buy @ [ 0x41uy; 0uy ])
+    let shallowModule = validate "depth 4" (deep 4)
+    let deepModule = validate "depth 8" (deep 8)
+    assertEqual "deep control nesting retains every site" 8
+        (WasmEngine.Validation.loopSites deepModule).Length
+    assertEqual "deep control depths are pre-order" [ 0 .. 7 ]
+        ((WasmEngine.Validation.loopSites deepModule) |> Array.map (fun s -> s.ControlDepth) |> List.ofArray)
+    assertEqual "deep metadata linear"
+        true (WasmEngine.Validation.loopMetadataCells deepModule
+              <= 3 * WasmEngine.Validation.loopMetadataCells shallowModule)
+    printfn "PASS validated loop sites (identity|typing|dead code|linear metadata)"
+
 let private withTier (value: string) (action: unit -> 'a) =
     let previous = Environment.GetEnvironmentVariable "WASM_TIER"
     Environment.SetEnvironmentVariable("WASM_TIER", value)
@@ -335,9 +562,10 @@ let private oneArgModule (name: string) (body: byte list) =
 /// trap word, comparing the baseline and CPS entries under the same drained
 /// counters.
 ///
-/// A root Invoke always fixes fuel=100000, work=100000, depth=32, and baseline
-/// admits no calls, imports or loops, so an isolated baseline invocation can
-/// never approach a guard. The supported route is cross-instance reentry that
+/// A root Invoke always fixes fuel=100000, work=100000, depth=32. Baseline now
+/// admits loops, so its isolated fuel boundary is checked separately below;
+/// it still admits no calls or imports, so its depth and work guards are only
+/// reachable through inherited counters. The supported route is cross-instance reentry that
 /// the checked pipeline already uses: a CPS orchestrator imports a JS callback,
 /// and that callback spends the shared chain counters (with proven CPS modules)
 /// before invoking the baseline/CPS probe. Nested entries inherit the parent's
@@ -470,22 +698,321 @@ let testTierGuards () =
     mode <- "idle"
     assertEqual "orchestrator fresh chain" 0L (orchestratorInstance.Invoke(1, [| 0L |]))
 
-    // In isolation the guard routes are unreachable for baseline: a root
-    // invocation fixes its budgets, and these are the only shapes that could
-    // spend depth/work/fuel. Forced baseline must reject them at admission.
-    for name, bytes in
-        [ "loop", countdown; "recursion", tree; "import", importBytes ] do
+    // The control emitter admits loops, so an isolated baseline root call can
+    // reach the fuel guard directly. Pin the same boundary as CPS: 99999
+    // iterations fall through, 100000 traps, and the next root call recovers.
+    let countdownPair =
+        binary [ ([0x7fuy; 0x7fuy], [0x7fuy]) ] [0] false "countdown" 0 [ countdownBody ]
+    use baselineCountdown = compileTier "baseline" countdownPair
+    assertEqual "baseline countdown tier" "baseline" baselineCountdown.CompilationTier
+    use baselineCountdownInstance = baselineCountdown.Instantiate()
+    assertEqual "baseline isolated loop boundary" 42L
+        (baselineCountdownInstance.Invoke(0, [| 99999L; 0L |]))
+    assertTrap "baseline isolated loop fuel guard" WasmCompile.Trap.FuelExhausted
+        (fun () -> baselineCountdownInstance.Invoke(0, [| 100000L; 0L |]) |> ignore)
+    assertEqual "baseline isolated loop recovery" 42L
+        (baselineCountdownInstance.Invoke(0, [| 1L; 0L |]))
+
+    // Negative fallback proof: a two-parameter self-call (same admitted
+    // signature, only the Call opcode is unsupported) and an import module
+    // must still fail closed at admission with the named reason, never fall
+    // back to CPS.
+    let selfCallPair =
+        binary [ ([0x7fuy; 0x7fuy], [0x7fuy]) ] [0] false "call" 0
+            [ [ 0x20uy; 0uy; 0x20uy; 1uy; 0x10uy; 0uy ] ]
+    let importPair =
+        { emptyModule with
+            Types = [ { Params = [ I32; I32 ]; Results = [ I32 ] } ]
+            Imports = [ { Module = "e"; Name = "h"; Desc = ImportFunc 0 } ]
+            Functions = [ 0 ]
+            Code = [ { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; Call 0 ] } ]
+            Exports = [ { Name = "f"; Desc = ExportFunc 0 } ] }
+        |> WasmEngine.Gen.generate
+    for name, fragment, bytes in
+        [ "self-call", "call", selfCallPair; "import", "import", importPair ] do
         let rejected =
             try
                 use compiled = compileTier "baseline" bytes
                 compiled.CompilationTier |> ignore
                 false
-            with ex -> ex.GetType().Name = "BaselineUnsupported"
-        assertEqual ("baseline rejects " + name + " (no isolated guard route)") true rejected
+            with ex ->
+                ex.GetType().Name = "BaselineUnsupported"
+                && ex.Message.ToLowerInvariant().Contains fragment
+        assertEqual ("baseline rejects " + name + " (no fallback)") true rejected
 
     printfn "PASS compiler tier guards (depth|work|fuel, baseline vs CPS)"
 
+/// Independent differential execution for structured control. Each fixture is
+/// the same validated bytes compiled once under forced baseline and once under
+/// forced cps; results, explicit trap kinds and recovery after a trap must
+/// agree. Every root Invoke starts with fuel=100000, so each call is a fresh
+/// budget. The fuel boundary uses three loop sizes: 99999 (falls through),
+/// 100000 and 100001 (both trap) pin one charge on header entry plus one per
+/// backedge. Losing only the first charge would make 100000 pass; charging
+/// only the first would also make 100001 pass.
+let testControlDifferential () =
+    let compileTier tier bytes =
+        withTier tier (fun () -> new WasmCompile.CompiledModule(validatedOrFail "control differential" bytes))
+
+    let invokeBoth name bytes (calls: (int * int64) list) =
+        use cpsModule = compileTier "cps" bytes
+        use baselineModule = compileTier "baseline" bytes
+        assertEqual (name + " cps tier") "cps" cpsModule.CompilationTier
+        assertEqual (name + " baseline tier") "baseline" baselineModule.CompilationTier
+        use cps = cpsModule.Instantiate()
+        use baseline = baselineModule.Instantiate()
+        for argument, expected in calls do
+            let args = [| int64 argument; 0L |]
+            assertEqual (sprintf "%s cps(%d)" name argument) expected (cps.Invoke(0, args))
+            assertEqual (sprintf "%s baseline(%d)" name argument) expected (baseline.Invoke(0, args))
+        // Repeated root calls, not a cached first result.
+        let argument, expected = List.last calls
+        assertEqual (name + " cps repeat") expected (cps.Invoke(0, [| int64 argument; 0L |]))
+        assertEqual (name + " baseline repeat") expected (baseline.Invoke(0, [| int64 argument; 0L |]))
+
+    let trapAndRecover name bytes argument expected (recoveryArgument, recoveryExpected) =
+        use cpsModule = compileTier "cps" bytes
+        use baselineModule = compileTier "baseline" bytes
+        use cps = cpsModule.Instantiate()
+        use baseline = baselineModule.Instantiate()
+        assertTrap (name + " cps") expected (fun () -> cps.Invoke(0, [| int64 argument; 0L |]) |> ignore)
+        assertTrap (name + " baseline") expected (fun () -> baseline.Invoke(0, [| int64 argument; 0L |]) |> ignore)
+        assertEqual (name + " cps recovers") recoveryExpected
+            (cps.Invoke(0, [| int64 recoveryArgument; 0L |]))
+        assertEqual (name + " baseline recovers") recoveryExpected
+            (baseline.Invoke(0, [| int64 recoveryArgument; 0L |]))
+
+    // Nested loops with two independent headers. Both branch conditions are
+    // br_if on a loop header's outer block, and both backedges are br to their
+    // own loop. sum += 10*i + j for j < i < n, so the expected value depends on
+    // the carried locals across every backedge.
+    let nestedLoops = [
+        0x02uy; 0x40uy; 0x03uy; 0x40uy
+        0x20uy; 2uy; 0x20uy; 0uy; 0x4euy; 0x0duy; 1uy
+        0x41uy; 0uy; 0x21uy; 3uy
+        0x02uy; 0x40uy; 0x03uy; 0x40uy
+        0x20uy; 3uy; 0x20uy; 2uy; 0x4euy; 0x0duy; 1uy
+        0x20uy; 4uy; 0x20uy; 2uy; 0x41uy; 10uy; 0x6cuy
+        0x20uy; 3uy; 0x6auy; 0x6auy; 0x21uy; 4uy
+        0x20uy; 3uy; 0x41uy; 1uy; 0x6auy; 0x21uy; 3uy
+        0x0cuy; 0uy
+        0x0buy
+        0x0buy
+        0x20uy; 2uy; 0x41uy; 1uy; 0x6auy; 0x21uy; 2uy
+        0x0cuy; 0uy
+        0x0buy
+        0x0buy
+        0x20uy; 4uy ]
+    let nestedExpected n =
+        let mutable total = 0L
+        for i in 0 .. n - 1 do
+            for j in 0 .. i - 1 do
+                total <- total + int64 (10 * i + j)
+        total
+    invokeBoth "nested loops" (binaryLocals [ 0x7fuy; 0x7fuy; 0x7fuy ] nestedLoops)
+        [ for n in 0 .. 6 -> n, nestedExpected n ]
+
+    // br_if not taken leaves its carried i32 on the stack for the fallthrough
+    // add; taken, the same value moves out of the block. 42 vs 41 pins both.
+    let preservedValue = [
+        0x02uy; 0x7fuy
+        0x41uy; 41uy
+        0x20uy; 0uy
+        0x0duy; 0uy
+        0x41uy; 1uy; 0x6auy
+        0x0buy ]
+    invokeBoth "br_if preserves carried value" (binaryLocals [] preservedValue)
+        [ 0, 42L; 1, 41L; -1, 41L ]
+
+    // A br_if from an inner block to an outer block carries 77 across both
+    // frames when taken; the untaken path computes 78 inside the inner block.
+    let nonlocalValue = [
+        0x02uy; 0x7fuy
+        0x02uy; 0x7fuy
+        0x41uy; 0xcduy; 0x00uy
+        0x20uy; 0uy
+        0x0duy; 1uy
+        0x41uy; 1uy; 0x6auy
+        0x0buy
+        0x0buy ]
+    invokeBoth "nonlocal br_if moves value" (binaryLocals [] nonlocalValue)
+        [ 0, 78L; 1, 77L; 7, 77L ]
+
+    // br_table reaches the inner block, the explicit outer entry, and the
+    // fallback (negative i32 is an unsigned index far past the table).
+    let branchTable = [
+        0x02uy; 0x7fuy
+        0x02uy; 0x7fuy
+        0x41uy; 40uy
+        0x20uy; 0uy
+        0x0euy; 2uy; 0uy; 1uy; 1uy
+        0x0buy
+        0x41uy; 2uy; 0x6auy
+        0x0buy ]
+    invokeBoth "br_table targets and default" (binaryLocals [] branchTable)
+        [ 0, 42L; 1, 40L; 7, 40L; -1, 40L ]
+
+    // Explicit return exits from the middle of a function; fallthrough yields 9.
+    let explicitReturn = [
+        0x20uy; 0uy
+        0x04uy; 0x40uy
+        0x41uy; 7uy
+        0x0fuy
+        0x0buy
+        0x41uy; 9uy ]
+    invokeBoth "explicit return" (binaryLocals [] explicitReturn)
+        [ 0, 9L; 1, 7L; -1, 7L ]
+
+    // The branch exits before the unreachable instruction; only the untaken
+    // path traps, and the instance works again on the next root call.
+    let unreachableAfterBranch = [
+        0x02uy; 0x7fuy
+        0x41uy; 5uy
+        0x20uy; 0uy
+        0x0duy; 0uy
+        0x00uy
+        0x0buy ]
+    trapAndRecover "unreachable after branch" (binaryLocals [] unreachableAfterBranch)
+        0 WasmCompile.Trap.Unreachable (1, 5L)
+
+    // Compile-time reachability joins: a loop after a block whose body returns
+    // is dead (never executed); a loop after a branch to that block's own end
+    // is reachable and runs. Both tiers must agree with the validated sites.
+    let afterReturn = [
+        0x02uy; 0x40uy
+        0x41uy; 7uy; 0x0fuy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy
+        0x41uy; 42uy ]
+    invokeBoth "loop after returning block" (binaryLocals [] afterReturn) [ 0, 7L; 5, 7L ]
+    let afterBlockBranch = [
+        0x02uy; 0x40uy
+        0x0cuy; 0uy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy
+        0x41uy; 42uy ]
+    invokeBoth "loop after block exit branch" (binaryLocals [] afterBlockBranch)
+        [ 0, 42L; 5, 42L ]
+
+    // Reachability joins the emitter must reproduce from validated sites: an
+    // if with two returning arms leaves the following loop dead; an if without
+    // else falls through; an unconditional continue leaves the next loop dead
+    // (compile-only, since the first loop never exits at runtime).
+    let compileBoth name bytes =
+        use cpsModule = compileTier "cps" bytes
+        use baselineModule = compileTier "baseline" bytes
+        assertEqual (name + " cps tier") "cps" cpsModule.CompilationTier
+        assertEqual (name + " baseline tier") "baseline" baselineModule.CompilationTier
+    let bothArmsReturn = [
+        0x20uy; 0uy
+        0x04uy; 0x40uy
+        0x41uy; 7uy; 0x0fuy
+        0x05uy
+        0x41uy; 8uy; 0x0fuy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy
+        0x41uy; 42uy ]
+    invokeBoth "if both arms return" (binaryLocals [] bothArmsReturn) [ 1, 7L; 0, 8L ]
+    let noElseReturn = [
+        0x20uy; 0uy
+        0x04uy; 0x40uy
+        0x41uy; 7uy; 0x0fuy
+        0x0buy
+        0x03uy; 0x40uy; 0x0buy
+        0x41uy; 42uy ]
+    invokeBoth "if without else falls through" (binaryLocals [] noElseReturn) [ 1, 7L; 0, 42L ]
+    let unconditionalContinue = [
+        0x03uy; 0x40uy; 0x0cuy; 0uy; 0x0buy
+        0x03uy; 0x40uy; 0x0buy
+        0x41uy; 42uy ]
+    compileBoth "unconditional continue then dead loop" (binaryLocals [] unconditionalContinue)
+
+    // A loop label names its header: the backedge carries no value, the
+    // carried 9 is discarded by the branch, and the declared i32 result comes
+    // only from fallthrough. Two iterations prove the header is re-entered.
+    let loopHeaderResult = [
+        0x03uy; 0x7fuy
+        0x41uy; 9uy
+        0x20uy; 2uy
+        0x41uy; 1uy; 0x6auy
+        0x22uy; 2uy
+        0x41uy; 2uy; 0x48uy
+        0x0duy; 0uy
+        0x1auy
+        0x20uy; 2uy
+        0x0buy ]
+    invokeBoth "loop header result" (binaryLocals [ 0x7fuy ] loopHeaderResult) [ 0, 2L ]
+    invokeBoth "loop fallthrough result" (binaryLocals [] [ 0x03uy; 0x7fuy; 0x41uy; 42uy; 0x0buy ])
+        [ 0, 42L ]
+
+    // An i32 branch from an if inside a loop to the outer block, with local
+    // state updated on each backedge.
+    let outerBranch = [
+        0x02uy; 0x7fuy
+        0x03uy; 0x40uy
+        0x20uy; 0uy; 0x41uy; 0uy; 0x4cuy
+        0x04uy; 0x40uy
+        0x41uy; 55uy
+        0x0cuy; 2uy
+        0x0buy
+        0x20uy; 0uy; 0x41uy; 1uy; 0x6buy; 0x21uy; 0uy
+        0x0cuy; 0uy
+        0x0buy
+        0x41uy; 0xe3uy; 0x00uy
+        0x0buy ]
+    invokeBoth "branch out of nested frames" (binaryLocals [] outerBranch)
+        [ 0, 55L; 1, 55L; 5, 55L ]
+
+    // A branch to an outer LOOP header (not a block exit) from an inner
+    // block+loop discards the inner frames and continues the outer loop with
+    // no value transfer. Header and backedge state must survive.
+    let outerLoopContinue = [
+        0x02uy; 0x40uy
+        0x03uy; 0x40uy
+        0x20uy; 0uy; 0x41uy; 0uy; 0x4cuy; 0x0duy; 1uy
+        0x20uy; 0uy; 0x41uy; 1uy; 0x6buy; 0x21uy; 0uy
+        0x02uy; 0x40uy
+        0x03uy; 0x40uy
+        0x20uy; 0uy; 0x41uy; 0uy; 0x4cuy; 0x0duy; 2uy
+        0x0cuy; 2uy
+        0x0buy
+        0x0buy
+        0x0cuy; 0uy
+        0x0buy
+        0x0buy
+        0x41uy; 42uy ]
+    invokeBoth "continue outer loop header" (binaryLocals [] outerLoopContinue)
+        [ 0, 42L; 1, 42L; 5, 42L ]
+
+    // Header + backedge fuel charge, fresh root budget each call. Baseline and
+    // CPS must agree on the exact boundary and report the same trap kind.
+    let countdown = binaryLocals [] [
+        0x03uy; 0x7fuy
+        0x20uy; 0uy; 0x41uy; 1uy; 0x6buy; 0x22uy; 0uy
+        0x0duy; 0uy
+        0x41uy; 42uy
+        0x0buy ]
+    use cpsModule = compileTier "cps" countdown
+    use baselineModule = compileTier "baseline" countdown
+    use cps = cpsModule.Instantiate()
+    use baseline = baselineModule.Instantiate()
+    let fuelArgs n = [| int64 n; 0L |]
+    for n, expected in [ 1, 42L; 99999, 42L ] do
+        assertEqual (sprintf "fuel %d cps" n) expected (cps.Invoke(0, fuelArgs n))
+        assertEqual (sprintf "fuel %d baseline" n) expected (baseline.Invoke(0, fuelArgs n))
+    for n in [ 100000; 100001 ] do
+        assertTrap (sprintf "fuel %d cps" n) WasmCompile.Trap.FuelExhausted
+            (fun () -> cps.Invoke(0, fuelArgs n) |> ignore)
+        assertTrap (sprintf "fuel %d baseline" n) WasmCompile.Trap.FuelExhausted
+            (fun () -> baseline.Invoke(0, fuelArgs n) |> ignore)
+    for tier, instance in [ "cps", cps; "baseline", baseline ] do
+        assertEqual (tier + " fuel recovery") 42L (instance.Invoke(0, fuelArgs 1))
+    printfn "PASS structured-control differential (baseline|cps, loops|branches|fuel)"
+
 let testTierContract () =
+    // Validation and tier contract are both narrowed behind --tier-test; the
+    // default suite reaches them once through testExecution's final call.
+    testLoopMetadata()
     let sub = tierModule 0x6buy "sub"
     let div = tierModule 0x6duy "div"
     // Same lengths, invalid final opcode.
@@ -593,6 +1120,7 @@ let testTierContract () =
     assertEqual "invalid WASM_TIER rejected" true invalidRejected
 
     testTierGuards()
+    testControlDifferential()
     printfn "PASS compiler tier contract (baseline|cps)"
 
 let testExecution() =
