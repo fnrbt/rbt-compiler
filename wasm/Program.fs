@@ -731,29 +731,48 @@ let testTierGuards () =
     assertEqual "baseline isolated loop recovery" 42L
         (baselineCountdownInstance.Invoke(0, [| 1L; 0L |]))
 
-    // Negative fallback witness: the emitter now admits defined direct calls,
-    // so a self-call is no longer a rejection case. Function imports remain
-    // outside the baseline emitter and must still fail closed at admission with
+    // The same import orchestrator compiled by the baseline emitter must spend
+    // the identical inherited chain counters. Run all three probes through a
+    // baseline root and require the same findings as the CPS root above.
+    use baselineImportModule = compileTier "baseline" importBytes
+    assertEqual "baseline orchestrator tier" "baseline" baselineImportModule.CompilationTier
+    use baselineOrchestrator = baselineImportModule.Instantiate(callback)
+    orchestrator <- fun index values -> baselineOrchestrator.Invoke(index, values)
+    mode <- "depth"
+    baselineOrchestrator.Invoke(1, [| 31L |]) |> ignore
+    assertEqual "baseline import chain depth guard" "CallDepth/CallDepth" findings.["depth"]
+    mode <- "work"
+    baselineOrchestrator.Invoke(1, [| 0L |]) |> ignore
+    assertEqual "baseline import chain drains work" "FuelExhausted" findings.["drain"]
+    assertEqual "baseline import chain work guard" "FuelExhausted/FuelExhausted" findings.["work"]
+    mode <- "fuel"
+    baselineOrchestrator.Invoke(1, [| 0L |]) |> ignore
+    assertEqual "baseline import chain drains fuel" "FuelExhausted" findings.["fueldrain"]
+    assertEqual "baseline import chain fuel guard" "FuelExhausted/FuelExhausted" findings.["fuel"]
+    mode <- "idle"
+    assertEqual "baseline orchestrator fresh chain" 0L (baselineOrchestrator.Invoke(1, [| 0L |]))
+
+    // Negative fallback witness: baseline now admits i32/void function imports,
+    // so an i32 import is no longer a rejection case. A float import result
+    // remains outside that emitter and must still fail closed at admission with
     // the named reason, never fall back to CPS.
-    let importPair =
+    let floatImport =
         { emptyModule with
-            Types = [ { Params = [ I32; I32 ]; Results = [ I32 ] } ]
+            Types =
+                [ { Params = [ I32 ]; Results = [ F64 ] }
+                  { Params = [ I32 ]; Results = [ I32 ] } ]
             Imports = [ { Module = "e"; Name = "h"; Desc = ImportFunc 0 } ]
-            Functions = [ 0 ]
-            Code = [ { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; Call 0 ] } ]
-            Exports = [ { Name = "f"; Desc = ExportFunc 0 } ] }
+            Functions = [ 1 ]
+            Code = [ { TypeIdx = 1; Locals = []; Body = [ LocalGet 0 ] } ]
+            Exports = [ { Name = "f"; Desc = ExportFunc 1 } ] }
         |> WasmEngine.Gen.generate
-    for name, fragment, bytes in
-        [ "import", "import", importPair ] do
-        let rejected =
-            try
-                use compiled = compileTier "baseline" bytes
-                compiled.CompilationTier |> ignore
-                false
-            with ex ->
-                ex.GetType().Name = "BaselineUnsupported"
-                && ex.Message.ToLowerInvariant().Contains fragment
-        assertEqual ("baseline rejects " + name + " (no fallback)") true rejected
+    let rejected =
+        try
+            use compiled = compileTier "baseline" floatImport
+            compiled.CompilationTier |> ignore
+            false
+        with error -> error.GetType().Name = "BaselineUnsupported"
+    assertEqual "baseline rejects a float import (no fallback)" true rejected
 
     printfn "PASS compiler tier guards (depth|work|fuel, baseline vs CPS)"
 
@@ -1187,6 +1206,170 @@ let testCallDifferential () =
         assertNotExposed (tier + " 17-parameter callee is private") instance 1)
 
     printfn "PASS defined direct calls (descriptor|forward|private|order|live|zero|mutual|trap|instances|wide)"
+
+/// Independent differential proof for linked function imports under forced
+/// baseline and forced CPS. Both tiers compile the same validated bytes and
+/// run the same host callbacks. Coverage: direct calls to i32 and void imports,
+/// call_indirect through a fixed table whose slots are the imports, re-export
+/// (the module exports the import itself, and its table entry resolves to the
+/// import), indexed non-commutative arguments, and a defined body *after* two
+/// imports with a reachable loop that enters and falls through. The last two
+/// exercise the import-offset function index space used by charges and loop
+/// site metadata, not just the import descriptor.
+///
+/// The host callback throws one fixed exception object; the caller's suffix
+/// (a global store) must be skipped and the next call must recover.
+let testImportDifferential () =
+    let compileTier tier name bytes =
+        withTier tier (fun () -> new WasmCompile.CompiledModule(validatedOrFail name bytes))
+
+    // Function index space: imports 0-1, definitions 2-8. The import count is
+    // part of every later index, so the loop body is at module index 6, not 4.
+    let bytes =
+        { emptyModule with
+            Types =
+                [ { Params = [ I32; I32 ]; Results = [ I32 ] } // 0: h
+                  { Params = [ I32 ]; Results = [] }           // 1: s
+                  { Params = [ I32 ]; Results = [ I32 ] }      // 2
+                  { Params = []; Results = [ I32 ] } ]         // 3
+            Imports =
+                [ { Module = "e"; Name = "h"; Desc = ImportFunc 0 }
+                  { Module = "e"; Name = "s"; Desc = ImportFunc 1 } ]
+            Functions = [ 0; 0; 2; 2; 2; 2; 3 ]
+            Tables = [ { ElemType = 0x70uy; Limits = { Min = 2; Max = None } } ]
+            Elements = [ { TableIdx = 0; Offset = [ I32Const 0 ]; FuncIdxs = [ 0; 1 ] } ]
+            Globals = [ { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] } ]
+            Code =
+                [ { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; Call 0; I32Const 1; I32Add ] }
+                  { TypeIdx = 0; Locals = []
+                    Body = [ LocalGet 0; LocalGet 1; I32Const 0; CallIndirect(0, 0)
+                             I32Const 2; I32Add ] }
+                  { TypeIdx = 2; Locals = []
+                    Body = [ LocalGet 0; Call 1; LocalGet 0; I32Const 7; I32Add ] }
+                  { TypeIdx = 2; Locals = []
+                    Body = [ LocalGet 0; I32Const 1; CallIndirect(1, 0)
+                             LocalGet 0; I32Const 9; I32Add ] }
+                  // n = a; acc = h(a, 1); then a loop iterations adding three.
+                  { TypeIdx = 2; Locals = [ { Count = 2; Type = I32 } ]
+                    Body = [ LocalGet 0; LocalSet 1
+                             LocalGet 0; I32Const 1; Call 0; LocalSet 2
+                             Block(BlockEmpty,
+                                   [ Loop(BlockEmpty,
+                                          [ LocalGet 1; I32Eqz; BrIf 1
+                                            LocalGet 2; I32Const 3; I32Add; LocalSet 2
+                                            LocalGet 1; I32Const 1; I32Sub; LocalSet 1
+                                            Br 0 ]) ])
+                             LocalGet 2 ] }
+                  { TypeIdx = 2; Locals = []
+                    Body = [ LocalGet 0; I32Const 0; Call 0; I32Const 99; GlobalSet 0 ] }
+                  { TypeIdx = 3; Locals = []; Body = [ GlobalGet 0 ] } ]
+            Exports =
+                [ { Name = "f"; Desc = ExportFunc 2 }
+                  { Name = "g"; Desc = ExportFunc 3 }
+                  { Name = "v"; Desc = ExportFunc 4 }
+                  { Name = "w"; Desc = ExportFunc 5 }
+                  { Name = "loopAfter"; Desc = ExportFunc 6 }
+                  { Name = "t"; Desc = ExportFunc 7 }
+                  { Name = "read"; Desc = ExportFunc 8 }
+                  { Name = "h"; Desc = ExportFunc 0 }
+                  { Name = "s"; Desc = ExportFunc 1 }
+                  { Name = "tbl"; Desc = ExportTable 0 } ] }
+        |> WasmEngine.Gen.generate
+
+    let run tier =
+        use compiled = compileTier tier "import differential" bytes
+        assertEqual (tier + " import tier") tier compiled.CompilationTier
+        let thrown = exn "import failure"
+        let mutable side = -1000
+        let calls = System.Collections.Generic.List<int * int>()
+        let host (index: int) (args: int32[]) : int64 =
+            match index with
+            | 0 ->
+                let a, b = int args.[0], int args.[1]
+                calls.Add(a, b)
+                if a = 123456 then raise thrown
+                int64 (a * 10 - b)
+            | 1 ->
+                side <- int args.[0]
+                0L
+            | other -> invalidArg (nameof index) (sprintf "unexpected import %d" other)
+        use instance = compiled.Instantiate(host)
+
+        // Invoke names the module function index, where the two imports hold
+        // slots 0 and 1; f=2, g=3, v=4, w=5, loopAfter=6, t=7, read=8.
+        assertEqual (tier + " direct import order") 184L (instance.Invoke(2, [| 19L; 7L |]))
+        assertEqual (tier + " direct import swapped") 52L (instance.Invoke(2, [| 7L; 19L |]))
+        assertEqual (tier + " host observed both pairs")
+            [ 19, 7; 7, 19 ] (List.ofSeq calls)
+
+        // Fixed-table slots are the imported functions themselves.
+        assertEqual (tier + " table length") 2 instance.TableLength
+        assertEqual (tier + " table slot is import h") 0 (instance.TableFunction 0)
+        assertEqual (tier + " table slot is import s") 1 (instance.TableFunction 1)
+        assertEqual (tier + " indirect i32 import order") 185L (instance.Invoke(3, [| 19L; 7L |]))
+        assertEqual (tier + " indirect i32 import swapped") 53L (instance.Invoke(3, [| 7L; 19L |]))
+
+        // Void imports: the direct and indirect wrappers return their own
+        // suffix, so a coerced or dropped result cannot explain the value.
+        side <- -1000
+        assertEqual (tier + " direct void import suffix") 48L (instance.Invoke(4, [| 41L |]))
+        assertEqual (tier + " direct void side effect") 41 side
+        side <- -1000
+        assertEqual (tier + " indirect void import suffix") 50L (instance.Invoke(5, [| 41L |]))
+        assertEqual (tier + " indirect void side effect") 41 side
+
+        // Defined body after two imports, with a reachable loop: result is
+        // h(a,1) + 3a = 13a - 1. The import call precedes the loop.
+        assertEqual (tier + " loop after imports") 38L (instance.Invoke(6, [| 3L |]))
+        assertEqual (tier + " loop after imports zero trips") -1L (instance.Invoke(6, [| 0L |]))
+        assertEqual (tier + " loop after imports again") 64L (instance.Invoke(6, [| 5L |]))
+
+        // Re-export: invoking the exported import reaches the host directly,
+        // and the void variant is not coerced into an i32 result.
+        assertEqual (tier + " re-exported i32 import") 183L (instance.Invoke(0, [| 19L; 7L |]))
+        side <- -1000
+        instance.Invoke(1, [| 17L |]) |> ignore
+        assertEqual (tier + " re-exported void side effect") 17 side
+
+        // A thrown JS value propagates with identity; the caller's suffix is
+        // skipped; a later call succeeds and its suffix runs.
+        assertEqual (tier + " global starts zero") 0L (instance.Invoke(8, [||]))
+        let mutable identity = false
+        try
+            instance.Invoke(7, [| 123456L |]) |> ignore
+        with error ->
+            identity <- Object.ReferenceEquals(error, thrown)
+        assertEqual (tier + " thrown JS value identity") true identity
+        assertEqual (tier + " caller suffix skipped after throw") 0L (instance.Invoke(8, [||]))
+        assertEqual (tier + " recovers after thrown import") 40L (instance.Invoke(7, [| 4L |]))
+        assertEqual (tier + " suffix ran after recovery") 99L (instance.Invoke(8, [||]))
+
+    run "cps"
+    run "baseline"
+
+    // Fail closed: the baseline emitter admits i32 parameters with i32 or void
+    // results; a float import result remains CPS-only and must never fall back.
+    let floatImport =
+        { emptyModule with
+            Types =
+                [ { Params = [ I32 ]; Results = [ F64 ] }
+                  { Params = [ I32 ]; Results = [ I32 ] } ]
+            Imports = [ { Module = "e"; Name = "g"; Desc = ImportFunc 0 } ]
+            Functions = [ 1 ]
+            Code = [ { TypeIdx = 1; Locals = []; Body = [ LocalGet 0 ] } ]
+            Exports = [ { Name = "f"; Desc = ExportFunc 1 } ] }
+        |> WasmEngine.Gen.generate
+    use cpsFloat = compileTier "cps" "float import" floatImport
+    assertEqual "float import compiles on CPS" "cps" cpsFloat.CompilationTier
+    let rejected =
+        try
+            use compiled = compileTier "baseline" "float import" floatImport
+            compiled.CompilationTier |> ignore
+            false
+        with error -> error.GetType().Name = "BaselineUnsupported"
+    assertEqual "baseline rejects an f64 import result (no fallback)" true rejected
+
+    printfn "PASS linked imports (direct|indirect|re-export|void|loop-after-import|throw|baseline|cps)"
 
 /// Build one validated module with i32 globals, one optional memory and
 /// function exports through the AST generator. The tier fixture in
@@ -2053,6 +2236,7 @@ let testTierContract () =
     testCallDifferential()
     testTableDifferential()
     testStateDifferential()
+    testImportDifferential()
     printfn "PASS compiler tier contract (baseline|cps)"
 
 let testExecution() =

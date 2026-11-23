@@ -710,7 +710,15 @@ let private createCompiledCode (validated: ValidatedModule) (prepared: (struct (
                 // Prepared units are CPS products and are never consumed under
                 // a forced baseline compilation.
                 if prepared.IsSome then invalidOp "Baseline Wasm tier does not support prepared cold artifacts"
-                WasmEngine.Baseline.compileValidated validated MaxNativeFrameBytes MaxEmittedBytes
+                // Import units call the same hand-assembled trampoline as the
+                // checked tier, so materialize it only when this module has
+                // imports. The lazy keeps its region alive for the process.
+                let importAddr =
+                    if module'.Imports.IsEmpty then 0L
+                    else
+                        let _, _, _, bridge = checkedBuiltins.Value
+                        bridge
+                WasmEngine.Baseline.compileValidated validated MaxNativeFrameBytes MaxEmittedBytes importAddr
             | _ ->
                 let builtins, linkAddr, importAddr =
                     if typeIds.Length = 0 then BuiltinRegistry.empty, 0L, 0L

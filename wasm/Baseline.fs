@@ -18,14 +18,20 @@
 /// within this module's checked maximum, so the reserved backing (the same
 /// policy the checked tier relies on) is never addressed past its allocation.
 /// A direct call uses the module descriptor slot of its (exported or private)
-/// target. A fixed table (one funcref table, active constant-offset element
-/// segments of defined functions, no imports) is admitted too: `call_indirect`
-/// checks the u32 table index against the fixed length, reads the slot as a
-/// 32-bit module function index, rejects -1, then compares the target
-/// descriptor's canonical structural type id with the site's before entering
-/// the same body entry a direct call uses. Imports are rejected. Anything else
-/// is rejected by name; there is no lowering through IR, CPS or the optimizing
-/// code generator, and no fallback to those tiers.
+/// target. Function imports share that index space and descriptor table: an
+/// imported function is one unit whose body runs the same entry guard and then
+/// calls the instance's existing native host bridge through the per-invocation
+/// packet, so direct calls, `call_indirect` table slots and re-exports all
+/// reach an import the way they reach a defined body. A fixed table (one
+/// funcref table, active constant-offset element segments of defined or
+/// imported functions) is admitted too: `call_indirect` checks the u32 table
+/// index against the fixed length, reads the slot as a 32-bit module function
+/// index, rejects -1, then compares the target descriptor's canonical
+/// structural type id with the site's before entering the same body entry a
+/// direct call uses. Only all-i32-parameter imports returning nothing or a
+/// single i32 are admitted; a wider or non-function import is rejected by name.
+/// Anything else is rejected by name; there is no lowering through IR, CPS or
+/// the optimizing code generator, and no fallback to those tiers.
 ///
 /// Loop headers consume the validated loop-site metadata produced by
 /// WasmEngine.Validation (stable per-function site ids plus the operand-stack
@@ -211,7 +217,8 @@ type private ScanState =
       Calls: CallInfo[]
       /// Types, canonical ids and fixed table length for indirect calls.
       Shape: ModuleShape
-      /// Declared globals in module index order (imports are rejected).
+      /// Declared globals in module index order; only function imports are
+      /// admitted, so they never shift this index space.
       Globals: GlobalType[]
       /// Whether the module declares linear memory.
       HasMemory: bool
@@ -882,10 +889,11 @@ let private emitCallResult (state: EmitState) (baseDepth: int) (arity: int) (has
         storeSlot state Reg.RAX baseDepth
         state.Depth <- baseDepth + 1
 
-/// Checked direct call to a *defined* function (imports are rejected at
-/// admission). The callee's body entry is read from the module descriptor
-/// table at [instance + LinkTableOffset], 16-byte slots of (body pointer,
-/// canonical type id), and entered with the shared call frame.
+/// Checked direct call to a function of this module, imported or defined. The
+/// callee's body entry is read from the module descriptor table at
+/// [instance + LinkTableOffset], 16-byte slots of (body pointer, canonical type
+/// id), and entered with the shared call frame; an import's body then hands the
+/// call to the host bridge.
 let private emitCall (state: EmitState) (target: int) =
     let info =
         if target < 0 || target >= state.Calls.Length then
@@ -1083,6 +1091,81 @@ and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallb
         state.Chunk.Label label
         emitBranchAction state top depth valueSlot
 
+/// An imported function is one unit in the same module index space and
+/// descriptor table as a defined body, so a direct call, a fixed-table slot or
+/// a re-export reaches it through the same descriptor. It runs the same entry
+/// guard order as the checked pipeline (depth, work, then fuel) and then hands
+/// the call to the instance's existing native host bridge through the
+/// per-invocation packet: slot 0 names the import, slots 1..n carry its i32
+/// arguments, and the published depth is this call's depth minus one, exactly
+/// as the checked import unit does. The transfer uses the *same* hand-assembled
+/// import trampoline the checked tier uses (`checkedBuiltins` in Compile.fs):
+/// the instance is pushed as its single stack argument and the trampoline loads
+/// the per-instance callback pointer, aligns the stack (adding the Windows
+/// shadow space) and calls it. Reusing that adapter keeps one definition of the
+/// boundary; this unit never re-implements or duplicates its prologue. The
+/// bridge copies the arguments before entering user code and refreshes the
+/// borrowed memory backing before it returns; every later linear-memory access
+/// re-reads the instance, so a host `memory.grow` is visible. A host error or
+/// trap sets the shared trap cell; this unit returns 0 without rewriting the
+/// reason, so the entry that reaches managed code rethrows the original error.
+/// No CPS unit or new host field is introduced.
+let private emitImportUnit (charge: int) (index: int) (paramCount: int) (hasResult: bool)
+                           (hostArity: int voption) (importAddr: int64) : byte[] * int * int =
+    let chunk = Chunk()
+    chunk.Label "body"
+    emitBodyPrologue chunk 0
+    emitEntryGuard chunk charge
+    // args points at the invocation's packet; slot 0 is the import index.
+    // A 64-bit store keeps the index whole when the packet slot is reused.
+    chunk.Emit(movRegMemDisp8 Reg.R9 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.ArgsOffset))
+    chunk.Emit(X64.movImm32 Reg.RAX (uint32 index))
+    chunk.Emit(movMemDisp32Reg Reg.R9 0 Reg.RAX)
+    for argument in 0 .. paramCount - 1 do
+        chunk.Emit(mov32RegMemDisp32 Reg.R10 Reg.RBP (paramOffset argument))
+        chunk.Emit(movMemDisp32Reg32 Reg.R9 (int32 (8 * (argument + 1))) Reg.R10)
+    // A call passes depth-1 and an import publishes depth-1 again, so an
+    // import hop costs two levels of the shared depth allowance just as it
+    // does on the checked tier.
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBP 32y)
+    chunk.Emit(X64.subImmBest Reg.R10 1)
+    chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.DepthOffset) Reg.R10)
+    // Enter the shared hand-assembled import trampoline with the instance as
+    // its single stack argument. The trampoline owns the callback-pointer load,
+    // stack alignment and Windows shadow space; the epilogue restores RSP.
+    chunk.Emit(X64.push Reg.RBX)
+    chunk.Emit(X64.movImm64 Reg.RAX (uint64 importAddr))
+    chunk.Emit(X64.callReg Reg.RAX)
+    chunk.Emit(X64.addImm32 Reg.RSP 8)
+    let returned = "importReturned"
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
+    chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
+    chunk.Emit(testRegReg Reg.R11 Reg.R11)
+    chunk.Jump(X64.jeRel32 0, returned)
+    chunk.Jump(X64.jmpRel32 0, "trapPropagate")
+    chunk.Label returned
+    if not hasResult then chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    emitEpilogue chunk
+    match hostArity with
+    | ValueSome arity ->
+        chunk.Label "main"
+        emitHostEntry chunk arity
+    | ValueNone -> ()
+    emitTrap chunk "trapDepth" WasmEngine.ToIR.TrapReason.CallDepth
+    emitTrap chunk "trapFuel" WasmEngine.ToIR.TrapReason.FuelExhausted
+    chunk.Label "trapPropagate"
+    chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    emitEpilogue chunk
+    let labels, bytes = chunk.Finish()
+    if not (labels.ContainsKey "body") then reject "baseline import body label was not emitted"
+    let main =
+        match hostArity with
+        | ValueSome _ ->
+            if not (labels.ContainsKey "main") then reject "baseline import entry labels were not emitted"
+            labels.["main"]
+        | ValueNone -> labels.["body"]
+    bytes, labels.["body"], main
+
 let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (hasResult: bool)
                          (hostArity: int voption) (calls: CallInfo[]) (shape: ModuleShape)
                          (tagged: bool) (maxPages: int)
@@ -1151,13 +1234,37 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
 // Module admission
 // ============================================================================
 
-/// Compile every defined function as one checked unit. The returned tuples are
-/// (native bytes, body entry offset, host entry offset), matching the CPS chunk
-/// shape consumed by CompiledModule.
-let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int) =
+/// Compile every function (imports first, then defined bodies) as one checked
+/// unit. The returned tuples are (native bytes, body entry offset, host entry
+/// offset), matching the CPS chunk shape consumed by CompiledModule. A module
+/// with imports needs the address of the shared import trampoline; it is read
+/// only by import units, so a module without imports never has to materialize
+/// it.
+let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+                     (importAddr: int64) =
     if isNull (box validated) then nullArg (nameof validated)
     let module' = WasmEngine.Validation.moduleAst validated
-    if not module'.Imports.IsEmpty then reject "function imports are not admitted by the baseline emitter"
+    let types = List.toArray module'.Types
+    // Function imports populate the front of the module function index space
+    // and the descriptor table. Only all-i32 parameters with no result or a
+    // single i32 are admitted; a non-function import, a wide result (f64 and
+    // friends) or a bad type index fails closed here rather than at runtime.
+    let importSignatures =
+        module'.Imports
+        |> List.map (fun import ->
+            match import.Desc with
+            | ImportFunc typeIdx ->
+                if typeIdx < 0 || typeIdx >= types.Length then
+                    reject (sprintf "import %s.%s names type index %d out of range" import.Module import.Name typeIdx)
+                let signature = types.[typeIdx]
+                if not (List.forall ((=) I32) signature.Params) then
+                    reject (sprintf "import %s.%s declares a non-i32 parameter" import.Module import.Name)
+                match signature.Results with
+                | [] | [ I32 ] -> signature
+                | [ other ] -> reject (sprintf "import %s.%s result type %A is not admitted" import.Module import.Name other)
+                | _ -> reject (sprintf "import %s.%s declares a multi-value result" import.Module import.Name)
+            | _ -> reject (sprintf "import %s.%s is not a function" import.Module import.Name))
+        |> List.toArray
     // MVP has at most one funcref table, already enforced by the decoder. The
     // instance table is fixed for its lifetime (no table.grow), so its length
     // is a compile-time constant carried in ModuleShape. Active element
@@ -1191,7 +1298,7 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
     let signatures = validated.CallableSignatures
     let charges = WasmEngine.Validation.functionCharges validated
     let code = module'.Code
-    let types = List.toArray module'.Types
+    let importCount = importSignatures.Length
     let tableLength =
         match WasmEngine.Validation.initialTable validated with
         | Some slots -> slots.Length
@@ -1203,60 +1310,80 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
           Canonical = WasmEngine.ToIR.canonicalTypeIds types
           Shapes = typeShapes types
           TableLength = tableLength }
-    let count = code.Length
+    let count = importCount + code.Length
     if signatures.Length <> count then
-        reject "baseline unit count does not match defined function count"
+        reject "baseline unit count does not match the module function index space"
     let chunks = Array.zeroCreate<struct (byte[] * int * int)> count
-    // A direct call names its target by module function index. Imports are
-    // rejected above, so every index is a defined function of this module.
-    let calls =
-        code
-        |> List.map (fun func ->
-            let signature = types.[func.TypeIdx]
+    // A direct call names its target by module function index, where imports
+    // occupy the front exactly as they do in the descriptor table.
+    let calls = Array.zeroCreate<CallInfo> count
+    for importIndex, signature in Array.indexed importSignatures do
+        calls.[importIndex] <-
             { Arity = signature.Params.Length
-              HasResult = not signature.Results.IsEmpty })
-        |> List.toArray
+              HasResult = not signature.Results.IsEmpty }
+    for definedIndex, func in List.indexed code do
+        let signature = types.[func.TypeIdx]
+        calls.[importCount + definedIndex] <-
+            { Arity = signature.Params.Length
+              HasResult = not signature.Results.IsEmpty }
+    // A host entry is emitted only for a function exposed to the host (or to an
+    // exported table); arity < 0 is a private caller-only index. The exposed
+    // boundary must agree with the all-i32 type or it fails closed.
+    let hostArityOf (signature: FuncType) (moduleIndex: int) =
+        let callable = signatures.[moduleIndex]
+        let paramCount = signature.Params.Length
+        if callable.Arity < 0 then ValueNone
+        else
+            if callable.Arity <> paramCount || callable.F64ParameterMask <> 0
+               || callable.I64ParameterMask <> 0
+               || (match callable.Result with ValueNone -> false | ValueSome I32 -> false | _ -> true) then
+                reject (sprintf "function %d host signature disagrees with its i32 type" moduleIndex)
+            ValueSome paramCount
+    if importCount > 0 && importAddr = 0L then
+        reject "function imports require the host import trampoline"
     let mutable total = 0
-    let mutable index = 0
+    for importIndex, signature in Array.indexed importSignatures do
+        let paramCount = signature.Params.Length
+        let hostArity = hostArityOf signature importIndex
+        let charge = charges.[importIndex]
+        if charge <= 0 then reject (sprintf "import %d has no entry charge" importIndex)
+        let bytes, body, main =
+            emitImportUnit charge importIndex paramCount (not signature.Results.IsEmpty) hostArity importAddr
+        total <- total + bytes.Length
+        if total > maxEmittedBytes then
+            reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)
+        chunks.[importIndex] <- struct (bytes, body, main)
+    let mutable definedIndex = 0
     for func in code do
+        let moduleIndex = importCount + definedIndex
         let signature = types.[func.TypeIdx]
         if not (List.forall ((=) I32) signature.Params) then
-            reject (sprintf "function %d declares a non-i32 parameter" index)
+            reject (sprintf "function %d declares a non-i32 parameter" moduleIndex)
         match signature.Results with
         | [] | [I32] -> ()
-        | _ -> reject (sprintf "function %d must return nothing or a single i32" index)
+        | _ -> reject (sprintf "function %d must return nothing or a single i32" moduleIndex)
         let paramCount = signature.Params.Length
-        if paramCount <> calls.[index].Arity then
-            reject (sprintf "function %d call shape disagrees with its type" index)
+        if paramCount <> calls.[moduleIndex].Arity then
+            reject (sprintf "function %d call shape disagrees with its type" moduleIndex)
         let declared =
             func.Locals
             |> List.sumBy (fun local ->
                 if local.Type <> I32 then
-                    reject (sprintf "function %d declares a non-i32 local" index)
+                    reject (sprintf "function %d declares a non-i32 local" moduleIndex)
                 if local.Count < 0 then
-                    reject (sprintf "function %d declares a negative local count" index)
+                    reject (sprintf "function %d declares a negative local count" moduleIndex)
                 local.Count)
-        let callable = signatures.[index]
-        // Arity < 0 means not exposed to the host: a private helper reached
-        // only through direct calls, which needs no host packet entry.
-        let hostArity =
-            if callable.Arity < 0 then ValueNone
-            else
-                if callable.Arity <> paramCount || callable.F64ParameterMask <> 0
-                   || callable.I64ParameterMask <> 0
-                   || (match callable.Result with ValueNone -> false | ValueSome I32 -> false | _ -> true) then
-                    reject (sprintf "function %d host signature disagrees with its i32 type" index)
-                ValueSome paramCount
-        let charge = charges.[index]
-        if charge <= 0 then reject (sprintf "function %d has no entry charge" index)
+        let hostArity = hostArityOf signature moduleIndex
+        let charge = charges.[moduleIndex]
+        if charge <= 0 then reject (sprintf "function %d has no entry charge" moduleIndex)
         let hasResult = not signature.Results.IsEmpty
-        let sites = WasmEngine.Validation.functionLoopSites validated index
+        let sites = WasmEngine.Validation.functionLoopSites validated moduleIndex
         let analysis = analyzeBody paramCount declared sites calls shape globals hasMemory hasResult func.Body
         let bytes, body, main =
             emitFunction maxFrameBytes charge paramCount hasResult hostArity calls shape tagged maxPages analysis func.Body
         total <- total + bytes.Length
         if total > maxEmittedBytes then
             reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)
-        chunks.[index] <- struct (bytes, body, main)
-        index <- index + 1
+        chunks.[moduleIndex] <- struct (bytes, body, main)
+        definedIndex <- definedIndex + 1
     chunks, total
