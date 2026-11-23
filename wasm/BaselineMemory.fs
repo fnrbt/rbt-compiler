@@ -6,18 +6,16 @@
 /// the u32 address operand at the given slot, adds the full unsigned static
 /// offset, proves `address + offset + width <= current length` in 64 bits,
 /// scales the logical address by four for an exported tagged backing, and
-/// leaves R11 = the byte to access (with the tag scale applied) and RAX = the
-/// scaled logical address, jumping to the shared `trapOutOfBounds` stub on
-/// failure. This module never recomputes bounds or a base pointer.
+/// leaves the byte address in RAX for tagged memory or R11 for private memory,
+/// jumping to the shared `trapOutOfBounds` stub on failure. This module never
+/// recomputes bounds or a base pointer.
 ///
 /// Values are raw bits in 8-byte operand slots: i32/f32 use the low 32 bits
 /// (i32 results are canonical, upper half clear), i64/f64 use all 64. Native
 /// private memory is addressed directly. An exported memory stores one 32-bit
-/// Smi slot `(byte << 3) | 1` per logical byte, so a tagged access decodes or
-/// encodes each byte through its own slot; this keeps unaligned and
-/// overlapping accesses in byte order and never reads a neighbour. Narrow
-/// loads widen by their wasm signedness (i64.load32_s is a MOVSXD); stores
-/// truncate, writing the high byte first.
+/// Smi slot `(byte << 3) | 1` per logical byte. Shared tagged tails preserve
+/// byte order and leave neighbouring slots untouched. Narrow loads widen by
+/// their wasm signedness (i64.load32_s is a MOVSXD); stores truncate.
 module WasmEngine.BaselineMemory
 
 open Js.Asm.Encoding
@@ -144,18 +142,11 @@ let private nativeStore (ctx: EmitContext) (width: int) =
     | 1 -> emit (movMemReg8 Reg.R11 Reg.RDX)
     | _ -> invalidArg "width" "unreachable memory width"
 
-/// Tagged load: low byte first, four bytes per Smi slot. 64-bit shifts keep
-/// bytes 4..7 meaningful (a 32-bit shift by 32 is a no-op under x86's count
-/// mask); a signed narrow load then sign-extends within its width.
+/// The shared tail decodes the checked tagged address in RAX into raw bits.
+/// Widen signed narrow results after decoding, preserving canonical i32s.
 let private taggedLoad (ctx: EmitContext) (width: int) (signed: bool) (result: ValType) =
     let emit = ctx.Chunk.Emit
-    emit (mov32RegMemDisp32 Reg.RAX Reg.R11 0)
-    emit (X64.shrImm Reg.RAX 3)
-    for i in 1 .. width - 1 do
-        emit (mov32RegMemDisp32 Reg.RCX Reg.R11 (int32 (i * 4)))
-        emit (X64.shrImm Reg.RCX 3)
-        emit (X64.shlImm Reg.RCX (i * 8))
-        emit (orRegReg Reg.RAX Reg.RCX)
+    emit (WasmEngine.WasmPack.taggedLoadTail width)
     if signed && width < 8 then
         if result = I32 then
             // 32-bit shifts keep RAX's upper half zero for a canonical i32.
@@ -167,18 +158,9 @@ let private taggedLoad (ctx: EmitContext) (width: int) (signed: bool) (result: V
             emit (X64.shlImm Reg.RAX shift)
             emit (X64.sarImm Reg.RAX shift)
 
-/// Tagged store: high byte first so a partial overwrite of the assembly
-/// register cannot damage a byte not yet written. Each byte is one Smi slot
-/// `(byte << 3) | 1`; untaken neighbour slots are left untouched.
+/// The shared tail encodes the low bytes of RDX at the checked address in RAX.
 let private taggedStore (ctx: EmitContext) (width: int) =
-    let emit = ctx.Chunk.Emit
-    for i in width - 1 .. -1 .. 0 do
-        emit (X64.movRegReg Reg.RAX Reg.RDX)
-        if i <> 0 then emit (X64.shrImm Reg.RAX (i * 8))
-        emit (andImm32 Reg.RAX 255)
-        emit (X64.shlImm Reg.RAX 3)
-        emit (X64.orImm32 Reg.RAX 1)
-        emit (movMemDisp32Reg32 Reg.R11 (int32 (i * 4)) Reg.RAX)
+    ctx.Chunk.Emit (WasmEngine.WasmPack.taggedStoreTail width)
 
 /// Emit one load/store. Returns false (context untouched) for instructions
 /// this helper does not own; otherwise applies exactly the classified pops and

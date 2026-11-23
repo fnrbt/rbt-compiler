@@ -123,13 +123,22 @@ let private packedReg opcode (dst: Xmm) (src: Xmm) =
 
 let private shiftWordsLeft (dst: Xmm) (bits: byte) =
     [| 0x66uy; 0x0Fuy; 0x71uy; modrm 0b11 6 (int dst); bits |]
+let private shiftDwordsRight (dst: Xmm) (bits: byte) =
+    [| 0x66uy; 0x0Fuy; 0x72uy; modrm 0b11 2 (int dst); bits |]
 
 let private encodeStoreTail widthBytes =
-    if widthBytes = 1 then
-        [| [| 0x0Fuy; 0xB6uy; 0xCAuy |]    // movzx ecx, dl
-           X64.shlImm Reg.RCX 3             // shl rcx, 3
-           X64.orImmBest Reg.RCX 1          // or rcx, 1 (Smi tag)
-           movMemDisp8Reg32 Reg.RAX 0y Reg.RCX |] // mov dword [rax], ecx
+    if widthBytes <= 2 then
+        // A narrow store touches precisely its one or two tagged slots.
+        [| for i = 0 to widthBytes - 1 do
+               yield [| 0x0Fuy; 0xB6uy; 0xCAuy |] // movzx ecx,dl
+               yield X64.shlImm Reg.RCX 3
+               yield X64.orImmBest Reg.RCX 1
+               if i = 0 then
+                   yield movMemReg32 Reg.RAX Reg.RCX
+               else
+                   yield movMemDisp8Reg32 Reg.RAX 4y Reg.RCX
+               if i = 0 && widthBytes = 2 then
+                   yield X64.shrImm Reg.RDX 8 |]
         |> Array.concat
     else
         // Form up to eight tagged words together, then widen them to slots.
@@ -150,22 +159,59 @@ let private encodeStoreTail widthBytes =
            yield packedReg 0x61uy Xmm.Xmm0 Xmm.Xmm1 // punpcklwd
            // All slots contain Smis. Unaligned stores must cover exactly
            // the checked range: no GC barrier, no padding written.
-           if widthBytes = 2 then
-               yield [| 0x66uy; 0x0Fuy; 0xD6uy; 0x00uy |] // movq [rax], xmm0
-           else
-               yield [| 0xF3uy; 0x0Fuy; 0x7Fuy; 0x00uy |] |] // movdqu [rax], xmm0
+           yield [| 0xF3uy; 0x0Fuy; 0x7Fuy; 0x00uy |] |] // movdqu [rax], xmm0
         |> Array.concat
 
 let private encodeLoadTail widthBytes =
-    [| yield movReg32MemDisp8 Reg.RDX Reg.RAX 0y
-       yield X64.shrImm Reg.RDX 3
-       for i = 1 to widthBytes - 1 do
-           yield movReg32MemDisp8 Reg.RCX Reg.RAX (sbyte (4 * i))
-           yield X64.shrImm Reg.RCX 3
-           yield X64.shlImm Reg.RCX (8 * i)
-           yield orRegReg Reg.RDX Reg.RCX
-       yield X64.movRegReg Reg.RAX Reg.RDX |]
-    |> Array.concat
+    if widthBytes <= 2 then
+        [| if widthBytes = 2 then
+               yield movReg32MemDisp8 Reg.RCX Reg.RAX 4y
+               yield X64.shrImm Reg.RCX 3
+               yield X64.shlImm Reg.RCX 8
+           yield movReg32Mem Reg.RAX Reg.RAX
+           yield X64.shrImm Reg.RAX 3
+           if widthBytes = 2 then
+               yield orRegReg Reg.RAX Reg.RCX |]
+        |> Array.concat
+    else
+        // Each 16-byte load covers exactly four tagged slots. After removing
+        // the Smi tag, signed word packing cannot saturate values 0..255;
+        // unsigned byte packing retains zero bytes and every high byte.
+        [| yield [| 0xF3uy; 0x0Fuy; 0x6Fuy; 0x00uy |] // movdqu xmm0,[rax]
+           yield shiftDwordsRight Xmm.Xmm0 3uy
+           if widthBytes = 8 then
+               yield [| 0xF3uy; 0x0Fuy; 0x6Fuy; 0x48uy; 16uy |] // movdqu xmm1,[rax+16]
+               yield shiftDwordsRight Xmm.Xmm1 3uy
+               yield packedReg 0x6Buy Xmm.Xmm0 Xmm.Xmm1 // packssdw
+           else
+               yield packedReg 0x6Buy Xmm.Xmm0 Xmm.Xmm0
+           yield packedReg 0x67uy Xmm.Xmm0 Xmm.Xmm0 // packuswb
+           if widthBytes = 8 then
+               yield movqRegXmm Reg.RAX Xmm.Xmm0
+           else
+               yield movdReg32Xmm Reg.RAX Xmm.Xmm0 |]
+        |> Array.concat
+
+// Reuse the same immutable instruction bytes from the inline pack and other
+// clients; constructing a tail at each access would allocate during codegen.
+let private loadTails = [| for width in [| 1; 2; 4; 8 |] -> encodeLoadTail width |]
+let private storeTails = [| for width in [| 1; 2; 4; 8 |] -> encodeStoreTail width |]
+
+let internal taggedLoadTail (width: int) : byte[] =
+    match width with
+    | 1 -> loadTails.[0]
+    | 2 -> loadTails.[1]
+    | 4 -> loadTails.[2]
+    | 8 -> loadTails.[3]
+    | _ -> invalidArg (nameof width) "Unsupported tagged Wasm load width"
+
+let internal taggedStoreTail (width: int) : byte[] =
+    match width with
+    | 1 -> storeTails.[0]
+    | 2 -> storeTails.[1]
+    | 4 -> storeTails.[2]
+    | 8 -> storeTails.[3]
+    | _ -> invalidArg (nameof width) "Unsupported tagged Wasm store width"
 
 // Called only after the bounds guard. Reload the backing pointer from the
 // instance on each access so memory.grow and imported calls cannot stale it.
@@ -201,7 +247,7 @@ let private emitStore (tail: byte[]) writeResult (args: InlineEmitArgs) =
     | _ -> invalidOp "Invalid tagged Wasm store operands"
 
 let private store widthBytes : InlineBuiltin =
-    let tail = encodeStoreTail widthBytes
+    let tail = taggedStoreTail widthBytes
     { Name = storeBuiltinName widthBytes
       IsPrefix = false
       Emit = emitStore tail true
@@ -216,7 +262,7 @@ let private store widthBytes : InlineBuiltin =
       CallSafepoint = (fun _ _ -> Some false) }
 
 let private load widthBytes : InlineBuiltin =
-    let tail = encodeLoadTail widthBytes
+    let tail = taggedLoadTail widthBytes
     { Name = loadBuiltinName widthBytes
       IsPrefix = false
       Emit = emitLoad tail

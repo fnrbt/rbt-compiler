@@ -140,9 +140,12 @@ operation allocates or calls out while holding the backing address.
 
 These primitives use the same additive pack interface as JS and F#. Neither
 the generic optimizer nor the other frontends need to know the slot layout.
-Private memory uses ordinary loads and stores rather than tagged slots. Both
-checked CPS representations use the Wasm pack for address calculation;
-the baseline compiler uses neither set of primitives.
+Private memory uses ordinary loads and stores rather than tagged slots. The
+baseline emitter does its own bounds checks without going through CPS. After
+a successful tagged check, both tiers emit the same cached conversion bytes.
+For a 4- or 8-byte load, SSE2 shifts four tagged slots per vector and packs
+the byte lanes in little-endian order. It reads exactly the checked slots,
+including at the last legal address. Each tier widens signed results itself.
 
 The logical address is `u64(u32(address)) + u64(u32(staticOffset))`, not a
 wrapping i32 add. Each guard compares `logicalAddress + width` to the current
@@ -152,9 +155,12 @@ the instance and logical offset as operands: its emitter forms the scaled
 address and consumes it without an intermediate IR binding. Neither length
 nor base can be reused across growth or host calls.
 
-Checked loads and stores keep their individual bounds checks in execution
-order. Failure branches to one out-of-bounds exit in the current function
-or OSR entry; it sets the trap reason and returns zero. A unit without
+In CPS, an earlier successful access at `base + offset` proves any subsequent
+access with the **same captured base** and no greater `offset + width` in that
+straight-line segment. Branches, loop entries, calls and growth discard these
+facts. No later check moves ahead of an earlier store. Failure branches to one
+out-of-bounds exit in the current function or OSR entry, which sets the trap
+reason and returns zero. A unit without
 checked accesses has no such exit. Core-to-CFG branches directly to a
 valueless break target when the edge need not unwind a catch frame.
 

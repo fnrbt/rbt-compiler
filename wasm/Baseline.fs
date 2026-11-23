@@ -651,29 +651,34 @@ let private emitMemoryGrow (state: EmitState) =
     storeRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
     state.Ctx.Types.[state.Ctx.Depth - 1] <- I32
 
+// The address stays in RAX for the successful access. Compare the length
+// in memory against the exclusive end in RCX, so JB still takes the trap.
+let private lengthAgainstEnd =
+    [| 0x48uy; 0x39uy; 0x4Buy; byte (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset) |] // cmp [rbx+disp8],rcx
+let private taggedBaseAddress = leaRegSib Reg.RAX Reg.R11 Reg.RAX 4
+let private checkedEndAndLength =
+    Array.init 9 (fun width -> Array.append [| 0x48uy; 0x8Duy; 0x48uy; byte width |] lengthAgainstEnd) // lea rcx,[rax+width]; cmp
+
 /// Compute the effective logical address and prove it before touching memory.
-/// RAX = zero-extended u32 address + full unsigned static offset + width. The
-/// offset cannot use ADD r64,imm32: that sign-extends its immediate, so
-/// 0x80000000 would add -2^31. MOV r32,imm32 zero-extends instead. Every sum
-/// is 64-bit and every operand is at most 2^32-1, so address + offset + width
+/// Arithmetic stays 64-bit after zero-extending the dynamic address.
+/// A positive i32 displacement can use ADD r64,imm32 directly; larger u32
+/// offsets must be zero-extended rather than sign-extended. Thus the sum
 /// never wraps. The current length is read from the instance for this access
 /// (memory can be grown between accesses), and only after the unsigned check
 /// `effective + width <= length` passes is the current base loaded. On tagged
 /// backing the logical address is scaled by four only after the check.
 let private emitCheckedBase (chunk: Chunk) (tagged: bool) (memArg: MemArg) (addressSlot: int) (widthBytes: int) =
-    chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP (slotOffset addressSlot))
-    if memArg.Offset <> 0 then
+    chunk.EmitSlot(Reg.RAX, addressSlot, false, true)
+    if memArg.Offset > 0 then chunk.Emit(X64.addImmBest Reg.RAX (int32 memArg.Offset))
+    elif memArg.Offset <> 0 then
         chunk.Emit(X64.movImm32 Reg.R11 (uint32 memArg.Offset))
         chunk.Emit(X64.addRegReg Reg.RAX Reg.R11)
     // RCX = last byte exclusive; RAX stays the logical address for the access.
-    chunk.Emit(X64.movRegReg Reg.RCX Reg.RAX)
-    chunk.Emit(X64.addImmBest Reg.RCX (int32 widthBytes))
-    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset))
-    chunk.Emit(X64.cmpRegReg Reg.R10 Reg.RCX)
+    chunk.Emit checkedEndAndLength.[widthBytes]
     chunk.Jump(jbRel32 (), Traps.OutOfBounds)
-    if tagged then chunk.Emit(shlRegImm8 Reg.RAX 2uy)
     chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryOffset))
-    chunk.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    if tagged then chunk.Emit taggedBaseAddress
+    else chunk.Emit(X64.addRegReg Reg.R11 Reg.RAX)
 
 let private emitTrap (chunk: Chunk) (label: string) (reason: int64) =
     chunk.Label label

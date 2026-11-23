@@ -45,12 +45,16 @@ type Chunk() =
         if is64 then code.Add(if high then 0x4Cuy else 0x48uy)
         elif high then code.Add 0x44uy
         code.Add(if isLoad then 0x8Buy else 0x89uy)
-        code.Add(modrm 0b10 (Reg.low3 reg) 5)
-        let disp = uint32 (-16 - 8 * index)
-        code.Add(byte disp)
-        code.Add(byte (disp >>> 8))
-        code.Add(byte (disp >>> 16))
-        code.Add(byte (disp >>> 24))
+        let disp = -16 - 8 * index
+        if disp >= -128 && disp <= 127 then
+            code.Add(modrm 0b01 (Reg.low3 reg) 5)
+            code.Add(byte disp)
+        else
+            code.Add(modrm 0b10 (Reg.low3 reg) 5)
+            code.Add(byte disp)
+            code.Add(byte (disp >>> 8))
+            code.Add(byte (disp >>> 16))
+            code.Add(byte (disp >>> 24))
 
     member _.Label(name: string) =
         if labels.ContainsKey name then failwithf "Duplicate baseline label %s" name
@@ -109,9 +113,8 @@ module Traps =
 /// Linear-memory services supplied by the baseline emitter. `CheckedBase`
 /// proves `u32 address + u32 static offset + width <= current length` in
 /// 64-bit arithmetic, jumps to `Traps.OutOfBounds` when it does not, and on
-/// success leaves `R11` = the first byte of the access and `RAX` = the
-/// logical address already scaled by four for tagged (Smi-per-byte) backing.
-/// `addressSlot` is an absolute operand slot.
+/// success returns the first physical byte in RAX for tagged backing or R11
+/// for private memory, preserving RDX (store value). `addressSlot` is absolute.
 type MemoryContext =
     { Tagged: bool
       /// This module's checked page maximum (Validation.memoryMaxPages).

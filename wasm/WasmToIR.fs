@@ -97,6 +97,9 @@ type CheckedMemory = {
     RemainingDepth: Ident.Ident
     /// Set during translation; functions with no checked accesses need no exit.
     mutable HasBoundsGuard: bool
+    /// Largest checked (u32 static offset + width) for each captured i32 base
+    /// on the current straight-line success path. Never caches a backing address.
+    mutable CheckedEnds: System.Collections.Generic.Dictionary<Ident.Ident, int64> voption
 }
 
 /// Block kind for control flow
@@ -390,22 +393,45 @@ let private memoryLength memory =
 
 let private memoryPages memory = HL.Op(IShrU W64, [memoryLength memory; HL.Const 16L])
 
+// Decide while scanning instructions forward, not when their wrappers are
+// applied in reverse. A successful earlier access proves every smaller end
+// for that same captured base. Never hoist a later check above a side effect.
+let private needsBoundsGuard (memory: CheckedMemory) (memArg: Wasm.MemArg) widthBytes addr =
+    match addr with
+    | HL.Var baseValue ->
+        let ending = int64 (uint32 memArg.Offset) + int64 widthBytes
+        let ends =
+            match memory.CheckedEnds with
+            | ValueSome ends -> ends
+            | ValueNone ->
+                let ends = System.Collections.Generic.Dictionary<Ident.Ident, int64>()
+                memory.CheckedEnds <- ValueSome ends
+                ends
+        match ends.TryGetValue baseValue with
+        | true, previous when previous >= ending -> false
+        | _ -> ends.[baseValue] <- ending; true
+    | _ -> true
+
 /// The pack keeps the full unsigned u32 offset in a u64 effective address.
 /// Only the successful branch reads the current backing pointer; growth or an
 /// import can change both the length and the base between checked accesses.
 let private checkedAddress (ctx: Context) (memory: CheckedMemory)
-                           (memArg: Wasm.MemArg) widthBytes addr success =
-    memory.HasBoundsGuard <- true
+                           (memArg: Wasm.MemArg) widthBytes addr guard success =
     let effective = Ident.genStated (fresh ctx "effective") ValueKind.Int
     let builtin name args =
         HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics name args
     let offset = HL.Const (int64 (uint32 memArg.Offset))
-    let inBounds =
-        builtin WasmEngine.WasmPack.inBoundsBuiltinName
-            [memory.Instance; HL.Var effective; HL.Const (int64 widthBytes);
-             HL.Const (int64 InstanceLayout.MemoryLengthOffset)]
-    HL.Let([effective], builtin WasmEngine.WasmPack.effectiveBuiltinName [addr; offset],
-           HL.IfRawBool(inBounds, success (HL.Var effective), HL.Break(ctx.ColdExitDepth, [])))
+    let access = success (HL.Var effective)
+    let body =
+        if not guard then access
+        else
+            memory.HasBoundsGuard <- true
+            let inBounds =
+                builtin WasmEngine.WasmPack.inBoundsBuiltinName
+                    [memory.Instance; HL.Var effective; HL.Const (int64 widthBytes);
+                     HL.Const (int64 InstanceLayout.MemoryLengthOffset)]
+            HL.IfRawBool(inBounds, access, HL.Break(ctx.ColdExitDepth, []))
+    HL.Let([effective], builtin WasmEngine.WasmPack.effectiveBuiltinName [addr; offset], body)
 
 let private backingAddress memory effective =
     HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
@@ -433,8 +459,9 @@ let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
     | None -> pushEvaluated ctx (extend (HL.Load(width, kind, memAddr ctx memArg addr)))
     | Some memory ->
         let value = Ident.genStated (fresh ctx "operand") ValueKind.Int
+        let guard = needsBoundsGuard memory memArg widthBytes addr
         let wrap body =
-            checkedAddress ctx memory memArg widthBytes addr (fun effective ->
+            checkedAddress ctx memory memArg widthBytes addr guard (fun effective ->
                 let bits =
                     if memory.TaggedBytes then loadTaggedBytes memory effective widthBytes
                     else HL.Load(width, kind, backingAddress memory effective)
@@ -442,14 +469,14 @@ let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
         wrap, push ctx (HL.Var value)
 
 let private translateStore (ctx: Context) memArg width widthBytes addr value =
-    let wrap body =
-        match ctx.CheckedMemory with
-        | None -> HL.Seq(HL.Store(width, memAddr ctx memArg addr, value), body)
-        | Some memory ->
-            checkedAddress ctx memory memArg widthBytes addr (fun effective ->
+    match ctx.CheckedMemory with
+    | None -> fun body -> HL.Seq(HL.Store(width, memAddr ctx memArg addr, value), body)
+    | Some memory ->
+        let guard = needsBoundsGuard memory memArg widthBytes addr
+        fun body ->
+            checkedAddress ctx memory memArg widthBytes addr guard (fun effective ->
                 if memory.TaggedBytes then storeTaggedBytes memory effective widthBytes value body
                 else HL.Seq(HL.Store(width, backingAddress memory effective, value), body))
-    wrap
 
 let private descriptor memory offset =
     HL.PtrAdd(instancePointer memory.Instance InstanceLayout.LinkTableOffset, offset)
@@ -477,6 +504,7 @@ let private translateCall (ctx: Context) (funcType: Wasm.FuncType)
         if not funcType.Results.IsEmpty then pushEvaluated ctx callExpr
         else (fun body -> HL.Seq(callExpr, body)), ctx
     | Some memory ->
+        memory.CheckedEnds <- ValueNone
         let value = Ident.genStated (fresh ctx "call_result") ValueKind.Int
         let wrap body =
             HL.Let([value], callExpr,
@@ -841,6 +869,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         match ctx.CheckedMemory with
         | None -> id, push rest (HL.Const -1L)
         | Some memory ->
+            memory.CheckedEnds <- ValueNone
             let old = Ident.genStated (fresh ctx "old_pages") ValueKind.Int
             let requested = Ident.genStated (fresh ctx "requested_pages") ValueKind.Int
             // A bounded page count plus a zero-extended u32 cannot overflow u64.
@@ -1384,6 +1413,7 @@ let private i32Condition value = HL.Op(ICmp(W32, Ne), [value; HL.Const 0L])
 /// The validator checks even a stack-polymorphic suffix after a transfer;
 /// it has no execution path and must not be translated as operand accesses.
 let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
+    memory.CheckedEnds <- ValueNone
     let wraps = ResizeArray<HL.Expr -> HL.Expr>()
     let mutable operands = resetLocalSnapshots ctx
     let mutable remaining = instrs
@@ -1524,7 +1554,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
             instancePointer instance InstanceLayout.MemoryOffset,
             Some { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
                    Instance = instance; RemainingDepth = Ident.genStated "depth" ValueKind.Int
-                   HasBoundsGuard = false }
+                   HasBoundsGuard = false; CheckedEnds = ValueNone }
         | None -> HL.Var contextParam, None
     let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
     let bodyLocalCount = func.Locals |> List.sumBy (fun local -> local.Count)
@@ -1612,7 +1642,8 @@ let private checkedImport (layout: CheckedModule) index (signature: Wasm.FuncTyp
         let result = Ident.genStated "import_result" ValueKind.Int
         let parameters = signature.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
         let memory = { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
-                       Instance = HL.Var instance; RemainingDepth = depth; HasBoundsGuard = false }
+                       Instance = HL.Var instance; RemainingDepth = depth; HasBoundsGuard = false
+                       CheckedEnds = ValueNone }
         let store i value =
             HL.Store(W64, HL.PtrAdd(HL.Var args, HL.Const (8L * int64 i)), value)
         let call = HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics InstanceLayout.ImportBuiltin [memory.Instance]
@@ -1891,7 +1922,8 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                     let depth = Ident.genStated "depth" ValueKind.Int
                     let memory =
                         { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
-                          Instance = HL.Var instance; RemainingDepth = depth; HasBoundsGuard = false }
+                          Instance = HL.Var instance; RemainingDepth = depth; HasBoundsGuard = false
+                          CheckedEnds = ValueNone }
                     let paramLocals =
                         funcType.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "param_%d" i) ValueKind.Int)
                     let bodyLocals =

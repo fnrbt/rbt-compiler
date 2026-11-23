@@ -1671,10 +1671,50 @@ let testStateDifferential () =
               (3, [ I32Const 19; I64Load ma
                     I32Const 20; I32Const 0x10; I32Store8 ma
                     I32Const 19; I64Load ma; I64Xor ])
-              (4, [ LocalGet 0; LocalGet 1; I32Store ma ]) ]
+              (4, [ LocalGet 0; LocalGet 1; I32Store ma ])
+              (2, [ LocalGet 0; I32Const 0xDB; I32Store8 ma; LocalGet 0; I64Load ma ])
+              (2, [ LocalGet 0; I64Load ma; Drop; I32Const 65532; LocalSet 0
+                    LocalGet 0; I64Load ma ])
+              (2, [ I32Const 0; If(BlockEmpty, [ LocalGet 0; I64Load ma; Drop ], [])
+                    LocalGet 0; I64Load ma ]) ]
             [] [ { Min = 1; Max = Some 1 } ]
             [ ("m", ExportMem 0); ("wide", ExportFunc 0); ("ordered", ExportFunc 1)
-              ("load", ExportFunc 2); ("loadAfterStore", ExportFunc 3); ("store32", ExportFunc 4) ]
+              ("load", ExportFunc 2); ("loadAfterStore", ExportFunc 3); ("store32", ExportFunc 4)
+              ("writeThenRead", ExportFunc 5); ("rebind", ExportFunc 6); ("join", ExportFunc 7) ]
+    bothTiers "exported wide lanes and bounds" wideStoreMemory (fun tier module' ->
+        let len = 65536
+        let words = Marshal.AllocHGlobal((len + 8) * sizeof<int>)
+        try
+            NativeMemory.Clear(words.ToPointer(), unativeint ((len + 8) * sizeof<int>))
+            use instance = module'.Instantiate(words, len)
+            let call index args = instance.Invoke(index, args, words, len)
+            let tagged byte = (byte <<< 3) ||| 1
+            let bytes = [ 0x10; 0x32; 0x54; 0x76; 0x98; 0xBA; 0xDC; 0xFE ]
+            call 0 [| 3L; -81985529216486896L |] |> ignore
+            for lane, byte in List.indexed bytes do
+                assertEqual (sprintf "%s i64 store lane %d" tier lane)
+                    (tagged byte) (Marshal.ReadInt32(words, (3 + lane) * sizeof<int>))
+            assertEqual (tier + " unaligned i64 load preserves high lanes")
+                -81985529216486896L (call 2 [| 3L |])
+            for lane in 0 .. 11 do
+                Marshal.WriteInt32(words, (len - 4 + lane) * sizeof<int>, tagged (0x40 + lane))
+            assertTrap (tier + " crossing-end i64 load traps") WasmCompile.Trap.OutOfBounds
+                (fun () -> call 2 [| int64 (len - 7) |] |> ignore)
+            assertTrap (tier + " crossing-end i64 store traps") WasmCompile.Trap.OutOfBounds
+                (fun () -> call 0 [| int64 (len - 4); -1L |] |> ignore)
+            for lane in 0 .. 11 do
+                assertEqual (sprintf "%s crossing-end i64 preserves lane %d" tier lane)
+                    (tagged (0x40 + lane)) (Marshal.ReadInt32(words, (len - 4 + lane) * sizeof<int>))
+            assertTrap (tier + " smaller check does not license a wider access") WasmCompile.Trap.OutOfBounds
+                (fun () -> call 5 [| int64 (len - 4) |] |> ignore)
+            assertEqual (tier + " successful store before later trap remains visible")
+                (tagged 0xDB) (Marshal.ReadInt32(words, (len - 4) * sizeof<int>))
+            assertTrap (tier + " new local value needs its own check") WasmCompile.Trap.OutOfBounds
+                (fun () -> call 6 [| 0L |] |> ignore)
+            assertTrap (tier + " untaken check does not dominate join") WasmCompile.Trap.OutOfBounds
+                (fun () -> call 7 [| int64 (len - 4) |] |> ignore)
+        finally
+            Marshal.FreeHGlobal words)
     use wideModule = compileTier "cps" "exported wide stores" wideStoreMemory
     assertEqual "exported wide stores cps tier" "cps" wideModule.CompilationTier
     let wideLen = 65536
