@@ -5,8 +5,13 @@
 /// single i32, with only integer (i32) locals, and lowers structured control
 /// (block / loop / if-else / br / br_if / br_table / return / unreachable),
 /// locals, `drop`, i32 comparisons, the wrapping integer
-/// arithmetic/bitwise/shift families and checked direct calls to defined
-/// functions directly to x64. A direct call uses the module descriptor slot
+/// arithmetic/bitwise/shift families, checked direct calls to defined
+/// functions directly to x64. It also lowers i32 `global.get`/`global.set`
+/// (i32 globals only; writes require a mutable global) and the checked i32
+/// linear-memory loads/stores at widths 1, 2 and 4, signed or unsigned. Each
+/// access proves `u32 address + u32 offset + width <= memory length` in 64-bit
+/// before touching memory; an exported memory is addressed through its tagged
+/// byte backing. A direct call uses the module descriptor slot
 /// of its (exported or private) target; imports and indirect calls are
 /// rejected. Anything else is rejected by name; there is no lowering through
 /// IR, CPS or the optimizing code generator, and no fallback to those tiers.
@@ -143,6 +148,10 @@ type private ScanState =
       Sites: LoopSite[]
       /// Shape of every defined function, indexed by module function index.
       Calls: CallInfo[]
+      /// Declared globals in module index order (imports are rejected).
+      Globals: GlobalType[]
+      /// Whether the module declares linear memory.
+      HasMemory: bool
       Loops: Dictionary<Instr, LoopSiteUse>
       /// Keyed by reference identity of a Block/Loop/If node: whether control
       /// can reach the code just after that construct (fallthrough or a branch
@@ -184,6 +193,26 @@ let private callInfo (state: ScanState) target =
         reject (sprintf "call target %d is out of range" target)
     state.Calls.[target]
 
+/// A global access is admitted only for an in-range i32 global, and a write
+/// only when the global is mutable. This runs for dead code too, so a global
+/// whose type this emitter cannot honour fails the whole body.
+let private checkGlobal (state: ScanState) (index: int) (writing: bool) =
+    if index < 0 || index >= state.Globals.Length then
+        reject (sprintf "global index %d is out of range" index)
+    let global' = state.Globals.[index]
+    if global'.ValType <> I32 then
+        reject (sprintf "global %d has type %A; the baseline emitter admits only i32" index global'.ValType)
+    if writing && not global'.Mutable then
+        reject (sprintf "global %d is immutable and cannot be written" index)
+
+/// A linear-memory access requires a declared memory. The validated AST keeps
+/// the u32 static offset as an int32 bit pattern (Validation.memarg), so it is
+/// consumed with `uint32` exactly as the checked tier does; 0x80000000 must
+/// stay 2^31 rather than become -2^31.
+let private checkMemory (state: ScanState) (_memArg: MemArg) =
+    if not state.HasMemory then
+        reject "a linear-memory access requires a declared memory"
+
 /// Reject any instruction outside the admitted surface. Runs once for the whole
 /// body, including stack-polymorphic dead code (validated but never executed).
 let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (instr: Instr) =
@@ -193,6 +222,11 @@ let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (i
     | I32Add | I32Sub | I32Mul | I32And | I32Or | I32Xor | I32Shl | I32ShrS | I32ShrU
     | Br _ | BrIf _ | BrTable _ | Return | Unreachable -> ()
     | LocalGet index | LocalSet index | LocalTee index -> noteLocal paramCount declared index
+    | GlobalGet index -> checkGlobal state index false
+    | GlobalSet index -> checkGlobal state index true
+    | I32Load memArg | I32Load8S memArg | I32Load8U memArg
+    | I32Load16S memArg | I32Load16U memArg -> checkMemory state memArg
+    | I32Store memArg | I32Store8 memArg | I32Store16 memArg -> checkMemory state memArg
     | Call target -> callInfo state target |> ignore
     | Block(bt, body) ->
         blockResult bt |> ignore
@@ -248,6 +282,18 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
                 d <- d - 1
             | LocalTee index ->
                 noteLocal paramCount declared index
+            | GlobalGet index ->
+                checkGlobal state index false
+                d <- d + 1
+                bumpDepth state d
+            | GlobalSet index ->
+                checkGlobal state index true
+                d <- d - 1
+            | I32Load memArg | I32Load8S memArg | I32Load8U memArg
+            | I32Load16S memArg | I32Load16U memArg -> checkMemory state memArg
+            | I32Store memArg | I32Store8 memArg | I32Store16 memArg ->
+                checkMemory state memArg
+                d <- d - 2
             | Drop -> d <- d - 1
             | I32Eqz -> ()
             | I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I32GeS | I32GeU ->
@@ -312,12 +358,15 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
             scanDead state paramCount declared instr
     d, live
 
-let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (calls: CallInfo[]) (hasResult: bool) (body: Instr list) : Analysis =
+let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (calls: CallInfo[])
+                        (globals: GlobalType[]) (hasMemory: bool) (hasResult: bool) (body: Instr list) : Analysis =
     let state =
         { MaxDepth = 0
           SiteCursor = 0
           Sites = sites
           Calls = calls
+          Globals = globals
+          HasMemory = hasMemory
           Loops = Dictionary<Instr, LoopSiteUse>(HashIdentity.Reference)
           Exits = Dictionary<Instr, bool>(HashIdentity.Reference)
           Frames = Array.zeroCreate<ScanFrame> MaxControlNesting }
@@ -362,6 +411,8 @@ type private EmitState =
       Calls: CallInfo[]
       /// Whether this body's function returns one i32 (false for void).
       HasResult: bool
+      /// An exported memory backs each logical byte with a tagged Smi slot.
+      Tagged: bool
       Loops: Dictionary<Instr, LoopSiteUse>
       Exits: Dictionary<Instr, bool>
       /// Active construct frames; innermost at Frames.[top-1].
@@ -413,6 +464,106 @@ let private emitLocalSet (state: EmitState) index =
 let private emitLocalTee (state: EmitState) index =
     loadSlot state Reg.RAX (state.Depth - 1)
     storeLocal state index
+
+/// JB rel32. The shared encoder exposes signed branches only; a linear-memory
+/// bound is unsigned, so the condition is encoded here (same 6-byte shape the
+/// Chunk patches).
+let private jbRel32 () = [| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |]
+
+/// Global slots live at [instance + GlobalsOffset + index*8] as the checked
+/// tier addresses them; the emitter reads and writes the low i32 word.
+let private emitGlobalGet (state: EmitState) index =
+    state.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.GlobalsOffset))
+    state.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.R11 (int32 (index * 8)))
+    pushValue state
+
+let private emitGlobalSet (state: EmitState) index =
+    state.Depth <- state.Depth - 1
+    loadSlot state Reg.RAX state.Depth
+    state.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.GlobalsOffset))
+    state.Chunk.Emit(movMemDisp32Reg32 Reg.R11 (int32 (index * 8)) Reg.RAX)
+
+/// Compute the effective logical address and prove it before touching memory.
+/// RAX = zero-extended u32 address + full unsigned static offset + width. The
+/// offset cannot use ADD r64,imm32: that sign-extends its immediate, so
+/// 0x80000000 would add -2^31. MOV r32,imm32 zero-extends instead. Every sum
+/// is 64-bit and every operand is at most 2^32-1, so address + offset + width
+/// never wraps. The current length is read from the instance for this access
+/// (memory can be grown between accesses), and only after the unsigned check
+/// `effective + width <= length` passes is the current base loaded. On tagged
+/// backing the logical address is scaled by four only after the check.
+let private emitCheckedBase (state: EmitState) (memArg: MemArg) (addressSlot: int) (widthBytes: int) =
+    loadSlot state Reg.RAX addressSlot
+    if memArg.Offset <> 0 then
+        state.Chunk.Emit(X64.movImm32 Reg.R11 (uint32 memArg.Offset))
+        state.Chunk.Emit(X64.addRegReg Reg.RAX Reg.R11)
+    // RCX = last byte exclusive; RAX stays the logical address for the access.
+    state.Chunk.Emit(X64.movRegReg Reg.RCX Reg.RAX)
+    state.Chunk.Emit(X64.addImmBest Reg.RCX (int32 widthBytes))
+    state.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset))
+    state.Chunk.Emit(X64.cmpRegReg Reg.R10 Reg.RCX)
+    state.Chunk.Jump(jbRel32 (), "trapOutOfBounds")
+    if state.Tagged then state.Chunk.Emit(shlRegImm8 Reg.RAX 2uy)
+    state.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryOffset))
+    state.Chunk.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+
+/// An exported ArrayBuffer stores each logical byte in a 32-bit Smi slot:
+/// (byte << 3) | 1. Decode low byte first, then OR each higher byte in place;
+/// sign-extend the i32 result by a shift pair (32-bit ops zero the upper half).
+let private emitTaggedLoad (state: EmitState) (widthBytes: int) (signed: bool) =
+    state.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.R11 0)
+    state.Chunk.Emit(shrRegImm8_32 Reg.RAX 3uy)
+    for i in 1 .. widthBytes - 1 do
+        state.Chunk.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 (int32 (i * 4)))
+        state.Chunk.Emit(shrRegImm8_32 Reg.RCX 3uy)
+        state.Chunk.Emit(shlRegImm8_32 Reg.RCX (byte (i * 8)))
+        state.Chunk.Emit(orRegReg32 Reg.RAX Reg.RCX)
+    if signed then
+        let shift = byte (32 - 8 * widthBytes)
+        state.Chunk.Emit(shlRegImm8_32 Reg.RAX shift)
+        state.Chunk.Emit(sarRegImm8_32 Reg.RAX shift)
+
+/// RDX holds the value. Write high byte first so a partial overwrite of RAX
+/// cannot damage a byte not yet stored.
+let private emitTaggedStore (state: EmitState) (widthBytes: int) =
+    for i in widthBytes - 1 .. -1 .. 0 do
+        state.Chunk.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+        if i <> 0 then state.Chunk.Emit(shrRegImm8_32 Reg.RAX (byte (i * 8)))
+        state.Chunk.Emit(andImm32 Reg.RAX 255)
+        state.Chunk.Emit(shlRegImm8_32 Reg.RAX 3uy)
+        state.Chunk.Emit(X64.orImm32 Reg.RAX 1)
+        state.Chunk.Emit(movMemDisp32Reg32 Reg.R11 (int32 (i * 4)) Reg.RAX)
+
+/// Private memory is native bytes: the requested width at the checked base.
+let private emitNativeLoad (state: EmitState) (widthBytes: int) (signed: bool) =
+    match widthBytes, signed with
+    | 4, _ -> state.Chunk.Emit(movReg32Mem Reg.RAX Reg.R11)
+    | 1, false -> state.Chunk.Emit(movzxRegMemByte Reg.RAX Reg.R11)
+    | 1, true -> state.Chunk.Emit(movsxRegMemByte Reg.RAX Reg.R11)
+    | 2, false -> state.Chunk.Emit(movzxRegMemWord Reg.RAX Reg.R11)
+    | 2, true -> state.Chunk.Emit(movsxRegMemWord Reg.RAX Reg.R11)
+    | _ -> failwith "unreachable memory width"
+
+/// Load: pop the address, leave the (extended) i32. The operand slot is reused.
+let private emitMemoryLoad (state: EmitState) (memArg: MemArg) (widthBytes: int) (signed: bool) =
+    emitCheckedBase state memArg (state.Depth - 1) widthBytes
+    if state.Tagged then emitTaggedLoad state widthBytes signed
+    else emitNativeLoad state widthBytes signed
+    storeSlot state Reg.RAX (state.Depth - 1)
+
+/// Store: value at Depth-1, address at Depth-2. Read the value first, prove the
+/// full width, and only then write any byte.
+let private emitMemoryStore (state: EmitState) (memArg: MemArg) (widthBytes: int) =
+    loadSlot state Reg.RDX (state.Depth - 1)
+    emitCheckedBase state memArg (state.Depth - 2) widthBytes
+    if state.Tagged then emitTaggedStore state widthBytes
+    else
+        match widthBytes with
+        | 4 -> state.Chunk.Emit(movMemReg32 Reg.R11 Reg.RDX)
+        | 2 -> state.Chunk.Emit(movMemReg16 Reg.R11 Reg.RDX)
+        | 1 -> state.Chunk.Emit(movMemReg8 Reg.R11 Reg.RDX)
+        | _ -> failwith "unreachable memory width"
+    state.Depth <- state.Depth - 2
 
 let private emitComparison (state: EmitState) (instr: Instr) =
     loadSlot state Reg.RCX (state.Depth - 2)
@@ -618,6 +769,16 @@ let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : boo
             | LocalGet index -> emitLocalGet state index
             | LocalSet index -> emitLocalSet state index
             | LocalTee index -> emitLocalTee state index
+            | GlobalGet index -> emitGlobalGet state index
+            | GlobalSet index -> emitGlobalSet state index
+            | I32Load memArg -> emitMemoryLoad state memArg 4 false
+            | I32Load8S memArg -> emitMemoryLoad state memArg 1 true
+            | I32Load8U memArg -> emitMemoryLoad state memArg 1 false
+            | I32Load16S memArg -> emitMemoryLoad state memArg 2 true
+            | I32Load16U memArg -> emitMemoryLoad state memArg 2 false
+            | I32Store memArg -> emitMemoryStore state memArg 4
+            | I32Store8 memArg -> emitMemoryStore state memArg 1
+            | I32Store16 memArg -> emitMemoryStore state memArg 2
             | Drop -> state.Depth <- state.Depth - 1
             | I32Eqz ->
                 loadSlot state Reg.RCX (state.Depth - 1)
@@ -740,7 +901,7 @@ and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallb
         emitBranchAction state top depth valueSlot
 
 let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (hasResult: bool)
-                         (hostArity: int voption) (calls: CallInfo[]) (analysis: Analysis)
+                         (hostArity: int voption) (calls: CallInfo[]) (tagged: bool) (analysis: Analysis)
                          (body: Instr list) : byte[] * int * int =
     let frameBytes = ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + 15) / 16) * 16
     if frameBytes > maxFrameBytes then
@@ -760,6 +921,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
           ParamCount = paramCount
           Calls = calls
           HasResult = hasResult
+          Tagged = tagged
           Loops = analysis.Loops
           Exits = analysis.Exits
           Frames = Array.zeroCreate<FrameInfo> MaxControlNesting
@@ -778,6 +940,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
     emitTrap chunk "trapDepth" WasmEngine.ToIR.TrapReason.CallDepth
     emitTrap chunk "trapFuel" WasmEngine.ToIR.TrapReason.FuelExhausted
     emitTrap chunk "trapUnreachable" WasmEngine.ToIR.TrapReason.Unreachable
+    emitTrap chunk "trapOutOfBounds" WasmEngine.ToIR.TrapReason.OutOfBounds
     // Callee traps are propagated, never rewritten: the failing body already
     // stored the reason in the invocation's shared trap cell.
     chunk.Label "trapPropagate"
@@ -806,6 +969,16 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
     if not module'.Imports.IsEmpty then reject "function imports are not admitted by the baseline emitter"
     if not module'.Tables.IsEmpty || not module'.Elements.IsEmpty then
         reject "tables and element segments are not admitted by the baseline emitter"
+    // MVP allows at most one memory; a second would make every access ambiguous.
+    if module'.Memories.Length > 1 then
+        reject "multiple memories are not admitted by the baseline emitter"
+    let hasMemory = not module'.Memories.IsEmpty
+    // An exported memory is the JS ArrayBuffer: one tagged Smi slot per byte.
+    let tagged = module'.Exports |> List.exists (fun export -> export.Desc = ExportMem 0)
+    let globals = module'.Globals |> List.map (fun global' -> global'.Type) |> List.toArray
+    for index, global' in Array.indexed globals do
+        if global'.ValType <> I32 then
+            reject (sprintf "global %d has type %A; the baseline emitter admits only i32" index global'.ValType)
     let signatures = validated.CallableSignatures
     let charges = WasmEngine.Validation.functionCharges validated
     let code = module'.Code
@@ -858,9 +1031,9 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
         if charge <= 0 then reject (sprintf "function %d has no entry charge" index)
         let hasResult = not signature.Results.IsEmpty
         let sites = WasmEngine.Validation.functionLoopSites validated index
-        let analysis = analyzeBody paramCount declared sites calls hasResult func.Body
+        let analysis = analyzeBody paramCount declared sites calls globals hasMemory hasResult func.Body
         let bytes, body, main =
-            emitFunction maxFrameBytes charge paramCount hasResult hostArity calls analysis func.Body
+            emitFunction maxFrameBytes charge paramCount hasResult hostArity calls tagged analysis func.Body
         total <- total + bytes.Length
         if total > maxEmittedBytes then
             reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)

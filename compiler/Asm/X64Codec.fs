@@ -297,21 +297,21 @@ let movMemDisp32Reg32 (dst: Reg) (disp: int32) (src: Reg) =
             writeInt32LE arr 2 disp
             arr
 
-/// MOVZX r64, byte [r64]
-let movzxRegMemByte (dst: Reg) (src: Reg) =
+/// MOVZX/MOVSX r64, byte/word [r64]: 0F <opcode>. SIB for RSP/R12, and a zero
+/// displacement for RBP/R13, whose mod=00 rm=101 form is RIP-relative.
+let private movExtendRegMem (opcode: byte) (dst: Reg) (src: Reg) =
     let rexByte = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
     if lo src = 4 then  // RSP/R12 needs SIB byte
-        [| rexByte; 0x0Fuy; 0xB6uy; modrm 0b00 (lo dst) 4; 0x24uy |]
+        [| rexByte; 0x0Fuy; opcode; modrm 0b00 (lo dst) 4; 0x24uy |]
+    elif lo src = 5 then
+        [| rexByte; 0x0Fuy; opcode; modrm 0b01 (lo dst) (lo src); 0uy |]
     else
-        [| rexByte; 0x0Fuy; 0xB6uy; modrm 0b00 (lo dst) (lo src) |]
+        [| rexByte; 0x0Fuy; opcode; modrm 0b00 (lo dst) (lo src) |]
 
-/// MOVZX r64, word [r64]
-let movzxRegMemWord (dst: Reg) (src: Reg) =
-    let rexByte = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
-    if lo src = 4 then  // RSP/R12 needs SIB byte
-        [| rexByte; 0x0Fuy; 0xB7uy; modrm 0b00 (lo dst) 4; 0x24uy |]
-    else
-        [| rexByte; 0x0Fuy; 0xB7uy; modrm 0b00 (lo dst) (lo src) |]
+let movzxRegMemByte (dst: Reg) (src: Reg) = movExtendRegMem 0xB6uy dst src
+let movzxRegMemWord (dst: Reg) (src: Reg) = movExtendRegMem 0xB7uy dst src
+let movsxRegMemByte (dst: Reg) (src: Reg) = movExtendRegMem 0xBEuy dst src
+let movsxRegMemWord (dst: Reg) (src: Reg) = movExtendRegMem 0xBFuy dst src
 
 /// MOV [r64], r16  (store word)
 let movMemReg16 (dst: Reg) (src: Reg) =

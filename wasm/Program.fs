@@ -1188,6 +1188,329 @@ let testCallDifferential () =
 
     printfn "PASS defined direct calls (descriptor|forward|private|order|live|zero|mutual|trap|instances|wide)"
 
+/// Build one validated module with i32 globals, one optional memory and
+/// function exports through the AST generator. The tier fixture in
+/// tests/compat/test_wasm_tier.html encodes the same shapes independently.
+let private stateModule (types: (ValType list * ValType list) list)
+                        (bodies: (int * Instr list) list)
+                        (globals: Global list) (memories: MemType list)
+                        (exports: (string * ExportDesc) list) =
+    { emptyModule with
+        Types = [ for parameters, results in types -> { Params = parameters; Results = results } ]
+        Functions = bodies |> List.map fst
+        Code = [ for typeIndex, body in bodies -> { TypeIdx = typeIndex; Locals = []; Body = body } ]
+        Globals = globals
+        Memories = memories
+        Exports = [ for exportName, desc in exports -> { Name = exportName; Desc = desc } ] }
+    |> generate
+
+/// Independent differential proof for the Wasm state families both emitters
+/// admit: i32 mutable and immutable globals, private and exported linear
+/// memory, narrow and unaligned accesses, checked unsigned address+offset
+/// arithmetic, all-or-nothing bounds traps, zero-page memory, a callee trap
+/// that skips the caller's side effect, and the JS grow/rebind contract
+/// modelled through borrowed backing. Every case compiles under forced
+/// baseline and forced CPS and must produce the same value, trap and bytes.
+let testStateDifferential () =
+    let compileTier tier name bytes =
+        withTier tier (fun () -> new WasmCompile.CompiledModule(validatedOrFail name bytes))
+    let bothTiers name bytes
+            (run: string -> WasmCompile.CompiledModule -> unit) =
+        use cpsModule = compileTier "cps" name bytes
+        use baselineModule = compileTier "baseline" name bytes
+        assertEqual (name + " cps tier") "cps" cpsModule.CompilationTier
+        assertEqual (name + " baseline tier") "baseline" baselineModule.CompilationTier
+        run "cps" cpsModule
+        run "baseline" baselineModule
+
+    // ---- i32 globals: mutable state and an immutable initializer ----------
+    let mutableGlobal = { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 5 ] }
+    let immutableGlobal = { Type = { ValType = I32; Mutable = false }; Init = [ I32Const 7 ] }
+    let globalsModule =
+        stateModule
+            [ ([], [ I32 ]); ([], [ I32 ]); ([ I32 ], [ I32 ]); ([], [ I32 ]) ]
+            [ (0, [ GlobalGet 0 ])
+              (1, [ GlobalGet 1 ])
+              (2, [ LocalGet 0; GlobalSet 0; GlobalGet 0 ])
+              (3, [ GlobalGet 0; I32Const 1; I32Add; GlobalSet 0; GlobalGet 0 ]) ]
+            [ mutableGlobal; immutableGlobal ] []
+            [ ("read", ExportFunc 0); ("constant", ExportFunc 1)
+              ("write", ExportFunc 2); ("increment", ExportFunc 3) ]
+    bothTiers "globals" globalsModule (fun tier module' ->
+        use first = module'.Instantiate()
+        use second = module'.Instantiate()
+        assertEqual (tier + " mutable global starts at its initializer") 5L (first.Invoke(0, [||]))
+        assertEqual (tier + " sibling starts at its own initializer") 5L (second.Invoke(0, [||]))
+        assertEqual (tier + " immutable global returns its initializer") 7L (first.Invoke(1, [||]))
+        assertEqual (tier + " immutable global agrees across instances") 7L (second.Invoke(1, [||]))
+        assertEqual (tier + " global.set reads back") 42L (first.Invoke(2, [| 42L |]))
+        assertEqual (tier + " sibling mutable state is independent") 5L (second.Invoke(0, [||]))
+        assertEqual (tier + " increment returns the new value") 43L (first.Invoke(3, [||]))
+        assertEqual (tier + " sibling unaffected by the increment") 5L (second.Invoke(0, [||]))
+        assertEqual (tier + " signed global roundtrip") -7L (first.Invoke(2, [| -7L |]))
+        assertEqual (tier + " signed global reads back") -7L (first.Invoke(0, [||]))
+        assertEqual (tier + " writes cannot change an immutable global") 7L (first.Invoke(1, [||])))
+    // global.set of an immutable global is a validation error, not a trap.
+    let immutableWrite =
+        stateModule [ ([], [ I32 ]) ] [ (0, [ I32Const 1; GlobalSet 1 ]) ]
+            [ mutableGlobal; immutableGlobal ] [] [ ("f", ExportFunc 0) ]
+    match WasmEngine.Validation.validate immutableWrite with
+    | Ok _ -> failwith "immutable global accepted a write"
+    | Error message ->
+        assertEqual "immutable global write names the cause" true (message.Contains "immutable")
+
+    // ---- Linear memory: narrow, unaligned, checked, all-or-nothing -------
+    let i32u (value: uint32) = int (int32 value)
+    let ma = { Align = 0; Offset = 0 }
+    // Stored as the full unsigned u32; without a u64 effective address, address
+    // 17 plus 0xffffffff would truncate to byte 16, an in-bounds address.
+    let farOffset = { Align = 0; Offset = -1 }
+    let memoryTypes = [ ([ I32; I32 ], []); ([ I32 ], [ I32 ]) ]
+    let memoryBodies =
+        [ (0, [ LocalGet 0; LocalGet 1; I32Store8 ma ])
+          (0, [ LocalGet 0; LocalGet 1; I32Store16 ma ])
+          (0, [ LocalGet 0; LocalGet 1; I32Store ma ])
+          (1, [ LocalGet 0; I32Load8S ma ])
+          (1, [ LocalGet 0; I32Load8U ma ])
+          (1, [ LocalGet 0; I32Load16S ma ])
+          (1, [ LocalGet 0; I32Load16U ma ])
+          (1, [ LocalGet 0; I32Load ma ])
+          (1, [ LocalGet 0; I32Load farOffset ])
+          (1, [ LocalGet 0; I32Load ma ]) // private callee: checked load
+          (1, [ LocalGet 0; Call 9; Drop
+                I32Const 0; I32Const 99; I32Store ma
+                I32Const 0; I32Load ma ]) ]
+    let memoryExports =
+        [ ("st8", ExportFunc 0); ("st16", ExportFunc 1); ("st32", ExportFunc 2)
+          ("ld8s", ExportFunc 3); ("ld8u", ExportFunc 4)
+          ("ld16s", ExportFunc 5); ("ld16u", ExportFunc 6)
+          ("ld32", ExportFunc 7); ("far", ExportFunc 8); ("caller", ExportFunc 10) ]
+    // Exported memory is a JS raw array with one int32 Smi slot per byte.
+    let exportedMemory =
+        stateModule memoryTypes memoryBodies [] [ { Min = 1; Max = Some 2 } ]
+            ([ ("m", ExportMem 0); ("n", ExportMem 0) ] @ memoryExports)
+    bothTiers "exported memory" exportedMemory (fun tier module' ->
+        let len = 65536
+        // The logical grown memory is two pages. Two spare slots past the
+        // logical end make the beyond-end bytes observable without reading
+        // outside the allocation; the engine never sees them as memory.
+        let grownSlots = 2 * len + 2
+        let words = Marshal.AllocHGlobal(len * sizeof<int>)
+        let grown = Marshal.AllocHGlobal(grownSlots * sizeof<int>)
+        try
+            NativeMemory.Clear(words.ToPointer(), unativeint (len * sizeof<int>))
+            NativeMemory.Clear(grown.ToPointer(), unativeint (grownSlots * sizeof<int>))
+            use instance = module'.Instantiate(words, len)
+            let call index args = instance.Invoke(index, args, words, len)
+            let callGrown index args = instance.Invoke(index, args, grown, 2 * len)
+            // Read the Smi-encoded byte back without asking the engine.
+            let byteSlot address = Marshal.ReadInt32(words, address * sizeof<int>) >>> 3
+            let grownSlot address = Marshal.ReadInt32(grown, address * sizeof<int>) >>> 3
+            assertEqual (tier + " exported memory starts zeroed") 0L (call 7 [| 0L |])
+            assertEqual (tier + " a later word is also zero") 0L (call 7 [| 100L |])
+            call 2 [| 0L; int64 (i32u 0x11223344u) |] |> ignore
+            assertEqual (tier + " 32-bit store/load roundtrip")
+                (int64 (i32u 0x11223344u)) (call 7 [| 0L |])
+            assertEqual (tier + " exported store writes a Smi-encoded byte")
+                ((0x44 <<< 3) ||| 1) (Marshal.ReadInt32(words, 0))
+            call 0 [| 0L; 0x1FFL |] |> ignore
+            assertEqual (tier + " store8 truncates the value to one byte")
+                (int64 (i32u 0x112233FFu)) (call 7 [| 0L |])
+            assertEqual (tier + " store8 leaves the next byte untouched") 0x33 (byteSlot 1)
+            assertEqual (tier + " store8 leaves the next tagged slot intact")
+                ((0x33 <<< 3) ||| 1) (Marshal.ReadInt32(words, sizeof<int>))
+            assertEqual (tier + " ld8s sign extends") -1L (call 3 [| 0L |])
+            assertEqual (tier + " ld8u zero extends") 255L (call 4 [| 0L |])
+            call 1 [| 2L; 0x1ABCDL |] |> ignore
+            assertEqual (tier + " store16 truncates the value to two bytes") 43981L (call 6 [| 2L |])
+            assertEqual (tier + " ld16s interprets the high bit") -21555L (call 5 [| 2L |])
+            assertEqual (tier + " store16 rewrites only bytes 2 and 3")
+                (int64 (i32u 0xABCD33FFu)) (call 7 [| 0L |])
+            assertEqual (tier + " store16 leaves byte 1") 0x33 (byteSlot 1)
+            assertEqual (tier + " store16 writes byte 3") 0xAB (byteSlot 3)
+            call 2 [| 1L; int64 (i32u 0x0A0B0C0Du) |] |> ignore
+            assertEqual (tier + " unaligned 32-bit load") (int64 (i32u 0x0A0B0C0Du)) (call 7 [| 1L |])
+            assertEqual (tier + " unaligned store leaves byte 0") 0xFF (byteSlot 0)
+            assertEqual (tier + " unaligned store spans bytes 1..4") 0x0A (byteSlot 4)
+            assertEqual (tier + " unaligned word over bytes 0..3")
+                (int64 (i32u 0x0B0C0DFFu)) (call 7 [| 0L |])
+            call 0 [| 8L; 0x80L |] |> ignore
+            assertEqual (tier + " ld8u reads 0x80 as 128") 128L (call 4 [| 8L |])
+            assertEqual (tier + " ld8s reads 0x80 as -128") -128L (call 3 [| 8L |])
+            call 0 [| 9L; 0x7FL |] |> ignore
+            assertEqual (tier + " ld8s reads 0x7f as 127") 127L (call 3 [| 9L |])
+            call 1 [| 10L; 0x8000L |] |> ignore
+            assertEqual (tier + " ld16u reads 0x8000 as 32768") 32768L (call 6 [| 10L |])
+            assertEqual (tier + " ld16s reads 0x8000 as -32768") -32768L (call 5 [| 10L |])
+            // Unsigned address + unsigned offset, checked in 64 bits.
+            call 2 [| 16L; int64 (i32u 0x55667788u) |] |> ignore
+            assertTrap (tier + " unsigned offset cannot wrap onto byte 16")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 8 [| 17L |] |> ignore)
+            assertEqual (tier + " the wrapped address never read byte 16")
+                (int64 (i32u 0x55667788u)) (call 7 [| 16L |])
+            assertTrap (tier + " maximal offset is out of bounds")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 8 [| 0L |] |> ignore)
+            assertTrap (tier + " a negative i32 address is unsigned")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 2 [| -1L; 1L |] |> ignore)
+            // All-or-nothing crossing-end stores: check bytes the guard would
+            // have written before any side effect.
+            call 2 [| 65532L; int64 (i32u 0x11223344u) |] |> ignore
+            assertTrap (tier + " crossing-end 32-bit store traps")
+                WasmCompile.Trap.OutOfBounds
+                (fun () -> call 2 [| 65534L; int64 (i32u 0xAABBCCDDu) |] |> ignore)
+            assertEqual (tier + " crossing-end store wrote no first byte") 0x44 (byteSlot 65532)
+            assertEqual (tier + " crossing-end store wrote no last byte") 0x11 (byteSlot 65535)
+            assertEqual (tier + " the word before the trap is intact")
+                (int64 (i32u 0x11223344u)) (call 7 [| 65532L |])
+            assertTrap (tier + " crossing-end 16-bit store traps")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 1 [| 65535L; 0xFFFFL |] |> ignore)
+            assertEqual (tier + " crossing-end store16 wrote no byte") 0x11 (byteSlot 65535)
+            assertTrap (tier + " store8 at the page end traps")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 0 [| 65536L; 1L |] |> ignore)
+            assertTrap (tier + " crossing-end load traps")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 7 [| 65534L |] |> ignore)
+            call 2 [| 65532L; int64 (i32u 0x55AA55AAu) |] |> ignore
+            assertEqual (tier + " last word is writable after the traps")
+                (int64 (i32u 0x55AA55AAu)) (call 7 [| 65532L |])
+            // The callee traps; the caller's store after the call must not run.
+            call 2 [| 0L; int64 (i32u 0x01020304u) |] |> ignore
+            assertTrap (tier + " callee trap propagates through the caller")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 10 [| 65536L |] |> ignore)
+            assertEqual (tier + " callee trap skips the caller store") 0x04 (byteSlot 0)
+            assertEqual (tier + " caller field is unchanged after the trap")
+                (int64 (i32u 0x01020304u)) (call 7 [| 0L |])
+            assertEqual (tier + " caller suffix runs when the callee returns") 99L (call 10 [| 32L |])
+            assertEqual (tier + " caller suffix store is visible") 99 (byteSlot 0)
+            // JS Memory.prototype.grow: replace the backing, keep the length
+            // checked, preserve bytes, detach the old store and expose the new
+            // page. The native API models the same handoff explicitly.
+            call 2 [| 5L; int64 (i32u 0x0A0B0C0Du) |] |> ignore
+            assertEqual (tier + " grow preflight returns the target page count") 2
+                (instance.BorrowedGrowTarget 1)
+            assertEqual (tier + " replace backing returns the old page count") 1
+                (instance.ReplaceBorrowedMemory(words, len, grown, 2 * len))
+            assertEqual (tier + " grown backing preserves earlier bytes")
+                (int64 (i32u 0x0A0B0C0Du)) (callGrown 7 [| 5L |])
+            assertEqual (tier + " the new page is exposed and zeroed") 0L
+                (callGrown 7 [| 131068L |])
+            callGrown 2 [| 131068L; int64 (i32u 0x55AA55AAu) |] |> ignore
+            assertEqual (tier + " last word of the grown memory")
+                (int64 (i32u 0x55AA55AAu)) (callGrown 7 [| 131068L |])
+            assertTrap (tier + " grown memory still traps past the end")
+                WasmCompile.Trap.OutOfBounds
+                (fun () -> callGrown 2 [| 131070L; 1L |] |> ignore)
+            // The store's first two bytes are in range and its last two are
+            // past the end: none of the four may change.
+            assertEqual (tier + " crossing-end store left its in-range byte") 0xAA (grownSlot 131070)
+            assertEqual (tier + " crossing-end store left its second byte") 0x55 (grownSlot 131071)
+            assertEqual (tier + " no byte was written past the grown end") 0 (grownSlot 131072)
+            assertEqual (tier + " nor the byte after that") 0 (grownSlot 131073)
+            assertEqual (tier + " backing at capacity refuses another page") -1
+                (instance.BorrowedGrowTarget 1)
+            assertEqual (tier + " oversized replacement is refused") -1
+                (instance.ReplaceBorrowedMemory(grown, 2 * len, words, 3 * len))
+        finally
+            Marshal.FreeHGlobal words
+            Marshal.FreeHGlobal grown)
+
+    // Private memory reuses the exported module's bodies and exports, only
+    // without a memory export: the same movsx/movzx narrow loads and raw
+    // 8/16-bit stores must run against private native backing, and its bytes
+    // are observable only through exported functions.
+    let privateMemory =
+        stateModule memoryTypes memoryBodies [] [ { Min = 1; Max = Some 1 } ] memoryExports
+    bothTiers "private memory" privateMemory (fun tier module' ->
+        use first = module'.Instantiate()
+        use second = module'.Instantiate()
+        assertEqual (tier + " private memory starts zeroed") 0L (first.Invoke(7, [| 0L |]))
+        assertEqual (tier + " sibling private memory starts zeroed") 0L (second.Invoke(7, [| 0L |]))
+        first.Invoke(2, [| 0L; int64 (i32u 0x11223344u) |]) |> ignore
+        assertEqual (tier + " private 32-bit store reads back")
+            (int64 (i32u 0x11223344u)) (first.Invoke(7, [| 0L |]))
+        assertEqual (tier + " sibling sees no private store") 0L (second.Invoke(7, [| 0L |]))
+        // Raw narrow stores on private backing: truncation plus the untouched
+        // neighbour, and signed/unsigned byte and word loads.
+        first.Invoke(0, [| 0L; 0x1FFL |]) |> ignore
+        assertEqual (tier + " private store8 truncates")
+            (int64 (i32u 0x112233FFu)) (first.Invoke(7, [| 0L |]))
+        assertEqual (tier + " private ld8s sign extends") -1L (first.Invoke(3, [| 0L |]))
+        assertEqual (tier + " private ld8u zero extends") 255L (first.Invoke(4, [| 0L |]))
+        assertEqual (tier + " private store8 leaves the adjacent byte")
+            0x33L (first.Invoke(4, [| 1L |]))
+        first.Invoke(1, [| 2L; 0x1ABCDL |]) |> ignore
+        assertEqual (tier + " private store16 truncates") 43981L (first.Invoke(6, [| 2L |]))
+        assertEqual (tier + " private ld16s interprets the high bit")
+            -21555L (first.Invoke(5, [| 2L |]))
+        assertEqual (tier + " private store16 rewrites only bytes 2 and 3")
+            (int64 (i32u 0xABCD33FFu)) (first.Invoke(7, [| 0L |]))
+        assertEqual (tier + " private store16 leaves byte 1") 0x33L (first.Invoke(4, [| 1L |]))
+        first.Invoke(0, [| 8L; 0x80L |]) |> ignore
+        assertEqual (tier + " private ld8u reads 0x80") 128L (first.Invoke(4, [| 8L |]))
+        assertEqual (tier + " private ld8s reads 0x80") -128L (first.Invoke(3, [| 8L |]))
+        first.Invoke(1, [| 10L; 0x8000L |]) |> ignore
+        assertEqual (tier + " private ld16u reads 0x8000") 32768L (first.Invoke(6, [| 10L |]))
+        assertEqual (tier + " private ld16s reads 0x8000") -32768L (first.Invoke(5, [| 10L |]))
+        // Unaligned 16-bit store at odd address 5: both owned bytes move and
+        // neighbours 4 and 7 do not.
+        first.Invoke(1, [| 5L; 0xCDEFL |]) |> ignore
+        assertEqual (tier + " private unaligned store16 reads back")
+            (int64 (i32u 0xCDEFu)) (first.Invoke(6, [| 5L |]))
+        assertEqual (tier + " private unaligned ld16s sign extends")
+            -12817L (first.Invoke(5, [| 5L |]))
+        assertEqual (tier + " private unaligned store16 low byte") 0xEFL (first.Invoke(4, [| 5L |]))
+        assertEqual (tier + " private unaligned store16 high byte") 0xCDL (first.Invoke(4, [| 6L |]))
+        assertEqual (tier + " private unaligned store16 leaves byte 4") 0L (first.Invoke(4, [| 4L |]))
+        assertEqual (tier + " private unaligned store16 leaves byte 7") 0L (first.Invoke(4, [| 7L |]))
+        // Unaligned 32-bit raw store on private backing.
+        first.Invoke(2, [| 13L; int64 (i32u 0x0A0B0C0Du) |]) |> ignore
+        assertEqual (tier + " private unaligned store32 reads back")
+            (int64 (i32u 0x0A0B0C0Du)) (first.Invoke(7, [| 13L |]))
+        // Sibling isolation after the narrow writes; address 20 is untouched
+        // by the narrow/unaligned sequence above.
+        second.Invoke(2, [| 20L; 7L |]) |> ignore
+        assertEqual (tier + " first instance sees no sibling store") 0L (first.Invoke(7, [| 20L |]))
+        assertEqual (tier + " sibling store reads back") 7L (second.Invoke(7, [| 20L |]))
+        // Checked bounds under private backing.
+        assertTrap (tier + " private load before the base traps")
+            WasmCompile.Trap.OutOfBounds (fun () -> first.Invoke(7, [| -1L |]) |> ignore)
+        assertTrap (tier + " private store at the page end traps")
+            WasmCompile.Trap.OutOfBounds (fun () -> first.Invoke(2, [| 65536L; 1L |]) |> ignore)
+        first.Invoke(2, [| 16L; int64 (i32u 0x55667788u) |]) |> ignore
+        assertTrap (tier + " private unsigned offset cannot wrap onto byte 16")
+            WasmCompile.Trap.OutOfBounds (fun () -> first.Invoke(8, [| 17L |]) |> ignore)
+        assertEqual (tier + " private wrapped address never read byte 16")
+            (int64 (i32u 0x55667788u)) (first.Invoke(7, [| 16L |]))
+        // A trapping private callee skips the caller store with the private
+        // native backing, not only the exported byte-slot backing.
+        first.Invoke(2, [| 0L; int64 (i32u 0x01020304u) |]) |> ignore
+        assertTrap (tier + " private callee trap propagates")
+            WasmCompile.Trap.OutOfBounds (fun () -> first.Invoke(10, [| 65536L |]) |> ignore)
+        assertEqual (tier + " private callee trap skips the caller store")
+            (int64 (i32u 0x01020304u)) (first.Invoke(7, [| 0L |]))
+        assertEqual (tier + " private caller suffix runs") 99L (first.Invoke(10, [| 32L |]))
+        assertEqual (tier + " private caller suffix store is visible") 99L (first.Invoke(7, [| 0L |])))
+
+    // Zero-page memory: every access is out of bounds, and the instance still
+    // executes the rest of the module afterwards.
+    let privateTypes = [ ([ I32 ], [ I32 ]); ([ I32; I32 ], []); ([], [ I32 ]) ]
+    let zeroPage =
+        stateModule privateTypes
+            [ (0, [ LocalGet 0; I32Load ma ])
+              (1, [ LocalGet 0; LocalGet 1; I32Store ma ])
+              (2, [ I32Const 7 ]) ]
+            [] [ { Min = 0; Max = Some 0 } ]
+            [ ("ld", ExportFunc 0); ("st", ExportFunc 1); ("seven", ExportFunc 2) ]
+    bothTiers "zero-page memory" zeroPage (fun tier module' ->
+        use instance = module'.Instantiate()
+        for _ in 1..2 do
+            assertTrap (tier + " zero-page load traps")
+                WasmCompile.Trap.OutOfBounds (fun () -> instance.Invoke(0, [| 0L |]) |> ignore)
+            assertTrap (tier + " zero-page store traps")
+                WasmCompile.Trap.OutOfBounds (fun () -> instance.Invoke(1, [| 0L; 1L |]) |> ignore)
+            assertEqual (tier + " zero-page instance still executes") 7L (instance.Invoke(2, [||])))
+
+    printfn "PASS state differential (globals|memory|narrow|unaligned|offsets|traps|views|grow)"
+
 let testTierContract () =
     // Validation and tier contract are both narrowed behind --tier-test; the
     // default suite reaches them once through testExecution's final call.
@@ -1301,6 +1624,7 @@ let testTierContract () =
     testTierGuards()
     testControlDifferential()
     testCallDifferential()
+    testStateDifferential()
     printfn "PASS compiler tier contract (baseline|cps)"
 
 let testExecution() =
