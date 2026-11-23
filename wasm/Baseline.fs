@@ -7,11 +7,17 @@
 /// locals, `drop`, i32 comparisons, the wrapping integer
 /// arithmetic/bitwise/shift families, checked direct calls to defined
 /// functions directly to x64. It also lowers i32 `global.get`/`global.set`
-/// (i32 globals only; writes require a mutable global) and the checked i32
-/// linear-memory loads/stores at widths 1, 2 and 4, signed or unsigned. Each
-/// access proves `u32 address + u32 offset + width <= memory length` in 64-bit
-/// before touching memory; an exported memory is addressed through its tagged
-/// byte backing. A direct call uses the module descriptor slot
+/// (i32 globals only; writes require a mutable global), `memory.size` (private
+/// or exported) and `memory.grow` (private only; validation already rejects a
+/// grow of exported memory), and the checked i32 linear-memory loads/stores at
+/// widths 1, 2 and 4, signed or unsigned. Each access proves
+/// `u32 address + u32 offset + width <= memory length` in 64-bit before
+/// touching memory; an exported memory is addressed through its tagged byte
+/// backing. Both memory instructions read the instance's current byte length,
+/// and grow publishes a new length only when the unsigned page request is
+/// within this module's checked maximum, so the reserved backing (the same
+/// policy the checked tier relies on) is never addressed past its allocation.
+/// A direct call uses the module descriptor slot
 /// of its (exported or private) target; imports and indirect calls are
 /// rejected. Anything else is rejected by name; there is no lowering through
 /// IR, CPS or the optimizing code generator, and no fallback to those tiers.
@@ -205,11 +211,12 @@ let private checkGlobal (state: ScanState) (index: int) (writing: bool) =
     if writing && not global'.Mutable then
         reject (sprintf "global %d is immutable and cannot be written" index)
 
-/// A linear-memory access requires a declared memory. The validated AST keeps
-/// the u32 static offset as an int32 bit pattern (Validation.memarg), so it is
-/// consumed with `uint32` exactly as the checked tier does; 0x80000000 must
-/// stay 2^31 rather than become -2^31.
-let private checkMemory (state: ScanState) (_memArg: MemArg) =
+/// A linear-memory access (a load, store, `memory.size` or `memory.grow`)
+/// requires a declared memory. The validated AST keeps the u32 static offset as
+/// an int32 bit pattern (Validation.memarg), so `emitCheckedBase` consumes it
+/// with `uint32` exactly as the checked tier does; 0x80000000 must stay 2^31
+/// rather than become -2^31.
+let private checkMemory (state: ScanState) =
     if not state.HasMemory then
         reject "a linear-memory access requires a declared memory"
 
@@ -224,9 +231,10 @@ let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (i
     | LocalGet index | LocalSet index | LocalTee index -> noteLocal paramCount declared index
     | GlobalGet index -> checkGlobal state index false
     | GlobalSet index -> checkGlobal state index true
-    | I32Load memArg | I32Load8S memArg | I32Load8U memArg
-    | I32Load16S memArg | I32Load16U memArg -> checkMemory state memArg
-    | I32Store memArg | I32Store8 memArg | I32Store16 memArg -> checkMemory state memArg
+    | I32Load _ | I32Load8S _ | I32Load8U _
+    | I32Load16S _ | I32Load16U _ -> checkMemory state
+    | I32Store _ | I32Store8 _ | I32Store16 _ -> checkMemory state
+    | MemorySize | MemoryGrow -> checkMemory state
     | Call target -> callInfo state target |> ignore
     | Block(bt, body) ->
         blockResult bt |> ignore
@@ -289,11 +297,17 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
             | GlobalSet index ->
                 checkGlobal state index true
                 d <- d - 1
-            | I32Load memArg | I32Load8S memArg | I32Load8U memArg
-            | I32Load16S memArg | I32Load16U memArg -> checkMemory state memArg
-            | I32Store memArg | I32Store8 memArg | I32Store16 memArg ->
-                checkMemory state memArg
+            | I32Load _ | I32Load8S _ | I32Load8U _
+            | I32Load16S _ | I32Load16U _ -> checkMemory state
+            | I32Store _ | I32Store8 _ | I32Store16 _ ->
+                checkMemory state
                 d <- d - 2
+            | MemorySize ->
+                checkMemory state
+                d <- d + 1
+                bumpDepth state d
+            | MemoryGrow ->
+                checkMemory state
             | Drop -> d <- d - 1
             | I32Eqz -> ()
             | I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I32GeS | I32GeU ->
@@ -413,6 +427,10 @@ type private EmitState =
       HasResult: bool
       /// An exported memory backs each logical byte with a tagged Smi slot.
       Tagged: bool
+      /// This module's checked page maximum (Validation.memoryMaxPages): the
+      /// declared maximum clamped to the page policy cap. Private memory is
+      /// reserved for exactly this many pages, so a grow never exceeds it.
+      MaxPages: int
       Loops: Dictionary<Instr, LoopSiteUse>
       Exits: Dictionary<Instr, bool>
       /// Active construct frames; innermost at Frames.[top-1].
@@ -470,6 +488,10 @@ let private emitLocalTee (state: EmitState) index =
 /// Chunk patches).
 let private jbRel32 () = [| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |]
 
+/// JA rel32 (unsigned above). Used for the grow page bound, which is unsigned
+/// like the load/store address bound above.
+let private jaRel32 () = [| 0x0Fuy; 0x87uy; 0uy; 0uy; 0uy; 0uy |]
+
 /// Global slots live at [instance + GlobalsOffset + index*8] as the checked
 /// tier addresses them; the emitter reads and writes the low i32 word.
 let private emitGlobalGet (state: EmitState) index =
@@ -482,6 +504,49 @@ let private emitGlobalSet (state: EmitState) index =
     loadSlot state Reg.RAX state.Depth
     state.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.GlobalsOffset))
     state.Chunk.Emit(movMemDisp32Reg32 Reg.R11 (int32 (index * 8)) Reg.RAX)
+
+/// Load the instance's current page count into RAX: length in bytes, shifted.
+/// Kept in one place for `memory.size` and `memory.grow`.
+let private emitCurrentPages (chunk: Chunk) =
+    chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset))
+    chunk.Emit(shrRegImm8 Reg.RAX 16uy)
+
+/// `memory.size`. The page count is read per instruction, so a grow earlier in
+/// the same invocation is visible to the very next size and the length is
+/// always the one published for *this* instance.
+let private emitMemorySize (state: EmitState) =
+    emitCurrentPages state.Chunk
+    pushValue state
+
+/// `memory.grow`. The delta operand is an i32 whose WebAssembly meaning is an
+/// unsigned page count, so it is loaded with a 32-bit move (zero-extending the
+/// upper half) rather than sign-extended. `old + delta` is a 64-bit sum of two
+/// values at most 2^32-1, so it cannot wrap; the unsigned comparison against
+/// this module's checked maximum rejects -1 (0xFFFFFFFF), any high-bit delta
+/// and every overflow with -1. A rejected grow changes neither the published
+/// length nor any byte. A successful grow publishes `requested << 16` bytes and
+/// returns the previous page count; the reserved backing was zeroed once at
+/// instantiation, so the newly visible suffix is zero even if a later access in
+/// this same invocation traps.
+let private emitMemoryGrow (state: EmitState) =
+    if state.Tagged then reject "memory.grow on exported Wasm memory is not admitted"
+    let fail = newLabel state "grow_fail"
+    let doneLabel = newLabel state "grow_done"
+    // RAX keeps the previous page count to return on success.
+    emitCurrentPages state.Chunk
+    loadSlot state Reg.RCX (state.Depth - 1)
+    state.Chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    state.Chunk.Emit(X64.addRegReg Reg.RDX Reg.RCX)
+    state.Chunk.Emit(X64.cmpImm32 Reg.RDX (int32 state.MaxPages))
+    state.Chunk.Jump(jaRel32 (), fail)
+    state.Chunk.Emit(X64.shlImm Reg.RDX 16)
+    state.Chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset) Reg.RDX)
+    state.Chunk.Jump(X64.jmpRel32 0, doneLabel)
+    state.Chunk.Label fail
+    state.Chunk.Emit(X64.movImm32 Reg.RAX 0xFFFFFFFFu)
+    state.Chunk.Label doneLabel
+    // One result store at the join: success has the old count in RAX, failure -1.
+    storeSlot state Reg.RAX (state.Depth - 1)
 
 /// Compute the effective logical address and prove it before touching memory.
 /// RAX = zero-extended u32 address + full unsigned static offset + width. The
@@ -779,6 +844,8 @@ let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : boo
             | I32Store memArg -> emitMemoryStore state memArg 4
             | I32Store8 memArg -> emitMemoryStore state memArg 1
             | I32Store16 memArg -> emitMemoryStore state memArg 2
+            | MemorySize -> emitMemorySize state
+            | MemoryGrow -> emitMemoryGrow state
             | Drop -> state.Depth <- state.Depth - 1
             | I32Eqz ->
                 loadSlot state Reg.RCX (state.Depth - 1)
@@ -901,8 +968,8 @@ and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallb
         emitBranchAction state top depth valueSlot
 
 let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (hasResult: bool)
-                         (hostArity: int voption) (calls: CallInfo[]) (tagged: bool) (analysis: Analysis)
-                         (body: Instr list) : byte[] * int * int =
+                         (hostArity: int voption) (calls: CallInfo[]) (tagged: bool) (maxPages: int)
+                         (analysis: Analysis) (body: Instr list) : byte[] * int * int =
     let frameBytes = ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + 15) / 16) * 16
     if frameBytes > maxFrameBytes then
         reject (sprintf "native frame of %d bytes exceeds the %d byte limit" frameBytes maxFrameBytes)
@@ -922,6 +989,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
           Calls = calls
           HasResult = hasResult
           Tagged = tagged
+          MaxPages = maxPages
           Loops = analysis.Loops
           Exits = analysis.Exits
           Frames = Array.zeroCreate<FrameInfo> MaxControlNesting
@@ -975,6 +1043,11 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
     let hasMemory = not module'.Memories.IsEmpty
     // An exported memory is the JS ArrayBuffer: one tagged Smi slot per byte.
     let tagged = module'.Exports |> List.exists (fun export -> export.Desc = ExportMem 0)
+    // The same page maximum the checked tier uses, and the same one Compile
+    // reserves backing for when the module grows: the declared maximum clamped
+    // to the page policy cap. A grow that passes this bound stays inside the
+    // reservation.
+    let maxPages = WasmEngine.Validation.memoryMaxPages validated
     let globals = module'.Globals |> List.map (fun global' -> global'.Type) |> List.toArray
     for index, global' in Array.indexed globals do
         if global'.ValType <> I32 then
@@ -1033,7 +1106,7 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
         let sites = WasmEngine.Validation.functionLoopSites validated index
         let analysis = analyzeBody paramCount declared sites calls globals hasMemory hasResult func.Body
         let bytes, body, main =
-            emitFunction maxFrameBytes charge paramCount hasResult hostArity calls tagged analysis func.Body
+            emitFunction maxFrameBytes charge paramCount hasResult hostArity calls tagged maxPages analysis func.Body
         total <- total + bytes.Length
         if total > maxEmittedBytes then
             reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)

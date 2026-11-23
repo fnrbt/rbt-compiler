@@ -1265,7 +1265,7 @@ let testStateDifferential () =
     // Stored as the full unsigned u32; without a u64 effective address, address
     // 17 plus 0xffffffff would truncate to byte 16, an in-bounds address.
     let farOffset = { Align = 0; Offset = -1 }
-    let memoryTypes = [ ([ I32; I32 ], []); ([ I32 ], [ I32 ]) ]
+    let memoryTypes = [ ([ I32; I32 ], []); ([ I32 ], [ I32 ]); ([], [ I32 ]) ]
     let memoryBodies =
         [ (0, [ LocalGet 0; LocalGet 1; I32Store8 ma ])
           (0, [ LocalGet 0; LocalGet 1; I32Store16 ma ])
@@ -1279,12 +1279,14 @@ let testStateDifferential () =
           (1, [ LocalGet 0; I32Load ma ]) // private callee: checked load
           (1, [ LocalGet 0; Call 9; Drop
                 I32Const 0; I32Const 99; I32Store ma
-                I32Const 0; I32Load ma ]) ]
+                I32Const 0; I32Load ma ])
+          (2, [ MemorySize ]) ] // exported memory.size, including after JS grow
     let memoryExports =
         [ ("st8", ExportFunc 0); ("st16", ExportFunc 1); ("st32", ExportFunc 2)
           ("ld8s", ExportFunc 3); ("ld8u", ExportFunc 4)
           ("ld16s", ExportFunc 5); ("ld16u", ExportFunc 6)
-          ("ld32", ExportFunc 7); ("far", ExportFunc 8); ("caller", ExportFunc 10) ]
+          ("ld32", ExportFunc 7); ("far", ExportFunc 8); ("caller", ExportFunc 10)
+          ("size", ExportFunc 11) ]
     // Exported memory is a JS raw array with one int32 Smi slot per byte.
     let exportedMemory =
         stateModule memoryTypes memoryBodies [] [ { Min = 1; Max = Some 2 } ]
@@ -1308,6 +1310,7 @@ let testStateDifferential () =
             let grownSlot address = Marshal.ReadInt32(grown, address * sizeof<int>) >>> 3
             assertEqual (tier + " exported memory starts zeroed") 0L (call 7 [| 0L |])
             assertEqual (tier + " a later word is also zero") 0L (call 7 [| 100L |])
+            assertEqual (tier + " exported memory.size reports the initial page count") 1L (call 11 [||])
             call 2 [| 0L; int64 (i32u 0x11223344u) |] |> ignore
             assertEqual (tier + " 32-bit store/load roundtrip")
                 (int64 (i32u 0x11223344u)) (call 7 [| 0L |])
@@ -1391,6 +1394,8 @@ let testStateDifferential () =
                 (instance.ReplaceBorrowedMemory(words, len, grown, 2 * len))
             assertEqual (tier + " grown backing preserves earlier bytes")
                 (int64 (i32u 0x0A0B0C0Du)) (callGrown 7 [| 5L |])
+            assertEqual (tier + " memory.size tracks the JS-grown page count") 2L
+                (callGrown 11 [||])
             assertEqual (tier + " the new page is exposed and zeroed") 0L
                 (callGrown 7 [| 131068L |])
             callGrown 2 [| 131068L; int64 (i32u 0x55AA55AAu) |] |> ignore
@@ -1409,6 +1414,8 @@ let testStateDifferential () =
                 (instance.BorrowedGrowTarget 1)
             assertEqual (tier + " oversized replacement is refused") -1
                 (instance.ReplaceBorrowedMemory(grown, 2 * len, words, 3 * len))
+            assertEqual (tier + " refused replacement leaves memory.size unchanged") 2L
+                (callGrown 11 [||])
         finally
             Marshal.FreeHGlobal words
             Marshal.FreeHGlobal grown)
@@ -1416,9 +1423,38 @@ let testStateDifferential () =
     // Private memory reuses the exported module's bodies and exports, only
     // without a memory export: the same movsx/movzx narrow loads and raw
     // 8/16-bit stores must run against private native backing, and its bytes
-    // are observable only through exported functions.
+    // are observable only through exported functions. It declares no maximum,
+    // so memory.grow must use Validation.memoryMaxPages (4 private pages).
+    // The growth functions share these instances so the realm instance budget
+    // is not spent on a second module.
+    let growthType = ([ I32; I32 ], [ I32 ])
+    // Address of the last 4 bytes of the current, already-grown memory. The
+    // private policy cap is 4 pages, so this i32 arithmetic cannot overflow.
+    let newPageTail = [ MemorySize; I32Const 65536; I32Mul; I32Const 4; I32Sub ]
+    let growthBodies =
+        [ (1, [ LocalGet 0; MemoryGrow ])                                  // grow
+          (1, [ LocalGet 0; MemoryGrow; Drop ] @ newPageTail @ [ I32Load ma ]) // growPeek
+          (3, [ LocalGet 0; MemoryGrow; Drop ] @ newPageTail
+              @ [ LocalGet 1; I32Store ma ] @ newPageTail @ [ I32Load ma ]) // growStore
+          (1, [ LocalGet 0; MemoryGrow; Drop; MemorySize; I32Const 65536; I32Mul
+                I32Load ma ]) ]                                             // growThenOob
+    let growthExports =
+        [ ("grow", ExportFunc 12); ("growPeek", ExportFunc 13)
+          ("growStore", ExportFunc 14); ("growThenOob", ExportFunc 15) ]
+    let growthBodiesAll = memoryBodies @ growthBodies
+    let growthExportsAll = memoryExports @ growthExports
+    // memoryExports already exports "size" as function 11 ([ MemorySize ]).
     let privateMemory =
-        stateModule memoryTypes memoryBodies [] [ { Min = 1; Max = Some 1 } ] memoryExports
+        stateModule (memoryTypes @ [ growthType ]) growthBodiesAll [] [ { Min = 1; Max = None } ]
+            growthExportsAll
+    // No declared maximum: the executable cap is Validation.memoryMaxPages
+    // (4 private pages), never the wasm32 65536-page maximum or an enormous
+    // reservation. Both forced tiers allocate exactly that capacity.
+    let validatedPrivateGrowth = validatedOrFail "private growth policy" privateMemory
+    assertEqual "implicit private max is Validation.memoryMaxPages" 4
+        (WasmEngine.Validation.memoryMaxPages validatedPrivateGrowth)
+    assertEqual "implicit private capacity is four pages" (4 * 65536)
+        (WasmEngine.Validation.memoryMaxPages validatedPrivateGrowth * 65536)
     bothTiers "private memory" privateMemory (fun tier module' ->
         use first = module'.Instantiate()
         use second = module'.Instantiate()
@@ -1488,7 +1524,133 @@ let testStateDifferential () =
         assertEqual (tier + " private callee trap skips the caller store")
             (int64 (i32u 0x01020304u)) (first.Invoke(7, [| 0L |]))
         assertEqual (tier + " private caller suffix runs") 99L (first.Invoke(10, [| 32L |]))
-        assertEqual (tier + " private caller suffix store is visible") 99L (first.Invoke(7, [| 0L |])))
+        assertEqual (tier + " private caller suffix store is visible") 99L (first.Invoke(7, [| 0L |]))
+        // ---- Private memory.size and memory.grow -----------------------
+        // `size` is function 11, `ld32` 7, `st32` 2; growth exports are 12..15.
+        assertEqual (tier + " implicit private capacity is the policy cap") (4 * 65536)
+            module'.OwnedMemoryBytes
+        assertEqual (tier + " memory.size starts at the declared minimum") 1L
+            (first.Invoke(11, [||]))
+        let marker = int64 (i32u 0x1234ABCDu)
+        let tailValue = int64 (i32u 0x55AA55AAu)
+        first.Invoke(2, [| 4096L; marker |]) |> ignore
+        first.Invoke(2, [| 65532L; tailValue |]) |> ignore
+        // grow(0) succeeds, reports the prior page count, and preserves bytes.
+        assertEqual (tier + " grow(0) returns the prior page count") 1L
+            (first.Invoke(12, [| 0L |]))
+        assertEqual (tier + " grow(0) leaves memory.size unchanged") 1L
+            (first.Invoke(11, [||]))
+        assertEqual (tier + " grow(0) preserves content") marker
+            (first.Invoke(7, [| 4096L |]))
+        // Grow two pages: the prior count is returned, the new pages are
+        // exposed zeroed, and the earlier pages keep their bytes.
+        assertEqual (tier + " grow(2) returns the prior page count") 1L
+            (first.Invoke(12, [| 2L |]))
+        assertEqual (tier + " grow(2) publishes the new size") 3L
+            (first.Invoke(11, [||]))
+        assertEqual (tier + " first new page starts zeroed") 0L
+            (first.Invoke(7, [| 65536L |]))
+        assertEqual (tier + " last word of the first new page is zero") 0L
+            (first.Invoke(7, [| 131068L |]))
+        assertEqual (tier + " last word of the second new page is zero") 0L
+            (first.Invoke(7, [| 196604L |]))
+        assertEqual (tier + " growth preserves the old page") marker
+            (first.Invoke(7, [| 4096L |]))
+        assertEqual (tier + " growth preserves the old page tail") tailValue
+            (first.Invoke(7, [| 65532L |]))
+        // Grow, store and load on the new page in one activation.
+        assertEqual (tier + " same-activation store/load on the new page") tailValue
+            (first.Invoke(14, [| 1L; tailValue |]))
+        assertEqual (tier + " same-activation grow/store publishes size 4") 4L
+            (first.Invoke(11, [||]))
+        assertEqual (tier + " same-activation store persists") tailValue
+            (first.Invoke(7, [| 262140L |]))
+        // Exact policy limit: further growth is refused without a trap.
+        assertEqual (tier + " growth at the policy cap returns -1") -1L
+            (first.Invoke(12, [| 1L |]))
+        assertEqual (tier + " refused growth leaves memory.size") 4L
+            (first.Invoke(11, [||]))
+        assertEqual (tier + " refused growth preserves content") marker
+            (first.Invoke(7, [| 4096L |]))
+        // Large unsigned deltas fail cleanly, with no wrap and no trap.
+        assertEqual (tier + " grow(0xffffffff) returns -1") -1L
+            (first.Invoke(12, [| -1L |]))
+        assertEqual (tier + " grow(0x7fffffff) returns -1") -1L
+            (first.Invoke(12, [| int64 Int32.MaxValue |]))
+        assertEqual (tier + " large unsigned deltas leave memory.size") 4L
+            (first.Invoke(11, [||]))
+        assertEqual (tier + " large unsigned deltas preserve content") marker
+            (first.Invoke(7, [| 4096L |]))
+        // Sibling isolation, then a same-activation load from a fresh growth.
+        assertEqual (tier + " sibling page count is independent") 1L
+            (second.Invoke(11, [||]))
+        assertEqual (tier + " sibling bytes remain independent") 7L
+            (second.Invoke(7, [| 20L |]))
+        assertEqual (tier + " same-activation load sees the new page") 0L
+            (second.Invoke(13, [| 1L |]))
+        assertEqual (tier + " same-activation load publishes size 2") 2L
+            (second.Invoke(11, [||]))
+        assertEqual (tier + " second growth publishes size 3") 2L
+            (second.Invoke(12, [| 1L |]))
+        // A successful growth followed by a trap is not rolled back.
+        assertTrap (tier + " access just past a grown page traps")
+            WasmCompile.Trap.OutOfBounds
+            (fun () -> second.Invoke(15, [| 1L |]) |> ignore)
+        assertEqual (tier + " trap does not roll back the successful growth") 4L
+            (second.Invoke(11, [||]))
+        assertEqual (tier + " trap does not lose earlier bytes") 7L
+            (second.Invoke(7, [| 20L |]))
+        assertEqual (tier + " page added by the trapping activation is zeroed") 0L
+            (second.Invoke(7, [| 262140L |])))
+
+    // The same well-typed instruction sequence with an exported memory is
+    // rejected by native admission before any executable admission is
+    // attempted. Removing the grow result would make the module malformed for
+    // an unrelated reason, so the body keeps its i32 result: structural
+    // validation (`isValidBinary`, which the page's WebAssembly.validate uses)
+    // accepts it, while the emit-mode decode rejects only the exported grow.
+    let exportedGrowth =
+        stateModule (memoryTypes @ [ growthType ])
+            [ (2, [ MemorySize ]); (1, [ LocalGet 0; MemoryGrow ]) ]
+            [] [ { Min = 1; Max = Some 4 } ]
+            [ ("m", ExportMem 0); ("size", ExportFunc 0); ("grow", ExportFunc 1) ]
+    assertEqual "exported-grow fixture is structurally well typed" true
+        (WasmEngine.Validation.isValidBinary exportedGrowth)
+    match WasmEngine.Validation.validate exportedGrowth with
+    | Ok _ -> failwith "memory.grow on exported memory passed validation"
+    | Error message ->
+        assertEqual "exported-memory grow rejection names memory.grow" true
+            (message.Contains "memory.grow")
+
+    // The same no-maximum private module with a declared maximum of three
+    // pages pins the exact declared limit in both tiers, distinct from the
+    // policy cap. One instance keeps the realm instance budget small.
+    let declaredGrowth =
+        stateModule (memoryTypes @ [ growthType ]) growthBodiesAll [] [ { Min = 1; Max = Some 3 } ]
+            growthExportsAll
+    let validatedDeclaredGrowth = validatedOrFail "declared growth limit" declaredGrowth
+    assertEqual "declared max is used as the growth cap" 3
+        (WasmEngine.Validation.memoryMaxPages validatedDeclaredGrowth)
+    bothTiers "declared private growth limit" declaredGrowth (fun tier module' ->
+        assertEqual (tier + " declared growth allocates the declared max") (3 * 65536)
+            module'.OwnedMemoryBytes
+        use instance = module'.Instantiate()
+        let marker = int64 (i32u 0x0BADF00Du)
+        instance.Invoke(2, [| 0L; marker |]) |> ignore
+        assertEqual (tier + " grow to the exact declared max returns the prior count") 1L
+            (instance.Invoke(12, [| 2L |]))
+        assertEqual (tier + " exact-max growth publishes the size") 3L
+            (instance.Invoke(11, [||]))
+        assertEqual (tier + " exact-max growth preserves content") marker
+            (instance.Invoke(7, [| 0L |]))
+        assertEqual (tier + " exact-max growth exposes a zeroed new page") 0L
+            (instance.Invoke(7, [| 196604L |]))
+        assertEqual (tier + " one past the declared max returns -1") -1L
+            (instance.Invoke(12, [| 1L |]))
+        assertEqual (tier + " refused declared growth leaves the size") 3L
+            (instance.Invoke(11, [||]))
+        assertEqual (tier + " refused declared growth preserves content") marker
+            (instance.Invoke(7, [| 0L |])))
 
     // Zero-page memory: every access is out of bounds, and the instance still
     // executes the rest of the module afterwards.
@@ -1509,7 +1671,7 @@ let testStateDifferential () =
                 WasmCompile.Trap.OutOfBounds (fun () -> instance.Invoke(1, [| 0L; 1L |]) |> ignore)
             assertEqual (tier + " zero-page instance still executes") 7L (instance.Invoke(2, [||])))
 
-    printfn "PASS state differential (globals|memory|narrow|unaligned|offsets|traps|views|grow)"
+    printfn "PASS state differential (globals|memory|narrow|unaligned|offsets|traps|views|size|grow|cap)"
 
 let testTierContract () =
     // Validation and tier contract are both narrowed behind --tier-test; the
