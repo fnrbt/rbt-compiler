@@ -294,6 +294,307 @@ let binary (types: (byte list * byte list) list) (functions: int list)
 let assertEqual name expected actual =
     if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
 
+// ============================================================================
+// Compiler tier contract: WASM_TIER=baseline|cps
+//
+// The environment value is read per compilation. Unset keeps the existing CPS
+// path. Baseline admits only straight-line (i32,i32)->i32 bodies using
+// i32.const/local.get/i32.add/sub/mul/and/or/xor/shl/shr_s/shr_u and must fail
+// closed on anything else, never fall back to CPS.
+// ============================================================================
+
+/// One exported, zero-local (i32,i32)->i32 function whose body is
+/// `local.get 0; local.get 1; <opcode>`.
+let private tierModule opcode (name: string) =
+    binary [ ([0x7fuy; 0x7fuy], [0x7fuy]) ] [0] false name 0
+        [ [ 0x20uy; 0uy; 0x20uy; 1uy; opcode ] ]
+
+let private validatedOrFail name bytes =
+    match WasmEngine.Validation.validate bytes with
+    | Ok module' -> module'
+    | Error message -> failwithf "%s: validation failed: %s" name message
+
+let private withTier (value: string) (action: unit -> 'a) =
+    let previous = Environment.GetEnvironmentVariable "WASM_TIER"
+    Environment.SetEnvironmentVariable("WASM_TIER", value)
+    try action()
+    finally Environment.SetEnvironmentVariable("WASM_TIER", previous)
+
+let private assertTrap name expected (action: unit -> unit) =
+    let actual =
+        try
+            action()
+            None
+        with WasmCompile.WasmTrap code -> Some code
+    assertEqual name (Some expected) actual
+
+let private oneArgModule (name: string) (body: byte list) =
+    binary [ ([0x7fuy], [0x7fuy]) ] [0] false name 0 [ body ]
+
+/// Runtime proof of the entry guards (depth, work, fuel) and their shared
+/// trap word, comparing the baseline and CPS entries under the same drained
+/// counters.
+///
+/// A root Invoke always fixes fuel=100000, work=100000, depth=32, and baseline
+/// admits no calls, imports or loops, so an isolated baseline invocation can
+/// never approach a guard. The supported route is cross-instance reentry that
+/// the checked pipeline already uses: a CPS orchestrator imports a JS callback,
+/// and that callback spends the shared chain counters (with proven CPS modules)
+/// before invoking the baseline/CPS probe. Nested entries inherit the parent's
+/// counters, so the probe's guard reads the drained value. No production hook
+/// or counter setter is used.
+let testTierGuards () =
+    let sub = tierModule 0x6buy "sub"
+    // Two parameters plus offsetting const/add pairs. Validation charges an
+    // opcode plus its immediate bytes against the 128-unit per-body limit:
+    // 2*2 + 1 + 40*3 + 1 end = 126. The compiler entry charge (AST nodes) is
+    // ~83, well above any residue left by the work drain (~12).
+    let heavyBody =
+        [ 0x20uy; 0uy; 0x20uy; 1uy; 0x6auy ]
+        @ List.concat (List.replicate 40 [ 0x41uy; 0uy; 0x6auy ])
+    let heavy = binary [ ([0x7fuy; 0x7fuy], [0x7fuy]) ] [0] false "heavy" 0 [ heavyBody ]
+    let importBytes =
+        Convert.FromHexString "0061736d0100000001060160017f017f02070101650168000003020100070501016600010a0b0109002000100020006a0b"
+    let countdownBody =
+        [ 0x03uy; 0x7fuy; 0x20uy; 0uy; 0x41uy; 1uy; 0x6buy
+          0x22uy; 0uy; 0x0duy; 0uy; 0x41uy; 42uy; 0x0buy ]
+    let countdown = oneArgModule "countdown" countdownBody
+    let childCall = [ 0x20uy; 0uy; 0x41uy; 1uy; 0x6buy; 0x10uy; 0uy ]
+    let recursiveBody yes no =
+        [ 0x20uy; 0uy; 0x04uy; 0x7fuy ] @ yes @ [ 0x05uy ] @ no @ [ 0x0buy ]
+    let tree = oneArgModule "tree" (recursiveBody (childCall @ childCall @ [ 0x6auy ]) [ 0x41uy; 1uy ])
+    let compileTier tier bytes =
+        withTier tier (fun () -> new WasmCompile.CompiledModule(validatedOrFail "tier guard fixture" bytes))
+    use cpsSubModule = compileTier "cps" sub
+    use baselineSubModule = compileTier "baseline" sub
+    use cpsHeavyModule = compileTier "cps" heavy
+    use baselineHeavyModule = compileTier "baseline" heavy
+    assertEqual "guard CPS sub tier" "cps" cpsSubModule.CompilationTier
+    assertEqual "guard baseline sub tier" "baseline" baselineSubModule.CompilationTier
+    assertEqual "guard CPS heavy tier" "cps" cpsHeavyModule.CompilationTier
+    assertEqual "guard baseline heavy tier" "baseline" baselineHeavyModule.CompilationTier
+    use cpsSub = cpsSubModule.Instantiate()
+    use baselineSub = baselineSubModule.Instantiate()
+    use cpsHeavy = cpsHeavyModule.Instantiate()
+    use baselineHeavy = baselineHeavyModule.Instantiate()
+    use countdownModule = compileTier "cps" countdown
+    use countdownInstance = countdownModule.Instantiate()
+    use treeModule = compileTier "cps" tree
+    use treeInstance = treeModule.Instantiate()
+    use importModule = compileTier "cps" importBytes
+
+    let mutable orchestrator : int -> int64[] -> int64 = fun _ _ -> 0L
+    let mutable mode = "idle"
+    let findings = System.Collections.Generic.Dictionary<string, string>()
+    let observed = System.Collections.Generic.List<string>()
+    let trapName (action: unit -> unit) =
+        try
+            action()
+            "none"
+        with WasmCompile.WasmTrap trap -> sprintf "%A" trap
+    // Same drained state, both tiers: the probes must trap and report the same
+    // reason. The pair is returned so the caller can assert it literally.
+    let probePair () =
+        trapName (fun () -> cpsHeavy.Invoke(0, [| 10L; 3L |]) |> ignore) + "/" +
+        trapName (fun () -> baselineHeavy.Invoke(0, [| 10L; 3L |]) |> ignore)
+    let smallPair () =
+        trapName (fun () -> baselineSub.Invoke(0, [| 10L; 3L |]) |> ignore) + "/" +
+        trapName (fun () -> cpsSub.Invoke(0, [| 10L; 3L |]) |> ignore)
+    let callback (_: int) (args: int32[]) : int64 =
+        match mode with
+        | "depth" ->
+            // Depth falls by two per import hop (the call passes depth-1 and
+            // the import publishes depth-2). Probe every level; the frame whose
+            // inherited depth is 0 must trap in both tiers, and only then stop
+            // recursing (entering another function would trap first).
+            let pair = smallPair()
+            observed.Add(sprintf "x=%d %s" (int args.[0]) pair)
+            if pair = "CallDepth/CallDepth" then
+                findings.["depth"] <- pair
+                0L
+            else
+                let x = int args.[0]
+                if x > 0 then
+                    try
+                        orchestrator 1 [| int64 (x - 1) |]
+                    with WasmCompile.WasmTrap trap ->
+                        observed.Add(sprintf "escape x=%d %A" x trap)
+                        0L
+                else
+                    findings.["depth"] <- pair
+                    0L
+        | "work" ->
+            findings.["drain"] <- trapName (fun () -> treeInstance.Invoke(0, [| 13L |]) |> ignore)
+            findings.["work"] <- probePair()
+            0L
+        | "fuel" ->
+            findings.["fueldrain"] <- trapName (fun () -> countdownInstance.Invoke(0, [| 100000L |]) |> ignore)
+            findings.["fuel"] <- probePair()
+            0L
+        | _ -> 0L
+    use orchestratorInstance = importModule.Instantiate(callback)
+    orchestrator <- fun index values -> orchestratorInstance.Invoke(index, values)
+
+    // Depth: recurse through 32 frames; the 0-depth probe must trap in both
+    // tiers and the chain must still return normally afterwards.
+    mode <- "depth"
+    orchestratorInstance.Invoke(1, [| 31L |]) |> ignore
+    if not (findings.ContainsKey "depth") || findings.["depth"] <> "CallDepth/CallDepth" then
+        let seen = if findings.ContainsKey "depth" then findings.["depth"] else "none"
+        failwithf "depth guard probes: %s; levels: %s" seen (String.concat " | " observed)
+    assertEqual "baseline and CPS depth guard trap" "CallDepth/CallDepth" findings.["depth"]
+
+    // Work: the proven branching call tree exhausts the shared work counter,
+    // leaving a residue below the heavy probe charge. Depth stays positive.
+    mode <- "work"
+    orchestratorInstance.Invoke(1, [| 0L |]) |> ignore
+    assertEqual "work drain traps" "FuelExhausted" findings.["drain"]
+    assertEqual "baseline and CPS work guard trap" "FuelExhausted/FuelExhausted" findings.["work"]
+
+    // Fuel: the countdown loop spends every remaining fuel unit; work stays
+    // ample, so the probe trap can only come from the fuel check.
+    mode <- "fuel"
+    orchestratorInstance.Invoke(1, [| 0L |]) |> ignore
+    assertEqual "fuel drain traps" "FuelExhausted" findings.["fueldrain"]
+    assertEqual "baseline and CPS fuel guard trap" "FuelExhausted/FuelExhausted" findings.["fuel"]
+
+    // The trap word is written and read per entry, and every counter resets
+    // only at a root invocation: each trapped instance and the orchestrator
+    // are usable again.
+    assertEqual "baseline guard trap does not poison" 12L (baselineSub.Invoke(0, [| 19L; 7L |]))
+    assertEqual "CPS guard trap does not poison" 12L (cpsSub.Invoke(0, [| 19L; 7L |]))
+    assertEqual "baseline heavy recovers after work/fuel traps" 26L (baselineHeavy.Invoke(0, [| 19L; 7L |]))
+    assertEqual "CPS heavy recovers after work/fuel traps" 26L (cpsHeavy.Invoke(0, [| 19L; 7L |]))
+    assertEqual "countdown fresh fuel" 42L (countdownInstance.Invoke(0, [| 1L |]))
+    assertEqual "tree fresh work" 256L (treeInstance.Invoke(0, [| 8L |]))
+    mode <- "idle"
+    assertEqual "orchestrator fresh chain" 0L (orchestratorInstance.Invoke(1, [| 0L |]))
+
+    // In isolation the guard routes are unreachable for baseline: a root
+    // invocation fixes its budgets, and these are the only shapes that could
+    // spend depth/work/fuel. Forced baseline must reject them at admission.
+    for name, bytes in
+        [ "loop", countdown; "recursion", tree; "import", importBytes ] do
+        let rejected =
+            try
+                use compiled = compileTier "baseline" bytes
+                compiled.CompilationTier |> ignore
+                false
+            with ex -> ex.GetType().Name = "BaselineUnsupported"
+        assertEqual ("baseline rejects " + name + " (no isolated guard route)") true rejected
+
+    printfn "PASS compiler tier guards (depth|work|fuel, baseline vs CPS)"
+
+let testTierContract () =
+    let sub = tierModule 0x6buy "sub"
+    let div = tierModule 0x6duy "div"
+    // Same lengths, invalid final opcode.
+    let malformed = Array.append sub.[.. sub.Length - 2] [| 0xffuy |]
+    let compile tier bytes =
+        withTier tier (fun () -> new WasmCompile.CompiledModule(validatedOrFail "tier fixture" bytes))
+
+    // Default unchanged: unset selects the existing CPS path.
+    use defaultModule = compile null sub
+    assertEqual "WASM_TIER unset keeps CPS" "cps" defaultModule.CompilationTier
+    use emptyModule = compile "" sub
+    assertEqual "WASM_TIER empty keeps CPS" "cps" emptyModule.CompilationTier
+    // Selection is per compilation, not cached for the process.
+    use baseline = compile "baseline" sub
+    use cps = compile "cps" sub
+    assertEqual "WASM_TIER=baseline selects baseline" "baseline" baseline.CompilationTier
+    assertEqual "WASM_TIER=cps selects cps" "cps" cps.CompilationTier
+
+    // The same validated export from two instances, identical results in both
+    // forced tiers. Order matters: sub is noncommutative. i32 arithmetic wraps.
+    for tier, compiled in [ ("baseline", baseline); ("cps", cps) ] do
+        use first = compiled.Instantiate()
+        use second = compiled.Instantiate()
+        assertEqual (tier + " first instance order") 12L (first.Invoke(0, [| 19L; 7L |]))
+        assertEqual (tier + " second instance order") -12L (second.Invoke(0, [| 7L; 19L |]))
+        assertEqual (tier + " instances agree") (first.Invoke(0, [| 19L; 7L |]))
+            (second.Invoke(0, [| 19L; 7L |]))
+        assertEqual (tier + " wraps below Int32.MinValue") (int64 Int32.MaxValue)
+            (first.Invoke(0, [| int64 Int32.MinValue; 1L |]))
+        assertEqual (tier + " wraps above Int32.MaxValue") (int64 Int32.MinValue)
+            (first.Invoke(0, [| int64 Int32.MaxValue; -1L |]))
+        // Per-call arguments, not a cached first result.
+        assertEqual (tier + " interleaved first") 99L (first.Invoke(0, [| 100L; 1L |]))
+        assertEqual (tier + " interleaved second") -99L (second.Invoke(0, [| 1L; 100L |]))
+        assertEqual (tier + " interleaved first again") -1L (first.Invoke(0, [| 2L; 3L |]))
+        assertEqual (tier + " interleaved second again") 1L (second.Invoke(0, [| 3L; 2L |]))
+
+    // Every admitted first-cut opcode, in both tiers, through the same exported
+    // entry the instances use. Unequal results, operand order, wraparound and
+    // the shift-count mask cannot come from a constant or argument-insensitive
+    // descriptor body.
+    let matrix =
+        [ (0x6auy, [ (19L, 23L, 42L);
+                     (int64 Int32.MaxValue, 1L, int64 Int32.MinValue) ]);
+          (0x6buy, [ (19L, 7L, 12L);
+                     (7L, 19L, -12L);
+                     (100L, 1L, 99L);
+                     (2L, 3L, -1L) ]);
+          (0x6cuy, [ (65536L, 65536L, 0L);
+                     (-3L, 5L, -15L) ]);
+          (0x74uy, [ (1L, 31L, int64 Int32.MinValue);
+                     (3L, 33L, 6L) ]);
+          (0x75uy, [ (int64 Int32.MinValue, 1L, -1073741824L) ]);
+          (0x76uy, [ (int64 Int32.MinValue, 1L, 1073741824L) ]);
+          (0x71uy, [ (-1L, 240L, 240L) ]);
+          (0x72uy, [ (240L, 15L, 255L) ]);
+          (0x73uy, [ (255L, 15L, 240L) ]) ]
+    for tier in [ "baseline"; "cps" ] do
+        for opcode, cases in matrix do
+            use compiled = compile tier (tierModule opcode "f")
+            use instance = compiled.Instantiate()
+            for left, right, expected in cases do
+                assertEqual (sprintf "%s opcode 0x%02x (%d,%d)" tier (int opcode) left right)
+                    expected (instance.Invoke(0, [| left; right |]))
+
+    // Malformed input fails validation before either tier can be selected.
+    match WasmEngine.Validation.validate malformed with
+    | Error _ -> ()
+    | Ok _ -> failwith "malformed module passed validation"
+
+    // Baseline fails closed on i32.div_s: no fallback, a typed rejection from
+    // module construction.
+    let baselineRejection =
+        try
+            use probe = compile "baseline" div
+            probe.CompilationTier |> ignore
+            None
+        with ex -> Some ex
+    match baselineRejection with
+    | None -> failwith "baseline compiled i32.div_s instead of failing closed"
+    | Some ex ->
+        if not (ex.Message.StartsWith "WASM baseline unsupported: ") then
+            failwithf "baseline rejection message: %s" ex.Message
+        if ex.GetType().Name <> "BaselineUnsupported" then
+            failwithf "baseline rejection type: %s" (ex.GetType().FullName)
+
+    // The same module runs on the forced CPS path, including trap semantics.
+    use cpsProbe = compile "cps" div
+    assertEqual "CPS probe runs on CPS" "cps" cpsProbe.CompilationTier
+    use divInstance = cpsProbe.Instantiate()
+    assertEqual "CPS division truncates" 2L (divInstance.Invoke(0, [| 19L; 7L |]))
+    assertEqual "CPS division truncates toward zero" -3L (divInstance.Invoke(0, [| 7L; -2L |]))
+    assertTrap "CPS divide by zero" WasmCompile.Trap.DivideByZero
+        (fun () -> divInstance.Invoke(0, [| 1L; 0L |]) |> ignore)
+    assertTrap "CPS signed division overflow" WasmCompile.Trap.IntegerOverflow
+        (fun () -> divInstance.Invoke(0, [| int64 Int32.MinValue; -1L |]) |> ignore)
+    assertEqual "CPS recovers after trap" 5L (divInstance.Invoke(0, [| 20L; 4L |]))
+
+    // An unrecognised forced value is rejected, not treated as either tier.
+    let invalidRejected =
+        try
+            compile "Baseline" sub |> ignore
+            false
+        with ex -> ex.Message.Contains "Unsupported WASM_TIER value 'Baseline'"
+    assertEqual "invalid WASM_TIER rejected" true invalidRejected
+
+    testTierGuards()
+    printfn "PASS compiler tier contract (baseline|cps)"
+
 let testExecution() =
     let i32 = 0x7fuy
     let i64 = 0x7euy

@@ -137,3 +137,32 @@ Run dotnet and engine gates in the background via `tools/heavy.sh` with time and
 | 6. Decide rollout from data | Compare CPS-only, baseline-only, call-only and backedge-only in fresh processes and on repeated calls in one instance. Separate validation, baseline emission, promotion compile time, instantiation, first decode and steady-state decode; record peak memory, code bytes and actual optimized entries. Include the real decoder and generated functions that independently scale instruction count, nesting and branch fan-in. | Publish raw measurements and document admission bounds before changing defaults. Recheck the ordinary typed-VM page with no host override before claiming normal page support. Leave speculative promotion off if compile cost outweighs execution savings. |
 
 **First implementation cut:** one validated two-argument integer export callable from the existing page bridge in both forced tiers. Prove identical results from two instances and fail explicitly for an unimplemented baseline instruction. This exercises the real validation → emission → descriptor → browser path before spending time on opcode coverage or hotness policy.
+
+### First-cut gates
+
+Contract: `WASM_TIER` is read per compilation. Unset (or empty) keeps the unchanged CPS path; `baseline` and `cps` force one path; any other value is rejected. The first-cut baseline admits only exported, zero-local `(i32,i32)->i32` functions whose straight-line body uses `i32.const`, `local.get`, and i32 add/sub/mul/and/or/xor/shl/shr_s/shr_u. Anything else throws `WasmEngine.Baseline.BaselineUnsupported` from `CompiledModule` construction (`WASM baseline unsupported: ...`) and never falls back to CPS; through the page bridge it is an ordinary `WebAssembly.CompileError`. `CompiledModule.CompilationTier` reports the path that emitted; `WASM_TIER_TRACE=1` additionally prints `[wasm-tier] selected=...` per module. Forced tier is part of the cold-artifact stamp.
+
+Build prerequisite (the typed-VM runs need the engine snapshot; managed-only runs work without it):
+
+```sh
+tools/heavy.sh -t 900 -m 8 dotnet build app/App.fsproj -p:EngineSnapshot=true
+```
+
+Standalone (adds the tier contract to the default gate, and runs it alone):
+
+```sh
+tools/heavy.sh -t 180 -m 3 dotnet run --project wasm/Wasm.fsproj
+tools/heavy.sh -t 180 -m 3 dotnet run --project wasm/Wasm.fsproj -- --tier-test
+```
+
+Success: `PASS compiler tier guards (depth|work|fuel, baseline vs CPS)` and `PASS compiler tier contract (baseline|cps)`, exit 0. Failure: `FAIL ...` on stderr and exit 1. The check compiles the same validated exports under unset/`baseline`/`cps`, asserts `CompilationTier`, runs them in two instances (`19-7=12`, `7-19=-12`, signed wrap, interleaved calls), and covers every admitted baseline opcode (add/sub/mul/and/or/xor/shl/shr_s/shr_u) with unequal operands, operand order, wraparound and the shift-count mask. It rejects a malformed module through validation, requires `baseline` to reject an `i32.div_s` module with `BaselineUnsupported`, and requires `cps` to run that same module with truncation, `DivideByZero`, `IntegerOverflow` and post-trap recovery. The baseline host entry calls the single real body whose offset is published in the descriptor table, so a constant or duplicated body cannot satisfy those results; only the CPS path admits a trapping instruction, so trap edges are exercised there.
+
+Entry guards are proven dynamically without a production-only hook. A root `Invoke` fixes fuel=100000, work=100000 and depth=32, and baseline admits no call, import or loop, so an isolated baseline invocation cannot approach a guard. The suite therefore uses a CPS import orchestrator: its JS callback spends the shared chain's depth (32-frame reentry), work (the proven branching call tree) and fuel (the countdown loop) before invoking a baseline and a CPS probe into the same drained chain. Nested entries inherit the parent's counters, so both probes must trap `CallDepth`, `FuelExhausted` (work) and `FuelExhausted` (fuel) identically, and every instance must work again on the next root call (per-entry trap word, counters reset only at a root invocation). Under forced `baseline` the loop, recursion and import shapes that could reach a guard are rejected at admission with `BaselineUnsupported`; that is the fail-closed substitute for an isolated baseline guard trap.
+
+Browser, ordinary page bridge and typed-VM installer (`--managed-only` skips the typed runs):
+
+```sh
+tools/heavy.sh -t 600 -m 6 node tools/wasm-tier-page-gate.mjs app/bin/Debug/net10.0/App.dll
+```
+
+Success: `PASS wasm tier page <managed|typed-vm> default|baseline|cps` for each requested combination, then `PASS wasm tier page gate`, exit 0. The browser page must report exactly `WASM TIER PASS <tier>`; anything else fails the gate. The page infers the tier from a valid `i32.div_s` module that baseline must reject, so a silent baseline→CPS fallback reports `cps` under the baseline run and fails; equal arithmetic results alone cannot distinguish it. Managed runs additionally require the compiler's `[wasm-tier] selected=<tier>` trace line (`WASM_TIER_TRACE=1`) and reject any line for the other tier.
