@@ -1,12 +1,15 @@
 /// Bounded, direct x64 baseline emitter for validated Wasm.
 ///
-/// This is deliberately a small, self-contained cut. It admits exported
-/// `(i32,i32)->i32` functions with only integer (i32) locals and lowers
-/// structured control (block / loop / if-else / br / br_if / br_table /
-/// return / unreachable), locals, `drop`, i32 comparisons and the wrapping
-/// integer arithmetic/bitwise/shift families directly to x64. Anything else
-/// is rejected by name; there is no lowering through IR, CPS or the
-/// optimizing code generator, and no fallback to those tiers.
+/// This is deliberately a small, self-contained cut. It admits functions
+/// whose parameters are all i32 (any arity) and whose result is empty or a
+/// single i32, with only integer (i32) locals, and lowers structured control
+/// (block / loop / if-else / br / br_if / br_table / return / unreachable),
+/// locals, `drop`, i32 comparisons, the wrapping integer
+/// arithmetic/bitwise/shift families and checked direct calls to defined
+/// functions directly to x64. A direct call uses the module descriptor slot
+/// of its (exported or private) target; imports and indirect calls are
+/// rejected. Anything else is rejected by name; there is no lowering through
+/// IR, CPS or the optimizing code generator, and no fallback to those tiers.
 ///
 /// Loop headers consume the validated loop-site metadata produced by
 /// WasmEngine.Validation (stable per-function site ids plus the operand-stack
@@ -97,6 +100,11 @@ type private LoopSiteUse =
       HeaderDepth: int
       HasResult: bool }
 
+/// Static shape of one direct-call target, taken from its validated type.
+type private CallInfo =
+    { Arity: int
+      HasResult: bool }
+
 type private Analysis =
     { MaxDepth: int
       DeclaredLocals: int
@@ -105,7 +113,7 @@ type private Analysis =
       // Keyed by reference identity of a Block/Loop/If node.
       Exits: Dictionary<Instr, bool> }
 
-/// Only empty or single-i32 block types are admitted; the two-argument tier has
+/// Only empty or single-i32 block types are admitted; the baseline emitter has
 /// no parameterised or multi-value control signatures yet.
 let private blockResult = function
     | BlockEmpty -> false
@@ -113,8 +121,8 @@ let private blockResult = function
     | BlockVal other -> reject (sprintf "block result type %A is not admitted" other)
     | BlockTypeIdx _ -> reject "type-index block types are not admitted"
 
-let private noteLocal (declared: int) index =
-    if index < 0 || index >= 2 + declared then
+let private noteLocal (paramCount: int) (declared: int) index =
+    if index < 0 || index >= paramCount + declared then
         reject (sprintf "local index %d is out of range" index)
 
 type private FrameKind =
@@ -133,6 +141,8 @@ type private ScanState =
     { mutable MaxDepth: int
       mutable SiteCursor: int
       Sites: LoopSite[]
+      /// Shape of every defined function, indexed by module function index.
+      Calls: CallInfo[]
       Loops: Dictionary<Instr, LoopSiteUse>
       /// Keyed by reference identity of a Block/Loop/If node: whether control
       /// can reach the code just after that construct (fallthrough or a branch
@@ -168,26 +178,33 @@ let private recordLoop (state: ScanState) (instr: Instr) (reachable: bool) (floo
           HasResult = hasResult }
     state.SiteCursor <- state.SiteCursor + 1
 
+/// Resolve a direct-call target's validated shape.
+let private callInfo (state: ScanState) target =
+    if target < 0 || target >= state.Calls.Length then
+        reject (sprintf "call target %d is out of range" target)
+    state.Calls.[target]
+
 /// Reject any instruction outside the admitted surface. Runs once for the whole
 /// body, including stack-polymorphic dead code (validated but never executed).
-let rec private scanDead (state: ScanState) (declared: int) (instr: Instr) =
+let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (instr: Instr) =
     match instr with
     | Nop | I32Const _ | Drop | I32Eqz
     | I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I32GeS | I32GeU
     | I32Add | I32Sub | I32Mul | I32And | I32Or | I32Xor | I32Shl | I32ShrS | I32ShrU
     | Br _ | BrIf _ | BrTable _ | Return | Unreachable -> ()
-    | LocalGet index | LocalSet index | LocalTee index -> noteLocal declared index
+    | LocalGet index | LocalSet index | LocalTee index -> noteLocal paramCount declared index
+    | Call target -> callInfo state target |> ignore
     | Block(bt, body) ->
         blockResult bt |> ignore
-        for nested in body do scanDead state declared nested
+        for nested in body do scanDead state paramCount declared nested
     | Loop(bt, body) ->
         let hasResult = blockResult bt
         recordLoop state instr false -1 hasResult
-        for nested in body do scanDead state declared nested
+        for nested in body do scanDead state paramCount declared nested
     | If(bt, yes, no) ->
         blockResult bt |> ignore
-        for nested in yes do scanDead state declared nested
-        for nested in no do scanDead state declared nested
+        for nested in yes do scanDead state paramCount declared nested
+        for nested in no do scanDead state paramCount declared nested
     | other -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
 
 /// A branch to a control frame's end label makes code after that construct
@@ -211,7 +228,7 @@ let private pushFrame (state: ScanState) (top: int) (frame: ScanFrame) =
 /// - block: body falls through, or a branch targets the block's end;
 /// - if: either arm falls through, or a branch targets the if's end;
 /// - loop: the body falls through (a branch to the label is a backedge).
-let rec private scanSeq (state: ScanState) (declared: int) (incoming: bool) (depth: int)
+let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (incoming: bool) (depth: int)
                         (top: int) (instrs: Instr list) : int * bool =
     let mutable d = depth
     let mutable live = incoming
@@ -223,14 +240,14 @@ let rec private scanSeq (state: ScanState) (declared: int) (incoming: bool) (dep
                 d <- d + 1
                 bumpDepth state d
             | LocalGet index ->
-                noteLocal declared index
+                noteLocal paramCount declared index
                 d <- d + 1
                 bumpDepth state d
             | LocalSet index ->
-                noteLocal declared index
+                noteLocal paramCount declared index
                 d <- d - 1
             | LocalTee index ->
-                noteLocal declared index
+                noteLocal paramCount declared index
             | Drop -> d <- d - 1
             | I32Eqz -> ()
             | I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I32GeS | I32GeU ->
@@ -242,7 +259,7 @@ let rec private scanSeq (state: ScanState) (declared: int) (incoming: bool) (dep
                 let floor = d
                 let frame = { Kind = FBlock; ExitTaken = false }
                 pushFrame state top frame
-                let _, bodyLive = scanSeq state declared true floor (top + 1) body
+                let _, bodyLive = scanSeq state paramCount declared true floor (top + 1) body
                 let exitLive = bodyLive || frame.ExitTaken
                 state.Exits.[instr] <- exitLive
                 d <- floor + (if hasResult then 1 else 0)
@@ -254,7 +271,7 @@ let rec private scanSeq (state: ScanState) (declared: int) (incoming: bool) (dep
                 recordLoop state instr true floor hasResult
                 let frame = { Kind = FLoop; ExitTaken = false }
                 pushFrame state top frame
-                let _, bodyLive = scanSeq state declared true floor (top + 1) body
+                let _, bodyLive = scanSeq state paramCount declared true floor (top + 1) body
                 state.Exits.[instr] <- bodyLive
                 d <- floor + (if hasResult then 1 else 0)
                 bumpDepth state d
@@ -264,8 +281,8 @@ let rec private scanSeq (state: ScanState) (declared: int) (incoming: bool) (dep
                 let floor = d - 1
                 let frame = { Kind = FIf; ExitTaken = false }
                 pushFrame state top frame
-                let _, thenLive = scanSeq state declared true floor (top + 1) yes
-                let _, elseLive = scanSeq state declared true floor (top + 1) no
+                let _, thenLive = scanSeq state paramCount declared true floor (top + 1) yes
+                let _, elseLive = scanSeq state paramCount declared true floor (top + 1) no
                 let exitLive = thenLive || elseLive || frame.ExitTaken
                 state.Exits.[instr] <- exitLive
                 d <- floor + (if hasResult then 1 else 0)
@@ -282,24 +299,32 @@ let rec private scanSeq (state: ScanState) (declared: int) (incoming: bool) (dep
                 markExit state top fallback
                 d <- d - 1
                 live <- false
+            | Call target ->
+                let info = callInfo state target
+                d <- d - info.Arity
+                if info.HasResult then
+                    d <- d + 1
+                    bumpDepth state d
             | Return -> live <- false
             | Unreachable -> live <- false
             | other -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
         else
-            scanDead state declared instr
+            scanDead state paramCount declared instr
     d, live
 
-let private analyzeBody (declared: int) (sites: LoopSite[]) (body: Instr list) : Analysis =
+let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (calls: CallInfo[]) (hasResult: bool) (body: Instr list) : Analysis =
     let state =
         { MaxDepth = 0
           SiteCursor = 0
           Sites = sites
+          Calls = calls
           Loops = Dictionary<Instr, LoopSiteUse>(HashIdentity.Reference)
           Exits = Dictionary<Instr, bool>(HashIdentity.Reference)
           Frames = Array.zeroCreate<ScanFrame> MaxControlNesting }
-    let finalDepth, live = scanSeq state declared true 0 0 body
-    if live && finalDepth <> 1 then
-        reject (sprintf "body leaves %d operand values, expected exactly 1" finalDepth)
+    let finalDepth, live = scanSeq state paramCount declared true 0 0 body
+    let expected = if hasResult then 1 else 0
+    if live && finalDepth <> expected then
+        reject (sprintf "body leaves %d operand values, expected exactly %d" finalDepth expected)
     if state.SiteCursor <> sites.Length then
         reject "validated loop-site metadata did not cover every loop"
     { MaxDepth = max 1 state.MaxDepth
@@ -315,10 +340,12 @@ let private contextRegister () =
     // Managed -> native boundary, not our internal convention.
     if OperatingSystem.IsWindows() then Reg.RCX else Reg.RDI
 
-/// Operand slot i, and declared local j (locals are numbered after the two
+/// Operand slot i, and declared local j (locals are numbered after all
 /// parameters in Wasm local index space).
 let private slotOffset (index: int) = -16 - 8 * index
 let private localOffset (maxDepth: int) (index: int) = -(16 + 8 * maxDepth + 8 * index)
+/// Parameter i of this body, at the checked internal calling-convention slot.
+let private paramOffset (index: int) = 40 + 8 * index
 
 type private FrameInfo =
     { Kind: FrameKind
@@ -330,6 +357,11 @@ type private FrameInfo =
 type private EmitState =
     { Chunk: Chunk
       MaxDepth: int
+      ParamCount: int
+      /// Shape of every defined function, indexed by module function index.
+      Calls: CallInfo[]
+      /// Whether this body's function returns one i32 (false for void).
+      HasResult: bool
       Loops: Dictionary<Instr, LoopSiteUse>
       Exits: Dictionary<Instr, bool>
       /// Active construct frames; innermost at Frames.[top-1].
@@ -361,16 +393,16 @@ let private pushValue (state: EmitState) =
     state.Depth <- state.Depth + 1
 
 let private storeLocal (state: EmitState) (index: int) =
-    if index < 2 then
-        state.Chunk.Emit(movMemDisp32Reg32 Reg.RBP (40 + 8 * index) Reg.RAX)
-    else
-        state.Chunk.Emit(movMemDisp32Reg32 Reg.RBP (localOffset state.MaxDepth (index - 2)) Reg.RAX)
+    let target =
+        if index < state.ParamCount then paramOffset index
+        else localOffset state.MaxDepth (index - state.ParamCount)
+    state.Chunk.Emit(movMemDisp32Reg32 Reg.RBP target Reg.RAX)
 
 let private emitLocalGet (state: EmitState) index =
-    if index < 2 then
-        state.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP (40 + 8 * index))
-    else
-        state.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP (localOffset state.MaxDepth (index - 2)))
+    let target =
+        if index < state.ParamCount then paramOffset index
+        else localOffset state.MaxDepth (index - state.ParamCount)
+    state.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP target)
     pushValue state
 
 let private emitLocalSet (state: EmitState) index =
@@ -472,23 +504,25 @@ let private emitEntryGuard (chunk: Chunk) (charge: int) =
 /// Host entry: a thin adapter over the checked internal calling convention.
 /// It reads the instance, logical depth and parameters from the invocation
 /// context and transfers to the same `body` entry published in the descriptor
-/// table. It owns no arithmetic and no guard of its own.
-let private emitHostEntry (chunk: Chunk) =
+/// table. It owns no arithmetic and no guard of its own. Only exposed
+/// functions (CallableSignature.Arity >= 0) get one; private callees are
+/// reached through the descriptor table and never through this packet.
+let private emitHostEntry (chunk: Chunk) (arity: int) =
     let context = contextRegister ()
     chunk.Emit(X64.push Reg.RBX)
     chunk.Emit(X64.movRegReg Reg.RBX context)
     chunk.Emit(movRegMemDisp8 Reg.R9 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.ArgsOffset))
-    chunk.Emit(movReg32MemDisp8 Reg.RAX Reg.R9 8y)
-    chunk.Emit(movReg32MemDisp8 Reg.RCX Reg.R9 16y)
     chunk.Emit(movRegMemDisp8 Reg.R8 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.DepthOffset))
-    // Reverse order: unused entry address, instance, depth, parameter 0, 1.
-    chunk.Emit(X64.push Reg.RCX)
-    chunk.Emit(X64.push Reg.RAX)
+    // Push in reverse so parameter 0 lands at [rbp+40] and the unused target
+    // slot at [rbp+16]: target, instance, depth, parameter 0 .. arity-1.
+    for index in arity - 1 .. -1 .. 0 do
+        chunk.Emit(movRegMemDisp32 Reg.R10 Reg.R9 (int32 (8 * (index + 1))))
+        chunk.Emit(X64.push Reg.R10)
     chunk.Emit(X64.push Reg.R8)
     chunk.Emit(X64.push Reg.RBX)
     chunk.Emit(pushImm8 0y)
     chunk.Jump(X64.callRel32 0, "body")
-    chunk.Emit(X64.addImm32 Reg.RSP 40)
+    chunk.Emit(X64.addImm32 Reg.RSP (int32 (8 * (arity + 3))))
     chunk.Emit(X64.pop Reg.RBX)
     chunk.Emit(X64.ret ())
 
@@ -505,8 +539,9 @@ let private emitFuelGuard (chunk: Chunk) =
 /// `valueSlot` is the slot holding the carried i32, when the target accepts one.
 let private emitBranchAction (state: EmitState) (top: int) (depth: int) (valueSlot: int) =
     if depth = top then
-        // The outermost label names the function return.
-        if valueSlot >= 0 then loadSlot state Reg.RAX valueSlot
+        // The outermost label names the function return; a void function
+        // labels no value.
+        if state.HasResult && valueSlot >= 0 then loadSlot state Reg.RAX valueSlot
         emitEpilogue state.Chunk
     else
         if depth < 0 || depth > top then reject "invalid branch depth in the baseline emitter"
@@ -520,6 +555,56 @@ let private emitBranchAction (state: EmitState) (top: int) (depth: int) (valueSl
                 loadSlot state Reg.RAX valueSlot
                 storeSlot state Reg.RAX frame.Floor
             state.Chunk.Jump(X64.jmpRel32 0, frame.EndLabel)
+
+/// Checked direct call to a *defined* function (imports are rejected at
+/// admission, indirect calls are not lowered). The callee's native body entry
+/// is read from the module descriptor table -- 16-byte slots of (body pointer,
+/// canonical type id) published at [instance + LinkTableOffset] -- and entered
+/// with the checked internal convention: unused target slot, instance,
+/// depth-1, then the arguments. Entry work/fuel are charged by the callee's
+/// own guard, which is the same accounting as the checked tier's guardEntry.
+///
+/// Arguments are pushed straight from this frame's operand slots; there is no
+/// scratch area, so a recursive caller's operands stay in its own frame. After
+/// return the invocation's trap cell is checked *before* any following
+/// instruction; a callee trap jumps to the function's `trapPropagate` stub,
+/// which returns 0 without rewriting the reason (the callee already stored it).
+let private emitCall (state: EmitState) (target: int) =
+    let info =
+        if target < 0 || target >= state.Calls.Length then
+            reject (sprintf "call target %d is out of range" target)
+        state.Calls.[target]
+    let baseDepth = state.Depth - info.Arity
+    // Reverse order matches the body's [rbp+40+8i] parameter slots.
+    for index in info.Arity - 1 .. -1 .. 0 do
+        state.Chunk.Emit(mov32RegMemDisp32 Reg.R10 Reg.RBP (slotOffset (baseDepth + index)))
+        state.Chunk.Emit(X64.push Reg.R10)
+    // Depth belongs to the call chain: the callee receives depth-1 and its
+    // own entry guard traps CallDepth when that reaches zero.
+    state.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBP 32y)
+    state.Chunk.Emit(X64.subImmBest Reg.R10 1)
+    state.Chunk.Emit(X64.push Reg.R10)
+    state.Chunk.Emit(X64.push Reg.RBX)
+    // The callee never reads its target slot; the descriptor pointer is only
+    // used here to find the body entry.
+    state.Chunk.Emit(pushImm8 0y)
+    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.LinkTableOffset))
+    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 (target * 16)))
+    state.Chunk.Emit(X64.callReg Reg.RAX)
+    // Skipping the rsp cleanup on the trap path is safe: emitEpilogue resets
+    // RSP from RBP, so the pushed argument area is discarded.
+    let ok = newLabel state "call_ok"
+    state.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
+    state.Chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
+    state.Chunk.Emit(testRegReg Reg.R11 Reg.R11)
+    state.Chunk.Jump(X64.jeRel32 0, ok)
+    state.Chunk.Jump(X64.jmpRel32 0, "trapPropagate")
+    state.Chunk.Label ok
+    state.Chunk.Emit(X64.addImm32 Reg.RSP (int32 (8 * (info.Arity + 3))))
+    state.Depth <- baseDepth
+    if info.HasResult then
+        storeSlot state Reg.RAX baseDepth
+        state.Depth <- baseDepth + 1
 
 let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : bool =
     let mutable live = true
@@ -567,8 +652,10 @@ let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : boo
             | BrTable(targets, fallback) ->
                 emitBrTable state top targets fallback
                 live <- false
+            | Call target ->
+                emitCall state target
             | Return ->
-                if state.Depth >= 1 then loadSlot state Reg.RAX (state.Depth - 1)
+                if state.HasResult then loadSlot state Reg.RAX (state.Depth - 1)
                 emitEpilogue state.Chunk
                 live <- false
             | Unreachable ->
@@ -652,13 +739,15 @@ and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallb
         state.Chunk.Label label
         emitBranchAction state top depth valueSlot
 
-let private emitFunction (maxFrameBytes: int) (charge: int) (analysis: Analysis) (body: Instr list) : byte[] * int * int =
+let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (hasResult: bool)
+                         (hostArity: int voption) (calls: CallInfo[]) (analysis: Analysis)
+                         (body: Instr list) : byte[] * int * int =
     let frameBytes = ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + 15) / 16) * 16
     if frameBytes > maxFrameBytes then
         reject (sprintf "native frame of %d bytes exceeds the %d byte limit" frameBytes maxFrameBytes)
     let chunk = Chunk()
-    // One real body, under the checked internal convention. The host entry and
-    // (when they ship) link/table callers all reach this same code.
+    // One real body, under the checked internal convention. Host callers and
+    // every direct caller reach this same code through the descriptor table.
     chunk.Label "body"
     emitBodyPrologue chunk frameBytes
     emitEntryGuard chunk charge
@@ -668,24 +757,41 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (analysis: Analysis)
     let state =
         { Chunk = chunk
           MaxDepth = analysis.MaxDepth
+          ParamCount = paramCount
+          Calls = calls
+          HasResult = hasResult
           Loops = analysis.Loops
           Exits = analysis.Exits
           Frames = Array.zeroCreate<FrameInfo> MaxControlNesting
           Depth = 0
           NextLabel = 0 }
     emitSeq state 0 body |> ignore
-    // A reachable fallthrough has exactly the single i32 result in slot 0.
-    loadSlot state Reg.RAX 0
+    // A reachable fallthrough has exactly the declared result in slot 0.
+    if hasResult then loadSlot state Reg.RAX 0
+    else chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
     emitEpilogue chunk
-    chunk.Label "main"
-    emitHostEntry chunk
+    match hostArity with
+    | ValueSome arity ->
+        chunk.Label "main"
+        emitHostEntry chunk arity
+    | ValueNone -> ()
     emitTrap chunk "trapDepth" WasmEngine.ToIR.TrapReason.CallDepth
     emitTrap chunk "trapFuel" WasmEngine.ToIR.TrapReason.FuelExhausted
     emitTrap chunk "trapUnreachable" WasmEngine.ToIR.TrapReason.Unreachable
+    // Callee traps are propagated, never rewritten: the failing body already
+    // stored the reason in the invocation's shared trap cell.
+    chunk.Label "trapPropagate"
+    chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    emitEpilogue chunk
     let labels, bytes = chunk.Finish()
-    if not (labels.ContainsKey "main") || not (labels.ContainsKey "body") then
-        reject "baseline entry labels were not emitted"
-    bytes, labels.["body"], labels.["main"]
+    if not (labels.ContainsKey "body") then reject "baseline body label was not emitted"
+    let main =
+        match hostArity with
+        | ValueSome _ ->
+            if not (labels.ContainsKey "main") then reject "baseline entry labels were not emitted"
+            labels.["main"]
+        | ValueNone -> labels.["body"]
+    bytes, labels.["body"], main
 
 // ============================================================================
 // Module admission
@@ -708,12 +814,27 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
     if signatures.Length <> count then
         reject "baseline unit count does not match defined function count"
     let chunks = Array.zeroCreate<struct (byte[] * int * int)> count
+    // A direct call names its target by module function index. Imports are
+    // rejected above, so every index is a defined function of this module.
+    let calls =
+        code
+        |> List.map (fun func ->
+            let signature = types.[func.TypeIdx]
+            { Arity = signature.Params.Length
+              HasResult = not signature.Results.IsEmpty })
+        |> List.toArray
     let mutable total = 0
     let mutable index = 0
     for func in code do
         let signature = types.[func.TypeIdx]
-        if signature.Params <> [I32; I32] || signature.Results <> [I32] then
-            reject (sprintf "function %d must have type (i32,i32)->i32" index)
+        if not (List.forall ((=) I32) signature.Params) then
+            reject (sprintf "function %d declares a non-i32 parameter" index)
+        match signature.Results with
+        | [] | [I32] -> ()
+        | _ -> reject (sprintf "function %d must return nothing or a single i32" index)
+        let paramCount = signature.Params.Length
+        if paramCount <> calls.[index].Arity then
+            reject (sprintf "function %d call shape disagrees with its type" index)
         let declared =
             func.Locals
             |> List.sumBy (fun local ->
@@ -723,14 +844,23 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
                     reject (sprintf "function %d declares a negative local count" index)
                 local.Count)
         let callable = signatures.[index]
-        if callable.Arity <> 2 || callable.F64ParameterMask <> 0 || callable.I64ParameterMask <> 0
-           || callable.Result <> ValueSome I32 then
-            reject (sprintf "function %d is not an exported two-i32-argument integer function" index)
+        // Arity < 0 means not exposed to the host: a private helper reached
+        // only through direct calls, which needs no host packet entry.
+        let hostArity =
+            if callable.Arity < 0 then ValueNone
+            else
+                if callable.Arity <> paramCount || callable.F64ParameterMask <> 0
+                   || callable.I64ParameterMask <> 0
+                   || (match callable.Result with ValueNone -> false | ValueSome I32 -> false | _ -> true) then
+                    reject (sprintf "function %d host signature disagrees with its i32 type" index)
+                ValueSome paramCount
         let charge = charges.[index]
         if charge <= 0 then reject (sprintf "function %d has no entry charge" index)
+        let hasResult = not signature.Results.IsEmpty
         let sites = WasmEngine.Validation.functionLoopSites validated index
-        let analysis = analyzeBody declared sites func.Body
-        let bytes, body, main = emitFunction maxFrameBytes charge analysis func.Body
+        let analysis = analyzeBody paramCount declared sites calls hasResult func.Body
+        let bytes, body, main =
+            emitFunction maxFrameBytes charge paramCount hasResult hostArity calls analysis func.Body
         total <- total + bytes.Length
         if total > maxEmittedBytes then
             reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)

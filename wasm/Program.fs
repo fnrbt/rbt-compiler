@@ -563,14 +563,15 @@ let private oneArgModule (name: string) (body: byte list) =
 /// counters.
 ///
 /// A root Invoke always fixes fuel=100000, work=100000, depth=32. Baseline now
-/// admits loops, so its isolated fuel boundary is checked separately below;
-/// it still admits no calls or imports, so its depth and work guards are only
-/// reachable through inherited counters. The supported route is cross-instance reentry that
-/// the checked pipeline already uses: a CPS orchestrator imports a JS callback,
-/// and that callback spends the shared chain counters (with proven CPS modules)
-/// before invoking the baseline/CPS probe. Nested entries inherit the parent's
-/// counters, so the probe's guard reads the drained value. No production hook
-/// or counter setter is used.
+/// admits loops and defined direct calls, so its isolated fuel and depth
+/// boundaries and its work boundary (the self-recursive branching tree) are
+/// checked directly, per tier; the cross-instance sharing of all three counters
+/// is still reached through inherited counters. The supported route is
+/// cross-instance reentry that the checked pipeline already uses: a CPS
+/// orchestrator imports a JS callback, and that callback spends the shared
+/// chain counters (with proven CPS modules) before invoking the baseline/CPS
+/// probe. Nested entries inherit the parent's counters, so the probe's guard
+/// reads the drained value. No production hook or counter setter is used.
 let testTierGuards () =
     let sub = tierModule 0x6buy "sub"
     // Two parameters plus offsetting const/add pairs. Validation charges an
@@ -609,6 +610,11 @@ let testTierGuards () =
     use countdownInstance = countdownModule.Instantiate()
     use treeModule = compileTier "cps" tree
     use treeInstance = treeModule.Instantiate()
+    // The branching tree is a one-argument self-recursive export, so the
+    // baseline emitter now admits it directly. Its fresh-root work boundary is
+    // checked per tier, independent of the CPS orchestrator's drained chain.
+    use baselineTreeModule = compileTier "baseline" tree
+    use baselineTreeInstance = baselineTreeModule.Instantiate()
     use importModule = compileTier "cps" importBytes
 
     let mutable orchestrator : int -> int64[] -> int64 = fun _ _ -> 0L
@@ -694,7 +700,19 @@ let testTierGuards () =
     assertEqual "baseline heavy recovers after work/fuel traps" 26L (baselineHeavy.Invoke(0, [| 19L; 7L |]))
     assertEqual "CPS heavy recovers after work/fuel traps" 26L (cpsHeavy.Invoke(0, [| 19L; 7L |]))
     assertEqual "countdown fresh fuel" 42L (countdownInstance.Invoke(0, [| 1L |]))
-    assertEqual "tree fresh work" 256L (treeInstance.Invoke(0, [| 8L |]))
+    // The one-argument self-recursive branching tree is admitted by the
+    // baseline emitter, so its fresh-root work boundary is checked per tier:
+    // n=8 builds 2^9-1 bodies; n=13 needs 2^14-1 and traps work; the next root
+    // call recovers. This is distinct from the CPS-orchestrator -> baseline
+    // probe above, which inherits a drained chain.
+    assertEqual "CPS tree fresh work" 256L (treeInstance.Invoke(0, [| 8L |]))
+    assertEqual "baseline tree fresh work" 256L (baselineTreeInstance.Invoke(0, [| 8L |]))
+    assertTrap "CPS tree work boundary" WasmCompile.Trap.FuelExhausted
+        (fun () -> treeInstance.Invoke(0, [| 13L |]) |> ignore)
+    assertTrap "baseline tree work boundary" WasmCompile.Trap.FuelExhausted
+        (fun () -> baselineTreeInstance.Invoke(0, [| 13L |]) |> ignore)
+    assertEqual "CPS tree recovers after work trap" 256L (treeInstance.Invoke(0, [| 8L |]))
+    assertEqual "baseline tree recovers after work trap" 256L (baselineTreeInstance.Invoke(0, [| 8L |]))
     mode <- "idle"
     assertEqual "orchestrator fresh chain" 0L (orchestratorInstance.Invoke(1, [| 0L |]))
 
@@ -713,13 +731,10 @@ let testTierGuards () =
     assertEqual "baseline isolated loop recovery" 42L
         (baselineCountdownInstance.Invoke(0, [| 1L; 0L |]))
 
-    // Negative fallback proof: a two-parameter self-call (same admitted
-    // signature, only the Call opcode is unsupported) and an import module
-    // must still fail closed at admission with the named reason, never fall
-    // back to CPS.
-    let selfCallPair =
-        binary [ ([0x7fuy; 0x7fuy], [0x7fuy]) ] [0] false "call" 0
-            [ [ 0x20uy; 0uy; 0x20uy; 1uy; 0x10uy; 0uy ] ]
+    // Negative fallback witness: the emitter now admits defined direct calls,
+    // so a self-call is no longer a rejection case. Function imports remain
+    // outside the baseline emitter and must still fail closed at admission with
+    // the named reason, never fall back to CPS.
     let importPair =
         { emptyModule with
             Types = [ { Params = [ I32; I32 ]; Results = [ I32 ] } ]
@@ -729,7 +744,7 @@ let testTierGuards () =
             Exports = [ { Name = "f"; Desc = ExportFunc 0 } ] }
         |> WasmEngine.Gen.generate
     for name, fragment, bytes in
-        [ "self-call", "call", selfCallPair; "import", "import", importPair ] do
+        [ "import", "import", importPair ] do
         let rejected =
             try
                 use compiled = compileTier "baseline" bytes
@@ -1009,6 +1024,170 @@ let testControlDifferential () =
         assertEqual (tier + " fuel recovery") 42L (instance.Invoke(0, fuelArgs 1))
     printfn "PASS structured-control differential (baseline|cps, loops|branches|fuel)"
 
+// ============================================================================
+// Defined direct calls through the shared descriptor table
+// ============================================================================
+
+/// Build one validated multi-function module through the AST generator. Each
+/// body names its type index, so a private callee may have a signature the
+/// host boundary does not expose (zero arguments, zero results, more than 16
+/// parameters). Only listed exports receive a host wrapper.
+let private callModule name (types: (ValType list * ValType list) list)
+                            (bodies: (int * Instr list) list) (exports: (string * int) list) =
+    { emptyModule with
+        Types = [ for parameters, results in types -> { Params = parameters; Results = results } ]
+        Functions = bodies |> List.map fst
+        Code = [ for typeIndex, body in bodies -> { TypeIdx = typeIndex; Locals = []; Body = body } ]
+        Exports = [ for exportName, index in exports -> { Name = exportName; Desc = ExportFunc index } ] }
+    |> generate
+
+/// A private function has no host entry: invoking its function index must be
+/// rejected, so the only way to reach it is the compiled call site.
+let private assertNotExposed name (instance: WasmCompile.ValidatedInstance) index =
+    let rejected =
+        try
+            instance.Invoke(index, [||]) |> ignore
+            false
+        with :? ArgumentException -> true
+    assertEqual (name + ": private function has no host wrapper") true rejected
+
+/// Independent differential proof for defined direct calls in the baseline
+/// emitter. The same validated bytes run under forced baseline and forced CPS;
+/// results and trap kinds must agree, and only baseline's descriptor dispatch
+/// is under test. Coverage: forward and private callees, argument order,
+/// operands live across a call, zero-argument and zero-result callees,
+/// non-commutative and overlapping argument sources, mutual recursion at the
+/// 32-frame depth boundary with recovery, a callee trap that must suppress the
+/// caller suffix and keep its own reason, two instances of one compiled
+/// module, and a forward private callee with 17 i32 parameters.
+let testCallDifferential () =
+    let compileTier tier name bytes =
+        withTier tier (fun () -> new WasmCompile.CompiledModule(validatedOrFail name bytes))
+    let bothTiers name bytes
+            (run: string -> WasmCompile.CompiledModule -> WasmCompile.ValidatedInstance -> unit) =
+        use cpsModule = compileTier "cps" name bytes
+        use baselineModule = compileTier "baseline" name bytes
+        assertEqual (name + " cps tier") "cps" cpsModule.CompilationTier
+        assertEqual (name + " baseline tier") "baseline" baselineModule.CompilationTier
+        use cps = cpsModule.Instantiate()
+        use baseline = baselineModule.Instantiate()
+        run "cps" cpsModule cps
+        run "baseline" baselineModule baseline
+
+    // f (index 0) forward-calls the private g (index 1, defined after it)
+    // through the descriptor table with its arguments swapped. `a-b` is
+    // computed before that call and must survive it. A private zero-result
+    // callee and a private zero-argument callee share the module; a second
+    // function of the zero-argument type is exported. f(19,7)=700 and
+    // f(7,19)=1888 depend on operand order, so a folded, swapped or
+    // argument-insensitive call cannot produce both.
+    let forward =
+        callModule "forward private calls"
+            [ ([ I32; I32 ], [ I32 ])
+              ([ I32; I32 ], [ I32 ])
+              ([], [ I32 ])
+              ([ I32; I32 ], []) ]
+            [ (0, [ LocalGet 0; LocalGet 1; I32Sub
+                    LocalGet 1; LocalGet 0; Call 1
+                    I32Add
+                    LocalGet 1; LocalGet 0; Call 3
+                    Call 2
+                    I32Add ])
+              (1, [ LocalGet 0; I32Const 100; I32Mul; LocalGet 1; I32Sub ])
+              (2, [ I32Const 7 ])
+              (3, [])
+              (2, [ I32Const 7 ]) ]
+            [ ("f", 0); ("zero", 4) ]
+    bothTiers "forward private calls" forward (fun tier module' instance ->
+        assertEqual (tier + " forward call order") 700L (instance.Invoke(0, [| 19L; 7L |]))
+        assertEqual (tier + " forward call swapped") 1888L (instance.Invoke(0, [| 7L; 19L |]))
+        assertEqual (tier + " zero-argument export") 7L (instance.Invoke(4, [||]))
+        assertNotExposed (tier + " zero-argument callee") instance 2
+        assertNotExposed (tier + " zero-result callee") instance 3
+        use sibling = module'.Instantiate()
+        assertEqual (tier + " sibling call order") 1888L (sibling.Invoke(0, [| 7L; 19L |]))
+        assertEqual (tier + " interleaved instance") 700L (instance.Invoke(0, [| 19L; 7L |]))
+        assertEqual (tier + " interleaved sibling") 1888L (sibling.Invoke(0, [| 7L; 19L |]))
+        assertEqual (tier + " interleaved instance again") 700L (instance.Invoke(0, [| 19L; 7L |])))
+
+    // A and B are mutually recursive and forward-reference each other. The
+    // root entry receives depth 32 and every direct call passes depth-1, so 32
+    // bodies run at depths 32..1 and the 33rd (depth 0) traps. A(31,0)=31 is
+    // that boundary; A(32,0) needs one more body and must trap CallDepth.
+    let mutualBody target =
+        [ LocalGet 0; I32Eqz
+          If (BlockEmpty, [ LocalGet 1; Return ], [])
+          LocalGet 0; I32Const 1; I32Sub
+          LocalGet 1; I32Const 1; I32Add
+          Call target ]
+    let mutual =
+        callModule "mutual recursion depth boundary"
+            [ ([ I32; I32 ], [ I32 ]) ]
+            [ (0, mutualBody 1); (0, mutualBody 0) ]
+            [ ("A", 0) ]
+    bothTiers "mutual recursion depth boundary" mutual (fun tier module' instance ->
+        assertEqual (tier + " shallow mutual call") 31L (instance.Invoke(0, [| 30L; 1L |]))
+        assertEqual (tier + " depth 31 succeeds") 31L (instance.Invoke(0, [| 31L; 0L |]))
+        assertTrap (tier + " depth 32 traps CallDepth") WasmCompile.Trap.CallDepth
+            (fun () -> instance.Invoke(0, [| 32L; 0L |]) |> ignore)
+        assertEqual (tier + " depth recovers on next root call") 1L (instance.Invoke(0, [| 1L; 0L |]))
+        assertEqual (tier + " depth boundary still 31") 31L (instance.Invoke(0, [| 31L; 0L |]))
+        use sibling = module'.Instantiate()
+        assertEqual (tier + " sibling after depth trap") 31L (sibling.Invoke(0, [| 31L; 0L |])))
+
+    // The callee traps immediately. The caller's suffix is an infinite loop
+    // whose fuel guard would store FuelExhausted over the callee's reason if
+    // it ran. Expect Unreachable: the propagated reason is preserved and the
+    // suffix is skipped, not merely masked by a later return.
+    let calleeTrap =
+        callModule "callee trap propagation"
+            [ ([ I32; I32 ], [ I32 ])
+              ([ I32; I32 ], [])
+              ([ I32; I32 ], [ I32 ]) ]
+            [ (0, [ LocalGet 0; LocalGet 1; Call 1
+                    Loop (BlockEmpty, [ Br 0 ])
+                    I32Const 5 ])
+              (1, [ Unreachable ])
+              (2, [ LocalGet 0; LocalGet 1; I32Sub ]) ]
+            [ ("f", 0); ("r", 2) ]
+    bothTiers "callee trap propagation" calleeTrap (fun tier module' instance ->
+        assertTrap (tier + " callee trap reason survives caller suffix") WasmCompile.Trap.Unreachable
+            (fun () -> instance.Invoke(0, [| 1L; 2L |]) |> ignore)
+        assertEqual (tier + " recovery after propagated trap") 5L (instance.Invoke(2, [| 9L; 4L |]))
+        assertTrap (tier + " second propagated trap") WasmCompile.Trap.Unreachable
+            (fun () -> instance.Invoke(0, [| 0L; 0L |]) |> ignore)
+        use sibling = module'.Instantiate()
+        assertEqual (tier + " sibling unaffected by trap") 7L (sibling.Invoke(2, [| 9L; 2L |])))
+
+    // A forward private callee with 17 i32 parameters. Arguments are
+    // p_i = a+i; the callee returns (p0-p1) + p11 + 3*p16, and the root adds
+    // its second parameter. p11 lives at [rbp+128] and p16 at [rbp+168], past a
+    // signed disp8, so a disp8 frame read returns another slot. p16 is also the
+    // first argument past the 16-parameter host boundary, so a host wrapper or
+    // a truncated argument packet drops it. 67 and 64 distinguish a correct
+    // disp32 parameter read from either failure.
+    let wideParams = List.replicate 17 I32
+    let wide =
+        callModule "wide forward private call"
+            [ ([ I32; I32 ], [ I32 ]); (wideParams, [ I32 ]) ]
+            [ (0, [ for i in 0 .. 16 do
+                        yield LocalGet 0
+                        yield I32Const (int32 i)
+                        yield I32Add
+                    yield Call 1
+                    yield LocalGet 1
+                    yield I32Add ])
+              (1, [ LocalGet 0; LocalGet 1; I32Sub
+                    LocalGet 11; I32Add
+                    LocalGet 16; I32Const 3; I32Mul; I32Add ]) ]
+            [ ("f", 0) ]
+    bothTiers "wide forward private call" wide (fun tier module' instance ->
+        assertEqual (tier + " 17-parameter forward call") 67L (instance.Invoke(0, [| 2L; 1L |]))
+        assertEqual (tier + " 17-parameter swapped") 64L (instance.Invoke(0, [| 1L; 2L |]))
+        assertNotExposed (tier + " 17-parameter callee is private") instance 1)
+
+    printfn "PASS defined direct calls (descriptor|forward|private|order|live|zero|mutual|trap|instances|wide)"
+
 let testTierContract () =
     // Validation and tier contract are both narrowed behind --tier-test; the
     // default suite reaches them once through testExecution's final call.
@@ -1121,6 +1300,7 @@ let testTierContract () =
 
     testTierGuards()
     testControlDifferential()
+    testCallDifferential()
     printfn "PASS compiler tier contract (baseline|cps)"
 
 let testExecution() =
