@@ -195,9 +195,34 @@ let private unitTypeIds types (ast: Wasm.Module) =
 // Only these symbolic immediates are ever presented to cold codegen.
 // The artifact contains no compiler-process adapter addresses.
 let private linkSymbol, importSymbol = 1L, 2L
-let private imageStamp =
+
+/// The tier whose bytes an artifact carries. A forced tier selects one; the
+/// unset/`cps` selection is the checked CPS product. The tag is part of the
+/// artifact header, so a cache written for one tier is never read by another.
+type private ArtifactTier =
+    | CpsArtifact
+    | BaselineArtifact
+
+let private artifactTier (tier: WasmEngine.Baseline.Tier voption) =
+    match tier with
+    | ValueSome WasmEngine.Baseline.Tier.Baseline -> BaselineArtifact
+    | _ -> CpsArtifact
+
+let private artifactTag = function
+    | CpsArtifact -> 1uy
+    | BaselineArtifact -> 2uy
+
+let private tagName = function
+    | CpsArtifact -> "cps"
+    | BaselineArtifact -> "baseline"
+
+// Version tag plus every assembly whose emitted bytes the artifact contains.
+// All Wasm front-end and baseline code lives in one assembly, so its module
+// version id covers emitter changes; the shared IR and assembler are separate.
+let private artifactStamp (tier: ArtifactTier) =
     Array.concat [
-        "WASMUNIT1"B
+        "WASMUNIT2"B
+        [| artifactTag tier |]
         typeof<ValidatedModule>.Module.ModuleVersionId.ToByteArray()
         typeof<LowIR.VReg>.Module.ModuleVersionId.ToByteArray()
         typeof<X64Backend>.Module.ModuleVersionId.ToByteArray() ]
@@ -207,25 +232,58 @@ let private tierName (tier: WasmEngine.Baseline.Tier voption) =
     | ValueSome WasmEngine.Baseline.Tier.Baseline -> "baseline"
     | _ -> "cps"
 
-/// Host compiler job only. Write checked units as they are emitted, never
-/// allocating an executable region or retaining the preceding native body.
+/// Write one unit record in the format `readColdUnits` consumes. Patches name
+/// only symbolic immediates present in `bytes`; each offset is the start of the
+/// fixed adapter call slot.
+let private writeColdUnit (w: BinaryWriter) (bytes: byte[]) (body: int) (main: int) (patches: struct (int * int64)[]) =
+    if bytes.Length <= 0 || uint body >= uint bytes.Length || uint main >= uint bytes.Length then
+        invalidOp "Invalid cold Wasm body"
+    w.Write(bytes.Length)
+    w.Write(body)
+    w.Write(main)
+    w.Write(bytes)
+    w.Write(patches.Length)
+    for struct (offset, symbol) in patches do
+        if offset < 0 || offset > bytes.Length - 12 then invalidOp "Invalid cold Wasm relocation offset"
+        if symbol <> linkSymbol && symbol <> importSymbol then invalidOp "Unknown cold Wasm adapter"
+        checkAdapterSlot bytes offset symbol
+        w.Write(offset)
+
+/// Host compiler job only. Write checked units to the artifact as soon as they
+/// are available, never allocating an executable region or running native
+/// code. The artifact is tier-tagged and carries only symbolic adapter
+/// references, so nothing in it names the compiler process.
 let writeColdModule (source: byte[]) (output: Stream) =
-    match WasmEngine.Baseline.forcedTier () with
-    | ValueSome WasmEngine.Baseline.Tier.Baseline ->
-        // A prepared artifact is a CPS compilation product. Refuse to write one
-        // under the forced baseline tier rather than mislabeling its bytes.
-        invalidOp "Baseline Wasm tier does not support prepared cold artifacts"
-    | _ -> ()
+    let tier = WasmEngine.Baseline.forcedTier ()
+    let tag = artifactTier tier
+    let started = System.Diagnostics.Stopwatch.GetTimestamp()
     let validated = validateCold source |> Result.defaultWith invalidOp
     let ast = moduleAst validated
     let types = List.toArray ast.Types
     let ids = unitTypeIds types ast
     use w = new BinaryWriter(output, Text.Encoding.UTF8, true)
-    w.Write(imageStamp)
+    w.Write(artifactStamp tag)
     w.Write(SHA256.HashData source)
     w.Write(ids.Length)
-    let builtins = BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.LinkBuiltin, linkSymbol; InstanceLayout.ImportBuiltin, importSymbol])
-    checkedUnits profileCheckedCompilation (Some w) builtins linkSymbol importSymbol types ids validated |> ignore
+    let total =
+        match tier with
+        | ValueSome WasmEngine.Baseline.Tier.Baseline ->
+            // The baseline emitter names external calls symbolically and hands
+            // each unit to the sink as it is emitted; the writer streams it to
+            // the artifact without retaining the preceding bodies.
+            let importCount = ast.Imports.Length
+            WasmEngine.Baseline.compileUnitsTo validated MaxNativeFrameBytes MaxEmittedBytes (fun index unit ->
+                let struct (bytes, body, main, patches) = unit
+                if index < importCount && patches.Length <> 1 then
+                    invalidOp "Baseline import unit must carry exactly one trampoline relocation"
+                writeColdUnit w bytes body main patches)
+        | _ ->
+            let builtins = BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.LinkBuiltin, linkSymbol; InstanceLayout.ImportBuiltin, importSymbol])
+            let _, total = checkedUnits profileCheckedCompilation (Some w) builtins linkSymbol importSymbol types ids validated
+            total
+    let elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds
+    eprintfn "[wasm-cold] tier=%s functions=%d emitted_bytes=%d elapsed_ms=%.1f"
+        (tagName tag) ids.Length total elapsed
 
 /// Compile HighLang Module to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
@@ -662,7 +720,15 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                     disposed <- true
                     if active = 0 then release ())
 
-let private createCompiledCode (validated: ValidatedModule) (prepared: (struct (byte[] * int * int)[] * int) option) =
+/// Units read from a prepared artifact. `Tier` is the artifact's own tag, so a
+/// foreign-tier cache can never be mistaken for a compilation product here.
+type private PreparedUnits =
+    { Tier: ArtifactTier
+      SourceDigest: byte[]
+      Chunks: struct (byte[] * int * int)[]
+      Size: int }
+
+let private createCompiledCode (validated: ValidatedModule) (prepared: PreparedUnits option) =
         if isNull (box validated) then nullArg (nameof validated)
         let module' = WasmEngine.Validation.moduleAst validated
         let types = List.toArray module'.Types
@@ -701,24 +767,34 @@ let private createCompiledCode (validated: ValidatedModule) (prepared: (struct (
             |> List.toArray
         let typeIds = unitTypeIds types module'
         let tier = WasmEngine.Baseline.forcedTier ()
+        let expectedTier = artifactTier tier
         let tierLabel = tierName tier
+        match prepared with
+        | Some units when units.Tier <> expectedTier ->
+            invalidOp (sprintf "Prepared Wasm unit tier %s does not match compilation tier %s"
+                          (tagName units.Tier) (tagName expectedTier))
+        | _ -> ()
         if Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1" then
-            eprintfn "[wasm-tier] selected=%s functions=%d" tierLabel typeIds.Length
+            eprintfn "[wasm-tier] selected=%s functions=%d source=%s"
+                tierLabel typeIds.Length (if prepared.IsSome then "prepared" else "compiled")
         let chunks, size =
             match tier with
             | ValueSome WasmEngine.Baseline.Tier.Baseline ->
-                // Prepared units are CPS products and are never consumed under
-                // a forced baseline compilation.
-                if prepared.IsSome then invalidOp "Baseline Wasm tier does not support prepared cold artifacts"
-                // Import units call the same hand-assembled trampoline as the
-                // checked tier, so materialize it only when this module has
-                // imports. The lazy keeps its region alive for the process.
-                let importAddr =
-                    if module'.Imports.IsEmpty then 0L
-                    else
-                        let _, _, _, bridge = checkedBuiltins.Value
-                        bridge
-                WasmEngine.Baseline.compileValidated validated MaxNativeFrameBytes MaxEmittedBytes importAddr
+                match prepared with
+                | Some units when units.Chunks.Length = typeIds.Length -> units.Chunks, units.Size
+                | Some _ -> invalidOp "Cold Wasm unit count does not match module"
+                | None ->
+                    // Import units call the same hand-assembled trampoline as
+                    // the checked tier, so materialize it only when this module
+                    // has imports. The lazy keeps its region alive.
+                    let importAddr =
+                        if module'.Imports.IsEmpty then 0L
+                        else
+                            let _, _, _, bridge = checkedBuiltins.Value
+                            bridge
+                    let units, _ =
+                        WasmEngine.Baseline.compileUnits validated MaxNativeFrameBytes MaxEmittedBytes
+                    WasmEngine.Baseline.relocateUnits importAddr units
             | _ ->
                 let builtins, linkAddr, importAddr =
                     if typeIds.Length = 0 then BuiltinRegistry.empty, 0L, 0L
@@ -726,7 +802,7 @@ let private createCompiledCode (validated: ValidatedModule) (prepared: (struct (
                         let _, registry, link, bridge = checkedBuiltins.Value
                         registry, link, bridge
                 match prepared with
-                | Some ((chunks: struct (byte[] * int * int)[]), size) when chunks.Length = typeIds.Length -> chunks, size
+                | Some units when units.Chunks.Length = typeIds.Length -> units.Chunks, units.Size
                 | Some _ -> invalidOp "Cold Wasm unit count does not match module"
                 | None ->
                     if profileCheckedCompilation then checkedUnits true None builtins linkAddr importAddr types typeIds validated
@@ -741,10 +817,14 @@ let private createCompiledCode (validated: ValidatedModule) (prepared: (struct (
                 descriptors <- Marshal.AllocHGlobal(typeIds.Length * 16)
                 for i = 0 to chunks.Length - 1 do
                     let struct (bytes, body, main) = chunks.[i]
+                    let exposed = validated.CallableSignatures.[i].Arity >= 0
+                    // A host entry is distinct from the internal body; a
+                    // private baseline unit legitimately shares one offset.
+                    if exposed && body = main then invalidOp "Cold Wasm host entry overlaps its body"
                     let baseAddr = mapping.Write bytes
                     Marshal.WriteIntPtr(descriptors, i * 16, baseAddr + nativeint body)
                     Marshal.WriteInt64(descriptors, i * 16 + 8, int64 typeIds.[i])
-                    if validated.CallableSignatures.[i].Arity >= 0 then
+                    if exposed then
                         entries.[i] <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(baseAddr + nativeint main)
             CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, imports,
                          initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData,
@@ -798,13 +878,30 @@ type CompiledModule internal (code: CompiledCode) =
 // This reader is reached only from the supervisor's Open message. The
 // expected digest comes from the host, never from the image or the page.
 // Hash the *same stream* we parse; publish nothing until its EOF verifies.
+// The header's tier byte must match the tier in force in *this* process: a
+// cache produced for the other tier is refused before any code is mapped.
 let private readColdUnits (path: string) (expectedDigest: string) =
+    let tier = artifactTier (WasmEngine.Baseline.forcedTier ())
+    let expectedStamp = artifactStamp tier
     use file = File.OpenRead(path)
     if file.Length > 96L * 1024L * 1024L then invalidOp "Oversized cold Wasm artifact"
     use hash = SHA256.Create()
     use stream = new CryptoStream(file, hash, CryptoStreamMode.Read)
     use r = new BinaryReader(stream)
-    if r.ReadBytes(imageStamp.Length) <> imageStamp then invalidOp "Incompatible cold Wasm compiler version"
+    let header = r.ReadBytes(expectedStamp.Length)
+    if header.Length <> expectedStamp.Length then raise (EndOfStreamException())
+    if not (header.AsSpan(0, "WASMUNIT2".Length).SequenceEqual("WASMUNIT2"B)) then
+        invalidOp "Incompatible cold Wasm compiler version"
+    let foundTier =
+        match header.["WASMUNIT2".Length] with
+        | 1uy -> CpsArtifact
+        | 2uy -> BaselineArtifact
+        | _ -> invalidOp "Invalid cold Wasm artifact tier"
+    if foundTier <> tier then
+        invalidOp (sprintf "Cold Wasm artifact tier mismatch (expected %s, found %s)"
+                      (tagName tier) (tagName foundTier))
+    if not (header.AsSpan().SequenceEqual(expectedStamp)) then
+        invalidOp "Incompatible cold Wasm compiler version"
     let sourceDigest = r.ReadBytes(32)
     let count = r.ReadInt32()
     if count < 0 || count > 4096 then invalidOp "Invalid cold Wasm unit count"
@@ -813,8 +910,13 @@ let private readColdUnits (path: string) (expectedDigest: string) =
     let _, _, link, bridge = checkedBuiltins.Value
     for i = 0 to count - 1 do
         let length, body, main = r.ReadInt32(), r.ReadInt32(), r.ReadInt32()
+        // The checked CPS writer always emits distinct internal and host
+        // entries. A private baseline unit legitimately shares one offset;
+        // createCompiledCode still requires a distinct host entry whenever the
+        // signature is host-exposed.
         if length <= 0 || length > MaxEmittedBytes - size ||
-           uint body >= uint length || uint main >= uint length || body = main then
+           uint body >= uint length || uint main >= uint length ||
+           (tier = CpsArtifact && body = main) then
             invalidOp "Invalid cold Wasm body"
         let bytes = r.ReadBytes(length)
         if bytes.Length <> length then raise (EndOfStreamException())
@@ -836,53 +938,53 @@ let private readColdUnits (path: string) (expectedDigest: string) =
         size <- size + length
     if stream.ReadByte() <> -1 || Convert.ToHexString(hash.Hash) <> expectedDigest then
         invalidOp "Cold Wasm artifact digest mismatch"
-    sourceDigest, chunks, size
+    { Tier = tier; SourceDigest = sourceDigest; Chunks = chunks; Size = size }
 
 type private ColdUnits =
-    | Unlinked of struct (byte[] * int * int)[] * int
+    | Unlinked of PreparedUnits
     | Linked of CompiledCode
 
 let private coldGate = obj()
-let mutable private coldModule : (byte[] * ColdUnits ref) option = None
+let mutable private coldModule : (byte[] * ArtifactTier * ColdUnits ref) option = None
 
 /// The one-document process retains one reference while the host grant lives.
 /// This is not an image loader for Wasm/JS: the path and digest are sent on the
 /// private supervisor pipe before page execution, not derived from page data.
 let installSupervisedColdModule path digest =
-    if WasmEngine.Baseline.forcedTier () = ValueSome WasmEngine.Baseline.Tier.Baseline then
-        // Prepared artifacts are CPS products; refuse them rather than letting
-        // a forced baseline process execute prepared CPS bytes.
-        invalidOp "Baseline Wasm tier does not support prepared cold artifacts"
     lock coldGate (fun () ->
         if coldModule.IsSome then invalidOp "A supervised cold module is already installed"
-        let key, chunks, size = readColdUnits path digest
-        let cell = ref (Unlinked(chunks, size))
-        coldModule <- Some(key, cell)
+        let units = readColdUnits path digest
+        let cell = ref (Unlinked units)
+        coldModule <- Some(units.SourceDigest, units.Tier, cell)
         { new IDisposable with
             member _.Dispose() =
                 lock coldGate (fun () ->
                     match coldModule with
-                    | Some (_, installed) when obj.ReferenceEquals(installed, cell) ->
+                    | Some (_, _, installed) when obj.ReferenceEquals(installed, cell) ->
                         coldModule <- None
                         match cell.Value with Linked code -> code.Release() | _ -> ()
                     | _ -> ()) })
 
 let tryLoadSupervisedModule (source: byte[]) =
     if isNull DocumentBudget.Current then ValueNone
-    elif WasmEngine.Baseline.forcedTier () = ValueSome WasmEngine.Baseline.Tier.Baseline then
-        // Never let prepared CPS units satisfy a forced baseline compilation.
-        ValueNone
     else
+        let tier = artifactTier (WasmEngine.Baseline.forcedTier ())
         lock coldGate (fun () ->
             match coldModule with
-            | Some (key, cell) when SHA256.HashData(source) = key ->
+            // The tier is read again at use: switching WASM_TIER inside one
+            // process must not let a cache written for another tier satisfy it.
+            | Some (key, installedTier, cell) when installedTier = tier && SHA256.HashData(source) = key ->
                 let code =
                     match cell.Value with
                     | Linked code -> code
-                    | Unlinked (chunks, size) ->
+                    | Unlinked units ->
+                        let started = System.Diagnostics.Stopwatch.GetTimestamp()
                         let validated = validateCold source |> Result.defaultWith invalidOp
-                        let code = createCompiledCode validated (Some(chunks, size))
+                        let code = createCompiledCode validated (Some units)
                         cell.Value <- Linked code
+                        let elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds
+                        eprintfn "[engine-vm] consuming prepared Wasm artifact tier=%s units=%d provided_bytes=%d link_ms=%.1f"
+                            (tagName units.Tier) units.Chunks.Length units.Size elapsed
                         code
                 code.AddReference()
                 ValueSome (new CompiledModule(code))

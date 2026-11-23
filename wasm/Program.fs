@@ -752,27 +752,38 @@ let testTierGuards () =
     mode <- "idle"
     assertEqual "baseline orchestrator fresh chain" 0L (baselineOrchestrator.Invoke(1, [| 0L |]))
 
-    // Negative fallback witness: baseline now admits i32/void function imports,
-    // so an i32 import is no longer a rejection case. A float import result
-    // remains outside that emitter and must still fail closed at admission with
-    // the named reason, never fall back to CPS.
+    // The pinned decoder's imports include f64 results. Baseline now admits
+    // them, so this is a positive differential witness rather than a rejection:
+    // the callback returns raw f64 bits and the Wasm body converts them as f64.
+    // If either tier treated the result as integer bits the truncation differs.
     let floatImport =
         { emptyModule with
             Types =
-                [ { Params = [ I32 ]; Results = [ F64 ] }
-                  { Params = [ I32 ]; Results = [ I32 ] } ]
+                [ { Params = [ I32 ]; Results = [ F64 ] }   // 0: imported h
+                  { Params = [ I32 ]; Results = [ I32 ] } ] // 1: f
             Imports = [ { Module = "e"; Name = "h"; Desc = ImportFunc 0 } ]
             Functions = [ 1 ]
-            Code = [ { TypeIdx = 1; Locals = []; Body = [ LocalGet 0 ] } ]
+            Code = [ { TypeIdx = 1; Locals = []
+                       Body = [ LocalGet 0; Call 0; I32TruncF64S ] } ]
             Exports = [ { Name = "f"; Desc = ExportFunc 1 } ] }
         |> WasmEngine.Gen.generate
-    let rejected =
-        try
-            use compiled = compileTier "baseline" floatImport
-            compiled.CompilationTier |> ignore
-            false
-        with error -> error.GetType().Name = "BaselineUnsupported"
-    assertEqual "baseline rejects a float import (no fallback)" true rejected
+    for tier in [ "baseline"; "cps" ] do
+        use compiled = compileTier tier floatImport
+        assertEqual (tier + " float import tier") tier compiled.CompilationTier
+        let mutable seen = -1.0
+        let mutable argument = -100
+        let mutable calls = 0
+        use instance = compiled.Instantiate(fun index args ->
+            assertEqual (tier + " float import index") 0 index
+            calls <- calls + 1
+            argument <- int args.[0]
+            seen <- 2.5 * float argument
+            BitConverter.DoubleToInt64Bits seen)
+        assertEqual (tier + " f64 import result enters as f64") 5L (instance.Invoke(1, [| 2L |]))
+        assertEqual (tier + " f64 import callback argument") 2 argument
+        assertEqual (tier + " f64 import callback count") 1 calls
+        assertEqual (tier + " f64 import truncates toward zero") -5L (instance.Invoke(1, [| -2L |]))
+        assertEqual (tier + " f64 import callback count after second call") 2 calls
 
     printfn "PASS compiler tier guards (depth|work|fuel, baseline vs CPS)"
 
@@ -1347,8 +1358,10 @@ let testImportDifferential () =
     run "cps"
     run "baseline"
 
-    // Fail closed: the baseline emitter admits i32 parameters with i32 or void
-    // results; a float import result remains CPS-only and must never fall back.
+    // The pinned decoder's imports include f64 results. Both tiers must admit
+    // them and pass raw IEEE bits from the host callback; the Wasm body then
+    // converts the value as f64. Integer-bit interpretation would truncate the
+    // bit pattern instead, so the values below distinguish the two.
     let floatImport =
         { emptyModule with
             Types =
@@ -1356,18 +1369,21 @@ let testImportDifferential () =
                   { Params = [ I32 ]; Results = [ I32 ] } ]
             Imports = [ { Module = "e"; Name = "g"; Desc = ImportFunc 0 } ]
             Functions = [ 1 ]
-            Code = [ { TypeIdx = 1; Locals = []; Body = [ LocalGet 0 ] } ]
+            Code = [ { TypeIdx = 1; Locals = []
+                       Body = [ LocalGet 0; Call 0; I32TruncF64S ] } ]
             Exports = [ { Name = "f"; Desc = ExportFunc 1 } ] }
         |> WasmEngine.Gen.generate
-    use cpsFloat = compileTier "cps" "float import" floatImport
-    assertEqual "float import compiles on CPS" "cps" cpsFloat.CompilationTier
-    let rejected =
-        try
-            use compiled = compileTier "baseline" "float import" floatImport
-            compiled.CompilationTier |> ignore
-            false
-        with error -> error.GetType().Name = "BaselineUnsupported"
-    assertEqual "baseline rejects an f64 import result (no fallback)" true rejected
+    for tier in [ "cps"; "baseline" ] do
+        use compiled = compileTier tier "float import" floatImport
+        assertEqual (tier + " float import tier") tier compiled.CompilationTier
+        let mutable calls = 0
+        use instance = compiled.Instantiate(fun _ args ->
+            calls <- calls + 1
+            BitConverter.DoubleToInt64Bits (0.5 * float (int args.[0]) + 0.25))
+        assertEqual (tier + " f64 import truncates positive") 2L (instance.Invoke(1, [| 5L |]))
+        assertEqual (tier + " f64 import callback count") 1 calls
+        assertEqual (tier + " f64 import truncates toward zero") -2L (instance.Invoke(1, [| -5L |]))
+        assertEqual (tier + " f64 import callback count after second call") 2 calls
 
     printfn "PASS linked imports (direct|indirect|re-export|void|loop-after-import|throw|baseline|cps)"
 
@@ -2059,11 +2075,10 @@ let testTableDifferential () =
         assertEqual (tier + " zero-length instance still executes") 7L (instance.Invoke(1, [||])))
 
     // Native admission edge. An unused wide type entry (no indirect site names
-    // it) must not block compilation. A wide signature named by a
-    // `call_indirect` site fails closed on the baseline emitter even when the
-    // site is statically unreachable: admission scans dead instructions, so a
-    // wide type is never silently dropped. The CPS tier admits both and the
-    // dead call never runs.
+    // it) must not block compilation. The pinned decoder's table declares wide
+    // signatures, so a wide type named by `call_indirect` is now admitted under
+    // both tiers, including when the site is statically unreachable: the dead
+    // call never runs, but admission still scans its signature.
     let wideTypes = [ ([ I32 ], [ I32 ]); ([ I64 ], [ I32 ]); ([ I32 ], [ I64 ]) ]
     let unusedWide =
         tableModule wideTypes [ (0, [], [ I32Const 7 ]) ] [] 1 []
@@ -2074,52 +2089,85 @@ let testTableDifferential () =
     let deadWide =
         tableModule wideTypes [ (0, [], [ Unreachable; CallIndirect(1, 0) ]) ] [] 1 []
             [ ("f", ExportFunc 0) ]
-    use cpsDeadWide = compileTier "cps" "unreachable wide indirect type" deadWide
-    use cpsDeadWideInstance = cpsDeadWide.Instantiate()
-    assertTrap "CPS unreachable wide callsite stays dead" WasmCompile.Trap.Unreachable
-        (fun () -> cpsDeadWideInstance.Invoke(0, [| 0 |]) |> ignore)
-    let baselineDeadWide =
-        try
-            use rejected = compileTier "baseline" "unreachable wide indirect type" deadWide
-            rejected.CompilationTier |> ignore
-            None
-        with ex -> Some ex
-    match baselineDeadWide with
-    | Some ex when ex.Message.StartsWith "WASM baseline unsupported: " ->
-        assertEqual "baseline unreachable wide rejection type" "BaselineUnsupported" (ex.GetType().Name)
-        assertEqual "baseline unreachable wide rejection names the callsite" true
-            (ex.Message.Contains "call_indirect signature")
-    | Some ex -> failwithf "baseline unreachable wide rejection message: %s" ex.Message
-    | None -> failwith "baseline admitted an unreachable wide call_indirect instead of failing closed"
+    bothTiers "unreachable wide indirect type" deadWide (fun tier module' ->
+        use instance = module'.Instantiate()
+        assertTrap (tier + " unreachable wide callsite stays dead") WasmCompile.Trap.Unreachable
+            (fun () -> instance.Invoke(0, [| 0 |]) |> ignore))
     // The reachable callsite names a wide-result signature but needs no wide
-    // operand: `local.get 0; i32.const 0` supplies its two i32 operands, so
-    // the only unsupported instruction is the indirect site itself (the wide
-    // result is dropped). That isolates the admission rejection from an
-    // `i64.const`.
+    // operand: `local.get 0; i32.const 0` supplies its two i32 operands, and the
+    // wide result is dropped. The null slot is the runtime failure, so both
+    // tiers must compile the wide site and dispatch to it.
     let reachableWide =
         tableModule wideTypes
             [ (0, [], [ LocalGet 0; I32Const 0; CallIndirect(2, 0); Drop; I32Const 0 ]) ] [] 1 []
             [ ("f", ExportFunc 0) ]
-    use cpsWide = compileTier "cps" "reachable wide indirect type" reachableWide
-    use cpsWideInstance = cpsWide.Instantiate()
-    assertTrap "CPS reachable wide callsite dispatches to the null slot"
-        WasmCompile.Trap.NullElement
-        (fun () -> cpsWideInstance.Invoke(0, [| 0 |]) |> ignore)
-    let baselineWide =
-        try
-            use rejectedWide = compileTier "baseline" "reachable wide indirect type" reachableWide
-            rejectedWide.CompilationTier |> ignore
-            None
-        with ex -> Some ex
-    match baselineWide with
-    | Some ex when ex.Message.StartsWith "WASM baseline unsupported: " ->
-        assertEqual "baseline wide indirect rejection type" "BaselineUnsupported" (ex.GetType().Name)
-        assertEqual "baseline wide indirect rejection names the callsite" true
-            (ex.Message.Contains "call_indirect signature")
-    | Some ex -> failwithf "baseline wide indirect rejection message: %s" ex.Message
-    | None -> failwith "baseline admitted a reachable wide call_indirect instead of failing closed"
+    bothTiers "reachable wide indirect type" reachableWide (fun tier module' ->
+        use instance = module'.Instantiate()
+        assertTrap (tier + " reachable wide callsite dispatches to the null slot")
+            WasmCompile.Trap.NullElement
+            (fun () -> instance.Invoke(0, [| 0 |]) |> ignore))
 
     printfn "PASS fixed tables and indirect calls (targets|dup|void|order|live|traps|counter|depth|work|table|instances|wide-edge)"
+
+/// A prepared cold artifact is a product of exactly one tier. Reading it in a
+/// process that forces the other tier must fail, and a cache installed before a
+/// `WASM_TIER` switch must not satisfy the switched tier in the same process.
+let private testColdArtifactTiers () =
+    let source = tierModule 0x6buy "sub"
+    let writeArtifact tier =
+        let path = IO.Path.Combine(IO.Path.GetTempPath(), "wasm-cold-" + Guid.NewGuid().ToString("N"))
+        withTier tier (fun () ->
+            use output = new IO.FileStream(path, IO.FileMode.CreateNew, IO.FileAccess.Write)
+            WasmCompile.writeColdModule source output)
+        path, Convert.ToHexString(Security.Cryptography.SHA256.HashData(IO.File.ReadAllBytes path))
+    let expectTierMismatch name path digest =
+        try
+            (WasmCompile.installSupervisedColdModule path digest).Dispose()
+            failwithf "%s: accepted a foreign-tier artifact" name
+        with
+        | :? InvalidOperationException as ex when ex.Message.StartsWith "Cold Wasm artifact tier mismatch" -> ()
+    let load source =
+        match WasmCompile.tryLoadSupervisedModule source with
+        | ValueSome compiled -> ValueSome compiled
+        | ValueNone -> ValueNone
+    let consume name tier path digest =
+        withTier tier (fun () ->
+            use scope = WasmCompile.installSupervisedColdModule path digest
+            use budget = WasmCompile.beginSupervisedDocumentOperation()
+            match load source with
+            | ValueSome compiled ->
+                use compiled = compiled
+                assertEqual (name + " tier") tier compiled.CompilationTier
+                use instance = compiled.Instantiate()
+                assertEqual (name + " result") 12L (instance.Invoke(0, [| 19L; 7L |]))
+            | ValueNone -> failwithf "%s: prepared %s artifact was not consumed" name tier
+            // The tier is read at every compilation: after a switch the same
+            // installed cache must be refused, then work again when restored.
+            let other = if tier = "cps" then "baseline" else "cps"
+            withTier other (fun () ->
+                match load source with
+                | ValueNone -> ()
+                | ValueSome foreign ->
+                    use foreign = foreign
+                    failwithf "%s: consumed a %s cache under forced %s" name tier other)
+            withTier tier (fun () ->
+                match load source with
+                | ValueSome compiled ->
+                    use compiled = compiled
+                    assertEqual (name + " restored tier") tier compiled.CompilationTier
+                | ValueNone -> failwithf "%s: cache no longer loaded after restoring %s" name tier))
+    let baselinePath, baselineDigest = writeArtifact "baseline"
+    let cpsPath, cpsDigest = writeArtifact "cps"
+    try
+        // Direct read refusal, both directions, before any mapping.
+        withTier "cps" (fun () -> expectTierMismatch "cps reads a baseline artifact" baselinePath baselineDigest)
+        withTier "baseline" (fun () -> expectTierMismatch "baseline reads a cps artifact" cpsPath cpsDigest)
+        consume "cps cache" "cps" cpsPath cpsDigest
+        consume "baseline cache" "baseline" baselinePath baselineDigest
+        printfn "PASS prepared cold artifact tiers (reject|switch|restore, no foreign cache)"
+    finally
+        IO.File.Delete baselinePath
+        IO.File.Delete cpsPath
 
 let testTierContract () =
     // Validation and tier contract are both narrowed behind --tier-test; the
@@ -2162,7 +2210,7 @@ let testTierContract () =
         assertEqual (tier + " interleaved first again") -1L (first.Invoke(0, [| 2L; 3L |]))
         assertEqual (tier + " interleaved second again") 1L (second.Invoke(0, [| 3L; 2L |]))
 
-    // Every admitted first-cut opcode, in both tiers, through the same exported
+    // Every admitted integer opcode, in both tiers, through the same exported
     // entry the instances use. Unequal results, operand order, wraparound and
     // the shift-count mask cannot come from a constant or argument-insensitive
     // descriptor body.
@@ -2175,6 +2223,15 @@ let testTierContract () =
                      (2L, 3L, -1L) ]);
           (0x6cuy, [ (65536L, 65536L, 0L);
                      (-3L, 5L, -15L) ]);
+          (0x6duy, [ (19L, 7L, 2L);
+                     (-19L, 7L, -2L);
+                     (7L, -2L, -3L) ]);
+          (0x6euy, [ (-1L, 2L, int64 Int32.MaxValue);
+                     (7L, 2L, 3L) ]);
+          (0x6fuy, [ (19L, 7L, 5L);
+                     (-19L, 7L, -5L) ]);
+          (0x70uy, [ (-1L, 7L, 3L);
+                     (19L, 7L, 5L) ]);
           (0x74uy, [ (1L, 31L, int64 Int32.MinValue);
                      (3L, 33L, 6L) ]);
           (0x75uy, [ (int64 Int32.MinValue, 1L, -1073741824L) ]);
@@ -2195,33 +2252,20 @@ let testTierContract () =
     | Error _ -> ()
     | Ok _ -> failwith "malformed module passed validation"
 
-    // Baseline fails closed on i32.div_s: no fallback, a typed rejection from
-    // module construction.
-    let baselineRejection =
-        try
-            use probe = compile "baseline" div
-            probe.CompilationTier |> ignore
-            None
-        with ex -> Some ex
-    match baselineRejection with
-    | None -> failwith "baseline compiled i32.div_s instead of failing closed"
-    | Some ex ->
-        if not (ex.Message.StartsWith "WASM baseline unsupported: ") then
-            failwithf "baseline rejection message: %s" ex.Message
-        if ex.GetType().Name <> "BaselineUnsupported" then
-            failwithf "baseline rejection type: %s" (ex.GetType().FullName)
-
-    // The same module runs on the forced CPS path, including trap semantics.
-    use cpsProbe = compile "cps" div
-    assertEqual "CPS probe runs on CPS" "cps" cpsProbe.CompilationTier
-    use divInstance = cpsProbe.Instantiate()
-    assertEqual "CPS division truncates" 2L (divInstance.Invoke(0, [| 19L; 7L |]))
-    assertEqual "CPS division truncates toward zero" -3L (divInstance.Invoke(0, [| 7L; -2L |]))
-    assertTrap "CPS divide by zero" WasmCompile.Trap.DivideByZero
-        (fun () -> divInstance.Invoke(0, [| 1L; 0L |]) |> ignore)
-    assertTrap "CPS signed division overflow" WasmCompile.Trap.IntegerOverflow
-        (fun () -> divInstance.Invoke(0, [| int64 Int32.MinValue; -1L |]) |> ignore)
-    assertEqual "CPS recovers after trap" 5L (divInstance.Invoke(0, [| 20L; 4L |]))
+    // i32.div_s was the first-cut baseline's fail-closed probe. Baseline now
+    // admits the decoder's integer family, so the same module must execute
+    // identically under both forced tiers, including trap semantics.
+    for tier in [ "baseline"; "cps" ] do
+        use probe = compile tier div
+        assertEqual (tier + " division probe tier") tier probe.CompilationTier
+        use divInstance = probe.Instantiate()
+        assertEqual (tier + " division truncates") 2L (divInstance.Invoke(0, [| 19L; 7L |]))
+        assertEqual (tier + " division truncates toward zero") -3L (divInstance.Invoke(0, [| 7L; -2L |]))
+        assertTrap (tier + " divide by zero") WasmCompile.Trap.DivideByZero
+            (fun () -> divInstance.Invoke(0, [| 1L; 0L |]) |> ignore)
+        assertTrap (tier + " signed division overflow") WasmCompile.Trap.IntegerOverflow
+            (fun () -> divInstance.Invoke(0, [| int64 Int32.MinValue; -1L |]) |> ignore)
+        assertEqual (tier + " recovers after trap") 5L (divInstance.Invoke(0, [| 20L; 4L |]))
 
     // An unrecognised forced value is rejected, not treated as either tier.
     let invalidRejected =
@@ -2237,6 +2281,7 @@ let testTierContract () =
     testTableDifferential()
     testStateDifferential()
     testImportDifferential()
+    testColdArtifactTiers()
     printfn "PASS compiler tier contract (baseline|cps)"
 
 let testExecution() =
@@ -2579,6 +2624,25 @@ let testExecution() =
             try inst.Invoke(0, [|0|]) |> ignore; None
             with WasmCompile.WasmTrap why -> Some why
         assertEqual "dropping float-to-int result does not suppress trap" (Some reason) actual
+    // The decoder converts f64 to i32, so the forced baseline emitter must
+    // agree with CPS on in-range values, negative values and both trap edges.
+    // This also catches an unconditional InvalidConversion path that the CPS
+    // suite alone cannot see.
+    let truncOutcome tier value =
+        let body = f64Const value @ [170uy]
+        use m = withTier tier (fun () ->
+                    new WasmCompile.CompiledModule(validated "forced f64 trunc" (binary [([], [i32])] [0] false "t" 0 [body])))
+        assertEqual (tier + " f64 trunc tier") tier m.CompilationTier
+        use inst = m.Instantiate()
+        try Ok(inst.Invoke(0, [||]))
+        with WasmCompile.WasmTrap why -> Error why
+    for tier in [ "baseline"; "cps" ] do
+        assertEqual (tier + " f64 trunc positive") (Ok 2L) (truncOutcome tier 2.75)
+        assertEqual (tier + " f64 trunc negative") (Ok -2L) (truncOutcome tier -2.75)
+        assertEqual (tier + " f64 trunc lower boundary") (Ok (int64 Int32.MinValue)) (truncOutcome tier -2147483648.75)
+        assertEqual (tier + " f64 trunc NaN") (Error WasmCompile.Trap.InvalidConversion) (truncOutcome tier Double.NaN)
+        assertEqual (tier + " f64 trunc infinity") (Error WasmCompile.Trap.IntegerOverflow) (truncOutcome tier Double.PositiveInfinity)
+        assertEqual (tier + " f64 trunc below minimum") (Error WasmCompile.Trap.IntegerOverflow) (truncOutcome tier -2147483649.0)
     rejected "non-i32 float export" (binary [([], [0x7duy])] [0] false "f" 0 [[67uy;0uy;0uy;0uy;0uy]])
     rejected "short float immediate" (conditional [68uy; 0uy; 0uy])
     printfn "PASS checked internal float execution"

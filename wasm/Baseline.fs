@@ -1,35 +1,40 @@
 /// Bounded, direct x64 baseline emitter for validated Wasm.
 ///
-/// This is deliberately a small, self-contained cut. It admits functions
-/// whose parameters are all i32 (any arity) and whose result is empty or a
-/// single i32, with only integer (i32) locals, and lowers structured control
-/// (block / loop / if-else / br / br_if / br_table / return / unreachable),
-/// locals, `drop`, i32 comparisons, the wrapping integer
-/// arithmetic/bitwise/shift families, checked direct calls to defined
-/// functions directly to x64. It also lowers i32 `global.get`/`global.set`
-/// (i32 globals only; writes require a mutable global), `memory.size` (private
-/// or exported) and `memory.grow` (private only; validation already rejects a
-/// grow of exported memory), and the checked i32 linear-memory loads/stores at
-/// widths 1, 2 and 4, signed or unsigned. Each access proves
-/// `u32 address + u32 offset + width <= memory length` in 64-bit before
-/// touching memory; an exported memory is addressed through its tagged byte
-/// backing. Both memory instructions read the instance's current byte length,
-/// and grow publishes a new length only when the unsigned page request is
-/// within this module's checked maximum, so the reserved backing (the same
-/// policy the checked tier relies on) is never addressed past its allocation.
-/// A direct call uses the module descriptor slot of its (exported or private)
-/// target. Function imports share that index space and descriptor table: an
-/// imported function is one unit whose body runs the same entry guard and then
-/// calls the instance's existing native host bridge through the per-invocation
-/// packet, so direct calls, `call_indirect` table slots and re-exports all
-/// reach an import the way they reach a defined body. A fixed table (one
-/// funcref table, active constant-offset element segments of defined or
-/// imported functions) is admitted too: `call_indirect` checks the u32 table
-/// index against the fixed length, reads the slot as a 32-bit module function
-/// index, rejects -1, then compares the target descriptor's canonical
-/// structural type id with the site's before entering the same body entry a
-/// direct call uses. Only all-i32-parameter imports returning nothing or a
-/// single i32 are admitted; a wider or non-function import is rejected by name.
+/// This is a deliberately small, self-contained cut: it lowers structured
+/// control (block / loop / if-else / br / br_if / br_table / return /
+/// unreachable), locals, `drop`, `select`, direct and fixed-table indirect
+/// calls, function imports, i32/i64/f32/f64 constants, globals and typed
+/// `global.get`/`global.set`, `memory.size`/`memory.grow`, and the typed
+/// value transport every one of those needs directly to x64.
+///
+/// Numeric, conversion and memory instruction families are emitted by the
+/// opcode-family helpers (`BaselineInteger`, `BaselineFloat`, `BaselineMemory`)
+/// over the shared raw 64-bit slot context in `BaselineCore`. This file owns
+/// admission, the scan, the frame, all value movement, and every entry:
+///
+/// * Every operand slot, parameter and local is eight bytes. A value is raw
+///   bits; a 32-bit value occupies the low 32 bits and its upper half is never
+///   treated as part of the value (all 32-bit transfers use 32-bit moves).
+///   That makes i32 and i64/f32/f64 transport symmetric through locals, the
+///   operand stack, branch arguments, call arguments/results, import packets,
+///   and the host entry packet.
+/// * Direct calls use the module descriptor slot of their (exported or
+///   private) target and pass each argument at its declared width in the
+///   checked internal frame. `call_indirect` checks a u32 table index against
+///   the fixed length, reads the slot as a module function index, rejects -1,
+///   then compares the target descriptor's canonical structural type id with
+///   the site's before entering the same body entry a direct call uses.
+/// * Function imports share that index space and descriptor table. An import
+///   unit runs the same entry guard and hands the call to the instance's
+///   native host bridge through the per-invocation packet, using the *same*
+///   hand-assembled import trampoline as the checked tier. The call word is
+///   symbolic (`mov rax, imm64` carrying the import symbol, then `call rax`)
+///   so a cold artifact carries a relocatable slot, never a compiler-process
+///   address.
+/// * Only empty or single-value block types are admitted, and every block
+///   type is a value type (the validating decoder never produces a type-index
+///   block type). Multi-value results are rejected by name.
+///
 /// Anything else is rejected by name; there is no lowering through IR, CPS or
 /// the optimizing code generator, and no fallback to those tiers.
 ///
@@ -47,6 +52,7 @@ open System.Buffers.Binary
 open Js.Asm.Encoding
 open Js.Asm.X64Codec
 open WasmEngine.Ast
+open WasmEngine.BaselineCore
 open WasmEngine.Validation
 
 /// Compiler tier selected for this process. The default (no selection) keeps
@@ -79,61 +85,36 @@ let forcedTier () : Tier voption =
     | value -> invalidOp (sprintf "Unsupported WASM_TIER value '%s' (expected 'baseline' or 'cps')" value)
 
 // ============================================================================
-// Chunk assembly
-// ============================================================================
-
-/// A tiny rel32 assembler. All branches are intra-chunk; the resulting unit
-/// contains no external relocation and therefore needs no adapter patches.
-type private Chunk() =
-    let code = ResizeArray<byte>(256)
-    let labels = Dictionary<string, int>(StringComparer.Ordinal)
-    let mutable fixups: (int * string) list = []
-
-    member _.Position = code.Count
-    member _.Emit(bytes: byte[]) = code.AddRange bytes
-
-    member _.Label(name: string) =
-        if labels.ContainsKey name then failwithf "Duplicate baseline label %s" name
-        labels.[name] <- code.Count
-
-    /// Emit a rel32 branch whose four displacement bytes are patched later.
-    member _.Jump(encoding: byte[], target: string) =
-        code.AddRange encoding
-        fixups <- (code.Count - 4, target) :: fixups
-
-    member _.Finish() =
-        let bytes = code.ToArray()
-        for position, target in fixups do
-            match labels.TryGetValue target with
-            | true, label ->
-                let relative = label - (position + 4)
-                BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(position, 4), int32 relative)
-            | _ -> failwithf "Unresolved baseline label %s" target
-        labels, bytes
-
-// ============================================================================
 // Admission and body analysis
 // ============================================================================
+
+/// One symbolic external call site in emitted bytes: `Offset` is the byte
+/// offset of the 12-byte `mov rax, imm64; call rax` adapter slot and `Symbol`
+/// is 1 (link adapter) or 2 (import trampoline). The baseline imports only ever
+/// use symbol 2.
+type BaselinePatch = System.ValueTuple<int, int64>
+
+/// One compiled function unit: native bytes, body entry offset, host entry
+/// offset (equal to body for a private unit), and the external call sites the
+/// artifact writer must relocate.
+type BaselineUnit = System.ValueTuple<byte[], int, int, BaselinePatch[]>
 
 /// A loop site this emitter will use: the validated stable id and the operand
 /// stack height recorded at the header (after the normal loop charge).
 type private LoopSiteUse =
     { SiteId: int
       HeaderDepth: int
-      HasResult: bool }
+      Result: ValType voption }
 
 /// Static shape of one direct-call target, taken from its validated type.
 type private CallInfo =
-    { Arity: int
-      HasResult: bool }
+    { Params: ValType[]
+      Result: ValType voption }
 
-/// Compile-time facts of one type entry. `Admitted` is false for a signature
-/// this emitter cannot call indirectly; it is not a module-level rejection, so
-/// a wide type that no `call_indirect` names never blocks admission.
+/// Compile-time facts of one type entry, used by `call_indirect`.
 type private TypeShape =
-    { Arity: int
-      HasResult: bool
-      Admitted: bool }
+    { Params: ValType[]
+      Result: ValType voption }
 
 /// Module-wide data an indirect call needs at compile time: the validated type
 /// list (for named rejection messages), one precomputed shape per type entry,
@@ -147,35 +128,29 @@ type private ModuleShape =
       Shapes: TypeShape[]
       TableLength: int }
 
-let private resultAdmitted (results: ValType list) =
+/// Admit one function result list. The baseline carries exactly one value of
+/// any numeric type; multi-value results are rejected by name.
+let private resultType (results: ValType list) : ValType voption =
     match results with
-    | [] | [ I32 ] -> true
-    | _ -> false
+    | [] -> ValueNone
+    | [ t ] -> ValueSome t
+    | _ -> reject "multi-value results are not admitted"
 
 let private typeShapes (types: FuncType[]) : TypeShape[] =
     types
     |> Array.map (fun signature ->
-        { Arity = signature.Params.Length
-          HasResult = not signature.Results.IsEmpty
-          Admitted =
-            List.forall ((=) I32) signature.Params
-            && resultAdmitted signature.Results })
+        { Params = List.toArray signature.Params
+          Result = resultType signature.Results })
 
-/// Resolve and admit the static signature of a `call_indirect` site. Runs for
-/// dead code too, so a wide signature named only by an unreachable indirect
-/// call fails closed instead of being silently dropped.
+/// Resolve the static signature of a `call_indirect` site. Runs for dead code
+/// too, so a wide signature named only by an unreachable indirect call is still
+/// type-checked rather than silently dropped.
 let private indirectSignature (shape: ModuleShape) (typeIdx: int) (tableIdx: int) : TypeShape =
     if tableIdx <> 0 then
         reject (sprintf "call_indirect table index %d is not admitted" tableIdx)
     if typeIdx < 0 || typeIdx >= shape.Shapes.Length then
         reject (sprintf "call_indirect type index %d is out of range" typeIdx)
-    let target = shape.Shapes.[typeIdx]
-    if not target.Admitted then
-        let signature = shape.Types.[typeIdx]
-        if not (List.forall ((=) I32) signature.Params) then
-            reject "call_indirect signature declares a non-i32 parameter"
-        reject "call_indirect signature must return nothing or a single i32"
-    target
+    shape.Shapes.[typeIdx]
 
 type private Analysis =
     { MaxDepth: int
@@ -185,12 +160,11 @@ type private Analysis =
       // Keyed by reference identity of a Block/Loop/If node.
       Exits: Dictionary<Instr, bool> }
 
-/// Only empty or single-i32 block types are admitted; the baseline emitter has
-/// no parameterised or multi-value control signatures yet.
+/// Admit a block type. Every value type is admitted; a type-index block type
+/// (which the validating decoder never produces) fails closed.
 let private blockResult = function
-    | BlockEmpty -> false
-    | BlockVal I32 -> true
-    | BlockVal other -> reject (sprintf "block result type %A is not admitted" other)
+    | BlockEmpty -> ValueNone
+    | BlockVal t -> ValueSome t
     | BlockTypeIdx _ -> reject "type-index block types are not admitted"
 
 let private noteLocal (paramCount: int) (declared: int) index =
@@ -236,7 +210,7 @@ let private bumpDepth (state: ScanState) (depth: int) =
 /// Consume the next validated loop site. Site order is the per-function
 /// pre-order ordinal over *all* Loop nodes, reachable or not; a mismatch is a
 /// hard failure rather than a silent guess.
-let private recordLoop (state: ScanState) (instr: Instr) (reachable: bool) (floor: int) (hasResult: bool) =
+let private recordLoop (state: ScanState) (instr: Instr) (reachable: bool) (floor: int) (hasResult: ValType voption) =
     if state.SiteCursor >= state.Sites.Length then
         reject "validated loop-site metadata is missing a loop"
     let site = state.Sites.[state.SiteCursor]
@@ -247,14 +221,12 @@ let private recordLoop (state: ScanState) (instr: Instr) (reachable: bool) (floo
     if reachable then
         if site.StackHeight <> floor then
             reject (sprintf "loop site %d header height %d disagrees with %d" site.SiteId site.StackHeight floor)
-        match site.Result, hasResult with
-        | ValueSome I32, true
-        | ValueNone, false -> ()
-        | _ -> reject (sprintf "loop site %d result type disagrees with the body" site.SiteId)
+        if site.Result <> hasResult then
+            reject (sprintf "loop site %d result type disagrees with the body" site.SiteId)
     state.Loops.[instr] <-
         { SiteId = site.SiteId
           HeaderDepth = (if reachable then floor else -1)
-          HasResult = hasResult }
+          Result = hasResult }
     state.SiteCursor <- state.SiteCursor + 1
 
 /// Resolve a direct-call target's validated shape.
@@ -263,41 +235,43 @@ let private callInfo (state: ScanState) target =
         reject (sprintf "call target %d is out of range" target)
     state.Calls.[target]
 
-/// A global access is admitted only for an in-range i32 global, and a write
-/// only when the global is mutable. This runs for dead code too, so a global
-/// whose type this emitter cannot honour fails the whole body.
+/// A global access is admitted only for an in-range global, and a write only
+/// when the global is mutable. This runs for dead code too, so a global this
+/// emitter cannot honour fails the whole body.
 let private checkGlobal (state: ScanState) (index: int) (writing: bool) =
     if index < 0 || index >= state.Globals.Length then
         reject (sprintf "global index %d is out of range" index)
     let global' = state.Globals.[index]
-    if global'.ValType <> I32 then
-        reject (sprintf "global %d has type %A; the baseline emitter admits only i32" index global'.ValType)
     if writing && not global'.Mutable then
         reject (sprintf "global %d is immutable and cannot be written" index)
 
 /// A linear-memory access (a load, store, `memory.size` or `memory.grow`)
 /// requires a declared memory. The validated AST keeps the u32 static offset as
-/// an int32 bit pattern (Validation.memarg), so `emitCheckedBase` consumes it
+/// an int32 bit pattern (Validation.memarg), so the checked base consumes it
 /// with `uint32` exactly as the checked tier does; 0x80000000 must stay 2^31
 /// rather than become -2^31.
 let private checkMemory (state: ScanState) =
     if not state.HasMemory then
         reject "a linear-memory access requires a declared memory"
 
+/// Classify a numeric, conversion or memory instruction by its family helper.
+let private opInfo (instr: Instr) : OpInfo voption =
+    match BaselineMemory.classify instr with
+    | ValueSome info -> ValueSome info
+    | ValueNone ->
+        match BaselineInteger.classify instr with
+        | ValueSome info -> ValueSome info
+        | ValueNone -> BaselineFloat.classify instr
+
 /// Reject any instruction outside the admitted surface. Runs once for the whole
 /// body, including stack-polymorphic dead code (validated but never executed).
 let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (instr: Instr) =
     match instr with
-    | Nop | I32Const _ | Drop | I32Eqz
-    | I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I32GeS | I32GeU
-    | I32Add | I32Sub | I32Mul | I32And | I32Or | I32Xor | I32Shl | I32ShrS | I32ShrU
-    | Br _ | BrIf _ | BrTable _ | Return | Unreachable -> ()
+    | Nop | Unreachable | Return | Br _ | BrIf _ | BrTable _ | Drop | Select -> ()
+    | I32Const _ | I64Const _ | F32Const _ | F64Const _ -> ()
     | LocalGet index | LocalSet index | LocalTee index -> noteLocal paramCount declared index
     | GlobalGet index -> checkGlobal state index false
     | GlobalSet index -> checkGlobal state index true
-    | I32Load _ | I32Load8S _ | I32Load8U _
-    | I32Load16S _ | I32Load16U _ -> checkMemory state
-    | I32Store _ | I32Store8 _ | I32Store16 _ -> checkMemory state
     | MemorySize | MemoryGrow -> checkMemory state
     | Call target -> callInfo state target |> ignore
     | CallIndirect(typeIdx, tableIdx) -> indirectSignature state.Shape typeIdx tableIdx |> ignore
@@ -312,7 +286,10 @@ let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (i
         blockResult bt |> ignore
         for nested in yes do scanDead state paramCount declared nested
         for nested in no do scanDead state paramCount declared nested
-    | other -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
+    | other ->
+        match opInfo other with
+        | ValueSome _ -> ()
+        | ValueNone -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
 
 /// A branch to a control frame's end label makes code after that construct
 /// reachable. A branch to a loop label is a backedge (it names the header), so
@@ -343,7 +320,7 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
         if live then
             match instr with
             | Nop -> ()
-            | I32Const _ ->
+            | I32Const _ | I64Const _ | F32Const _ | F64Const _ ->
                 d <- d + 1
                 bumpDepth state d
             | LocalGet index ->
@@ -362,11 +339,6 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
             | GlobalSet index ->
                 checkGlobal state index true
                 d <- d - 1
-            | I32Load _ | I32Load8S _ | I32Load8U _
-            | I32Load16S _ | I32Load16U _ -> checkMemory state
-            | I32Store _ | I32Store8 _ | I32Store16 _ ->
-                checkMemory state
-                d <- d - 2
             | MemorySize ->
                 checkMemory state
                 d <- d + 1
@@ -374,11 +346,7 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
             | MemoryGrow ->
                 checkMemory state
             | Drop -> d <- d - 1
-            | I32Eqz -> ()
-            | I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I32GeS | I32GeU ->
-                d <- d - 1
-            | I32Add | I32Sub | I32Mul | I32And | I32Or | I32Xor | I32Shl | I32ShrS | I32ShrU ->
-                d <- d - 1
+            | Select -> d <- d - 2
             | Block(bt, body) ->
                 let hasResult = blockResult bt
                 let floor = d
@@ -387,7 +355,7 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
                 let _, bodyLive = scanSeq state paramCount declared true floor (top + 1) body
                 let exitLive = bodyLive || frame.ExitTaken
                 state.Exits.[instr] <- exitLive
-                d <- floor + (if hasResult then 1 else 0)
+                d <- floor + (if hasResult.IsSome then 1 else 0)
                 bumpDepth state d
                 live <- exitLive
             | Loop(bt, body) ->
@@ -398,7 +366,7 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
                 pushFrame state top frame
                 let _, bodyLive = scanSeq state paramCount declared true floor (top + 1) body
                 state.Exits.[instr] <- bodyLive
-                d <- floor + (if hasResult then 1 else 0)
+                d <- floor + (if hasResult.IsSome then 1 else 0)
                 bumpDepth state d
                 live <- bodyLive
             | If(bt, yes, no) ->
@@ -410,7 +378,7 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
                 let _, elseLive = scanSeq state paramCount declared true floor (top + 1) no
                 let exitLive = thenLive || elseLive || frame.ExitTaken
                 state.Exits.[instr] <- exitLive
-                d <- floor + (if hasResult then 1 else 0)
+                d <- floor + (if hasResult.IsSome then 1 else 0)
                 bumpDepth state d
                 live <- exitLive
             | Br depth ->
@@ -426,25 +394,30 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
                 live <- false
             | Call target ->
                 let info = callInfo state target
-                d <- d - info.Arity
-                if info.HasResult then
+                d <- d - info.Params.Length
+                if info.Result.IsSome then
                     d <- d + 1
                     bumpDepth state d
             | CallIndirect(typeIdx, tableIdx) ->
                 let target = indirectSignature state.Shape typeIdx tableIdx
-                d <- d - target.Arity - 1
-                if target.HasResult then
+                d <- d - target.Params.Length - 1
+                if target.Result.IsSome then
                     d <- d + 1
                     bumpDepth state d
             | Return -> live <- false
             | Unreachable -> live <- false
-            | other -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
+            | other ->
+                match opInfo other with
+                | ValueSome info ->
+                    d <- d - info.Pops + info.Pushes
+                    if info.Pushes > 0 then bumpDepth state d
+                | ValueNone -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
         else
             scanDead state paramCount declared instr
     d, live
 
 let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (calls: CallInfo[])
-                        (shape: ModuleShape) (globals: GlobalType[]) (hasMemory: bool) (hasResult: bool)
+                        (shape: ModuleShape) (globals: GlobalType[]) (hasMemory: bool) (hasResult: ValType voption)
                         (body: Instr list) : Analysis =
     let state =
         { MaxDepth = 0
@@ -458,7 +431,7 @@ let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (c
           Exits = Dictionary<Instr, bool>(HashIdentity.Reference)
           Frames = Array.zeroCreate<ScanFrame> MaxControlNesting }
     let finalDepth, live = scanSeq state paramCount declared true 0 0 body
-    let expected = if hasResult then 1 else 0
+    let expected = if hasResult.IsSome then 1 else 0
     if live && finalDepth <> expected then
         reject (sprintf "body leaves %d operand values, expected exactly %d" finalDepth expected)
     if state.SiteCursor <> sites.Length then
@@ -476,90 +449,88 @@ let private contextRegister () =
     // Managed -> native boundary, not our internal convention.
     if OperatingSystem.IsWindows() then Reg.RCX else Reg.RDI
 
-/// Operand slot i, and declared local j (locals are numbered after all
-/// parameters in Wasm local index space).
-let private slotOffset (index: int) = -16 - 8 * index
-let private localOffset (maxDepth: int) (index: int) = -(16 + 8 * maxDepth + 8 * index)
 /// Parameter i of this body, at the checked internal calling-convention slot.
 let private paramOffset (index: int) = 40 + 8 * index
+/// Declared local j (after all parameters in Wasm local index space).
+let private localOffset (maxDepth: int) (index: int) = -(16 + 8 * maxDepth + 8 * index)
 
 type private FrameInfo =
     { Kind: FrameKind
       Floor: int
-      HasResult: bool
+      Result: ValType voption
       EndLabel: string
       StartLabel: string }
 
 type private EmitState =
-    { Chunk: Chunk
+    { Ctx: EmitContext
       MaxDepth: int
       ParamCount: int
+      /// Parameter types followed by declared-local types.
+      LocalTypes: ValType[]
       /// Shape of every defined function, indexed by module function index.
       Calls: CallInfo[]
       /// Types, canonical ids and fixed table length for indirect calls.
       Shape: ModuleShape
-      /// Whether this body's function returns one i32 (false for void).
-      HasResult: bool
-      /// An exported memory backs each logical byte with a tagged Smi slot.
-      Tagged: bool
-      /// This module's checked page maximum (Validation.memoryMaxPages): the
-      /// declared maximum clamped to the page policy cap. Private memory is
-      /// reserved for exactly this many pages, so a grow never exceeds it.
-      MaxPages: int
+      /// Declared global types in module index order.
+      Globals: GlobalType[]
+      /// This body's result type (ValueNone for void).
+      ResultType: ValType voption
       Loops: Dictionary<Instr, LoopSiteUse>
       Exits: Dictionary<Instr, bool>
       /// Active construct frames; innermost at Frames.[top-1].
       Frames: FrameInfo[]
-      mutable Depth: int
       mutable NextLabel: int
       /// Set when this body actually enters a `call_indirect`; gating keeps the
       /// three indirect trap stubs out of bodies that cannot reach them.
       mutable IndirectUsed: bool }
 
-let private pushEmitFrame (state: EmitState) (top: int) (frame: FrameInfo) =
-    if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
-    state.Frames.[top] <- frame
-
-let private constructExit (state: EmitState) (instr: Instr) =
-    match state.Exits.TryGetValue instr with
-    | true, exitLive -> exitLive
-    | _ -> reject "construct reachability metadata is missing"
-
 let private newLabel (state: EmitState) (prefix: string) =
     state.NextLabel <- state.NextLabel + 1
     sprintf "%s_%d" prefix state.NextLabel
 
-let private loadSlot (state: EmitState) (reg: Reg) (index: int) =
-    state.Chunk.Emit(mov32RegMemDisp32 reg Reg.RBP (slotOffset index))
+let private loadSlot (state: EmitState) (reg: Reg) (index: int) = loadValue state.Ctx reg index
+let private storeSlot (state: EmitState) (reg: Reg) (index: int) = storeValue state.Ctx reg index
+let private emit64 (state: EmitState) (bytes: byte[]) = state.Ctx.Chunk.Emit bytes
 
-let private storeSlot (state: EmitState) (reg: Reg) (index: int) =
-    state.Chunk.Emit(movMemDisp32Reg32 Reg.RBP (slotOffset index) reg)
+let private pushTyped (state: EmitState) (t: ValType) = pushRax state.Ctx t
 
-let private pushValue (state: EmitState) =
-    storeSlot state Reg.RAX state.Depth
-    state.Depth <- state.Depth + 1
+let private localType (state: EmitState) (index: int) =
+    if index < 0 || index >= state.LocalTypes.Length then
+        reject (sprintf "local index %d is out of range" index)
+    state.LocalTypes.[index]
 
-let private storeLocal (state: EmitState) (index: int) =
+let private storeLocal (state: EmitState) (index: int) (t: ValType) =
     let target =
         if index < state.ParamCount then paramOffset index
         else localOffset state.MaxDepth (index - state.ParamCount)
-    state.Chunk.Emit(movMemDisp32Reg32 Reg.RBP target Reg.RAX)
+    if widthOf t = 4 then
+        state.Ctx.Chunk.Emit(movMemDisp32Reg32 Reg.RBP target Reg.RAX)
+    else
+        state.Ctx.Chunk.Emit(movMemDisp32Reg Reg.RBP target Reg.RAX)
 
 let private emitLocalGet (state: EmitState) index =
+    let t = localType state index
     let target =
         if index < state.ParamCount then paramOffset index
         else localOffset state.MaxDepth (index - state.ParamCount)
-    state.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP target)
-    pushValue state
+    if widthOf t = 4 then
+        state.Ctx.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP target)
+    else
+        state.Ctx.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBP target)
+    pushTyped state t
 
 let private emitLocalSet (state: EmitState) index =
-    state.Depth <- state.Depth - 1
-    loadSlot state Reg.RAX state.Depth
-    storeLocal state index
+    let t = localType state index
+    let slot = state.Ctx.Depth - 1
+    (if widthOf t = 4 then loadRaw32 state.Ctx Reg.RAX slot else loadRaw state.Ctx Reg.RAX slot)
+    storeLocal state index t
+    state.Ctx.Depth <- slot
 
 let private emitLocalTee (state: EmitState) index =
-    loadSlot state Reg.RAX (state.Depth - 1)
-    storeLocal state index
+    let t = localType state index
+    let slot = state.Ctx.Depth - 1
+    (if widthOf t = 4 then loadRaw32 state.Ctx Reg.RAX slot else loadRaw state.Ctx Reg.RAX slot)
+    storeLocal state index t
 
 /// JB rel32. The shared encoder exposes signed branches only; a linear-memory
 /// bound is unsigned, so the condition is encoded here (same 6-byte shape the
@@ -571,17 +542,26 @@ let private jbRel32 () = [| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |]
 let private jaRel32 () = [| 0x0Fuy; 0x87uy; 0uy; 0uy; 0uy; 0uy |]
 
 /// Global slots live at [instance + GlobalsOffset + index*8] as the checked
-/// tier addresses them; the emitter reads and writes the low i32 word.
+/// tier addresses them; the emitter moves the declared width.
 let private emitGlobalGet (state: EmitState) index =
-    state.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.GlobalsOffset))
-    state.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.R11 (int32 (index * 8)))
-    pushValue state
+    let t = state.Globals.[index].ValType
+    state.Ctx.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.GlobalsOffset))
+    if widthOf t = 4 then
+        state.Ctx.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.R11 (int32 (index * 8)))
+    else
+        state.Ctx.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.R11 (int32 (index * 8)))
+    pushTyped state t
 
 let private emitGlobalSet (state: EmitState) index =
-    state.Depth <- state.Depth - 1
-    loadSlot state Reg.RAX state.Depth
-    state.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.GlobalsOffset))
-    state.Chunk.Emit(movMemDisp32Reg32 Reg.R11 (int32 (index * 8)) Reg.RAX)
+    let t = state.Globals.[index].ValType
+    let slot = state.Ctx.Depth - 1
+    (if widthOf t = 4 then loadRaw32 state.Ctx Reg.RAX slot else loadRaw state.Ctx Reg.RAX slot)
+    state.Ctx.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.GlobalsOffset))
+    if widthOf t = 4 then
+        state.Ctx.Chunk.Emit(movMemDisp32Reg32 Reg.R11 (int32 (index * 8)) Reg.RAX)
+    else
+        state.Ctx.Chunk.Emit(movMemDisp32Reg Reg.R11 (int32 (index * 8)) Reg.RAX)
+    state.Ctx.Depth <- slot
 
 /// Load the instance's current page count into RAX: length in bytes, shifted.
 /// Kept in one place for `memory.size` and `memory.grow`.
@@ -593,8 +573,8 @@ let private emitCurrentPages (chunk: Chunk) =
 /// the same invocation is visible to the very next size and the length is
 /// always the one published for *this* instance.
 let private emitMemorySize (state: EmitState) =
-    emitCurrentPages state.Chunk
-    pushValue state
+    emitCurrentPages state.Ctx.Chunk
+    pushTyped state I32
 
 /// `memory.grow`. The delta operand is an i32 whose WebAssembly meaning is an
 /// unsigned page count, so it is loaded with a 32-bit move (zero-extending the
@@ -607,24 +587,27 @@ let private emitMemorySize (state: EmitState) =
 /// instantiation, so the newly visible suffix is zero even if a later access in
 /// this same invocation traps.
 let private emitMemoryGrow (state: EmitState) =
-    if state.Tagged then reject "memory.grow on exported Wasm memory is not admitted"
+    let maxPages = state.Ctx.Memory.MaxPages
+    if state.Ctx.Memory.Tagged then reject "memory.grow on exported Wasm memory is not admitted"
     let fail = newLabel state "grow_fail"
     let doneLabel = newLabel state "grow_done"
+    let chunk = state.Ctx.Chunk
     // RAX keeps the previous page count to return on success.
-    emitCurrentPages state.Chunk
-    loadSlot state Reg.RCX (state.Depth - 1)
-    state.Chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-    state.Chunk.Emit(X64.addRegReg Reg.RDX Reg.RCX)
-    state.Chunk.Emit(X64.cmpImm32 Reg.RDX (int32 state.MaxPages))
-    state.Chunk.Jump(jaRel32 (), fail)
-    state.Chunk.Emit(X64.shlImm Reg.RDX 16)
-    state.Chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset) Reg.RDX)
-    state.Chunk.Jump(X64.jmpRel32 0, doneLabel)
-    state.Chunk.Label fail
-    state.Chunk.Emit(X64.movImm32 Reg.RAX 0xFFFFFFFFu)
-    state.Chunk.Label doneLabel
+    emitCurrentPages chunk
+    loadRaw32 state.Ctx Reg.RCX (state.Ctx.Depth - 1)
+    chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    chunk.Emit(X64.addRegReg Reg.RDX Reg.RCX)
+    chunk.Emit(X64.cmpImm32 Reg.RDX (int32 maxPages))
+    chunk.Jump(jaRel32 (), fail)
+    chunk.Emit(X64.shlImm Reg.RDX 16)
+    chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset) Reg.RDX)
+    chunk.Jump(X64.jmpRel32 0, doneLabel)
+    chunk.Label fail
+    chunk.Emit(X64.movImm32 Reg.RAX 0xFFFFFFFFu)
+    chunk.Label doneLabel
     // One result store at the join: success has the old count in RAX, failure -1.
-    storeSlot state Reg.RAX (state.Depth - 1)
+    storeRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
+    state.Ctx.Types.[state.Ctx.Depth - 1] <- I32
 
 /// Compute the effective logical address and prove it before touching memory.
 /// RAX = zero-extended u32 address + full unsigned static offset + width. The
@@ -635,118 +618,32 @@ let private emitMemoryGrow (state: EmitState) =
 /// (memory can be grown between accesses), and only after the unsigned check
 /// `effective + width <= length` passes is the current base loaded. On tagged
 /// backing the logical address is scaled by four only after the check.
-let private emitCheckedBase (state: EmitState) (memArg: MemArg) (addressSlot: int) (widthBytes: int) =
-    loadSlot state Reg.RAX addressSlot
+let private emitCheckedBase (chunk: Chunk) (tagged: bool) (memArg: MemArg) (addressSlot: int) (widthBytes: int) =
+    chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP (slotOffset addressSlot))
     if memArg.Offset <> 0 then
-        state.Chunk.Emit(X64.movImm32 Reg.R11 (uint32 memArg.Offset))
-        state.Chunk.Emit(X64.addRegReg Reg.RAX Reg.R11)
+        chunk.Emit(X64.movImm32 Reg.R11 (uint32 memArg.Offset))
+        chunk.Emit(X64.addRegReg Reg.RAX Reg.R11)
     // RCX = last byte exclusive; RAX stays the logical address for the access.
-    state.Chunk.Emit(X64.movRegReg Reg.RCX Reg.RAX)
-    state.Chunk.Emit(X64.addImmBest Reg.RCX (int32 widthBytes))
-    state.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset))
-    state.Chunk.Emit(X64.cmpRegReg Reg.R10 Reg.RCX)
-    state.Chunk.Jump(jbRel32 (), "trapOutOfBounds")
-    if state.Tagged then state.Chunk.Emit(shlRegImm8 Reg.RAX 2uy)
-    state.Chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryOffset))
-    state.Chunk.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    chunk.Emit(X64.movRegReg Reg.RCX Reg.RAX)
+    chunk.Emit(X64.addImmBest Reg.RCX (int32 widthBytes))
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset))
+    chunk.Emit(X64.cmpRegReg Reg.R10 Reg.RCX)
+    chunk.Jump(jbRel32 (), Traps.OutOfBounds)
+    if tagged then chunk.Emit(shlRegImm8 Reg.RAX 2uy)
+    chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryOffset))
+    chunk.Emit(X64.addRegReg Reg.R11 Reg.RAX)
 
-/// An exported ArrayBuffer stores each logical byte in a 32-bit Smi slot:
-/// (byte << 3) | 1. Decode low byte first, then OR each higher byte in place;
-/// sign-extend the i32 result by a shift pair (32-bit ops zero the upper half).
-let private emitTaggedLoad (state: EmitState) (widthBytes: int) (signed: bool) =
-    state.Chunk.Emit(mov32RegMemDisp32 Reg.RAX Reg.R11 0)
-    state.Chunk.Emit(shrRegImm8_32 Reg.RAX 3uy)
-    for i in 1 .. widthBytes - 1 do
-        state.Chunk.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 (int32 (i * 4)))
-        state.Chunk.Emit(shrRegImm8_32 Reg.RCX 3uy)
-        state.Chunk.Emit(shlRegImm8_32 Reg.RCX (byte (i * 8)))
-        state.Chunk.Emit(orRegReg32 Reg.RAX Reg.RCX)
-    if signed then
-        let shift = byte (32 - 8 * widthBytes)
-        state.Chunk.Emit(shlRegImm8_32 Reg.RAX shift)
-        state.Chunk.Emit(sarRegImm8_32 Reg.RAX shift)
-
-/// RDX holds the value. Write high byte first so a partial overwrite of RAX
-/// cannot damage a byte not yet stored.
-let private emitTaggedStore (state: EmitState) (widthBytes: int) =
-    for i in widthBytes - 1 .. -1 .. 0 do
-        state.Chunk.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-        if i <> 0 then state.Chunk.Emit(shrRegImm8_32 Reg.RAX (byte (i * 8)))
-        state.Chunk.Emit(andImm32 Reg.RAX 255)
-        state.Chunk.Emit(shlRegImm8_32 Reg.RAX 3uy)
-        state.Chunk.Emit(X64.orImm32 Reg.RAX 1)
-        state.Chunk.Emit(movMemDisp32Reg32 Reg.R11 (int32 (i * 4)) Reg.RAX)
-
-/// Private memory is native bytes: the requested width at the checked base.
-let private emitNativeLoad (state: EmitState) (widthBytes: int) (signed: bool) =
-    match widthBytes, signed with
-    | 4, _ -> state.Chunk.Emit(movReg32Mem Reg.RAX Reg.R11)
-    | 1, false -> state.Chunk.Emit(movzxRegMemByte Reg.RAX Reg.R11)
-    | 1, true -> state.Chunk.Emit(movsxRegMemByte Reg.RAX Reg.R11)
-    | 2, false -> state.Chunk.Emit(movzxRegMemWord Reg.RAX Reg.R11)
-    | 2, true -> state.Chunk.Emit(movsxRegMemWord Reg.RAX Reg.R11)
-    | _ -> failwith "unreachable memory width"
-
-/// Load: pop the address, leave the (extended) i32. The operand slot is reused.
-let private emitMemoryLoad (state: EmitState) (memArg: MemArg) (widthBytes: int) (signed: bool) =
-    emitCheckedBase state memArg (state.Depth - 1) widthBytes
-    if state.Tagged then emitTaggedLoad state widthBytes signed
-    else emitNativeLoad state widthBytes signed
-    storeSlot state Reg.RAX (state.Depth - 1)
-
-/// Store: value at Depth-1, address at Depth-2. Read the value first, prove the
-/// full width, and only then write any byte.
-let private emitMemoryStore (state: EmitState) (memArg: MemArg) (widthBytes: int) =
-    loadSlot state Reg.RDX (state.Depth - 1)
-    emitCheckedBase state memArg (state.Depth - 2) widthBytes
-    if state.Tagged then emitTaggedStore state widthBytes
-    else
-        match widthBytes with
-        | 4 -> state.Chunk.Emit(movMemReg32 Reg.R11 Reg.RDX)
-        | 2 -> state.Chunk.Emit(movMemReg16 Reg.R11 Reg.RDX)
-        | 1 -> state.Chunk.Emit(movMemReg8 Reg.R11 Reg.RDX)
-        | _ -> failwith "unreachable memory width"
-    state.Depth <- state.Depth - 2
-
-let private emitComparison (state: EmitState) (instr: Instr) =
-    loadSlot state Reg.RCX (state.Depth - 2)
-    loadSlot state Reg.RDX (state.Depth - 1)
-    state.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
-    state.Chunk.Emit(cmpRegReg32 Reg.RCX Reg.RDX)
-    let condition =
-        match instr with
-        | I32Eq -> sete
-        | I32Ne -> setne
-        | I32LtS -> setl
-        | I32LtU -> setb
-        | I32GtS -> setg
-        | I32GtU -> seta
-        | I32LeS -> setle
-        | I32LeU -> setbe
-        | I32GeS -> setge
-        | I32GeU -> setae
-        | _ -> failwith "unreachable"
-    state.Chunk.Emit(condition Reg.RAX)
-    state.Depth <- state.Depth - 1
-    storeSlot state Reg.RAX (state.Depth - 1)
-
-let private emitArithmetic (state: EmitState) (instr: Instr) =
-    // Stack order is [a; b] with b on top: RAX = a, RCX = b.
-    loadSlot state Reg.RCX (state.Depth - 1)
-    loadSlot state Reg.RAX (state.Depth - 2)
-    match instr with
-    | I32Add -> state.Chunk.Emit(X64.addRegReg32 Reg.RAX Reg.RCX)
-    | I32Sub -> state.Chunk.Emit(subRegReg32 Reg.RAX Reg.RCX)
-    | I32Mul -> state.Chunk.Emit(imulRegReg32 Reg.RAX Reg.RCX)
-    | I32And -> state.Chunk.Emit(andRegReg32 Reg.RAX Reg.RCX)
-    | I32Or -> state.Chunk.Emit(orRegReg32 Reg.RAX Reg.RCX)
-    | I32Xor -> state.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RCX)
-    | I32Shl -> state.Chunk.Emit(shlRegCl32 Reg.RAX)
-    | I32ShrS -> state.Chunk.Emit(sarRegCl32 Reg.RAX)
-    | I32ShrU -> state.Chunk.Emit(shrRegCl32 Reg.RAX)
-    | _ -> failwith "unreachable"
-    state.Depth <- state.Depth - 1
-    storeSlot state Reg.RAX (state.Depth - 1)
+let private emitTrap (chunk: Chunk) (label: string) (reason: int64) =
+    chunk.Label label
+    // InstanceLayout.TrapOffset holds the invocation's trap-cell pointer, not
+    // the reason. Load it and store through it like the checked trap helper.
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
+    chunk.Emit(movMemDisp8Imm32_32 Reg.R10 0y (int32 reason))
+    chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    chunk.Emit(movRegMemDisp8 Reg.RBX Reg.RBP -8y)
+    chunk.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    chunk.Emit(X64.pop Reg.RBP)
+    chunk.Emit(X64.ret ())
 
 /// Body entry prologue. Arguments are the checked internal call shape on the
 /// stack: [rbp+24]=instance, [rbp+32]=logical depth, [rbp+40+8i]=parameter i.
@@ -764,15 +661,6 @@ let private emitEpilogue (chunk: Chunk) =
     chunk.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     chunk.Emit(X64.pop Reg.RBP)
     chunk.Emit(X64.ret ())
-
-let private emitTrap (chunk: Chunk) (label: string) (reason: int64) =
-    chunk.Label label
-    // InstanceLayout.TrapOffset holds the invocation's trap-cell pointer, not
-    // the reason. Load it and store through it like the checked trap helper.
-    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
-    chunk.Emit(movMemDisp8Imm32_32 Reg.R10 0y (int32 reason))
-    chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
-    emitEpilogue chunk
 
 /// Charge one function entry exactly as the checked pipeline's guardEntry:
 /// depth first, then work (including its exhaustion trap), then fuel, then the
@@ -798,9 +686,10 @@ let private emitEntryGuard (chunk: Chunk) (charge: int) =
 /// Host entry: a thin adapter over the checked internal calling convention.
 /// It reads the instance, logical depth and parameters from the invocation
 /// context and transfers to the same `body` entry published in the descriptor
-/// table. It owns no arithmetic and no guard of its own. Only exposed
-/// functions (CallableSignature.Arity >= 0) get one; private callees are
-/// reached through the descriptor table and never through this packet.
+/// table. The packet holds one raw 64-bit word per parameter, so i64 and f64
+/// values cross the JS boundary as their exact bits. It owns no arithmetic and
+/// no guard of its own. Only exposed functions (CallableSignature.Arity >= 0)
+/// get one; private callees are reached through the descriptor table.
 let private emitHostEntry (chunk: Chunk) (arity: int) =
     let context = contextRegister ()
     chunk.Emit(X64.push Reg.RBX)
@@ -830,64 +719,73 @@ let private emitFuelGuard (chunk: Chunk) =
     chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.FuelOffset) Reg.R8)
 
 /// Emit the transfer for a branch to `depth` (0 = innermost control frame).
-/// `valueSlot` is the slot holding the carried i32, when the target accepts one.
+/// `valueSlot` is the slot holding the carried value, when the target accepts
+/// one. The value's recorded type fixes both the load and the store width.
 let private emitBranchAction (state: EmitState) (top: int) (depth: int) (valueSlot: int) =
     if depth = top then
         // The outermost label names the function return; a void function
         // labels no value.
-        if state.HasResult && valueSlot >= 0 then loadSlot state Reg.RAX valueSlot
-        emitEpilogue state.Chunk
+        if state.ResultType.IsSome && valueSlot >= 0 then loadSlot state Reg.RAX valueSlot
+        emitEpilogue state.Ctx.Chunk
     else
         if depth < 0 || depth > top then reject "invalid branch depth in the baseline emitter"
         let frame = state.Frames.[top - 1 - depth]
         match frame.Kind with
         | FLoop ->
             // A loop label names its header, so it carries no value.
-            state.Chunk.Jump(X64.jmpRel32 0, frame.StartLabel)
+            state.Ctx.Chunk.Jump(X64.jmpRel32 0, frame.StartLabel)
         | _ ->
-            if frame.HasResult && valueSlot >= 0 && valueSlot <> frame.Floor then
+            if frame.Result.IsSome && valueSlot >= 0 && valueSlot <> frame.Floor then
+                let t = state.Ctx.Types.[valueSlot]
                 loadSlot state Reg.RAX valueSlot
-                storeSlot state Reg.RAX frame.Floor
-            state.Chunk.Jump(X64.jmpRel32 0, frame.EndLabel)
+                if widthOf t = 4 then storeRaw32 state.Ctx Reg.RAX frame.Floor
+                else storeRaw state.Ctx Reg.RAX frame.Floor
+            state.Ctx.Chunk.Jump(X64.jmpRel32 0, frame.EndLabel)
 
 /// The checked internal call frame, shared by direct and indirect calls:
-/// arguments pushed in reverse (so parameter 0 lands at [rbp+40]), then
-/// depth-1, the instance and the unused target slot. Arguments come straight
-/// from this frame's operand slots; there is no scratch area, so a recursive
-/// caller's operands stay in its own frame. Entry work/fuel are charged by the
-/// callee's own guard, which is the same accounting as the checked tier's
-/// guardEntry.
-let private emitCallArguments (state: EmitState) (baseDepth: int) (arity: int) =
-    for index in arity - 1 .. -1 .. 0 do
-        state.Chunk.Emit(mov32RegMemDisp32 Reg.R10 Reg.RBP (slotOffset (baseDepth + index)))
-        state.Chunk.Emit(X64.push Reg.R10)
+/// arguments pushed in reverse at their declared widths (so parameter 0 lands
+/// at [rbp+40]), then depth-1, the instance and the unused target slot.
+/// Arguments come straight from this frame's operand slots; there is no scratch
+/// area, so a recursive caller's operands stay in its own frame. Entry work/fuel
+/// are charged by the callee's own guard, the same accounting as the checked
+/// tier's guardEntry.
+let private emitCallArguments (state: EmitState) (baseDepth: int) (parameters: ValType[]) =
+    for index in parameters.Length - 1 .. -1 .. 0 do
+        let slot = baseDepth + index
+        if widthOf parameters.[index] = 4 then loadRaw32 state.Ctx Reg.R10 slot
+        else loadRaw state.Ctx Reg.R10 slot
+        state.Ctx.Chunk.Emit(X64.push Reg.R10)
     // Depth belongs to the call chain: the callee receives depth-1 and its
     // own entry guard traps CallDepth when that reaches zero.
-    state.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBP 32y)
-    state.Chunk.Emit(X64.subImmBest Reg.R10 1)
-    state.Chunk.Emit(X64.push Reg.R10)
-    state.Chunk.Emit(X64.push Reg.RBX)
+    state.Ctx.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBP 32y)
+    state.Ctx.Chunk.Emit(X64.subImmBest Reg.R10 1)
+    state.Ctx.Chunk.Emit(X64.push Reg.R10)
+    state.Ctx.Chunk.Emit(X64.push Reg.RBX)
     // The callee never reads its target slot.
-    state.Chunk.Emit(pushImm8 0y)
+    state.Ctx.Chunk.Emit(pushImm8 0y)
 
 /// Complete a call after the `call` instruction: check the invocation's trap
 /// cell before any following instruction, propagate a callee trap, otherwise
-/// discard the argument area and leave the result (if any) in its slot.
-/// Skipping the rsp cleanup on the trap path is safe: emitEpilogue resets RSP
-/// from RBP, so the pushed argument area is discarded.
-let private emitCallResult (state: EmitState) (baseDepth: int) (arity: int) (hasResult: bool) =
+/// discard the argument area and leave the result (if any) in its slot at its
+/// declared width. Skipping the rsp cleanup on the trap path is safe:
+/// emitEpilogue resets RSP from RBP.
+let private emitCallResult (state: EmitState) (baseDepth: int) (arity: int) (result: ValType voption) =
     let ok = newLabel state "call_ok"
-    state.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
-    state.Chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
-    state.Chunk.Emit(testRegReg Reg.R11 Reg.R11)
-    state.Chunk.Jump(X64.jeRel32 0, ok)
-    state.Chunk.Jump(X64.jmpRel32 0, "trapPropagate")
-    state.Chunk.Label ok
-    state.Chunk.Emit(X64.addImm32 Reg.RSP (int32 (8 * (arity + 3))))
-    state.Depth <- baseDepth
-    if hasResult then
-        storeSlot state Reg.RAX baseDepth
-        state.Depth <- baseDepth + 1
+    state.Ctx.Chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
+    state.Ctx.Chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
+    state.Ctx.Chunk.Emit(testRegReg Reg.R11 Reg.R11)
+    state.Ctx.Chunk.Jump(X64.jeRel32 0, ok)
+    state.Ctx.Chunk.Jump(X64.jmpRel32 0, "trapPropagate")
+    state.Ctx.Chunk.Label ok
+    state.Ctx.Chunk.Emit(X64.addImm32 Reg.RSP (int32 (8 * (arity + 3))))
+    state.Ctx.Depth <- baseDepth
+    match result with
+    | ValueSome t ->
+        state.Ctx.Types.[baseDepth] <- t
+        if widthOf t = 4 then storeRaw32 state.Ctx Reg.RAX baseDepth
+        else storeRaw state.Ctx Reg.RAX baseDepth
+        state.Ctx.Depth <- baseDepth + 1
+    | ValueNone -> ()
 
 /// Checked direct call to a function of this module, imported or defined. The
 /// callee's body entry is read from the module descriptor table at
@@ -899,12 +797,12 @@ let private emitCall (state: EmitState) (target: int) =
         if target < 0 || target >= state.Calls.Length then
             reject (sprintf "call target %d is out of range" target)
         state.Calls.[target]
-    let baseDepth = state.Depth - info.Arity
-    emitCallArguments state baseDepth info.Arity
-    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.LinkTableOffset))
-    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 (target * 16)))
-    state.Chunk.Emit(X64.callReg Reg.RAX)
-    emitCallResult state baseDepth info.Arity info.HasResult
+    let baseDepth = state.Ctx.Depth - info.Params.Length
+    emitCallArguments state baseDepth info.Params
+    state.Ctx.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.LinkTableOffset))
+    state.Ctx.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 (target * 16)))
+    state.Ctx.Chunk.Emit(X64.callReg Reg.RAX)
+    emitCallResult state baseDepth info.Params.Length info.Result
 
 /// Checked indirect call through the fixed instance table. The table holds
 /// 32-bit module function indices (-1 for null); the descriptor table holds
@@ -915,34 +813,33 @@ let private emitCall (state: EmitState) (target: int) =
 /// callee trap and propagate exactly like a direct call.
 let private emitCallIndirect (state: EmitState) (typeIdx: int) (tableIdx: int) =
     let target = indirectSignature state.Shape typeIdx tableIdx
-    let arity = target.Arity
-    let hasResult = target.HasResult
-    let baseDepth = state.Depth - arity - 1
+    let arity = target.Params.Length
+    let baseDepth = state.Ctx.Depth - arity - 1
     state.IndirectUsed <- true
     // The table index is the top operand and its bit pattern is a u32: one
     // unsigned compare rejects 0xFFFFFFFF and every index at or past the end
     // of a zero-length table.
-    loadSlot state Reg.RAX (state.Depth - 1)
-    state.Chunk.Emit(X64.cmpImm32 Reg.RAX (int32 state.Shape.TableLength))
-    state.Chunk.Jump(X64.jaeRel32 0, "trapTableBounds")
-    state.Chunk.Emit(movRegMemDisp32 Reg.RCX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.TableOffset))
-    state.Chunk.Emit(movsxdRegMemSibDisp8 Reg.R10 Reg.RCX Reg.RAX 4 0y)
+    loadRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
+    state.Ctx.Chunk.Emit(X64.cmpImm32 Reg.RAX (int32 state.Shape.TableLength))
+    state.Ctx.Chunk.Jump(X64.jaeRel32 0, "trapTableBounds")
+    state.Ctx.Chunk.Emit(movRegMemDisp32 Reg.RCX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.TableOffset))
+    state.Ctx.Chunk.Emit(movsxdRegMemSibDisp8 Reg.R10 Reg.RCX Reg.RAX 4 0y)
     // -1 is the null element; any real entry is a small non-negative index.
-    state.Chunk.Emit(X64.cmpImm32 Reg.R10 -1)
-    state.Chunk.Jump(X64.jeRel32 0, "trapNullElement")
+    state.Ctx.Chunk.Emit(X64.cmpImm32 Reg.R10 -1)
+    state.Ctx.Chunk.Jump(X64.jeRel32 0, "trapNullElement")
     // descriptor = link table base + target*16
-    state.Chunk.Emit(X64.shlImm Reg.R10 4)
-    state.Chunk.Emit(movRegMemDisp32 Reg.RDX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.LinkTableOffset))
-    state.Chunk.Emit(X64.addRegReg Reg.RDX Reg.R10)
+    state.Ctx.Chunk.Emit(X64.shlImm Reg.R10 4)
+    state.Ctx.Chunk.Emit(movRegMemDisp32 Reg.RDX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.LinkTableOffset))
+    state.Ctx.Chunk.Emit(X64.addRegReg Reg.RDX Reg.R10)
     // The stored id is the callee's canonical structural type, so duplicate
     // equal type entries match; the static id is this site's canonical index.
-    state.Chunk.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 8)
-    state.Chunk.Emit(X64.cmpImm32 Reg.R11 (int32 state.Shape.Canonical.[typeIdx]))
-    state.Chunk.Jump(X64.jneRel32 0, "trapSignatureMismatch")
-    emitCallArguments state baseDepth arity
-    state.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RDX 0)
-    state.Chunk.Emit(X64.callReg Reg.RAX)
-    emitCallResult state baseDepth arity hasResult
+    state.Ctx.Chunk.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 8)
+    state.Ctx.Chunk.Emit(X64.cmpImm32 Reg.R11 (int32 state.Shape.Canonical.[typeIdx]))
+    state.Ctx.Chunk.Jump(X64.jneRel32 0, "trapSignatureMismatch")
+    emitCallArguments state baseDepth target.Params
+    state.Ctx.Chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RDX 0)
+    state.Ctx.Chunk.Emit(X64.callReg Reg.RAX)
+    emitCallResult state baseDepth arity target.Result
 
 let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : bool =
     let mutable live = true
@@ -951,34 +848,37 @@ let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : boo
             match instr with
             | Nop -> ()
             | I32Const value ->
-                state.Chunk.Emit(X64.movImm32 Reg.RAX (uint32 value))
-                pushValue state
+                state.Ctx.Chunk.Emit(X64.movImm32 Reg.RAX (uint32 value))
+                pushTyped state I32
+            | I64Const value ->
+                state.Ctx.Chunk.Emit(X64.movImm64 Reg.RAX (uint64 value))
+                pushTyped state I64
+            | F32Const value ->
+                state.Ctx.Chunk.Emit(X64.movImm32 Reg.RAX (BitConverter.SingleToUInt32Bits value))
+                pushTyped state F32
+            | F64Const value ->
+                state.Ctx.Chunk.Emit(X64.movImm64 Reg.RAX (BitConverter.DoubleToUInt64Bits value))
+                pushTyped state F64
             | LocalGet index -> emitLocalGet state index
             | LocalSet index -> emitLocalSet state index
             | LocalTee index -> emitLocalTee state index
             | GlobalGet index -> emitGlobalGet state index
             | GlobalSet index -> emitGlobalSet state index
-            | I32Load memArg -> emitMemoryLoad state memArg 4 false
-            | I32Load8S memArg -> emitMemoryLoad state memArg 1 true
-            | I32Load8U memArg -> emitMemoryLoad state memArg 1 false
-            | I32Load16S memArg -> emitMemoryLoad state memArg 2 true
-            | I32Load16U memArg -> emitMemoryLoad state memArg 2 false
-            | I32Store memArg -> emitMemoryStore state memArg 4
-            | I32Store8 memArg -> emitMemoryStore state memArg 1
-            | I32Store16 memArg -> emitMemoryStore state memArg 2
             | MemorySize -> emitMemorySize state
             | MemoryGrow -> emitMemoryGrow state
-            | Drop -> state.Depth <- state.Depth - 1
-            | I32Eqz ->
-                loadSlot state Reg.RCX (state.Depth - 1)
-                state.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
-                state.Chunk.Emit(testRegReg Reg.RCX Reg.RCX)
-                state.Chunk.Emit(sete Reg.RAX)
-                storeSlot state Reg.RAX (state.Depth - 1)
-            | I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU
-            | I32LeS | I32LeU | I32GeS | I32GeU -> emitComparison state instr
-            | I32Add | I32Sub | I32Mul | I32And | I32Or | I32Xor
-            | I32Shl | I32ShrS | I32ShrU -> emitArithmetic state instr
+            | Drop -> state.Ctx.Depth <- state.Ctx.Depth - 1
+            | Select ->
+                // Stack: [a; b; cond]. Leave cond <> 0 ? a : b.
+                let t = state.Ctx.Types.[state.Ctx.Depth - 2]
+                loadRaw32 state.Ctx Reg.RDX (state.Ctx.Depth - 1)
+                loadSlot state Reg.RCX (state.Ctx.Depth - 2)
+                loadSlot state Reg.RAX (state.Ctx.Depth - 3)
+                state.Ctx.Chunk.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+                state.Ctx.Chunk.Emit(X64.cmove Reg.RAX Reg.RCX)
+                state.Ctx.Types.[state.Ctx.Depth - 3] <- t
+                if widthOf t = 4 then storeRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 3)
+                else storeRaw state.Ctx Reg.RAX (state.Ctx.Depth - 3)
+                state.Ctx.Depth <- state.Ctx.Depth - 2
             | Block(bt, body) ->
                 emitBlock state top bt body
                 live <- constructExit state instr
@@ -989,48 +889,59 @@ let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : boo
                 emitIf state top bt yes no
                 live <- constructExit state instr
             | Br depth ->
-                emitBranchAction state top depth (state.Depth - 1)
+                emitBranchAction state top depth (state.Ctx.Depth - 1)
                 live <- false
             | BrIf depth ->
                 let skip = newLabel state "br_if_skip"
-                loadSlot state Reg.RAX (state.Depth - 1)
-                state.Chunk.Emit(testRegReg Reg.RAX Reg.RAX)
-                state.Chunk.Jump(X64.jeRel32 0, skip)
-                emitBranchAction state top depth (state.Depth - 2)
-                state.Chunk.Label skip
-                state.Depth <- state.Depth - 1
+                loadRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
+                state.Ctx.Chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+                state.Ctx.Chunk.Jump(X64.jeRel32 0, skip)
+                emitBranchAction state top depth (state.Ctx.Depth - 2)
+                state.Ctx.Chunk.Label skip
+                state.Ctx.Depth <- state.Ctx.Depth - 1
             | BrTable(targets, fallback) ->
                 emitBrTable state top targets fallback
                 live <- false
-            | Call target ->
-                emitCall state target
-            | CallIndirect(typeIdx, tableIdx) ->
-                emitCallIndirect state typeIdx tableIdx
+            | Call target -> emitCall state target
+            | CallIndirect(typeIdx, tableIdx) -> emitCallIndirect state typeIdx tableIdx
             | Return ->
-                if state.HasResult then loadSlot state Reg.RAX (state.Depth - 1)
-                emitEpilogue state.Chunk
+                if state.ResultType.IsSome then loadSlot state Reg.RAX (state.Ctx.Depth - 1)
+                emitEpilogue state.Ctx.Chunk
                 live <- false
             | Unreachable ->
-                state.Chunk.Jump(X64.jmpRel32 0, "trapUnreachable")
+                state.Ctx.Chunk.Jump(X64.jmpRel32 0, "trapUnreachable")
                 live <- false
-            | other -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
+            | other ->
+                if BaselineMemory.emit state.Ctx other then ()
+                elif BaselineInteger.emit state.Ctx other then ()
+                elif BaselineFloat.emit state.Ctx other then ()
+                else reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
     live
 
+and private constructExit (state: EmitState) (instr: Instr) =
+    match state.Exits.TryGetValue instr with
+    | true, exitLive -> exitLive
+    | _ -> reject "construct reachability metadata is missing"
+
 and private emitBlock (state: EmitState) (top: int) (bt: BlockType) (body: Instr list) =
-    let hasResult = blockResult bt
-    let floor = state.Depth
+    let result = blockResult bt
+    let floor = state.Ctx.Depth
     let endLabel = newLabel state "block_end"
-    let frame = { Kind = FBlock; Floor = floor; HasResult = hasResult; EndLabel = endLabel; StartLabel = "" }
-    pushEmitFrame state top frame
+    let frame = { Kind = FBlock; Floor = floor; Result = result; EndLabel = endLabel; StartLabel = "" }
+    if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
+    state.Frames.[top] <- frame
     emitSeq state (top + 1) body |> ignore
     // Normal fallthrough has left the result (if any) in the floor slot; every
     // branch here moved it there before jumping.
-    state.Chunk.Label endLabel
-    state.Depth <- floor + (if hasResult then 1 else 0)
+    state.Ctx.Chunk.Label endLabel
+    state.Ctx.Depth <- floor + (if result.IsSome then 1 else 0)
+    match result with
+    | ValueSome t -> state.Ctx.Types.[floor] <- t
+    | ValueNone -> ()
 
 and private emitLoop (state: EmitState) (top: int) (instr: Instr) (bt: BlockType) (body: Instr list) =
-    let hasResult = blockResult bt
-    let floor = state.Depth
+    let result = blockResult bt
+    let floor = state.Ctx.Depth
     let site =
         match state.Loops.TryGetValue instr with
         | true, site -> site
@@ -1038,42 +949,50 @@ and private emitLoop (state: EmitState) (top: int) (instr: Instr) (bt: BlockType
     if site.HeaderDepth <> floor then
         reject (sprintf "loop site %d header height %d disagrees with emission depth %d"
                     site.SiteId site.HeaderDepth floor)
-    if site.HasResult <> hasResult then
+    if site.Result <> result then
         reject (sprintf "loop site %d result type disagrees with the body" site.SiteId)
     let startLabel = sprintf "loop_%d" site.SiteId
     let endLabel = newLabel state "loop_end"
-    let frame = { Kind = FLoop; Floor = floor; HasResult = hasResult; EndLabel = endLabel; StartLabel = startLabel }
-    pushEmitFrame state top frame
-    state.Chunk.Label startLabel
-    emitFuelGuard state.Chunk
+    let frame = { Kind = FLoop; Floor = floor; Result = result; EndLabel = endLabel; StartLabel = startLabel }
+    if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
+    state.Frames.[top] <- frame
+    state.Ctx.Chunk.Label startLabel
+    emitFuelGuard state.Ctx.Chunk
     emitSeq state (top + 1) body |> ignore
     // A loop falls out to after the loop; only an explicit branch to its label
     // (or a nested branch) repeats the body.
-    state.Chunk.Label endLabel
-    state.Depth <- floor + (if hasResult then 1 else 0)
+    state.Ctx.Chunk.Label endLabel
+    state.Ctx.Depth <- floor + (if result.IsSome then 1 else 0)
+    match result with
+    | ValueSome t -> state.Ctx.Types.[floor] <- t
+    | ValueNone -> ()
 
 and private emitIf (state: EmitState) (top: int) (bt: BlockType) (yes: Instr list) (no: Instr list) =
-    let hasResult = blockResult bt
-    let floor = state.Depth - 1
+    let result = blockResult bt
+    let floor = state.Ctx.Depth - 1
     let elseLabel = newLabel state "if_else"
     let endLabel = newLabel state "if_end"
-    loadSlot state Reg.RAX (state.Depth - 1)
-    state.Chunk.Emit(testRegReg Reg.RAX Reg.RAX)
-    state.Chunk.Jump(X64.jeRel32 0, elseLabel)
-    state.Depth <- floor
-    let frame = { Kind = FIf; Floor = floor; HasResult = hasResult; EndLabel = endLabel; StartLabel = "" }
-    pushEmitFrame state top frame
+    loadRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
+    state.Ctx.Chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+    state.Ctx.Chunk.Jump(X64.jeRel32 0, elseLabel)
+    state.Ctx.Depth <- floor
+    let frame = { Kind = FIf; Floor = floor; Result = result; EndLabel = endLabel; StartLabel = "" }
+    if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
+    state.Frames.[top] <- frame
     let thenLive = emitSeq state (top + 1) yes
-    if thenLive then state.Chunk.Jump(X64.jmpRel32 0, endLabel)
-    state.Chunk.Label elseLabel
-    state.Depth <- floor
+    if thenLive then state.Ctx.Chunk.Jump(X64.jmpRel32 0, endLabel)
+    state.Ctx.Chunk.Label elseLabel
+    state.Ctx.Depth <- floor
     emitSeq state (top + 1) no |> ignore
-    state.Chunk.Label endLabel
-    state.Depth <- floor + (if hasResult then 1 else 0)
+    state.Ctx.Chunk.Label endLabel
+    state.Ctx.Depth <- floor + (if result.IsSome then 1 else 0)
+    match result with
+    | ValueSome t -> state.Ctx.Types.[floor] <- t
+    | ValueNone -> ()
 
 and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallback: int) =
-    let valueSlot = state.Depth - 2
-    loadSlot state Reg.RAX (state.Depth - 1)
+    let valueSlot = state.Ctx.Depth - 2
+    loadRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
     let handlers = Dictionary<int, string>()
     let handlerFor depth =
         match handlers.TryGetValue depth with
@@ -1083,12 +1002,12 @@ and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallb
             handlers.[depth] <- label
             label
     for index, depth in List.indexed targets do
-        state.Chunk.Emit(X64.cmpImm32 Reg.RAX (int32 index))
-        state.Chunk.Jump(X64.jeRel32 0, handlerFor depth)
-    state.Chunk.Jump(X64.jmpRel32 0, handlerFor fallback)
+        state.Ctx.Chunk.Emit(X64.cmpImm32 Reg.RAX (int32 index))
+        state.Ctx.Chunk.Jump(X64.jeRel32 0, handlerFor depth)
+    state.Ctx.Chunk.Jump(X64.jmpRel32 0, handlerFor fallback)
     // One transfer per distinct target, reached only through the dispatch above.
     for KeyValue(depth, label) in handlers do
-        state.Chunk.Label label
+        state.Ctx.Chunk.Label label
         emitBranchAction state top depth valueSlot
 
 /// An imported function is one unit in the same module index space and
@@ -1096,34 +1015,38 @@ and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallb
 /// a re-export reaches it through the same descriptor. It runs the same entry
 /// guard order as the checked pipeline (depth, work, then fuel) and then hands
 /// the call to the instance's existing native host bridge through the
-/// per-invocation packet: slot 0 names the import, slots 1..n carry its i32
-/// arguments, and the published depth is this call's depth minus one, exactly
-/// as the checked import unit does. The transfer uses the *same* hand-assembled
-/// import trampoline the checked tier uses (`checkedBuiltins` in Compile.fs):
-/// the instance is pushed as its single stack argument and the trampoline loads
-/// the per-instance callback pointer, aligns the stack (adding the Windows
-/// shadow space) and calls it. Reusing that adapter keeps one definition of the
-/// boundary; this unit never re-implements or duplicates its prologue. The
-/// bridge copies the arguments before entering user code and refreshes the
-/// borrowed memory backing before it returns; every later linear-memory access
-/// re-reads the instance, so a host `memory.grow` is visible. A host error or
-/// trap sets the shared trap cell; this unit returns 0 without rewriting the
-/// reason, so the entry that reaches managed code rethrows the original error.
-/// No CPS unit or new host field is introduced.
-let private emitImportUnit (charge: int) (index: int) (paramCount: int) (hasResult: bool)
-                           (hostArity: int voption) (importAddr: int64) : byte[] * int * int =
+/// per-invocation packet: slot 0 names the import, slots 1..n carry its
+/// arguments as raw 64-bit words at their declared width, and the published
+/// depth is this call's depth minus one, exactly as the checked import unit
+/// does. The transfer uses the *same* hand-assembled import trampoline the
+/// checked tier uses (`checkedBuiltins` in Compile.fs): the instance is pushed
+/// as its single stack argument and the trampoline loads the per-instance
+/// callback pointer, aligns the stack and calls it. The call word itself is
+/// symbolic -- `mov rax, imm64` (import symbol 2) followed by `call rax` -- and
+/// reported as a relocatable patch, so no compiler-process address is baked
+/// into an artifact. The bridge copies the arguments before entering user code
+/// and refreshes the borrowed memory backing before it returns; every later
+/// linear-memory access re-reads the instance, so a host `memory.grow` is
+/// visible. A host error or trap sets the shared trap cell; this unit returns 0
+/// without rewriting the reason, so the entry that reaches managed code
+/// rethrows the original error. No CPS unit or new host field is introduced.
+let private emitImportUnit (charge: int) (index: int) (parameters: ValType[]) (result: ValType voption)
+                           (hostArity: int voption) : BaselineUnit =
     let chunk = Chunk()
     chunk.Label "body"
     emitBodyPrologue chunk 0
     emitEntryGuard chunk charge
     // args points at the invocation's packet; slot 0 is the import index.
-    // A 64-bit store keeps the index whole when the packet slot is reused.
     chunk.Emit(movRegMemDisp8 Reg.R9 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.ArgsOffset))
     chunk.Emit(X64.movImm32 Reg.RAX (uint32 index))
     chunk.Emit(movMemDisp32Reg Reg.R9 0 Reg.RAX)
-    for argument in 0 .. paramCount - 1 do
-        chunk.Emit(mov32RegMemDisp32 Reg.R10 Reg.RBP (paramOffset argument))
-        chunk.Emit(movMemDisp32Reg32 Reg.R9 (int32 (8 * (argument + 1))) Reg.R10)
+    for argument in 0 .. parameters.Length - 1 do
+        let src = paramOffset argument
+        if widthOf parameters.[argument] = 4 then
+            chunk.Emit(mov32RegMemDisp32 Reg.R10 Reg.RBP src)
+        else
+            chunk.Emit(movRegMemDisp32 Reg.R10 Reg.RBP src)
+        chunk.Emit(movMemDisp32Reg Reg.R9 (int32 (8 * (argument + 1))) Reg.R10)
     // A call passes depth-1 and an import publishes depth-1 again, so an
     // import hop costs two levels of the shared depth allowance just as it
     // does on the checked tier.
@@ -1132,11 +1055,14 @@ let private emitImportUnit (charge: int) (index: int) (paramCount: int) (hasResu
     chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.DepthOffset) Reg.R10)
     // Enter the shared hand-assembled import trampoline with the instance as
     // its single stack argument. The trampoline owns the callback-pointer load,
-    // stack alignment and Windows shadow space; the epilogue restores RSP.
+    // stack alignment and Windows shadow space; the epilogue restores RSP. The
+    // imm64 is the symbolic import address (symbol 2), reported below.
     chunk.Emit(X64.push Reg.RBX)
-    chunk.Emit(X64.movImm64 Reg.RAX (uint64 importAddr))
+    let patchOffset = chunk.Position
+    chunk.Emit(X64.movImm64 Reg.RAX 2UL)
     chunk.Emit(X64.callReg Reg.RAX)
     chunk.Emit(X64.addImm32 Reg.RSP 8)
+    let patches = [| struct (patchOffset, 2L) |]
     let returned = "importReturned"
     chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
     chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
@@ -1144,7 +1070,7 @@ let private emitImportUnit (charge: int) (index: int) (paramCount: int) (hasResu
     chunk.Jump(X64.jeRel32 0, returned)
     chunk.Jump(X64.jmpRel32 0, "trapPropagate")
     chunk.Label returned
-    if not hasResult then chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    if result.IsNone then chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
     emitEpilogue chunk
     match hostArity with
     | ValueSome arity ->
@@ -1164,12 +1090,12 @@ let private emitImportUnit (charge: int) (index: int) (paramCount: int) (hasResu
             if not (labels.ContainsKey "main") then reject "baseline import entry labels were not emitted"
             labels.["main"]
         | ValueNone -> labels.["body"]
-    bytes, labels.["body"], main
+    struct (bytes, labels.["body"], main, patches)
 
-let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (hasResult: bool)
-                         (hostArity: int voption) (calls: CallInfo[]) (shape: ModuleShape)
-                         (tagged: bool) (maxPages: int)
-                         (analysis: Analysis) (body: Instr list) : byte[] * int * int =
+let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (localTypes: ValType[])
+                         (resultType: ValType voption) (hostArity: int voption) (calls: CallInfo[])
+                         (shape: ModuleShape) (globals: GlobalType[]) (tagged: bool) (maxPages: int)
+                         (analysis: Analysis) (body: Instr list) : BaselineUnit =
     let frameBytes = ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + 15) / 16) * 16
     if frameBytes > maxFrameBytes then
         reject (sprintf "native frame of %d bytes exceeds the %d byte limit" frameBytes maxFrameBytes)
@@ -1180,27 +1106,44 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
     emitBodyPrologue chunk frameBytes
     emitEntryGuard chunk charge
     // The checked tier initialises declared locals to zero after its guard.
-    for index in 0 .. analysis.DeclaredLocals - 1 do
-        chunk.Emit(movMemDisp32Imm32_32 Reg.RBP (localOffset analysis.MaxDepth index) 0)
-    let state =
+    // Slots are eight bytes, so zero all eight: an f64/i64 local must not see a
+    // stale upper half. Parameters are caller-written and never touched.
+    chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    for index in paramCount .. localTypes.Length - 1 do
+        let target = localOffset analysis.MaxDepth (index - paramCount)
+        chunk.Emit(movMemDisp32Reg Reg.RBP target Reg.RAX)
+    let ctx : EmitContext =
         { Chunk = chunk
+          Depth = 0
+          Types = Array.zeroCreate<ValType> (analysis.MaxDepth + 2)
+          Instance = Reg.RBX
+          Memory = { Tagged = tagged
+                     MaxPages = maxPages
+                     CheckedBase = (fun memArg addressSlot width -> emitCheckedBase chunk tagged memArg addressSlot width) } }
+    let state =
+        { Ctx = ctx
           MaxDepth = analysis.MaxDepth
           ParamCount = paramCount
+          LocalTypes = localTypes
           Calls = calls
           Shape = shape
-          HasResult = hasResult
-          Tagged = tagged
-          MaxPages = maxPages
+          Globals = globals
+          ResultType = resultType
           Loops = analysis.Loops
           Exits = analysis.Exits
           Frames = Array.zeroCreate<FrameInfo> MaxControlNesting
-          Depth = 0
           NextLabel = 0
           IndirectUsed = false }
     emitSeq state 0 body |> ignore
-    // A reachable fallthrough has exactly the declared result in slot 0.
-    if hasResult then loadSlot state Reg.RAX 0
-    else chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    // A reachable fallthrough has exactly the declared result in slot 0. The
+    // value's type is the declared function result even when the emitter took
+    // an unreachable tail; record it so the typed load never reads an unset
+    // slot type.
+    match resultType with
+    | ValueSome t ->
+        state.Ctx.Types.[0] <- t
+        loadSlot state Reg.RAX 0
+    | ValueNone -> chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
     emitEpilogue chunk
     match hostArity with
     | ValueSome arity ->
@@ -1210,7 +1153,10 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
     emitTrap chunk "trapDepth" WasmEngine.ToIR.TrapReason.CallDepth
     emitTrap chunk "trapFuel" WasmEngine.ToIR.TrapReason.FuelExhausted
     emitTrap chunk "trapUnreachable" WasmEngine.ToIR.TrapReason.Unreachable
-    emitTrap chunk "trapOutOfBounds" WasmEngine.ToIR.TrapReason.OutOfBounds
+    emitTrap chunk Traps.OutOfBounds WasmEngine.ToIR.TrapReason.OutOfBounds
+    emitTrap chunk Traps.DivideByZero WasmEngine.ToIR.TrapReason.DivideByZero
+    emitTrap chunk Traps.IntegerOverflow WasmEngine.ToIR.TrapReason.IntegerOverflow
+    emitTrap chunk Traps.InvalidConversion WasmEngine.ToIR.TrapReason.InvalidConversion
     if state.IndirectUsed then
         emitTrap chunk "trapTableBounds" WasmEngine.ToIR.TrapReason.TableBounds
         emitTrap chunk "trapNullElement" WasmEngine.ToIR.TrapReason.NullElement
@@ -1228,27 +1174,27 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (h
             if not (labels.ContainsKey "main") then reject "baseline entry labels were not emitted"
             labels.["main"]
         | ValueNone -> labels.["body"]
-    bytes, labels.["body"], main
+    struct (bytes, labels.["body"], main, [||])
 
 // ============================================================================
 // Module admission
 // ============================================================================
 
 /// Compile every function (imports first, then defined bodies) as one checked
-/// unit. The returned tuples are (native bytes, body entry offset, host entry
-/// offset), matching the CPS chunk shape consumed by CompiledModule. A module
-/// with imports needs the address of the shared import trampoline; it is read
-/// only by import units, so a module without imports never has to materialize
-/// it.
-let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
-                     (importAddr: int64) =
+/// unit with symbolic external call sites. The returned tuples are
+/// (native bytes, body entry offset, host entry offset, patches), matching the
+/// checked unit shape plus relocations. A module with imports needs the
+/// checked import trampoline; its call word is emitted as the import symbol and
+/// resolved by `relocateUnits` (in process) or by the cold artifact reader.
+let compileUnitsTo (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+                   (sink: int -> BaselineUnit -> unit) : int =
     if isNull (box validated) then nullArg (nameof validated)
     let module' = WasmEngine.Validation.moduleAst validated
     let types = List.toArray module'.Types
     // Function imports populate the front of the module function index space
-    // and the descriptor table. Only all-i32 parameters with no result or a
-    // single i32 are admitted; a non-function import, a wide result (f64 and
-    // friends) or a bad type index fails closed here rather than at runtime.
+    // and the descriptor table. Every numeric parameter and single result of
+    // any numeric type is admitted; a non-function import or a bad type index
+    // fails closed here.
     let importSignatures =
         module'.Imports
         |> List.map (fun import ->
@@ -1257,12 +1203,8 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
                 if typeIdx < 0 || typeIdx >= types.Length then
                     reject (sprintf "import %s.%s names type index %d out of range" import.Module import.Name typeIdx)
                 let signature = types.[typeIdx]
-                if not (List.forall ((=) I32) signature.Params) then
-                    reject (sprintf "import %s.%s declares a non-i32 parameter" import.Module import.Name)
-                match signature.Results with
-                | [] | [ I32 ] -> signature
-                | [ other ] -> reject (sprintf "import %s.%s result type %A is not admitted" import.Module import.Name other)
-                | _ -> reject (sprintf "import %s.%s declares a multi-value result" import.Module import.Name)
+                resultType signature.Results |> ignore
+                signature
             | _ -> reject (sprintf "import %s.%s is not a function" import.Module import.Name))
         |> List.toArray
     // MVP has at most one funcref table, already enforced by the decoder. The
@@ -1288,13 +1230,9 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
     let tagged = module'.Exports |> List.exists (fun export -> export.Desc = ExportMem 0)
     // The same page maximum the checked tier uses, and the same one Compile
     // reserves backing for when the module grows: the declared maximum clamped
-    // to the page policy cap. A grow that passes this bound stays inside the
-    // reservation.
+    // to the page policy cap.
     let maxPages = WasmEngine.Validation.memoryMaxPages validated
     let globals = module'.Globals |> List.map (fun global' -> global'.Type) |> List.toArray
-    for index, global' in Array.indexed globals do
-        if global'.ValType <> I32 then
-            reject (sprintf "global %d has type %A; the baseline emitter admits only i32" index global'.ValType)
     let signatures = validated.CallableSignatures
     let charges = WasmEngine.Validation.functionCharges validated
     let code = module'.Code
@@ -1313,77 +1251,110 @@ let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmitt
     let count = importCount + code.Length
     if signatures.Length <> count then
         reject "baseline unit count does not match the module function index space"
-    let chunks = Array.zeroCreate<struct (byte[] * int * int)> count
     // A direct call names its target by module function index, where imports
     // occupy the front exactly as they do in the descriptor table.
     let calls = Array.zeroCreate<CallInfo> count
     for importIndex, signature in Array.indexed importSignatures do
         calls.[importIndex] <-
-            { Arity = signature.Params.Length
-              HasResult = not signature.Results.IsEmpty }
+            { Params = List.toArray signature.Params
+              Result = resultType signature.Results }
     for definedIndex, func in List.indexed code do
         let signature = types.[func.TypeIdx]
         calls.[importCount + definedIndex] <-
-            { Arity = signature.Params.Length
-              HasResult = not signature.Results.IsEmpty }
+            { Params = List.toArray signature.Params
+              Result = resultType signature.Results }
     // A host entry is emitted only for a function exposed to the host (or to an
     // exported table); arity < 0 is a private caller-only index. The exposed
-    // boundary must agree with the all-i32 type or it fails closed.
+    // boundary must agree with the function's type or it fails closed.
     let hostArityOf (signature: FuncType) (moduleIndex: int) =
         let callable = signatures.[moduleIndex]
-        let paramCount = signature.Params.Length
         if callable.Arity < 0 then ValueNone
         else
-            if callable.Arity <> paramCount || callable.F64ParameterMask <> 0
-               || callable.I64ParameterMask <> 0
-               || (match callable.Result with ValueNone -> false | ValueSome I32 -> false | _ -> true) then
-                reject (sprintf "function %d host signature disagrees with its i32 type" moduleIndex)
-            ValueSome paramCount
-    if importCount > 0 && importAddr = 0L then
-        reject "function imports require the host import trampoline"
+            let expected = resultType signature.Results
+            if callable.Arity <> signature.Params.Length || callable.Result <> expected then
+                reject (sprintf "function %d host signature disagrees with its type" moduleIndex)
+            ValueSome signature.Params.Length
     let mutable total = 0
     for importIndex, signature in Array.indexed importSignatures do
-        let paramCount = signature.Params.Length
+        let parameters = List.toArray signature.Params
+        let result = resultType signature.Results
         let hostArity = hostArityOf signature importIndex
         let charge = charges.[importIndex]
         if charge <= 0 then reject (sprintf "import %d has no entry charge" importIndex)
-        let bytes, body, main =
-            emitImportUnit charge importIndex paramCount (not signature.Results.IsEmpty) hostArity importAddr
+        let unit = emitImportUnit charge importIndex parameters result hostArity
+        let struct (bytes, _, _, _) = unit
         total <- total + bytes.Length
         if total > maxEmittedBytes then
             reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)
-        chunks.[importIndex] <- struct (bytes, body, main)
+        sink importIndex unit
     let mutable definedIndex = 0
     for func in code do
         let moduleIndex = importCount + definedIndex
         let signature = types.[func.TypeIdx]
-        if not (List.forall ((=) I32) signature.Params) then
-            reject (sprintf "function %d declares a non-i32 parameter" moduleIndex)
-        match signature.Results with
-        | [] | [I32] -> ()
-        | _ -> reject (sprintf "function %d must return nothing or a single i32" moduleIndex)
-        let paramCount = signature.Params.Length
-        if paramCount <> calls.[moduleIndex].Arity then
-            reject (sprintf "function %d call shape disagrees with its type" moduleIndex)
+        let result = resultType signature.Results
+        let parameters = List.toArray signature.Params
+        let paramCount = parameters.Length
         let declared =
             func.Locals
             |> List.sumBy (fun local ->
-                if local.Type <> I32 then
-                    reject (sprintf "function %d declares a non-i32 local" moduleIndex)
                 if local.Count < 0 then
                     reject (sprintf "function %d declares a negative local count" moduleIndex)
                 local.Count)
+        let localTypes = WasmEngine.Validation.functionLocalTypes validated moduleIndex
+        if localTypes.Length <> paramCount + declared then
+            reject (sprintf "function %d local types disagree with its declaration" moduleIndex)
         let hostArity = hostArityOf signature moduleIndex
         let charge = charges.[moduleIndex]
         if charge <= 0 then reject (sprintf "function %d has no entry charge" moduleIndex)
-        let hasResult = not signature.Results.IsEmpty
         let sites = WasmEngine.Validation.functionLoopSites validated moduleIndex
-        let analysis = analyzeBody paramCount declared sites calls shape globals hasMemory hasResult func.Body
-        let bytes, body, main =
-            emitFunction maxFrameBytes charge paramCount hasResult hostArity calls shape tagged maxPages analysis func.Body
+        let analysis = analyzeBody paramCount declared sites calls shape globals hasMemory result func.Body
+        let unit =
+            emitFunction maxFrameBytes charge paramCount localTypes result hostArity calls shape globals
+                         tagged maxPages analysis func.Body
+        let struct (bytes, _, _, _) = unit
         total <- total + bytes.Length
         if total > maxEmittedBytes then
             reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)
-        chunks.[moduleIndex] <- struct (bytes, body, main)
+        sink moduleIndex unit
         definedIndex <- definedIndex + 1
+    total
+
+/// Materialising convenience: compile every unit into one array in module
+/// function index order (imports first). The cold writer can instead stream
+/// each unit at emission time with `compileUnitsTo`.
+let compileUnits (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int) : BaselineUnit[] * int =
+    let units = Array.zeroCreate<BaselineUnit> validated.CallableSignatures.Length
+    let total = compileUnitsTo validated maxFrameBytes maxEmittedBytes (fun index unit -> units.[index] <- unit)
+    units, total
+
+/// Resolve one unit's symbolic import call words against this process's checked
+/// import trampoline and return the concrete chunk shape the loader expects.
+let relocateUnit (importAddr: int64) (unit: BaselineUnit) : struct (byte[] * int * int) =
+    let struct (bytes, body, main, patches) = unit
+    for struct (offset, symbol) in patches do
+        if symbol <> 2L then reject (sprintf "unknown baseline relocation symbol %d" symbol)
+        if importAddr = 0L then reject "a baseline import call requires the checked import trampoline"
+        if offset < 0 || offset > bytes.Length - 12 ||
+           bytes.[offset] <> 0x48uy || bytes.[offset + 1] <> 0xB8uy ||
+           bytes.[offset + 10] <> 0xFFuy || bytes.[offset + 11] <> 0xD0uy then
+            reject "malformed baseline import call slot"
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(offset + 2, 8), importAddr)
+    struct (bytes, body, main)
+
+let relocateUnits (importAddr: int64) (units: BaselineUnit[]) : struct (byte[] * int * int)[] * int =
+    let mutable total = 0
+    let chunks =
+        units
+        |> Array.map (fun unit ->
+            let struct (bytes, _, _, _) = unit
+            total <- total + bytes.Length
+            relocateUnit importAddr unit)
     chunks, total
+
+/// In-process convenience: compile and resolve symbolic import calls against
+/// the checked trampoline address. Returns the same chunk shape the checked
+/// tier produces.
+let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+                     (importAddr: int64) =
+    let units, _ = compileUnits validated maxFrameBytes maxEmittedBytes
+    relocateUnits importAddr units
