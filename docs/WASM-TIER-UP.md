@@ -146,9 +146,11 @@ the baseline compiler uses neither set of primitives.
 
 The logical address is `u64(u32(address)) + u64(u32(staticOffset))`, not a
 wrapping i32 add. Each guard compares `logicalAddress + width` to the current
-length in the instance. Only its success arm reads the current backing pointer
-and forms a raw address with scale 1 (private) or 4 (tagged). Length and base
-reads are not reusable across growth or host calls.
+length in the instance. Only the success arm reads the current backing pointer.
+For private memory it produces a raw address. A tagged access instead takes
+the instance and logical offset as operands: its emitter forms the scaled
+address and consumes it without an intermediate IR binding. Neither length
+nor base can be reused across growth or host calls.
 
 Checked loads and stores keep their individual bounds checks in execution
 order. Failure branches to one out-of-bounds exit in the current function

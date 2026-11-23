@@ -111,6 +111,8 @@ type Context = {
     Stack: HL.Expr list
     /// Indexed by local.get, local.set and local.tee in every translated body.
     Locals: Js.IR.Ident.Ident[]
+    /// Snapshots valid in the current straight-line translation segment.
+    LocalSnapshots: System.Collections.Generic.Dictionary<int, Ident.Ident>
     /// Global variable names
     Globals: Js.IR.Ident.Ident list
     /// Memory base pointer expression
@@ -144,6 +146,10 @@ let fresh (ctx: Context) (prefix: string) =
 
 let push (ctx: Context) (e: HL.Expr) =
     { ctx with Stack = e :: ctx.Stack }
+/// A control boundary must not carry snapshots into or out of a nested scope.
+let private resetLocalSnapshots (ctx: Context) =
+    { ctx with LocalSnapshots = System.Collections.Generic.Dictionary<int, Ident.Ident>() }
+
 
 /// Capture an operand when its instruction executes, rather than reevaluating
 /// it after later local writes, calls, or linear-memory stores.
@@ -394,29 +400,32 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
     let builtin name args =
         HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics name args
     let offset = HL.Const (int64 (uint32 memArg.Offset))
-    let instance = memory.Instance
     let inBounds =
         builtin WasmEngine.WasmPack.inBoundsBuiltinName
-            [instance; HL.Var effective; HL.Const (int64 widthBytes);
+            [memory.Instance; HL.Var effective; HL.Const (int64 widthBytes);
              HL.Const (int64 InstanceLayout.MemoryLengthOffset)]
-    let ptr =
-        builtin WasmEngine.WasmPack.addressBuiltinName
-            [instance; HL.Var effective; HL.Const (int64 InstanceLayout.MemoryOffset);
-             HL.Const (if memory.TaggedBytes then 4L else 1L)]
     HL.Let([effective], builtin WasmEngine.WasmPack.effectiveBuiltinName [addr; offset],
-           HL.IfRawBool(inBounds, success ptr, HL.Break(ctx.ColdExitDepth, [])))
+           HL.IfRawBool(inBounds, success (HL.Var effective), HL.Break(ctx.ColdExitDepth, [])))
+
+let private backingAddress memory effective =
+    HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+        WasmEngine.WasmPack.addressBuiltinName
+        [memory.Instance; effective; HL.Const (int64 InstanceLayout.MemoryOffset); HL.Const 1L]
 
 // A checked exported backing holds each logical byte in a 32-bit Smi slot.
-// Bounds and 4x scaling are established by checkedAddress before either
-// primitive runs. Narrow-load sign/zero extension stays with the caller.
-let private loadTaggedBytes ptr count =
+// The in-bounds arm assembles bytes directly from the current instance base
+// and effective offset; no raw physical-address value crosses the frontend.
+let private loadTaggedBytes memory effective count =
     HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
-        (WasmEngine.WasmPack.loadBuiltinName count) [ptr]
+        (WasmEngine.WasmPack.loadBuiltinName count)
+        [memory.Instance; effective; HL.Const (int64 InstanceLayout.MemoryOffset)]
 
-let private storeTaggedBytes ptr count value body =
+let private storeTaggedBytes memory effective count value body =
     HL.Seq(HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
-               (WasmEngine.WasmPack.storeBuiltinName count) [ptr; value],
+               (WasmEngine.WasmPack.storeBuiltinName count)
+               [memory.Instance; effective; HL.Const (int64 InstanceLayout.MemoryOffset); value],
            body)
+
 
 let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
     let kind = LoadKind.stated ValueKind.Int
@@ -425,10 +434,10 @@ let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
     | Some memory ->
         let value = Ident.genStated (fresh ctx "operand") ValueKind.Int
         let wrap body =
-            checkedAddress ctx memory memArg widthBytes addr (fun ptr ->
+            checkedAddress ctx memory memArg widthBytes addr (fun effective ->
                 let bits =
-                    if memory.TaggedBytes then loadTaggedBytes ptr widthBytes
-                    else HL.Load(width, kind, ptr)
+                    if memory.TaggedBytes then loadTaggedBytes memory effective widthBytes
+                    else HL.Load(width, kind, backingAddress memory effective)
                 HL.Let([value], extend bits, body))
         wrap, push ctx (HL.Var value)
 
@@ -437,9 +446,9 @@ let private translateStore (ctx: Context) memArg width widthBytes addr value =
         match ctx.CheckedMemory with
         | None -> HL.Seq(HL.Store(width, memAddr ctx memArg addr, value), body)
         | Some memory ->
-            checkedAddress ctx memory memArg widthBytes addr (fun ptr ->
-                if memory.TaggedBytes then storeTaggedBytes ptr widthBytes value body
-                else HL.Seq(HL.Store(width, ptr, value), body))
+            checkedAddress ctx memory memArg widthBytes addr (fun effective ->
+                if memory.TaggedBytes then storeTaggedBytes memory effective widthBytes value body
+                else HL.Seq(HL.Store(width, backingAddress memory effective, value), body))
     wrap
 
 let private descriptor memory offset =
@@ -498,13 +507,19 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     // ========== Local Variables ==========
     // local.get snapshots the local at this instruction, even if later code writes it.
     | Wasm.LocalGet idx ->
-        let local = ctx.Locals.[idx]
-        pushEvaluated ctx (HL.Var local)
+        match ctx.LocalSnapshots.TryGetValue idx with
+        | true, snapshot -> id, push ctx (HL.Var snapshot)
+        | false, _ ->
+            let snapshot = Ident.genStated (fresh ctx "operand") ValueKind.Int
+            ctx.LocalSnapshots.[idx] <- snapshot
+            (fun body -> HL.Let([snapshot], HL.Var ctx.Locals.[idx], body)),
+            push ctx (HL.Var snapshot)
 
     // local.set pops value and wraps rest in Set expression
     | Wasm.LocalSet idx ->
         let local = ctx.Locals.[idx]
         let value, ctx1 = pop ctx
+        ctx.LocalSnapshots.Remove idx |> ignore
         let wrap body = HL.Seq(HL.Set(local, value), body)
         wrap, ctx1
 
@@ -514,6 +529,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let local = ctx.Locals.[idx]
         let value, ctx1 = pop ctx
         let captured = Ident.genStated (fresh ctx "tee") ValueKind.Int
+        ctx.LocalSnapshots.[idx] <- captured
         let wrap body = HL.Let([captured], value, HL.Seq(HL.Set(local, HL.Var captured), body))
         wrap, push ctx1 (HL.Var captured)
 
@@ -860,9 +876,9 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
 
     | Wasm.Block(bt, body) ->
         // Block creates a target for Break(0) - use HL.Block
-        let ctx1 = { ctx with Blocks = BlockBlock :: ctx.Blocks }
+        let ctx1 = { (resetLocalSnapshots ctx) with Blocks = BlockBlock :: ctx.Blocks }
         let bodyExpr = translateInstrsToExpr ctx1 body
-        let ctx2 = { ctx with Blocks = ctx.Blocks }  // Restore block stack
+        let ctx2 = resetLocalSnapshots ctx
 
         // Check if block has a result type
         match bt with
@@ -876,9 +892,9 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
 
     | Wasm.Loop(bt, body) ->
         // Loop creates a target for Continue(0) (restart) and Break(0) (exit)
-        let ctx1 = { ctx with Blocks = BlockLoop :: ctx.Blocks }
+        let ctx1 = { (resetLocalSnapshots ctx) with Blocks = BlockLoop :: ctx.Blocks }
         let bodyExpr = translateInstrsToExpr ctx1 body
-        let ctx2 = { ctx with Blocks = ctx.Blocks }
+        let ctx2 = resetLocalSnapshots ctx
 
         // WASM loop: body executed repeatedly via Continue, Break exits
         // Add implicit Continue at end so fall-through loops
@@ -894,10 +910,10 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     | Wasm.If(bt, thenBody, elseBody) ->
         let cond, ctx1 = pop ctx
 
-        let ctx2 = { ctx1 with Blocks = BlockIf :: ctx1.Blocks }
+        let ctx2 = { (resetLocalSnapshots ctx1) with Blocks = BlockIf :: ctx1.Blocks }
         let thenExpr = translateInstrsToExpr ctx2 thenBody
-        let elseExpr = translateInstrsToExpr ctx2 elseBody
-        let ctx3 = { ctx1 with Blocks = ctx.Blocks }
+        let elseExpr = translateInstrsToExpr (resetLocalSnapshots ctx2) elseBody
+        let ctx3 = resetLocalSnapshots ctx1
 
         match bt with
         | Wasm.BlockVal _ | Wasm.BlockTypeIdx _ ->
@@ -1369,7 +1385,7 @@ let private i32Condition value = HL.Op(ICmp(W32, Ne), [value; HL.Const 0L])
 /// it has no execution path and must not be translated as operand accesses.
 let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
     let wraps = ResizeArray<HL.Expr -> HL.Expr>()
-    let mutable operands = ctx
+    let mutable operands = resetLocalSnapshots ctx
     let mutable remaining = instrs
     let mutable scanning = true
     while scanning do
@@ -1533,6 +1549,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
     let ctx = {
         Stack = []
         Locals = allLocals
+        LocalSnapshots = System.Collections.Generic.Dictionary<int, Ident.Ident>()
         Globals = globals
         MemBase = memBase
         CheckedMemory = checkedMemory
@@ -1881,7 +1898,8 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
                         [ 0 .. List.sumBy (fun (l: Wasm.Locals) -> l.Count) func.Locals - 1 ]
                         |> List.map (fun i -> Ident.genStated (sprintf "local_%d" i) ValueKind.Int)
                     let baseCtx =
-                        { Stack = []; Locals = [| yield! paramLocals; yield! bodyLocals |]; Globals = []
+                        { Stack = []; Locals = [| yield! paramLocals; yield! bodyLocals |]
+                          LocalSnapshots = System.Collections.Generic.Dictionary<int, Ident.Ident>(); Globals = []
                           MemBase = instancePointer (HL.Var instance) InstanceLayout.MemoryOffset
                           CheckedMemory = Some memory; ColdExitDepth = 0
                           CanonicalTypes = types.Canonical; TableLength = types.TableLength

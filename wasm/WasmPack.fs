@@ -1,6 +1,6 @@
 /// Checked exported Wasm memory uses one 32-bit Smi slot per logical byte.
-/// Pack primops compute and guard one full-width logical address, then form
-/// the physical address and assemble tagged stores and loads without GC.
+/// Pack primops guard a full-width logical address and access the current
+/// backing from instance/effective operands without an intermediate pointer.
 module WasmEngine.WasmPack
 
 open Js.IR
@@ -167,29 +167,38 @@ let private encodeLoadTail widthBytes =
        yield X64.movRegReg Reg.RAX Reg.RDX |]
     |> Array.concat
 
+// Called only after the bounds guard. Reload the backing pointer from the
+// instance on each access so memory.grow and imported calls cannot stale it.
+let private emitTaggedAddress ctx instance effective displacement =
+    seqList [
+        loadAtomTo ctx instance Reg.RAX
+        loadAtomTo ctx effective Reg.RCX
+        Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 displacement))
+        Instr(leaRegSib Reg.RAX Reg.RAX Reg.RCX 4)
+    ]
+
 let private emitLoad (tail: byte[]) (args: InlineEmitArgs) =
     match args.Args with
-    | [address] ->
+    | [instance; effective; Lit displacement] when displacement >= -128L && displacement <= 127L ->
         Some (seqList [
-            loadAtomTo args.Ctx address Reg.RAX
+            emitTaggedAddress args.Ctx instance effective displacement
             Instr tail
         ])
-    | _ -> None
+    | _ -> invalidOp "Invalid tagged Wasm load operands"
 
 let private emitStore (tail: byte[]) writeResult (args: InlineEmitArgs) =
     match args.Args with
-    | [address; value] ->
+    | [instance; effective; Lit displacement; value] when displacement >= -128L && displacement <= 127L ->
         // RAX, RCX and RDX are scratch registers, not allocatable vreg homes.
-        // Load both inputs once: RAX holds the raw address, RDX the value;
-        // RCX is scratch for width 1, and xmm0/xmm1 for wider stores.
+        // Keep the value in RDX while instance and effective form the address.
         Some (seqList [
             yield loadAtomTo args.Ctx value Reg.RDX
-            yield loadAtomTo args.Ctx address Reg.RAX
+            yield emitTaggedAddress args.Ctx instance effective displacement
             yield Instr tail
             // Defined raw integer result if a caller retains it.
             if writeResult then yield Instr(X64.xorRegReg Reg.RAX Reg.RAX)
         ])
-    | _ -> None
+    | _ -> invalidOp "Invalid tagged Wasm store operands"
 
 let private store widthBytes : InlineBuiltin =
     let tail = encodeStoreTail widthBytes
@@ -198,7 +207,7 @@ let private store widthBytes : InlineBuiltin =
       Emit = emitStore tail true
       EmitEffectOnly = emitStore tail false
       EmitBranch = (fun _ _ -> None)
-      IsInlineOnly = (function [_; _] -> true | _ -> false)
+      IsInlineOnly = (function [_; _; Lit _; _] -> true | _ -> false)
       ReturnsScalarBool = false
       AsciiPredicate = None
       StringLitPredicate = None
@@ -213,7 +222,7 @@ let private load widthBytes : InlineBuiltin =
       Emit = emitLoad tail
       EmitEffectOnly = emitLoad tail
       EmitBranch = (fun _ _ -> None)
-      IsInlineOnly = (function [_] -> true | _ -> false)
+      IsInlineOnly = (function [_; _; Lit _] -> true | _ -> false)
       ReturnsScalarBool = false
       AsciiPredicate = None
       StringLitPredicate = None

@@ -2054,6 +2054,28 @@ let testTableDifferential () =
         run "cps" cpsModule
         run "baseline" baselineModule
 
+    let localSnapshots =
+        tableModule [ ([ I32 ], [ I32 ]) ]
+            [ (0, [], [ LocalGet 0; LocalGet 0; I32Const 9; LocalSet 0
+                        LocalGet 0; I32Add; I32Add ])
+              (0, [], [ LocalGet 0; I32Const 7; LocalTee 0
+                        LocalGet 0; I32Add; I32Add ])
+              (0, [], [ LocalGet 0; LocalGet 0
+                        If(BlockEmpty, [ I32Const 11; LocalSet 0 ], [ I32Const 13; LocalSet 0 ])
+                        LocalGet 0; I32Add ])
+              (0, [], [ Loop(BlockEmpty,
+                            [ LocalGet 0; I32Const 1; I32Sub; LocalTee 0; BrIf 0 ])
+                        LocalGet 0 ]) ]
+            [] 0 [] [ ("set", ExportFunc 0); ("tee", ExportFunc 1)
+                      ("if", ExportFunc 2); ("loop", ExportFunc 3) ]
+    bothTiers "local snapshots" localSnapshots (fun tier module' ->
+        use instance = module'.Instantiate()
+        assertEqual (tier + " snapshots survive set") 19L (instance.Invoke(0, [| 5L |]))
+        assertEqual (tier + " tee snapshot and old operand") 19L (instance.Invoke(1, [| 5L |]))
+        assertEqual (tier + " snapshots across taken branch") 16L (instance.Invoke(2, [| 5L |]))
+        assertEqual (tier + " snapshots across other branch") 13L (instance.Invoke(2, [| 0L |]))
+        assertEqual (tier + " loop re-reads local") 0L (instance.Invoke(3, [| 3L |])))
+
     let counter : Global = { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] }
     // Types: 0 (i32,i32)->i32, 1 (i32,i32)->void, 2 (i32)->i32,
     // 3 duplicate of 0, 4 (i32,i32,i32)->i32, 5 ()->i32, 6 (i32,i32,i32)->void.
