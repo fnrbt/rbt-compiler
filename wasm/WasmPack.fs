@@ -26,17 +26,43 @@ let loadBuiltinName widthBytes =
     | 8 -> "wasm_tagged_load_8"
     | _ -> invalidArg (nameof widthBytes) "Unsupported tagged Wasm load width"
 
+// SSE2 is always available on x64. The XMM registers are scratch, just like
+// RAX/RCX/RDX in the inline emitter; no live vreg resides in either XMM lane.
+let private packedReg opcode (dst: Xmm) (src: Xmm) =
+    [| 0x66uy; 0x0Fuy; opcode; modrm 0b11 (int dst) (int src) |]
+
+let private packedShift opcode (dst: Xmm) (bits: byte) =
+    [| 0x66uy; 0x0Fuy; 0x72uy; modrm 0b11 opcode (int dst); bits |]
+
 let private encodeStoreTail widthBytes =
-    [| for i = widthBytes - 1 downto 0 do
-           yield X64.movRegReg Reg.RCX Reg.RDX
-           if i <> 0 then yield X64.shrImm Reg.RCX (8 * i)
-           yield andImmBest Reg.RCX 255
-           yield X64.shlImm Reg.RCX 3
-           yield X64.orImmBest Reg.RCX 1
-           // Each word is a Smi even when the backing is a JS raw payload:
-           // no heap reference is stored, so no GC write barrier is required.
-           yield movMemDisp8Reg32 Reg.RAX (sbyte (4 * i)) Reg.RCX |]
-    |> Array.concat
+    if widthBytes = 1 then
+        [| X64.movzxRegByte Reg.RCX Reg.RDX // movzx rcx, dl
+           X64.shlImm Reg.RCX 3             // shl rcx, 3
+           X64.orImmBest Reg.RCX 1          // or rcx, 1 (Smi tag)
+           movMemDisp8Reg32 Reg.RAX 0y Reg.RCX |] // mov dword [rax], ecx
+        |> Array.concat
+    else
+        [| for chunk = 0 to (widthBytes + 3) / 4 - 1 do
+               // The low four bytes become four zero-extended dwords. For
+               // width 2, only the low two resulting dwords are written.
+               yield movdXmmReg32 Xmm.Xmm0 Reg.RDX        // movd xmm0, edx
+               yield packedReg 0xEFuy Xmm.Xmm1 Xmm.Xmm1 // pxor xmm1, xmm1
+               yield packedReg 0x60uy Xmm.Xmm0 Xmm.Xmm1 // punpcklbw xmm0, xmm1
+               yield packedReg 0x61uy Xmm.Xmm0 Xmm.Xmm1 // punpcklwd xmm0, xmm1
+               yield packedShift 6 Xmm.Xmm0 3uy         // pslld xmm0, 3
+               yield packedReg 0x76uy Xmm.Xmm1 Xmm.Xmm1 // pcmpeqd xmm1, xmm1
+               yield packedShift 2 Xmm.Xmm1 31uy        // psrld xmm1, 31: four 1s
+               yield packedReg 0xEBuy Xmm.Xmm0 Xmm.Xmm1 // por xmm0, xmm1: Smi tags
+               // All written words are Smis, so no GC write barrier is needed.
+               if widthBytes = 2 then
+                   yield [| 0x66uy; 0x0Fuy; 0xD6uy; modrm 0b01 0 (int Reg.RAX); 0uy |]
+                   // movq qword [rax], xmm0: exactly two logical bytes
+               else
+                   yield [| 0xF3uy; 0x0Fuy; 0x7Fuy; modrm 0b01 0 (int Reg.RAX); byte (16 * chunk) |]
+                   // movdqu [rax + 16*chunk], xmm0: exactly four logical bytes
+               if chunk = 0 && widthBytes = 8 then
+                   yield X64.shrImm Reg.RDX 32 // next four bytes, value no longer needed |]
+        |> Array.concat
 
 let private encodeLoadTail widthBytes =
     [| yield movReg32MemDisp8 Reg.RDX Reg.RAX 0y
@@ -62,8 +88,8 @@ let private emitStore (tail: byte[]) writeResult (args: InlineEmitArgs) =
     match args.Args with
     | [address; value] ->
         // RAX, RCX and RDX are scratch registers, not allocatable vreg homes.
-        // Load both inputs exactly once; RDX retains all 64 value bits while
-        // RAX holds the raw address and RCX is the per-byte scratch register.
+        // Load both inputs once: RAX holds the raw address, RDX the value;
+        // RCX is scratch for width 1, and xmm0/xmm1 for wider stores.
         Some (seqList [
             yield loadAtomTo args.Ctx value Reg.RDX
             yield loadAtomTo args.Ctx address Reg.RAX
