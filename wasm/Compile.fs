@@ -202,9 +202,20 @@ let private imageStamp =
         typeof<LowIR.VReg>.Module.ModuleVersionId.ToByteArray()
         typeof<X64Backend>.Module.ModuleVersionId.ToByteArray() ]
 
+let private tierName (tier: WasmEngine.Baseline.Tier voption) =
+    match tier with
+    | ValueSome WasmEngine.Baseline.Tier.Baseline -> "baseline"
+    | _ -> "cps"
+
 /// Host compiler job only. Write checked units as they are emitted, never
 /// allocating an executable region or retaining the preceding native body.
 let writeColdModule (source: byte[]) (output: Stream) =
+    match WasmEngine.Baseline.forcedTier () with
+    | ValueSome WasmEngine.Baseline.Tier.Baseline ->
+        // A prepared artifact is a CPS compilation product. Refuse to write one
+        // under the forced baseline tier rather than mislabeling its bytes.
+        invalidOp "Baseline Wasm tier does not support prepared cold artifacts"
+    | _ -> ()
     let validated = validateCold source |> Result.defaultWith invalidOp
     let ast = moduleAst validated
     let types = List.toArray ast.Types
@@ -343,7 +354,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            memoryCapacityBytes: int,
                            initialGlobals: int64[],
                            initialData: (uint64 * byte[])[],
-                           initialTable: int[] option) =
+                           initialTable: int[] option,
+                           tier: string) =
     let sync = obj()
     let mutable references = 1
     let mutable exposedSlots = Array.empty<int>
@@ -374,6 +386,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
         | _ -> Unchecked.defaultof<GCHandle>
 
     member _.Entry(index: int) = entries.[index]
+    member _.CompilationTier = tier
     member _.Descriptors = descriptors
     member _.Exports = exports
     member _.ImportCount = imports.Length
@@ -649,7 +662,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                     disposed <- true
                     if active = 0 then release ())
 
-let private createCompiledCode (validated: ValidatedModule) prepared =
+let private createCompiledCode (validated: ValidatedModule) (prepared: (struct (byte[] * int * int)[] * int) option) =
         if isNull (box validated) then nullArg (nameof validated)
         let module' = WasmEngine.Validation.moduleAst validated
         let types = List.toArray module'.Types
@@ -687,18 +700,29 @@ let private createCompiledCode (validated: ValidatedModule) prepared =
                 | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
             |> List.toArray
         let typeIds = unitTypeIds types module'
-        let builtins, linkAddr, importAddr =
-            if typeIds.Length = 0 then BuiltinRegistry.empty, 0L, 0L
-            else
-                let _, registry, link, bridge = checkedBuiltins.Value
-                registry, link, bridge
+        let tier = WasmEngine.Baseline.forcedTier ()
+        let tierLabel = tierName tier
+        if Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1" then
+            eprintfn "[wasm-tier] selected=%s functions=%d" tierLabel typeIds.Length
         let chunks, size =
-            match prepared with
-            | Some ((chunks: struct (byte[] * int * int)[]), size) when chunks.Length = typeIds.Length -> chunks, size
-            | Some _ -> invalidOp "Cold Wasm unit count does not match module"
-            | None ->
-                if profileCheckedCompilation then checkedUnits true None builtins linkAddr importAddr types typeIds validated
-                else checkedUnits false None builtins linkAddr importAddr types typeIds validated
+            match tier with
+            | ValueSome WasmEngine.Baseline.Tier.Baseline ->
+                // Prepared units are CPS products and are never consumed under
+                // a forced baseline compilation.
+                if prepared.IsSome then invalidOp "Baseline Wasm tier does not support prepared cold artifacts"
+                WasmEngine.Baseline.compileValidated validated MaxNativeFrameBytes MaxEmittedBytes
+            | _ ->
+                let builtins, linkAddr, importAddr =
+                    if typeIds.Length = 0 then BuiltinRegistry.empty, 0L, 0L
+                    else
+                        let _, registry, link, bridge = checkedBuiltins.Value
+                        registry, link, bridge
+                match prepared with
+                | Some ((chunks: struct (byte[] * int * int)[]), size) when chunks.Length = typeIds.Length -> chunks, size
+                | Some _ -> invalidOp "Cold Wasm unit count does not match module"
+                | None ->
+                    if profileCheckedCompilation then checkedUnits true None builtins linkAddr importAddr types typeIds validated
+                    else checkedUnits false None builtins linkAddr importAddr types typeIds validated
         let entries = Array.zeroCreate<CompiledFunc> typeIds.Length
         let region = if size = 0 then None else Some(new Js.Asm.Memory.DualMappedRegion(size))
         let mutable descriptors = 0n
@@ -715,7 +739,8 @@ let private createCompiledCode (validated: ValidatedModule) prepared =
                     if validated.CallableSignatures.[i].Arity >= 0 then
                         entries.[i] <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(baseAddr + nativeint main)
             CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, imports,
-                         initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData, WasmEngine.Validation.initialTable validated)
+                         initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData,
+                         WasmEngine.Validation.initialTable validated, tierLabel)
         with _ ->
             Marshal.FreeHGlobal descriptors
             match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ()
@@ -729,6 +754,7 @@ type CompiledModule internal (code: CompiledCode) =
     new(validated: ValidatedModule) = new CompiledModule(createCompiledCode validated None)
 
     member _.ExportCount = code.Exports.Length
+    member _.CompilationTier = code.CompilationTier
     member _.ExportAt(index: int) = code.Exports.[index]
     member _.ImportCount = code.ImportCount
     member _.ImportAt(index: int) = code.ImportAt(index)
@@ -793,7 +819,8 @@ let private readColdUnits (path: string) (expectedDigest: string) =
             next <- offset + 12
             let symbol = BitConverter.ToInt64(bytes, offset + 2)
             let target =
-                if symbol = linkSymbol then link elif symbol = importSymbol then bridge
+                if symbol = linkSymbol then link
+                elif symbol = importSymbol then bridge
                 else invalidOp "Unknown cold Wasm adapter"
             checkAdapterSlot bytes offset symbol
             Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(offset + 2, 8), target)
@@ -814,6 +841,10 @@ let mutable private coldModule : (byte[] * ColdUnits ref) option = None
 /// This is not an image loader for Wasm/JS: the path and digest are sent on the
 /// private supervisor pipe before page execution, not derived from page data.
 let installSupervisedColdModule path digest =
+    if WasmEngine.Baseline.forcedTier () = ValueSome WasmEngine.Baseline.Tier.Baseline then
+        // Prepared artifacts are CPS products; refuse them rather than letting
+        // a forced baseline process execute prepared CPS bytes.
+        invalidOp "Baseline Wasm tier does not support prepared cold artifacts"
     lock coldGate (fun () ->
         if coldModule.IsSome then invalidOp "A supervised cold module is already installed"
         let key, chunks, size = readColdUnits path digest
@@ -830,6 +861,9 @@ let installSupervisedColdModule path digest =
 
 let tryLoadSupervisedModule (source: byte[]) =
     if isNull DocumentBudget.Current then ValueNone
+    elif WasmEngine.Baseline.forcedTier () = ValueSome WasmEngine.Baseline.Tier.Baseline then
+        // Never let prepared CPS units satisfy a forced baseline compilation.
+        ValueNone
     else
         lock coldGate (fun () ->
             match coldModule with

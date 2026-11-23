@@ -875,6 +875,8 @@ let testExecution() =
     finally
         Marshal.FreeHGlobal context
         WasmCompile.freeRuntime runtime
+    // Last: it forces WASM_TIER per compilation and restores the environment.
+    testTierContract()
 
 [<EntryPoint>]
 let main args =
@@ -884,6 +886,13 @@ let main args =
         testFibonacciFunction()
         testMemoryOperations()
         0
+    | [| "--tier-test" |] ->
+        try
+            testTierContract()
+            0
+        with ex ->
+            eprintfn "FAIL %s" (ex.ToString())
+            1
     | [||] ->
         try
             testExecution()
@@ -892,5 +901,5 @@ let main args =
             eprintfn "FAIL %s" (ex.ToString())
             1
     | _ ->
-        eprintfn "Usage: Wasm [--encode]"
+        eprintfn "Usage: Wasm [--encode | --tier-test]"
         2
