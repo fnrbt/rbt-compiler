@@ -15,6 +15,7 @@ type X64Backend() =
         member _.EncodeCondTest cond =
             let bytes = ResizeArray<byte>()
             match cond with
+            | CFlagsBelowEqual -> ()
             | CZero r | CNotZero r ->
                 // test r, r
                 let rexByte = rex 1 (Reg.rexBit r) 0 (Reg.rexBit r)
@@ -46,6 +47,7 @@ type X64Backend() =
             bytes.Add(0x0Fuy)
             let condOpcode =
                 match cond with
+                | CFlagsBelowEqual -> 0x86uy // jbe, using the preceding CMP
                 | CZero _ -> 0x84uy      // jz
                 | CNotZero _ -> 0x85uy   // jnz
                 | CEqual _ -> 0x84uy     // je
@@ -76,6 +78,7 @@ type X64Backend() =
         member _.EncodeJccRel8 cond offset =
             let condOpcode =
                 match cond with
+                | CFlagsBelowEqual -> 0x76uy
                 | CZero _ -> 0x74uy
                 | CNotZero _ -> 0x75uy
                 | CEqual _ -> 0x74uy

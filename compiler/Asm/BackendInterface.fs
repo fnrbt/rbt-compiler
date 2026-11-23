@@ -5,6 +5,8 @@ open Js.Asm.Encoding
 
 /// Portable condition (shared between StructuredAsm and backends)
 type Cond =
+    /// Branch on flags already produced by an instruction in the same block.
+    | CFlagsBelowEqual
     | CZero of Reg          // reg == 0?
     | CNotZero of Reg       // reg != 0?
     | CEqual of Reg * Reg   // reg1 == reg2?

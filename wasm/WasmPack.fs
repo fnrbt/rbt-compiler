@@ -35,21 +35,32 @@ let private emitEffective (args: InlineEmitArgs) =
 
 // The length field is read for every access, not cached across memory.grow
 // or imported calls. CMP r64,[base+disp8] avoids a separate length register.
-let private emitInBounds (args: InlineEmitArgs) =
-    match args.Args with
+// Both the value and branch paths use this comparison exactly once.
+let private emitInBoundsCompare ctx = function
     | [instance; effective; Lit width; Lit displacement]
         when (width = 1L || width = 2L || width = 4L || width = 8L)
              && displacement >= -128L && displacement <= 127L ->
         Some (seqList [
-            loadAtomTo args.Ctx instance Reg.RDX
-            loadAtomTo args.Ctx effective Reg.RCX
+            loadAtomTo ctx instance Reg.RDX
+            loadAtomTo ctx effective Reg.RCX
             Instr(X64.addImmBest Reg.RCX (int32 width))
             Instr [| 0x48uy; 0x3Buy; modrm 0b01 (int Reg.RCX) (int Reg.RDX)
                      byte (int8 displacement) |] // cmp rcx,[rdx+disp8]
+        ])
+    | _ -> invalidOp "Invalid Wasm bounds-check operands"
+
+let private emitInBounds (args: InlineEmitArgs) =
+    emitInBoundsCompare args.Ctx args.Args
+    |> Option.map (fun compare ->
+        seqList [
+            compare
             Instr(setbe Reg.RAX)
             Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax,al
         ])
-    | _ -> invalidOp "Invalid Wasm bounds-check operands"
+
+let private emitInBoundsBranch ctx args =
+    emitInBoundsCompare ctx args
+    |> Option.map (fun compare -> compare, Js.Asm.BackendInterface.Cond.CFlagsBelowEqual)
 
 // Called only on the success arm. Reload the backing pointer after the guard;
 // LEA uses the fixed physical slot scale without shifts or another ADD.
@@ -70,6 +81,7 @@ let private checkedInline name emit scalarBool : InlineBuiltin =
       IsPrefix = false
       Emit = emit
       EmitEffectOnly = emit
+      EmitBranch = (fun _ _ -> None)
       IsInlineOnly = (fun _ -> true)
       ReturnsScalarBool = scalarBool
       AsciiPredicate = None
@@ -82,7 +94,8 @@ let private effective =
     checkedInline effectiveBuiltinName emitEffective false
 
 let private inBounds =
-    checkedInline inBoundsBuiltinName emitInBounds true
+    { checkedInline inBoundsBuiltinName emitInBounds true with
+        EmitBranch = emitInBoundsBranch }
 
 let private address =
     checkedInline addressBuiltinName emitAddress false
@@ -184,6 +197,7 @@ let private store widthBytes : InlineBuiltin =
       IsPrefix = false
       Emit = emitStore tail true
       EmitEffectOnly = emitStore tail false
+      EmitBranch = (fun _ _ -> None)
       IsInlineOnly = (function [_; _] -> true | _ -> false)
       ReturnsScalarBool = false
       AsciiPredicate = None
@@ -198,6 +212,7 @@ let private load widthBytes : InlineBuiltin =
       IsPrefix = false
       Emit = emitLoad tail
       EmitEffectOnly = emitLoad tail
+      EmitBranch = (fun _ _ -> None)
       IsInlineOnly = (function [_] -> true | _ -> false)
       ReturnsScalarBool = false
       AsciiPredicate = None

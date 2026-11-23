@@ -2512,6 +2512,7 @@ let private inlineBuiltin name : InlineBuiltin =
       IsPrefix = false
       Emit = (fun _ -> None)
       EmitEffectOnly = (fun _ -> None)
+      EmitBranch = (fun _ _ -> None)
       IsInlineOnly = (fun _ -> false)
       ReturnsScalarBool = false
       AsciiPredicate = None

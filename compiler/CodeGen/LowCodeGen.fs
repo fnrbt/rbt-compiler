@@ -2771,6 +2771,7 @@ type private BranchTest =
     | BranchRaxTaggedBool
     | BranchRaxScalarBool
     | BranchIntCmp of width: Width * unsignedCmp: bool * cmpOp: CmpOp * left: Atom * right: Atom
+    | BranchPackPredicate of compare: S * condition: Cond
     | BranchAsciiPredicate of name: string * value: Atom
     | BranchFSharpStringLitPredicate of name: string * value: Atom * length: int64 * chars: int list
 
@@ -2817,6 +2818,9 @@ type InlineBuiltin = {
     Emit: InlineEmitArgs -> S option
     /// Inline code for when the result is unused. None: use Emit.
     EmitEffectOnly: InlineEmitArgs -> S option
+    /// Emit a dead-result raw predicate as a comparison and branch on its
+    /// flags, without materializing a scalar bool. None: use the value path.
+    EmitBranch: AllocCtx -> Atom list -> (S * Cond) option
     /// Argument shapes Emit handles without any call (so no call safepoint).
     IsInlineOnly: Atom list -> bool
     /// The result is a raw 0/1 machine value (may feed a raw-bool branch).
@@ -2917,6 +2921,10 @@ let private tryDirectBranchTest (ctx: AllocCtx) primop args =
     | LowOp(ICmpU(W32, cmpOp)), [left; right]
         when ctx.DirectCompareBranchEnabled && ctx.DirectCompareBranchW32Enabled ->
         Some(BranchIntCmp(W32, true, cmpOp, left, right))
+    | LowBuiltin name, _ when directPrimBranchEnabled() ->
+        tryPackInlineBuiltin name
+        |> Option.bind (fun entry -> entry.EmitBranch ctx args)
+        |> Option.map BranchPackPredicate
     | _ ->
         None
 
@@ -3106,6 +3114,8 @@ let private genBranchTest ctx test thenLabel elseLabel =
                 loadAtomTo ctx right Reg.RCX
                 Br(cond, trueLabel, falseLabel)
             ]
+    | BranchPackPredicate(compare, condition) ->
+        seqList [compare; Br(condition, thenLabel, elseLabel)]
     | BranchAsciiPredicate(name, value) ->
         genAsciiPredicateBranch ctx name value thenLabel elseLabel
     | BranchFSharpStringLitPredicate(name, value, length, chars) ->
@@ -9624,6 +9634,9 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
             cur <- jitFlattenS cfg cur (loadAtomTo ctx right Reg.RCX)
             let cond, trueBlock, falseBlock = cmpBranchCondition width unsignedCmp cmpOp thenBlock elseBlock
             jitTerm cfg cur (CJcc(cond, trueBlock, falseBlock))
+    | BranchPackPredicate(compare, condition) ->
+        let cur = jitFlattenS cfg block compare
+        jitTerm cfg cur (CJcc(condition, thenBlock, elseBlock))
     | BranchAsciiPredicate(name, value) ->
         let mutable cur = block
         match tryAsciiPredicateSpec name with
