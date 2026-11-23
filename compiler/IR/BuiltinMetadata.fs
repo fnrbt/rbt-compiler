@@ -12,6 +12,7 @@ type BuiltinResultRootKind =
     | ResultIsRoot
     | ResultIsNonRoot
     | ResultRootUnknown
+    | ResultIsRawAddress
 
 type BuiltinIntegerResultRange =
     | UnsignedIntegerResult of bitWidth: int
@@ -856,6 +857,7 @@ let resultValueKind (name: string) : ValueKind option =
         match resultRootKind name with
         | ResultIsRoot -> Some ValueKind.Value
         | ResultIsNonRoot -> Some ValueKind.Int
+        | ResultIsRawAddress -> Some ValueKind.RawAddr
         | ResultRootUnknown -> None
 
 /// The builtin a compiled function implements: its name without a "$<n>" suffix.

@@ -384,26 +384,27 @@ let private memoryLength memory =
 
 let private memoryPages memory = HL.Op(IShrU W64, [memoryLength memory; HL.Const 16L])
 
-/// Mask the dynamic address before adding the full unsigned u32 offset. The
-/// resulting u64 is compared before pointer arithmetic (including on a fault).
+/// The pack keeps the full unsigned u32 offset in a u64 effective address.
+/// Only the successful branch reads the current backing pointer; growth or an
+/// import can change both the length and the base between checked accesses.
 let private checkedAddress (ctx: Context) (memory: CheckedMemory)
                            (memArg: Wasm.MemArg) widthBytes addr success =
     memory.HasBoundsGuard <- true
     let effective = Ident.genStated (fresh ctx "effective") ValueKind.Int
-    let dynamicBits = unsignedI32 addr
+    let builtin name args =
+        HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics name args
     let offset = HL.Const (int64 (uint32 memArg.Offset))
-    let sum = HL.Op(IAdd W64, [dynamicBits; offset])
-    let lastByteExclusive =
-        HL.Op(IAdd W64, [HL.Var effective; HL.Const (int64 widthBytes)])
+    let instance = memory.Instance
     let inBounds =
-        HL.Op(ICmpU(W64, Le), [lastByteExclusive; memoryLength memory])
-    let displacement =
-        if memory.TaggedBytes then HL.Op(IShl W64, [HL.Var effective; HL.Const 2L])
-        else HL.Var effective
-    HL.Let([effective], sum,
-           HL.IfRawBool(inBounds,
-                        success (HL.PtrAdd(ctx.MemBase, displacement)),
-                        HL.Break(ctx.ColdExitDepth, [])))
+        builtin WasmEngine.WasmPack.inBoundsBuiltinName
+            [instance; HL.Var effective; HL.Const (int64 widthBytes);
+             HL.Const (int64 InstanceLayout.MemoryLengthOffset)]
+    let ptr =
+        builtin WasmEngine.WasmPack.addressBuiltinName
+            [instance; HL.Var effective; HL.Const (int64 InstanceLayout.MemoryOffset);
+             HL.Const (if memory.TaggedBytes then 4L else 1L)]
+    HL.Let([effective], builtin WasmEngine.WasmPack.effectiveBuiltinName [addr; offset],
+           HL.IfRawBool(inBounds, success ptr, HL.Break(ctx.ColdExitDepth, [])))
 
 // A checked exported backing holds each logical byte in a 32-bit Smi slot.
 // Bounds and 4x scaling are established by checkedAddress before either

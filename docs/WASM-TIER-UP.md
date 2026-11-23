@@ -140,7 +140,15 @@ operation allocates or calls out while holding the backing address.
 
 These primitives use the same additive pack interface as JS and F#. Neither
 the generic optimizer nor the other frontends need to know the slot layout.
-Private raw memory and the Wasm baseline compiler do not use these primitives.
+Private memory uses ordinary loads and stores rather than tagged slots. Both
+checked CPS representations use the Wasm pack for address calculation;
+the baseline compiler uses neither set of primitives.
+
+The logical address is `u64(u32(address)) + u64(u32(staticOffset))`, not a
+wrapping i32 add. Each guard compares `logicalAddress + width` to the current
+length in the instance. Only its success arm reads the current backing pointer
+and forms a raw address with scale 1 (private) or 4 (tagged). Length and base
+reads are not reusable across growth or host calls.
 
 Checked loads and stores keep their individual bounds checks in execution
 order. Failure branches to one out-of-bounds exit in the current function

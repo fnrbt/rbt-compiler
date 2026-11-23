@@ -1,14 +1,91 @@
 /// Checked exported Wasm memory uses one 32-bit Smi slot per logical byte.
-/// The no-GC pack primops assemble stores and loads after WasmToIR emits the
-/// checked-address guard and byte-address scaling.
+/// Pack primops compute and guard one full-width logical address, then form
+/// the physical address and assemble tagged stores and loads without GC.
 module WasmEngine.WasmPack
 
 open Js.IR
+open Js.IR.LowIR
 open Js.IR.BuiltinMetadata
 open Js.IR.LowCodeGen
 open Js.Asm.Encoding
 open Js.Asm.StructuredAsm
 open Js.Asm.X64Codec
+
+let effectiveBuiltinName = "wasm_checked_effective"
+let inBoundsBuiltinName = "wasm_checked_in_bounds"
+let addressBuiltinName = "wasm_checked_address"
+
+// MOV eax,eax discards the upper half of an i32 operand before the 64-bit
+// static offset is added. ADD r64,imm32 sign-extends, so large u32 offsets
+// instead need MOV r32,imm32 (zero-extended) and a register ADD.
+let private emitEffective (args: InlineEmitArgs) =
+    match args.Args with
+    | [dynamic; Lit offset] when offset >= 0L && offset <= int64 System.UInt32.MaxValue ->
+        Some (seqList [
+            yield loadAtomTo args.Ctx dynamic Reg.RAX
+            yield Instr [| 0x89uy; 0xC0uy |] // mov eax,eax
+            if offset <> 0L then
+                if offset <= int64 System.Int32.MaxValue then
+                    yield Instr(X64.addImmBest Reg.RAX (int32 offset))
+                else
+                    yield Instr(X64.movImm32 Reg.RDX (uint32 offset))
+                    yield Instr(X64.addRegReg Reg.RAX Reg.RDX)
+        ])
+    | _ -> invalidOp "Invalid Wasm effective-address operands"
+
+// The length field is read for every access, not cached across memory.grow
+// or imported calls. CMP r64,[base+disp8] avoids a separate length register.
+let private emitInBounds (args: InlineEmitArgs) =
+    match args.Args with
+    | [instance; effective; Lit width; Lit displacement]
+        when (width = 1L || width = 2L || width = 4L || width = 8L)
+             && displacement >= -128L && displacement <= 127L ->
+        Some (seqList [
+            loadAtomTo args.Ctx instance Reg.RDX
+            loadAtomTo args.Ctx effective Reg.RCX
+            Instr(X64.addImmBest Reg.RCX (int32 width))
+            Instr [| 0x48uy; 0x3Buy; modrm 0b01 (int Reg.RCX) (int Reg.RDX)
+                     byte (int8 displacement) |] // cmp rcx,[rdx+disp8]
+            Instr(setbe Reg.RAX)
+            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax,al
+        ])
+    | _ -> invalidOp "Invalid Wasm bounds-check operands"
+
+// Called only on the success arm. Reload the backing pointer after the guard;
+// LEA uses the fixed physical slot scale without shifts or another ADD.
+let private emitAddress (args: InlineEmitArgs) =
+    match args.Args with
+    | [instance; effective; Lit displacement; Lit scale]
+        when displacement >= -128L && displacement <= 127L && (scale = 1L || scale = 4L) ->
+        Some (seqList [
+            loadAtomTo args.Ctx instance Reg.RDX
+            loadAtomTo args.Ctx effective Reg.RAX
+            Instr(movRegMemDisp8 Reg.RDX Reg.RDX (int8 displacement))
+            Instr(leaRegSib Reg.RAX Reg.RDX Reg.RAX (int scale))
+        ])
+    | _ -> invalidOp "Invalid Wasm backing-address operands"
+
+let private checkedInline name emit scalarBool : InlineBuiltin =
+    { Name = name
+      IsPrefix = false
+      Emit = emit
+      EmitEffectOnly = emit
+      IsInlineOnly = (fun _ -> true)
+      ReturnsScalarBool = scalarBool
+      AsciiPredicate = None
+      StringLitPredicate = None
+      NeverSafepoints = true
+      Allocates = false
+      CallSafepoint = (fun _ _ -> Some false) }
+
+let private effective =
+    checkedInline effectiveBuiltinName emitEffective false
+
+let private inBounds =
+    checkedInline inBoundsBuiltinName emitInBounds true
+
+let private address =
+    checkedInline addressBuiltinName emitAddress false
 
 let storeBuiltinName widthBytes =
     match widthBytes with
@@ -134,7 +211,19 @@ let pack : Backend.LanguagePack =
         Name = "wasm"
         SourceInputs = [ "wasm/WasmPack.fs"; "wasm/WasmToIR.fs" ]
         BuiltinFacts =
-            [ for widthBytes in [ 1; 2; 4; 8 ] do
+            [ yield effectiveBuiltinName,
+                    { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                        Result = ResultIsNonRoot
+                        LinearCse = true }
+              // Both instance fields are mutable. Never CSE or hoist these
+              // reads across calls or growth, even with identical operands.
+              yield inBoundsBuiltinName,
+                    { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                        Result = ResultIsNonRoot }
+              yield addressBuiltinName,
+                    { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                        Result = ResultIsRawAddress }
+              for widthBytes in [ 1; 2; 4; 8 ] do
                 yield storeBuiltinName widthBytes,
                       { packBuiltinFactsOf SemanticDomains.WasmSemantics with
                           Result = ResultIsNonRoot
@@ -146,7 +235,10 @@ let pack : Backend.LanguagePack =
                       { packBuiltinFactsOf SemanticDomains.WasmSemantics with
                           Result = ResultIsNonRoot } ]
         InlineBuiltins =
-            [ for widthBytes in [ 1; 2; 4; 8 ] do
+            [ yield effective
+              yield inBounds
+              yield address
+              for widthBytes in [ 1; 2; 4; 8 ] do
                 yield store widthBytes
                 yield load widthBytes ] }
 

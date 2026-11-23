@@ -1619,6 +1619,43 @@ let testStateDifferential () =
             Marshal.FreeHGlobal words
             Marshal.FreeHGlobal grown)
 
+    // An import can move the exported backing while this activation is
+    // suspended. The second checked access must use the refreshed base.
+    let importRefreshMemory =
+        { emptyModule with
+            Types = [ { Params = []; Results = [] }; { Params = []; Results = [ I32 ] } ]
+            Imports = [ { Module = "e"; Name = "move"; Desc = ImportFunc 0 } ]
+            Functions = [ 1 ]
+            Memories = [ { Min = 1; Max = Some 1 } ]
+            Code = [ { TypeIdx = 1; Locals = []
+                       Body = [ I32Const 23; I32Load8U ma; Call 0
+                                I32Const 23; I32Load8U ma; I32Sub ] } ]
+            Exports = [ { Name = "m"; Desc = ExportMem 0 }
+                        { Name = "readAroundImport"; Desc = ExportFunc 1 } ] }
+        |> generate
+    bothTiers "import backing refresh" importRefreshMemory (fun tier module' ->
+        let len = 65536
+        let before = Marshal.AllocHGlobal(len * sizeof<int>)
+        let after = Marshal.AllocHGlobal(len * sizeof<int>)
+        try
+            NativeMemory.Clear(before.ToPointer(), unativeint (len * sizeof<int>))
+            NativeMemory.Clear(after.ToPointer(), unativeint (len * sizeof<int>))
+            let mutable current = before
+            let mutable calls = 0
+            use instance = module'.Instantiate(before, len, fun _ _ ->
+                calls <- calls + 1
+                current <- after
+                0L)
+            Marshal.WriteInt32(before, 23 * sizeof<int>, (91 <<< 3) ||| 1)
+            Marshal.WriteInt32(after, 23 * sizeof<int>, (17 <<< 3) ||| 1)
+            let refresh () = ValueSome(struct (current, len))
+            assertEqual (tier + " checked load refreshes backing after import") 74L
+                (instance.Invoke(1, [||], refresh))
+            assertEqual (tier + " backing refresh import runs once") 1 calls
+        finally
+            Marshal.FreeHGlobal before
+            Marshal.FreeHGlobal after)
+
     // Exercise wide tagged-byte accesses and intervening overlapping stores
     // within a single CPS invocation, alongside the shared narrow tier cases.
     let wideStoreMemory =
@@ -1723,10 +1760,14 @@ let testStateDifferential () =
     // Address of the last 4 bytes of the current, already-grown memory. The
     // private policy cap is 4 pages, so this i32 arithmetic cannot overflow.
     let newPageTail = [ MemorySize; I32Const 65536; I32Mul; I32Const 4; I32Sub ]
+    // A checked load before growth forces a length read in the same activation;
+    // the later new-page access must not reuse that pre-growth length.
     let growthBodies =
         [ (1, [ LocalGet 0; MemoryGrow ])                                  // grow
-          (1, [ LocalGet 0; MemoryGrow; Drop ] @ newPageTail @ [ I32Load ma ]) // growPeek
-          (3, [ LocalGet 0; MemoryGrow; Drop ] @ newPageTail
+          (1, [ I32Const 0; I32Load ma; Drop
+                LocalGet 0; MemoryGrow; Drop ] @ newPageTail @ [ I32Load ma ]) // growPeek
+          (3, [ I32Const 0; I32Load ma; Drop
+                LocalGet 0; MemoryGrow; Drop ] @ newPageTail
               @ [ LocalGet 1; I32Store ma ] @ newPageTail @ [ I32Load ma ]) // growStore
           (1, [ LocalGet 0; MemoryGrow; Drop; MemorySize; I32Const 65536; I32Mul
                 I32Load ma ]) ]                                             // growThenOob
