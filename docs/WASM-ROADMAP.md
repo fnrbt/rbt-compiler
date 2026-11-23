@@ -59,6 +59,8 @@ The loader is part of the contract: `decode.js:init(module)` accepts a precompil
 
 ## Compiler throughput on x64
 
+The [CFG/SSA scaling audit](CFG-SSA-AUDIT.md) separates graph construction, phi placement and CPS readoff. It includes reproducible growing CFGs and a remaining quadratic case with linear output.
+
 Measured against `0308628a3a`, same Debug configuration, original decoder and admission limits. The cold writer validates and serializes all 929 units; timings exclude .NET process startup, linking, instantiation and decoding.
 
 | Pinned AVIF decoder | Before | After | Measurement |
