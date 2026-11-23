@@ -31,37 +31,39 @@ let loadBuiltinName widthBytes =
 let private packedReg opcode (dst: Xmm) (src: Xmm) =
     [| 0x66uy; 0x0Fuy; opcode; modrm 0b11 (int dst) (int src) |]
 
-let private packedShift opcode (dst: Xmm) (bits: byte) =
-    [| 0x66uy; 0x0Fuy; 0x72uy; modrm 0b11 opcode (int dst); bits |]
+let private shiftWordsLeft (dst: Xmm) (bits: byte) =
+    [| 0x66uy; 0x0Fuy; 0x71uy; modrm 0b11 6 (int dst); bits |]
 
 let private encodeStoreTail widthBytes =
     if widthBytes = 1 then
-        [| X64.movzxRegByte Reg.RCX Reg.RDX // movzx rcx, dl
+        [| [| 0x0Fuy; 0xB6uy; 0xCAuy |]    // movzx ecx, dl
            X64.shlImm Reg.RCX 3             // shl rcx, 3
            X64.orImmBest Reg.RCX 1          // or rcx, 1 (Smi tag)
            movMemDisp8Reg32 Reg.RAX 0y Reg.RCX |] // mov dword [rax], ecx
         |> Array.concat
     else
-        [| for chunk = 0 to (widthBytes + 3) / 4 - 1 do
-               // The low four bytes become four zero-extended dwords. For
-               // width 2, only the low two resulting dwords are written.
-               yield movdXmmReg32 Xmm.Xmm0 Reg.RDX        // movd xmm0, edx
-               yield packedReg 0xEFuy Xmm.Xmm1 Xmm.Xmm1 // pxor xmm1, xmm1
-               yield packedReg 0x60uy Xmm.Xmm0 Xmm.Xmm1 // punpcklbw xmm0, xmm1
-               yield packedReg 0x61uy Xmm.Xmm0 Xmm.Xmm1 // punpcklwd xmm0, xmm1
-               yield packedShift 6 Xmm.Xmm0 3uy         // pslld xmm0, 3
-               yield packedReg 0x76uy Xmm.Xmm1 Xmm.Xmm1 // pcmpeqd xmm1, xmm1
-               yield packedShift 2 Xmm.Xmm1 31uy        // psrld xmm1, 31: four 1s
-               yield packedReg 0xEBuy Xmm.Xmm0 Xmm.Xmm1 // por xmm0, xmm1: Smi tags
-               // All written words are Smis, so no GC write barrier is needed.
-               if widthBytes = 2 then
-                   yield [| 0x66uy; 0x0Fuy; 0xD6uy; modrm 0b01 0 (int Reg.RAX); 0uy |]
-                   // movq qword [rax], xmm0: exactly two logical bytes
-               else
-                   yield [| 0xF3uy; 0x0Fuy; 0x7Fuy; modrm 0b01 0 (int Reg.RAX); byte (16 * chunk) |]
-                   // movdqu [rax + 16*chunk], xmm0: exactly four logical bytes
-               if chunk = 0 && widthBytes = 8 then
-                   yield X64.shrImm Reg.RDX 32 // next four bytes, value no longer needed |]
+        // Form up to eight tagged words together, then widen them to slots.
+        // (255 << 3) + 1 fits in 16 bits. No constant pool or optional ISA.
+        [| yield movqXmmReg Xmm.Xmm0 Reg.RDX
+           yield packedReg 0xEFuy Xmm.Xmm1 Xmm.Xmm1 // pxor: zero
+           yield packedReg 0x60uy Xmm.Xmm0 Xmm.Xmm1 // punpcklbw: u8 -> u16
+           yield shiftWordsLeft Xmm.Xmm0 3uy
+           yield packedReg 0x75uy Xmm.Xmm1 Xmm.Xmm1 // pcmpeqw: all -1
+           yield packedReg 0xF9uy Xmm.Xmm0 Xmm.Xmm1 // psubw: add one to each lane
+           if widthBytes = 8 then
+               // Use xmm1 for the upper lanes without destroying xmm0.
+               // Each dword is [source word : ffff]; discard its low half.
+               yield packedReg 0x69uy Xmm.Xmm1 Xmm.Xmm0 // punpckhwd
+               yield [| 0x66uy; 0x0Fuy; 0x72uy; 0xD1uy; 16uy |] // psrld xmm1,16
+               yield [| 0xF3uy; 0x0Fuy; 0x7Fuy; 0x48uy; 16uy |] // movdqu [rax+16],xmm1
+           yield packedReg 0xEFuy Xmm.Xmm1 Xmm.Xmm1 // zero for u16 -> u32
+           yield packedReg 0x61uy Xmm.Xmm0 Xmm.Xmm1 // punpcklwd
+           // All slots contain Smis. Unaligned stores must cover exactly
+           // the checked range: no GC barrier, no padding written.
+           if widthBytes = 2 then
+               yield [| 0x66uy; 0x0Fuy; 0xD6uy; 0x00uy |] // movq [rax], xmm0
+           else
+               yield [| 0xF3uy; 0x0Fuy; 0x7Fuy; 0x00uy |] |] // movdqu [rax], xmm0
         |> Array.concat
 
 let private encodeLoadTail widthBytes =

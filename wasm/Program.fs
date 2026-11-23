@@ -1623,7 +1623,8 @@ let testStateDifferential () =
     // within a single CPS invocation, alongside the shared narrow tier cases.
     let wideStoreMemory =
         stateModule
-            [ ([ I32; I64 ], []); ([], [ I32 ]); ([ I32 ], [ I64 ]); ([], [ I64 ]) ]
+            [ ([ I32; I64 ], []); ([], [ I32 ]); ([ I32 ], [ I64 ]); ([], [ I64 ])
+              ([ I32; I32 ], []) ]
             [ (0, [ LocalGet 0; LocalGet 1; I64Store ma ])
               (1, [ I32Const 32; I32Const 0x11223344; I32Store ma
                     I32Const 33; I32Const 0xAA; I32Store8 ma
@@ -1632,10 +1633,11 @@ let testStateDifferential () =
               (2, [ LocalGet 0; I64Load ma ])
               (3, [ I32Const 19; I64Load ma
                     I32Const 20; I32Const 0x10; I32Store8 ma
-                    I32Const 19; I64Load ma; I64Xor ]) ]
+                    I32Const 19; I64Load ma; I64Xor ])
+              (4, [ LocalGet 0; LocalGet 1; I32Store ma ]) ]
             [] [ { Min = 1; Max = Some 1 } ]
             [ ("m", ExportMem 0); ("wide", ExportFunc 0); ("ordered", ExportFunc 1)
-              ("load", ExportFunc 2); ("loadAfterStore", ExportFunc 3) ]
+              ("load", ExportFunc 2); ("loadAfterStore", ExportFunc 3); ("store32", ExportFunc 4) ]
     use wideModule = compileTier "cps" "exported wide stores" wideStoreMemory
     assertEqual "exported wide stores cps tier" "cps" wideModule.CompilationTier
     let wideLen = 65536
@@ -1646,6 +1648,37 @@ let testStateDifferential () =
         let call index args = instance.Invoke(index, args, wideWords, wideLen)
         let slot address = Marshal.ReadInt32(wideWords, address * sizeof<int>)
         let tagged byte = (byte <<< 3) ||| 1
+        // Exercise every packed lane with byte boundaries, including exact-end
+        // and unaligned addresses; inspect physical words and both canaries.
+        let checkStore index address value bytes =
+            let before = address - 1
+            let after = address + List.length bytes
+            Marshal.WriteInt32(wideWords, before * sizeof<int>, tagged 0x5A)
+            Marshal.WriteInt32(wideWords, after * sizeof<int>, tagged 0xA5)
+            call index [| int64 address; value |] |> ignore
+            assertEqual (sprintf "cps store%d at %d leading canary" (List.length bytes) address)
+                (tagged 0x5A) (slot before)
+            for lane, byte in List.indexed bytes do
+                assertEqual (sprintf "cps store%d at %d tagged lane %d" (List.length bytes) address lane)
+                    (tagged byte) (slot (address + lane))
+            assertEqual (sprintf "cps store%d at %d trailing canary" (List.length bytes) address)
+                (tagged 0xA5) (slot after)
+        let bytes32 = [ 0x00; 0x7F; 0x80; 0xFF ]
+        let bytes64 = [ 0x00; 0x7F; 0x80; 0xFF; 0xFF; 0x80; 0x7F; 0x00 ]
+        for address in [ 41; wideLen - 4 ] do
+            checkStore 4 address (int64 (i32u 0xFF807F00u)) bytes32
+        for address in [ 49; wideLen - 8 ] do
+            checkStore 0 address 0x007F80FFFF807F00L bytes64
+        // A crossing write must not touch either logical memory or the
+        // allocated words beyond its end, including vector-width lanes.
+        for index, width in [ (4, 4); (0, 8) ] do
+            for lane in 0 .. width + 1 do
+                Marshal.WriteInt32(wideWords, (wideLen - width + lane) * sizeof<int>, tagged (0x90 + lane))
+            assertTrap (sprintf "cps crossing-end store%d traps" width) WasmCompile.Trap.OutOfBounds
+                (fun () -> call index [| int64 (wideLen - width + 1); -1L |] |> ignore)
+            for lane in 0 .. width + 1 do
+                assertEqual (sprintf "cps crossing-end store%d preserves word %d" width lane)
+                    (tagged (0x90 + lane)) (slot (wideLen - width + lane))
         call 0 [| 3L; -81985529216486896L |] |> ignore
         for index, byte in [ 0x10; 0x32; 0x54; 0x76; 0x98; 0xBA; 0xDC; 0xFE ] |> List.indexed do
             assertEqual (sprintf "cps unaligned i64 store tagged byte %d" index)
