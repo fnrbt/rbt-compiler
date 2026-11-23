@@ -185,6 +185,74 @@ Success: `PASS wasm tier page tier|imports <managed|typed-vm> default|baseline|c
 
 The import page is independent of the near-quota control page and runs in the same three forced modes. Its module starts with two imports, so every defined function index is shifted; a reachable loop after the imports checks loop-site and charge metadata against that shift. Direct, table-indirect and exported-import calls use non-commutative argument pairs (`h(19,7)=183`, `h(7,19)=51` before the caller suffix) and both i32 and void results. A JS callback reenters the same and a sibling instance, grows the exported memory while the outer call is live, and the outer native load reads the marker written on the new page. One thrown object must arrive at the page with its identity, with the caller's global store skipped until the next successful call. Shared depth, work and fuel are witnessed by nesting through the callback: a recursion at the inherited 32-frame limit traps, and after a sibling drain a cheap `spin(1000)` or `tree(8)` that passes as a fresh root must trap before the next root call recovers. Non-callable, missing and Wasm-signature-mismatched imports remain `LinkError` in both tiers.
 
+### Promotion witnesses (milestones 4 and 5)
+
+Call promotion and live-loop transfer are opt-in on the baseline tier only.
+`WASM_HOT_CALL=<n>` and `WASM_HOT_BACKEDGE=<n>` are read per compilation; unset,
+empty or `0` is off, and either flag with an effective tier other than
+`baseline` is a configuration error, never a silent fallback. With only
+`WASM_HOT_CALL=<n>` the first `n` calls of a defined function run on the
+baseline body and call `n+1` executes the published CPS body. With only
+`WASM_HOT_BACKEDGE=<n>` the `n`-th taken backedge to a loop label transfers the
+running frame; the target iteration's normal loop charge is consumed before the
+transfer and the transfer adds no fuel and no call depth. `WASM_TIER_TRACE=1`
+distinguishes publication from execution:
+
+```
+[wasm-tier] promote call FuncId=<module function index>
+[wasm-tier] promote backedge FuncId=<n> site=<validation SiteId>
+[wasm-tier] enter call FuncId=<n>
+[wasm-tier] enter backedge FuncId=<n> site=<SiteId>
+```
+
+`promote` is publication; `enter` is the first actual optimized execution and
+is the witness the gates require. `CompiledModule` also exposes
+`TierUpMode`, `TierPublicationCount`, `TierCallEntryCount` /
+`TierBackedgeEntryCount`, and `TierCallPublished` / `TierBackedgePublished` /
+`TierCallAttempted` / `TierBackedgeAttempted` per function or backedge ordinal,
+so the standalone tests assert optimized entry through native counters rather
+than stderr. A fresh compiled module with `WASM_TIER=baseline` and exactly one
+hot flag is the promotion fixture; prepared/cold artifacts and forced-baseline
+runs with no flag stay pure baseline. The AVIF proof below does not exercise promotion.
+
+Standalone (both milestones, `--tier-test` and the default suite):
+
+```sh
+tools/heavy.sh -t 180 -m 3 dotnet run --project wasm/Wasm.fsproj -- --tier-test
+```
+
+Success includes `PASS hot-call promotion (export|direct|indirect|wrapper|siblings|decline|config)`,
+`PASS live-loop transfer (single call|typed state|no replay|fuel boundary|recovery)`
+and `PASS published-loop fuel exhaustion (no target entry before transfer)`. The last case exhausts fuel immediately before an already-published transfer and verifies that the optimized-entry counter does not move.
+The hot-call fixture drives the exported body, an internal defined direct call,
+and `call_indirect`, keeps an export wrapper across publication, shares code
+between two instances, declines an imported re-export, and rejects the flag on
+a non-baseline tier. The backedge fixture calls the function exactly once with
+an import before the loop, an i64 above JS integer precision, a signed-zero
+f64, a nested branch, a continue edge and a loop-side store, compares every
+observable byte and the final global to the pure-baseline run, and checks that
+fuel exhaustion traps identically with the transfer on the first edge and with
+no transfer at all (so the transfer adds no fuel and never replays).
+
+Browser (managed and typed-VM installers; adds the promotion matrix to the
+existing tier/import matrix):
+
+```sh
+tools/heavy.sh -t 600 -m 6 node tools/wasm-tier-page-gate.mjs app/bin/Debug/net10.0/App.dll
+```
+
+Success adds `PASS wasm tier page promote <managed|typed-vm> promote-off|promote-call`
+and `PASS wasm tier page osr <managed|typed-vm> osr-off|osr-backedge` and still
+requires `PASS wasm tier page gate`. `tests/compat/test_wasm_promote.html` calls a
+driver that reaches the hot body through a defined direct call, keeps the
+exported JS wrapper across publication, reenters JS through an import and back
+into the same instance, and checks arity/state on the retained wrapper.
+`tests/compat/test_wasm_osr.html` calls the exported function once and compares
+the final memory words (i64, signed zero, f64 accumulator) and entry/import
+counts with an independent JS reference. The off run must report the same
+digest and may emit no `promote`/`enter` line; the on run must emit a matching
+`enter` line, so publication without execution fails.
+
 ### Baseline-only AVIF proof
 
 The durable gate is the same loopback page as the CPS proof, with both compiler roles forced to baseline and independent witnesses that no CPS code was emitted. Pinned inputs, checked by the gate on every run:
