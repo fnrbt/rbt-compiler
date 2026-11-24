@@ -323,34 +323,9 @@ let private indexOneShotContinuationUses (root: LExpr) =
 /// Pre-scan LExpr to find handler continuation names from structured catch pushes.
 let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
     let handlers = System.Collections.Generic.HashSet<string>()
-    let rec scan (e: LExpr) =
-        match e with
-        | LPushCatch(handler, body) ->
-            handlers.Add(Ident.toLabel handler) |> ignore
-            scan body
-        | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
-        | LPushCatch(_, body) | LPopCatch body
-        | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body)
-        | LPopCatch body -> scan body
-        | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
-        | LIfTaggedBool(_, thn, els)
-        | LIfRawBool(_, thn, els) -> scan thn; scan els
-        | LTry(body, catches, catchAll) ->
-            scan body
-            for (_, _, h) in catches do scan h
-            catchAll |> Option.iter scan
-        | LAppCont _ | LThrow _ | LHalt _ -> ()
-    scan e
+    iterLExpr (function
+        | LPushCatch(handler, _) -> handlers.Add(Ident.toLabel handler) |> ignore
+        | _ -> ()) e
     handlers
 
 /// Pre-register handler continuation labels in LoopConts.
@@ -358,11 +333,8 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
 /// Handler LetConts appear after catch pushes in the CPS tree (stmts wrap children),
 /// so we must pre-allocate their VRegs and labels before lowering starts.
 let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
-    if ctx.CatchHandlerConts.Count = 0 then ()
-    else
-    let rec scan (e: LExpr) =
-        match e with
-        | LLetCont(name, pars, _, contBody, body) ->
+    let register = function
+        | LLetCont(name, pars, _, _, _) ->
             if ctx.CatchHandlerConts.Contains(Ident.toLabel name) && not (ctx.LoopConts.ContainsKey(name)) then
                 let labelName = (+) "join_" (Ident.toLabel name)
                 // A handler's parameter receives the thrown value.
@@ -377,30 +349,8 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
                     v)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
                 ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, paramVregs)
-            scan contBody
-            scan body
-        | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
-        | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body)
-        | LPushCatch(_, body)
-        | LPopCatch body -> scan body
-        | LIfTaggedBool(_, thn, els)
-        | LIfRawBool(_, thn, els) -> scan thn; scan els
-        | LTry(body, catches, catchAll) ->
-            scan body
-            for (_, _, h) in catches do scan h
-            catchAll |> Option.iter scan
-        | LAppCont _ | LThrow _ | LHalt _ -> ()
-    scan e
+        | _ -> ()
+    if ctx.CatchHandlerConts.Count <> 0 then iterLExpr register e
 
 /// The next register number (also used for unique label names).
 let freshNumber (ctx: LowerCtx) : int =
@@ -565,79 +515,17 @@ let prependUninitInits (ctx: LowerCtx) (body: Low.Expr) : Low.Expr =
         Low.LetAtom(vreg, Low.Lit 3L, acc)) body
 
 let private containsEnvGetL (expr: LExpr) : bool =
-    let work = System.Collections.Generic.Stack<LExpr>()
-    work.Push(expr)
-    let mutable found = false
-    while not found && work.Count > 0 do
-        match work.Pop() with
-        | LLetEnvGet _ -> found <- true
-        | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body) | LLetJsPropGet(_, _, _, body)
-        | LJsPropSet(_, _, _, body) | LLetJsPropGetDyn(_, _, _, body)
-        | LJsPropSetDyn(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetFuncAddr(_, _, body)
-        | LLetICGet(_, _, _, _, body) | LCall(_, _, _, body)
-        | LPushCatch(_, body) | LPopCatch body
-        | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body)
-        | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body) ->
-            work.Push(body)
-        | LLetCont(_, _, _, contBody, body) ->
-            work.Push(body)
-            work.Push(contBody)
-        | LIfTaggedBool(_, thn, els)
-        | LIfRawBool(_, thn, els) ->
-            work.Push(thn)
-            work.Push(els)
-        | LTry(body, catches, catchAll) ->
-            work.Push(body)
-            for (_, _, h) in catches do work.Push(h)
-            match catchAll with Some h -> work.Push(h) | None -> ()
-        | LAppCont _ | LThrow _ | LHalt _ -> ()
-    found
+    existsLExpr true (function LLetEnvGet _ -> true | _ -> false) expr
 
 let private inlineSingleUseOneShotContsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_ONESHOT") <> "0"
 
 let private collectAddressTakenFunctions (prog: LProgram) =
     let taken = System.Collections.Generic.HashSet<Ident>()
-    let rec walk e =
-        match e with
-        | LLetMakeClosure(_, funcName, _, body)
-        | LLetFuncAddr(_, funcName, body) ->
-            taken.Add(funcName) |> ignore
-            walk body
-        | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetEnvGet(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetICGet(_, _, _, _, body)
-        | LPushCatch(_, body) | LPopCatch body
-        | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body) ->
-            walk body
-        | LLetCont(_, _, _, contBody, body) ->
-            walk contBody
-            walk body
-        | LIfTaggedBool(_, thn, els)
-        | LIfRawBool(_, thn, els) ->
-            walk thn
-            walk els
-        | LTry(body, catches, catchAll) ->
-            walk body
-            catches |> List.iter (fun (_, _, h) -> walk h)
-            catchAll |> Option.iter walk
-        | LAppCont _ | LThrow _ | LHalt _ -> ()
+    let walk = iterLExpr (function
+        | LLetMakeClosure(_, funcName, _, _)
+        | LLetFuncAddr(_, funcName, _) -> taken.Add(funcName) |> ignore
+        | _ -> ())
     prog.Functions |> List.iter (fun f -> walk f.Body)
     walk prog.Main
     taken
@@ -651,78 +539,18 @@ let private collectDirectCallArgCounts (prog: LProgram) =
             let values = ResizeArray<int>()
             values.Add(argCount)
             counts.[func] <- values
-    let rec walk e =
-        match e with
-        | LCall(_, funcName, args, body) ->
-            add funcName args.Length
-            walk body
-        | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
-        | LPushCatch(_, body) | LPopCatch body
-        | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body)
-        | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body) ->
-            walk body
-        | LLetCont(_, _, _, contBody, body) ->
-            walk contBody
-            walk body
-        | LIfTaggedBool(_, thn, els)
-        | LIfRawBool(_, thn, els) ->
-            walk thn
-            walk els
-        | LTry(body, catches, catchAll) ->
-            walk body
-            catches |> List.iter (fun (_, _, h) -> walk h)
-            catchAll |> Option.iter walk
-        | LAppCont _ | LThrow _ | LHalt _ -> ()
+    let walk = iterLExpr (function
+        | LCall(_, funcName, args, _) -> add funcName args.Length
+        | _ -> ())
     prog.Functions |> List.iter (fun f -> walk f.Body)
     walk prog.Main
     counts
 
 let private containsArgsAreaBuiltin (expr: LExpr) =
-    let mutable found = false
-    let rec walk e =
-        if not found then
-            match e with
-            | LLetPrim(_, LinearBuiltinName "js_arg_count", [], _)
-            | LLetPrim(_, LinearBuiltinName "js_args_base", [], _) ->
-                found <- true
-            | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-            | LLetLoad(_, _, _, _, body) | LStore(_, _, _, body)
-            | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-            | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
-            | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-            | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-            | LLetJsNewArray(_, _, body)
-            | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
-            | LPushCatch(_, body) | LPopCatch body
-            | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-            | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
-            | LJsClosureCall(_, _, _, body)
-            | LInternalClosureCall(_, _, _, body) ->
-                walk body
-            | LLetCont(_, _, _, contBody, body) ->
-                walk contBody
-                walk body
-            | LIfTaggedBool(_, thn, els)
-            | LIfRawBool(_, thn, els) ->
-                walk thn
-                walk els
-            | LTry(body, catches, catchAll) ->
-                walk body
-                catches |> List.iter (fun (_, _, h) -> walk h)
-                catchAll |> Option.iter walk
-            | LAppCont _ | LThrow _ | LHalt _ -> ()
-    walk expr
-    found
+    existsLExpr true (function
+        | LLetPrim(_, LinearBuiltinName "js_arg_count", [], _)
+        | LLetPrim(_, LinearBuiltinName "js_args_base", [], _) -> true
+        | _ -> false) expr
 
 let private computeDirectCallAbiCandidates (prog: LProgram) =
     let result = System.Collections.Generic.HashSet<Ident>()

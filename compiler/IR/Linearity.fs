@@ -13,7 +13,7 @@ open Js.IR.Ident
 open Js.IR.CpsConvert
 open Js.IR.Types
 open Js.IR.SemanticDomains
-open System.Threading
+open System.Collections.Generic
 
 // ============================================================================
 // Linear CPS IR (CpsExpr + linearity nodes)
@@ -161,10 +161,17 @@ let mutable packProgramPasses : ProgramPass list = []
 // Free variable collection for LExpr (syntactic - no analysis needed)
 // ============================================================================
 
-/// Collect free variables in an LExpr. A function body nests as deep as it is long, so the chain
-/// of lets is walked with a loop (each node's bound variable and the variables it uses, then
-/// folded back from the end); only branches recurse.
-let rec freeVarsL (e: LExpr) : Set<Ident> =
+type private FreeVarWork =
+    | VisitFree of LExpr
+    | FinishBinding of Ident option * Set<Ident>
+    | RemoveParams of Ident list
+    | FinishCont
+    | FinishIf of Set<Ident>
+    | FinishTry of handlerCount: int * hasCatchAll: bool
+
+/// Fold each subtree exactly once. Keep the order of set operations: equal
+/// identifiers may carry different kind annotations at different occurrences.
+let freeVarsL (e: LExpr) : Set<Ident> =
     let freeValue v =
         match v with
         | LVar x -> Set.singleton x
@@ -172,153 +179,150 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
 
     let freeValues vs = vs |> List.map freeValue |> Set.unionMany
 
-    let steps = ResizeArray<Ident option * Set<Ident>>()
-    let mutable cur = e
-    let mutable tailFv : Set<Ident> option = None
+    let work = Stack<FreeVarWork>()
+    let results = Stack<Set<Ident>>()
     let step bound uses body =
-        steps.Add((bound, uses))
-        body
-    while tailFv.IsNone do
+        work.Push(FinishBinding(bound, uses))
+        work.Push(VisitFree body)
+    let visit cur =
         match cur with
-        | LLetVal(var, value, body) -> cur <- step (Some var) (freeValue value) body
-        | LLetPrim(var, _, args, body) -> cur <- step (Some var) (freeValues args) body
-        | LLetLoad(var, _, _, ptr, body) -> cur <- step (Some var) (freeValue ptr) body
-        | LStore(_, ptr, value, body) -> cur <- step None (Set.union (freeValue ptr) (freeValue value)) body
-        | LLetAllocBox(var, initial, body) -> cur <- step (Some var) (freeValue initial) body
-        | LLetLoadBox(var, box, body) -> cur <- step (Some var) (freeValue box) body
-        | LStoreBox(box, value, body) -> cur <- step None (Set.union (freeValue box) (freeValue value)) body
-        | LLetMakeClosure(var, _, captures, body) -> cur <- step (Some var) (freeValues captures) body
-        | LLetEnvGet(var, env, _, body) -> cur <- step (Some var) (Set.singleton env) body
-        | LLetJsPropGet(var, obj, _, body) -> cur <- step (Some var) (freeValue obj) body
-        | LJsPropSet(obj, _, value, body) -> cur <- step None (Set.union (freeValue obj) (freeValue value)) body
-        | LLetJsPropGetDyn(var, obj, key, body) -> cur <- step (Some var) (Set.union (freeValue obj) (freeValue key)) body
+        | LLetVal(var, value, body) -> step (Some var) (freeValue value) body
+        | LLetPrim(var, _, args, body) -> step (Some var) (freeValues args) body
+        | LLetLoad(var, _, _, ptr, body) -> step (Some var) (freeValue ptr) body
+        | LStore(_, ptr, value, body) -> step None (Set.union (freeValue ptr) (freeValue value)) body
+        | LLetAllocBox(var, initial, body) -> step (Some var) (freeValue initial) body
+        | LLetLoadBox(var, box, body) -> step (Some var) (freeValue box) body
+        | LStoreBox(box, value, body) -> step None (Set.union (freeValue box) (freeValue value)) body
+        | LLetMakeClosure(var, _, captures, body) -> step (Some var) (freeValues captures) body
+        | LLetEnvGet(var, env, _, body) -> step (Some var) (Set.singleton env) body
+        | LLetJsPropGet(var, obj, _, body) -> step (Some var) (freeValue obj) body
+        | LJsPropSet(obj, _, value, body) -> step None (Set.union (freeValue obj) (freeValue value)) body
+        | LLetJsPropGetDyn(var, obj, key, body) -> step (Some var) (Set.union (freeValue obj) (freeValue key)) body
         | LJsPropSetDyn(obj, key, value, body) ->
-            cur <- step None (Set.unionMany [freeValue obj; freeValue key; freeValue value]) body
-        | LLetJsNewArray(var, elems, body) -> cur <- step (Some var) (freeValues elems) body
-        | LLetFuncAddr(var, _, body) -> cur <- step (Some var) Set.empty body
-        | LLetICGet(var, obj, _, _, body) -> cur <- step (Some var) (freeValue obj) body
+            step None (Set.unionMany [freeValue obj; freeValue key; freeValue value]) body
+        | LLetJsNewArray(var, elems, body) -> step (Some var) (freeValues elems) body
+        | LLetFuncAddr(var, _, body) -> step (Some var) Set.empty body
+        | LLetICGet(var, obj, _, _, body) -> step (Some var) (freeValue obj) body
         | LPushCatch(_, body)
-        | LPopCatch body -> cur <- step None Set.empty body
+        | LPopCatch body -> work.Push(VisitFree body)
         | LLetCont(_, pars, _, contBody, body) ->
-            // Free vars of cont body minus params, union with free vars of body
-            cur <- step None (Set.difference (freeVarsL contBody) (Set.ofList pars)) body
+            work.Push(FinishCont)
+            work.Push(VisitFree body)
+            work.Push(RemoveParams pars)
+            work.Push(VisitFree contBody)
         | LCall(var, _, args, body)
-        | LJsCall(var, _, args, body) -> cur <- step (Some var) (freeValues args) body
+        | LJsCall(var, _, args, body) -> step (Some var) (freeValues args) body
         | LCallIndirect(var, addr, args, body)
         | LJsCallIndirect(var, addr, args, body)
         | LJsClosureCall(var, addr, args, body)
         | LInternalClosureCall(var, addr, args, body) ->
-            cur <- step (Some var) (Set.union (freeValue addr) (freeValues args)) body
-        | LAppCont(_, args) -> tailFv <- Some(freeValues args)
+            step (Some var) (Set.union (freeValue addr) (freeValues args)) body
+        | LAppCont(_, args) -> results.Push(freeValues args)
         | LIfTaggedBool(cond, thn, els)
-        | LIfRawBool(cond, thn, els) -> tailFv <- Some(Set.unionMany [freeValue cond; freeVarsL thn; freeVarsL els])
+        | LIfRawBool(cond, thn, els) ->
+            work.Push(FinishIf(freeValue cond))
+            work.Push(VisitFree els)
+            work.Push(VisitFree thn)
         | LTry(body, catches, catchAll) ->
-            let bodyFv = freeVarsL body
-            let catchFvs = catches |> List.map (fun (_, pars, h) ->
-                Set.difference (freeVarsL h) (Set.ofList pars))
-            let catchAllFv = catchAll |> Option.map freeVarsL |> Option.defaultValue Set.empty
-            tailFv <- Some(Set.unionMany (bodyFv :: catchAllFv :: catchFvs))
-        | LThrow(_, payload) -> tailFv <- Some(freeValues payload)
-        | LHalt v -> tailFv <- Some(freeValue v)
-    let mutable fv = tailFv.Value
-    for k = steps.Count - 1 downto 0 do
-        let bound, uses = steps.[k]
-        fv <- Set.union uses (match bound with Some v -> Set.remove v fv | None -> fv)
-    fv
+            work.Push(FinishTry(catches.Length, catchAll.IsSome))
+            catchAll |> Option.iter (fun h -> work.Push(VisitFree h))
+            for _, pars, h in List.rev catches do
+                work.Push(RemoveParams pars)
+                work.Push(VisitFree h)
+            work.Push(VisitFree body)
+        | LThrow(_, payload) -> results.Push(freeValues payload)
+        | LHalt v -> results.Push(freeValue v)
 
-let rec private containsEnvGet (e: LExpr) : bool =
-    // Along the chain with a loop (a continuation's own body is not looked into), then into the
-    // branches that end it.
-    let mutable cur = e
-    let mutable result : bool option = None
-    while result.IsNone do
-        match cur with
-        | LLetEnvGet _ -> result <- Some true
-        | LLetVal(_, _, body)
-        | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, _, body)
-        | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body)
-        | LLetLoadBox(_, _, body)
-        | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body)
-        | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body)
-        | LJsPropSetDyn(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetFuncAddr(_, _, body)
-        | LLetICGet(_, _, _, _, body)
-        | LCall(_, _, _, body)
-        | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body)
-        | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body)
-        | LPushCatch(_, body)
-        | LPopCatch body
-        | LLetCont(_, _, _, _, body) -> cur <- body
-        | LAppCont _ | LThrow _ | LHalt _ -> result <- Some false
-        | LIfTaggedBool(_, thn, els)
-        | LIfRawBool(_, thn, els) -> result <- Some(containsEnvGet thn || containsEnvGet els)
-        | LTry(body, catches, catchAll) ->
-            result <-
-                Some(
-                    containsEnvGet body
-                    || (catches |> List.exists (fun (_, _, h) -> containsEnvGet h))
-                    || (catchAll |> Option.exists containsEnvGet))
-    result.Value
+    work.Push(VisitFree e)
+    while work.Count > 0 do
+        match work.Pop() with
+        | VisitFree expr -> visit expr
+        | FinishBinding(bound, uses) ->
+            let body = results.Pop()
+            results.Push(Set.union uses (match bound with Some v -> Set.remove v body | None -> body))
+        | RemoveParams pars -> results.Push(Set.difference (results.Pop()) (Set.ofList pars))
+        | FinishCont ->
+            let body = results.Pop()
+            results.Push(Set.union (results.Pop()) body)
+        | FinishIf cond ->
+            let els = results.Pop()
+            results.Push(Set.unionMany [cond; results.Pop(); els])
+        | FinishTry(count, hasCatchAll) ->
+            let catchAll = if hasCatchAll then results.Pop() else Set.empty
+            let mutable catches = []
+            for _ = 1 to count do catches <- results.Pop() :: catches
+            results.Push(Set.unionMany (results.Pop() :: catchAll :: catches))
+    results.Pop()
 
-/// Does the expression read a slot of the closure environment variable
-/// (`Ident.closureEnv`, the operand of every lowered `CpsLetEnvGet`)? Reads of
-/// a lifted continuation's own env are not reads of it.
-let private readsClosureEnv (expr: LExpr) : bool =
-    let work = System.Collections.Generic.Stack<LExpr>()
-    work.Push(expr)
+[<Struct>]
+type private ScanWork =
+    | ScanExpr of node: LExpr
+    | ScanHandlers of remaining: (int * Ident list * LExpr) list
+
+/// Source-order preorder. The shallow variant follows the continuation's
+/// enclosing body but not its definition (which has its own environment).
+let internal existsLExpr includeDefinitions predicate (expr: LExpr) =
+    let work = Stack<ScanWork>()
+    let push node = work.Push(ScanExpr node)
     let mutable found = false
+    let visit node =
+        if predicate node then found <- true
+        else
+          match node with
+          | LLetEnvGet(_, _, _, body)
+          | LLetVal(_, _, body)
+          | LLetPrim(_, _, _, body)
+          | LLetLoad(_, _, _, _, body)
+          | LStore(_, _, _, body)
+          | LLetAllocBox(_, _, body)
+          | LLetLoadBox(_, _, body)
+          | LStoreBox(_, _, body)
+          | LLetMakeClosure(_, _, _, body)
+          | LLetJsPropGet(_, _, _, body)
+          | LJsPropSet(_, _, _, body)
+          | LLetJsPropGetDyn(_, _, _, body)
+          | LJsPropSetDyn(_, _, _, body)
+          | LLetJsNewArray(_, _, body)
+          | LLetFuncAddr(_, _, body)
+          | LLetICGet(_, _, _, _, body)
+          | LCall(_, _, _, body)
+          | LCallIndirect(_, _, _, body)
+          | LJsCall(_, _, _, body)
+          | LJsCallIndirect(_, _, _, body)
+          | LJsClosureCall(_, _, _, body)
+          | LInternalClosureCall(_, _, _, body)
+          | LPushCatch(_, body)
+          | LPopCatch body -> push body
+          | LLetCont(_, _, _, contBody, body) ->
+              push body
+              if includeDefinitions then push contBody
+          | LIfTaggedBool(_, thn, els)
+          | LIfRawBool(_, thn, els) ->
+              push els
+              push thn
+          | LTry(body, catches, catchAll) ->
+              catchAll |> Option.iter push
+              if not catches.IsEmpty then work.Push(ScanHandlers catches)
+              push body
+          | LAppCont _ | LThrow _ | LHalt _ -> ()
+    push expr
     while not found && work.Count > 0 do
         match work.Pop() with
-        | LLetEnvGet(_, env, _, body) ->
-            if env = Ident.closureEnv then found <- true
-            work.Push(body)
-        | LLetVal(_, _, body)
-        | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, _, body)
-        | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body)
-        | LLetLoadBox(_, _, body)
-        | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body)
-        | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body)
-        | LJsPropSetDyn(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetFuncAddr(_, _, body)
-        | LLetICGet(_, _, _, _, body)
-        | LCall(_, _, _, body)
-        | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body)
-        | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body) ->
-            work.Push(body)
-        | LPushCatch(_, body)
-        | LPopCatch body ->
-            work.Push(body)
-        | LLetCont(_, _, _, contBody, body) ->
-            work.Push(body)
-            work.Push(contBody)
-        | LIfTaggedBool(_, thn, els)
-        | LIfRawBool(_, thn, els) ->
-            work.Push(els)
-            work.Push(thn)
-        | LTry(body, catches, catchAll) ->
-            work.Push(body)
-            for (_, _, handler) in catches do work.Push(handler)
-            catchAll |> Option.iter work.Push
-        | LAppCont _ | LThrow _ | LHalt _ -> ()
+        | ScanExpr node -> visit node
+        | ScanHandlers((_, _, handler) :: rest) ->
+            if not rest.IsEmpty then work.Push(ScanHandlers rest)
+            visit handler
+        | ScanHandlers [] -> ()
     found
+
+let internal iterLExpr action expr =
+    existsLExpr true (fun node -> action node; false) expr |> ignore
+
+let private containsEnvGet expr =
+    existsLExpr false (function LLetEnvGet _ -> true | _ -> false) expr
+
+let private readsClosureEnv expr =
+    existsLExpr true (function LLetEnvGet(_, env, _, _) -> env = Ident.closureEnv | _ -> false) expr
 
 /// A function's convention and parameters as declared, except that a function
 /// whose body reads the closure environment without having it in scope gets an
@@ -367,6 +371,11 @@ type private LinearizeWorkItem = {
     Cont: LExpr -> unit
 }
 
+[<Struct>]
+type private LinearizeAction =
+    | Translate of item: LinearizeWorkItem
+    | Deliver of cont: (LExpr -> unit) * value: LExpr
+
 /// Convert CpsValue to LValue. Names carry over unchanged: a variable may be
 /// referenced at any number of use sites.
 let linearizeValue (v: CpsValue) : LValue =
@@ -401,16 +410,18 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 remaining <- rest
         res
 
-    let work = System.Collections.Generic.Stack<LinearizeWorkItem>()
+    let work = Stack<LinearizeAction>()
     let mutable result : LExpr option = None
 
     let push ctx expr stack cont =
-        work.Push({ Ctx = ctx; Expr = expr; Stack = stack; Cont = cont })
+        work.Push(Translate { Ctx = ctx; Expr = expr; Stack = stack; Cont = cont })
 
-    let rec addEnvGets (envParam: Ident) (slot: int) (fvs: Ident list) (innerBody: LExpr) : LExpr =
-        match fvs with
-        | [] -> innerBody
-        | fv :: rest -> LLetEnvGet(fv, envParam, slot, addEnvGets envParam (slot + 1) rest innerBody)
+    let addEnvGets envParam (fvs: Ident list) innerBody =
+        let captures = Array.ofList fvs
+        let mutable body = innerBody
+        for slot = captures.Length - 1 downto 0 do
+            body <- LLetEnvGet(captures.[slot], envParam, slot, body)
+        body
 
     let rec scheduleCatchHandlers (curCtx: LinearCtx) (catches: (int * Ident list * CpsExpr) list)
                                  (acc: (int * Ident list * LExpr) list)
@@ -423,8 +434,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
     push ctx e [] (fun l -> result <- Some l)
 
-    while work.Count > 0 do
-        let item = work.Pop()
+    let translate (item: LinearizeWorkItem) =
         let mutable curCtx = item.Ctx
         let mutable curExpr = item.Expr
         let mutable curStack = item.Stack
@@ -541,22 +551,19 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsIfTaggedBool(cond, thn, els) ->
             let lcond = linearizeValue cond
             push curCtx thn [] (fun lthn ->
-                push curCtx els [] (fun lels ->
-                    item.Cont (applyStack (LIfTaggedBool(lcond, lthn, lels)) curStack)))
+                push curCtx els ((fun lels -> LIfTaggedBool(lcond, lthn, lels)) :: curStack) item.Cont)
         | CpsIfRawBool(cond, thn, els) ->
             let lcond = linearizeValue cond
             push curCtx thn [] (fun lthn ->
-                push curCtx els [] (fun lels ->
-                    item.Cont (applyStack (LIfRawBool(lcond, lthn, lels)) curStack)))
+                push curCtx els ((fun lels -> LIfRawBool(lcond, lthn, lels)) :: curStack) item.Cont)
         | CpsTry(body, catches, catchAll) ->
             push curCtx body [] (fun lbody ->
                 scheduleCatchHandlers curCtx catches [] (fun lcatches ->
                     match catchAll with
                     | Some h ->
-                        push curCtx h [] (fun lcatchAll ->
-                            item.Cont (applyStack (LTry(lbody, lcatches, Some lcatchAll)) curStack))
+                        push curCtx h ((fun lh -> LTry(lbody, lcatches, Some lh)) :: curStack) item.Cont
                     | None ->
-                        item.Cont (applyStack (LTry(lbody, lcatches, None)) curStack)))
+                        work.Push(Deliver(item.Cont, applyStack (LTry(lbody, lcatches, None)) curStack))))
         | CpsAppCont(cont, args) ->
             let largs = linearizeValues args
             item.Cont (applyStack (LAppCont(cont, largs)) curStack)
@@ -593,7 +600,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                     else
                         let envParam = Ident.genStated ("env_" + Ident.toLabel name) ValueKind.Ref
                         let envParams = envParam :: pars
-                        let lcontBodyWithEnv = addEnvGets envParam 0 captureVars lcontBody
+                        let lcontBodyWithEnv = addEnvGets envParam captureVars lcontBody
                         let lcontBodyFinal =
                             if isSelfRef then LLetVal(name, LVar envParam, lcontBodyWithEnv)
                             else lcontBodyWithEnv
@@ -617,6 +624,11 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | _ ->
             failwith "internal linearize: unhandled sequential form after peeling"
 
+    while work.Count > 0 do
+        match work.Pop() with
+        | Translate item -> translate item
+        | Deliver(cont, value) -> cont value
+
     match result with
     | Some l -> l
     | None -> failwith "linearize produced no result"
@@ -626,7 +638,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 // ============================================================================
 
 /// Linearize a CPS program
-let private linearizeProgramDirect (optimizationContract: ProgramOptimizationContract) (prog: CpsProgram) : LProgram =
+let linearizeProgramWithOptimizationContract (optimizationContract: ProgramOptimizationContract) (prog: CpsProgram) : LProgram =
     let fresh = FreshGen()
     let hoisted = ResizeArray<LFunDef>()
 
@@ -651,22 +663,6 @@ let private linearizeProgramDirect (optimizationContract: ProgramOptimizationCon
         ||> List.fold (fun program pass -> pass.Run program)
     optimized
 
-let linearizeProgramWithOptimizationContract (optimizationContract: ProgramOptimizationContract) (prog: CpsProgram) : LProgram =
-    let mutable result = Unchecked.defaultof<LProgram>
-    let mutable error: exn option = None
-    let worker =
-        Thread(ThreadStart(fun () ->
-            try
-                result <- linearizeProgramDirect optimizationContract prog
-            with ex ->
-                error <- Some ex
-        ), 1024 * 1024 * 1024)
-    worker.Start()
-    worker.Join()
-    match error with
-    | Some ex -> raise ex
-    | None -> result
-
 let linearizeProgram (prog: CpsProgram) : LProgram =
     linearizeProgramWithOptimizationContract ProgramOptimizationContract.openWorld prog
 
@@ -674,97 +670,91 @@ let linearizeProgram (prog: CpsProgram) : LProgram =
 // Pretty printer
 // ============================================================================
 
-let rec prettyValue (v: LValue) : string =
+let prettyValue (v: LValue) : string =
     match v with
     | LConst n -> string n
     | LVar x -> Ident.toLabel x
 
-let rec prettyExpr (indent: string) (e: LExpr) : string =
-    let i = indent + "  "
-    match e with
-    | LLetVal(x, v, body) ->
-        sprintf "%slet %s = %s\n%s" indent (Ident.toLabel x) (prettyValue v) (prettyExpr indent body)
-    | LLetPrim(x, prim, args, body) ->
-        let primStr =
-            match prim with
-            | LOp op -> sprintf "%A" op
-            | LJsOp op -> sprintf "%A" op
-            | LBuiltin name -> name
-            | LSemanticBuiltin builtin -> sprintf "%s:%s" (HighLang.semanticDomainName builtin.Domain) builtin.Name
-            | LIntrinsic intr -> sprintf "%A" intr
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = %s(%s)\n%s" indent (Ident.toLabel x) primStr argsStr (prettyExpr indent body)
-    | LLetCont(name, pars, kind, contBody, body) ->
-        let kindStr = match kind with OneShot -> "oneshot" | Escaping false -> "escaping" | Escaping true -> "escaping+env"
-        sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr (Ident.toLabel name) (pars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i contBody) indent (prettyExpr indent body)
-    | LAppCont(cont, args) ->
-        sprintf "%s%s(%s)" indent (Ident.toLabel cont) (args |> List.map prettyValue |> String.concat ", ")
-    | LIfTaggedBool(c, t, e) ->
-        sprintf "%sif[js-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
-    | LIfRawBool(c, t, e) ->
-        sprintf "%sif[raw-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
-    | LHalt v ->
-        sprintf "%shalt %s" indent (prettyValue v)
-    | LStore(width, ptr, value, body) ->
-        sprintf "%sstore[%A] %s <- %s\n%s" indent width (prettyValue ptr) (prettyValue value) (prettyExpr indent body)
-    | LLetLoad(x, width, _, ptr, body) ->
-        sprintf "%slet %s = load[%A] %s\n%s" indent (Ident.toLabel x) width (prettyValue ptr) (prettyExpr indent body)
-    | LLetAllocBox(x, init, body) ->
-        sprintf "%slet %s = allocbox(%s)\n%s" indent (Ident.toLabel x) (prettyValue init) (prettyExpr indent body)
-    | LLetLoadBox(x, box, body) ->
-        sprintf "%slet %s = loadbox(%s)\n%s" indent (Ident.toLabel x) (prettyValue box) (prettyExpr indent body)
-    | LStoreBox(box, value, body) ->
-        sprintf "%sstorebox %s <- %s\n%s" indent (prettyValue box) (prettyValue value) (prettyExpr indent body)
-    | LCall(x, func, args, body) ->
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = call %s(%s)\n%s" indent (Ident.toLabel x) (Ident.toLabel func) argsStr (prettyExpr indent body)
-    | LCallIndirect(x, addr, args, body) ->
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = call_indirect %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue addr) argsStr (prettyExpr indent body)
-    | LJsCall(x, func, args, body) ->
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = js_call %s(%s)\n%s" indent (Ident.toLabel x) (Ident.toLabel func) argsStr (prettyExpr indent body)
-    | LJsCallIndirect(x, addr, args, body) ->
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = js_call_indirect %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue addr) argsStr (prettyExpr indent body)
-    | LJsClosureCall(x, closure, args, body) ->
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = js_closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue closure) argsStr (prettyExpr indent body)
-    | LLetFuncAddr(x, funcName, body) ->
-        sprintf "%slet %s = &%s\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (prettyExpr indent body)
-    | LLetMakeClosure(x, funcName, caps, body) ->
-        sprintf "%slet %s = closure(%s, [%s])\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (caps |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
-    | LLetJsPropGet(x, obj, prop, body) ->
-        sprintf "%slet %s = %s.%s\n%s" indent (Ident.toLabel x) (prettyValue obj) prop (prettyExpr indent body)
-    | LLetJsPropGetDyn(x, obj, key, body) ->
-        sprintf "%slet %s = %s[%s]\n%s" indent (Ident.toLabel x) (prettyValue obj) (prettyValue key) (prettyExpr indent body)
-    | LJsPropSet(obj, prop, v, body) ->
-        sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
-    | LJsPropSetDyn(obj, key, v, body) ->
-        sprintf "%s%s[%s] = %s\n%s" indent (prettyValue obj) (prettyValue key) (prettyValue v) (prettyExpr indent body)
-    | LLetJsNewArray(x, elems, body) ->
-        sprintf "%slet %s = [%s]\n%s" indent (Ident.toLabel x) (elems |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
-    | LLetICGet(x, obj, propHash, _, body) ->
-        sprintf "%slet %s = ic_get(%s, 0x%X)\n%s" indent (Ident.toLabel x) (prettyValue obj) propHash (prettyExpr indent body)
-    | LTry(body, catches, catchAll) ->
-        let catchesStr =
-            catches
-            |> List.map (fun (tag, pars, h) ->
-                sprintf "%scatch #%d (%s) =\n%s" indent tag (pars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i h))
-            |> String.concat "\n"
-        let catchAllStr =
+let writePrettyExpr (writer: System.IO.TextWriter) indent (e: LExpr) =
+    let p = ExprPrinter<LExpr>(writer, indent)
+    let values args = args |> List.map prettyValue |> String.concat ", "
+    let names args = args |> List.map Ident.toLabel |> String.concat ", "
+    let label = Ident.toLabel
+    p.Run(e, fun depth node ->
+        match node with
+        | LLetVal(x, v, body) -> p.Next(depth, body, sprintf "let %s = %s" (label x) (prettyValue v))
+        | LLetPrim(x, prim, args, body) ->
+            let primStr =
+                match prim with
+                | LOp op -> sprintf "%A" op
+                | LJsOp op -> sprintf "%A" op
+                | LBuiltin name -> name
+                | LSemanticBuiltin builtin -> sprintf "%s:%s" (HighLang.semanticDomainName builtin.Domain) builtin.Name
+                | LIntrinsic intr -> sprintf "%A" intr
+            p.Next(depth, body, sprintf "let %s = %s(%s)" (label x) primStr (values args))
+        | LLetCont(name, pars, kind, contBody, body) ->
+            let kindStr = match kind with OneShot -> "oneshot" | Escaping false -> "escaping" | Escaping true -> "escaping+env"
+            p.Split(depth, sprintf "letcont[%s] %s(%s) =" kindStr (label name) (names pars), contBody, "in\n", depth, body)
+        | LAppCont(cont, args) -> p.Text(sprintf "%s(%s)" (label cont) (values args))
+        | LIfTaggedBool(c, t, f) ->
+            p.Split(depth, sprintf "if[js-bool] %s then" (prettyValue c), t, "else\n", depth + 1, f)
+        | LIfRawBool(c, t, f) ->
+            p.Split(depth, sprintf "if[raw-bool] %s then" (prettyValue c), t, "else\n", depth + 1, f)
+        | LHalt v -> p.Text(sprintf "halt %s" (prettyValue v))
+        | LStore(width, ptr, v, body) ->
+            p.Next(depth, body, sprintf "store[%A] %s <- %s" width (prettyValue ptr) (prettyValue v))
+        | LLetLoad(x, width, _, ptr, body) ->
+            p.Next(depth, body, sprintf "let %s = load[%A] %s" (label x) width (prettyValue ptr))
+        | LLetAllocBox(x, init, body) -> p.Next(depth, body, sprintf "let %s = allocbox(%s)" (label x) (prettyValue init))
+        | LLetLoadBox(x, box, body) -> p.Next(depth, body, sprintf "let %s = loadbox(%s)" (label x) (prettyValue box))
+        | LStoreBox(box, v, body) -> p.Next(depth, body, sprintf "storebox %s <- %s" (prettyValue box) (prettyValue v))
+        | LCall(x, fn, args, body) -> p.Next(depth, body, sprintf "let %s = call %s(%s)" (label x) (label fn) (values args))
+        | LCallIndirect(x, addr, args, body) ->
+            p.Next(depth, body, sprintf "let %s = call_indirect %s(%s)" (label x) (prettyValue addr) (values args))
+        | LJsCall(x, fn, args, body) ->
+            p.Next(depth, body, sprintf "let %s = js_call %s(%s)" (label x) (label fn) (values args))
+        | LJsCallIndirect(x, addr, args, body) ->
+            p.Next(depth, body, sprintf "let %s = js_call_indirect %s(%s)" (label x) (prettyValue addr) (values args))
+        | LJsClosureCall(x, clo, args, body) ->
+            p.Next(depth, body, sprintf "let %s = js_closure_call %s(%s)" (label x) (prettyValue clo) (values args))
+        | LInternalClosureCall(x, clo, args, body) ->
+            p.Next(depth, body, sprintf "let %s = internal_closure_call %s(%s)" (label x) (prettyValue clo) (values args))
+        | LLetFuncAddr(x, fn, body) -> p.Next(depth, body, sprintf "let %s = &%s" (label x) (label fn))
+        | LLetMakeClosure(x, fn, caps, body) ->
+            p.Next(depth, body, sprintf "let %s = closure(%s, [%s])" (label x) (label fn) (values caps))
+        | LLetJsPropGet(x, obj, prop, body) ->
+            p.Next(depth, body, sprintf "let %s = %s.%s" (label x) (prettyValue obj) prop)
+        | LLetJsPropGetDyn(x, obj, key, body) ->
+            p.Next(depth, body, sprintf "let %s = %s[%s]" (label x) (prettyValue obj) (prettyValue key))
+        | LJsPropSet(obj, prop, v, body) ->
+            p.Next(depth, body, sprintf "%s.%s = %s" (prettyValue obj) prop (prettyValue v))
+        | LJsPropSetDyn(obj, key, v, body) ->
+            p.Next(depth, body, sprintf "%s[%s] = %s" (prettyValue obj) (prettyValue key) (prettyValue v))
+        | LLetJsNewArray(x, elems, body) -> p.Next(depth, body, sprintf "let %s = [%s]" (label x) (values elems))
+        | LLetICGet(x, obj, hash, _, body) ->
+            p.Next(depth, body, sprintf "let %s = ic_get(%s, 0x%X)" (label x) (prettyValue obj) hash)
+        | LLetEnvGet(x, env, slot, body) -> p.Next(depth, body, sprintf "let %s = %s[%d]" (label x) (label env) slot)
+        | LPushCatch(handler, body) -> p.Next(depth, body, sprintf "push_catch %s" (label handler))
+        | LPopCatch body -> p.Next(depth, body, "pop_catch")
+        | LTry(body, catches, catchAll) ->
+            p.Text("try =\n")
             match catchAll with
-            | Some h -> sprintf "\n%scatch_all =\n%s" indent (prettyExpr i h)
-            | None -> ""
-        sprintf "%stry =\n%s\n%s%s" indent (prettyExpr i body) catchesStr catchAllStr
-    | LInternalClosureCall(x, clo, args, body) ->
-        sprintf "%slet %s = internal_closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
-    | LLetEnvGet(x, env, slot, body) ->
-        sprintf "%slet %s = %s[%d]\n%s" indent (Ident.toLabel x) (Ident.toLabel env) slot (prettyExpr indent body)
-    | LPushCatch(handler, body) ->
-        sprintf "%spush_catch %s\n%s" indent (Ident.toLabel handler) (prettyExpr indent body)
-    | LPopCatch body ->
-        sprintf "%spop_catch\n%s" indent (prettyExpr indent body)
-    | LThrow(tag, payload) ->
-        sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
-    | _ -> sprintf "%s<unhandled>" indent
+            | Some h ->
+                p.PushNode(depth + 1, h)
+                p.PushIndented(depth, "catch_all =\n")
+                p.PushText("\n")
+            | None -> ()
+            let mutable separator = false
+            for tag, pars, h in List.rev catches do
+                if separator then p.PushText("\n")
+                p.PushNode(depth + 1, h)
+                p.PushIndented(depth, sprintf "catch #%d (%s) =\n" tag (names pars))
+                separator <- true
+            p.PushText("\n")
+            p.PushNode(depth + 1, body)
+        | LThrow(tag, payload) -> p.Text(sprintf "throw #%d(%s)" tag (values payload)))
+
+let prettyExpr (indent: string) (e: LExpr) : string =
+    use writer = new System.IO.StringWriter()
+    writePrettyExpr writer indent e
+    writer.ToString()

@@ -133,96 +133,142 @@ type CpsProgram = {
 // Pretty printer
 // ============================================================================
 
-let rec prettyValue (v: CpsValue) : string =
+// Indentation is a depth, not a growing string retained by each pending arm.
+// The sink owns buffering: dumps can stream, while prettyExpr keeps its string API.
+type private PrintFrame<'expr> =
+    | PrintNode of depth: int * expr: 'expr
+    | PrintIndented of depth: int * text: string
+    | PrintText of string
+
+type internal ExprPrinter<'expr>(writer: System.IO.TextWriter, indent: string) =
+    let work = System.Collections.Generic.Stack<PrintFrame<'expr>>()
+    let spaces = Array.create 128 ' '
+    let writeIndent depth =
+        writer.Write(indent)
+        let mutable remaining = depth * 2
+        while remaining > 0 do
+            let chunk = min remaining spaces.Length
+            writer.Write(spaces, 0, chunk)
+            remaining <- remaining - chunk
+
+    member _.Text(text: string) = writer.Write(text)
+    member _.PushText(text) = work.Push(PrintText text)
+    member _.PushIndented(depth, text) = work.Push(PrintIndented(depth, text))
+    member _.PushNode(depth, expr) = work.Push(PrintNode(depth, expr))
+    member _.Next(depth, body, header: string) =
+        writer.Write(header)
+        writer.Write('\n')
+        work.Push(PrintNode(depth, body))
+    member _.Split(depth, header: string, first, divider, secondDepth, second) =
+        writer.Write(header)
+        writer.Write('\n')
+        work.Push(PrintNode(secondDepth, second))
+        work.Push(PrintIndented(depth, divider))
+        work.Push(PrintNode(depth + 1, first))
+    member _.Run(root, visit) =
+        work.Push(PrintNode(0, root))
+        while work.Count > 0 do
+            match work.Pop() with
+            | PrintText text -> writer.Write(text)
+            | PrintIndented(depth, text) ->
+                writeIndent depth
+                writer.Write(text)
+            | PrintNode(depth, node) ->
+                writeIndent depth
+                visit depth node
+
+let prettyValue (v: CpsValue) : string =
     match v with
     | CpsConst n -> string n
     | CpsVar x -> Ident.toLabel x
 
-let rec prettyExpr (indent: string) (e: CpsExpr) : string =
-    let i = indent + "  "
-    match e with
-    | CpsLetVal(x, v, body) ->
-        sprintf "%slet %s = %s\n%s" indent (Ident.toLabel x) (prettyValue v) (prettyExpr indent body)
-    | CpsLetPrim(x, prim, args, body) ->
-        let primStr = match prim with
-                      | CpsOp op -> sprintf "%A" op
-                      | CpsJsOp op -> sprintf "%A" op
-                      | CpsBuiltin n -> n
-                      | CpsSemanticBuiltin builtin -> sprintf "%s:%s" (HighLang.semanticDomainName builtin.Domain) builtin.Name
-                      | CpsIntrinsic i -> sprintf "%A" i
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = %s(%s)\n%s" indent (Ident.toLabel x) primStr argsStr (prettyExpr indent body)
-    | CpsLetCont(name, params, kind, contBody, body) ->
-        let kindStr = match kind with OneShot -> "oneshot" | Escaping -> "escaping"
-        let paramsStr = params |> List.map Ident.toLabel |> String.concat ", "
-        sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr (Ident.toLabel name) paramsStr (prettyExpr i contBody) indent (prettyExpr indent body)
-    | CpsAppCont(cont, args) ->
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%s%s(%s)" indent (Ident.toLabel cont) argsStr
-    | CpsIfTaggedBool(c, t, e) ->
-        sprintf "%sif[js-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
-    | CpsIfRawBool(c, t, e) ->
-        sprintf "%sif[raw-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
-    | CpsAppFun(f, args, k) ->
-        let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%scall %s(%s) -> %s" indent (Ident.toLabel f) argsStr (Ident.toLabel k)
-    | CpsLetRec(funs, body) ->
-        let funsStr =
-            funs |> List.map (fun f ->
-                sprintf "%s  fun %s(%s) =\n%s" indent (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr (i + "  ") f.Body))
-            |> String.concat "\n"
-        sprintf "%sletrec\n%s\n%sin\n%s" indent funsStr indent (prettyExpr indent body)
-    | CpsHalt v ->
-        sprintf "%shalt %s" indent (prettyValue v)
-    | CpsTry(body, catches, catchAll) ->
-        let catchStr = catches |> List.map (fun (tag, binds, h) ->
-            sprintf "%scatch #%d(%s):\n%s" indent tag (binds |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i h))
-        let catchAllStr = catchAll |> Option.map (fun h ->
-            sprintf "%scatch_all:\n%s" indent (prettyExpr i h)) |> Option.defaultValue ""
-        sprintf "%stry {\n%s%s} %s%s" indent (prettyExpr i body) indent (String.concat "" catchStr) catchAllStr
-    | CpsThrow(tag, payload) ->
-        sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
-    | CpsLetLoad(x, w, _, ptr, body) ->
-        sprintf "%slet %s = load[%A] %s\n%s" indent (Ident.toLabel x) w (prettyValue ptr) (prettyExpr indent body)
-    | CpsStore(w, ptr, v, body) ->
-        sprintf "%sstore[%A] %s <- %s\n%s" indent w (prettyValue ptr) (prettyValue v) (prettyExpr indent body)
-    | CpsLetMakeClosure(x, funcName, caps, body) ->
-        sprintf "%slet %s = closure(%s, [%s])\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (caps |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
-    | CpsLetFuncAddr(x, funcName, body) ->
-        sprintf "%slet %s = &%s\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (prettyExpr indent body)
-    | CpsLetJsNewArray(x, elems, body) ->
-        let elemsStr = elems |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = [%s]\n%s" indent (Ident.toLabel x) elemsStr (prettyExpr indent body)
-    | CpsLetJsPropGet(x, obj, prop, body) ->
-        sprintf "%slet %s = %s.%s\n%s" indent (Ident.toLabel x) (prettyValue obj) prop (prettyExpr indent body)
-    | CpsPushCatch(handler, body) ->
-        sprintf "%spush_catch %s\n%s" indent (Ident.toLabel handler) (prettyExpr indent body)
-    | CpsPopCatch body ->
-        sprintf "%spop_catch\n%s" indent (prettyExpr indent body)
-    | CpsLetJsPropGetDyn(x, obj, key, body) ->
-        sprintf "%slet %s = %s[%s]\n%s" indent (Ident.toLabel x) (prettyValue obj) (prettyValue key) (prettyExpr indent body)
-    | CpsJsPropSet(obj, prop, v, body) ->
-        sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
-    | CpsJsPropSetDyn(obj, key, v, body) ->
-        sprintf "%s%s[%s] = %s\n%s" indent (prettyValue obj) (prettyValue key) (prettyValue v) (prettyExpr indent body)
-    | CpsLetICGet(x, obj, hash, _, body) ->
-        sprintf "%slet %s = ic_get(%s, 0x%X)\n%s" indent (Ident.toLabel x) (prettyValue obj) hash (prettyExpr indent body)
-    | CpsLetAllocBox(x, init, body) ->
-        sprintf "%slet %s = alloc_box(%s)\n%s" indent (Ident.toLabel x) (prettyValue init) (prettyExpr indent body)
-    | CpsLetLoadBox(x, bx, body) ->
-        sprintf "%slet %s = load_box(%s)\n%s" indent (Ident.toLabel x) (prettyValue bx) (prettyExpr indent body)
-    | CpsStoreBox(bx, v, body) ->
-        sprintf "%sstore_box %s <- %s\n%s" indent (prettyValue bx) (prettyValue v) (prettyExpr indent body)
-    | CpsLetEnvGet(x, slot, body) ->
-        sprintf "%slet %s = env[%d]\n%s" indent (Ident.toLabel x) slot (prettyExpr indent body)
-    | CpsAppFunIndirect(addr, args, k) ->
-        sprintf "%scall_indirect %s(%s) -> %s" indent (prettyValue addr) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
-    | CpsAppJsFun(f, args, k) ->
-        sprintf "%sjs_call %s(%s) -> %s" indent (Ident.toLabel f) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
-    | CpsAppJsFunIndirect(addr, args, k) ->
-        sprintf "%sjs_call_indirect %s(%s) -> %s" indent (prettyValue addr) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
-    | CpsAppJsClosure(clo, args, k) ->
-        sprintf "%sjs_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
-    | CpsAppInternalClosure(clo, args, k) ->
-        sprintf "%sinternal_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
-    | _ -> sprintf "%s<unhandled>" indent
+let writePrettyExpr (writer: System.IO.TextWriter) indent (e: CpsExpr) =
+    let p = ExprPrinter<CpsExpr>(writer, indent)
+    let values args = args |> List.map prettyValue |> String.concat ", "
+    let names args = args |> List.map Ident.toLabel |> String.concat ", "
+    let label = Ident.toLabel
+    p.Run(e, fun depth node ->
+        match node with
+        | CpsLetVal(x, v, body) ->
+            p.Next(depth, body, sprintf "let %s = %s" (label x) (prettyValue v))
+        | CpsLetPrim(x, prim, args, body) ->
+            let primStr =
+                match prim with
+                | CpsOp op -> sprintf "%A" op
+                | CpsJsOp op -> sprintf "%A" op
+                | CpsBuiltin n -> n
+                | CpsSemanticBuiltin builtin -> sprintf "%s:%s" (HighLang.semanticDomainName builtin.Domain) builtin.Name
+                | CpsIntrinsic i -> sprintf "%A" i
+            p.Next(depth, body, sprintf "let %s = %s(%s)" (label x) primStr (values args))
+        | CpsLetCont(name, pars, kind, contBody, body) ->
+            let kindStr = match kind with OneShot -> "oneshot" | Escaping -> "escaping"
+            p.Split(depth, sprintf "letcont[%s] %s(%s) =" kindStr (label name) (names pars), contBody, "in\n", depth, body)
+        | CpsAppCont(cont, args) -> p.Text(sprintf "%s(%s)" (label cont) (values args))
+        | CpsIfTaggedBool(c, t, f) ->
+            p.Split(depth, sprintf "if[js-bool] %s then" (prettyValue c), t, "else\n", depth + 1, f)
+        | CpsIfRawBool(c, t, f) ->
+            p.Split(depth, sprintf "if[raw-bool] %s then" (prettyValue c), t, "else\n", depth + 1, f)
+        | CpsAppFun(f, args, k) -> p.Text(sprintf "call %s(%s) -> %s" (label f) (values args) (label k))
+        | CpsLetRec(funs, body) ->
+            p.Text("letrec\n")
+            p.PushNode(depth, body)
+            p.PushIndented(depth, "in\n")
+            p.PushText("\n")
+            let mutable separator = false
+            for f in List.rev funs do
+                if separator then p.PushText("\n")
+                p.PushNode(depth + 2, f.Body)
+                p.PushIndented(depth + 1, sprintf "fun %s(%s) =\n" (label f.Name) (names f.Params))
+                separator <- true
+        | CpsHalt v -> p.Text(sprintf "halt %s" (prettyValue v))
+        | CpsTry(body, catches, catchAll) ->
+            p.Text("try {\n")
+            match catchAll with
+            | Some h ->
+                p.PushNode(depth + 1, h)
+                p.PushIndented(depth, "catch_all:\n")
+            | None -> ()
+            for tag, pars, h in List.rev catches do
+                p.PushNode(depth + 1, h)
+                p.PushIndented(depth, sprintf "catch #%d(%s):\n" tag (names pars))
+            p.PushIndented(depth, "} ")
+            p.PushNode(depth + 1, body)
+        | CpsThrow(tag, payload) -> p.Text(sprintf "throw #%d(%s)" tag (values payload))
+        | CpsLetLoad(x, w, _, ptr, body) ->
+            p.Next(depth, body, sprintf "let %s = load[%A] %s" (label x) w (prettyValue ptr))
+        | CpsStore(w, ptr, v, body) ->
+            p.Next(depth, body, sprintf "store[%A] %s <- %s" w (prettyValue ptr) (prettyValue v))
+        | CpsLetMakeClosure(x, fn, caps, body) ->
+            p.Next(depth, body, sprintf "let %s = closure(%s, [%s])" (label x) (label fn) (values caps))
+        | CpsLetFuncAddr(x, fn, body) -> p.Next(depth, body, sprintf "let %s = &%s" (label x) (label fn))
+        | CpsLetJsNewArray(x, elems, body) -> p.Next(depth, body, sprintf "let %s = [%s]" (label x) (values elems))
+        | CpsLetJsPropGet(x, obj, prop, body) ->
+            p.Next(depth, body, sprintf "let %s = %s.%s" (label x) (prettyValue obj) prop)
+        | CpsPushCatch(handler, body) -> p.Next(depth, body, sprintf "push_catch %s" (label handler))
+        | CpsPopCatch body -> p.Next(depth, body, "pop_catch")
+        | CpsLetJsPropGetDyn(x, obj, key, body) ->
+            p.Next(depth, body, sprintf "let %s = %s[%s]" (label x) (prettyValue obj) (prettyValue key))
+        | CpsJsPropSet(obj, prop, v, body) ->
+            p.Next(depth, body, sprintf "%s.%s = %s" (prettyValue obj) prop (prettyValue v))
+        | CpsJsPropSetDyn(obj, key, v, body) ->
+            p.Next(depth, body, sprintf "%s[%s] = %s" (prettyValue obj) (prettyValue key) (prettyValue v))
+        | CpsLetICGet(x, obj, hash, _, body) ->
+            p.Next(depth, body, sprintf "let %s = ic_get(%s, 0x%X)" (label x) (prettyValue obj) hash)
+        | CpsLetAllocBox(x, init, body) -> p.Next(depth, body, sprintf "let %s = alloc_box(%s)" (label x) (prettyValue init))
+        | CpsLetLoadBox(x, bx, body) -> p.Next(depth, body, sprintf "let %s = load_box(%s)" (label x) (prettyValue bx))
+        | CpsStoreBox(bx, v, body) -> p.Next(depth, body, sprintf "store_box %s <- %s" (prettyValue bx) (prettyValue v))
+        | CpsLetEnvGet(x, slot, body) -> p.Next(depth, body, sprintf "let %s = env[%d]" (label x) slot)
+        | CpsAppFunIndirect(addr, args, k) ->
+            p.Text(sprintf "call_indirect %s(%s) -> %s" (prettyValue addr) (values args) (label k))
+        | CpsAppJsFun(f, args, k) -> p.Text(sprintf "js_call %s(%s) -> %s" (label f) (values args) (label k))
+        | CpsAppJsFunIndirect(addr, args, k) ->
+            p.Text(sprintf "js_call_indirect %s(%s) -> %s" (prettyValue addr) (values args) (label k))
+        | CpsAppJsClosure(clo, args, k) ->
+            p.Text(sprintf "js_closure_call %s(%s) -> %s" (prettyValue clo) (values args) (label k))
+        | CpsAppInternalClosure(clo, args, k) ->
+            p.Text(sprintf "internal_closure_call %s(%s) -> %s" (prettyValue clo) (values args) (label k)))
+
+let prettyExpr (indent: string) (e: CpsExpr) : string =
+    use writer = new System.IO.StringWriter()
+    writePrettyExpr writer indent e
+    writer.ToString()
