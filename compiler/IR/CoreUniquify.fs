@@ -232,16 +232,29 @@ module internal Walk =
     let mapFlatTerm flattenSequence skip expr stmt catchName root =
         mapTerm flattenSequence skip expr stmt (fun () -> 0) ignore id catchName (fun _ _ -> ()) root
 
-let private maxNsExpr e =
-    let children = function
-        | C.ECall(_, xs) | C.ERuntimeCall(_, xs) | C.EJsCall(_, xs) | C.EJsClosureCall(_, xs)
-        | C.EInternalClosureCall(_, xs, _) | C.EPlainClosureCall(_, xs, _) -> xs
-        | node -> Walk.operands node
-    let mutable maximum = 0
-    Walk.existsExpr children (fun node ->
-        match node with C.EVar v | C.EFuncAddr v -> maximum <- max maximum (Ident.ns v) | _ -> ()
-        false) e |> ignore
-    maximum
+let private maxNsExpr root =
+    match root with
+    | C.EVar v | C.EFuncAddr v -> Ident.ns v
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EEnvGet _ -> 0
+    | _ ->
+        let mutable maximum = 0
+        let work = System.Collections.Generic.Stack<C.Expr>()
+        work.Push root
+        while work.Count > 0 do
+            match work.Pop() with
+            | C.EVar v | C.EFuncAddr v -> maximum <- max maximum (Ident.ns v)
+            | C.EPrim(_, xs) | C.EJsPrim(_, xs) | C.EJsNewArray xs
+            | C.EBuiltin(_, xs) | C.ESemanticBuiltin(_, xs) | C.EIntrinsic(_, xs)
+            | C.EMakeClosure(_, xs)
+            | C.ECall(_, xs) | C.ERuntimeCall(_, xs) | C.EJsCall(_, xs) | C.EJsClosureCall(_, xs)
+            | C.EInternalClosureCall(_, xs, _) | C.EPlainClosureCall(_, xs, _) ->
+                // The original namespace scan reads arguments, not call targets.
+                for x in xs do work.Push x
+            | C.ELoad(_, _, x) | C.EAllocBox x | C.ELoadBox x
+            | C.EJsPropGet(x, _) | C.EICGet(x, _, _) -> work.Push x
+            | C.EJsPropGetDyn(x, y) -> work.Push x; work.Push y
+            | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EEnvGet _ -> ()
+        maximum
 
 let private maxNsStmt (s: C.Stmt) : int =
     match s with
@@ -269,33 +282,38 @@ let private maxNsTerm t =
     maximum
 
 let private rewriteExpr (env: Env) e =
-    let children = function C.EBuiltin _ -> [] | node -> Walk.operands node
-    let rebuild re e =
-        match e with
-        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
-        | C.EVar v -> C.EVar(lookup env v)
-        | C.EPrim(op, args) -> C.EPrim(op, args |> List.map re)
-        | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map re)
-        | C.ELoad(w, k, ptr) -> C.ELoad(w, k, re ptr)
-        | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
-        | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
-        | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map re)
-        | C.EFuncAddr f -> C.EFuncAddr(lookup env f)
-        | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
-        | C.ECall(f, args) -> C.ECall(re f, args |> List.map re)
-        | C.ERuntimeCall(f, args) -> C.ERuntimeCall(re f, args |> List.map re)
-        | C.EJsCall(f, args) -> C.EJsCall(re f, args |> List.map re)
-        | C.EJsClosureCall(f, args) -> C.EJsClosureCall(re f, args |> List.map re)
-        | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(re f, args |> List.map re, result)
-        | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(re f, args |> List.map re, result)
-        | C.EBuiltin(name, _) -> legacyBuiltinError "CoreUniquify" name
-        | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map re)
-        | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map re)
-        | C.EMakeClosure(f, caps) -> C.EMakeClosure(lookup env f, caps |> List.map re)
-        | C.EEnvGet _ -> e
-        | C.EAllocBox init -> C.EAllocBox(re init)
-        | C.ELoadBox box -> C.ELoadBox(re box)
-    Walk.mapExpr children rebuild e
+    match e with
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EEnvGet _ -> e
+    | C.EVar v -> C.EVar(lookup env v)
+    | C.EFuncAddr f -> C.EFuncAddr(lookup env f)
+    | _ ->
+        let children = function C.EBuiltin _ -> [] | node -> Walk.operands node
+        let rebuild re e =
+            match e with
+            | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
+            | C.EVar v -> C.EVar(lookup env v)
+            | C.EPrim(op, args) -> C.EPrim(op, args |> List.map re)
+            | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map re)
+            | C.ELoad(w, k, ptr) -> C.ELoad(w, k, re ptr)
+            | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
+            | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
+            | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map re)
+            | C.EFuncAddr f -> C.EFuncAddr(lookup env f)
+            | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
+            | C.ECall(f, args) -> C.ECall(re f, args |> List.map re)
+            | C.ERuntimeCall(f, args) -> C.ERuntimeCall(re f, args |> List.map re)
+            | C.EJsCall(f, args) -> C.EJsCall(re f, args |> List.map re)
+            | C.EJsClosureCall(f, args) -> C.EJsClosureCall(re f, args |> List.map re)
+            | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(re f, args |> List.map re, result)
+            | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(re f, args |> List.map re, result)
+            | C.EBuiltin(name, _) -> legacyBuiltinError "CoreUniquify" name
+            | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map re)
+            | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map re)
+            | C.EMakeClosure(f, caps) -> C.EMakeClosure(lookup env f, caps |> List.map re)
+            | C.EEnvGet _ -> e
+            | C.EAllocBox init -> C.EAllocBox(re init)
+            | C.ELoadBox box -> C.ELoadBox(re box)
+        Walk.mapExpr children rebuild e
 
 let private rewriteStmt (gen: FreshGen) (env: Env) (s: C.Stmt) : C.Stmt =
     match s with
