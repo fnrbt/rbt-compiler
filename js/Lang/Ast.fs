@@ -321,243 +321,231 @@ let private isCompatibilityBuiltinName (name: string) =
             i <- i + 1
         ok
 
-let rec private rewriteExpr (expr: Expr) : Expr =
-    match expr with
-    | ECall(EVar name, args) when name.Length > 1 && name.[0] = '$' ->
-        EBuiltinCall(name.Substring(1), args |> List.map rewriteExpr)
-    | ECall(EVar name, args) when name.Length > 2 && name.[0] = '_' && name.[1] = '_' && isCompatibilityBuiltinName name ->
-        EBuiltinCall(name.Substring(2), args |> List.map rewriteExpr)
-    | ECall(fn, args) -> ECall(rewriteExpr fn, args |> List.map rewriteExpr)
-    | ENew(ctor, args) -> ENew(rewriteExpr ctor, args |> List.map rewriteExpr)
-    | EBinary(op, a, b) -> EBinary(op, rewriteExpr a, rewriteExpr b)
-    | EUnary(op, e) -> EUnary(op, rewriteExpr e)
-    | EProperty(obj, name) -> EProperty(rewriteExpr obj, name)
-    | EIndex(obj, idx) -> EIndex(rewriteExpr obj, rewriteExpr idx)
-    | EObject props -> EObject(props |> List.map (fun (k, v) ->
-        let k' = match k with PropExpr e -> PropExpr(rewriteExpr e) | other -> other
-        (k', rewriteExpr v)))
-    | EArray items -> EArray(items |> List.map rewriteExpr)
-    | EAssign(lhs, rhs) -> EAssign(rewriteExpr lhs, rewriteExpr rhs)
-    | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteExpr lhs, rewriteExpr rhs)
-    | ETernary(c, t, f) -> ETernary(rewriteExpr c, rewriteExpr t, rewriteExpr f)
-    | EFunction(name, parms, body) -> EFunction(name, parms, body |> List.map rewriteStmt)
-    | EArrowFunction(parms, body) -> EArrowFunction(parms, body |> List.map rewriteStmt)
-    | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, body |> List.map rewriteStmt)
-    | EAsyncArrowFunction(parms, body) -> EAsyncArrowFunction(parms, body |> List.map rewriteStmt)
-    | EGeneratorFunction(name, parms, body) -> EGeneratorFunction(name, parms, body |> List.map rewriteStmt)
-    | EAwait e -> EAwait(rewriteExpr e)
-    | EYield e -> EYield(rewriteExpr e)
-    | EYieldStar e -> EYieldStar(rewriteExpr e)
-    | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, exprs |> List.map rewriteExpr)
-    | ESpread e -> ESpread(rewriteExpr e)
-    | EComma exprs -> EComma(exprs |> List.map rewriteExpr)
-    | EBuiltinCall(name, args) -> EBuiltinCall(name, args |> List.map rewriteExpr)
-    | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _ | EPrivateSymbol _ | EIntrinsic _ -> expr
-
-and private rewriteStmt (stmt: Stmt) : Stmt =
-    match stmt with
-    | SVar(name, Some e) -> SVar(name, Some(rewriteExpr e))
-    | SLet(name, Some e) -> SLet(name, Some(rewriteExpr e))
-    | SConst(name, e) -> SConst(name, rewriteExpr e)
-    | SSyntheticDecl(name, e) -> SSyntheticDecl(name, rewriteExpr e)
-    | SExpr e -> SExpr(rewriteExpr e)
-    | SBlock stmts -> SBlock(stmts |> List.map rewriteStmt)
-    | SSeq stmts -> SSeq(stmts |> List.map rewriteStmt)
-    | SIf(cond, t, e) -> SIf(rewriteExpr cond, rewriteStmt t, e |> Option.map rewriteStmt)
-    | SWhile(cond, body) -> SWhile(rewriteExpr cond, rewriteStmt body)
-    | SDoWhile(body, cond) -> SDoWhile(rewriteStmt body, rewriteExpr cond)
-    | SFor(init, cond, incr, body) ->
-        SFor(init |> Option.map rewriteStmt, cond |> Option.map rewriteExpr, incr |> Option.map rewriteExpr, rewriteStmt body)
-    | SForIn(v, obj, body) -> SForIn(v, rewriteExpr obj, rewriteStmt body)
-    | SForOf(v, iter, body) -> SForOf(v, rewriteExpr iter, rewriteStmt body)
-    | SFunction(name, parms, body) -> SFunction(name, parms, body |> List.map rewriteStmt)
-    | SAsyncFunction(name, parms, body) -> SAsyncFunction(name, parms, body |> List.map rewriteStmt)
-    | SGeneratorFunction(name, parms, body) -> SGeneratorFunction(name, parms, body |> List.map rewriteStmt)
-    | SReturn(Some e) -> SReturn(Some(rewriteExpr e))
-    | SThrow e -> SThrow(rewriteExpr e)
-    | SLabel(lbl, s) -> SLabel(lbl, rewriteStmt s)
-    | STry(body, exn, catch, fin) ->
-        STry(body |> List.map rewriteStmt, exn, catch |> List.map rewriteStmt, fin |> Option.map (List.map rewriteStmt))
-    | SSwitch(e, cases) ->
-        SSwitch(rewriteExpr e, cases |> List.map (fun c ->
-            { Test = c.Test |> Option.map rewriteExpr; Body = c.Body |> List.map rewriteStmt }))
-    | SWith(e, body) -> SWith(rewriteExpr e, body |> List.map rewriteStmt)
-    | SExport(ExportDecl s) -> SExport(ExportDecl(rewriteStmt s))
-    | SExportDefault e -> SExportDefault(rewriteExpr e)
-    | other -> other
-
-/// Rewrite a program's $name(...) calls into EBuiltinCall nodes (for prelude compilation)
-let rewriteBuiltins (program: Program) : Program =
-    program |> List.map rewriteStmt
-
-// ============================================================================
-// With Statement Desugaring
-// ============================================================================
-
-/// Collect all names declared directly in a statement list (var, let, const, function).
-/// These are local bindings and should NOT be rewritten by with-desugaring.
 let private collectDeclaredNamesInBody (stmts: Stmt list) : Set<string> =
-    let names = ResizeArray<string>()
-    let rec walkStmt s =
-        match s with
-        | SVar(name, _) | SLet(name, _) | SConst(name, _) | SSyntheticDecl(name, _) -> names.Add(name)
-        | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> names.Add(name)
-        | SBlock stmts | SSeq stmts -> stmts |> List.iter walkStmt
-        | SIf(_, t, e) -> walkStmt t; e |> Option.iter walkStmt
-        | SWhile(_, body) | SDoWhile(body, _) -> walkStmt body
-        | SFor(init, _, _, body) -> init |> Option.iter walkStmt; walkStmt body
+    let mutable names = Set.empty
+    let pending = System.Collections.Generic.Stack<Stmt>()
+    let push s = pending.Push s
+    List.iter push stmts
+    while pending.Count <> 0 do
+        match pending.Pop() with
+        | SVar(n, _) | SLet(n, _) | SConst(n, _) | SSyntheticDecl(n, _)
+        | SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) -> names <- Set.add n names
+        | SBlock body | SSeq body -> List.iter push body
+        | SIf(_, yes, no) -> push yes; Option.iter push no
+        | SWhile(_, body) | SDoWhile(body, _) | SLabel(_, body) -> push body
+        | SFor(init, _, _, body) -> Option.iter push init; push body
         | SForIn(v, _, body) | SForOf(v, _, body) ->
-            (match v with ForVar n | ForLet n | ForConst n -> names.Add(n) | ForExisting _ -> ())
-            walkStmt body
-        | STry(tb, ev, cb, fb) ->
-            tb |> List.iter walkStmt; names.Add(ev); cb |> List.iter walkStmt
-            fb |> Option.iter (List.iter walkStmt)
-        | SSwitch(_, cases) -> cases |> List.iter (fun c -> c.Body |> List.iter walkStmt)
-        | SLabel(_, inner) -> walkStmt inner
+            match v with
+            | ForVar n | ForLet n | ForConst n -> names <- Set.add n names
+            | ForExisting _ -> ()
+            push body
+        | STry(body, n, handler, cleanup) ->
+            names <- Set.add n names
+            List.iter push body; List.iter push handler; Option.iter (List.iter push) cleanup
+        | SSwitch(_, cases) -> for c in cases do List.iter push c.Body
         | _ -> ()
-    stmts |> List.iter walkStmt
-    Set.ofSeq names
+    names
 
-/// Desugar with(obj) { body } at the AST level.
-/// Rewrites EVar "x" → ("x" in __with ? __with.x : x) for free references in body.
-/// Assignments EAssign(EVar "x", rhs) → ("x" in __with ? (__with.x = rhs) : (x = rhs)).
-/// Function/arrow parameters and local declarations shadow the with scope.
-/// `enclosingScope` contains names from enclosing scopes (parameters, vars) that should not be rewritten.
+// Both rewrites copy the same syntax, but with different lexical boundaries.
+// Keep children on two typed result stacks; a finish frame records the first
+// child slot on each. No recursive callbacks, including inside list maps.
+type private Rewrite = Builtins | WithObject of string * Expr
+type private RewriteFrame =
+    | VisitExpr of Set<string> * Expr
+    | VisitStmt of Set<string> * Stmt
+    | FinishExpr of Expr * int * int
+    | FinishStmt of Stmt * int * int
+    | FinishFreeAssign of Expr * string
+    | FinishFreeCall of string * int
+
+let private rewriteSyntax mode initialScope (program: Stmt list) =
+    let work = ResizeArray<RewriteFrame>()
+    let exprs = ResizeArray<Expr>()
+    let stmts = ResizeArray<Stmt>()
+    let push f = work.Add f
+    let mutable ep = 0
+    let mutable sp = 0
+    let takeExpr (_: Expr) = let v = exprs.[ep] in ep <- ep + 1; v
+    let takeStmt (_: Stmt) = let v = stmts.[sp] in sp <- sp + 1; v
+    let functionScope scope name parms body =
+        match mode with
+        | Builtins -> scope
+        | WithObject _ ->
+            let locals = parms |> List.fold (fun st (p:string) -> Set.add (if p.StartsWith("...") then p.Substring 3 else p) st) scope
+            Set.union (match name with Some n -> Set.add n locals | None -> locals) (collectDeclaredNamesInBody body)
+    let mutable withName = ""
+    let mutable withObj = EUndefined
+    match mode with WithObject(n,obj) -> withName <- n; withObj <- obj | Builtins -> ()
+    let free scope name = match mode with WithObject _ -> name <> withName && not (Set.contains name scope) | Builtins -> false
+    let guard n yes no = ETernary(EBinary(In, EString n, withObj), yes, no)
+    let reverseChildren start = if work.Count > start + 1 then work.Reverse(start, work.Count - start)
+    for stmt in program do push (VisitStmt(initialScope, stmt))
+    reverseChildren 0
+    while work.Count <> 0 do
+        let last = work.Count - 1
+        let frame = work.[last]
+        work.RemoveAt last
+        match frame with
+        | VisitExpr(scope, x) ->
+            let ve x = push (VisitExpr(scope, x))
+            match x with
+            | EVar n when free scope n -> exprs.Add(guard n (EProperty(withObj,n)) x)
+            | EUnary(Delete,EVar n) when free scope n -> exprs.Add(guard n (EUnary(Delete,EProperty(withObj,n))) x)
+            | EAssign(EVar n,rhs) | ECompoundAssign(_,EVar n,rhs) when free scope n ->
+                push (FinishFreeAssign(x,n)); ve rhs
+            | ECall(EVar n,args) when free scope n ->
+                push (FinishFreeCall(n,exprs.Count))
+                let start = work.Count
+                List.iter ve args
+                reverseChildren start
+            | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _ | EPrivateSymbol _ | EIntrinsic _ -> exprs.Add x
+            | _ ->
+                push (FinishExpr(x,exprs.Count,stmts.Count))
+                let start = work.Count
+                match x with
+                | EBinary(_,a,b) | EAssign(a,b) | ECompoundAssign(_,a,b) | EIndex(a,b) -> ve a; ve b
+                | EUnary(_,a) | EProperty(a,_) | EAwait a | EYield a | EYieldStar a | ESpread a -> ve a
+                | ECall(fn,args) | ENew(fn,args) -> ve fn; List.iter ve args
+                | EObject props ->
+                    for k,v in props do
+                        match k with PropExpr a -> ve a | _ -> ()
+                        ve v
+                | EArray xs | EComma xs | EBuiltinCall(_,xs) | ETemplateLiteral(_,xs) -> List.iter ve xs
+                | ETernary(c,t,f) -> ve c; ve t; ve f
+                | EFunction(n,ps,b) | EAsyncFunction(n,ps,b) | EGeneratorFunction(n,ps,b) ->
+                    let sc = functionScope scope n ps b
+                    for stmt in b do push (VisitStmt(sc,stmt))
+                | EArrowFunction(ps,b) | EAsyncArrowFunction(ps,b) ->
+                    let sc = functionScope scope None ps b
+                    for stmt in b do push (VisitStmt(sc,stmt))
+                | _ -> invalidOp "unexpected expression rewrite frame"
+                reverseChildren start
+        | FinishFreeAssign(lhs,n) ->
+            let i = exprs.Count - 1
+            let rhs = exprs.[i]
+            let assign target = match lhs with ECompoundAssign(op,_,_) -> ECompoundAssign(op,target,rhs) | _ -> EAssign(target,rhs)
+            exprs.[i] <- guard n (assign (EProperty(withObj,n))) (assign (EVar n))
+        | FinishFreeCall(n,start) ->
+            let mutable args = []
+            for i = exprs.Count - 1 downto start do args <- exprs.[i] :: args
+            exprs.RemoveRange(start,exprs.Count - start)
+            exprs.Add(guard n (ECall(EProperty(withObj,n),args)) (ECall(EVar n,args)))
+        | FinishExpr(x,ei,si) ->
+            ep <- ei; sp <- si
+            let value =
+                match x with
+                | ECall(fn, args) ->
+                    let callee = takeExpr fn
+                    let args = List.map takeExpr args
+                    match mode,fn with
+                    | Builtins,EVar name when name.Length > 1 && name.[0] = '$' -> EBuiltinCall(name.Substring(1),args)
+                    | Builtins,EVar name when name.StartsWith("__",System.StringComparison.Ordinal) && isCompatibilityBuiltinName name -> EBuiltinCall(name.Substring(2),args)
+                    | _ -> ECall(callee,args)
+                | ENew(ctor, args) -> ENew(takeExpr ctor, args |> List.map takeExpr)
+                | EBinary(op, a, b) -> EBinary(op, takeExpr a, takeExpr b)
+                | EUnary(op, e) -> EUnary(op, takeExpr e)
+                | EProperty(obj, name) -> EProperty(takeExpr obj, name)
+                | EIndex(obj, idx) -> EIndex(takeExpr obj, takeExpr idx)
+                | EObject props -> EObject(props |> List.map (fun (k, v) ->
+                    let k' = match k with PropExpr e -> PropExpr(takeExpr e) | other -> other
+                    (k', takeExpr v)))
+                | EArray items -> EArray(items |> List.map takeExpr)
+                | EAssign(lhs, rhs) -> EAssign(takeExpr lhs, takeExpr rhs)
+                | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, takeExpr lhs, takeExpr rhs)
+                | ETernary(c, t, f) -> ETernary(takeExpr c, takeExpr t, takeExpr f)
+                | EFunction(name, parms, body) -> EFunction(name, parms, body |> List.map takeStmt)
+                | EArrowFunction(parms, body) -> EArrowFunction(parms, body |> List.map takeStmt)
+                | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, body |> List.map takeStmt)
+                | EAsyncArrowFunction(parms, body) -> EAsyncArrowFunction(parms, body |> List.map takeStmt)
+                | EGeneratorFunction(name, parms, body) -> EGeneratorFunction(name, parms, body |> List.map takeStmt)
+                | EAwait e -> EAwait(takeExpr e)
+                | EYield e -> EYield(takeExpr e)
+                | EYieldStar e -> EYieldStar(takeExpr e)
+                | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, exprs |> List.map takeExpr)
+                | ESpread e -> ESpread(takeExpr e)
+                | EComma exprs -> EComma(exprs |> List.map takeExpr)
+                | EBuiltinCall(name, args) -> EBuiltinCall(name, args |> List.map takeExpr)
+                | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _ | EPrivateSymbol _ | EIntrinsic _ -> x
+            exprs.RemoveRange(ei,exprs.Count - ei)
+            stmts.RemoveRange(si,stmts.Count - si)
+            exprs.Add value
+        | VisitStmt(scope,x) ->
+            match x,mode with
+            | (SExport _ | SExportDefault _), WithObject _ -> stmts.Add x
+            | _ ->
+                push (FinishStmt(x,exprs.Count,stmts.Count))
+                let start = work.Count
+                let ve x = push (VisitExpr(scope,x))
+                let vs x = push (VisitStmt(scope,x))
+                match x with
+                | SVar(_,v) | SLet(_,v) | SReturn v -> Option.iter ve v
+                | SConst(_,v) | SSyntheticDecl(_,v) | SExpr v | SThrow v | SExportDefault v -> ve v
+                | SBlock b | SSeq b -> List.iter vs b
+                | SWith(e,b) -> ve e; List.iter vs b
+                | SIf(c,t,f) -> ve c; vs t; Option.iter vs f
+                | SWhile(c,b) | SForIn(_,c,b) | SForOf(_,c,b) -> ve c; vs b
+                | SDoWhile(b,c) -> vs b; ve c
+                | SFor(i,c,p,b) -> Option.iter vs i; Option.iter ve c; Option.iter ve p; vs b
+                | SFunction(n,p,b) | SAsyncFunction(n,p,b) | SGeneratorFunction(n,p,b) ->
+                    let sc = functionScope scope (Some n) p b
+                    for stmt in b do push (VisitStmt(sc,stmt))
+                | SLabel(_,b) | SExport(ExportDecl b) -> vs b
+                | STry(b,n,h,f) ->
+                    List.iter vs b
+                    let sc = match mode with Builtins -> scope | WithObject _ -> Set.add n scope
+                    for stmt in h do push (VisitStmt(sc,stmt))
+                    Option.iter (List.iter vs) f
+                | SSwitch(e,cases) ->
+                    ve e
+                    for c in cases do
+                        Option.iter ve c.Test
+                        List.iter vs c.Body
+                | SImport _ | SExport _ | SBreak _ | SContinue _ | SEmpty -> ()
+                reverseChildren start
+        | FinishStmt(x,ei,si) ->
+            ep <- ei; sp <- si
+            let value =
+                match x with
+                | SVar(name, Some e) -> SVar(name, Some(takeExpr e))
+                | SLet(name, Some e) -> SLet(name, Some(takeExpr e))
+                | SConst(name, e) -> SConst(name, takeExpr e)
+                | SSyntheticDecl(name, e) -> SSyntheticDecl(name, takeExpr e)
+                | SExpr e -> SExpr(takeExpr e)
+                | SBlock stmts -> SBlock(stmts |> List.map takeStmt)
+                | SSeq stmts -> SSeq(stmts |> List.map takeStmt)
+                | SIf(cond, t, e) -> SIf(takeExpr cond, takeStmt t, e |> Option.map takeStmt)
+                | SWhile(cond, body) -> SWhile(takeExpr cond, takeStmt body)
+                | SDoWhile(body, cond) -> SDoWhile(takeStmt body, takeExpr cond)
+                | SFor(init, cond, incr, body) ->
+                    SFor(init |> Option.map takeStmt, cond |> Option.map takeExpr, incr |> Option.map takeExpr, takeStmt body)
+                | SForIn(v, obj, body) -> SForIn(v, takeExpr obj, takeStmt body)
+                | SForOf(v, iter, body) -> SForOf(v, takeExpr iter, takeStmt body)
+                | SFunction(name, parms, body) -> SFunction(name, parms, body |> List.map takeStmt)
+                | SAsyncFunction(name, parms, body) -> SAsyncFunction(name, parms, body |> List.map takeStmt)
+                | SGeneratorFunction(name, parms, body) -> SGeneratorFunction(name, parms, body |> List.map takeStmt)
+                | SReturn(Some e) -> SReturn(Some(takeExpr e))
+                | SThrow e -> SThrow(takeExpr e)
+                | SLabel(lbl, s) -> SLabel(lbl, takeStmt s)
+                | STry(body, exn, catch, fin) ->
+                    STry(body |> List.map takeStmt, exn, catch |> List.map takeStmt, fin |> Option.map (List.map takeStmt))
+                | SSwitch(e, cases) ->
+                    SSwitch(takeExpr e, cases |> List.map (fun c ->
+                        { Test = c.Test |> Option.map takeExpr; Body = c.Body |> List.map takeStmt }))
+                | SWith(e, body) -> SWith(takeExpr e, body |> List.map takeStmt)
+                | SExport(ExportDecl s) -> SExport(ExportDecl(takeStmt s))
+                | SExportDefault e -> SExportDefault(takeExpr e)
+                | other -> other
+            exprs.RemoveRange(ei,exprs.Count - ei)
+            stmts.RemoveRange(si,stmts.Count - si)
+            stmts.Add value
+    List.ofSeq stmts
+
+/// Rewrite prelude calls to engine builtins.
+let rewriteBuiltins (program: Program) : Program = rewriteSyntax Builtins Set.empty program
+
+/// Desugar free references in a with body, preserving lexical bindings and method receivers.
 let desugarWithBody (withVarName: string) (enclosingScope: Set<string>) (body: Stmt list) : Stmt list =
-    let topDeclared = Set.union enclosingScope (collectDeclaredNamesInBody body)
-    let withObj = EVar withVarName
-
-    /// Collect parameter names from a param list (stripping rest '...' prefix and destructuring)
-    let collectParamNames (parms: string list) =
-        parms |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-              |> Set.ofList
-
-    /// Collect names declared in a function body (var/let/const/function names)
-    let collectBodyDeclared (stmts: Stmt list) =
-        collectDeclaredNamesInBody stmts
-
-    let rec rExpr (excluded: Set<string>) (expr: Expr) : Expr =
-        let shouldRewrite name =
-            name <> withVarName && not (Set.contains name excluded)
-        match expr with
-        | EVar name when shouldRewrite name ->
-            ETernary(
-                EBinary(In, EString name, withObj),
-                EProperty(withObj, name),
-                EVar name)
-        | EUnary(Delete, EVar name) when shouldRewrite name ->
-            ETernary(
-                EBinary(In, EString name, withObj),
-                EUnary(Delete, EProperty(withObj, name)),
-                EUnary(Delete, EVar name))
-        | EAssign(EVar name, rhs) when shouldRewrite name ->
-            let rhs' = rExpr excluded rhs
-            ETernary(
-                EBinary(In, EString name, withObj),
-                EAssign(EProperty(withObj, name), rhs'),
-                EAssign(EVar name, rhs'))
-        | ECompoundAssign(op, EVar name, rhs) when shouldRewrite name ->
-            let rhs' = rExpr excluded rhs
-            ETernary(
-                EBinary(In, EString name, withObj),
-                ECompoundAssign(op, EProperty(withObj, name), rhs'),
-                ECompoundAssign(op, EVar name, rhs'))
-        // Method calls: preserve this binding — greet() → (in obj ? obj.greet() : greet())
-        | ECall(EVar name, args) when shouldRewrite name ->
-            let args' = args |> List.map (rExpr excluded)
-            ETernary(
-                EBinary(In, EString name, withObj),
-                ECall(EProperty(withObj, name), args'),
-                ECall(EVar name, args'))
-        | ECall(fn, args) -> ECall(rExpr excluded fn, args |> List.map (rExpr excluded))
-        | ENew(ctor, args) -> ENew(rExpr excluded ctor, args |> List.map (rExpr excluded))
-        | EBinary(op, a, b) -> EBinary(op, rExpr excluded a, rExpr excluded b)
-        | EUnary(op, e) -> EUnary(op, rExpr excluded e)
-        | EProperty(obj, name) -> EProperty(rExpr excluded obj, name)
-        | EIndex(obj, idx) -> EIndex(rExpr excluded obj, rExpr excluded idx)
-        | EObject props -> EObject(props |> List.map (fun (k, v) ->
-            let k' = match k with PropExpr e -> PropExpr(rExpr excluded e) | other -> other
-            (k', rExpr excluded v)))
-        | EArray items -> EArray(items |> List.map (rExpr excluded))
-        | EAssign(lhs, rhs) -> EAssign(rExpr excluded lhs, rExpr excluded rhs)
-        | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rExpr excluded lhs, rExpr excluded rhs)
-        | ETernary(c, t, f) -> ETernary(rExpr excluded c, rExpr excluded t, rExpr excluded f)
-        | EFunction(name, parms, body) ->
-            let innerExcl = Set.union excluded (collectParamNames parms)
-            let innerExcl = match name with Some n -> Set.add n innerExcl | None -> innerExcl
-            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
-            EFunction(name, parms, body |> List.map (rStmt innerExcl))
-        | EArrowFunction(parms, body) ->
-            let innerExcl = Set.union excluded (collectParamNames parms)
-            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
-            EArrowFunction(parms, body |> List.map (rStmt innerExcl))
-        | EAsyncFunction(name, parms, body) ->
-            let innerExcl = Set.union excluded (collectParamNames parms)
-            let innerExcl = match name with Some n -> Set.add n innerExcl | None -> innerExcl
-            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
-            EAsyncFunction(name, parms, body |> List.map (rStmt innerExcl))
-        | EAsyncArrowFunction(parms, body) ->
-            let innerExcl = Set.union excluded (collectParamNames parms)
-            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
-            EAsyncArrowFunction(parms, body |> List.map (rStmt innerExcl))
-        | EGeneratorFunction(name, parms, body) ->
-            let innerExcl = Set.union excluded (collectParamNames parms)
-            let innerExcl = match name with Some n -> Set.add n innerExcl | None -> innerExcl
-            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
-            EGeneratorFunction(name, parms, body |> List.map (rStmt innerExcl))
-        | EAwait e -> EAwait(rExpr excluded e)
-        | EYield e -> EYield(rExpr excluded e)
-        | EYieldStar e -> EYieldStar(rExpr excluded e)
-        | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, exprs |> List.map (rExpr excluded))
-        | ESpread e -> ESpread(rExpr excluded e)
-        | EComma exprs -> EComma(exprs |> List.map (rExpr excluded))
-        | EBuiltinCall(name, args) -> EBuiltinCall(name, args |> List.map (rExpr excluded))
-        | other -> other  // ENumber, EString, EBool, ENull, EUndefined, EThis, ERegex
-
-    and rStmt (excluded: Set<string>) (stmt: Stmt) : Stmt =
-        match stmt with
-        | SExpr e -> SExpr(rExpr excluded e)
-        | SVar(name, init) -> SVar(name, init |> Option.map (rExpr excluded))
-        | SLet(name, init) -> SLet(name, init |> Option.map (rExpr excluded))
-        | SConst(name, init) -> SConst(name, rExpr excluded init)
-        | SSyntheticDecl(name, init) -> SSyntheticDecl(name, rExpr excluded init)
-        | SReturn(Some e) -> SReturn(Some(rExpr excluded e))
-        | SBlock stmts -> SBlock(stmts |> List.map (rStmt excluded))
-        | SSeq stmts -> SSeq(stmts |> List.map (rStmt excluded))
-        | SIf(cond, t, e) -> SIf(rExpr excluded cond, rStmt excluded t, e |> Option.map (rStmt excluded))
-        | SWhile(cond, body) -> SWhile(rExpr excluded cond, rStmt excluded body)
-        | SDoWhile(body, cond) -> SDoWhile(rStmt excluded body, rExpr excluded cond)
-        | SFor(init, cond, incr, body) ->
-            SFor(init |> Option.map (rStmt excluded), cond |> Option.map (rExpr excluded), incr |> Option.map (rExpr excluded), rStmt excluded body)
-        | SForIn(v, obj, body) -> SForIn(v, rExpr excluded obj, rStmt excluded body)
-        | SForOf(v, iter, body) -> SForOf(v, rExpr excluded iter, rStmt excluded body)
-        | SFunction(name, parms, body) ->
-            let innerExcl = Set.union excluded (collectParamNames parms)
-            let innerExcl = Set.add name innerExcl
-            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
-            SFunction(name, parms, body |> List.map (rStmt innerExcl))
-        | SAsyncFunction(name, parms, body) ->
-            let innerExcl = Set.union excluded (collectParamNames parms)
-            let innerExcl = Set.add name innerExcl
-            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
-            SAsyncFunction(name, parms, body |> List.map (rStmt innerExcl))
-        | SGeneratorFunction(name, parms, body) ->
-            let innerExcl = Set.union excluded (collectParamNames parms)
-            let innerExcl = Set.add name innerExcl
-            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
-            SGeneratorFunction(name, parms, body |> List.map (rStmt innerExcl))
-        | SThrow e -> SThrow(rExpr excluded e)
-        | STry(tb, ev, cb, fb) ->
-            let catchExcl = Set.add ev excluded
-            STry(tb |> List.map (rStmt excluded), ev, cb |> List.map (rStmt catchExcl), fb |> Option.map (List.map (rStmt excluded)))
-        | SSwitch(expr, cases) ->
-            SSwitch(rExpr excluded expr, cases |> List.map (fun c ->
-                { Test = c.Test |> Option.map (rExpr excluded); Body = c.Body |> List.map (rStmt excluded) }))
-        | SLabel(lbl, s) -> SLabel(lbl, rStmt excluded s)
-        | SWith(e, b) -> SWith(rExpr excluded e, b |> List.map (rStmt excluded))
-        | other -> other
-
-    body |> List.map (rStmt topDeclared)
+    rewriteSyntax (WithObject(withVarName,EVar withVarName)) (Set.union enclosingScope (collectDeclaredNamesInBody body)) body
 
 /// Classify a program as Script or Module based on presence of import/export
 let classifySource (program: Program) : SourceType =
