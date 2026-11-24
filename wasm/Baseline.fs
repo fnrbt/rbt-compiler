@@ -290,9 +290,9 @@ let private opInfo (instr: Instr) : OpInfo voption =
         | ValueSome info -> ValueSome info
         | ValueNone -> BaselineFloat.classify instr
 
-/// Reject any instruction outside the admitted surface. Runs once for the whole
-/// body, including stack-polymorphic dead code (validated but never executed).
-let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (instr: Instr) =
+/// Admissibility of a single dead instruction; the sequence walker still
+/// visits every nested dead instruction and records its loops in preorder.
+let private scanDead (state: ScanState) (paramCount: int) (declared: int) (instr: Instr) =
     match instr with
     | Nop | Unreachable | Return | Br _ | BrIf _ | BrTable _ | Drop | Select -> ()
     | I32Const _ | I64Const _ | F32Const _ | F64Const _ -> ()
@@ -302,17 +302,8 @@ let rec private scanDead (state: ScanState) (paramCount: int) (declared: int) (i
     | MemorySize | MemoryGrow -> checkMemory state
     | Call target -> callInfo state target |> ignore
     | CallIndirect(typeIdx, tableIdx) -> indirectSignature state.Shape typeIdx tableIdx |> ignore
-    | Block(bt, body) ->
-        blockResult bt |> ignore
-        for nested in body do scanDead state paramCount declared nested
-    | Loop(bt, body) ->
-        let hasResult = blockResult bt
-        recordLoop state instr false -1 hasResult
-        for nested in body do scanDead state paramCount declared nested
-    | If(bt, yes, no) ->
-        blockResult bt |> ignore
-        for nested in yes do scanDead state paramCount declared nested
-        for nested in no do scanDead state paramCount declared nested
+    | Block(bt, _) | If(bt, _, _) -> blockResult bt |> ignore
+    | Loop(bt, _) -> recordLoop state instr false -1 (blockResult bt)
     | other ->
         match opInfo other with
         | ValueSome _ -> ()
@@ -332,6 +323,11 @@ let private pushFrame (state: ScanState) (top: int) (frame: ScanFrame) =
     if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
     state.Frames.[top] <- frame
 
+type private ScanFinish =
+    | ScanExit of Instr * int * Instr list
+    | ScanOtherArm of int * Instr list
+    | ScanJoin of bool
+
 /// Linear structured walk: validates admissibility, records the maximum
 /// operand depth and the declared-local bound, matches every Loop node to its
 /// validated site metadata in pre-order, and computes whether each construct
@@ -339,12 +335,42 @@ let private pushFrame (state: ScanState) (top: int) (frame: ScanFrame) =
 /// - block: body falls through, or a branch targets the block's end;
 /// - if: either arm falls through, or a branch targets the if's end;
 /// - loop: the body falls through (a branch to the label is a backedge).
-let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (incoming: bool) (depth: int)
-                        (top: int) (instrs: Instr list) : int * bool =
+let private scanSeq (state: ScanState) (paramCount: int) (declared: int) (incoming: bool) (depth: int)
+                    (initialTop: int) (instrs: Instr list) : int * bool =
+    let pending = Stack<ScanFinish>()
+    let mutable top = initialTop
+    let mutable code = instrs
     let mutable d = depth
     let mutable live = incoming
-    for instr in instrs do
-        if live then
+    let enter instr kind result floor body =
+        pushFrame state top { Kind = kind; ExitTaken = false }
+        pending.Push(ScanExit(instr, floor + (if ValueOption.isSome result then 1 else 0), code))
+        top <- top + 1
+        code <- body
+        d <- floor
+    while not code.IsEmpty || pending.Count <> 0 do
+        match code with
+        | [] ->
+            match pending.Pop() with
+            | ScanOtherArm(floor, no) ->
+                pending.Push(ScanJoin live)
+                code <- no
+                d <- floor
+                live <- true
+            | ScanJoin thenLive -> live <- thenLive || live
+            | ScanExit(instr, afterDepth, rest) ->
+                top <- top - 1
+                let frame = state.Frames.[top]
+                live <- live || (frame.Kind <> FLoop && frame.ExitTaken)
+                state.Exits.[instr] <- live
+                d <- afterDepth
+                bumpDepth state d
+                code <- rest
+        | _ when not live ->
+            iterInstrsWithDepth (fun _ instr -> scanDead state paramCount declared instr) code
+            code <- []
+        | instr :: rest ->
+            code <- rest
             match instr with
             | Nop -> ()
             | I32Const _ | I64Const _ | F32Const _ | F64Const _ ->
@@ -375,39 +401,15 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
             | Drop -> d <- d - 1
             | Select -> d <- d - 2
             | Block(bt, body) ->
-                let hasResult = blockResult bt
-                let floor = d
-                let frame = { Kind = FBlock; ExitTaken = false }
-                pushFrame state top frame
-                let _, bodyLive = scanSeq state paramCount declared true floor (top + 1) body
-                let exitLive = bodyLive || frame.ExitTaken
-                state.Exits.[instr] <- exitLive
-                d <- floor + (if hasResult.IsSome then 1 else 0)
-                bumpDepth state d
-                live <- exitLive
+                enter instr FBlock (blockResult bt) d body
             | Loop(bt, body) ->
-                let hasResult = blockResult bt
-                let floor = d
-                recordLoop state instr true floor hasResult
-                let frame = { Kind = FLoop; ExitTaken = false }
-                pushFrame state top frame
-                let _, bodyLive = scanSeq state paramCount declared true floor (top + 1) body
-                state.Exits.[instr] <- bodyLive
-                d <- floor + (if hasResult.IsSome then 1 else 0)
-                bumpDepth state d
-                live <- bodyLive
+                let result = blockResult bt
+                recordLoop state instr true d result
+                enter instr FLoop result d body
             | If(bt, yes, no) ->
-                let hasResult = blockResult bt
                 let floor = d - 1
-                let frame = { Kind = FIf; ExitTaken = false }
-                pushFrame state top frame
-                let _, thenLive = scanSeq state paramCount declared true floor (top + 1) yes
-                let _, elseLive = scanSeq state paramCount declared true floor (top + 1) no
-                let exitLive = thenLive || elseLive || frame.ExitTaken
-                state.Exits.[instr] <- exitLive
-                d <- floor + (if hasResult.IsSome then 1 else 0)
-                bumpDepth state d
-                live <- exitLive
+                enter instr FIf (blockResult bt) floor yes
+                pending.Push(ScanOtherArm(floor, no))
             | Br depth ->
                 markExit state top depth
                 live <- false
@@ -439,8 +441,6 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
                     d <- d - info.Pops + info.Pushes
                     if info.Pushes > 0 then bumpDepth state d
                 | ValueNone -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
-        else
-            scanDead state paramCount declared instr
     d, live
 
 let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (calls: CallInfo[])
@@ -1072,105 +1072,25 @@ let private emitCallIndirect (state: EmitState) (typeIdx: int) (tableIdx: int) =
     state.Ctx.Chunk.Emit(X64.callReg Reg.RAX)
     emitCallResult state baseDepth arity target.Result
 
-let rec private emitSeq (state: EmitState) (top: int) (instrs: Instr list) : bool =
-    let mutable live = true
-    for instr in instrs do
-        if live then
-            match instr with
-            | Nop -> ()
-            | I32Const value ->
-                state.Ctx.Chunk.Emit(X64.movImm32 Reg.RAX (uint32 value))
-                pushTyped state I32
-            | I64Const value ->
-                state.Ctx.Chunk.Emit(X64.movImm64 Reg.RAX (uint64 value))
-                pushTyped state I64
-            | F32Const value ->
-                state.Ctx.Chunk.Emit(X64.movImm32 Reg.RAX (BitConverter.SingleToUInt32Bits value))
-                pushTyped state F32
-            | F64Const value ->
-                state.Ctx.Chunk.Emit(X64.movImm64 Reg.RAX (BitConverter.DoubleToUInt64Bits value))
-                pushTyped state F64
-            | LocalGet index -> emitLocalGet state index
-            | LocalSet index -> emitLocalSet state index
-            | LocalTee index -> emitLocalTee state index
-            | GlobalGet index -> emitGlobalGet state index
-            | GlobalSet index -> emitGlobalSet state index
-            | MemorySize -> emitMemorySize state
-            | MemoryGrow -> emitMemoryGrow state
-            | Drop -> state.Ctx.Depth <- state.Ctx.Depth - 1
-            | Select ->
-                // Stack: [a; b; cond]. Leave cond <> 0 ? a : b.
-                let t = state.Ctx.Types.[state.Ctx.Depth - 2]
-                loadRaw32 state.Ctx Reg.RDX (state.Ctx.Depth - 1)
-                loadSlot state Reg.RCX (state.Ctx.Depth - 2)
-                loadSlot state Reg.RAX (state.Ctx.Depth - 3)
-                state.Ctx.Chunk.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-                state.Ctx.Chunk.Emit(X64.cmove Reg.RAX Reg.RCX)
-                state.Ctx.Types.[state.Ctx.Depth - 3] <- t
-                if widthOf t = 4 then storeRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 3)
-                else storeRaw state.Ctx Reg.RAX (state.Ctx.Depth - 3)
-                state.Ctx.Depth <- state.Ctx.Depth - 2
-            | Block(bt, body) ->
-                emitBlock state top bt body
-                live <- constructExit state instr
-            | Loop(bt, body) ->
-                emitLoop state top instr bt body
-                live <- constructExit state instr
-            | If(bt, yes, no) ->
-                emitIf state top bt yes no
-                live <- constructExit state instr
-            | Br depth ->
-                emitBranchAction state top depth (state.Ctx.Depth - 1)
-                live <- false
-            | BrIf depth ->
-                let skip = newLabel state "br_if_skip"
-                loadRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
-                state.Ctx.Chunk.Emit(testRegReg Reg.RAX Reg.RAX)
-                state.Ctx.Chunk.Jump(X64.jeRel32 0, skip)
-                emitBranchAction state top depth (state.Ctx.Depth - 2)
-                state.Ctx.Chunk.Label skip
-                state.Ctx.Depth <- state.Ctx.Depth - 1
-            | BrTable(targets, fallback) ->
-                emitBrTable state top targets fallback
-                live <- false
-            | Call target -> emitCall state target
-            | CallIndirect(typeIdx, tableIdx) -> emitCallIndirect state typeIdx tableIdx
-            | Return ->
-                if state.ResultType.IsSome then loadSlot state Reg.RAX (state.Ctx.Depth - 1)
-                emitEpilogue state.Ctx.Chunk
-                live <- false
-            | Unreachable ->
-                state.Ctx.Chunk.Jump(X64.jmpRel32 0, "trapUnreachable")
-                live <- false
-            | other ->
-                if BaselineMemory.emit state.Ctx other then ()
-                elif BaselineInteger.emit state.Ctx other then ()
-                elif BaselineFloat.emit state.Ctx other then ()
-                else reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
-    live
-
-and private constructExit (state: EmitState) (instr: Instr) =
+let private constructExit (state: EmitState) (instr: Instr) =
     match state.Exits.TryGetValue instr with
     | true, exitLive -> exitLive
     | _ -> reject "construct reachability metadata is missing"
 
-and private emitBlock (state: EmitState) (top: int) (bt: BlockType) (body: Instr list) =
+let private enterBlock (state: EmitState) (top: int) (bt: BlockType) =
     let result = blockResult bt
     let floor = state.Ctx.Depth
     let endLabel = newLabel state "block_end"
     let frame = { Kind = FBlock; Floor = floor; Result = result; EndLabel = endLabel; StartLabel = "" }
     if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
     state.Frames.[top] <- frame
-    emitSeq state (top + 1) body |> ignore
-    // Normal fallthrough has left the result (if any) in the floor slot; every
-    // branch here moved it there before jumping.
-    state.Ctx.Chunk.Label endLabel
-    state.Ctx.Depth <- floor + (if result.IsSome then 1 else 0)
-    match result with
-    | ValueSome t -> state.Ctx.Types.[floor] <- t
-    | ValueNone -> ()
 
-and private emitLoop (state: EmitState) (top: int) (instr: Instr) (bt: BlockType) (body: Instr list) =
+type private EmitFinish =
+    | EmitExit of Instr * Instr list
+    | EmitOtherArm of string * Instr list
+    | EmitBackedge of HotEmit * int * string * ValType[]
+
+let private enterLoop (state: EmitState) (top: int) (instr: Instr) (bt: BlockType) =
     let result = blockResult bt
     let floor = state.Ctx.Depth
     let site =
@@ -1218,24 +1138,11 @@ and private emitLoop (state: EmitState) (top: int) (instr: Instr) (bt: BlockType
     state.Ctx.Chunk.Label startLabel
     emitFuelGuard state.Ctx.Chunk
     if hotBackedge.IsSome then state.Ctx.Chunk.Label bodyLabel
-    let bodyLive = emitSeq state (top + 1) body
     match hotBackedge with
-    | ValueSome (hot, ordinal) ->
-        // Fallthrough leaves the loop; the backedge trampoline is reachable
-        // only by a branch to this loop's label.
-        if bodyLive then state.Ctx.Chunk.Jump(X64.jmpRel32 0, endLabel)
-        state.Ctx.Chunk.Label branchLabel
-        emitHotBackedge state hot ordinal bodyLabel floor floorTypes
-    | ValueNone -> ()
-    // A loop falls out to after the loop; only an explicit branch to its label
-    // (or a nested branch) repeats the body.
-    state.Ctx.Chunk.Label endLabel
-    state.Ctx.Depth <- floor + (if result.IsSome then 1 else 0)
-    match result with
-    | ValueSome t -> state.Ctx.Types.[floor] <- t
-    | ValueNone -> ()
+    | ValueSome (hot, ordinal) -> ValueSome (EmitBackedge(hot, ordinal, bodyLabel, floorTypes))
+    | ValueNone -> ValueNone
 
-and private emitIf (state: EmitState) (top: int) (bt: BlockType) (yes: Instr list) (no: Instr list) =
+let private enterIf (state: EmitState) (top: int) (bt: BlockType) =
     let result = blockResult bt
     let floor = state.Ctx.Depth - 1
     let elseLabel = newLabel state "if_else"
@@ -1247,18 +1154,9 @@ and private emitIf (state: EmitState) (top: int) (bt: BlockType) (yes: Instr lis
     let frame = { Kind = FIf; Floor = floor; Result = result; EndLabel = endLabel; StartLabel = "" }
     if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
     state.Frames.[top] <- frame
-    let thenLive = emitSeq state (top + 1) yes
-    if thenLive then state.Ctx.Chunk.Jump(X64.jmpRel32 0, endLabel)
-    state.Ctx.Chunk.Label elseLabel
-    state.Ctx.Depth <- floor
-    emitSeq state (top + 1) no |> ignore
-    state.Ctx.Chunk.Label endLabel
-    state.Ctx.Depth <- floor + (if result.IsSome then 1 else 0)
-    match result with
-    | ValueSome t -> state.Ctx.Types.[floor] <- t
-    | ValueNone -> ()
+    elseLabel
 
-and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallback: int) =
+let private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallback: int) =
     let valueSlot = state.Ctx.Depth - 2
     loadRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
     let handlers = Dictionary<int, string>()
@@ -1277,6 +1175,121 @@ and private emitBrTable (state: EmitState) (top: int) (targets: int list) (fallb
     for KeyValue(depth, label) in handlers do
         state.Ctx.Chunk.Label label
         emitBranchAction state top depth valueSlot
+
+let private emitSeq (state: EmitState) (initialTop: int) (instrs: Instr list) : bool =
+    let pending = Stack<EmitFinish>()
+    let mutable top = initialTop
+    let mutable code = instrs
+    let mutable live = true
+    let enter instr body =
+        pending.Push(EmitExit(instr, code))
+        top <- top + 1
+        code <- body
+    while not code.IsEmpty || pending.Count <> 0 do
+        match code with
+        | [] ->
+            let frame = state.Frames.[top - 1]
+            match pending.Pop() with
+            | EmitOtherArm(elseLabel, no) ->
+                if live then state.Ctx.Chunk.Jump(X64.jmpRel32 0, frame.EndLabel)
+                state.Ctx.Chunk.Label elseLabel
+                state.Ctx.Depth <- frame.Floor
+                live <- true
+                code <- no
+            | EmitBackedge(hot, ordinal, bodyLabel, floorTypes) ->
+                if live then state.Ctx.Chunk.Jump(X64.jmpRel32 0, frame.EndLabel)
+                state.Ctx.Chunk.Label frame.StartLabel
+                emitHotBackedge state hot ordinal bodyLabel frame.Floor floorTypes
+            | EmitExit(instr, rest) ->
+                state.Ctx.Chunk.Label frame.EndLabel
+                state.Ctx.Depth <- frame.Floor
+                match frame.Result with
+                | ValueSome t ->
+                    state.Ctx.Types.[frame.Floor] <- t
+                    state.Ctx.Depth <- frame.Floor + 1
+                | ValueNone -> ()
+                top <- top - 1
+                live <- constructExit state instr
+                code <- rest
+        | _ when not live -> code <- []
+        | instr :: rest ->
+            code <- rest
+            match instr with
+            | Nop -> ()
+            | I32Const value ->
+                state.Ctx.Chunk.Emit(X64.movImm32 Reg.RAX (uint32 value))
+                pushTyped state I32
+            | I64Const value ->
+                state.Ctx.Chunk.Emit(X64.movImm64 Reg.RAX (uint64 value))
+                pushTyped state I64
+            | F32Const value ->
+                state.Ctx.Chunk.Emit(X64.movImm32 Reg.RAX (BitConverter.SingleToUInt32Bits value))
+                pushTyped state F32
+            | F64Const value ->
+                state.Ctx.Chunk.Emit(X64.movImm64 Reg.RAX (BitConverter.DoubleToUInt64Bits value))
+                pushTyped state F64
+            | LocalGet index -> emitLocalGet state index
+            | LocalSet index -> emitLocalSet state index
+            | LocalTee index -> emitLocalTee state index
+            | GlobalGet index -> emitGlobalGet state index
+            | GlobalSet index -> emitGlobalSet state index
+            | MemorySize -> emitMemorySize state
+            | MemoryGrow -> emitMemoryGrow state
+            | Drop -> state.Ctx.Depth <- state.Ctx.Depth - 1
+            | Select ->
+                // Stack: [a; b; cond]. Leave cond <> 0 ? a : b.
+                let t = state.Ctx.Types.[state.Ctx.Depth - 2]
+                loadRaw32 state.Ctx Reg.RDX (state.Ctx.Depth - 1)
+                loadSlot state Reg.RCX (state.Ctx.Depth - 2)
+                loadSlot state Reg.RAX (state.Ctx.Depth - 3)
+                state.Ctx.Chunk.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+                state.Ctx.Chunk.Emit(X64.cmove Reg.RAX Reg.RCX)
+                state.Ctx.Types.[state.Ctx.Depth - 3] <- t
+                if widthOf t = 4 then storeRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 3)
+                else storeRaw state.Ctx Reg.RAX (state.Ctx.Depth - 3)
+                state.Ctx.Depth <- state.Ctx.Depth - 2
+            | Block(bt, body) ->
+                enterBlock state top bt
+                enter instr body
+            | Loop(bt, body) ->
+                let backedge = enterLoop state top instr bt
+                enter instr body
+                match backedge with
+                | ValueSome finish -> pending.Push finish
+                | ValueNone -> ()
+            | If(bt, yes, no) ->
+                let elseLabel = enterIf state top bt
+                enter instr yes
+                pending.Push(EmitOtherArm(elseLabel, no))
+            | Br depth ->
+                emitBranchAction state top depth (state.Ctx.Depth - 1)
+                live <- false
+            | BrIf depth ->
+                let skip = newLabel state "br_if_skip"
+                loadRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
+                state.Ctx.Chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+                state.Ctx.Chunk.Jump(X64.jeRel32 0, skip)
+                emitBranchAction state top depth (state.Ctx.Depth - 2)
+                state.Ctx.Chunk.Label skip
+                state.Ctx.Depth <- state.Ctx.Depth - 1
+            | BrTable(targets, fallback) ->
+                emitBrTable state top targets fallback
+                live <- false
+            | Call target -> emitCall state target
+            | CallIndirect(typeIdx, tableIdx) -> emitCallIndirect state typeIdx tableIdx
+            | Return ->
+                if state.ResultType.IsSome then loadSlot state Reg.RAX (state.Ctx.Depth - 1)
+                emitEpilogue state.Ctx.Chunk
+                live <- false
+            | Unreachable ->
+                state.Ctx.Chunk.Jump(X64.jmpRel32 0, "trapUnreachable")
+                live <- false
+            | other ->
+                if BaselineMemory.emit state.Ctx other then ()
+                elif BaselineInteger.emit state.Ctx other then ()
+                elif BaselineFloat.emit state.Ctx other then ()
+                else reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
+    live
 
 /// An imported function is one unit in the same module index space and
 /// descriptor table as a defined body, so a direct call, a fixed-table slot or

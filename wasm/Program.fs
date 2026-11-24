@@ -7,6 +7,7 @@ open WasmEngine.Gen
 open System.Runtime.InteropServices
 open Js.Asm.Jit
 module WasmCompile = WasmEngine.Compile
+module HL = Js.IR.HighLang
 
 
 // ============================================================================
@@ -3782,6 +3783,205 @@ let testExecution() =
     // Last: it forces WASM_TIER per compilation and restores the environment.
     testTierContract()
 
+/// Run as its own process: neither the fixtures nor the assertions recurse
+/// over a deep AST. Report each completed boundary before entering the next.
+let private testCompilerStack depth =
+    if depth <= 0 then invalidArg (nameof depth) "Expected positive fixture depth"
+    let boundary name = printfn "PASS wasm compiler-stack %s depth=%d" name depth
+    let malformed what = failwith ("Unexpected Wasm lowering: " + what)
+    let raw body = binaryLocals [] body
+    let cold bytes =
+        match WasmEngine.Validation.validateCold bytes with
+        | Ok m -> m
+        | Error reason -> failwith reason
+    let uncheckedBody bytes =
+        let ast = WasmEngine.Parser.parse bytes
+        let _, _, _, body = WasmEngine.ToIR.translateFunc ast 0 ast.Code.Head
+        match body with HL.Return [value] -> value | _ -> malformed "unchecked function return"
+    let checkedBody bytes =
+        let program = WasmEngine.ToIR.translateValidatedUnit (cold bytes) 0
+        let binding = function HL.Let(_, _, body) -> body | _ -> malformed "binding"
+        let success = function HL.IfRawBool(_, yes, _) -> yes | _ -> malformed "entry guard"
+        let after = function HL.Seq(_, next) -> next | _ -> malformed "budget debit"
+        match program.Main |> binding |> binding with
+        | HL.LetRec([_, _, _, guard], _) ->
+            guard |> success |> binding |> success |> after |> binding |> success |> after
+        | _ -> malformed "checked function unit"
+    let finalValue = function
+        | HL.Return [HL.Lit(HL.LInt 42L)] -> ()
+        | _ -> malformed "checked fallthrough"
+    let finish = [0x41uy; 42uy]
+
+    // The alternate parser/writer has no 256-frame validation bound. Nest
+    // in the else arm, distinguish the then arm, and check exact bytes.
+    let nested =
+        [ for _ in 1 .. depth do
+              yield! [0x41uy; 1uy; 0x04uy; 0x7fuy; 0x41uy; 23uy; 0x05uy]
+          yield! finish
+          for _ in 1 .. depth do yield 0x0buy ]
+    let nestedBytes = raw nested
+    let tree = (WasmEngine.Parser.parse nestedBytes).Code.Head.Body
+    let writer = Writer()
+    for instr in tree do writeInstr writer instr
+    assertEqual "standalone nested instruction bytes" (Array.ofList nested) (writer.ToArray())
+    let mutable node = uncheckedBody nestedBytes
+    for _ in 1 .. depth do
+        match node with
+        | HL.IfRawBool(HL.Lit(HL.LInt 1L), HL.Lit(HL.LInt 23L), no) -> node <- no
+        | _ -> malformed "unchecked if arm/condition"
+    assertEqual "unchecked terminal" true (match node with HL.Lit(HL.LInt 42L) -> true | _ -> false)
+    boundary "standalone-roundtrip/unchecked-control"
+
+    let assignment i = [0x41uy; byte (i % 32); 0x21uy; 0uy]
+    let flat = [ for i in 0 .. depth - 1 do yield! assignment i
+                 yield! finish ]
+    node <- uncheckedBody (raw flat)
+    for i in 0 .. depth - 1 do
+        match node with
+        | HL.Seq(HL.Set(_, HL.Lit(HL.LInt value)), next) when value = int64 (i % 32) -> node <- next
+        | _ -> malformed "unchecked assignment order"
+    assertEqual "unchecked flat terminal" true (match node with HL.Lit(HL.LInt 42L) -> true | _ -> false)
+    boundary "unchecked-instruction-spine"
+
+    let siblings =
+        [ for i in 0 .. depth - 1 do
+              yield! [0x02uy; 0x40uy]; yield! assignment i; yield 0x0buy
+          yield! finish ]
+    node <- checkedBody (raw siblings)
+    for i in 0 .. depth - 1 do
+        match node with
+        | HL.Seq(HL.Block(HL.Seq(HL.Set(_, HL.Lit(HL.LInt v)), HL.Break(0, []))), next)
+            when v = int64 (i % 32) -> node <- next
+        | _ -> malformed "sibling scope/assignment order"
+    finalValue node
+    boundary "checked-depth-one-siblings"
+
+    // Even dropped results must keep trapping conversions and divisions
+    // before their suffix. Verify the success and trap arms at every step.
+    let numeric =
+        [ for i in 0 .. depth - 1 do
+              if i % 2 = 0 then yield! [0x41uy; 7uy; 0x41uy; 3uy; 0x6euy; 0x1auy]
+              else yield! [0x43uy; 0uy; 0uy; 0x80uy; 0x3fuy; 0xa8uy; 0x1auy]
+          yield! finish ]
+    node <- checkedBody (raw numeric)
+    let trapReason = function
+        | HL.Seq(HL.Store(_, _, HL.Lit(HL.LInt code)), HL.Return [HL.Lit(HL.LInt 0L)]) -> code
+        | _ -> malformed "trap"
+    for i in 0 .. depth - 1 do
+        match i % 2, node with
+        | 0, HL.Let(_, _, HL.Let(_, _, HL.IfRawBool(_, zero, HL.Let(_, _, next)))) ->
+            assertEqual "division trap" WasmEngine.ToIR.TrapReason.DivideByZero (trapReason zero)
+            node <- next
+        | 1, HL.IfRawBool(_, HL.Let(_, _, next), HL.IfRawBool(_, nan, overflow)) ->
+            assertEqual "NaN trap" WasmEngine.ToIR.TrapReason.InvalidConversion (trapReason nan)
+            assertEqual "conversion overflow" WasmEngine.ToIR.TrapReason.IntegerOverflow (trapReason overflow)
+            node <- next
+        | _ -> malformed "numeric guard order"
+    finalValue node
+    boundary "checked-trap-suffixes"
+
+    let dispatch = Writer()
+    dispatch.WriteBytes [|0x02uy; 0x40uy; 0x02uy; 0x40uy; 0x41uy; 0uy; 0x0euy|]
+    dispatch.WriteU32(uint32 depth)
+    for i in 0 .. depth - 1 do dispatch.WriteByte(byte (i % 2))
+    dispatch.WriteBytes [|1uy; 0x0buy; 0x0buy; 0x41uy; 42uy|]
+    match checkedBody (raw (List.ofArray (dispatch.ToArray()))) with
+    | HL.Seq(HL.Block(HL.Seq(HL.Block(HL.Let([selector], _, chain)), HL.Break(0, []))), tail) ->
+        finalValue tail
+        node <- chain
+        for i in 0 .. depth - 1 do
+            match node with
+            | HL.IfRawBool(HL.Op(_, [HL.Var id; HL.Lit(HL.LInt index)]), HL.Break(target, []), next)
+                when id = selector && index = int64 i && target = i % 2 -> node <- next
+            | _ -> malformed "branch table index/target order"
+        match node with HL.Break(1, []) -> () | _ -> malformed "branch table fallback"
+    | _ -> malformed "branch table scope"
+    boundary "checked-wide-table"
+
+    // Resume the inner of two loops. Branches in a nested suffix block
+    // target either the enclosing loop header or the outermost block. Only
+    // the former needs a full-body copy for subsequent iterations.
+    for restart in [false; true] do
+        let target = if restart then 1uy else 2uy
+        let body =
+            [ yield! [0x02uy; 0x40uy; 0x03uy; 0x40uy; 0x03uy; 0x40uy; 0x0buy; 0x02uy; 0x40uy]
+              for _ in 1 .. depth do yield! [0x41uy; 0uy; 0x0duy; target]
+              yield! [0x0buy; 0x0buy; 0x0buy]; yield! finish ]
+        let validated = cold (raw body)
+        let site = (WasmEngine.Validation.loopSites validated).[1]
+        let side =
+            match WasmEngine.ToIR.translateOsrEntry validated site 1 with
+            | ValueSome entry -> entry
+            | ValueNone -> malformed "missing inner-loop side entry"
+        let checkSuffix = function
+            | HL.Seq(HL.Loop _, HL.Seq(HL.Block branches, HL.Break(0, []))) ->
+                node <- branches
+                for _ in 1 .. depth do
+                    match restart, node with
+                    | true, HL.IfRawBool(_, HL.Continue 1, next)
+                    | false, HL.IfRawBool(_, HL.Break(2, []), next) -> node <- next
+                    | _ -> malformed "side entry branch transfer"
+                match node with HL.Break(0, []) -> () | _ -> malformed "side entry block fallthrough"
+            | _ -> malformed "side entry suffix"
+        match side.Module.Main with
+        | HL.Let(_, _, HL.LetRec([_, _, _, entry], _)) ->
+            node <- entry
+            for _ in 0 .. side.LocalCount do // packet pointer and two locals
+                match node with HL.Let(_, _, next) -> node <- next | _ -> malformed "side entry packet"
+            match node with
+            | HL.Seq(_, HL.Seq(HL.Block(HL.Seq(scope, HL.Break(0, []))), tail)) ->
+                finalValue tail
+                match restart, scope with
+                | false, HL.Block resumed -> checkSuffix resumed
+                | true, HL.Let(_, _, HL.Loop(HL.IfRawBool(_, HL.Seq(_, resumed),
+                                                           HL.Let(_, _, HL.IfRawBool(_, HL.Seq(_, full), _))))) ->
+                    checkSuffix resumed
+                    checkSuffix full
+                | _ -> malformed "side entry restart selection"
+            | _ -> malformed "side entry reconstructed ancestors"
+        | _ -> malformed "side entry unit"
+    boundary "osr-restart/fallthrough"
+
+    // In the first block the branch skips 255 nested loops. Its successor
+    // reaches the 256th control level normally. Neither tier may execute the
+    // dead loops or lose the enclosing block's branch exit.
+    let nest n =
+        [ yield! [0x02uy; 0x40uy; 0x0cuy; 0uy]
+          for _ in 1 .. n - 1 do yield! [0x03uy; 0x40uy]
+          for _ in 1 .. n do yield 0x0buy
+          for _ in 1 .. n - 1 do yield! [0x02uy; 0x40uy]
+          yield! [0x03uy; 0x40uy; 0x0buy]
+          for _ in 1 .. n - 1 do yield 0x0buy
+          yield! finish ] |> raw
+    let limit = 256
+    let admitted = cold (nest limit)
+    let sites = WasmEngine.Validation.loopSites admitted
+    let ids = WasmEngine.Validation.loopSiteIds (WasmEngine.Validation.moduleAst admitted).Code.Head.Body
+    assertEqual "loop count at nesting boundary" limit sites.Length
+    assertEqual "AST loop count" sites.Length ids.Length
+    for i in 0 .. sites.Length - 1 do
+        let instructionId = if i = limit - 1 then 2 * limit else i + 2
+        assertEqual "loop preorder" (instructionId, i) ids.[i]
+        assertEqual "validated order/reachability" (instructionId, i, i = limit - 1)
+            (sites.[i].InstructionId, sites.[i].SiteId, sites.[i].Reachable)
+    match WasmEngine.Validation.validateCold (nest (limit + 1)) with
+    | Error "Wasm control nesting exceeds limit" -> ()
+    | _ -> malformed "validator nesting boundary"
+    for tier in ["baseline"; "cps"] do
+        withTier tier (fun () ->
+            use compiled = new WasmCompile.CompiledModule(admitted)
+            assertEqual "forced tier" tier compiled.CompilationTier
+            use instance = compiled.Instantiate()
+            assertEqual "nested control execution" 42L (instance.Invoke(0, [|0L; 0L|])))
+    boundary "validated-nesting-limit/live-dead-baseline-cps"
+
+    let quota work = raw (List.replicate (work - 3) 0x01uy @ finish)
+    for validate, limit in [WasmEngine.Validation.validate, 128; WasmEngine.Validation.validateCold, 131072] do
+        match validate (quota limit), validate (quota (limit + 1)) with
+        | Ok _, Error "Too many Wasm instructions in one function" -> ()
+        | _ -> malformed "validator body work boundary"
+    boundary "body-work-limits"
+
 [<EntryPoint>]
 let main args =
     match args with
@@ -3790,6 +3990,13 @@ let main args =
         testFibonacciFunction()
         testMemoryOperations()
         0
+    | [| "--compiler-stack-test"; n |] ->
+        try
+            testCompilerStack (Int32.Parse n)
+            0
+        with ex ->
+            eprintfn "FAIL wasm compiler-stack depth=%s: %s" n (ex.ToString())
+            1
     | [| "--tier-test" |] ->
         try
             testTierContract()
@@ -3805,5 +4012,5 @@ let main args =
             eprintfn "FAIL %s" (ex.ToString())
             1
     | _ ->
-        eprintfn "Usage: Wasm [--encode | --tier-test]"
+        eprintfn "Usage: Wasm [--encode | --tier-test | --compiler-stack-test N]"
         2

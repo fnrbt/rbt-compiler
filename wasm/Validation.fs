@@ -139,19 +139,14 @@ let loopSiteIds (body: Instr list) : (int * int)[] =
     let result = ResizeArray<int * int>()
     let mutable nodeId = 0
     let mutable siteId = 0
-    let rec walk instrs =
-        for instr in instrs do
-            let id = nodeId
-            nodeId <- nodeId + 1
-            match instr with
-            | Loop(_, nested) ->
-                result.Add((id, siteId))
-                siteId <- siteId + 1
-                walk nested
-            | Block(_, nested) -> walk nested
-            | If(_, thenBody, elseBody) -> walk thenBody; walk elseBody
-            | _ -> ()
-    walk body
+    body |> iterInstrsWithDepth (fun _ instr ->
+        let id = nodeId
+        nodeId <- nodeId + 1
+        match instr with
+        | Loop _ ->
+            result.Add((id, siteId))
+            siteId <- siteId + 1
+        | _ -> ())
     result.ToArray()
 
 /// In export-section order; several names may refer to the same export target.

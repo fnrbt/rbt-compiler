@@ -3,6 +3,7 @@
 module WasmEngine.ToIR
 
 open Js.IR.Types  // Width types: W8, W32, W64
+open System.Collections.Generic
 module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
 module Ident = Js.IR.Ident
@@ -336,31 +337,37 @@ let private unsignedI64ToF64 ctx value =
         let twice = withBits ctx (HL.Intrinsic(FloatFromInt, [half])) (fun h -> HL.Intrinsic(FloatAdd, [h; h]))
         HL.IfRawBool(HL.Op(ICmp(W64, Lt), [x; HL.Const 0L]), twice, HL.Intrinsic(FloatFromInt, [x])))
 
-let private checkedTruncI32 ctx memory width signed next =
+let private checkedTruncI32 ctx memory width signed =
     let operand, rest = pop ctx
     let bits (n: double) =
         if width = W32 then int64 (System.BitConverter.SingleToInt32Bits(float32 n))
         else System.BitConverter.DoubleToInt64Bits(n)
     let convert = if width = W32 then Float32ToInt else FloatToInt
-    withBits ctx operand (fun x ->
-        // Positive IEEE encodings increase with magnitude. Negative ones do
-        // too, but start at signed INT_MIN (-0.0). These two tests therefore
-        // exclude infinities and NaNs of either sign, before conversion.
-        let positiveLimit = if signed then 2147483648.0 else 4294967296.0
-        let positive = HL.Op(ICmpU(width, Lt), [x; HL.Const (bits positiveLimit)])
-        let negativeTest, negativeLimit =
-            if not signed then Lt, -1.0
-            elif width = W32 then Le, -2147483648.0 // no f32 between this and the next lower integer
-            else Lt, -2147483649.0 // truncation toward zero admits the fractional interval
-        let negative = HL.Op(ICmp(width, negativeTest), [x; HL.Const (bits negativeLimit)])
-        let invalid = HL.IfRawBool(floatIsNaN width x, trap memory TrapReason.InvalidConversion,
-                                   trap memory TrapReason.IntegerOverflow)
-        let wrap, operands = pushEvaluated rest (unsignedI32 (HL.Intrinsic(convert, [x])))
-        HL.IfRawBool(HL.Op(IOr W32, [positive; negative]), wrap (next operands), invalid))
+    let wrapBits, x =
+        match operand with
+        | HL.Var _ | HL.Lit _ -> id, operand
+        | _ ->
+            let slot = Ident.genStated (fresh ctx "bits") ValueKind.Int
+            (fun body -> HL.Let([slot], operand, body)), HL.Var slot
+    // Positive IEEE encodings increase with magnitude. Negative ones do
+    // too, but start at signed INT_MIN (-0.0). Exclude infinities and NaNs
+    // of either sign before conversion.
+    let positiveLimit = if signed then 2147483648.0 else 4294967296.0
+    let positive = HL.Op(ICmpU(width, Lt), [x; HL.Const (bits positiveLimit)])
+    let negativeTest, negativeLimit =
+        if not signed then Lt, -1.0
+        elif width = W32 then Le, -2147483648.0 // no f32 between this and the next lower integer
+        else Lt, -2147483649.0 // truncation toward zero admits the fractional interval
+    let negative = HL.Op(ICmp(width, negativeTest), [x; HL.Const (bits negativeLimit)])
+    let invalid = HL.IfRawBool(floatIsNaN width x, trap memory TrapReason.InvalidConversion,
+                               trap memory TrapReason.IntegerOverflow)
+    let wrap, operands = pushEvaluated rest (unsignedI32 (HL.Intrinsic(convert, [x])))
+    let test = HL.Op(IOr W32, [positive; negative])
+    (fun body -> wrapBits (HL.IfRawBool(test, wrap body, invalid))), operands
 
 
 /// Guard machine division before evaluating it, including when Wasm drops its result.
-let private checkedDivision ctx memory width signed remainder next =
+let private checkedDivision ctx memory width signed remainder =
     let a, b, rest = pop2 ctx
     let lhs = Ident.genStated (fresh ctx "dividend") ValueKind.Int
     let rhs = Ident.genStated (fresh ctx "divisor") ValueKind.Int
@@ -373,17 +380,19 @@ let private checkedDivision ctx memory width signed remainder next =
         | false, true -> HL.Op(IRemU W64, [x; y])
         | false, false -> HL.Op(IDivU W64, [x; y])
     let wrap, operands = pushEvaluated rest operation
-    let success = wrap (next operands)
-    let nonzero =
-        if signed && not remainder then
-            let minValue = if width = W32 then -2147483648L else System.Int64.MinValue
-            let overflow = HL.Op(IAnd W32, [eq x minValue; eq y -1L])
-            HL.IfRawBool(overflow, trap memory TrapReason.IntegerOverflow, success)
-        else success
     let operand = if signed || width = W64 then id else unsignedI32
-    HL.Let([lhs], operand a,
-           HL.Let([rhs], operand b,
-                  HL.IfRawBool(eq y 0L, trap memory TrapReason.DivideByZero, nonzero)))
+    let guard body =
+        let success = wrap body
+        let nonzero =
+            if signed && not remainder then
+                let minValue = if width = W32 then -2147483648L else System.Int64.MinValue
+                let overflow = HL.Op(IAnd W32, [eq x minValue; eq y -1L])
+                HL.IfRawBool(overflow, trap memory TrapReason.IntegerOverflow, success)
+            else success
+        HL.Let([lhs], operand a,
+               HL.Let([rhs], operand b,
+                      HL.IfRawBool(eq y 0L, trap memory TrapReason.DivideByZero, nonzero)))
+    guard, operands
 
 let private memoryLengthSlot memory =
     HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.MemoryLengthOffset))
@@ -533,7 +542,7 @@ let private translateCall (ctx: Context) (funcType: Wasm.FuncType)
 /// Translate a single instruction
 /// Returns: continuation function that wraps the rest of the code
 /// The continuation pattern handles local.set which needs to wrap subsequent code
-let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr) * Context =
+let private translateLeaf (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr) * Context =
     match instr with
     // ========== Constants ==========
     // Push constant expressions directly onto the stack
@@ -922,55 +931,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         // Trap - return 0
         id, { ctx with Stack = [HL.Return [HL.Const 0L]] }
 
-    | Wasm.Block(bt, body) ->
-        // Block creates a target for Break(0) - use HL.Block
-        let ctx1 = { (resetLocalSnapshots ctx) with Blocks = BlockBlock :: ctx.Blocks }
-        let bodyExpr = translateInstrsToExpr ctx1 body
-        let ctx2 = resetLocalSnapshots ctx
-
-        // Check if block has a result type
-        match bt with
-        | Wasm.BlockVal _ | Wasm.BlockTypeIdx _ ->
-            // Block with result - body expression is the result
-            id, push ctx2 (HL.Block bodyExpr)
-        | Wasm.BlockEmpty ->
-            // Block without result - wrap in Seq to discard result
-            let wrap rest = HL.Seq(HL.Block bodyExpr, rest)
-            wrap, ctx2
-
-    | Wasm.Loop(bt, body) ->
-        // Loop creates a target for Continue(0) (restart) and Break(0) (exit)
-        let ctx1 = { (resetLocalSnapshots ctx) with Blocks = BlockLoop :: ctx.Blocks }
-        let bodyExpr = translateInstrsToExpr ctx1 body
-        let ctx2 = resetLocalSnapshots ctx
-
-        // WASM loop: body executed repeatedly via Continue, Break exits
-        // Add implicit Continue at end so fall-through loops
-        let loopBody = HL.Seq(bodyExpr, HL.Continue 0)
-
-        match bt with
-        | Wasm.BlockVal _ | Wasm.BlockTypeIdx _ ->
-            id, push ctx2 (HL.Loop loopBody)
-        | Wasm.BlockEmpty ->
-            let wrap rest = HL.Seq(HL.Loop loopBody, rest)
-            wrap, ctx2
-
-    | Wasm.If(bt, thenBody, elseBody) ->
-        let cond, ctx1 = pop ctx
-
-        let ctx2 = { (resetLocalSnapshots ctx1) with Blocks = BlockIf :: ctx1.Blocks }
-        let thenExpr = translateInstrsToExpr ctx2 thenBody
-        let elseExpr = translateInstrsToExpr (resetLocalSnapshots ctx2) elseBody
-        let ctx3 = resetLocalSnapshots ctx1
-
-        match bt with
-        | Wasm.BlockVal _ | Wasm.BlockTypeIdx _ ->
-            // If with result - both branches return value
-            id, push ctx3 (HL.IfRawBool(cond, thenExpr, elseExpr))
-        | Wasm.BlockEmpty ->
-            // If without result
-            let wrap rest = HL.Seq(HL.IfRawBool(cond, thenExpr, elseExpr), rest)
-            wrap, ctx3
+    | Wasm.Block _ | Wasm.Loop _ | Wasm.If _ -> invalidOp "Structured instruction in leaf translation"
 
     | Wasm.Br labelIdx ->
         // Branch to label at depth labelIdx
@@ -1375,29 +1336,74 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             ) indexed defaultTarget
         id, { ctx1 with Stack = [chain] }
 
-/// Translate a sequence of instructions to a single expression
-and translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
-    match instrs with
-    | [] ->
-        // Empty instruction sequence - return top of stack or unit
-        match ctx.Stack with
-        | v :: _ -> v
-        | [] -> HL.Const 0L
+let private applyWraps (wraps: Stack<HL.Expr -> HL.Expr>) floor tail =
+    let mutable body = tail
+    while wraps.Count > floor do body <- wraps.Pop() body
+    body
 
-    | [instr] ->
-        // Single instruction
-        let wrap, ctx1 = translateInstr ctx instr
-        let result =
-            match ctx1.Stack with
-            | v :: _ -> v
-            | [] -> HL.Const 0L
-        wrap result
+let private topOrZero ctx =
+    match ctx.Stack with value :: _ -> value | [] -> HL.Const 0L
 
-    | instr :: rest ->
-        // Multiple instructions - translate first, wrap rest
-        let wrap, ctx1 = translateInstr ctx instr
-        let restExpr = translateInstrsToExpr ctx1 rest
-        wrap restExpr
+type private UncheckedScope =
+    | UBlock
+    | ULoop
+    | UThen of HL.Expr * Wasm.Instr list
+    | UElse of HL.Expr * HL.Expr
+
+/// One cursor for the active body; suspended scopes retain the operand
+/// snapshot and the boundary of their child's wrappers.
+let private uncheckedSequence initial instrs =
+    let scopes = Stack<struct (UncheckedScope * Wasm.BlockType * Context * Wasm.Instr list * int)>()
+    let wraps = Stack<HL.Expr -> HL.Expr>()
+    let mutable ctx = initial
+    let mutable code = instrs
+    let enter kind bt outer rest blockKind body =
+        scopes.Push(struct (kind, bt, outer, rest, wraps.Count))
+        ctx <- { (resetLocalSnapshots outer) with Blocks = blockKind :: outer.Blocks }
+        code <- body
+    let resume bt outer rest value =
+        let next = resetLocalSnapshots outer
+        match bt with
+        | Wasm.BlockEmpty ->
+            wraps.Push(fun tail -> HL.Seq(value, tail))
+            ctx <- next
+        | _ ->
+            wraps.Push id
+            ctx <- push next value
+        code <- rest
+    while not (List.isEmpty code) || scopes.Count <> 0 do
+        match code with
+        | Wasm.Block(bt, body) :: rest -> enter UBlock bt ctx rest BlockBlock body
+        | Wasm.Loop(bt, body) :: rest -> enter ULoop bt ctx rest BlockLoop body
+        | Wasm.If(bt, yes, no) :: rest ->
+            let cond, outer = pop ctx
+            enter (UThen(cond, no)) bt outer rest BlockIf yes
+        | instr :: rest ->
+            let wrap, next = translateLeaf ctx instr
+            wraps.Push wrap
+            ctx <- next
+            code <- rest
+        | [] ->
+            let struct (kind, bt, outer, rest, floor) = scopes.Pop()
+            let value = applyWraps wraps floor (topOrZero ctx)
+            match kind with
+            | UBlock -> resume bt outer rest (HL.Block value)
+            | ULoop -> resume bt outer rest (HL.Loop(HL.Seq(value, HL.Continue 0)))
+            | UThen(cond, no) -> enter (UElse(cond, value)) bt outer rest BlockIf no
+            | UElse(cond, yes) -> resume bt outer rest (HL.IfRawBool(cond, yes, value))
+    struct (wraps, ctx)
+
+/// Translate a single instruction, retaining the public wrapper/context API.
+let translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr) * Context =
+    match instr with
+    | Wasm.Block _ | Wasm.Loop _ | Wasm.If _ ->
+        let struct (wraps, next) = uncheckedSequence ctx [instr]
+        wraps.Pop(), next
+    | _ -> translateLeaf ctx instr
+
+let translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
+    let struct (wraps, next) = uncheckedSequence ctx instrs
+    applyWraps wraps 0 (topOrZero next)
 
 // ============================================================================
 // Checked control flow
@@ -1429,103 +1435,128 @@ let private branchTo (labels: CheckedLabel list) depth ctx =
 
 let private i32Condition value = HL.Op(ICmp(W32, Ne), [value; HL.Const 0L])
 
-/// The validator checks even a stack-polymorphic suffix after a transfer;
-/// it has no execution path and must not be translated as operand accesses.
-let rec private translateCheckedSeq memory hasResult labels ctx instrs finish =
-    memory.CheckedEnds <- ValueNone
-    let wraps = ResizeArray<HL.Expr -> HL.Expr>()
-    let mutable operands = resetLocalSnapshots ctx
-    let mutable remaining = instrs
-    let mutable scanning = true
-    while scanning do
-        match remaining with
-        | [] -> scanning <- false
-        | (Wasm.Block _ | Wasm.Loop _ | Wasm.If _ | Wasm.Br _ | Wasm.BrIf _ | Wasm.BrTable _
-          | Wasm.Return | Wasm.Unreachable | Wasm.I32DivS | Wasm.I32DivU | Wasm.I32RemS | Wasm.I32RemU
-          | Wasm.I64DivS | Wasm.I64DivU | Wasm.I64RemS | Wasm.I64RemU
-          | Wasm.I32TruncF32S | Wasm.I32TruncF32U | Wasm.I32TruncF64S | Wasm.I32TruncF64U) :: _ ->
-            scanning <- false
-        | instr :: tail ->
-            let wrap, next = translateInstr operands instr
-            wraps.Add wrap
-            operands <- next
-            remaining <- tail
-    let mutable result = translateCheckedControl memory hasResult labels operands remaining finish
-    for i = wraps.Count - 1 downto 0 do result <- wraps.[i] result
-    result
+let private checkedTable labels ctx depths fallback =
+    let index, operands = pop ctx
+    let selector = Ident.genStated (fresh ctx "selector") ValueKind.Int
+    let table operands =
+        let targets = Array.ofList depths
+        let mutable chain = branchTo labels fallback operands
+        for i = targets.Length - 1 downto 0 do
+            let test = HL.Op(ICmp(W32, Eq), [HL.Var selector; HL.Const (int64 i)])
+            chain <- HL.IfRawBool(test, branchTo labels targets.[i] operands, chain)
+        chain
+    // Bind a carried operand once, rather than copying it into every arm.
+    let dispatch =
+        match labels.[fallback] with
+        | Function true | Exit (Some _) ->
+            let value, lower = pop operands
+            let wrap, captured = pushEvaluated lower value
+            wrap (table captured)
+        | _ -> table operands
+    HL.Let([selector], index, dispatch)
 
-and private translateCheckedControl memory hasResult labels ctx instrs finish =
-    match instrs with
-    | [] -> finish ctx
-    | instr :: rest ->
-        let next ctx' = translateCheckedSeq memory hasResult labels ctx' rest finish
-        // Nested frames have no stack parameters. They can only return their
-        // declared result, never read or disturb the suspended outer operands.
-        let frame outer blockType makeBody =
-            let result =
-                match blockType with
-                | Wasm.BlockEmpty -> None
-                | Wasm.BlockVal (Wasm.I32 | Wasm.I64 | Wasm.F32 | Wasm.F64) ->
-                    Some (Ident.genStated (fresh ctx "frame_result") ValueKind.Int)
-                | _ -> invalidOp "Unexpected validated Wasm block type"
-            let body label instructions =
-                translateCheckedSeq memory hasResult (label :: labels)
-                                    { outer with Stack = []; ColdExitDepth = outer.ColdExitDepth + 1 }
-                                    instructions (leaveFrame result 0)
-            let scope = makeBody (Exit result) body
-            match result with
-            | None -> HL.Seq(scope, next outer)
-            | Some slot -> HL.Let([slot], HL.Const 0L, HL.Seq(scope, next (push outer (HL.Var slot))))
-        match instr with
-        | Wasm.Block(bt, instructions) ->
-            frame ctx bt (fun exit body -> HL.Block(body exit instructions))
-        | Wasm.Loop(bt, instructions) ->
-            // Wasm fallthrough exits; only a branch to the loop label repeats.
-            let fuel = Ident.genStated (fresh ctx "remaining_fuel") ValueKind.Int
-            frame ctx bt (fun _ body -> HL.Loop(chargeFuel fuel memory (body Restart instructions)))
-        | Wasm.If(bt, yes, no) ->
-            let cond, outer = pop ctx
-            frame outer bt (fun exit body ->
-                HL.Block(HL.IfRawBool(i32Condition cond, body exit yes, body exit no)))
-        | Wasm.Br depth -> branchTo labels depth ctx
-        | Wasm.BrIf depth ->
-            let cond, operands = pop ctx
-            HL.IfRawBool(i32Condition cond, branchTo labels depth operands, next operands)
-        | Wasm.BrTable(depths, fallback) ->
-            let index, operands = pop ctx
-            let selector = Ident.genStated (fresh ctx "selector") ValueKind.Int
-            let table operands =
-                let rec select i = function
-                    | [] -> branchTo labels fallback operands
-                    | depth :: tail ->
-                        let test = HL.Op(ICmp(W32, Eq), [HL.Var selector; HL.Const i])
-                        HL.IfRawBool(test, branchTo labels depth operands, select (i + 1L) tail)
-                select 0L depths
-            // All targets have the same arity. Bind a carried operand once,
-            // rather than copying its expression tree into every table arm.
-            let dispatch =
-                match labels.[fallback] with
-                | Function true | Exit (Some _) ->
-                    let value, lower = pop operands
-                    let wrap, captured = pushEvaluated lower value
-                    wrap (table captured)
-                | _ -> table operands
-            HL.Let([selector], index, dispatch)
-        | Wasm.Return -> returnFromFunction hasResult ctx
-        | Wasm.Unreachable -> trap memory TrapReason.Unreachable
-        | Wasm.I32DivS -> checkedDivision ctx memory W32 true false next
-        | Wasm.I32DivU -> checkedDivision ctx memory W32 false false next
-        | Wasm.I32RemS -> checkedDivision ctx memory W32 true true next
-        | Wasm.I32RemU -> checkedDivision ctx memory W32 false true next
-        | Wasm.I64DivS -> checkedDivision ctx memory W64 true false next
-        | Wasm.I64DivU -> checkedDivision ctx memory W64 false false next
-        | Wasm.I64RemS -> checkedDivision ctx memory W64 true true next
-        | Wasm.I64RemU -> checkedDivision ctx memory W64 false true next
-        | Wasm.I32TruncF32S -> checkedTruncI32 ctx memory W32 true next
-        | Wasm.I32TruncF32U -> checkedTruncI32 ctx memory W32 false next
-        | Wasm.I32TruncF64S -> checkedTruncI32 ctx memory W64 true next
-        | Wasm.I32TruncF64U -> checkedTruncI32 ctx memory W64 false next
-        | _ -> invalidOp "Non-control instruction entered checked control lowering"
+type private CheckedScope =
+    | CBlock
+    | CLoop of Ident.Ident
+    | CThen of HL.Expr * Wasm.Instr list
+    | CElse of HL.Expr * HL.Expr
+
+/// A scope retains the enclosing operands while its body starts with an
+/// empty stack. Siblings only accumulate pending HL wrappers. A transfer
+/// completes the current body without interpreting its polymorphic suffix.
+let private translateCheckedSeq memory hasResult initialLabels initial instrs finish =
+    let scopes = Stack<struct (CheckedScope * Context * Wasm.Instr list * Ident.Ident option * int)>()
+    let wraps = Stack<HL.Expr -> HL.Expr>()
+    let mutable labels = initialLabels
+    let mutable ctx = resetLocalSnapshots initial
+    let mutable code = instrs
+    let mutable transfer = ValueNone
+    let mutable answer = ValueNone
+    memory.CheckedEnds <- ValueNone
+    let segment operands instructions =
+        memory.CheckedEnds <- ValueNone
+        ctx <- resetLocalSnapshots operands
+        code <- instructions
+    let enter kind outer rest slot body label =
+        scopes.Push(struct (kind, outer, rest, slot, wraps.Count))
+        labels <- label :: labels
+        segment { outer with Stack = []; ColdExitDepth = outer.ColdExitDepth + 1 } body
+    let resultSlot bt =
+        match bt with
+        | Wasm.BlockEmpty -> None
+        | Wasm.BlockVal _ -> Some (Ident.genStated (fresh ctx "frame_result") ValueKind.Int)
+        | _ -> invalidOp "Unexpected validated Wasm block type"
+    let resume scope outer rest slot =
+        match slot with
+        | None ->
+            wraps.Push(fun tail -> HL.Seq(scope, tail))
+            segment outer rest
+        | Some id ->
+            wraps.Push(fun tail -> HL.Let([id], HL.Const 0L, HL.Seq(scope, tail)))
+            segment (push outer (HL.Var id)) rest
+    let stop value =
+        transfer <- ValueSome value
+        code <- []
+    let guarded rest (wrap, operands) =
+        wraps.Push wrap
+        segment operands rest
+    let fallthrough finishBody =
+        match transfer with
+        | ValueSome expr -> transfer <- ValueNone; expr
+        | ValueNone -> finishBody ctx
+    while answer.IsNone do
+        match code with
+        | [] ->
+            if scopes.Count = 0 then
+                answer <- ValueSome(applyWraps wraps 0 (fallthrough finish))
+            else
+                let struct (kind, outer, rest, slot, floor) = scopes.Pop()
+                let body = applyWraps wraps floor (fallthrough (leaveFrame slot 0))
+                labels <- List.tail labels
+                match kind with
+                | CBlock -> resume (HL.Block body) outer rest slot
+                | CLoop fuel -> resume (HL.Loop(chargeFuel fuel memory body)) outer rest slot
+                | CThen(cond, no) -> enter (CElse(cond, body)) outer rest slot no (Exit slot)
+                | CElse(cond, yes) -> resume (HL.Block(HL.IfRawBool(cond, yes, body))) outer rest slot
+        | instr :: rest ->
+            match instr with
+            | Wasm.Block(bt, body) ->
+                let slot = resultSlot bt
+                enter CBlock ctx rest slot body (Exit slot)
+            | Wasm.Loop(bt, body) ->
+                let fuel = Ident.genStated (fresh ctx "remaining_fuel") ValueKind.Int
+                enter (CLoop fuel) ctx rest (resultSlot bt) body Restart
+            | Wasm.If(bt, yes, no) ->
+                let cond, outer = pop ctx
+                let slot = resultSlot bt
+                enter (CThen(i32Condition cond, no)) outer rest slot yes (Exit slot)
+            | Wasm.Br depth -> stop (branchTo labels depth ctx)
+            | Wasm.BrIf depth ->
+                let cond, operands = pop ctx
+                let test, taken = i32Condition cond, branchTo labels depth operands
+                wraps.Push(fun tail -> HL.IfRawBool(test, taken, tail))
+                segment operands rest
+            | Wasm.BrTable(depths, fallback) -> stop (checkedTable labels ctx depths fallback)
+            | Wasm.Return -> stop (returnFromFunction hasResult ctx)
+            | Wasm.Unreachable -> stop (trap memory TrapReason.Unreachable)
+            | Wasm.I32DivS -> guarded rest (checkedDivision ctx memory W32 true false)
+            | Wasm.I32DivU -> guarded rest (checkedDivision ctx memory W32 false false)
+            | Wasm.I32RemS -> guarded rest (checkedDivision ctx memory W32 true true)
+            | Wasm.I32RemU -> guarded rest (checkedDivision ctx memory W32 false true)
+            | Wasm.I64DivS -> guarded rest (checkedDivision ctx memory W64 true false)
+            | Wasm.I64DivU -> guarded rest (checkedDivision ctx memory W64 false false)
+            | Wasm.I64RemS -> guarded rest (checkedDivision ctx memory W64 true true)
+            | Wasm.I64RemU -> guarded rest (checkedDivision ctx memory W64 false true)
+            | Wasm.I32TruncF32S -> guarded rest (checkedTruncI32 ctx memory W32 true)
+            | Wasm.I32TruncF32U -> guarded rest (checkedTruncI32 ctx memory W32 false)
+            | Wasm.I32TruncF64S -> guarded rest (checkedTruncI32 ctx memory W64 true)
+            | Wasm.I32TruncF64U -> guarded rest (checkedTruncI32 ctx memory W64 false)
+            | _ ->
+                let wrap, operands = translateLeaf ctx instr
+                wraps.Push wrap
+                ctx <- operands
+                code <- rest
+    answer.Value
 
 // ============================================================================
 // Function Translation
@@ -1675,15 +1706,17 @@ let private checkedImport (layout: CheckedModule) index (signature: Wasm.FuncTyp
         let invoke =
             HL.Let([result], call,
                    HL.IfRawBool(trapPending memory, HL.Return [HL.Const 0L], HL.Return [returnValue]))
-        let rec marshalArgs slot = function
-            | [] -> invoke
-            | p :: rest -> HL.Seq(store slot (HL.Var p), marshalArgs (slot + 1) rest)
+        let mutable marshalled = invoke
+        let mutable slot = parameters.Length
+        for p in List.rev parameters do
+            marshalled <- HL.Seq(store slot (HL.Var p), marshalled)
+            slot <- slot - 1
         let publishDepth =
             HL.Store(W64, HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.DepthOffset)),
                      HL.Op(ISub W64, [HL.Var depth; HL.Const 1L]))
         let body =
             HL.Let([args], instancePointer memory.Instance InstanceLayout.ArgsOffset,
-                   HL.Seq(store 0 (HL.Const (int64 index)), HL.Seq(publishDepth, marshalArgs 1 parameters)))
+                   HL.Seq(store 0 (HL.Const (int64 index)), HL.Seq(publishDepth, marshalled)))
         Ident.genStated (sprintf "__wasm_import_%d" index) ValueKind.Int,
         checkedParams instance depth parameters, None, guardEntry memory layout.Charges.[index] body
 
@@ -1847,17 +1880,13 @@ let private branchTargets (instrs: Wasm.Instr list) : System.Collections.Generic
     // inside the scanned list cannot restart an enclosing loop.
     let note opens depth =
         if depth >= opens then targets.Add(depth - opens) |> ignore
-    let rec walk opens (instrs: Wasm.Instr list) =
-        for instr in instrs do
-            match instr with
-            | Wasm.Br depth | Wasm.BrIf depth -> note opens depth
-            | Wasm.BrTable(depths, fallback) ->
-                note opens fallback
-                for depth in depths do note opens depth
-            | Wasm.Block(_, nested) | Wasm.Loop(_, nested) -> walk (opens + 1) nested
-            | Wasm.If(_, yes, no) -> walk (opens + 1) yes; walk (opens + 1) no
-            | _ -> ()
-    walk 0 instrs
+    instrs |> Wasm.iterInstrsWithDepth (fun opens instr ->
+        match instr with
+        | Wasm.Br depth | Wasm.BrIf depth -> note opens depth
+        | Wasm.BrTable(depths, fallback) ->
+            note opens fallback
+            for depth in depths do note opens depth
+        | _ -> ())
     targets
 
 type OsrEntry =

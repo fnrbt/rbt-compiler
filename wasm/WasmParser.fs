@@ -153,29 +153,11 @@ let parseGlobalType (r: Reader) : GlobalType =
 let parseMemArg (r: Reader) : MemArg =
     { Align = int (r.ReadU32()); Offset = int (r.ReadU32()) }
 
-let rec parseInstr (r: Reader) : Instr =
-    let opcode = r.ReadByte()
+let private parseLeaf (r: Reader) opcode : Instr =
     match opcode with
     // Control
     | 0x00uy -> Unreachable
     | 0x01uy -> Nop
-    | 0x02uy ->
-        let bt = parseBlockType r
-        let body = parseInstrSeq r 0x0Buy
-        Block(bt, body)
-    | 0x03uy ->
-        let bt = parseBlockType r
-        let body = parseInstrSeq r 0x0Buy
-        Loop(bt, body)
-    | 0x04uy ->
-        let bt = parseBlockType r
-        let thenBody, hasElse = parseInstrSeqWithElse r
-        let elseBody =
-            if hasElse then parseInstrSeq r 0x0Buy
-            else
-                r.ReadByte() |> ignore // Consume the end left by parseInstrSeqWithElse.
-                []
-        If(bt, thenBody, elseBody)
     | 0x0Cuy -> Br (int (r.ReadU32()))
     | 0x0Duy -> BrIf (int (r.ReadU32()))
     | 0x0Euy ->
@@ -383,12 +365,47 @@ let rec parseInstr (r: Reader) : Instr =
 
     | b -> failwithf "Unknown opcode: 0x%02X at position %d" b r.Position
 
-and parseInstrSeq (r: Reader) (endOpcode: byte) : Instr list =
+/// Frames retain the parent's reversed prefix; an else frame also retains
+/// the completed then arm. The standalone reader has no nesting limit.
+let parseInstr (r: Reader) : Instr =
+    let first = r.ReadByte()
+    match first with
+    | 0x02uy | 0x03uy | 0x04uy ->
+        let frames = Collections.Generic.Stack<struct (byte * BlockType * Instr list * Instr list)>()
+        frames.Push(struct (first, parseBlockType r, [], []))
+        let mutable revBody = []
+        let mutable result = Unreachable
+        while frames.Count > 0 do
+            match r.ReadByte() with
+            | (0x02uy | 0x03uy | 0x04uy) as op ->
+                frames.Push(struct (op, parseBlockType r, revBody, []))
+                revBody <- []
+            | 0x05uy ->
+                let struct (op, bt, prefix, _) = frames.Pop()
+                if op <> 0x04uy then failwithf "Unknown opcode: 0x05 at position %d" r.Position
+                frames.Push(struct (0x05uy, bt, prefix, List.rev revBody))
+                revBody <- []
+            | 0x0Buy ->
+                let struct (op, bt, prefix, yes) = frames.Pop()
+                let body = List.rev revBody
+                let node =
+                    match op with
+                    | 0x02uy -> Block(bt, body)
+                    | 0x03uy -> Loop(bt, body)
+                    | 0x04uy -> If(bt, body, [])
+                    | _ -> If(bt, yes, body)
+                if frames.Count = 0 then result <- node
+                else revBody <- node :: prefix
+            | op -> revBody <- parseLeaf r op :: revBody
+        result
+    | op -> parseLeaf r op
+
+let parseInstrSeq (r: Reader) (endOpcode: byte) : Instr list =
     let instrs = [ while r.PeekByte() <> endOpcode do yield parseInstr r ]
     r.ReadByte() |> ignore  // consume end opcode
     instrs
 
-and parseInstrSeqWithElse (r: Reader) : Instr list * bool =
+let parseInstrSeqWithElse (r: Reader) : Instr list * bool =
     let instrs =
         [ while r.PeekByte() <> 0x0Buy && r.PeekByte() <> 0x05uy do yield parseInstr r ]
     let hasElse = r.PeekByte() = 0x05uy

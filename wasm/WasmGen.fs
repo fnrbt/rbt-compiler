@@ -122,29 +122,12 @@ let writeMemArg (w: Writer) (ma: MemArg) =
     w.WriteU32(uint32 ma.Align)
     w.WriteU32(uint32 ma.Offset)
 
-let rec writeInstr (w: Writer) (instr: Instr) =
+let private writeLeaf (w: Writer) (instr: Instr) =
     match instr with
     // Control
     | Unreachable -> w.WriteByte(0x00uy)
     | Nop -> w.WriteByte(0x01uy)
-    | Block(bt, body) ->
-        w.WriteByte(0x02uy)
-        writeBlockType w bt
-        for i in body do writeInstr w i
-        w.WriteByte(0x0Buy)
-    | Loop(bt, body) ->
-        w.WriteByte(0x03uy)
-        writeBlockType w bt
-        for i in body do writeInstr w i
-        w.WriteByte(0x0Buy)
-    | If(bt, thenBody, elseBody) ->
-        w.WriteByte(0x04uy)
-        writeBlockType w bt
-        for i in thenBody do writeInstr w i
-        if not (List.isEmpty elseBody) then
-            w.WriteByte(0x05uy)
-            for i in elseBody do writeInstr w i
-        w.WriteByte(0x0Buy)
+    | Block _ | Loop _ | If _ -> invalidOp "Structured instruction in leaf writer"
     | Br idx -> w.WriteByte(0x0Cuy); w.WriteU32(uint32 idx)
     | BrIf idx -> w.WriteByte(0x0Duy); w.WriteU32(uint32 idx)
     | BrTable(labels, default_) ->
@@ -350,6 +333,37 @@ let rec writeInstr (w: Writer) (instr: Instr) =
     | I64Extend16S -> w.WriteByte(0xC3uy)
     | I64Extend32S -> w.WriteByte(0xC4uy)
 
+let private writeInstructions (w: Writer) (instrs: Instr list) =
+    let pending = Collections.Generic.Stack<struct (byte * Instr list)>()
+    let mutable code = instrs
+    while not code.IsEmpty || pending.Count <> 0 do
+        match code with
+        | instr :: rest ->
+            match instr with
+            | Block(bt, body) | Loop(bt, body) ->
+                w.WriteByte(match instr with Block _ -> 0x02uy | _ -> 0x03uy)
+                writeBlockType w bt
+                pending.Push(struct (0x0Buy, rest))
+                code <- body
+            | If(bt, yes, no) ->
+                w.WriteByte(0x04uy)
+                writeBlockType w bt
+                pending.Push(struct (0x0Buy, rest))
+                if not no.IsEmpty then pending.Push(struct (0x05uy, no))
+                code <- yes
+            | _ ->
+                writeLeaf w instr
+                code <- rest
+        | [] ->
+            let struct (marker, next) = pending.Pop()
+            w.WriteByte marker
+            code <- next
+
+let writeInstr (w: Writer) (instr: Instr) =
+    match instr with
+    | Block _ | Loop _ | If _ -> writeInstructions w [instr]
+    | _ -> writeLeaf w instr
+
 // ============================================================================
 // Section Generation
 // ============================================================================
@@ -366,8 +380,7 @@ let writeCode (func: Func) : byte[] =
         cw.WriteU32(uint32 l.Count)
         writeValType cw l.Type)
     // Body
-    for instr in func.Body do
-        writeInstr cw instr
+    writeInstructions cw func.Body
     cw.WriteByte(0x0Buy)  // end
 
     // Wrap with size

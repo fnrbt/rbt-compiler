@@ -242,6 +242,32 @@ type Instr =
     | I64Extend16S
     | I64Extend32S
 
+/// Preorder, then arm before else arm. Suspend only at a nested body, not at
+/// each instruction of a straight-line sequence.
+let internal iterInstrsWithDepth visit (body: Instr list) =
+    let pending = System.Collections.Generic.Stack<struct (int * Instr list)>()
+    let mutable depth = 0
+    let mutable code = body
+    while not code.IsEmpty || pending.Count <> 0 do
+        match code with
+        | instr :: rest ->
+            visit depth instr
+            match instr with
+            | Block(_, nested) | Loop(_, nested) ->
+                if not rest.IsEmpty then pending.Push(struct (depth, rest))
+                depth <- depth + 1
+                code <- nested
+            | If(_, yes, no) ->
+                if not rest.IsEmpty then pending.Push(struct (depth, rest))
+                depth <- depth + 1
+                if not no.IsEmpty then pending.Push(struct (depth, no))
+                code <- yes
+            | _ -> code <- rest
+        | [] ->
+            let struct (nextDepth, next) = pending.Pop()
+            code <- next
+            depth <- nextDepth
+
 // ============================================================================
 // Module Sections
 // ============================================================================
