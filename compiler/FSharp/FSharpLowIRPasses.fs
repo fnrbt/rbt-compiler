@@ -176,65 +176,56 @@ let private tryFoldByteArrayU16BELane arr index highByte body =
     | _ ->
         None
 
+// Match a peephole before descending: its lookahead must see the original
+// suffix. A successful match replaces the consumed prefix; continue with the
+// replacement's children, not the children of the instructions it removed.
+let private foldPrefixes rewrite expr =
+    let work = System.Collections.Generic.Stack<struct (Expr * int * int64)>()
+    let results = ResizeArray<Expr>()
+    let visit e = work.Push(struct (e, -1, 0L))
+    let mutable folds = 0L
+    visit expr
+    while work.Count > 0 do
+        let struct (node, first, beforeChildren) = work.Pop()
+        if first < 0 then
+            let e =
+                match rewrite node with
+                | ValueSome replacement -> folds <- folds + 1L; replacement
+                | ValueNone -> node
+            match snd (exprStep e) with
+            | [] -> results.Add e
+            | children ->
+                work.Push(struct (e, results.Count, folds))
+                match children with
+                | [a] -> visit a
+                | [a; b] -> visit b; visit a
+                | _ -> for c in List.rev children do visit c
+        else
+            let rebuilt =
+                if beforeChildren = folds then node
+                else
+                    let mutable i = first
+                    mapChildren (fun _ -> let c = results.[i] in i <- i + 1; c) node
+            results.RemoveRange(first, results.Count - first)
+            results.Add rebuilt
+    results.[0], folds
+
 let private foldByteArrayLaneReads expr =
-    let mutable folded = 0L
-    let rec go e =
-        match e with
+    let rewrite = function
         | LetPrim(highByte, prim, ([arr; index] as args), body)
             when primopBuiltinName prim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpByteArrayGetU8UncheckedBuiltinName ->
+            let read kind result rest =
+                let name = fsharpByteArrayReadBuiltinName kind BuiltinMetadata.ByteArrayUncheckedBounds
+                ValueSome(LetPrim(result, lowBuiltinLike prim name, args, rest))
             match tryFoldByteArrayU32BELane arr index highByte body with
-            | Some(result, rest) ->
-                folded <- folded + 1L
-                LetPrim(
-                    result,
-                    lowBuiltinLike prim (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU32BE BuiltinMetadata.ByteArrayUncheckedBounds),
-                    args,
-                    go rest)
+            | Some(result, rest) -> read BuiltinMetadata.ByteArrayReadU32BE result rest
             | None ->
                 match tryFoldByteArrayU16BELane arr index highByte body with
-                | Some(result, rest) ->
-                    folded <- folded + 1L
-                    LetPrim(
-                        result,
-                        lowBuiltinLike prim (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU16BE BuiltinMetadata.ByteArrayUncheckedBounds),
-                        args,
-                        go rest)
-                | None ->
-                    LetPrim(highByte, prim, args, go body)
-        | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
-        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
-        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
-        | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
-        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
-        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
-        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
-        | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
-        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
-        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetArgCount(v, body) -> LetArgCount(v, go body)
-        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
-        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
-        | Call(v, func, args, body) -> Call(v, func, args, go body)
-        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
-        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
-        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
-        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-        | Label(name, body) -> Label(name, go body)
-        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
-        | PopCatch body -> PopCatch(go body)
-        | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
-        | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
-        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
-        | Return _
-        | Goto _
-        | GotoArgs _
-        | Throw _
-        | ThrowWithUnwind _ -> e
-    go expr, { emptyStats with ByteArrayLaneReadsFolded = folded }
+                | Some(result, rest) -> read BuiltinMetadata.ByteArrayReadU16BE result rest
+                | None -> ValueNone
+        | _ -> ValueNone
+    let body, folds = foldPrefixes rewrite expr
+    body, { emptyStats with ByteArrayLaneReadsFolded = folds }
 
 let private trySmiRetagOperand shifted =
     function
@@ -263,117 +254,15 @@ let private tryFoldSmiRepack tagged body =
         None
 
 let private foldSmiRepacks expr =
-    let mutable folded = 0L
-    let rec go e =
-        let frames = ResizeArray<Expr -> Expr>()
-        let mutable cur = e
-        let mutable linear = true
-
-        while linear do
-            match cur with
-            | LetPrim(tagged, prim, args, body)
-                when primopBuiltinName prim |> Option.exists Js.FSharpBackend.BuiltinNames.isSmiProducingBuiltinName ->
-                match tryFoldSmiRepack tagged body with
-                | Some(retagged, rest) ->
-                    folded <- folded + 1L
-                    frames.Add(fun b -> LetPrim(tagged, prim, args, LetAtom(retagged, Vreg tagged, b)))
-                    cur <- rest
-                | None ->
-                    frames.Add(fun b -> LetPrim(tagged, prim, args, b))
-                    cur <- body
-            | LetAtom(v, atom, body) ->
-                frames.Add(fun b -> LetAtom(v, atom, b))
-                cur <- body
-            | LetPrim(v, prim, args, body) ->
-                frames.Add(fun b -> LetPrim(v, prim, args, b))
-                cur <- body
-            | LetLoad(v, width, ptr, body) ->
-                frames.Add(fun b -> LetLoad(v, width, ptr, b))
-                cur <- body
-            | Store(width, ptr, value, body) ->
-                frames.Add(fun b -> Store(width, ptr, value, b))
-                cur <- body
-            | LetPtrAdd(v, ptr, offset, body) ->
-                frames.Add(fun b -> LetPtrAdd(v, ptr, offset, b))
-                cur <- body
-            | LetHeapLoad(v, width, ptr, offset, body) ->
-                frames.Add(fun b -> LetHeapLoad(v, width, ptr, offset, b))
-                cur <- body
-            | HeapStore(width, ptr, offset, value, body) ->
-                frames.Add(fun b -> HeapStore(width, ptr, offset, value, b))
-                cur <- body
-            | LetAllocPtr(v, body) ->
-                frames.Add(fun b -> LetAllocPtr(v, b))
-                cur <- body
-            | SetAllocPtr(atom, body) ->
-                frames.Add(fun b -> SetAllocPtr(atom, b))
-                cur <- body
-            | LetFuncAddr(v, funcName, body) ->
-                frames.Add(fun b -> LetFuncAddr(v, funcName, b))
-                cur <- body
-            | LetArgCount(v, body) ->
-                frames.Add(fun b -> LetArgCount(v, b))
-                cur <- body
-            | LetArgsBase(v, body) ->
-                frames.Add(fun b -> LetArgsBase(v, b))
-                cur <- body
-            | LetICGet(v, obj, propHash, icDataAddr, body) ->
-                frames.Add(fun b -> LetICGet(v, obj, propHash, icDataAddr, b))
-                cur <- body
-            | Call(v, func, args, body) ->
-                frames.Add(fun b -> Call(v, func, args, b))
-                cur <- body
-            | CallIndirect(v, addr, args, body) ->
-                frames.Add(fun b -> CallIndirect(v, addr, args, b))
-                cur <- body
-            | CallDirect(v, addr, args, body) ->
-                frames.Add(fun b -> CallDirect(v, addr, args, b))
-                cur <- body
-            | JsCall(v, func, thisArg, args, body) ->
-                frames.Add(fun b -> JsCall(v, func, thisArg, args, b))
-                cur <- body
-            | JsCallIndirect(v, addr, thisArg, args, body) ->
-                frames.Add(fun b -> JsCallIndirect(v, addr, thisArg, args, b))
-                cur <- body
-            | Label(name, body) ->
-                frames.Add(fun b -> Label(name, b))
-                cur <- body
-            | PushCatch(handlerLabel, body) ->
-                frames.Add(fun b -> PushCatch(handlerLabel, b))
-                cur <- body
-            | PopCatch body ->
-                frames.Add(fun b -> PopCatch b)
-                cur <- body
-            | LetJsNewArray(v, elems, body) ->
-                frames.Add(fun b -> LetJsNewArray(v, elems, b))
-                cur <- body
-            | LetHeapRecord(v, record, elems, body) ->
-                frames.Add(fun b -> LetHeapRecord(v, record, elems, b))
-                cur <- body
-            | _ ->
-                linear <- false
-
-        let mutable result =
-            match cur with
-            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-            | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-            | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
-            | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
-            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-            | Return _
-            | Goto _
-            | GotoArgs _
-            | Throw _
-            | ThrowWithUnwind _ ->
-                cur
-            | _ ->
-                cur
-
-        for i = frames.Count - 1 downto 0 do
-            result <- frames.[i] result
-
-        result
-    go expr, { emptyStats with SmiRepacksFolded = folded }
+    let rewrite = function
+        | LetPrim(tagged, prim, args, body)
+            when primopBuiltinName prim |> Option.exists Js.FSharpBackend.BuiltinNames.isSmiProducingBuiltinName ->
+            match tryFoldSmiRepack tagged body with
+            | Some(retagged, rest) -> ValueSome(LetPrim(tagged, prim, args, LetAtom(retagged, Vreg tagged, rest)))
+            | None -> ValueNone
+        | _ -> ValueNone
+    let body, folds = foldPrefixes rewrite expr
+    body, { emptyStats with SmiRepacksFolded = folds }
 
 let private tryFoldSmiFieldUpdateDelta getTagged body =
     match body with
@@ -403,125 +292,18 @@ let private tryFoldSmiFieldUpdateDelta getTagged body =
         None
 
 let private foldSmiFieldUpdates expr =
-    let mutable folded = 0L
-    let rec go e =
-        let frames = ResizeArray<Expr -> Expr>()
-        let mutable cur = e
-        let mutable linear = true
-
-        while linear do
-            match cur with
-            | LetPrim(getTagged, getPrim, [obj; slot], body)
-                when primopBuiltinName getPrim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpPrivateFieldGetSmiUncheckedBuiltinName ->
-                match tryFoldSmiFieldUpdateDelta getTagged body with
-                | Some(ignoreResult, storeObj, storeSlot, delta, rest)
-                    when atomsEqual obj storeObj && atomsEqual slot storeSlot ->
-                    folded <- folded + 1L
-                    frames.Add(fun b ->
-                        LetPrim(
-                            ignoreResult,
-                            lowBuiltinLike
-                                getPrim
-                                (Js.FSharpBackend.BuiltinNames.fSharpPrivateFieldSmiBuiltinName Js.FSharpBackend.BuiltinNames.PrivateFieldAddSmiUnchecked),
-                            [obj; slot; Lit(int64 delta)],
-                            b))
-                    cur <- rest
-                | _ ->
-                    frames.Add(fun b -> LetPrim(getTagged, getPrim, [obj; slot], b))
-                    cur <- body
-            | LetAtom(v, atom, body) ->
-                frames.Add(fun b -> LetAtom(v, atom, b))
-                cur <- body
-            | LetPrim(v, prim, args, body) ->
-                frames.Add(fun b -> LetPrim(v, prim, args, b))
-                cur <- body
-            | LetLoad(v, width, ptr, body) ->
-                frames.Add(fun b -> LetLoad(v, width, ptr, b))
-                cur <- body
-            | Store(width, ptr, value, body) ->
-                frames.Add(fun b -> Store(width, ptr, value, b))
-                cur <- body
-            | LetPtrAdd(v, ptr, offset, body) ->
-                frames.Add(fun b -> LetPtrAdd(v, ptr, offset, b))
-                cur <- body
-            | LetHeapLoad(v, width, ptr, offset, body) ->
-                frames.Add(fun b -> LetHeapLoad(v, width, ptr, offset, b))
-                cur <- body
-            | HeapStore(width, ptr, offset, value, body) ->
-                frames.Add(fun b -> HeapStore(width, ptr, offset, value, b))
-                cur <- body
-            | LetAllocPtr(v, body) ->
-                frames.Add(fun b -> LetAllocPtr(v, b))
-                cur <- body
-            | SetAllocPtr(atom, body) ->
-                frames.Add(fun b -> SetAllocPtr(atom, b))
-                cur <- body
-            | LetFuncAddr(v, funcName, body) ->
-                frames.Add(fun b -> LetFuncAddr(v, funcName, b))
-                cur <- body
-            | LetArgCount(v, body) ->
-                frames.Add(fun b -> LetArgCount(v, b))
-                cur <- body
-            | LetArgsBase(v, body) ->
-                frames.Add(fun b -> LetArgsBase(v, b))
-                cur <- body
-            | LetICGet(v, obj, propHash, icDataAddr, body) ->
-                frames.Add(fun b -> LetICGet(v, obj, propHash, icDataAddr, b))
-                cur <- body
-            | Call(v, func, args, body) ->
-                frames.Add(fun b -> Call(v, func, args, b))
-                cur <- body
-            | CallIndirect(v, addr, args, body) ->
-                frames.Add(fun b -> CallIndirect(v, addr, args, b))
-                cur <- body
-            | CallDirect(v, addr, args, body) ->
-                frames.Add(fun b -> CallDirect(v, addr, args, b))
-                cur <- body
-            | JsCall(v, func, thisArg, args, body) ->
-                frames.Add(fun b -> JsCall(v, func, thisArg, args, b))
-                cur <- body
-            | JsCallIndirect(v, addr, thisArg, args, body) ->
-                frames.Add(fun b -> JsCallIndirect(v, addr, thisArg, args, b))
-                cur <- body
-            | Label(name, body) ->
-                frames.Add(fun b -> Label(name, b))
-                cur <- body
-            | PushCatch(handlerLabel, body) ->
-                frames.Add(fun b -> PushCatch(handlerLabel, b))
-                cur <- body
-            | PopCatch body ->
-                frames.Add(fun b -> PopCatch b)
-                cur <- body
-            | LetJsNewArray(v, elems, body) ->
-                frames.Add(fun b -> LetJsNewArray(v, elems, b))
-                cur <- body
-            | LetHeapRecord(v, record, elems, body) ->
-                frames.Add(fun b -> LetHeapRecord(v, record, elems, b))
-                cur <- body
-            | _ ->
-                linear <- false
-
-        let mutable result =
-            match cur with
-            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
-            | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-            | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
-            | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
-            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-            | Return _
-            | Goto _
-            | GotoArgs _
-            | Throw _
-            | ThrowWithUnwind _ ->
-                cur
-            | _ ->
-                cur
-
-        for i = frames.Count - 1 downto 0 do
-            result <- frames.[i] result
-
-        result
-    go expr, { emptyStats with SmiFieldUpdatesFolded = folded }
+    let rewrite = function
+        | LetPrim(getTagged, getPrim, [obj; slot], body)
+            when primopBuiltinName getPrim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpPrivateFieldGetSmiUncheckedBuiltinName ->
+            match tryFoldSmiFieldUpdateDelta getTagged body with
+            | Some(ignoreResult, storeObj, storeSlot, delta, rest)
+                when atomsEqual obj storeObj && atomsEqual slot storeSlot ->
+                let name = Js.FSharpBackend.BuiltinNames.fSharpPrivateFieldSmiBuiltinName Js.FSharpBackend.BuiltinNames.PrivateFieldAddSmiUnchecked
+                ValueSome(LetPrim(ignoreResult, lowBuiltinLike getPrim name, [obj; slot; Lit(int64 delta)], rest))
+            | _ -> ValueNone
+        | _ -> ValueNone
+    let body, folds = foldPrefixes rewrite expr
+    body, { emptyStats with SmiFieldUpdatesFolded = folds }
 
 /// Run before the generic CSE, in this order.
 let beforeCse : FunctionPass list =

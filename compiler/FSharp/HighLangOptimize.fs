@@ -53,30 +53,26 @@ let private tryJsBoolOfInt =
     | n when n = Tag.True -> Some true
     | _ -> None
 
-let private rebuildIfLike original cond thn els =
-    match original with
-    | HL.IfRawBool _ -> HL.IfRawBool(cond, thn, els)
-    | _ -> HL.IfTaggedBool(cond, thn, els)
-
 let private isFalseExpr =
     function
     | HL.Lit(HL.LBool false)
     | HL.Lit(HL.LInt 0L) -> true
     | _ -> false
 
-let rec private branchOnShortCircuitAndWith makeBranch cond ifTrue ifFalse =
-    match cond with
-    | HL.IfTaggedBool(left, right, falseExpr) when isFalseExpr falseExpr ->
-        let makeJsBool c t e = HL.IfTaggedBool(c, t, e)
-        branchOnShortCircuitAndWith makeJsBool left (branchOnShortCircuitAndWith makeJsBool right ifTrue ifFalse) ifFalse
-    | HL.IfRawBool(left, right, falseExpr) when isFalseExpr falseExpr ->
-        let makeRawBool c t e = HL.IfRawBool(c, t, e)
-        branchOnShortCircuitAndWith makeRawBool left (branchOnShortCircuitAndWith makeRawBool right ifTrue ifFalse) ifFalse
-    | _ ->
-        makeBranch cond ifTrue ifFalse
-
 let private branchOnShortCircuitAnd cond ifTrue ifFalse =
-    branchOnShortCircuitAndWith (fun c t e -> HL.IfRawBool(c, t, e)) cond ifTrue ifFalse
+    let work = Collections.Generic.Stack<struct (bool * HL.Expr)>()
+    work.Push(struct (true, cond))
+    let mutable result = ifTrue
+    while work.Count <> 0 do
+        let struct (raw, e) = work.Pop()
+        // Build the inner (right) test first, then wrap it with the left.
+        match e with
+        | HL.IfTaggedBool(left, right, no) when isFalseExpr no ->
+            work.Push(struct (false, left)); work.Push(struct (false, right))
+        | HL.IfRawBool(left, right, no) when isFalseExpr no ->
+            work.Push(struct (true, left)); work.Push(struct (true, right))
+        | _ -> result <- if raw then HL.IfRawBool(e, result, ifFalse) else HL.IfTaggedBool(e, result, ifFalse)
+    result
 
 let private compactShortCircuitAndLoopBody =
     function
@@ -127,86 +123,75 @@ let private evalOp op args =
         Some(if res then 1L else 0L)
     | _ -> None
 
-type private FreeVarsCacheEntry = {
-    Vars: Set<Ident.Ident>
-}
+// The optional alias rewrite asks for mutations on each successively smaller
+// body. Cache those results just like free variables (but without unbinding).
+let private freeVarsCache = ConditionalWeakTable<HL.Expr, Set<Ident.Ident>>()
+let private writesCache = ConditionalWeakTable<HL.Expr, Set<Ident.Ident>>()
 
-let private freeVarsCache = ConditionalWeakTable<obj, FreeVarsCacheEntry>()
+let private cachedVars free (cache: ConditionalWeakTable<HL.Expr, Set<Ident.Ident>>) expr =
+    match cache.TryGetValue expr with
+    | true, cached -> cached
+    | _ ->
+        let work = Collections.Generic.Stack<struct (HL.Expr * int)>()
+        let results = ResizeArray<Set<Ident.Ident>>()
+        let visit e = work.Push(struct (e, -1))
+        let unbind (ps: HL.Params) rest vars =
+            let vars = List.fold (fun s p -> Set.remove p s) vars (HL.Params.all ps)
+            match rest with Some p -> Set.remove p vars | None -> vars
+        visit expr
+        while work.Count <> 0 do
+            let struct (node, first) = work.Pop()
+            if first < 0 then
+                match cache.TryGetValue node with
+                | true, cached -> results.Add cached
+                | _ ->
+                    work.Push(struct (node, results.Count))
+                    HL.pushChildrenReverse visit node
+            else
+                let mutable i = first
+                let next () = let s = results.[i] in i <- i + 1; s
+                let vars =
+                    match node with
+                    | HL.Var v when free -> Set.singleton v
+                    | HL.Set(v, _) -> Set.add v (next())
+                    | HL.Let(ns, _, _) when free ->
+                        let value = next()
+                        Set.union value (Set.difference (next()) (Set.ofList ns))
+                    | HL.Lambda(ps, rest, _) when free -> unbind ps rest (next())
+                    | HL.LetRec(defs, _) when free ->
+                        let mutable live = Set.empty
+                        for _, ps, rest, _ in defs do live <- Set.union live (unbind ps rest (next()))
+                        List.fold (fun s (name, _, _, _) -> Set.remove name s) (Set.union live (next())) defs
+                    | HL.Try(_, catches, catchAll) when free ->
+                        let mutable live = next()
+                        for _, names, _ in catches do live <- Set.union live (Set.difference (next()) (Set.ofList names))
+                        if catchAll.IsSome then Set.union live (next()) else live
+                    | _ ->
+                        let mutable live = Set.empty
+                        while i < results.Count do live <- Set.union live (next())
+                        live
+                results.RemoveRange(first, results.Count - first)
+                results.Add vars
+                // A concurrent optimizer may publish or clear the table. Child
+                // results on our own stack remain valid in either case.
+                cache.AddOrUpdate(node, vars)
+        results.[0]
 
-let rec private freeVars expr =
-    match freeVarsCache.TryGetValue(expr :> obj) with
-    | true, cached -> cached.Vars
-    | false, _ ->
-        let vars = computeFreeVars expr
-        lock freeVarsCache (fun () ->
-            match freeVarsCache.TryGetValue(expr :> obj) with
-            | true, cached -> cached.Vars
-            | false, _ ->
-                freeVarsCache.Add(expr :> obj, { Vars = vars })
-                vars)
+let private freeVars expr = cachedVars true freeVarsCache expr
+let private modifiedVars expr = cachedVars false writesCache expr
 
-and private computeFreeVars expr =
-    let many xs =
-        xs |> List.fold (fun acc e -> Set.union acc (freeVars e)) Set.empty
-
-    match expr with
-    | HL.Lit _ -> Set.empty
-    | HL.Var v -> Set.singleton v
-    | HL.Let(names, value, body) ->
-        Set.union (freeVars value) (Set.difference (freeVars body) (Set.ofList names))
-    | HL.Set(name, value) ->
-        Set.add name (freeVars value)
-    | HL.LetRec(bindings, body) ->
-        let names = bindings |> List.map (fun (name, _, _, _) -> name) |> Set.ofList
-        let bindingVars =
-            bindings
-            |> List.fold (fun acc (_, ps, rest, b) ->
-                let bound = Set.ofList (HL.Params.all ps) |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
-                Set.union acc (Set.difference (freeVars b) bound)) Set.empty
-        Set.difference (Set.union bindingVars (freeVars body)) names
-    | HL.Lambda(ps, rest, body) ->
-        let bound = Set.ofList (HL.Params.all ps) |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
-        Set.difference (freeVars body) bound
-    | HL.Seq(a, b) -> Set.union (freeVars a) (freeVars b)
-    | HL.IfTaggedBool(c, t, e)
-    | HL.IfRawBool(c, t, e) -> Set.unionMany [freeVars c; freeVars t; freeVars e]
-    | HL.Block body | HL.Loop body -> freeVars body
-    | HL.Break(_, values) | HL.Return values -> many values
-    | HL.Continue _ -> Set.empty
-    | HL.Op(_, args)
-    | HL.JsOp(_, args)
-        | HL.SemanticBuiltin(_, args)
-    | HL.Intrinsic(_, args) -> many args
-    | HL.RuntimeCall(func, args)
-    | HL.JsCall(func, args)
-    | HL.PlainClosureCall(func, args)
-    | HL.WasmCall(func, args) -> Set.union (freeVars func) (many args)
-    | HL.Load(_, _, ptr) -> freeVars ptr
-    | HL.Store(_, ptr, value) -> Set.union (freeVars ptr) (freeVars value)
-    | HL.JsPropGet(obj, _) -> freeVars obj
-    | HL.JsPropSet(obj, _, value) -> Set.union (freeVars obj) (freeVars value)
-    | HL.JsPropGetDyn(obj, key) -> Set.union (freeVars obj) (freeVars key)
-    | HL.JsPropSetDyn(obj, key, value) -> Set.unionMany [freeVars obj; freeVars key; freeVars value]
-    | HL.JsNewArray elems -> many elems
-    | HL.Throw(_, payload) -> many payload
-    | HL.Try(body, catches, catchAll) ->
-        let catchVars =
-            catches
-            |> List.fold (fun acc (_, names, handler) ->
-                Set.union acc (Set.difference (freeVars handler) (Set.ofList names))) Set.empty
-        Set.unionMany [freeVars body; catchVars; catchAll |> Option.map freeVars |> Option.defaultValue Set.empty]
-    | HL.ICGet(obj, _, _) -> freeVars obj
-
-let rec private isPure expr =
-    match expr with
-    | HL.Lit _ | HL.Var _ -> true
-    | HL.Op(_, args)
-    | HL.JsOp(_, args)
-    | Ops.FSharpOp(_, args)
-    | HL.Intrinsic(_, args) -> List.forall isPure args
-    | HL.Load(_, _, ptr) -> isPure ptr
-    | HL.Lambda _ -> true
-    | _ -> false
+let private isPure expr =
+    let work = Collections.Generic.Stack<HL.Expr>()
+    work.Push expr
+    let mutable pure = true
+    while pure && work.Count <> 0 do
+        match work.Pop() with
+        | HL.Lit _ | HL.Var _ | HL.Lambda _ -> ()
+        | HL.Op(_, args) | HL.JsOp(_, args) | Ops.FSharpOp(_, args) | HL.Intrinsic(_, args) ->
+            for arg in List.rev args do work.Push arg
+        | HL.Load(_, _, p) -> work.Push p
+        | _ -> pure <- false
+    pure
 
 let private hlInlineMaxNodes () =
     match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_INLINE_MAX_NODES")) with
@@ -216,172 +201,95 @@ let private hlInlineMaxNodes () =
 let private removeMany (names: Ident.Ident list) (subst: Map<Ident.Ident, 'T>) =
     names |> List.fold (fun acc name -> Map.remove name acc) subst
 
-let rec private nodeCount expr =
-    let many xs = xs |> List.sumBy nodeCount
-    match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ -> 1
-    | HL.Let(_, value, body) -> 1 + nodeCount value + nodeCount body
-    | HL.Set(_, value) -> 1 + nodeCount value
-    | HL.LetRec(bindings, body) ->
-        1 + nodeCount body + (bindings |> List.sumBy (fun (_, _, _, b) -> nodeCount b))
-    | HL.Lambda(_, _, body) -> 1 + nodeCount body
-    | HL.Seq(a, b) -> 1 + nodeCount a + nodeCount b
-    | HL.IfTaggedBool(c, t, e)
-    | HL.IfRawBool(c, t, e) -> 1 + nodeCount c + nodeCount t + nodeCount e
-    | HL.Block body | HL.Loop body -> 1 + nodeCount body
-    | HL.Break(_, values) | HL.Return values -> 1 + many values
-    | HL.Op(_, args)
-    | HL.JsOp(_, args)
-        | HL.SemanticBuiltin(_, args)
-    | HL.Intrinsic(_, args) -> 1 + many args
-    | HL.RuntimeCall(func, args)
-    | HL.JsCall(func, args)
-    | HL.PlainClosureCall(func, args)
-    | HL.WasmCall(func, args) -> 1 + nodeCount func + many args
-    | HL.Load(_, _, ptr) -> 1 + nodeCount ptr
-    | HL.Store(_, ptr, value) -> 1 + nodeCount ptr + nodeCount value
-    | HL.JsPropGet(obj, _) -> 1 + nodeCount obj
-    | HL.JsPropSet(obj, _, value) -> 1 + nodeCount obj + nodeCount value
-    | HL.JsPropGetDyn(obj, key) -> 1 + nodeCount obj + nodeCount key
-    | HL.JsPropSetDyn(obj, key, value) -> 1 + nodeCount obj + nodeCount key + nodeCount value
-    | HL.JsNewArray elems -> 1 + many elems
-    | HL.Throw(_, payload) -> 1 + many payload
-    | HL.Try(body, catches, catchAll) ->
-        1
-        + nodeCount body
-        + (catches |> List.sumBy (fun (_, _, h) -> nodeCount h))
-        + (catchAll |> Option.map nodeCount |> Option.defaultValue 0)
-    | HL.ICGet(obj, _, _) -> 1 + nodeCount obj
+// Stop before inspecting the rest of an ineligible candidate. The configurable
+// limit bounds inlining cost, not the stack of any of the other analyses.
+let private fitsNodeBudget limit expr =
+    let work = Collections.Generic.Stack<HL.Expr>()
+    work.Push expr
+    let mutable remaining = limit
+    while remaining > 0 && work.Count <> 0 do
+        let node = work.Pop()
+        remaining <- remaining - 1
+        HL.pushChildrenReverse work.Push node
+    work.Count = 0
 
-let rec private hasHeavyControl expr =
-    match expr with
-    | HL.Loop _
-    | HL.Block _
-    | HL.LetRec _
-    | HL.Lambda _
-    | HL.Throw _
-    | HL.Try _
-    | HL.Return _
-    | HL.Break _
-    | HL.Continue _ -> true
-    | HL.Lit _ | HL.Var _ -> false
-    | HL.Let(_, value, body) -> hasHeavyControl value || hasHeavyControl body
-    | HL.Set(_, value) -> hasHeavyControl value
-    | HL.Seq(a, b) -> hasHeavyControl a || hasHeavyControl b
-    | HL.IfTaggedBool(c, t, e)
-    | HL.IfRawBool(c, t, e) -> hasHeavyControl c || hasHeavyControl t || hasHeavyControl e
-    | HL.Op(_, args)
-    | HL.JsOp(_, args)
-        | HL.SemanticBuiltin(_, args)
-    | HL.Intrinsic(_, args) -> args |> List.exists hasHeavyControl
-    | HL.RuntimeCall(func, args)
-    | HL.JsCall(func, args)
-    | HL.PlainClosureCall(func, args)
-    | HL.WasmCall(func, args) -> hasHeavyControl func || (args |> List.exists hasHeavyControl)
-    | HL.Load(_, _, ptr) -> hasHeavyControl ptr
-    | HL.Store(_, ptr, value) -> hasHeavyControl ptr || hasHeavyControl value
-    | HL.JsPropGet(obj, _) -> hasHeavyControl obj
-    | HL.JsPropSet(obj, _, value) -> hasHeavyControl obj || hasHeavyControl value
-    | HL.JsPropGetDyn(obj, key) -> hasHeavyControl obj || hasHeavyControl key
-    | HL.JsPropSetDyn(obj, key, value) -> hasHeavyControl obj || hasHeavyControl key || hasHeavyControl value
-    | HL.JsNewArray elems -> elems |> List.exists hasHeavyControl
-    | HL.ICGet(obj, _, _) -> hasHeavyControl obj
+let private hasHeavyControl expr =
+    let work = Collections.Generic.Stack<HL.Expr>()
+    work.Push expr
+    let mutable found = false
+    while not found && work.Count <> 0 do
+        match work.Pop() with
+        | HL.Loop _ | HL.Block _ | HL.LetRec _ | HL.Lambda _ | HL.Throw _
+        | HL.Try _ | HL.Return _ | HL.Break _ | HL.Continue _ -> found <- true
+        | e -> HL.pushChildrenReverse work.Push e
+    found
 
-let rec private modifiedVars expr =
-    let many xs =
-        xs |> List.fold (fun acc e -> Set.union acc (modifiedVars e)) Set.empty
-    match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ -> Set.empty
-    | HL.Let(_, value, body) -> Set.union (modifiedVars value) (modifiedVars body)
-    | HL.Set(name, value) -> Set.add name (modifiedVars value)
-    | HL.LetRec(bindings, body) ->
-        Set.union (modifiedVars body) (bindings |> List.map (fun (_, _, _, b) -> modifiedVars b) |> Set.unionMany)
-    | HL.Lambda(_, _, body) -> modifiedVars body
-    | HL.Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
-    | HL.IfTaggedBool(c, t, e)
-    | HL.IfRawBool(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
-    | HL.Block body | HL.Loop body -> modifiedVars body
-    | HL.Break(_, values) | HL.Return values -> many values
-    | HL.Op(_, args)
-    | HL.JsOp(_, args)
-        | HL.SemanticBuiltin(_, args)
-    | HL.Intrinsic(_, args) -> many args
-    | HL.RuntimeCall(func, args)
-    | HL.JsCall(func, args)
-    | HL.PlainClosureCall(func, args)
-    | HL.WasmCall(func, args) -> Set.union (modifiedVars func) (many args)
-    | HL.Load(_, _, ptr) -> modifiedVars ptr
-    | HL.Store(_, ptr, value) -> Set.union (modifiedVars ptr) (modifiedVars value)
-    | HL.JsPropGet(obj, _) -> modifiedVars obj
-    | HL.JsPropSet(obj, _, value) -> Set.union (modifiedVars obj) (modifiedVars value)
-    | HL.JsPropGetDyn(obj, key) -> Set.union (modifiedVars obj) (modifiedVars key)
-    | HL.JsPropSetDyn(obj, key, value) -> Set.unionMany [modifiedVars obj; modifiedVars key; modifiedVars value]
-    | HL.JsNewArray elems -> many elems
-    | HL.Throw(_, payload) -> many payload
-    | HL.Try(body, catches, catchAll) ->
-        Set.unionMany [
-            modifiedVars body
-            catches |> List.map (fun (_, _, h) -> modifiedVars h) |> Set.unionMany
-            catchAll |> Option.map modifiedVars |> Option.defaultValue Set.empty
-        ]
-    | HL.ICGet(obj, _, _) -> modifiedVars obj
+let private boundVars expr =
+    let work = Collections.Generic.Stack<HL.Expr>()
+    let mutable names = Set.empty
+    let add p = names <- Set.add p names
+    let params ps rest = List.iter add (HL.Params.all ps); Option.iter add rest
+    work.Push expr
+    while work.Count <> 0 do
+        let e = work.Pop()
+        match e with
+        | HL.Let(ns, _, _) -> List.iter add ns
+        | HL.LetRec(defs, _) ->
+            for name, ps, rest, _ in defs do add name; params ps rest
+        | HL.Lambda(ps, rest, _) -> params ps rest
+        | HL.Try(_, catches, _) ->
+            for _, ns, _ in catches do List.iter add ns
+        | _ -> ()
+        HL.pushChildrenReverse work.Push e
+    names
 
-let rec private boundVars expr =
-    let many xs =
-        xs |> List.fold (fun acc e -> Set.union acc (boundVars e)) Set.empty
-    match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ -> Set.empty
-    | HL.Let(names, value, body) ->
-        Set.unionMany [Set.ofList names; boundVars value; boundVars body]
-    | HL.Set(_, value) -> boundVars value
-    | HL.LetRec(bindings, body) ->
-        let bindingNames = bindings |> List.map (fun (n, _, _, _) -> n) |> Set.ofList
-        let bindingVars =
-            bindings
-            |> List.map (fun (_, ps, rest, b) ->
-                Set.unionMany [
-                    Set.ofList (HL.Params.all ps)
-                    rest |> Option.map Set.singleton |> Option.defaultValue Set.empty
-                    boundVars b
-                ])
-            |> Set.unionMany
-        Set.unionMany [bindingNames; bindingVars; boundVars body]
-    | HL.Lambda(ps, rest, body) ->
-        Set.unionMany [
-            Set.ofList (HL.Params.all ps)
-            rest |> Option.map Set.singleton |> Option.defaultValue Set.empty
-            boundVars body
-        ]
-    | HL.Seq(a, b) -> Set.union (boundVars a) (boundVars b)
-    | HL.IfTaggedBool(c, t, e)
-    | HL.IfRawBool(c, t, e) -> Set.unionMany [boundVars c; boundVars t; boundVars e]
-    | HL.Block body | HL.Loop body -> boundVars body
-    | HL.Break(_, values) | HL.Return values -> many values
-    | HL.Op(_, args)
-    | HL.JsOp(_, args)
-        | HL.SemanticBuiltin(_, args)
-    | HL.Intrinsic(_, args) -> many args
-    | HL.RuntimeCall(func, args)
-    | HL.JsCall(func, args)
-    | HL.PlainClosureCall(func, args)
-    | HL.WasmCall(func, args) -> Set.union (boundVars func) (many args)
-    | HL.Load(_, _, ptr) -> boundVars ptr
-    | HL.Store(_, ptr, value) -> Set.union (boundVars ptr) (boundVars value)
-    | HL.JsPropGet(obj, _) -> boundVars obj
-    | HL.JsPropSet(obj, _, value) -> Set.union (boundVars obj) (boundVars value)
-    | HL.JsPropGetDyn(obj, key) -> Set.union (boundVars obj) (boundVars key)
-    | HL.JsPropSetDyn(obj, key, value) -> Set.unionMany [boundVars obj; boundVars key; boundVars value]
-    | HL.JsNewArray elems -> many elems
-    | HL.Throw(_, payload) -> many payload
-    | HL.Try(body, catches, catchAll) ->
-        Set.unionMany [
-            boundVars body
-            catches
-            |> List.map (fun (_, names, h) -> Set.union (Set.ofList names) (boundVars h))
-            |> Set.unionMany
-            catchAll |> Option.map boundVars |> Option.defaultValue Set.empty
-        ]
-    | HL.ICGet(obj, _, _) -> boundVars obj
+// Structural equality on Expr follows the native call stack. Compare only
+// non-expression fields here; the two worklists compare the ordered children.
+let private exprEqual a b =
+    let rec sameList f xs ys =
+        match xs, ys with
+        | x :: xt, y :: yt when f x y -> sameList f xt yt
+        | [], [] -> true
+        | _ -> false
+    let sameParams (p: HL.Params) (q: HL.Params) = p.This = q.This && sameList (=) p.Args q.Args
+    let sameHead a b =
+        match a, b with
+        | HL.Lit x, HL.Lit y -> x = y
+        | HL.Var x, HL.Var y -> x = y
+        | HL.Continue x, HL.Continue y -> x = y
+        | HL.Let(x, _, _), HL.Let(y, _, _) -> sameList (=) x y
+        | HL.Set(x, _), HL.Set(y, _) -> x = y
+        | HL.LetRec(xs, _), HL.LetRec(ys, _) ->
+            sameList (fun (x, ps, rest, _) (y, qs, other, _) -> x = y && sameParams ps qs && rest = other) xs ys
+        | HL.Lambda(p, r, _), HL.Lambda(q, s, _) -> sameParams p q && r = s
+        | HL.Seq _, HL.Seq _ | HL.IfTaggedBool _, HL.IfTaggedBool _ | HL.IfRawBool _, HL.IfRawBool _
+        | HL.Loop _, HL.Loop _ | HL.Block _, HL.Block _ | HL.Return _, HL.Return _
+        | HL.JsPropGetDyn _, HL.JsPropGetDyn _ | HL.JsPropSetDyn _, HL.JsPropSetDyn _
+        | HL.JsNewArray _, HL.JsNewArray _ | HL.RuntimeCall _, HL.RuntimeCall _
+        | HL.PlainClosureCall _, HL.PlainClosureCall _ | HL.WasmCall _, HL.WasmCall _ | HL.JsCall _, HL.JsCall _ -> true
+        | HL.Break(x, _), HL.Break(y, _) | HL.Throw(x, _), HL.Throw(y, _) -> x = y
+        | HL.Op(x, _), HL.Op(y, _) -> x = y
+        | HL.JsOp(x, _), HL.JsOp(y, _) -> x = y
+        | HL.SemanticBuiltin(x, _), HL.SemanticBuiltin(y, _) -> x = y
+        | HL.Intrinsic(x, _), HL.Intrinsic(y, _) -> x = y
+        | HL.Load(w, k, _), HL.Load(v, l, _) -> w = v && k = l
+        | HL.Store(w, _, _), HL.Store(v, _, _) -> w = v
+        | HL.JsPropGet(_, x), HL.JsPropGet(_, y) | HL.JsPropSet(_, x, _), HL.JsPropSet(_, y, _) -> x = y
+        | HL.ICGet(_, x, h), HL.ICGet(_, y, k) -> x = y && h = k
+        | HL.Try(_, xs, c), HL.Try(_, ys, d) ->
+            c.IsSome = d.IsSome && sameList (fun (x, ns, _) (y, ms, _) -> x = y && sameList (=) ns ms) xs ys
+        | _ -> false
+    let left, right = Collections.Generic.Stack<HL.Expr>(), Collections.Generic.Stack<HL.Expr>()
+    left.Push a; right.Push b
+    let mutable equal = true
+    while equal && left.Count <> 0 do
+        let x, y = left.Pop(), right.Pop()
+        equal <- sameHead x y
+        if equal then
+            HL.pushChildrenReverse left.Push x
+            HL.pushChildrenReverse right.Push y
+            equal <- left.Count = right.Count
+    equal
 
 let private isSimpleInlineArg =
     function
@@ -390,162 +298,126 @@ let private isSimpleInlineArg =
 
 let private inlineCandidate maxNodes (name: Ident.Ident) (ps: Ident.Ident list) (rest: Ident.Ident option) (body: HL.Expr) =
     rest.IsNone
-    && nodeCount body <= maxNodes
+    && fitsNodeBudget maxNodes body
     && not (hasHeavyControl body)
     && Set.isEmpty (Set.intersect (modifiedVars body) (Set.ofList ps))
     && not (Set.contains name (freeVars body))
 
-let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : HL.Expr =
-    if Map.isEmpty subst then
-        expr
-    else
-        let go = substitute subst
-        match expr with
-        | HL.Lit _ | HL.Continue _ -> expr
-        | HL.Var v ->
-            Map.tryFind v subst |> Option.defaultValue expr
-        | HL.Let(names, value, body) ->
-            HL.Let(names, go value, substitute (removeMany names subst) body)
-        | HL.Set(name, value) ->
-            HL.Set(name, go value)
-        | HL.LetRec(bindings, body) ->
-            let names = bindings |> List.map (fun (n, _, _, _) -> n)
-            let outerSubst = removeMany names subst
-            let bindings' =
-                bindings
-                |> List.map (fun (name, ps, rest, body) ->
-                    let localSubst =
-                        removeMany (HL.Params.all ps) outerSubst
-                        |> fun s -> rest |> Option.map (fun r -> Map.remove r s) |> Option.defaultValue s
-                    name, ps, rest, substitute localSubst body)
-            HL.LetRec(bindings', substitute outerSubst body)
-        | HL.Lambda(ps, rest, body) ->
-            let subst' =
-                removeMany (HL.Params.all ps) subst
-                |> fun s -> rest |> Option.map (fun r -> Map.remove r s) |> Option.defaultValue s
-            HL.Lambda(ps, rest, substitute subst' body)
-        | HL.Seq(a, b) -> HL.Seq(go a, go b)
-        | HL.IfTaggedBool(c, t, e)
-        | HL.IfRawBool(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
-        | HL.Block body -> HL.Block(go body)
-        | HL.Loop body -> HL.Loop(go body)
-        | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
-        | HL.Return values -> HL.Return(List.map go values)
-        | HL.Op(op, args) -> HL.Op(op, List.map go args)
-        | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
-        | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
-        | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
-        | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
-        | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
-        | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
-        | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-        | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-        | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
-        | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
-        | HL.PlainClosureCall(func, args) -> HL.PlainClosureCall(go func, List.map go args)
-        | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
-        | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
-        | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, List.map go args)
-        | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
-        | HL.Try(body, catches, catchAll) ->
-            let catches' =
-                catches
-                |> List.map (fun (tag, names, handler) ->
-                    tag, names, substitute (removeMany names subst) handler)
-            HL.Try(go body, catches', Option.map go catchAll)
-        | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
+let private traceTiming () =
+    match Environment.GetEnvironmentVariable("JS_HL_OPT_TIMING") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
 
-let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.Expr>) (expr: HL.Expr) : HL.Expr =
-    let go = inlineCalls candidates
-    match expr with
-    | HL.RuntimeCall(HL.Var name, args) ->
-        let args' = List.map go args
-        match Map.tryFind name candidates with
-        | Some(ps, body)
-            when ps.Length = args'.Length
-                 && List.forall isSimpleInlineArg args' ->
-            let argFree =
-                args'
-                |> List.fold (fun acc arg -> Set.union acc (freeVars arg)) Set.empty
-            if Set.isEmpty (Set.intersect argFree (boundVars body)) then
-                (ps, args')
-                ||> List.zip
-                |> Map.ofList
-                |> fun subst -> substitute subst body
-            else
-                HL.RuntimeCall(HL.Var name, args')
-        | _ ->
-            HL.RuntimeCall(HL.Var name, args')
-    | HL.PlainClosureCall(HL.Var name, args) ->
-        let args' = List.map go args
-        match Map.tryFind name candidates with
-        | Some(ps, body)
-            when ps.Length = args'.Length
-                 && List.forall isSimpleInlineArg args' ->
-            let argFree =
-                args'
-                |> List.fold (fun acc arg -> Set.union acc (freeVars arg)) Set.empty
-            if Set.isEmpty (Set.intersect argFree (boundVars body)) then
-                (ps, args')
-                ||> List.zip
-                |> Map.ofList
-                |> fun subst -> substitute subst body
-            else
-                HL.PlainClosureCall(HL.Var name, args')
-        | _ ->
-            HL.PlainClosureCall(HL.Var name, args')
-    | HL.WasmCall(HL.Var name, args) ->
-        let args' = List.map go args
-        match Map.tryFind name candidates with
-        | Some(ps, body)
-            when ps.Length = args'.Length
-                 && List.forall isSimpleInlineArg args' ->
-            let argFree =
-                args'
-                |> List.fold (fun acc arg -> Set.union acc (freeVars arg)) Set.empty
-            if Set.isEmpty (Set.intersect argFree (boundVars body)) then
-                (ps, args')
-                ||> List.zip
-                |> Map.ofList
-                |> fun subst -> substitute subst body
-            else
-                HL.WasmCall(HL.Var name, args')
-        | _ ->
-            HL.WasmCall(HL.Var name, args')
-    | HL.Lit _ | HL.Var _ | HL.Continue _ -> expr
-    | HL.Let(names, value, body) -> HL.Let(names, go value, go body)
-    | HL.Set(name, value) -> HL.Set(name, go value)
-    | HL.LetRec(bindings, body) ->
-        HL.LetRec(bindings |> List.map (fun (n, ps, rest, b) -> n, ps, rest, go b), go body)
-    | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
-    | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.IfTaggedBool(c, t, e)
-    | HL.IfRawBool(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
-    | HL.Block body -> HL.Block(go body)
-    | HL.Loop body ->
-        let body' = go body
-        HL.Loop(compactShortCircuitAndLoopBody body' |> Option.defaultValue body')
-    | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
-    | HL.Return values -> HL.Return(List.map go values)
-    | HL.Op(op, args) -> HL.Op(op, List.map go args)
-    | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
-    | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
-    | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
-    | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
-    | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
-    | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
-    | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-    | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-    | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
-    | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
-    | HL.PlainClosureCall(func, args) -> HL.PlainClosureCall(go func, List.map go args)
-    | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
-    | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
-    | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, List.map go args)
-    | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
-    | HL.Try(body, catches, catchAll) ->
-        HL.Try(go body, catches |> List.map (fun (tag, names, handler) -> tag, names, go handler), Option.map go catchAll)
-    | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
+type private RewriteStep = Visit | Keep | Finish | ChooseBranch
+
+// A finish frame remembers the slice of transformed children in forward
+// order. Scoped passes can keep a shadowed child without entering it. The
+// simplifier alone decides which arms to visit *after* optimizing a condition:
+// optimizing an unreachable arm can allocate names or evaluate a bad literal op.
+let private rewrite chooseBranches skipScope schedule finish initial expr =
+    let work = Collections.Generic.Stack<struct (RewriteStep * 'scope * HL.Expr * int * int64 * int64)>()
+    let results = ResizeArray<HL.Expr>()
+    let mutable revision = 0L
+    let visit scope e = work.Push(struct (Visit, scope, e, 0, 0L, 0L))
+    let keep e = work.Push(struct (Keep, initial, e, 0, 0L, 0L))
+    visit initial expr
+    while work.Count <> 0 do
+        let struct (step, scope, node, first, before, started) = work.Pop()
+        match step with
+        | Keep -> results.Add node
+        | Visit when skipScope scope -> results.Add node
+        | Visit ->
+            match node with
+            | HL.IfTaggedBool(c, _, _) | HL.IfRawBool(c, _, _) when chooseBranches ->
+                work.Push(struct (ChooseBranch, scope, node, results.Count, revision, 0L))
+                visit scope c
+            | _ ->
+                let started =
+                    match node with
+                    | HL.LetRec(defs, _) when chooseBranches && traceTiming() && defs.Length >= 100 -> Diagnostics.Stopwatch.GetTimestamp()
+                    | _ -> 0L
+                work.Push(struct (Finish, scope, node, results.Count, revision, started))
+                schedule visit keep scope node
+        | ChooseBranch ->
+            let raw, yes, no =
+                match node with
+                | HL.IfRawBool(_, t, f) -> true, t, f
+                | HL.IfTaggedBool(_, t, f) -> false, t, f
+                | _ -> invalidOp "expected conditional"
+            let choice =
+                match results.[first] with
+                | HL.Lit(HL.LBool b) -> Some b
+                | HL.Lit(HL.LInt n) -> if raw then tryRawBoolOfInt n else tryJsBoolOfInt n
+                | _ -> None
+            match choice with
+            | Some b ->
+                revision <- revision + 1L
+                results.RemoveAt first
+                visit scope (if b then yes else no)
+            | None ->
+                work.Push(struct (Finish, scope, node, first, before, 0L))
+                visit scope no; visit scope yes
+        | Finish ->
+            let rebuilt =
+                if revision = before then node
+                else
+                    let mutable i = first
+                    HL.mapImmediate (fun _ -> let e = results.[i] in i <- i + 1; e) node
+            if started <> 0L then
+                match node with
+                | HL.LetRec(defs, _) ->
+                    eprintfn "[hl-opt-letrec-timing] bindings=%d phase=children ms=%d" defs.Length (int64 (Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds))
+                | _ -> ()
+            let result = finish scope node rebuilt
+            if not (obj.ReferenceEquals(rebuilt, result)) then revision <- revision + 1L
+            results.RemoveRange(first, results.Count - first)
+            results.Add result
+    results.[0]
+
+let private defaultChildren visit _ scope e = HL.pushChildrenReverse (visit scope) e
+let private postorder chooseBranches finish expr =
+    rewrite chooseBranches (fun () -> false) defaultChildren (fun () -> finish) () expr
+
+let private substitute (subst: Map<Ident.Ident, HL.Expr>) expr =
+    let withoutParams ps rest env =
+        let env = removeMany (HL.Params.all ps) env
+        match rest with Some r -> Map.remove r env | None -> env
+    let children visit keep env node =
+        match node with
+        | HL.Let(ns, value, body) -> visit (removeMany ns env) body; visit env value
+        | HL.LetRec(defs, body) ->
+            let outer = List.fold (fun s (name, _, _, _) -> Map.remove name s) env defs
+            visit outer body
+            for _, ps, rest, b in List.rev defs do visit (withoutParams ps rest outer) b
+        | HL.Lambda(ps, rest, b) -> visit (withoutParams ps rest env) b
+        | HL.Try(b, catches, catchAll) ->
+            Option.iter (visit env) catchAll
+            for _, ns, h in List.rev catches do visit (removeMany ns env) h
+            visit env b
+        | e -> defaultChildren visit keep env e
+    let finish env _ node =
+        match node with
+        | HL.Var v -> Map.tryFind v env |> Option.defaultValue node
+        | _ -> node
+    rewrite false Map.isEmpty children finish subst expr
+
+let private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.Expr>) expr =
+    let finish original node =
+        match original, node with
+        | HL.RuntimeCall(HL.Var name, _), HL.RuntimeCall(_, args)
+        | HL.PlainClosureCall(HL.Var name, _), HL.PlainClosureCall(_, args)
+        | HL.WasmCall(HL.Var name, _), HL.WasmCall(_, args) ->
+            match Map.tryFind name candidates with
+            | Some(ps, body) when ps.Length = args.Length && List.forall isSimpleInlineArg args ->
+                let argFree = List.fold (fun acc arg -> Set.union acc (freeVars arg)) Set.empty args
+                if Set.isEmpty (Set.intersect argFree (boundVars body)) then
+                    substitute (List.zip ps args |> Map.ofList) body
+                else node
+            | _ -> node
+        | _, HL.Loop b ->
+            match compactShortCircuitAndLoopBody b with Some body -> HL.Loop body | None -> node
+        | _ -> node
+    postorder false finish expr
 
 let private pruneUnreferencedLetRec bindings body =
     let names = bindings |> List.map (fun (name, _, _, _) -> name) |> Set.ofList
@@ -574,89 +446,35 @@ let private lowerCaseLiteralTestsEnabled () =
     | "1" | "true" | "TRUE" -> true
     | _ -> false
 
-let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.Expr) (expr: HL.Expr) : HL.Expr =
-    let go = rewriteLowercaseLiteralTests lowered source
-    let rewriteBuiltin builtin args =
-        match StringOps.tryLiteralTestBuiltin builtin, args with
-        | Some op, HL.Var value :: rest when value = lowered ->
-            match StringOps.lowercaseLiteralTestBuiltinRef op with
-            | Some replacement ->
-                HL.SemanticBuiltin(replacement, source :: rest)
-            | None ->
-                HL.SemanticBuiltin(builtin, args)
-        | _ ->
-            HL.SemanticBuiltin(builtin, args)
-
-    match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ -> expr
-    | HL.Let([alias], HL.Var value, body)
-        when value = lowered
-             && not (Set.contains alias (modifiedVars body)) ->
-        let body' = rewriteLowercaseLiteralTests alias source body
-        if Set.contains alias (freeVars body') then
-            HL.Let([alias], HL.Var value, body')
-        else
-            body'
-    | HL.Let(names, value, body) ->
-        let value' = go value
-        if List.contains lowered names then
-            HL.Let(names, value', body)
-        else
-            HL.Let(names, value', go body)
-    | HL.Set(name, value) -> HL.Set(name, go value)
-    | HL.LetRec(bindings, body) ->
-        let bindingNames = bindings |> List.map (fun (name, _, _, _) -> name)
-        let rewriteBody = not (List.contains lowered bindingNames)
-        let bindings' =
-            bindings
-            |> List.map (fun (name, ps, rest, body) ->
-                let shadows =
-                    name = lowered
-                    || List.contains lowered (HL.Params.all ps)
-                    || (rest |> Option.exists ((=) lowered))
-                name, ps, rest, if shadows then body else go body)
-        HL.LetRec(bindings', if rewriteBody then go body else body)
-    | HL.Lambda(ps, rest, body) ->
-        if List.contains lowered (HL.Params.all ps) || (rest |> Option.exists ((=) lowered)) then
-            HL.Lambda(ps, rest, body)
-        else
-            HL.Lambda(ps, rest, go body)
-    | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.IfTaggedBool(c, t, e)
-    | HL.IfRawBool(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
-    | HL.Block body -> HL.Block(go body)
-    | HL.Loop body -> HL.Loop(go body)
-    | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
-    | HL.Return values -> HL.Return(List.map go values)
-    | HL.Op(op, args) -> HL.Op(op, List.map go args)
-    | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
-    | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
-    | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
-    | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
-    | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
-    | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
-    | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-    | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-    | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
-    | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
-    | HL.PlainClosureCall(func, args) -> HL.PlainClosureCall(go func, List.map go args)
-    | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
-    | HL.SemanticBuiltin(builtin, args) ->
-        rewriteBuiltin builtin (args |> List.map go)
-    | HL.Intrinsic(intrinsic, args) -> HL.Intrinsic(intrinsic, List.map go args)
-    | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
-    | HL.Try(body, catches, catchAll) ->
-        let catches' =
-            catches
-            |> List.map (fun (tag, names, handler) ->
-                tag, names, if List.contains lowered names then handler else go handler)
-        HL.Try(go body, catches', Option.map go catchAll)
-    | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
-
-let private traceTiming () =
-    match Environment.GetEnvironmentVariable("JS_HL_OPT_TIMING") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
+let private rewriteLowercaseLiteralTests lowered source expr =
+    let aliasIsImmutable alias body = not (Set.contains alias (modifiedVars body))
+    let children visit keep target node =
+        let shadowed ns body = if List.contains target ns then keep body else visit target body
+        let paramShadows ps rest = List.contains target (HL.Params.all ps) || rest = Some target
+        match node with
+        | HL.Let([alias], (HL.Var v as value), body) when v = target && aliasIsImmutable alias body ->
+            visit alias body; keep value
+        | HL.Let(ns, value, body) -> shadowed ns body; visit target value
+        | HL.LetRec(defs, body) ->
+            if List.exists (fun (n, _, _, _) -> n = target) defs then keep body else visit target body
+            for n, ps, rest, b in List.rev defs do
+                if n = target || paramShadows ps rest then keep b else visit target b
+        | HL.Lambda(ps, rest, b) -> if paramShadows ps rest then keep b else visit target b
+        | HL.Try(b, catches, catchAll) ->
+            Option.iter (visit target) catchAll
+            for _, ns, h in List.rev catches do shadowed ns h
+            visit target b
+        | e -> defaultChildren visit keep target e
+    let finish target original node =
+        match original, node with
+        | HL.Let([alias], HL.Var v, oldBody), HL.Let(_, _, body)
+            when v = target && aliasIsImmutable alias oldBody && not (Set.contains alias (freeVars body)) -> body
+        | _, HL.SemanticBuiltin(builtin, HL.Var v :: rest) when v = target ->
+            match StringOps.tryLiteralTestBuiltin builtin |> Option.bind StringOps.lowercaseLiteralTestBuiltinRef with
+            | Some replacement -> HL.SemanticBuiltin(replacement, source :: rest)
+            | None -> node
+        | _ -> node
+    rewrite false (fun _ -> false) children finish lowered expr
 
 let private maxOptimizePasses () =
     match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_OPT_MAX_PASSES")) with
@@ -666,13 +484,9 @@ let private maxOptimizePasses () =
         | "1" | "true" | "TRUE" -> 1
         | _ -> 4
 
-let rec private optimizeExprPass expr =
-    let go = optimizeExprPass
+let private simplify _ expr =
     match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ -> expr
-    | HL.Let(names, value, body) ->
-        let value' = go value
-        let body' = go body
+    | HL.Let(names, value', body') ->
         let expr' =
             match names, value' with
             | [lowered], value' when
@@ -693,8 +507,8 @@ let rec private optimizeExprPass expr =
                         let sourceId = Ident.gen (Ident.name lowered + "_source")
                         HL.Var sourceId, fun result -> HL.Let([sourceId], source, result)
                 let rewrittenBody = rewriteLowercaseLiteralTests lowered sourceForTests body'
-                if rewrittenBody = body' then
-                    HL.Let(names, value', body')
+                if exprEqual rewrittenBody body' then
+                    expr
                 else
                     let lowerLive = Set.contains lowered (freeVars rewrittenBody)
                     if lowerLive then
@@ -702,7 +516,7 @@ let rec private optimizeExprPass expr =
                     else
                         wrapSource rewrittenBody
             | _ ->
-                HL.Let(names, value', body')
+                expr
         match expr' with
         | HL.Let(names', value'', body'') ->
             let live = freeVars body''
@@ -712,7 +526,6 @@ let rec private optimizeExprPass expr =
                 expr'
         | _ ->
             expr'
-    | HL.Set(name, value) -> HL.Set(name, go value)
     | HL.LetRec(bindings, body) ->
         let timing = traceTiming() && bindings.Length >= 100
         let timed label f =
@@ -724,17 +537,10 @@ let rec private optimizeExprPass expr =
                 result
             else
                 f()
-        let bindings', body' =
-            timed "children" (fun () ->
-                let bindings' =
-                    bindings
-                    |> List.map (fun (name, ps, rest, body) -> name, ps, rest, go body)
-                let body' = go body
-                bindings', body')
         let maxNodes = hlInlineMaxNodes()
         let candidates =
             timed "inline-candidates" (fun () ->
-                bindings'
+                bindings
                 |> List.choose (fun (name, ps, rest, body) ->
                     // Inlining binds parameters positionally (receiver first), which is
                     // how every HighLang call supplies its arguments.
@@ -744,48 +550,20 @@ let rec private optimizeExprPass expr =
                 |> Map.ofList)
         let bindings'' =
             timed "inline-bindings" (fun () ->
-                bindings'
+                bindings
                 |> List.map (fun (name, ps, rest, body) -> name, ps, rest, inlineCalls candidates body))
         let body'' =
-            timed "inline-body" (fun () -> inlineCalls candidates body')
+            timed "inline-body" (fun () -> inlineCalls candidates body)
         let pruned =
             timed "prune" (fun () -> pruneUnreferencedLetRec bindings'' body'')
         HL.LetRec(pruned, body'')
-    | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) ->
-        let a' = go a
-        let b' = go b
-        if isNoop a' then b'
-        elif isNoop b' && isPure a' then a'
-        else HL.Seq(a', b')
-    | HL.IfTaggedBool(cond, thn, els) ->
-        match go cond with
-        | HL.Lit(HL.LBool true) -> go thn
-        | HL.Lit(HL.LBool false) -> go els
-        | HL.Lit(HL.LInt n) ->
-            match tryJsBoolOfInt n with
-            | Some true -> go thn
-            | Some false -> go els
-            | None -> HL.IfTaggedBool(HL.Lit(HL.LInt n), go thn, go els)
-        | cond' -> HL.IfTaggedBool(cond', go thn, go els)
-    | HL.IfRawBool(cond, thn, els) ->
-        match go cond with
-        | HL.Lit(HL.LBool true) -> go thn
-        | HL.Lit(HL.LBool false) -> go els
-        | HL.Lit(HL.LInt n) ->
-            match tryRawBoolOfInt n with
-            | Some true -> go thn
-            | Some false -> go els
-            | None -> HL.IfRawBool(HL.Lit(HL.LInt n), go thn, go els)
-        | cond' -> HL.IfRawBool(cond', go thn, go els)
-    | HL.Block body -> HL.Block(go body)
-    | HL.Loop body ->
-        let body' = go body
-        HL.Loop(compactShortCircuitAndLoopBody body' |> Option.defaultValue body')
-    | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
-    | HL.Return values -> HL.Return(List.map go values)
-    | HL.Op(op, args) ->
-        let args' = List.map go args
+        if isNoop a then b
+        elif isNoop b && isPure a then a
+        else expr
+    | HL.Loop b ->
+        match compactShortCircuitAndLoopBody b with Some body -> HL.Loop body | None -> expr
+    | HL.Op(op, args') ->
         let litArgs =
             args'
             |> List.map (function HL.Lit(HL.LInt n) -> Some n | _ -> None)
@@ -793,37 +571,22 @@ let rec private optimizeExprPass expr =
             let nums = litArgs |> List.map Option.get
             match evalOp op nums with
             | Some n -> HL.Lit(HL.LInt n)
-            | None -> HL.Op(op, args')
+            | None -> expr
         else
             match op, args' with
             | IAdd W64, [x; HL.Lit(HL.LInt 0L)]
             | IAdd W64, [HL.Lit(HL.LInt 0L); x]
             | ISub W64, [x; HL.Lit(HL.LInt 0L)] -> x
             | IAdd W64, [x; HL.Op(ISub W64, [y; z])]
-            | IAdd W64, [HL.Op(ISub W64, [y; z]); x] when x = z && isPure x -> y
+            | IAdd W64, [HL.Op(ISub W64, [y; z]); x] when exprEqual x z && isPure x -> y
             | ISub W64, [HL.Op(IAdd W64, [x; y]); z]
-            | ISub W64, [HL.Op(IAdd W64, [y; x]); z] when x = z && isPure x -> y
+            | ISub W64, [HL.Op(IAdd W64, [y; x]); z] when exprEqual x z && isPure x -> y
             | IMul W64, [x; HL.Lit(HL.LInt 1L)]
             | IMul W64, [HL.Lit(HL.LInt 1L); x] -> x
-            | _ -> HL.Op(op, args')
-    | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
-    | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
-    | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
-    | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
-    | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
-    | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
-    | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-    | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-    | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
-    | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
-    | HL.PlainClosureCall(func, args) -> HL.PlainClosureCall(go func, List.map go args)
-    | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
-    | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
-    | HL.Intrinsic(intrinsic, args) -> HL.Intrinsic(intrinsic, List.map go args)
-    | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
-    | HL.Try(body, catches, catchAll) ->
-        HL.Try(go body, catches |> List.map (fun (tag, names, handler) -> tag, names, go handler), Option.map go catchAll)
-    | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
+            | _ -> expr
+    | _ -> expr
+
+let private optimizeExprPass expr = postorder true simplify expr
 
 // ============================================================================
 // Evaluation order of operands
@@ -852,75 +615,78 @@ let private orderTemp () =
     orderCounter <- orderCounter + 1
     Ident.src (sprintf "__ordered_operand_%d" orderCounter)
 
-/// Does converting this operand emit statements ahead of the node it belongs to?
-let private operandNeedsStatements (operand: HL.Expr) = not (HLToCore.isSimple operand)
-
-/// Bind, in order, the operands that must be evaluated before a later operand's statements.
-/// Returns the operands to use at the node and a wrapper for the node.
-let private sequenceOperands (operands: HL.Expr list) : HL.Expr list * (HL.Expr -> HL.Expr) =
-    match operands |> List.tryFindIndexBack operandNeedsStatements with
-    | None
-    | Some 0 -> operands, id
-    | Some last ->
+/// Bind only operands evaluated before the last statement-bearing operand.
+/// A variable needs saving iff the last write to it in this prefix is to its
+/// right. Compute those positions once instead of rescanning each suffix.
+let private sequenceOperands needsStatements (writes: HL.Expr -> Set<Ident.Ident>) (operands: HL.Expr list) =
+    let mutable last = -1
+    let mutable firstVar = Int32.MaxValue
+    let mutable i = 0
+    for operand in operands do
+        if needsStatements operand then last <- i
+        match operand with HL.Var _ when i < firstVar -> firstVar <- i | _ -> ()
+        i <- i + 1
+    if last <= 0 then operands, id
+    else
+        let lastWrite = Collections.Generic.Dictionary<Ident.Ident, int>()
+        if firstVar < last then
+            i <- 0
+            for operand in operands do
+                if firstVar < i && i <= last && needsStatements operand then
+                    for v in writes operand do lastWrite.[v] <- i
+                i <- i + 1
         let binds = ResizeArray<Ident.Ident * HL.Expr>()
-        let operands' =
-            operands
-            |> List.mapi (fun index operand ->
-                if index >= last then operand
+        let ordered =
+            operands |> List.mapi (fun index operand ->
+                let save =
+                    index < last &&
+                        match operand with
+                        | HL.Lit _ -> false
+                        | HL.Var v ->
+                            match lastWrite.TryGetValue v with true, pos -> pos > index | _ -> false
+                        | _ -> true
+                if not save then operand
                 else
-                    match operand with
-                    | HL.Lit _ -> operand
-                    | HL.Var v
-                        when operands
-                             |> List.skip (index + 1)
-                             |> List.truncate (last - index)
-                             |> List.forall (fun o -> not (Set.contains v (modifiedVars o))) ->
-                        operand
-                    | _ ->
-                        let temp = orderTemp ()
-                        binds.Add(temp, operand)
-                        HL.Var temp)
-        operands', (fun node -> Seq.foldBack (fun (temp, value) acc -> HL.Let([temp], value, acc)) binds node)
+                    let temp = orderTemp ()
+                    binds.Add(temp, operand)
+                    HL.Var temp)
+        if binds.Count = 0 then operands, id
+        else ordered, (fun node -> Seq.foldBack (fun (temp, value) acc -> HL.Let([temp], value, acc)) binds node)
 
-let rec private orderOperands (expr: HL.Expr) : HL.Expr =
-    let go = orderOperands
-    let node (operands: HL.Expr list) (rebuild: HL.Expr list -> HL.Expr) =
-        let operands', wrap = sequenceOperands (List.map go operands)
-        wrap (rebuild operands')
-    match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ -> expr
-    | HL.Let(names, value, body) -> HL.Let(names, go value, go body)
-    | HL.Set(name, value) -> HL.Set(name, go value)
-    | HL.LetRec(bindings, body) ->
-        HL.LetRec(bindings |> List.map (fun (name, ps, rest, fnBody) -> name, ps, rest, go fnBody), go body)
-    | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
-    | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.IfTaggedBool(cond, thn, els) -> HL.IfTaggedBool(go cond, go thn, go els)
-    | HL.IfRawBool(cond, thn, els) -> HL.IfRawBool(go cond, go thn, go els)
-    | HL.Block body -> HL.Block(go body)
-    | HL.Loop body -> HL.Loop(go body)
-    | HL.Break(depth, values) -> node values (fun values' -> HL.Break(depth, values'))
-    | HL.Return values -> node values HL.Return
-    | HL.Op(op, args) -> node args (fun args' -> HL.Op(op, args'))
-    | HL.JsOp(op, args) -> node args (fun args' -> HL.JsOp(op, args'))
-    | HL.Load(w, lk, ptr) -> HL.Load(w, lk, go ptr)
-    | HL.Store(w, ptr, value) -> node [ ptr; value ] (function [ p; v ] -> HL.Store(w, p, v) | _ -> expr)
-    | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
-    | HL.JsPropSet(obj, prop, value) -> node [ obj; value ] (function [ o; v ] -> HL.JsPropSet(o, prop, v) | _ -> expr)
-    | HL.JsPropGetDyn(obj, key) -> node [ obj; key ] (function [ o; k ] -> HL.JsPropGetDyn(o, k) | _ -> expr)
-    | HL.JsPropSetDyn(obj, key, value) ->
-        node [ obj; key; value ] (function [ o; k; v ] -> HL.JsPropSetDyn(o, k, v) | _ -> expr)
-    | HL.JsNewArray elems -> node elems HL.JsNewArray
-    | HL.RuntimeCall(func, args) -> node (func :: args) (function f :: rest -> HL.RuntimeCall(f, rest) | [] -> expr)
-    | HL.JsCall(func, args) -> node (func :: args) (function f :: rest -> HL.JsCall(f, rest) | [] -> expr)
-    | HL.PlainClosureCall(func, args) -> node (func :: args) (function f :: rest -> HL.PlainClosureCall(f, rest) | [] -> expr)
-    | HL.WasmCall(func, args) -> node (func :: args) (function f :: rest -> HL.WasmCall(f, rest) | [] -> expr)
-    | HL.SemanticBuiltin(builtin, args) -> node args (fun args' -> HL.SemanticBuiltin(builtin, args'))
-    | HL.Intrinsic(intrinsic, args) -> node args (fun args' -> HL.Intrinsic(intrinsic, args'))
-    | HL.Throw(tag, payload) -> node payload (fun payload' -> HL.Throw(tag, payload'))
-    | HL.Try(body, catches, catchAll) ->
-        HL.Try(go body, catches |> List.map (fun (tag, names, handler) -> tag, names, go handler), Option.map go catchAll)
-    | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
+let private orderOperands expr =
+    // Every operand is already ordered when its parent is finished. Record its
+    // simplicity then, so a chain of nested pure ops is inspected only once.
+    let nonSimple = Collections.Generic.HashSet<HL.Expr>(HashIdentity.Reference)
+    let writes = cachedVars false (ConditionalWeakTable<HL.Expr, Set<Ident.Ident>>())
+    let finish _ expr =
+        let node operands rebuild =
+            let ordered, wrap = sequenceOperands nonSimple.Contains writes operands
+            if obj.ReferenceEquals(operands, ordered) then expr else wrap (rebuild ordered)
+        let result =
+            match expr with
+            | HL.Break(d, values) -> node values (fun xs -> HL.Break(d, xs))
+            | HL.Return values -> node values HL.Return
+            | HL.Op(op, args) -> node args (fun args' -> HL.Op(op, args'))
+            | HL.JsOp(op, args) -> node args (fun args' -> HL.JsOp(op, args'))
+            | HL.Store(w, ptr, value) -> node [ ptr; value ] (function [ p; v ] -> HL.Store(w, p, v) | _ -> expr)
+            | HL.JsPropSet(obj, prop, value) -> node [ obj; value ] (function [ o; v ] -> HL.JsPropSet(o, prop, v) | _ -> expr)
+            | HL.JsPropGetDyn(obj, key) -> node [ obj; key ] (function [ o; k ] -> HL.JsPropGetDyn(o, k) | _ -> expr)
+            | HL.JsPropSetDyn(obj, key, value) ->
+                node [ obj; key; value ] (function [ o; k; v ] -> HL.JsPropSetDyn(o, k, v) | _ -> expr)
+            | HL.JsNewArray elems -> node elems HL.JsNewArray
+            | HL.RuntimeCall(func, args) -> node (func :: args) (function f :: rest -> HL.RuntimeCall(f, rest) | [] -> expr)
+            | HL.JsCall(func, args) -> node (func :: args) (function f :: rest -> HL.JsCall(f, rest) | [] -> expr)
+            | HL.PlainClosureCall(func, args) -> node (func :: args) (function f :: rest -> HL.PlainClosureCall(f, rest) | [] -> expr)
+            | HL.WasmCall(func, args) -> node (func :: args) (function f :: rest -> HL.WasmCall(f, rest) | [] -> expr)
+            | HL.SemanticBuiltin(builtin, args) -> node args (fun args' -> HL.SemanticBuiltin(builtin, args'))
+            | HL.Intrinsic(intrinsic, args) -> node args (fun args' -> HL.Intrinsic(intrinsic, args'))
+            | HL.Throw(tag, payload) -> node payload (fun payload' -> HL.Throw(tag, payload'))
+            | _ -> expr
+        let mutable simple = HLToCore.isSimpleNode result
+        if simple && nonSimple.Count <> 0 then HL.pushChildrenReverse (fun c -> if nonSimple.Contains c then simple <- false) result
+        if not simple then nonSimple.Add result |> ignore
+        result
+    postorder false finish expr
 
 let optimizeExpr expr =
     try
@@ -933,6 +699,7 @@ let optimizeExpr expr =
         // still retained by callers. Memoization is needed only during a pass.
         // Clear is thread-safe; concurrent passes may lose hits, never results.
         freeVarsCache.Clear()
+        writesCache.Clear()
 
 let optimizeModule (m: HL.Module) : HL.Module =
     let timing = traceTiming()
@@ -946,7 +713,7 @@ let optimizeModule (m: HL.Module) : HL.Module =
             let next = optimizeExpr current
             swOptimize.Stop()
             let swCompare = Diagnostics.Stopwatch.StartNew()
-            let unchanged = next = current
+            let unchanged = exprEqual next current
             swCompare.Stop()
             if timing then
                 eprintfn

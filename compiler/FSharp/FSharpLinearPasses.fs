@@ -15,9 +15,8 @@ open Js.IR.Linearity
 // ============================================================================
 // Let-chains
 //
-// A function body is one LExpr whose lets nest as deep as the function is long, so a pass that
-// recursed once per node ran out of stack on a large program. The passes here walk a chain with
-// a loop and recurse only into branches (an if's arms, a continuation's body, a try's handlers).
+// Functions can nest through either the ordinary binding body or a structured child.
+// The walkers below keep both kinds of pending work off the native stack.
 // ============================================================================
 
 /// The rest of the chain after a node that goes on in exactly one place: every let-like node,
@@ -82,9 +81,6 @@ let private withChainBody (node: LExpr) (body: LExpr) : LExpr =
     | LPopCatch _ -> LPopCatch body
     | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LHalt _ ->
         failwith "withChainBody: not a chain node"
-
-let private rebuildIfLike raw cond thn els =
-    if raw then LIfRawBool(cond, thn, els) else LIfTaggedBool(cond, thn, els)
 
 type private LinearFSharpAggregateStats = {
     ConstructorsRemoved: int64
@@ -424,111 +420,112 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             | Some plan -> aggregatePlanIsSubstitutable elems plan && aggregatePlanIsProfitable plan
             | None -> false
 
-        // The pass, one loop per chain: it walks the chain, keeping the nodes it passes to rebuild
-        // them at the end, and recurses only into branches. After a constructor it can remove, it
-        // walks on in REWRITE mode (the aggregate's aliases and elements), forwarding the reads,
-        // until a node that is not a plain binding, where it goes back to optimizing.
-        let rec optExpr (expr: LExpr) : LExpr * LinearFSharpAggregateStats =
-            let frames = System.Collections.Generic.List<LExpr -> LExpr>()
-            let stats = ref emptyLinearFSharpAggregateStats
-            let add s = stats.Value <- addLinearFSharpAggregateStats stats.Value s
-            let cur = ref expr
-            let mutable rewriting : (Set<_> * LValue list) option = None
-            let mutable tail : LExpr option = None
-            let keep (rebuild: LExpr -> LExpr) body =
-                frames.Add rebuild
-                cur.Value <- body
-            while tail.IsNone do
-                match rewriting with
-                | Some(aliases, elems) when not (Set.isEmpty aliases) ->
-                    match cur.Value with
-                    | LLetVal(alias, LVar source, body) when Set.contains source aliases ->
-                        rewriting <- Some(Set.add alias aliases, elems)
-                        cur.Value <- body
-                    | LLetPrim(var, prim, args, body) ->
-                        match tryFreshAggregateProjectionSlot aliases elems prim args with
-                        | Some(_, slot) ->
-                            let value = List.item (int slot) elems
-                            stats.Value <- { stats.Value with ProjectionsForwarded = stats.Value.ProjectionsForwarded + 1L }
-                            keep (fun b -> LLetVal(var, value, b)) body
-                        | None ->
-                            match tryFreshAggregateLengthRead aliases prim args with
-                            | Some _ ->
-                                stats.Value <- { stats.Value with LengthsForwarded = stats.Value.LengthsForwarded + 1L }
-                                keep (fun b -> LLetVal(var, LConst(smiConst elems.Length), b)) body
-                            | None ->
-                                keep (fun b -> LLetPrim(var, prim, args, b)) body
-                    | LLetVal(_, _, body)
-                    | LLetLoad(_, _, _, _, body)
-                    | LStore(_, _, _, body)
-                    | LLetAllocBox(_, _, body)
-                    | LLetLoadBox(_, _, body)
-                    | LStoreBox(_, _, body)
-                    | LLetMakeClosure(_, _, _, body)
-                    | LLetEnvGet(_, _, _, body)
-                    | LLetJsPropGet(_, _, _, body)
-                    | LJsPropSet(_, _, _, body)
-                    | LLetJsPropGetDyn(_, _, _, body)
-                    | LJsPropSetDyn(_, _, _, body)
-                    | LLetJsNewArray(_, _, body)
-                    | LLetFuncAddr(_, _, body)
-                    | LLetICGet(_, _, _, _, body)
-                    | LCall(_, _, _, body)
-                    | LCallIndirect(_, _, _, body)
-                    | LJsClosureCall(_, _, _, body)
-                    | LInternalClosureCall(_, _, _, body) ->
-                        let node = cur.Value
-                        keep (withChainBody node) body
-                    | _ ->
-                        if exprMentionsAliases aliases cur.Value then
-                            failwith "unexpected escaping use while rewriting fresh F# aggregate"
-                        rewriting <- None
-                | _ ->
-                    rewriting <- None
-                    match cur.Value with
-                    | LLetPrim(var, prim, elems, body)
-                        when isFSharpAggregateConstructorPrim prim && tryEliminableFreshAggregate var elems body ->
-                        stats.Value <- { stats.Value with ConstructorsRemoved = stats.Value.ConstructorsRemoved + 1L }
-                        rewriting <- Some(Set.singleton var, elems)
-                        cur.Value <- body
-                    | LLetCont(name, pars, kind, contBody, body) ->
-                        let contBody', contStats = optExpr contBody
-                        add contStats
-                        keep (fun b -> LLetCont(name, pars, kind, contBody', b)) body
-                    | LIfTaggedBool(cond, thn, els)
-                    | LIfRawBool(cond, thn, els) ->
-                        let raw = match cur.Value with LIfRawBool _ -> true | _ -> false
-                        let thn', thnStats = optExpr thn
-                        let els', elsStats = optExpr els
-                        add thnStats
-                        add elsStats
-                        tail <- Some(rebuildIfLike raw cond thn' els')
-                    | LTry(body, catches, catchAll) ->
-                        let body', bodyStats = optExpr body
-                        add bodyStats
-                        let catches' =
-                            catches |> List.map (fun (tag, pars, handler) ->
-                                let handler', handlerStats = optExpr handler
-                                add handlerStats
-                                (tag, pars, handler'))
-                        let catchAll' =
-                            catchAll |> Option.map (fun handler ->
-                                let handler', handlerStats = optExpr handler
-                                add handlerStats
-                                handler')
-                        tail <- Some(LTry(body', catches', catchAll'))
-                    | LAppCont _
-                    | LThrow _
-                    | LHalt _ ->
-                        tail <- Some cur.Value
-                    | node ->
-                        match tryChainBody node with
-                        | Some body -> keep (withChainBody node) body
-                        | None -> failwith "fresh aggregate elimination: unexpected node"
-            let mutable result = tail.Value
-            for k = frames.Count - 1 downto 0 do
-                result <- frames.[k] result
-            result, stats.Value
+        // A frame holds an unfinished node and its first child result. Ordinary
+        // bindings run in a cursor; branches start new cursors with no aliases.
+        let optExpr (expr: LExpr) =
+            let work = System.Collections.Generic.Stack<struct (LExpr * int)>()
+            let results = ResizeArray<LExpr>()
+            let visit e = work.Push(struct (e, -1))
+            let mutable constructors, projections, lengths = 0L, 0L, 0L
+            visit expr
+            while work.Count <> 0 do
+                let struct (node, first) = work.Pop()
+                if first >= 0 then
+                    let mutable i = first
+                    let next () = let child = results.[i] in i <- i + 1; child
+                    let rebuilt =
+                        match node with
+                        | LLetCont(name, pars, kind, _, _) -> LLetCont(name, pars, kind, next(), next())
+                        | LIfTaggedBool(cond, _, _) -> LIfTaggedBool(cond, next(), next())
+                        | LIfRawBool(cond, _, _) -> LIfRawBool(cond, next(), next())
+                        | LTry(_, catches, catchAll) ->
+                            let body = next()
+                            let handlers = catches |> List.map (fun (tag, ps, _) -> tag, ps, next())
+                            LTry(body, handlers, Option.map (fun _ -> next()) catchAll)
+                        | _ ->
+                            let child = next()
+                            match tryChainBody node with
+                            | Some old when obj.ReferenceEquals(child, old) -> node
+                            | _ -> withChainBody node child
+                    results.RemoveRange(first, results.Count - first)
+                    results.Add rebuilt
+                else
+                    let mutable cur = node
+                    let mutable rewriting : (Set<_> * LValue list) option = None
+                    let mutable walking = true
+                    let keep parent body =
+                        work.Push(struct (parent, results.Count))
+                        cur <- body
+                    let branch () =
+                        work.Push(struct (cur, results.Count))
+                        walking <- false
+                    while walking do
+                        match rewriting with
+                        | Some(aliases, elems) when not (Set.isEmpty aliases) ->
+                            match cur with
+                            | LLetVal(alias, LVar source, body) when Set.contains source aliases ->
+                                rewriting <- Some(Set.add alias aliases, elems)
+                                cur <- body
+                            | LLetPrim(var, prim, args, body) ->
+                                match tryFreshAggregateProjectionSlot aliases elems prim args with
+                                | Some(_, slot) ->
+                                    let value = List.item (int slot) elems
+                                    projections <- projections + 1L
+                                    keep (LLetVal(var, value, body)) body
+                                | None ->
+                                    match tryFreshAggregateLengthRead aliases prim args with
+                                    | Some _ ->
+                                        lengths <- lengths + 1L
+                                        keep (LLetVal(var, LConst(smiConst elems.Length), body)) body
+                                    | None ->
+                                        keep cur body
+                            | LLetVal(_, _, body)
+                            | LLetLoad(_, _, _, _, body)
+                            | LStore(_, _, _, body)
+                            | LLetAllocBox(_, _, body)
+                            | LLetLoadBox(_, _, body)
+                            | LStoreBox(_, _, body)
+                            | LLetMakeClosure(_, _, _, body)
+                            | LLetEnvGet(_, _, _, body)
+                            | LLetJsPropGet(_, _, _, body)
+                            | LJsPropSet(_, _, _, body)
+                            | LLetJsPropGetDyn(_, _, _, body)
+                            | LJsPropSetDyn(_, _, _, body)
+                            | LLetJsNewArray(_, _, body)
+                            | LLetFuncAddr(_, _, body)
+                            | LLetICGet(_, _, _, _, body)
+                            | LCall(_, _, _, body)
+                            | LCallIndirect(_, _, _, body)
+                            | LJsClosureCall(_, _, _, body)
+                            | LInternalClosureCall(_, _, _, body) ->
+                                keep cur body
+                            | _ ->
+                                if exprMentionsAliases aliases cur then
+                                    failwith "unexpected escaping use while rewriting fresh F# aggregate"
+                                rewriting <- None
+                        | _ ->
+                            rewriting <- None
+                            match cur with
+                            | LLetPrim(var, prim, elems, body)
+                                when isFSharpAggregateConstructorPrim prim && tryEliminableFreshAggregate var elems body ->
+                                constructors <- constructors + 1L
+                                rewriting <- Some(Set.singleton var, elems)
+                                cur <- body
+                            | LLetCont(_, _, _, a, b) | LIfTaggedBool(_, a, b) | LIfRawBool(_, a, b) ->
+                                branch(); visit b; visit a
+                            | LTry(body, catches, catchAll) ->
+                                branch()
+                                Option.iter visit catchAll
+                                for _, _, handler in List.rev catches do visit handler
+                                visit body
+                            | LAppCont _ | LThrow _ | LHalt _ ->
+                                results.Add cur
+                                walking <- false
+                            | node ->
+                                match tryChainBody node with
+                                | Some body -> keep node body
+                                | None -> failwith "fresh aggregate elimination: unexpected node"
+            results.[0], { ConstructorsRemoved = constructors; ProjectionsForwarded = projections; LengthsForwarded = lengths }
 
         let functions, functionStats =
             (([], emptyLinearFSharpAggregateStats), prog.Functions)

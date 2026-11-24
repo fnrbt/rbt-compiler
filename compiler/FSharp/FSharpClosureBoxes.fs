@@ -66,27 +66,36 @@ let private rawFloatResultBuiltin (name: string) : bool =
     | "fsharp_float_parse_ok_raw" | "fsharp_float_parse_dotnet_raw" -> true
     | _ -> false
 
-/// Collect raw-f64 seed variables and pure-copy edges from an expression.
-let rec private collectRawFloatExpr (seeds: System.Collections.Generic.HashSet<C.Var>) (e: C.Expr) : unit =
-    let seedArgVars args = args |> List.iter (function C.EVar v -> seeds.Add v |> ignore | _ -> ())
-    match e with
-    | C.EIntrinsic(i, args) ->
-        if intrinsicArgsAreF64 i then seedArgVars args
-        args |> List.iter (collectRawFloatExpr seeds)
-    | C.ESemanticBuiltin(builtin, args) ->
-        if rawFloatArgBuiltin builtin.Name then seedArgVars args
-        args |> List.iter (collectRawFloatExpr seeds)
-    | C.EVar _ | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
-    | C.EFuncAddr _ | C.EEnvGet _ -> ()
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args | C.EBuiltin(_, args) ->
-        args |> List.iter (collectRawFloatExpr seeds)
-    | C.ELoad(_, _, p) | C.EAllocBox p | C.ELoadBox p -> collectRawFloatExpr seeds p
-    | C.EJsPropGet(o, _) | C.EICGet(o, _, _) -> collectRawFloatExpr seeds o
-    | C.EJsPropGetDyn(o, k) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args)
-    | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-        collectRawFloatExpr seeds f; args |> List.iter (collectRawFloatExpr seeds)
-    | C.EMakeClosure(_, caps) -> caps |> List.iter (collectRawFloatExpr seeds)
+/// Collect raw-f64 seeds. Reuse the operand stack across the term's statements.
+let private collectRawFloatExpr (seeds: System.Collections.Generic.HashSet<C.Var>) =
+    let work = System.Collections.Generic.Stack<C.Expr>()
+    let args xs =
+        match xs with
+        | [] -> ()
+        | [x] -> work.Push x
+        | [x; y] -> work.Push y; work.Push x
+        | _ -> for x in List.rev xs do work.Push x
+    let seed xs = xs |> List.iter (function C.EVar v -> seeds.Add v |> ignore | _ -> ())
+    fun expr ->
+        work.Push expr
+        while work.Count <> 0 do
+            match work.Pop() with
+            | C.EIntrinsic(i, xs) ->
+                if intrinsicArgsAreF64 i then seed xs
+                args xs
+            | C.ESemanticBuiltin(b, xs) ->
+                if rawFloatArgBuiltin b.Name then seed xs
+                args xs
+            | C.EVar _ | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
+            | C.EFuncAddr _ | C.EEnvGet _ -> ()
+            | C.EPrim(_, xs) | C.EJsPrim(_, xs) | C.EJsNewArray xs | C.EBuiltin(_, xs)
+            | C.EMakeClosure(_, xs) -> args xs
+            | C.ELoad(_, _, p) | C.EAllocBox p | C.ELoadBox p
+            | C.EJsPropGet(p, _) | C.EICGet(p, _, _) -> work.Push p
+            | C.EJsPropGetDyn(o, k) -> work.Push k; work.Push o
+            | C.ECall(f, xs) | C.ERuntimeCall(f, xs) | C.EJsCall(f, xs)
+            | C.EJsClosureCall(f, xs) | C.EInternalClosureCall(f, xs, _) | C.EPlainClosureCall(f, xs, _) ->
+                args xs; work.Push f
 
 /// Is `e` a raw-f64-producing expression (used for assignment seeding)?
 let private exprProducesRawF64 (e: C.Expr) : bool =
@@ -97,33 +106,34 @@ let private exprProducesRawF64 (e: C.Expr) : bool =
 
 /// Analyse a term collecting raw-f64 seeds (into `seeds`) and pure-copy edges
 /// (into `edges` as (dst, src)).
-let rec private collectRawFloatTerm
+let private collectRawFloatTerm
         (seeds: System.Collections.Generic.HashSet<C.Var>)
         (edges: ResizeArray<C.Var * C.Var>)
         (t: C.Term) : unit =
+    let collect = collectRawFloatExpr seeds
     let doStmt (s: C.Stmt) =
         match s with
         | C.SLet(v, e) | C.SSet(v, e) ->
             (match e with C.EVar b -> edges.Add(v, b) | _ -> ())
             if exprProducesRawF64 e then seeds.Add v |> ignore
-            collectRawFloatExpr seeds e
-        | C.SDo e -> collectRawFloatExpr seeds e
-        | C.SStore(_, p, v) -> collectRawFloatExpr seeds p; collectRawFloatExpr seeds v
-        | C.SJsPropSet(o, _, v) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds v
-        | C.SJsPropSetDyn(o, k, v) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k; collectRawFloatExpr seeds v
-        | C.SStoreBox(b, v) -> collectRawFloatExpr seeds b; collectRawFloatExpr seeds v
+            collect e
+        | C.SDo e -> collect e
+        | C.SStore(_, p, v) -> collect p; collect v
+        | C.SJsPropSet(o, _, v) -> collect o; collect v
+        | C.SJsPropSetDyn(o, k, v) -> collect o; collect k; collect v
+        | C.SStoreBox(b, v) -> collect b; collect v
     let work = System.Collections.Generic.Stack<C.Term>()
     work.Push t
     while work.Count > 0 do
         match work.Pop() with
-        | C.THalt e -> collectRawFloatExpr seeds e
+        | C.THalt e -> collect e
         | C.TSeq(stmts, term) -> stmts |> List.iter doStmt; work.Push term
         | C.TSeqTerm(t1, t2) -> work.Push t2; work.Push t1
         | C.TIfTaggedBool(c, thn, els) | C.TIfRawBool(c, thn, els) ->
-            collectRawFloatExpr seeds c; work.Push els; work.Push thn
+            collect c; work.Push els; work.Push thn
         | C.TBlock b | C.TLoop b -> work.Push b
         | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-            vs |> List.iter (collectRawFloatExpr seeds)
+            vs |> List.iter collect
         | C.TLetRec(funs, body) ->
             for f in funs do work.Push f.Body
             work.Push body
