@@ -210,49 +210,63 @@ module internal Walk =
         | Declaration of declaration: VarInit
 
     let children push node =
-        let expr e = push (Expression e)
-        let stmt s = push (Statement s)
-        let key k = push (Key k)
-        let body ss = List.iter stmt ss
+        let inline expr e = push (Expression e)
+        let inline stmt s = push (Statement s)
+        let inline key k = push (Key k)
+        let inline body ss = for s in ss do stmt s
         match node with
         | Function fn -> body fn.Body
         | Key(Computed e) -> expr e
         | Key _ -> ()
         | Catch c -> body c.Body
-        | Declaration d -> Option.iter expr d.Value
+        | Declaration d -> match d.Value with Some v -> expr v | None -> ()
         | Expression e ->
             match e with
             | EVar _ | ELiteral _ | EThis | EGlobalThis | EIntrinsic _ -> ()
             | EFunction fn -> push (Function fn)
             | EObject props -> for k, v in props do key k; expr v
-            | EArray items | ESequence items | EBuiltinCall(_, items) -> List.iter expr items
+            | EArray items | ESequence items | EBuiltinCall(_, items) -> for item in items do expr item
             | ERead(b, k, _) | EDelete(b, k) -> expr b; key k
             | EWrite(b, k, v, _) -> expr b; key k; expr v
             // The parser shares a method receiver with the property read. For
             // dataflow walks, the second visit adds no facts (and repeated
             // method calls would otherwise expand the DAG exponentially).
             | ECall((ERead(b,_,_) as t), Some r, args, Method, _) when obj.ReferenceEquals(b,r) ->
-                expr t; List.iter expr args
-            | ECall(t, r, args, _, _) -> expr t; Option.iter expr r; List.iter expr args
+                expr t
+                for arg in args do expr arg
+            | ECall(t, r, args, _, _) ->
+                expr t
+                match r with Some receiver -> expr receiver | None -> ()
+                for arg in args do expr arg
             | EAwait(_, v) | EYieldStar(_, v) | EUnary(_, v) -> expr v
-            | EYield(_, v) -> Option.iter expr v
+            | EYield(_, v) -> match v with Some value -> expr value | None -> ()
             | EAssign(a, b) | EBinary(_, a, b) -> expr a; expr b
             | EConditional(c, t, f) -> expr c; expr t; expr f
         | Statement s ->
             match s with
             | SExpr e | SThrow e | SExportDefault e -> expr e
-            | SReturn v -> Option.iter expr v
+            | SReturn v -> match v with Some value -> expr value | None -> ()
             | SBlock ss | SLabel(_, ss) -> body ss
             | SWith(e, ss) -> expr e; body ss
             | SVarDecl ds -> for d in ds do push (Declaration d)
             | SFunctionDecl(_, fn) -> push (Function fn)
-            | SIf(c, t, f) -> expr c; body t; Option.iter body f
-            | STry(ss, c, f) -> body ss; Option.iter (Catch >> push) c; Option.iter body f
+            | SIf(c, t, f) ->
+                expr c; body t
+                match f with Some otherwise -> body otherwise | None -> ()
+            | STry(ss, c, f) ->
+                body ss
+                match c with Some clause -> push (Catch clause) | None -> ()
+                match f with Some finallyBody -> body finallyBody | None -> ()
             | SSwitch(e, cases) ->
                 expr e
-                for c in cases do Option.iter expr c.Test; body c.Body
+                for c in cases do
+                    match c.Test with Some test -> expr test | None -> ()
+                    body c.Body
             | SLoop(_, _, i, c, step, ss) ->
-                Option.iter stmt i; Option.iter expr c; Option.iter expr step; body ss
+                match i with Some initial -> stmt initial | None -> ()
+                match c with Some condition -> expr condition | None -> ()
+                match step with Some increment -> expr increment | None -> ()
+                body ss
             | SBreak _ | SContinue _ | SExportNamed _ -> ()
 
     /// A visitor enqueues only the edges it wants, in visit order. False
