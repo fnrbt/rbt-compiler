@@ -1134,36 +1134,49 @@ let private differenceNameHashSet (left: HashSet<string>) (right: HashSet<string
 let private collectLayoutBodyInfo (body: Stmt list) =
     let childFns = ResizeArray<FuncDef>()
     let refs = newNameHashSet()
-    Walk.run (Walk.body body) (fun push node ->
+    let decls = newNameHashSet()
+    let collect node =
         match node with
         | Walk.Function fn -> childFns.Add fn
         | Walk.Expression(EVar name) -> refs.Add name |> ignore
-        | _ -> Walk.scopeChildren push node
+        | Walk.Declaration d -> decls.Add d.Name |> ignore
+        | Walk.Statement(SFunctionDecl(name, _)) -> decls.Add name |> ignore
+        | Walk.Catch c -> Option.iter (fun name -> decls.Add name |> ignore) c.Binding
+        | _ -> ()
+    // Small trees need no scratch array. At a fixed depth switch the whole
+    // subtree to the worklist; both routes enumerate the same scope edges.
+    let mutable depth = 0
+    let rec scan node =
+        collect node
+        if depth < 16 then
+            depth <- depth + 1
+            Walk.scopeChildren scan node
+            depth <- depth - 1
+        else
+            Walk.run (fun push -> Walk.scopeChildren push node) (fun push child ->
+                collect child
+                Walk.scopeChildren push child
+                true) |> ignore
+    Walk.body body scan
+    childFns.ToArray(), refs, decls
+
+let private collectRootDecls (body: Stmt list) =
+    let decls = newNameHashSet()
+    let vars = newNameHashSet()
+    Walk.run (Walk.body body) (fun push node ->
+        match node with
+        | Walk.Declaration d ->
+            decls.Add d.Name |> ignore
+            if d.Kind = Var then vars.Add d.Name |> ignore
+        | Walk.Statement(SFunctionDecl(name, _)) -> decls.Add name |> ignore
+        | Walk.Catch c ->
+            Option.iter (fun name -> decls.Add name |> ignore) c.Binding
+            Walk.body c.Body push
+        | Walk.Statement _ -> Walk.children push node
+        | _ -> ()
         true) |> ignore
-    childFns.ToArray(), refs
+    decls, vars
 
-let private collectBodyDecls (body: Stmt list) =
-    let decls = newNameHashSet()
-    iterDeclarations false body (fun name -> decls.Add name |> ignore)
-    decls
-
-let private collectBodyVarDecls (body: Stmt list) =
-    let decls = newNameHashSet()
-    iterDeclarations true body (fun name -> decls.Add name |> ignore)
-    decls
-
-
-let private localNamesOfFuncFast (fn: FuncDef) =
-    let locals = newNameHashSet()
-    match fn.SelfBinding with
-    | Some name -> locals.Add name |> ignore
-    | None -> ()
-    for name in fn.Parameters do locals.Add name |> ignore
-    match fn.RestParameter with
-    | Some name -> locals.Add name |> ignore
-    | None -> ()
-    iterDeclarations false fn.Body (fun name -> locals.Add name |> ignore)
-    locals
 
 type private RawFunctionLayout = {
     Id: int
@@ -1174,20 +1187,32 @@ type private RawFunctionLayout = {
     CapturedLocals: HashSet<string>
     Children: RawFunctionLayout array
 }
+[<Struct>]
+type private LayoutWork =
+    | VisitLayout of RawFunctionLayout array * int * FuncDef option
+    | FinishLayout of RawFunctionLayout
+
 
 let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (body: Stmt list) =
     // Allocate the child array on entry; publish upward captures only on exit.
     let root = Array.zeroCreate<RawFunctionLayout> 1
-    let work = Stack<Choice<RawFunctionLayout array * int * FuncDef option, RawFunctionLayout>>()
-    work.Push(Choice1Of2(root, 0, None))
+    let work = Stack<LayoutWork>()
+    work.Push(VisitLayout(root, 0, None))
     while work.Count > 0 do
         match work.Pop() with
-        | Choice1Of2(target, slot, fnOpt) ->
-            let locals, body =
-                match fnOpt with Some fn -> localNamesOfFuncFast fn, fn.Body | None -> locals, body
+        | VisitLayout(target, slot, fnOpt) ->
+            let body = match fnOpt with Some fn -> fn.Body | None -> body
             let id = nextId.Value
             nextId.Value <- id + 1
-            let childFns, refs = collectLayoutBodyInfo body
+            let childFns, refs, bodyDecls = collectLayoutBodyInfo body
+            let locals =
+                match fnOpt with
+                | None -> locals
+                | Some fn ->
+                    Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.SelfBinding
+                    for name in fn.Parameters do bodyDecls.Add name |> ignore
+                    Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.RestParameter
+                    bodyDecls
             let directRefs = if fnOpt.IsNone && childFns.Length = 0 then emptyNameHashSet() else refs
             let children = Array.zeroCreate childFns.Length
             let upwardRefs = newNameHashSet()
@@ -1199,10 +1224,10 @@ let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (bod
             }
             target.[slot] <- node
             if childFns.Length > 0 then
-                work.Push(Choice2Of2 node)
+                work.Push(FinishLayout node)
                 for i = childFns.Length - 1 downto 0 do
-                    work.Push(Choice1Of2(children, i, Some childFns.[i]))
-        | Choice2Of2 node ->
+                    work.Push(VisitLayout(children, i, Some childFns.[i]))
+        | FinishLayout node ->
             for child in node.Children do
                 for name in child.UpwardRefs do
                     if node.Locals.Contains name then node.CapturedLocals.Add name |> ignore
@@ -1265,11 +1290,11 @@ let private buildFunctionLayouts tiering rootRaw =
 
 let private analyzeProgram tiering (program: Program) =
     let nextId = ref 0
-    let rootDecls = collectBodyDecls program.Body
+    let rootDecls, rootVars = collectRootDecls program.Body
     let rootGlobalVars =
         match program.Kind with
         | Script ->
-            let globals = collectBodyVarDecls program.Body
+            let globals = rootVars
             for name, _ in program.ScriptLexicalDecls do
                 globals.Add name |> ignore
             for name in program.SyntheticLocals do

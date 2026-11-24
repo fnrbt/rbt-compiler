@@ -53,6 +53,7 @@ type Token =
     | TEof
 
 /// Token with position info
+[<Struct>]
 type TokenInfo = {
     Token: Token
     Line: int
@@ -661,24 +662,39 @@ let private isDivisionContext (prevToken: Token) =
 let tokenizeArray (input: string) : TokenInfo array =
     let state = create input
     let mutable prevToken = TEof  // Start with TEof (not after expression)
-    let acc = ResizeArray<TokenInfo>()
+    // Positions live inline, not in one managed object per token. Keep only the
+    // exact-size result; the growable scratch must not retain lexeme strings.
+    let pool = System.Buffers.ArrayPool<TokenInfo>.Shared
+    let mutable buffer = pool.Rent 32
+    let mutable count = 0
+    let add item =
+        if count = buffer.Length then
+            let larger = pool.Rent(count * 2)
+            Array.Copy(buffer, larger, count)
+            pool.Return(buffer, clearArray = true)
+            buffer <- larger
+        buffer.[count] <- item
+        count <- count + 1
     let mutable keepGoing = true
-    while keepGoing do
-        let tok = nextToken state
-        match tok.Token with
-        | TEof ->
-            acc.Add(tok)
-            keepGoing <- false
-        | (TSlash | TSlashAssign) as slash when not (isDivisionContext prevToken) ->
-            // For /= in regex position, '=' is the first pattern character.
-            if slash = TSlashAssign then state.Pos <- state.Pos - 1
-            let regex = readRegexBody state
-            acc.Add({ tok with Token = regex; EndOffset = state.Pos })
-            prevToken <- regex
-        | other ->
-            prevToken <- other
-            acc.Add(tok)
-    acc.ToArray()
+    try
+        while keepGoing do
+            let tok = nextToken state
+            match tok.Token with
+            | TEof ->
+                add tok
+                keepGoing <- false
+            | (TSlash | TSlashAssign) as slash when not (isDivisionContext prevToken) ->
+                // For /= in regex position, '=' is the first pattern character.
+                if slash = TSlashAssign then state.Pos <- state.Pos - 1
+                let regex = readRegexBody state
+                add { tok with Token = regex; EndOffset = state.Pos }
+                prevToken <- regex
+            | other ->
+                prevToken <- other
+                add tok
+        Array.sub buffer 0 count
+    finally
+        pool.Return(buffer, clearArray = true)
 
 let tokenize (input: string) : TokenInfo list =
     tokenizeArray input |> Array.toList

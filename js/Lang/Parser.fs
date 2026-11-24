@@ -17,6 +17,8 @@ type ParserState = {
     mutable UsesImportMeta: bool
     /// Lazily computed matching ')' token index for each '(' token; -1 if unmatched.
     mutable MatchingParens: int array
+    /// Token positions that may synthesize an `arguments` reference, built on demand.
+    mutable ArgumentsTokens: int array
 }
 
 /// A typed parser computation whose continuation is resumed by the iterative
@@ -110,13 +112,39 @@ let private parseRun (task: Parse<'T>) : 'T =
             | FinishParse -> finished <- true
         value
 
+// Only grammar production entries use this builder. Delayed loop and combine
+// bodies must remain deferred until their guards and predecessors have run.
+// Below the fixed depth, completing a production here avoids continuation
+// chains for its parent; at the bound the ordinary iterative driver takes over.
+[<Literal>]
+let private maxProductionDepth = 16
+
+[<AbstractClass; Sealed>]
+type private ProductionDepth =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private depth: int
+    static member Depth
+        with get () = ProductionDepth.depth
+        and set value = ProductionDepth.depth <- value
+
+type private ProductionBuilder() =
+    inherit ParseBuilder()
+    member _.Run(task: Parse<'T>) : Parse<'T> =
+        if ProductionDepth.Depth >= maxProductionDepth then task
+        else
+            ProductionDepth.Depth <- ProductionDepth.Depth + 1
+            try Completed(parseRun task)
+            finally ProductionDepth.Depth <- ProductionDepth.Depth - 1
+
+let private parseProduction = ProductionBuilder()
+
 let create (tokens: TokenInfo list) =
     { Tokens = Array.ofList tokens; Pos = 0; OriginalInput = ""; SourceId = -1
-      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null }
+      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null }
 
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
     { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1
-      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null }
+      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null }
 
 /// The arrow probe only needs the close of its opening parenthesis. Cache all
 /// pairs on first use so a run of nested groups never rescans the same prefix.
@@ -133,6 +161,22 @@ let private matchingParen state opening =
             | _ -> ()
         state.MatchingParens <- matches
     state.MatchingParens.[opening]
+
+/// A negative token witness avoids traversing a function AST. Include string
+/// keys because the parser also turns shorthand string keys into EVar nodes.
+/// The index is shared by overlapping nested functions and defaults.
+let private mayUseArguments state start =
+    if isNull state.ArgumentsTokens then
+        let positions = ResizeArray<int>()
+        for i = 0 to state.Tokens.Length - 1 do
+            match state.Tokens.[i].Token with
+            | TIdent "arguments" | TString "arguments" -> positions.Add i
+            | _ -> ()
+        state.ArgumentsTokens <- positions.ToArray()
+    let positions = state.ArgumentsTokens
+    let mutable index = System.Array.BinarySearch(positions, start)
+    if index < 0 then index <- ~~~index
+    index < positions.Length && positions.[index] < state.Pos
 
 [<AbstractClass; Sealed>]
 type private ParserThreadState =
@@ -460,7 +504,8 @@ let private syntheticName (prefix: string) (n: int) : string =
 type private AstQuery = ArgumentsQuery | AwaitQuery
 type private AstNode = ExprNode of Expr | StmtNode of Stmt
 type private AstQueryFrame =
-    | QueryNode of AstNode
+    | QueryExpr of Expr
+    | QueryStmt of Stmt
     | QueryExprs of Expr list
     | QueryStmts of Stmt list
     | QueryProps of (PropKey * Expr) list
@@ -481,32 +526,32 @@ type private DestructPatternFrame = {
     mutable Nested: (string * Expr * int) option
 }
 
-let private astContains query (root: AstNode) =
+let private astContains query (root: AstQueryFrame) =
     let pending = System.Collections.Generic.Stack<AstQueryFrame>()
-    let pushExpr e = pending.Push(QueryNode(ExprNode e))
-    let pushStmt s = pending.Push(QueryNode(StmtNode s))
-    let pushExprs xs = pending.Push(QueryExprs xs)
-    let pushStmts xs = pending.Push(QueryStmts xs)
-    pending.Push(QueryNode root)
+    let pushExpr e = pending.Push(QueryExpr e)
+    let pushStmt s = pending.Push(QueryStmt s)
+    let pushExprs xs = if not (List.isEmpty xs) then pending.Push(QueryExprs xs)
+    let pushStmts xs = if not (List.isEmpty xs) then pending.Push(QueryStmts xs)
+    pending.Push(root)
     let mutable found = false
     while pending.Count > 0 && not found do
         match pending.Pop() with
         | QueryExprs (head :: tail) ->
-            pending.Push(QueryExprs tail)
+            if not tail.IsEmpty then pending.Push(QueryExprs tail)
             pushExpr head
         | QueryStmts (head :: tail) ->
-            pending.Push(QueryStmts tail)
+            if not tail.IsEmpty then pending.Push(QueryStmts tail)
             pushStmt head
         | QueryProps ((key, value) :: tail) ->
-            pending.Push(QueryProps tail)
+            if not tail.IsEmpty then pending.Push(QueryProps tail)
             pushExpr value
             match key with PropExpr e -> pushExpr e | _ -> ()
         | QueryCases (c :: tail) ->
-            pending.Push(QueryCases tail)
+            if not tail.IsEmpty then pending.Push(QueryCases tail)
             pushStmts c.Body
             Option.iter pushExpr c.Test
         | QueryExprs [] | QueryStmts [] | QueryProps [] | QueryCases [] -> ()
-        | QueryNode(ExprNode expr) ->
+        | QueryExpr expr ->
             match expr with
             | EVar "arguments" when query = ArgumentsQuery -> found <- true
             | EAwait _ when query = AwaitQuery -> found <- true
@@ -528,7 +573,7 @@ let private astContains query (root: AstNode) =
                 if not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters) then
                     pushStmts body
             | _ -> ()
-        | QueryNode(StmtNode stmt) ->
+        | QueryStmt stmt ->
             match stmt with
             | SVar(name, value) | SLet(name, value) ->
                 if query = AwaitQuery || name <> "arguments" then Option.iter pushExpr value
@@ -559,10 +604,6 @@ let private astContains query (root: AstNode) =
             | SExport(ExportDecl decl) -> pushStmt decl
             | _ -> ()
     found
-
-let private exprUsesArguments expr = astContains ArgumentsQuery (ExprNode expr)
-let private stmtUsesArguments stmt = astContains ArgumentsQuery (StmtNode stmt)
-
 
 type private RewriteFrame =
     | VisitAst of AstNode
@@ -737,7 +778,7 @@ let rec private parsePrimary state =
     | TTemplateNoSub(s, _) -> advance state |> ignore; Completed(EString s)
     | TRegex(pattern, flags) -> advance state |> ignore; Completed(ERegex(pattern, flags))
     | _ -> parsePrimaryNested state
-and private parsePrimaryNested state = parseTask {
+and private parsePrimaryNested state = parseProduction {
     match! tryParseArrowFunction state with
     | Some arrowFn -> return arrowFn
     | None ->
@@ -854,7 +895,7 @@ and private parseTemplateLiteral state = parseTask {
     return ETemplateLiteral(List.ofSeq parts, List.ofSeq exprs)
 }
 
-and private parseObjectLiteral state = parseTask {
+and private parseObjectLiteral state = parseProduction {
     expect state TLBrace
     let! props = sepByUntilParse state TRBrace TComma (fun state -> parseTask {
         let propStart = state.Pos
@@ -869,7 +910,7 @@ and private parseObjectLiteral state = parseTask {
                 let! (parameters, defaultStmts) = parseParametersWithDefaults state
                 let! body = parseBlock state
                 let body = withFunctionSpan state propStart body
-                let parameters', body' = injectArguments parameters (defaultStmts @ body)
+                let parameters', body' = injectArguments state propStart parameters (defaultStmts @ body)
                 return PropExpr keyExpr, EFunction(None, parameters', body')
             else
                 expect state TColon
@@ -958,7 +999,7 @@ and private parseObjectLiteral state = parseTask {
                     let! (parameters, defaultStmts) = parseParametersWithDefaults state
                     let! body = parseBlock state
                     let body = withFunctionSpan state propStart body
-                    let parameters', body' = injectArguments parameters (defaultStmts @ body)
+                    let parameters', body' = injectArguments state propStart parameters (defaultStmts @ body)
                     return key, EAsyncFunction(None, parameters', body')
                 elif (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
                     let propName = match advance state with TIdent n -> n | _ -> ""
@@ -966,7 +1007,7 @@ and private parseObjectLiteral state = parseTask {
                     let! (parameters, defaultStmts) = parseParametersWithDefaults state
                     let! body = parseBlock state
                     let body = withFunctionSpan state propStart body
-                    let parameters', body' = injectArguments parameters (defaultStmts @ body)
+                    let parameters', body' = injectArguments state propStart parameters (defaultStmts @ body)
                     return propKey, EFunction(None, parameters', body')
                 elif peek state = TColon then
                     advance state |> ignore
@@ -976,7 +1017,7 @@ and private parseObjectLiteral state = parseTask {
                     let! (parameters, defaultStmts) = parseParametersWithDefaults state
                     let! body = parseBlock state
                     let body = withFunctionSpan state propStart body
-                    let parameters', body' = injectArguments parameters (defaultStmts @ body)
+                    let parameters', body' = injectArguments state propStart parameters (defaultStmts @ body)
                     return PropName name, EFunction(None, parameters', body')
                 else
                     return PropName name, EVar name
@@ -985,7 +1026,7 @@ and private parseObjectLiteral state = parseTask {
     return EObject props
 }
 
-and private parseArrayLiteral state = parseTask {
+and private parseArrayLiteral state = parseProduction {
     expect state TLBracket
     let items = ResizeArray<Expr>()
     while not (check state TRBracket) && not (atEnd state) do
@@ -1001,7 +1042,7 @@ and private parseArrayLiteral state = parseTask {
     return EArray(List.ofSeq items)
 }
 
-and private parseFunctionExpr state = parseTask {
+and private parseFunctionExpr state = parseProduction {
     let fnStart = state.Pos
     expect state TFunction
     if matchTok state TStar then
@@ -1014,11 +1055,11 @@ and private parseFunctionExpr state = parseTask {
         let! (parameters, defaults) = parseParametersWithDefaults state
         let! body = parseBlock state
         let body = withFunctionSpan state fnStart body
-        let parameters', body' = injectArguments parameters (defaults @ body)
+        let parameters', body' = injectArguments state fnStart parameters (defaults @ body)
         return EFunction(name, parameters', body')
 }
 
-and private parseAsyncFunctionExpr state = parseTask {
+and private parseAsyncFunctionExpr state = parseProduction {
     let fnStart = state.Pos
     expect state TAsync
     if peek state <> TFunction then
@@ -1032,7 +1073,7 @@ and private parseAsyncFunctionExpr state = parseTask {
         let! (parameters, defaults) = parseParametersWithDefaults state
         let! body = parseBlock state
         let body = withFunctionSpan state fnStart body
-        let parameters', body' = injectArguments parameters (defaults @ body)
+        let parameters', body' = injectArguments state fnStart parameters (defaults @ body)
         return EAsyncFunction(name, parameters', body')
 }
 
@@ -1138,23 +1179,16 @@ and private parseCallArgument state =
             parseTask.Bind(pending, fun value -> Completed(ESpread value))
     else parseAssignment state
 
-and private hasNestedCallArgument state =
-    let mutable index = state.Pos
-    let mutable nested = false
-    let mutable doneScanning = false
-    while not nested && not doneScanning && index < state.Tokens.Length do
-        match state.Tokens.[index].Token with
-        | TLParen -> nested <- true
-        | TRParen | TEof -> doneScanning <- true
-        | _ -> index <- index + 1
-    nested
-
+// Calls can nest without another production boundary, so they share the same
+// depth budget before descending into their argument expressions.
 and private parseCallArguments state =
     if check state TRParen || atEnd state then Completed []
-    elif hasNestedCallArgument state then
-        // Enter nested call arguments through the driver, not the managed stack.
+    elif ProductionDepth.Depth >= maxProductionDepth then
         parseTask.Delay(fun () -> parseCallArgumentsFlat state)
-    else parseCallArgumentsFlat state
+    else
+        ProductionDepth.Depth <- ProductionDepth.Depth + 1
+        try parseCallArgumentsFlat state
+        finally ProductionDepth.Depth <- ProductionDepth.Depth - 1
 
 and private parseCallArgumentsFlat state =
         match parseCallArgument state with
@@ -1281,7 +1315,7 @@ and private parseCall state =
     | _ as pending ->
         parseTask.Bind(pending, fun baseExpr -> finishCall state baseExpr)
 
-and private parseCallSuffix state baseExpr = parseTask {
+and private parseCallSuffix state baseExpr = parseProduction {
     let mutable expr = baseExpr
     let mutable cont = true
     while cont do
@@ -1390,7 +1424,7 @@ and private parseCallSuffix state baseExpr = parseTask {
 
             let optionalChainResult body = parseTask {
                 let! body = consumePlainPostfixTail body
-                if astContains AwaitQuery (ExprNode body) then
+                if astContains AwaitQuery (QueryExpr body) then
                     let directBody = replaceExprVar tmpName expr body
                     return ETernary(EBinary(Eq, expr, ENull), EUndefined, directBody)
                 else
@@ -1554,7 +1588,7 @@ and private parseUnary state =
         parseUnaryPrefixed state
     | _ -> parsePostfix state
 
-and private parseUnaryPrefixed state = parseTask {
+and private parseUnaryPrefixed state = parseProduction {
     let mutable prefixes: ResizeArray<UnaryPrefix> = null
     let add prefix =
         if isNull prefixes then prefixes <- ResizeArray()
@@ -1660,7 +1694,7 @@ and private parseBinaryTail state first =
                 Completed(EBinary(firstOp, first, second))
             else parseBinaryRest state first firstOp firstPrecedence second)
 
-and private parseBinaryRest state first firstOp firstPrecedence second = parseTask {
+and private parseBinaryRest state first firstOp firstPrecedence second = parseProduction {
         let mutable next = tryBinaryOp (peek state)
         let operands = ResizeArray<Expr>()
         let operators = ResizeArray<BinOp * int>()
@@ -1698,7 +1732,7 @@ and private parseTernary state =
             if matchTok state TQuestion then parseTernaryTail state cond
             else Completed cond)
 
-and private parseTernaryTail state cond = parseTask {
+and private parseTernaryTail state cond = parseProduction {
     let! thenExpr = parseAssignment state
     expect state TColon
     let! elseExpr = parseAssignment state
@@ -1847,7 +1881,7 @@ and private parseExpr state =
             if peek state = TComma then parseExprTail state first
             else Completed first)
 
-and private parseExprTail state first = parseTask {
+and private parseExprTail state first = parseProduction {
     let exprs = ResizeArray<Expr>()
     exprs.Add first
     while peek state = TComma do
@@ -1860,7 +1894,7 @@ and private parseExprTail state first = parseTask {
 /// Parse parameter list, returning (names, defaultStmts)
 /// Default params are desugared: function f(x = 10) -> f(x) with body prefix: if (x === undefined) x = 10;
 /// Rest params are marked with "..." prefix: function f(a, ...rest) -> params = ["a"; "...rest"]
-and private parseParametersWithDefaults state : Parse<string list * Stmt list> = parseTask {
+and private parseParametersWithDefaults state : Parse<string list * Stmt list> = parseProduction {
     let mutable paramCounter = 0
     let mutable formalLength = 0
     let mutable formalLengthFixed = false
@@ -2102,15 +2136,25 @@ and private parseFunctionExprOrDecl state = parseTask {
 // Statement parsing
 // ============================================================================
 
-and private parseBlock state = parseTask {
+and private parseBlock state =
     expect state TLBrace
-    let stmts = ResizeArray<Stmt>()
-    while not (check state TRBrace) && not (atEnd state) do
-        let! stmt = parseStmt state
-        stmts.Add stmt
-    expect state TRBrace
-    return List.ofSeq stmts
-}
+    parseBlockContinue state (ResizeArray<Stmt>())
+
+and private parseBlockContinue state (stmts: ResizeArray<Stmt>) =
+    let mutable pending: Parse<Stmt list> voption = ValueNone
+    while pending.IsNone && not (check state TRBrace) && not (atEnd state) do
+        match parseStmt state with
+        | Completed stmt -> stmts.Add stmt
+        | _ as task ->
+            pending <- ValueSome(
+                parseTask.Bind(task, fun stmt ->
+                    stmts.Add stmt
+                    parseBlockContinue state stmts))
+    match pending with
+    | ValueSome task -> task
+    | ValueNone ->
+        expect state TRBrace
+        Completed(List.ofSeq stmts)
 
 and private parseStmt state : Parse<Stmt> =
     match peek state with
@@ -2141,15 +2185,21 @@ and private parseStmt state : Parse<Stmt> =
         matchTok state TSemi |> ignore
         Completed(SContinue label)
     | TSemi -> advance state |> ignore; Completed SEmpty
-    | _ -> parseStmtNested state
+    | TLBrace -> parseStmtNested state
+    | TIdent "with" when checkAt state 1 TLParen -> parseStmtNested state
+    | TIdent _ when checkAt state 1 TColon -> parseStmtNested state
+    | _ ->
+        match parseExpr state with
+        | Completed expr ->
+            matchTok state TSemi |> ignore
+            Completed(SExpr expr)
+        | _ as task ->
+            parseTask.Bind(task, fun expr ->
+                matchTok state TSemi |> ignore
+                Completed(SExpr expr))
 
-and private parseStmtNested state : Parse<Stmt> = parseTask {
+and private parseStmtNested state : Parse<Stmt> = parseProduction {
     match peek state with
-    | TImport when checkAt state 1 TLParen || checkAt state 1 TDot ->
-        // Dynamic import and module metadata are expression statements.
-        let! expr = parseExpr state
-        matchTok state TSemi |> ignore
-        return SExpr expr
     | TLBrace ->
         let! body = parseBlock state
         return SBlock body
@@ -2174,10 +2224,7 @@ and private parseStmtNested state : Parse<Stmt> = parseTask {
         for i = labels.Count - 1 downto 0 do
             inner <- SLabel(labels.[i], inner)
         return inner
-    | _ ->
-        let! expr = parseExpr state
-        matchTok state TSemi |> ignore
-        return SExpr expr
+    | _ -> return failwith "Unexpected nested statement"
 }
 
 /// Emit conditional default: if (val === undefined) val = defaultExpr
@@ -2407,32 +2454,56 @@ and private parseOptionalAssignment state : Parse<Expr option> =
             parseTask.Bind(pending, fun expr -> Completed(Some expr))
     else Completed None
 
-and private parseVarDecl state = parseTask {
-    expect state TVar
-    let decls = ResizeArray<Stmt>()
-    let parseOneVarDeclarator () = parseTask {
-        if peek state = TLBracket || peek state = TLBrace then
-            let! destruct = desugarDestructuring state (fun name expr -> SVar(name, Some expr))
-            decls.Add destruct
-        else
-            match tryConsumeIdent state with
-            | Some name ->
-                let! init = parseOptionalAssignment state
-                decls.Add(SVar(name, init))
-            | None ->
-                let info = state.Tokens.[state.Pos]
-                failwithf "parseVarDecl: expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
-    }
-    do! parseOneVarDeclarator ()
-    while matchTok state TComma do
-        do! parseOneVarDeclarator ()
-    matchTok state TSemi |> ignore
-    return match List.ofSeq decls with
-           | [single] -> single
-           | many -> SBlock(many)
-}
+and private parseVarItem state =
+    if peek state = TLBracket || peek state = TLBrace then
+        desugarDestructuring state (fun name expr -> SVar(name, Some expr))
+    else
+        match tryConsumeIdent state with
+        | Some name ->
+            match parseOptionalAssignment state with
+            | Completed init -> Completed(SVar(name, init))
+            | _ as task -> parseTask.Bind(task, fun init -> Completed(SVar(name, init)))
+        | None ->
+            let info = state.Tokens.[state.Pos]
+            failwithf "parseVarDecl: expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
 
-and private parseLetDecl state = parseTask {
+and private parseVarDecl state =
+    expect state TVar
+    match parseVarItem state with
+    | Completed first -> parseVarAfterFirst state first
+    | _ as task -> parseTask.Bind(task, fun first -> parseVarAfterFirst state first)
+
+and private parseVarAfterFirst state first =
+    if matchTok state TComma then
+        let decls = ResizeArray<Stmt>()
+        decls.Add first
+        parseVarMore state decls
+    else
+        matchTok state TSemi |> ignore
+        Completed first
+
+and private parseVarMore state (decls: ResizeArray<Stmt>) =
+    let mutable pending: Parse<Stmt> voption = ValueNone
+    let mutable more = true
+    while more && pending.IsNone do
+        match parseVarItem state with
+        | Completed item ->
+            decls.Add item
+            more <- matchTok state TComma
+        | _ as task ->
+            pending <- ValueSome(parseTask.Bind(task, fun item ->
+                decls.Add item
+                if matchTok state TComma then parseVarMore state decls
+                else
+                    matchTok state TSemi |> ignore
+                    Completed(SBlock(List.ofSeq decls))))
+    match pending with
+    | ValueSome task -> task
+    | ValueNone ->
+        matchTok state TSemi |> ignore
+        Completed(SBlock(List.ofSeq decls))
+
+and private parseLetDecl state = parseProduction {
     expect state TLet
     let decls = ResizeArray<Stmt>()
     let parseOneLetDeclarator () = parseTask {
@@ -2457,7 +2528,7 @@ and private parseLetDecl state = parseTask {
            | many -> SSeq(many)
 }
 
-and private parseConstDecl state = parseTask {
+and private parseConstDecl state = parseProduction {
     expect state TConst
     let decls = ResizeArray<Stmt>()
     let parseOneConstDeclarator () = parseTask {
@@ -2485,10 +2556,11 @@ and private parseConstDecl state = parseTask {
 
 /// Rewrite function when `arguments` is used: replace named params with rest param,
 /// alias named params from the rest array. Returns (newParams, newBody).
-and private injectArguments (parameters: string list) (body: Stmt list) : string list * Stmt list =
+and private injectArguments state start (parameters: string list) (body: Stmt list) : string list * Stmt list =
     let usesArguments =
         not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters)
-        && List.exists stmtUsesArguments body
+        && mayUseArguments state start
+        && astContains ArgumentsQuery (QueryStmts body)
     if usesArguments then
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         // Alias named params: var a = arguments[0]; var b = arguments[1]; ...
@@ -2498,7 +2570,7 @@ and private injectArguments (parameters: string list) (body: Stmt list) : string
         (["...arguments"], afterDirectives aliases body)
     else (parameters, body)
 
-and private parseFunctionDecl state = parseTask {
+and private parseFunctionDecl state = parseProduction {
     let fnStart = state.Pos
     expect state TFunction
     // Check for generator: function* name() { ... }
@@ -2516,14 +2588,14 @@ and private parseFunctionDecl state = parseTask {
             let! (parameters, defaultStmts) = parseParametersWithDefaults state
             let! body = parseBlock state
             let body = withFunctionSpan state fnStart body
-            let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+            let (parameters', body') = injectArguments state fnStart parameters (defaultStmts @ body)
             return SFunction(name, parameters', body')
         | None ->
             let info = state.Tokens.[state.Pos]
             return failwithf "Expected function name but got %A at line %d col %d" info.Token info.Line info.Column
 }
 
-and private parseAsyncFunctionDecl state = parseTask {
+and private parseAsyncFunctionDecl state = parseProduction {
     let fnStart = state.Pos
     expect state TAsync
     expect state TFunction
@@ -2532,12 +2604,12 @@ and private parseAsyncFunctionDecl state = parseTask {
         let! (parameters, defaultStmts) = parseParametersWithDefaults state
         let! body = parseBlock state
         let body = withFunctionSpan state fnStart body
-        let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+        let (parameters', body') = injectArguments state fnStart parameters (defaultStmts @ body)
         return SAsyncFunction(name, parameters', body')
     | None -> return failwith "Expected function name"
 }
 
-and private parseIf state = parseTask {
+and private parseIf state = parseProduction {
     expect state TIf
     expect state TLParen
     let! cond = parseExpr state
@@ -2571,7 +2643,7 @@ and private parseDoWhile state = parseTask {
     return SDoWhile(body, cond)
 }
 
-and private parseSwitch state = parseTask {
+and private parseSwitch state = parseProduction {
     expect state TSwitch
     expect state TLParen
     let! expr = parseExpr state
@@ -2582,7 +2654,7 @@ and private parseSwitch state = parseTask {
     return SSwitch(expr, cases)
 }
 
-and private parseSwitchCases state = parseTask {
+and private parseSwitchCases state = parseProduction {
     let cases = ResizeArray<SwitchCase>()
     let mutable keepGoing = true
     while keepGoing do
@@ -2603,17 +2675,25 @@ and private parseSwitchCases state = parseTask {
     return Seq.toList cases
 }
 
-and private parseCaseBody state = parseTask {
-    let stmts = ResizeArray<Stmt>()
+and private parseCaseBody state =
+    parseCaseBodyContinue state (ResizeArray<Stmt>())
+
+and private parseCaseBodyContinue state (stmts: ResizeArray<Stmt>) =
+    let mutable pending: Parse<Stmt list> voption = ValueNone
     let mutable keepGoing = true
-    while keepGoing do
+    while keepGoing && pending.IsNone do
         match peek state with
         | TCase | TDefault | TRBrace -> keepGoing <- false
         | _ ->
-            let! stmt = parseStmt state
-            stmts.Add stmt
-    return Seq.toList stmts
-}
+            match parseStmt state with
+            | Completed stmt -> stmts.Add stmt
+            | _ as task ->
+                pending <- ValueSome(parseTask.Bind(task, fun stmt ->
+                    stmts.Add stmt
+                    parseCaseBodyContinue state stmts))
+    match pending with
+    | ValueSome task -> task
+    | ValueNone -> Completed(List.ofSeq stmts)
 
 and private parseForTail state init = parseTask {
     let mutable cond = None
@@ -2630,7 +2710,7 @@ and private parseForTail state init = parseTask {
     return SFor(init, cond, incr, body)
 }
 
-and private parseFor state = parseTask {
+and private parseFor state = parseProduction {
     expect state TFor
     expect state TLParen
 
@@ -2789,15 +2869,20 @@ and private parseFor state = parseTask {
         return! parseForTail state (Some (SExpr initExpr))
 }
 
-and private parseReturn state = parseTask {
+and private parseReturn state =
     expect state TReturn
-    let mutable value = None
-    if not (check state TSemi || check state TRBrace || atEnd state) then
-        let! expr = parseExpr state
-        value <- Some expr
-    matchTok state TSemi |> ignore
-    return SReturn value
-}
+    if check state TSemi || check state TRBrace || atEnd state then
+        matchTok state TSemi |> ignore
+        Completed(SReturn None)
+    else
+        match parseExpr state with
+        | Completed expr ->
+            matchTok state TSemi |> ignore
+            Completed(SReturn(Some expr))
+        | _ as task ->
+            parseTask.Bind(task, fun expr ->
+                matchTok state TSemi |> ignore
+                Completed(SReturn(Some expr)))
 
 and private parseThrow state = parseTask {
     expect state TThrow
@@ -3032,7 +3117,7 @@ and private parseClassBody state className = parseTask {
             let! (parameters, defaultStmts) = parseParametersWithDefaults state
             let! parsedBody = parseBlock state
             let body = parsedBody |> withFunctionSpan state memberStart
-            let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+            let (parameters', body') = injectArguments state memberStart parameters (defaultStmts @ body)
             // Class code is strict: a method called without a receiver sees `this`
             // undefined, not the global object.
             let body' = if actualName = "constructor" then body' else SExpr(EString "use strict") :: body'
