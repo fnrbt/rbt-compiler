@@ -2354,6 +2354,32 @@ let private releaseDeadAtomUses (ctx: AllocCtx) (body: Expr) (atoms: Atom list) 
         let liveAfter = freeVRegsCached ctx body
         releaseDeadAtomUsesWithLive ctx liveAfter atoms
 
+/// Forward a result left in RAX only to an immediately following operation
+/// whose first read is that value in RAX. Branches, returns, other operand
+/// orders, and safepoints need an ordinary allocated home.
+let private canForwardRaxResult (ctx: AllocCtx) (vr: VReg) (body: Expr) =
+    if not ctx.LocalRaEnabled || isRootReg vr ||
+       ctx.VRegLoc.ContainsKey vr || ctx.ReleaseProtected.Contains vr ||
+       (match ctx.VRegBindCounts.TryGetValue vr with true, 1 -> false | _ -> true) then
+        false
+    else
+        match body with
+        | LetPrim(_, LowOp _, Vreg first :: rest, tail) when first = vr ->
+            not (List.exists (function Vreg v -> v = vr | _ -> false) rest) &&
+            not (Set.contains vr (freeVRegsCached ctx tail)) &&
+            (match tail with CaseTaggedBool _ | CaseRawBool _ -> false | _ -> true)
+        | LetLoad(_, _, Vreg input, tail) when input = vr ->
+            not (Set.contains vr (freeVRegsCached ctx tail))
+        | _ -> false
+
+let private bindForwardedRax (ctx: AllocCtx) (vr: VReg) =
+    let loc = InReg Reg.RAX
+    ctx.VRegLoc.Add(vr, loc)
+    noteLocBinding ctx loc
+    match ctx.SpillColors with
+    | Some plan -> plan.RegisterBindings.Add vr |> ignore
+    | None -> ()
+
 let private callerSavedRegsForLiveVRegs (ctx: AllocCtx) (live: Set<VReg>) : Reg list =
     let liveRegs = System.Collections.Generic.HashSet<Reg>()
     for vr in live do
@@ -2407,6 +2433,8 @@ let private callerSavedRegsForAllocation (ctx: AllocCtx) (bound: VReg) (elems: A
 
 let private callerSavedRegsForPrimop (ctx: AllocCtx) (bound: VReg) (primop: Primop) (args: Atom list) (body: Expr) =
     match primop with
+    // Sized integer operators use reserved scratch registers and never call.
+    | LowOp _ -> []
     | LowBuiltin "AllocBytes" -> callerSavedRegsForAllocation ctx bound args body
     | _ -> callerSavedRegsAfterBinding ctx bound body
 
@@ -7491,14 +7519,19 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopEffectOnlyWithCallerSaved ctx builtins (Some callerSaved) primop args))
             advance body args
         | LetPrim(vr, primop, args, body) ->
-            let loc = allocate ctx vr
+            let forward =
+                match primop with
+                | LowOp _ -> canForwardRaxResult ctx vr body
+                | _ -> false
+            let loc = if forward then InReg Reg.RAX else allocate ctx vr
             setKnownFactsFromPrim ctx vr primop args
             let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
             acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-            acc.Add(storeTo ctx loc)
+            if forward then bindForwardedRax ctx vr else acc.Add(storeTo ctx loc)
             advance body args
         | LetLoad(vr, width, ptr, body) ->
-            let loc = allocate ctx vr
+            let forward = canForwardRaxResult ctx vr body
+            let loc = if forward then InReg Reg.RAX else allocate ctx vr
             // Only 32-bit loads can yield compressed heap refs; W8/W16 results
             // (chars, flag bytes) are raw ints and must never be root-marked —
             // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
@@ -7509,7 +7542,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     | W16 -> Instr(movzxRegMemWord Reg.RAX Reg.RAX)
                     | W32 -> Instr(movReg32Mem Reg.RAX Reg.RAX)
                     | W64 -> Instr(movRegMem Reg.RAX Reg.RAX))
-            acc.Add(storeTo ctx loc)
+            if forward then bindForwardedRax ctx vr else acc.Add(storeTo ctx loc)
             advance body [ptr]
         | Store(width, ptr, value, body) ->
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
@@ -7522,11 +7555,12 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(Instr(storeBarrierAfter ctx width ptr value))
             advance body [ptr; value]
         | LetPtrAdd(vr, ptr, offset, body) ->
-            let loc = allocate ctx vr
+            let forward = canForwardRaxResult ctx vr body
+            let loc = if forward then InReg Reg.RAX else allocate ctx vr
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
             acc.Add(loadAtomTo ctx offset Reg.RCX)
             acc.Add(Instr(X64.addRegReg Reg.RAX Reg.RCX))
-            acc.Add(storeTo ctx loc)
+            if forward then bindForwardedRax ctx vr else acc.Add(storeTo ctx loc)
             advance body [ptr; offset]
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             let loc = allocate ctx vr
@@ -9270,8 +9304,9 @@ let private jitEmitSpillStore (cfg: JitCfg) block offset reg =
     cfg.LastSpillReg <- reg
 
 let private jitEmitSpillLoad (cfg: JitCfg) block reg offset =
-    if cfg.LastSpillBlock = block && cfg.LastSpillOffset = offset && cfg.LastSpillReg = reg then
-        cfg.LastSpillBlock <- -1
+    if cfg.LastSpillBlock = block && cfg.LastSpillOffset = offset then
+        if reg = cfg.LastSpillReg then cfg.LastSpillBlock <- -1
+        else jitEmit cfg block (CRaw (X64.movRegReg reg cfg.LastSpillReg))
     else
         jitEmit cfg block (CRaw (spillLoadBytes reg offset))
 
@@ -9785,14 +9820,19 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopEffectOnlyWithCallerSaved ctx builtins (Some callerSaved) primop args))
             advance body args
         | LetPrim(vr, primop, args, body) ->
-            let loc = allocate ctx vr
+            let forward =
+                match primop with
+                | LowOp _ -> canForwardRaxResult ctx vr body
+                | _ -> false
+            let loc = if forward then InReg Reg.RAX else allocate ctx vr
             setKnownFactsFromPrim ctx vr primop args
             let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
             block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            if forward then bindForwardedRax ctx vr else block <- jitFlattenS cfg block (storeTo ctx loc)
             advance body args
         | LetLoad(vr, width, ptr, body) ->
-            let loc = allocate ctx vr
+            let forward = canForwardRaxResult ctx vr body
+            let loc = if forward then InReg Reg.RAX else allocate ctx vr
             // Only 32-bit loads can yield compressed heap refs; W8/W16 results
             // (chars, flag bytes) are raw ints and must never be root-marked —
             // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
@@ -9800,7 +9840,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
             let widthInstr = match width with | W8 -> movzxRegMemByte Reg.RAX Reg.RAX | W16 -> movzxRegMemWord Reg.RAX Reg.RAX | W32 -> movReg32Mem Reg.RAX Reg.RAX | W64 -> movRegMem Reg.RAX Reg.RAX
             jitEmit cfg block (CRaw widthInstr)
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            if forward then bindForwardedRax ctx vr else block <- jitFlattenS cfg block (storeTo ctx loc)
             advance body [ptr]
         | Store(width, ptr, value, body) ->
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
@@ -9810,11 +9850,12 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw (storeBarrierAfter ctx width ptr value))
             advance body [ptr; value]
         | LetPtrAdd(vr, ptr, offset, body) ->
-            let loc = allocate ctx vr
+            let forward = canForwardRaxResult ctx vr body
+            let loc = if forward then InReg Reg.RAX else allocate ctx vr
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
             block <- jitFlattenS cfg block (loadAtomTo ctx offset Reg.RCX)
             jitEmit cfg block (CRaw (X64.addRegReg Reg.RAX Reg.RCX))
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            if forward then bindForwardedRax ctx vr else block <- jitFlattenS cfg block (storeTo ctx loc)
             advance body [ptr; offset]
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             diagLetHeapLoad <- diagLetHeapLoad + 1
