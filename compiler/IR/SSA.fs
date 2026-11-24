@@ -325,7 +325,10 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
         while not worklist.IsEmpty do
             let b = List.head worklist
             worklist <- List.tail worklist
-            let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
+            let df =
+                match dom.DomFrontier.TryGetValue b with
+                | true, frontier -> frontier
+                | false, _ -> Set.empty
             for d in df do
                 let graph, epoch =
                     match live with
@@ -553,7 +556,10 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             }
 
             pending.Push((bid, Some pushed))
-            let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
+            let children =
+                match dom.DomChildren.TryGetValue bid with
+                | true, kids -> kids
+                | false, _ -> []
             for child in List.rev children do pending.Push((child, None))
 
 

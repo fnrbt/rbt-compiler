@@ -204,8 +204,9 @@ let private sortDomChildren (ssa: SSACFG) (dom: DomInfo) (parent: BlockId) (chil
         // let us identify that child in logarithmic time without walking the
         // subtree once for every branching ancestor (quadratic on a comb).
         let ownerOf (pred: BlockId) =
-            match Map.tryFind pred dom.DomIn with
-            | Some predIn when parentIn < predIn && predIn < parentOut ->
+            let mutable predIn = 0
+            match dom.DomIn.TryGetValue(pred, &predIn) with
+            | true when parentIn < predIn && predIn < parentOut ->
                 let mutable lo = 0
                 let mutable hi = childIn.Length
                 while lo < hi do
@@ -284,7 +285,7 @@ let private emitBody (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
         match block.Preds with
         | [source] when bid <> ssa.Entry && block.Phis.IsEmpty
                         && not (handlerTargets.Contains bid)
-                        && (Map.tryFind bid dom.DomChildren |> Option.defaultValue []).IsEmpty ->
+                        && not (dom.DomChildren.ContainsKey bid) ->
             let oneEdge =
                 match ssa.Blocks.[source].Term with
                 | TGoto target -> target = bid
@@ -303,8 +304,9 @@ let private emitBody (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
             let block = ssa.Blocks.[bid]
             let term = emitTerm ssa inlineLeaves bid block.Term
             let children =
-                Map.tryFind bid dom.DomChildren
-                |> Option.defaultValue []
+                (match dom.DomChildren.TryGetValue bid with
+                 | true, kids -> kids
+                 | false, _ -> [])
                 |> sortDomChildren ssa dom bid
                 |> List.filter (fun child -> not (inlineLeaves.ContainsKey child))
                 |> List.toArray

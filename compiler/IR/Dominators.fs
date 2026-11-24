@@ -10,17 +10,17 @@ open Js.IR.CFG
 
 type DomInfo = {
     /// Immediate dominator of each block (entry has no idom)
-    IDom: Map<BlockId, BlockId>
+    IDom: System.Collections.Generic.Dictionary<BlockId, BlockId>
     /// Dominance frontier of each block
-    DomFrontier: Map<BlockId, Set<BlockId>>
-    /// Children in dominator tree
-    DomChildren: Map<BlockId, BlockId list>
+    DomFrontier: System.Collections.Generic.Dictionary<BlockId, Set<BlockId>>
+    /// Children in dominator tree, in ascending block order (blocks with children only)
+    DomChildren: System.Collections.Generic.Dictionary<BlockId, BlockId list>
     /// Pre-order traversal of dominator tree
     DomPreorder: BlockId list
-    /// DFS in-number for interval dominance queries (Map lookup O(log V))
-    DomIn: Map<BlockId, int>
+    /// DFS in-number for interval dominance queries
+    DomIn: System.Collections.Generic.Dictionary<BlockId, int>
     /// DFS out-number for interval dominance queries
-    DomOut: Map<BlockId, int>
+    DomOut: System.Collections.Generic.Dictionary<BlockId, int>
 }
 
 // ============================================================================
@@ -78,6 +78,8 @@ let computeDominators (cfg: FunCFG) : DomInfo =
     let indices = System.Collections.Generic.Dictionary<BlockId, int>(cfg.Blocks.Count)
     let parents = ResizeArray<int>()
     parents.Add(0)
+    let blocks = ResizeArray<Block>()
+    blocks.Add(Unchecked.defaultof<Block>)
     let pending = System.Collections.Generic.Stack<struct (BlockId * int)>()
     pending.Push(struct (cfg.Entry, 0))
     while pending.Count > 0 do
@@ -88,6 +90,7 @@ let computeDominators (cfg: FunCFG) : DomInfo =
             vertices.Add(bid)
             parents.Add(parent)
             let block = Map.find bid cfg.Blocks
+            blocks.Add(block)
             match block.ExnSucc with
             | Some h -> pending.Push(struct (h, i))
             | None -> ()
@@ -119,7 +122,7 @@ let computeDominators (cfg: FunCFG) : DomInfo =
             label.[v]
 
     for i = count - 1 downto 2 do
-        for pred in cfg.Blocks.[vertices.[i]].Preds do
+        for pred in blocks.[i].Preds do
             let mutable p = 0
             if indices.TryGetValue(pred, &p) then
                 let u = eval p
@@ -136,50 +139,48 @@ let computeDominators (cfg: FunCFG) : DomInfo =
                 idom.[v] <- if semi.[u] < semi.[v] then u else parent
             bucket.Clear()
 
-    let mutable idomClean: Map<BlockId, BlockId> = Map.empty
+    let idomClean = System.Collections.Generic.Dictionary<BlockId, BlockId>(max 0 (count - 2))
     for i = 2 to count - 1 do
         if idom.[i] <> semi.[i] then
             idom.[i] <- idom.[idom.[i]]
-        idomClean <- Map.add vertices.[i] vertices.[idom.[i]] idomClean
-    // Build dominator tree children
-    let childDict = System.Collections.Generic.Dictionary<BlockId, ResizeArray<BlockId>>()
-    for KeyValue(child, parent) in idomClean do
-        match childDict.TryGetValue(parent) with
-        | true, kids -> kids.Add(child)
-        | false, _ ->
-            let kids = ResizeArray<BlockId>(4)
-            kids.Add(child)
-            childDict.[parent] <- kids
-    let domChildren =
-        childDict |> Seq.fold (fun acc kv -> Map.add kv.Key (Seq.toList kv.Value) acc) Map.empty
+        idomClean.Add(vertices.[i], vertices.[idom.[i]])
+    // Dominator tree children, by DFS number, each list in ascending block order:
+    // prepend the children in descending block order.
+    let byBlock = Array.init (max 0 (count - 2)) (fun k -> k + 2)
+    Array.sortInPlaceBy (fun i -> vertices.[i]) byBlock
+    let kids = Array.create count ([]: BlockId list)
+    for k = byBlock.Length - 1 downto 0 do
+        let i = byBlock.[k]
+        let parent = idom.[i]
+        kids.[parent] <- vertices.[i] :: kids.[parent]
+    let domChildren = System.Collections.Generic.Dictionary<BlockId, BlockId list>()
+    for i = 1 to count - 1 do
+        if not kids.[i].IsEmpty then domChildren.Add(vertices.[i], kids.[i])
 
-    // Dom tree preorder
-    let preorder = domTreePreorder cfg.Entry domChildren
-
-    // Compute DFS in/out numbers for O(1) dominance queries
-    let mutable domIn: Map<BlockId, int> = Map.empty
-    let mutable domOut: Map<BlockId, int> = Map.empty
+    // Dom tree preorder, and DFS in/out numbers for O(1) dominance queries
+    let preorder = ResizeArray<BlockId>(count)
+    let domIn = System.Collections.Generic.Dictionary<BlockId, int>(max 0 (count - 1))
+    let domOut = System.Collections.Generic.Dictionary<BlockId, int>(max 0 (count - 1))
     let mutable clock = 0
-    let stack = System.Collections.Generic.Stack<struct (BlockId * bool)>()
-    stack.Push(struct (cfg.Entry, false))
+    let stack = System.Collections.Generic.Stack<struct (int * bool)>()
+    if count > 1 then stack.Push(struct (1, false))
     while stack.Count > 0 do
-        let struct (bid, finished) = stack.Pop()
+        let struct (i, finished) = stack.Pop()
+        let bid = vertices.[i]
         if finished then
-            domOut <- Map.add bid clock domOut
+            domOut.[bid] <- clock
             clock <- clock + 1
         else
-            domIn <- Map.add bid clock domIn
+            preorder.Add bid
+            domIn.[bid] <- clock
             clock <- clock + 1
-            stack.Push(struct (bid, true))
-            match Map.tryFind bid domChildren with
-            | Some kids ->
-                for child in List.rev kids do stack.Push(struct (child, false))
-            | None -> ()
+            stack.Push(struct (i, true))
+            for child in List.rev kids.[i] do stack.Push(struct (indices.[child], false))
 
     { IDom = idomClean
-      DomFrontier = Map.empty  // computed separately
+      DomFrontier = System.Collections.Generic.Dictionary()  // computed separately
       DomChildren = domChildren
-      DomPreorder = preorder
+      DomPreorder = Seq.toList preorder
       DomIn = domIn
       DomOut = domOut }
 
@@ -191,9 +192,16 @@ let computeDominators (cfg: FunCFG) : DomInfo =
 /// For each join point (block with >= 2 predecessors), walk up the
 /// dominator tree from each predecessor, adding the join to frontiers.
 let computeDomFrontiers (cfg: FunCFG) (dom: DomInfo) : DomInfo =
-    let dfDict = System.Collections.Generic.Dictionary<BlockId, System.Collections.Generic.HashSet<BlockId>>()
+    // Blocks by position in cfg.Blocks; a runner outside cfg.Blocks ends its walk.
+    let position = System.Collections.Generic.Dictionary<BlockId, int>(cfg.Blocks.Count)
     for KeyValue(id, _) in cfg.Blocks do
-        dfDict.[id] <- System.Collections.Generic.HashSet<BlockId>()
+        position.Add(id, position.Count)
+    let frontiers = Array.create position.Count ([]: BlockId list)
+    // The join last recorded at each runner. All walks of one join run before the
+    // next join's, so "the join is already in the runner's frontier" is exactly
+    // "it was the last join recorded there".
+    let lastJoin = Array.zeroCreate<int> position.Count
+    let mutable join = 0
 
     // Cytron placement cannot build an entry phi with an initial incoming edge:
     // CoreToCFG gives functions a unique predecessor-free entry. Keep the
@@ -203,21 +211,25 @@ let computeDomFrontiers (cfg: FunCFG) (dom: DomInfo) : DomInfo =
     for KeyValue(bid, block) in cfg.Blocks do
         let preds = block.Preds
         if preds.Length >= 2 then
-            let bidIdom = Map.tryFind bid dom.IDom
+            join <- join + 1
+            let mutable bidIdom = 0
+            let hasIdom = dom.IDom.TryGetValue(bid, &bidIdom)
             for p in preds do
                 let mutable runner = p
                 let mutable walking = true
-                while walking && runner <> cfg.Entry && Some runner <> bidIdom do
-                    match dfDict.TryGetValue(runner) with
-                    | true, frontier when frontier.Add(bid) ->
-                        match Map.tryFind runner dom.IDom with
-                        | Some parent -> runner <- parent
-                        | None -> walking <- false
-                    | _ -> walking <- false // already visited, or unreachable
+                while walking && runner <> cfg.Entry && not (hasIdom && runner = bidIdom) do
+                    let mutable at = 0
+                    if position.TryGetValue(runner, &at) && lastJoin.[at] <> join then
+                        lastJoin.[at] <- join
+                        frontiers.[at] <- bid :: frontiers.[at]
+                        let mutable parent = 0
+                        if dom.IDom.TryGetValue(runner, &parent) then runner <- parent
+                        else walking <- false
+                    else walking <- false // already visited, or unreachable
 
-    let mutable df = Map.empty
-    for KeyValue(bid, hs) in dfDict do
-        df <- Map.add bid (hs |> Set.ofSeq) df
+    let df = System.Collections.Generic.Dictionary<BlockId, Set<BlockId>>(position.Count)
+    for KeyValue(bid, at) in position do
+        df.Add(bid, (if frontiers.[at].IsEmpty then Set.empty else Set.ofList frontiers.[at]))
 
     { dom with DomFrontier = df }
 
@@ -225,12 +237,12 @@ let computeDomFrontiers (cfg: FunCFG) (dom: DomInfo) : DomInfo =
 // Queries
 // ============================================================================
 
-/// Check if block A dominates block B (O(log V) Map lookups).
+/// Check if block A dominates block B (dictionary lookups).
 let dominates (dom: DomInfo) (_entry: BlockId) (a: BlockId) (b: BlockId) : bool =
     if a = b then true
     else
-        match Map.tryFind a dom.DomIn, Map.tryFind a dom.DomOut,
-              Map.tryFind b dom.DomIn with
-        | Some aIn, Some aOut, Some bIn ->
-            aIn <= bIn && bIn < aOut
-        | _ -> false
+        let mutable aIn = 0
+        let mutable aOut = 0
+        let mutable bIn = 0
+        dom.DomIn.TryGetValue(a, &aIn) && dom.DomOut.TryGetValue(a, &aOut) && dom.DomIn.TryGetValue(b, &bIn)
+        && aIn <= bIn && bIn < aOut
