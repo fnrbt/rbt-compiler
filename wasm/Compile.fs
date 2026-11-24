@@ -115,77 +115,235 @@ let private checkAdapterSlot (bytes: byte[]) offset target =
        bytes.[offset + 10] <> 0xFFuy || bytes.[offset + 11] <> 0xD0uy then
         invalidOp "Invalid Wasm adapter call slot"
 
+let private frameObserverFor profile (maxFrameBytes: int ref) =
+    ValueSome (fun bytes ->
+        if bytes > MaxNativeFrameBytes then
+            invalidOp (sprintf "WebAssembly native frame limit exceeded: %d bytes (limit %d)" bytes MaxNativeFrameBytes)
+        if profile then maxFrameBytes.Value <- max maxFrameBytes.Value bytes)
+
+/// The code generator's output for one unit, before the checks that depend on
+/// the units before it.
+[<NoComparison; NoEquality>]
+type private CompiledUnit =
+    { Bytes: byte[]
+      Patches: Js.Asm.StructuredAsm.AddrPatch list
+      Labels: Map<string, int>
+      Root: string }
+
+/// One closed unit through the checked CPS pipeline to native code. Everything
+/// checked here depends on the unit alone, so units can be compiled in any
+/// order and on any thread: the passes keep their per-compilation state per thread.
+let private compileUnitCode profile (ticks: int64[]) frameObserver backend builtins (types: Wasm.FuncType[]) (typeIds: int[]) i (unit: HL.Module) =
+    let cps = timed profile ticks 1 (fun () -> Pipeline.compile unit)
+    let linear = timed profile ticks 2 (fun () -> Linearity.linearizeProgram cps)
+    // The binding is closed; any continuations subsequently lifted by
+    // LowIR lowering are local helpers, not callable Wasm entries.
+    let root =
+        match linear.Functions with
+        | [f] -> Js.IR.Ident.toLabel f.Name
+        | _ -> invalidOp "Expected one closed Wasm function in compilation unit"
+    let contract = { ProgramOptimizationContract.openWorld with IsPinnedFunction = ((=) root) }
+    let low = timed profile ticks 3 (fun () -> LowerToLowIR.lowerProgramWithOptimizationContract contract linear false false)
+    let mutable found = false
+    for f in low.Functions do
+        if f.Name = root then
+            // Only the checked stack-entry shape can be published. In
+            // particular this must not be a register-specialized entry.
+            if found || f.ThisParam || f.EnvParam || f.DirectCallAbi then invalidOp "Invalid Wasm link entry"
+            match f.Params with
+            | target :: instance :: depth :: args
+                when target.Kind = ValueKind.Int && instance.Kind = ValueKind.RawAddr && depth.Kind = ValueKind.Int &&
+                     args.Length = types.[typeIds.[i]].Params.Length && List.forall (fun (v: LowIR.VReg) -> v.Kind = ValueKind.Int) args ->
+                found <- true
+            | _ -> invalidOp "Wasm link entry parameters do not match its descriptor"
+    if not found then invalidOp "Wasm link entry was eliminated"
+    let bytes, patches, labels =
+        timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver)
+    { Bytes = bytes; Patches = patches; Labels = labels; Root = root }
+
+/// In unit order: charge the module's native code budget, check the unit's
+/// relocations and entries, and emit it. Returns the new total.
+let private emitUnit (output: BinaryWriter option) (chunks: struct (byte[] * int * int)[]) linkAddr importAddr total i (compiled: CompiledUnit) =
+    let bytes, patches = compiled.Bytes, compiled.Patches
+    if bytes.Length > MaxEmittedBytes - total then invalidOp "WebAssembly native code limit exceeded"
+    // Intra-unit branches are already resolved. The only permissible
+    // external relocation is a fully encoded far call to a fixed adapter.
+    for patch in patches do
+        if patch.Kind <> Js.Asm.StructuredAsm.CallRaxSlot ||
+           (patch.Target <> linkAddr && patch.Target <> importAddr) then
+            invalidOp "Unexpected external Wasm relocation"
+        checkAdapterSlot bytes patch.Offset patch.Target
+    let entry label =
+        match Map.tryFind label compiled.Labels with
+        | Some offset when uint offset < uint bytes.Length -> offset
+        | _ -> invalidOp "Missing native Wasm function entry"
+    let body, main = entry compiled.Root, entry "<main>"
+    if body = main then invalidOp "Wasm host and link entries overlap"
+    match output with
+    | None -> chunks.[i] <- struct (bytes, body, main)
+    | Some w ->
+        w.Write(bytes.Length)
+        w.Write(body)
+        w.Write(main)
+        w.Write(bytes)
+        w.Write(patches.Length)
+        for patch in patches do w.Write(patch.Offset)
+    total + bytes.Length
+
+/// Threads that compile the units of one module (WASM_COMPILE_WORKERS, 1 = the
+/// serial loop on the calling thread). Units are emitted in unit order, so the
+/// output does not depend on the count. The default stops at 4: the compiler
+/// allocates about 10 GB per AVIF decoder module and, under workstation GC,
+/// collections (which stop every worker) take most of the gain of more threads.
+let private compileWorkers =
+    match Int32.TryParse(Environment.GetEnvironmentVariable "WASM_COMPILE_WORKERS") with
+    | true, n when n >= 1 -> min n 64
+    | _ -> max 1 (min Environment.ProcessorCount 4)
+
+// A worker has the stack of a JIT execution thread: no unit may need more
+// stack on a worker than it does serially.
+[<Literal>]
+let private WorkerStackBytes = 256 * 1024 * 1024
+
+/// Process counters the stage profile reports as deltas over the compile.
+let private processCounters () =
+    struct (Diagnostics.Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds,
+            GC.GetTotalPauseDuration().TotalMilliseconds,
+            Threading.Monitor.LockContentionCount)
+
+let private printStageProfile (ticks: int64[]) total maxFrameBytes workers (wallMs: float) (struct (cpu0: float, pause0: float, contention0: int64)) =
+    let stages = [| "translateValidatedUnits"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgramWithOptimizationContract"; "LowCodeGen.compileProgramToBytesWithLabels" |]
+    for i = 0 to stages.Length - 1 do
+        eprintfn "[wasm-compile] stage=%s ms=%.3f" stages.[i] (System.Diagnostics.Stopwatch.GetElapsedTime(0L, ticks.[i]).TotalMilliseconds)
+    eprintfn "[wasm-compile] workers=%d wall_ms=%.3f (stage times are summed over workers)" workers wallMs
+    let struct (cpu, pause, contention) = processCounters ()
+    eprintfn "[wasm-compile] cpu_ms=%.0f gc_pause_ms=%.0f lock_contentions=%d" (cpu - cpu0) (pause - pause0) (contention - contention0)
+    eprintfn "[wasm-compile] emitted_bytes=%d max_native_frame_bytes=%d" total maxFrameBytes
+
+/// Compile units on `workers` threads. Translation stays serial (the units come
+/// from one enumerator, taken under the lock); compilation runs in parallel at
+/// most `window` units ahead of the writer; this thread emits the results
+/// strictly in unit order. A failure is reported for the lowest unit that fails,
+/// after every unit before it was emitted, exactly as the serial loop would: the
+/// units after it are discarded.
+let private parallelUnits profile (ticks: int64[]) workers (units: Collections.Generic.IEnumerator<HL.Module>) count
+                          (emit: int -> int -> CompiledUnit -> int) builtins (types: Wasm.FuncType[]) (typeIds: int[]) =
+    let gate = obj()
+    let window = max 64 (16 * workers)
+    let results = Array.zeroCreate<CompiledUnit> count
+    let failures = Array.zeroCreate<Runtime.ExceptionServices.ExceptionDispatchInfo> count
+    let ready = Array.zeroCreate<bool> count
+    let next = ref 0
+    let emitted = ref 0
+    let stop = ref false
+    let fatal = ref (null: Runtime.ExceptionServices.ExceptionDispatchInfo)
+    let workerTicks = Array.init workers (fun _ -> if profile then Array.zeroCreate 5 else Array.empty)
+    let maxFrames = Array.zeroCreate<int> workers
+    let work w () =
+        try
+            let ticks = workerTicks.[w]
+            let maxFrame = ref 0
+            let observer = frameObserverFor profile maxFrame
+            let backend = X64Backend() :> IBackend
+            let mutable running = true
+            while running do
+                let mutable index = -1
+                let mutable unit = Unchecked.defaultof<HL.Module>
+                let mutable failure = null
+                Threading.Monitor.Enter gate
+                try
+                    while not stop.Value && next.Value < count && next.Value >= emitted.Value + window do
+                        Threading.Monitor.Wait gate |> ignore
+                    if stop.Value || next.Value >= count then running <- false
+                    else
+                        index <- next.Value
+                        next.Value <- index + 1
+                        try
+                            if not (timed profile ticks 0 (fun () -> units.MoveNext())) then invalidOp "Missing Wasm function unit"
+                            unit <- units.Current
+                        with ex ->
+                            failure <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex
+                            next.Value <- count // no unit after one that cannot be translated
+                finally Threading.Monitor.Exit gate
+                if running then
+                    let mutable compiled = Unchecked.defaultof<CompiledUnit>
+                    if isNull failure then
+                        try compiled <- compileUnitCode profile ticks observer backend builtins types typeIds index unit
+                        with ex -> failure <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex
+                    lock gate (fun () ->
+                        results.[index] <- compiled
+                        failures.[index] <- failure
+                        ready.[index] <- true
+                        Threading.Monitor.PulseAll gate)
+            maxFrames.[w] <- maxFrame.Value
+        with ex ->
+            lock gate (fun () ->
+                if isNull fatal.Value then fatal.Value <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex
+                Threading.Monitor.PulseAll gate)
+    let threads = ResizeArray<Threading.Thread>(workers)
+    let mutable total = 0
+    try
+        for w = 0 to workers - 1 do
+            let thread = Threading.Thread(work w, WorkerStackBytes)
+            thread.IsBackground <- true
+            thread.Name <- sprintf "wasm-compile-%d" w
+            thread.Start()
+            threads.Add thread
+        for i = 0 to count - 1 do
+            let mutable compiled = Unchecked.defaultof<CompiledUnit>
+            let mutable failure = null
+            Threading.Monitor.Enter gate
+            try
+                while not ready.[i] && isNull fatal.Value do
+                    Threading.Monitor.Wait gate |> ignore
+                if ready.[i] then
+                    compiled <- results.[i]
+                    failure <- failures.[i]
+                    results.[i] <- Unchecked.defaultof<CompiledUnit>
+                    failures.[i] <- null
+                    emitted.Value <- i + 1
+                    Threading.Monitor.PulseAll gate
+                else failure <- fatal.Value
+            finally Threading.Monitor.Exit gate
+            if not (isNull failure) then failure.Throw()
+            total <- emit total i compiled
+    finally
+        lock gate (fun () ->
+            stop.Value <- true
+            Threading.Monitor.PulseAll gate)
+        for thread in threads do thread.Join()
+    if profile then
+        for w in workerTicks do
+            for s = 0 to ticks.Length - 1 do ticks.[s] <- ticks.[s] + w.[s]
+    total, Array.max maxFrames
+
 let inline private checkedUnits profile (output: BinaryWriter option) builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: WasmIR.Module) =
     WasmEngine.WasmPack.install ()
     let count = validated.CallableSignatures.Length
     if count <> typeIds.Length then invalidOp "Inconsistent Wasm function descriptors"
     let chunks = if output.IsSome then Array.empty else Array.zeroCreate<struct (byte[] * int * int)> count
-    let backend = X64Backend() :> IBackend
     let ticks = if profile then Array.zeroCreate 5 else Array.empty
+    let started = System.Diagnostics.Stopwatch.GetTimestamp()
+    let counters = if profile then processCounters () else struct (0.0, 0.0, 0L)
     use units = timed profile ticks 0 (fun () -> (translateValidatedUnits validated).GetEnumerator())
-    let mutable total = 0
-    let mutable maxFrameBytes = 0
-    let frameObserver = ValueSome (fun bytes ->
-        if bytes > MaxNativeFrameBytes then
-            invalidOp (sprintf "WebAssembly native frame limit exceeded: %d bytes (limit %d)" bytes MaxNativeFrameBytes)
-        if profile then maxFrameBytes <- max maxFrameBytes bytes)
-    for i = 0 to count - 1 do
-        if not (timed profile ticks 0 (fun () -> units.MoveNext())) then invalidOp "Missing Wasm function unit"
-        let cps = timed profile ticks 1 (fun () -> Pipeline.compile units.Current)
-        let linear = timed profile ticks 2 (fun () -> Linearity.linearizeProgram cps)
-        // The binding is closed; any continuations subsequently lifted by
-        // LowIR lowering are local helpers, not callable Wasm entries.
-        let root =
-            match linear.Functions with
-            | [f] -> Js.IR.Ident.toLabel f.Name
-            | _ -> invalidOp "Expected one closed Wasm function in compilation unit"
-        let contract = { ProgramOptimizationContract.openWorld with IsPinnedFunction = ((=) root) }
-        let low = timed profile ticks 3 (fun () -> LowerToLowIR.lowerProgramWithOptimizationContract contract linear false false)
-        let mutable found = false
-        for f in low.Functions do
-            if f.Name = root then
-                // Only the checked stack-entry shape can be published. In
-                // particular this must not be a register-specialized entry.
-                if found || f.ThisParam || f.EnvParam || f.DirectCallAbi then invalidOp "Invalid Wasm link entry"
-                match f.Params with
-                | target :: instance :: depth :: args
-                    when target.Kind = ValueKind.Int && instance.Kind = ValueKind.RawAddr && depth.Kind = ValueKind.Int &&
-                         args.Length = types.[typeIds.[i]].Params.Length && List.forall (fun (v: LowIR.VReg) -> v.Kind = ValueKind.Int) args ->
-                    found <- true
-                | _ -> invalidOp "Wasm link entry parameters do not match its descriptor"
-        if not found then invalidOp "Wasm link entry was eliminated"
-        let bytes, patches, labels =
-            timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver)
-        if bytes.Length > MaxEmittedBytes - total then invalidOp "WebAssembly native code limit exceeded"
-        // Intra-unit branches are already resolved. The only permissible
-        // external relocation is a fully encoded far call to a fixed adapter.
-        for patch in patches do
-            if patch.Kind <> Js.Asm.StructuredAsm.CallRaxSlot ||
-               (patch.Target <> linkAddr && patch.Target <> importAddr) then
-                invalidOp "Unexpected external Wasm relocation"
-            checkAdapterSlot bytes patch.Offset patch.Target
-        let entry label =
-            match Map.tryFind label labels with
-            | Some offset when uint offset < uint bytes.Length -> offset
-            | _ -> invalidOp "Missing native Wasm function entry"
-        let body, main = entry root, entry "<main>"
-        if body = main then invalidOp "Wasm host and link entries overlap"
-        match output with
-        | None -> chunks.[i] <- struct (bytes, body, main)
-        | Some w ->
-            w.Write(bytes.Length)
-            w.Write(body)
-            w.Write(main)
-            w.Write(bytes)
-            w.Write(patches.Length)
-            for patch in patches do w.Write(patch.Offset)
-        total <- total + bytes.Length
+    let workers = min compileWorkers (max 1 count)
+    let total, maxFrameBytes =
+        if workers = 1 then
+            let backend = X64Backend() :> IBackend
+            let maxFrame = ref 0
+            let frameObserver = frameObserverFor profile maxFrame
+            let mutable total = 0
+            for i = 0 to count - 1 do
+                if not (timed profile ticks 0 (fun () -> units.MoveNext())) then invalidOp "Missing Wasm function unit"
+                let compiled = compileUnitCode profile ticks frameObserver backend builtins types typeIds i units.Current
+                total <- emitUnit output chunks linkAddr importAddr total i compiled
+            total, maxFrame.Value
+        else
+            parallelUnits profile ticks workers units count (emitUnit output chunks linkAddr importAddr) builtins types typeIds
     if timed profile ticks 0 (fun () -> units.MoveNext()) then invalidOp "Extra Wasm function unit"
     if profile then
-        let stages = [| "translateValidatedUnits"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgramWithOptimizationContract"; "LowCodeGen.compileProgramToBytesWithLabels" |]
-        for i = 0 to stages.Length - 1 do
-            eprintfn "[wasm-compile] stage=%s ms=%.3f" stages.[i] (System.Diagnostics.Stopwatch.GetElapsedTime(0L, ticks.[i]).TotalMilliseconds)
-        eprintfn "[wasm-compile] emitted_bytes=%d max_native_frame_bytes=%d" total maxFrameBytes
+        let wall = System.Diagnostics.Stopwatch.GetElapsedTime(started, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds
+        printStageProfile ticks total maxFrameBytes workers wall counters
     chunks, total
 
 let private unitTypeIds types (ast: Wasm.Module) =
