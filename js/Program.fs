@@ -792,8 +792,7 @@ let ensureJitInitialized() =
             Js.Runtime.SpecBuiltins.initTypeofStrings (Js.Runtime.Heap.get())
         if snapshotLoaded.IsNone && not useLoadedRuntimeExtension then
             // Initialize builtin registry (all builtins compiled in one batch)
-            Js.QuoteLang.Compile.runOnCompilerStack "builtin-registry-initialize" (fun () ->
-                Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register)
+            Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
         // Core typed-array builtins may reference the host-buffer primitive
         // surface for lazy ArrayBuffer views. Cold/base runtime startup gets
         // safe no-op stubs; browser QuoteLang snapshots leave their placeholders
@@ -811,8 +810,7 @@ let ensureJitInitialized() =
         if snapshotLoaded.IsNone then
             Js.Compile.Compile.initTypeErrorThrow jit
             // Initialize IC slow path (needed for dynamic property access)
-            Js.QuoteLang.Compile.runOnCompilerStack "initialize-ic" (fun () ->
-                Js.Compile.Compile.initializeIC jit)
+            Js.Compile.Compile.initializeIC jit
         if not useLoadedRuntimeExtension then
             // Initialize lazy compilation (stubs + compiledCountNative builtin)
             Js.Compile.Compile.initLazyCompilation jit
@@ -853,16 +851,15 @@ let ensureJitInitialized() =
         // would otherwise have to be pickled into the snapshot and replayed,
         // which is brittle.  So we always run it, snapshot or not.
         if not useLoadedRuntimeExtension then
-            Js.QuoteLang.Compile.runOnCompilerStack "runtime-prelude" (fun () ->
-                Js.Runtime.RuntimeWorld.initGlobalThis() |> ignore
-                Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
-                Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
-                Js.Runtime.ObjectDef.installRegisteredPrototypes jit
-                // Callback-bearing Array methods must execute on the JIT side;
-                // managed callback re-entry for these methods is gone.
-                Js.Runtime.ObjectDef.installArrayPushOverride jit
-                syncCoreGlobalsToGlobalThis ()
-                Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit)
+            Js.Runtime.RuntimeWorld.initGlobalThis() |> ignore
+            Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
+            Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
+            Js.Runtime.ObjectDef.installRegisteredPrototypes jit
+            // Callback-bearing Array methods must execute on the JIT side;
+            // managed callback re-entry for these methods is gone.
+            Js.Runtime.ObjectDef.installArrayPushOverride jit
+            syncCoreGlobalsToGlobalThis ()
+            Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
         // Publish native root-table context fields for temporary/persistent roots.
         Js.Runtime.Roots.publishNativeRootTableToContext()
         let t3 = sw.ElapsedMilliseconds

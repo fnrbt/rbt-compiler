@@ -60,11 +60,13 @@ let primSize = function
 let primAlignment = primSize  // Natural alignment
 
 /// Get size of a layout type
-let rec layoutSize = function
-    | Prim p -> primSize p
-    | Struct s -> s.Size
-    | Array _ -> 8  // Just a pointer
-    | FixedArray(elem, len) -> layoutSize elem * len
+let layoutSize layout =
+    let rec size count = function
+        | Prim p -> count * primSize p
+        | Struct s -> count * s.Size
+        | Array _ -> count * 8
+        | FixedArray(elem, len) -> size (count * len) elem
+    size 1 layout
 
 /// Get alignment of a layout type
 let rec layoutAlignment = function
@@ -113,52 +115,85 @@ let fieldOffset (layout: StructLayout) (fieldName: string) : int =
 /// Cache for reflected struct layouts
 let private layoutCache = System.Collections.Concurrent.ConcurrentDictionary<Type, StructLayout>()
 
-/// Convert .NET type to LayoutType
-let rec typeToLayout (t: Type) : LayoutType =
-    if t = typeof<int8> || t = typeof<sbyte> then Prim Int8
-    elif t = typeof<byte> || t = typeof<uint8> then Prim Int8  // Unsigned byte treated as Int8 for layout
-    elif t = typeof<int16> then Prim Int16
-    elif t = typeof<uint16> then Prim Int16  // Unsigned short treated as Int16 for layout
-    elif t = typeof<int32> || t = typeof<int> then Prim Int32
-    elif t = typeof<uint32> then Prim Int32  // Unsigned int treated as Int32 for layout
-    elif t = typeof<int64> then Prim Int64
-    elif t = typeof<uint64> then Prim Int64  // Unsigned long treated as Int64 for layout
-    elif t = typeof<nativeint> then Prim NativeInt
-    elif t = typeof<float32> || t = typeof<single> then Prim Float32
-    elif t = typeof<float> || t = typeof<double> then Prim Float64
-    elif t.IsArray then
-        Array (typeToLayout (t.GetElementType()))
-    elif FSharpType.IsRecord t then
-        Struct (getStructLayout t)
-    elif t.IsValueType && not t.IsPrimitive then
-        // Other value types (structs)
-        Struct (getStructLayout t)
-    else
-        failwithf "Unsupported type for layout: %s" t.FullName
+let private primitiveLayout (t: Type) =
+    if t = typeof<sbyte> || t = typeof<byte> then ValueSome(Prim Int8)
+    elif t = typeof<int16> || t = typeof<uint16> then ValueSome(Prim Int16)
+    elif t = typeof<int32> || t = typeof<uint32> then ValueSome(Prim Int32)
+    elif t = typeof<int64> || t = typeof<uint64> then ValueSome(Prim Int64)
+    elif t = typeof<nativeint> then ValueSome(Prim NativeInt)
+    elif t = typeof<float32> then ValueSome(Prim Float32)
+    elif t = typeof<float> then ValueSome(Prim Float64)
+    else ValueNone
 
 /// The kind a layout declares for a field of type `t` (TaggedValueAttribute).
-and private fieldKind (declaresValue: bool) (t: Type) : Js.IR.Types.ValueKind =
+let private fieldKind (declaresValue: bool) (t: Type) : Js.IR.Types.ValueKind =
     if declaresValue then Js.IR.Types.ValueKind.Value
     elif t = typeof<float> || t = typeof<float32> then Js.IR.Types.ValueKind.Float
     else Js.IR.Types.ValueKind.Int
 
-/// Get struct layout from .NET type (cached)
-and getStructLayout (t: Type) : StructLayout =
-    layoutCache.GetOrAdd(t, fun t ->
-        let fields =
-            if FSharpType.IsRecord t then
-                FSharpType.GetRecordFields t
-                |> Array.map (fun pi ->
-                    let declared = pi.IsDefined(typeof<TaggedValueAttribute>, false)
-                    (pi.Name, typeToLayout pi.PropertyType, fieldKind declared pi.PropertyType))
-                |> Array.toList
-            else
-                t.GetFields(BindingFlags.Public ||| BindingFlags.Instance)
-                |> Array.map (fun fi ->
-                    let declared = fi.IsDefined(typeof<TaggedValueAttribute>, false)
-                    (fi.Name, typeToLayout fi.FieldType, fieldKind declared fi.FieldType))
-                |> Array.toList
-        computeLayout t.Name fields)
+type private LayoutWork =
+    | VisitType of Type
+    | VisitStruct of Type
+    | FinishArray
+    | FinishStruct of Type * (string * Type * Js.IR.Types.ValueKind) array
+
+let private resolveLayout root =
+    let work = Collections.Generic.Stack<LayoutWork>()
+    let results = Collections.Generic.Stack<LayoutType>()
+    let active = Collections.Generic.HashSet<Type>()
+    work.Push root
+    while work.Count > 0 do
+        match work.Pop() with
+        | VisitType t ->
+            match primitiveLayout t with
+            | ValueSome layout -> results.Push layout
+            | ValueNone when t.IsArray ->
+                work.Push FinishArray
+                work.Push(VisitType(t.GetElementType()))
+            | ValueNone when FSharpType.IsRecord t || (t.IsValueType && not t.IsPrimitive) ->
+                work.Push(VisitStruct t)
+            | ValueNone -> failwithf "Unsupported type for layout: %s" t.FullName
+        | VisitStruct t ->
+            match layoutCache.TryGetValue t with
+            | true, layout -> results.Push(Struct layout)
+            | _ ->
+                if not (active.Add t) then
+                    failwithf "Recursive type has no finite reflected layout: %s" t.FullName
+                let fields =
+                    if FSharpType.IsRecord t then
+                        FSharpType.GetRecordFields t
+                        |> Array.map (fun p -> p.Name, p.PropertyType, fieldKind (p.IsDefined(typeof<TaggedValueAttribute>, false)) p.PropertyType)
+                    else
+                        t.GetFields(BindingFlags.Public ||| BindingFlags.Instance)
+                        |> Array.map (fun f -> f.Name, f.FieldType, fieldKind (f.IsDefined(typeof<TaggedValueAttribute>, false)) f.FieldType)
+                work.Push(FinishStruct(t, fields))
+                for i = fields.Length - 1 downto 0 do
+                    let _, ty, _ = fields.[i]
+                    work.Push(VisitType ty)
+        | FinishArray -> results.Push(Array(results.Pop()))
+        | FinishStruct(t, fields) ->
+            let mutable layouts = []
+            for i = fields.Length - 1 downto 0 do
+                let name, _, kind = fields.[i]
+                layouts <- (name, results.Pop(), kind) :: layouts
+            active.Remove t |> ignore
+            results.Push(Struct(layoutCache.GetOrAdd(t, computeLayout t.Name layouts)))
+    results.Pop()
+
+/// Convert .NET type to LayoutType.
+let typeToLayout t =
+    match primitiveLayout t with
+    | ValueSome layout -> layout
+    | ValueNone -> resolveLayout (VisitType t)
+
+/// Get struct layout from .NET type (cached).
+let getStructLayout t =
+    match layoutCache.TryGetValue t with
+    | true, layout -> layout
+    | _ ->
+        match resolveLayout (VisitStruct t) with
+        | Struct layout -> layout
+        | _ -> invalidOp "Expected a reflected struct layout"
 
 // ============================================================================
 // Built-in struct definitions for JS engine

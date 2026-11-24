@@ -30,46 +30,41 @@ let private typeEnvForParams (parameters: Var list) : TypeEnv =
 // ============================================================================
 
 /// Find all free variables in an expression
-let rec freeVars (expr: Expr) : Set<Var> =
-    match expr with
-    | Var v -> Set.singleton v
-    | Lambda(param, body) -> Set.remove param (freeVars body)
-    | Let(v, value, body) ->
-        Set.union (freeVars value) (Set.remove v (freeVars body))
-    | Call(objOpt, _, args) ->
-        let objVars = objOpt |> Option.map freeVars |> Option.defaultValue Set.empty
-        let argVars = args |> List.map freeVars |> Set.unionMany
-        Set.union objVars argVars
-    | Application(f, arg) ->
-        Set.union (freeVars f) (freeVars arg)
-    | IfThenElse(cond, t, e) ->
-        Set.unionMany [freeVars cond; freeVars t; freeVars e]
-    | Sequential(a, b) ->
-        Set.union (freeVars a) (freeVars b)
-    | WhileLoop(cond, body) ->
-        Set.union (freeVars cond) (freeVars body)
-    | PropertyGet(objOpt, _, args) ->
-        let objVars = objOpt |> Option.map freeVars |> Option.defaultValue Set.empty
-        let argVars = args |> List.map freeVars |> Set.unionMany
-        Set.union objVars argVars
-    | PropertySet(objOpt, _, args, value) ->
-        let objVars = objOpt |> Option.map freeVars |> Option.defaultValue Set.empty
-        let argVars = args |> List.map freeVars |> Set.unionMany
-        Set.unionMany [objVars; argVars; freeVars value]
-    | Value _ -> Set.empty
-    | _ -> Set.empty  // Conservative: unknown patterns have no free vars
+let freeVars (expr: Expr) : Set<Var> =
+    let pending = System.Collections.Generic.Stack<Expr * Set<Var>>()
+    let mutable free = Set.empty
+    pending.Push((expr, Set.empty))
+    while pending.Count <> 0 do
+        let e, bound = pending.Pop()
+        let push child = pending.Push((child, bound))
+        match e with
+        | Var v -> if not (bound.Contains v) then free <- free.Add v
+        | Lambda(v, body) -> pending.Push((body, bound.Add v))
+        | Let(v, value, body) ->
+            pending.Push((body, bound.Add v))
+            push value
+        | Call(target, _, args) | PropertyGet(target, _, args) ->
+            for arg in List.rev args do push arg
+            Option.iter push target
+        | PropertySet(target, _, args, value) ->
+            push value
+            for arg in List.rev args do push arg
+            Option.iter push target
+        | IfThenElse(c, t, f) -> push f; push t; push c
+        | Application(a, b) | Sequential(a, b) | WhileLoop(a, b) -> push b; push a
+        | _ -> ()  // Unknown patterns contribute no free variables.
+    free
 
 // ============================================================================
 // Lambda extraction
 // ============================================================================
 
 /// Extract parameters from nested lambdas
-let rec extractLambdaParams (expr: Expr) : Var list * Expr =
-    match expr with
-    | Lambda(param, body) ->
-        let (moreParams, innerBody) = extractLambdaParams body
-        (param :: moreParams, innerBody)
-    | body -> ([], body)
+let extractLambdaParams (expr: Expr) : Var list * Expr =
+    let rec collect acc = function
+        | Lambda(param, body) -> collect (param :: acc) body
+        | body -> List.rev acc, body
+    collect [] expr
 
 /// A lifted function definition (before conversion to Expr)
 type LiftedFunc = {
