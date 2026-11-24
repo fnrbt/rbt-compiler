@@ -70,6 +70,8 @@ Remove the HL and linearity 1 GiB wrappers individually after their local proofs
 
 ### JS baseline cost after removing the enlarged compiler stack
 
+Landed through `a14566b575`. Both tiers matched all 891 reference conformance outcomes; runtime remained 458/461 with the same three failures, and the real-fetch tiering gate passed. Next: profile the remaining allocation and CPU gap against `0fabfea2`, keeping ordinary-stack and generated-output checks.
+
 Reference: `0fabfea2`, before the stack conversions. Measure source to native entry, not script execution or process startup. Use identical Release assemblies/options, warm the runtime, disable .NET tiered compilation and leave `JS_BASELINE_V4_PROFILE` off for the comparison. `tools/js-baseline-compile-profile.fsx` documents the invocation. Turn profiling on separately for stage attribution: the IR size census is diagnostic work.
 
 Final comparison: six warmups and 24 alternating reference/changed pairs per input, normal GC. Medians in ms; managed allocations in decimal MB per compile, across all threads.
