@@ -5,70 +5,7 @@ open System
 open System.Collections.Generic
 open System.Text
 open WasmEngine.Ast
-
-/// Types admitted for an exported function or an initialized, exported table slot.
-[<Struct>]
-type CallableSignature =
-    { Arity: int
-      F64ParameterMask: int
-      I64ParameterMask: int
-      Result: ValType voption }
-    member s.ReturnsI32 = s.Result = ValueSome I32
-
-/// One shared operand-stack cell. Cell indices are 1-based; 0 is the empty
-/// stack. A cell's Parent is always a smaller index, so a stack is a shared
-/// prefix, never a per-instruction copy.
-[<Struct>]
-type internal StackCell =
-    { Type: ValType voption
-      Parent: int }
-
-/// A validated loop header. Identity is stable for a given module body:
-/// FunctionIndex is the module function index (imports first) and SiteId is
-/// the per-function pre-order ordinal among Loop nodes. InstructionId is the
-/// pre-order ordinal among all instruction nodes in the same function.
-/// Header state is the operand stack at the loop opcode; the normal loop fuel
-/// charge happens at the header and changes only the counter, so a transfer
-/// keyed by this site must not charge fuel or call depth again.
-[<Struct>]
-type LoopSite =
-    { FunctionIndex: int
-      /// Ordinal among Loop nodes of this function, 0-based, pre-order.
-      SiteId: int
-      /// Pre-order ordinal among all instruction nodes of this function.
-      InstructionId: int
-      /// Number of enclosing block/loop/if frames at the loop opcode.
-      ControlDepth: int
-      /// Absolute byte offset of the loop opcode in the original input.
-      OpcodeOffset: int
-      /// Exact control-flow reachability of the header, not Wasm validator
-      /// stack-polymorphism: false when no path reaches the loop, including
-      /// code after a block/loop/if that cannot fall through and has no
-      /// reachable branch to its end.
-      Reachable: bool
-      /// Operand-stack height at the loop opcode; -1 when not reachable.
-      StackHeight: int
-      /// Shared prefix shape (index into the function's stack cells); -1 when
-      /// not reachable. Resolve with loopStackTypes.
-      StackShape: int
-      /// Loop label parameter count (0 for this Wasm subset).
-      BranchArgCount: int
-      /// Shared shape of the branch-argument types; -1 when not reachable.
-      BranchArgs: int
-      /// Declared fallthrough result, independent of reachability.
-      Result: ValType voption
-      /// Innermost enclosing control frame in the function's shared control
-      /// spine; 0 means the loop is directly in the function body. Resolve with
-      /// loopFrameFloors. Never a per-site copy of the enclosing stack.
-      Enclosing: int }
-
-/// One shared enclosing-control-frame record. A loop site stores only the
-/// innermost index; Parent walks outward, so every path shares its prefix and
-/// the retained metadata stays linear in the number of opened constructs.
-[<Struct>]
-type internal ControlFloor =
-    { Floor: int
-      Parent: int }
+open WasmEngine.WasmIR
 
 type private FunctionLoops =
     { Sites: LoopSite[]
@@ -77,36 +14,18 @@ type private FunctionLoops =
       Control: ControlFloor[]
       Cells: int }
 
-[<Sealed>]
-type ValidatedModule internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int, loopSitesByFunction: LoopSite[][], stackCells: StackCell[][], localTypes: ValType[][], controlFloors: ControlFloor[][], loopMetadataCells: int) =
-    member internal _.Ast = ast
-    member internal _.InitialTable = table
-    // Indexed by function; arity -1 means this function has no host entry.
-    member internal _.CallableSignatures = callableSignatures
-    member internal _.FunctionCharges = charges
-    member internal _.UsesMemoryGrow = usesMemoryGrow
-    /// Authoritative per-function site arrays; consumers must not mutate them.
-    member internal _.LoopSitesByFunction = loopSitesByFunction
-    member internal _.StackCells = stackCells
-    member internal _.LocalTypes = localTypes
-    member internal _.ControlFloors = controlFloors
-    member internal _.LoopMetadataCells = loopMetadataCells
-    /// Bytes other than active data payloads. Initializer expressions and
-    /// segment headers still count against the compiler input budget.
-    member _.CompilationInputBytes = compilationInputBytes
-
-let internal moduleAst (m: ValidatedModule) = m.Ast
+let internal moduleAst (m: WasmIR.Module) = m.Ast
 /// Immutable after validation: null slots are -1; an out-of-bounds initializer
 /// makes instantiation fail rather than making the binary invalid.
-let internal initialTable (m: ValidatedModule) : int[] option = m.InitialTable
+let internal initialTable (m: WasmIR.Module) : int[] option = m.InitialTable
 /// Fixed work charged on each checked function entry, indexed by module function index.
-let internal functionCharges (m: ValidatedModule) : int[] = m.FunctionCharges
+let internal functionCharges (m: WasmIR.Module) : int[] = m.FunctionCharges
 
 /// All validated loop sites, ordered by function index and then pre-order.
 /// Includes control-unreachable loops with Reachable = false.
 /// Allocates the concatenation; the compiler path should use
 /// functionLoopSites or the internal per-function arrays.
-let loopSites (m: ValidatedModule) : LoopSite[] =
+let loopSites (m: WasmIR.Module) : LoopSite[] =
     let sitesByFunction = m.LoopSitesByFunction
     let total = Array.sumBy (fun (sites: LoopSite[]) -> sites.Length) sitesByFunction
     let result = Array.create total Unchecked.defaultof<LoopSite>
@@ -118,14 +37,14 @@ let loopSites (m: ValidatedModule) : LoopSite[] =
 
 /// Loop sites of one module function, the shared validated array (do not
 /// mutate); empty for imports or an unknown index. No copy.
-let functionLoopSites (m: ValidatedModule) (functionIndex: int) : LoopSite[] =
+let functionLoopSites (m: WasmIR.Module) (functionIndex: int) : LoopSite[] =
     if functionIndex < 0 || functionIndex >= m.LoopSitesByFunction.Length then Array.empty
     else m.LoopSitesByFunction.[functionIndex]
 
 /// Assembly-local read of one shared stack cell. A consumer copies a header
 /// prefix by walking Parent exactly StackHeight (or BranchArgCount) times and
 /// writing at height-1-slot, with no allocation and no reverse pass.
-let internal tryStackCell (m: ValidatedModule) (functionIndex: int) (index: int) : StackCell voption =
+let internal tryStackCell (m: WasmIR.Module) (functionIndex: int) (index: int) : StackCell voption =
     if functionIndex < 0 || functionIndex >= m.StackCells.Length then ValueNone
     else
         let cells = m.StackCells.[functionIndex]
@@ -157,25 +76,25 @@ let private shapeTypes (cells: StackCell[]) (top: int) (height: int) : ValType[]
 /// prefix the body must not disturb); empty for an unreachable loop.
 /// Allocates exactly StackHeight entries; the compiler path may instead walk
 /// the internal shared cells.
-let loopStackTypes (m: ValidatedModule) (site: LoopSite) : ValType[] =
+let loopStackTypes (m: WasmIR.Module) (site: LoopSite) : ValType[] =
     if not site.Reachable || site.FunctionIndex < 0 || site.FunctionIndex >= m.StackCells.Length then Array.empty
     else shapeTypes m.StackCells.[site.FunctionIndex] site.StackShape site.StackHeight
 
 /// Types a branch to this loop label must carry, bottom to top. This Wasm
 /// subset has no loop parameters, so the result is empty; unreachable loops
 /// also report empty.
-let loopBranchArgTypes (m: ValidatedModule) (site: LoopSite) : ValType[] =
+let loopBranchArgTypes (m: WasmIR.Module) (site: LoopSite) : ValType[] =
     if not site.Reachable || site.FunctionIndex < 0 || site.FunctionIndex >= m.StackCells.Length then Array.empty
     else shapeTypes m.StackCells.[site.FunctionIndex] site.BranchArgs site.BranchArgCount
 
 /// Local types (parameters first, then declared locals) of the function that
 /// defines the loop. The array is shared by every loop in that function.
-let loopLocalTypes (m: ValidatedModule) (site: LoopSite) : ValType[] =
+let loopLocalTypes (m: WasmIR.Module) (site: LoopSite) : ValType[] =
     if site.FunctionIndex < 0 || site.FunctionIndex >= m.LocalTypes.Length then Array.empty
     else m.LocalTypes.[site.FunctionIndex]
 
 /// Local types of one module function; empty for imports or an unknown index.
-let functionLocalTypes (m: ValidatedModule) (functionIndex: int) : ValType[] =
+let functionLocalTypes (m: WasmIR.Module) (functionIndex: int) : ValType[] =
     if functionIndex < 0 || functionIndex >= m.LocalTypes.Length then Array.empty
     else m.LocalTypes.[functionIndex]
 
@@ -184,7 +103,7 @@ let functionLocalTypes (m: ValidatedModule) (functionIndex: int) : ValType[] =
 /// function body yields an empty array. Allocates exactly ControlDepth entries.
 /// A side entry uses these to split the validated header prefix back into the
 /// continuation stack of each enclosing construct.
-let loopFrameFloors (m: ValidatedModule) (site: LoopSite) : int[] =
+let loopFrameFloors (m: WasmIR.Module) (site: LoopSite) : int[] =
     if site.FunctionIndex < 0 || site.FunctionIndex >= m.ControlFloors.Length then Array.empty
     else
         let nodes = m.ControlFloors.[site.FunctionIndex]
@@ -210,7 +129,7 @@ let loopFrameFloors (m: ValidatedModule) (site: LoopSite) : int[] =
 /// Retained loop-metadata cells (site records, shared stack cells, local type
 /// entries and shared control-spine nodes). Grows linearly with validated body
 /// size, not per instruction copies of the operand stack or control path.
-let loopMetadataCells (m: ValidatedModule) : int = m.LoopMetadataCells
+let loopMetadataCells (m: WasmIR.Module) : int = m.LoopMetadataCells
 
 /// Pre-order identities of every Loop node in one function body, in the same
 /// convention the validator records: (InstructionId, SiteId). It lets a
@@ -242,7 +161,7 @@ type ExportDescriptor =
     | Memory of name: string
     | Table of name: string
 
-let exports (m: ValidatedModule) : ExportDescriptor[] =
+let exports (m: WasmIR.Module) : ExportDescriptor[] =
     let ast = moduleAst m
     ast.Exports
     |> List.map (fun e ->
@@ -308,7 +227,7 @@ type private DecodeMode =
     member m.TotalWork = match m with Native -> MaxInstructions | ColdNative -> MaxModuleBytes | CheckOnly -> 2 * MaxModuleBytes
 
 /// A wasm32 maximum is a declaration, not a reservation or a promise that grow succeeds.
-let internal memoryMaxPages (m: ValidatedModule) =
+let internal memoryMaxPages (m: WasmIR.Module) =
     match m.Ast.Memories with
     | [] -> 0
     | memory :: _ ->
@@ -1178,16 +1097,16 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     Data = segments
                     Exports = List.ofArray exports
                     Code = bodies }
-    ValidatedModule(ast, table, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, controlFloors, metadataCells)
+    WasmIR.Module(ast, table, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, controlFloors, metadataCells)
 
 /// Decode and fully validate before a module can reach the native compiler.
-let validate (data: byte[]) : Result<ValidatedModule, string> =
+let validate (data: byte[]) : Result<WasmIR.Module, string> =
     try Ok (decode Native data)
     with InvalidWasm message -> Error message
 
 /// For a host-selected, resource-limited compilation job. Only shape/work
 /// limits differ: all native instructions and JS boundary signatures are checked.
-let validateCold (data: byte[]) : Result<ValidatedModule, string> =
+let validateCold (data: byte[]) : Result<WasmIR.Module, string> =
     try Ok (decode ColdNative data)
     with InvalidWasm message -> Error message
 

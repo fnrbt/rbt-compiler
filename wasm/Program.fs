@@ -365,7 +365,7 @@ let private validatedOrFail name bytes =
 let testLoopMetadata () =
     let validate name bytes = validatedOrFail name bytes
     let sitesOf name bytes = WasmEngine.Validation.loopSites (validate name bytes)
-    let fingerprint (site: WasmEngine.Validation.LoopSite) =
+    let fingerprint (site: WasmEngine.WasmIR.LoopSite) =
         (site.FunctionIndex, site.SiteId, site.InstructionId, site.ControlDepth,
          site.OpcodeOffset, site.Reachable, site.StackHeight, site.StackShape,
          site.BranchArgCount, site.BranchArgs, site.Result)
@@ -395,7 +395,7 @@ let testLoopMetadata () =
         (WasmEngine.Validation.loopSites first |> Array.map fingerprint)
         (WasmEngine.Validation.loopSites second |> Array.map fingerprint)
     // The recorded (InstructionId, SiteId) pairs are exactly the AST pre-order.
-    let astIds (module': WasmEngine.Validation.ValidatedModule) =
+    let astIds (module': WasmEngine.WasmIR.Module) =
         (WasmEngine.Validation.moduleAst module').Code.Head.Body
         |> WasmEngine.Validation.loopSiteIds
     assertEqual "sibling ids match AST pre-order"
@@ -478,7 +478,7 @@ let testLoopMetadata () =
     // branch inside a returning block does not mark an exit; and an if is
     // reachable after only if some arm can fall through or exits itself.
     let expectReachability (name: string) (bytes: byte[]) (expected: bool list) =
-        let sites: WasmEngine.Validation.LoopSite[] = sitesOf name bytes
+        let sites: WasmEngine.WasmIR.LoopSite[] = sitesOf name bytes
         assertEqual (name + " site count") expected.Length sites.Length
         assertEqual (name + " reachability") expected [ for site in sites -> site.Reachable ]
         sites |> Array.iteri (fun index site ->

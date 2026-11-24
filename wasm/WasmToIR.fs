@@ -1724,14 +1724,14 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
 let translateModule (m: Wasm.Module) : HL.Module =
     translateModuleWithArgs m [] 0L
 
-let private validatedLayout (validated: WasmEngine.Validation.ValidatedModule) (m: Wasm.Module) =
+let private validatedLayout (validated: WasmEngine.WasmIR.Module) (m: Wasm.Module) =
     { MaxPages = WasmEngine.Validation.memoryMaxPages validated
       TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
       Charges = WasmEngine.Validation.functionCharges validated }
 
 /// One closed native unit. Only its host entry reads CtxPtr; the unit's
 /// function is reachable by its own label and through the module descriptors.
-let private makeValidatedUnit (validated: WasmEngine.Validation.ValidatedModule)
+let private makeValidatedUnit (validated: WasmEngine.WasmIR.Module)
                               (types: ModuleTypes) ((name, _, _, _) as binding) (index: int) =
     let instance = Ident.genStated "entry_context" ValueKind.RawAddr
     let args = Ident.genStated "invocation_args" ValueKind.RawAddr
@@ -1755,7 +1755,7 @@ let private makeValidatedUnit (validated: WasmEngine.Validation.ValidatedModule)
 /// rebuilding every unit of the module.
 /// Call WasmEngine.WasmPack.install() before passing this checked module
 /// directly to Pipeline.compile; translation itself never mutates backend packs.
-let internal translateValidatedUnit (validated: WasmEngine.Validation.ValidatedModule)
+let internal translateValidatedUnit (validated: WasmEngine.WasmIR.Module)
                                     (functionIndex: int) : HL.Module =
     let m = WasmEngine.Validation.moduleAst validated
     let types = moduleTypes true m
@@ -1773,7 +1773,7 @@ let internal translateValidatedUnit (validated: WasmEngine.Validation.ValidatedM
 /// Each unit owns one closed function; only its native host entry reads CtxPtr.
 /// Direct Pipeline.compile consumers must call WasmEngine.WasmPack.install()
 /// first. Compile.fs does this on every CPS entry, including cold and tier-up.
-let internal translateValidatedUnits (validated: WasmEngine.Validation.ValidatedModule) : seq<HL.Module> =
+let internal translateValidatedUnits (validated: WasmEngine.WasmIR.Module) : seq<HL.Module> =
     let m = WasmEngine.Validation.moduleAst validated
     let types = moduleTypes true m
     let layout = validatedLayout validated m
@@ -1911,7 +1911,7 @@ type OsrEntry =
 /// Translate the side entry for one validated loop site, or decline it when
 /// the site is unreachable, not in this function, or its metadata is
 /// inconsistent. Never raises for an ordinary unsupported site.
-let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule)
+let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                                (functionIndex: int) (loopOrdinal: int) : OsrEntry voption =
     let m = WasmEngine.Validation.moduleAst validated
     let types = moduleTypes true m
@@ -2118,7 +2118,7 @@ let internal translateOsrEntry (validated: WasmEngine.Validation.ValidatedModule
 /// already committed to publishing that site fails loudly instead of silently
 /// falling back.
 /// A direct Pipeline.compile consumer must install WasmEngine.WasmPack first.
-let internal translateValidatedOsr (validated: WasmEngine.Validation.ValidatedModule)
+let internal translateValidatedOsr (validated: WasmEngine.WasmIR.Module)
                                    (functionIndex: int) (loopOrdinal: int) : HL.Module =
     match translateOsrEntry validated functionIndex loopOrdinal with
     | ValueSome entry -> entry.Module

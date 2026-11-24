@@ -66,6 +66,7 @@ open Js.Asm.X64Codec
 open WasmEngine.Ast
 open WasmEngine.BaselineCore
 open WasmEngine.Validation
+open WasmEngine.WasmIR
 
 /// Compiler tier selected for this process. The default (no selection) keeps
 /// the existing checked CPS pipeline.
@@ -1466,7 +1467,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
 /// checked unit shape plus relocations. A module with imports needs the
 /// checked import trampoline; its call word is emitted as the import symbol and
 /// resolved by `relocateUnits` (in process) or by the cold artifact reader.
-let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (validated: ValidatedModule)
+let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (validated: WasmIR.Module)
                              (maxFrameBytes: int) (maxEmittedBytes: int)
                              (sink: int -> BaselineUnit -> unit) : int =
     if isNull (box validated) then nullArg (nameof validated)
@@ -1631,27 +1632,27 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
 /// imports needs the checked import trampoline; its call word is emitted as the
 /// import symbol and resolved by `relocateUnits` (in process) or by the cold
 /// artifact reader.
-let compileUnitsToWithHot (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+let compileUnitsToWithHot (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                           (hot: WasmEngine.TierUp.HotOptions)
                           (sink: int -> BaselineUnit -> unit) : int =
     compileUnitsCore (ValueSome hot) validated maxFrameBytes maxEmittedBytes sink
 
 /// Ordinary emission: no tiering hooks and no reference to any tiering field.
-let compileUnitsTo (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+let compileUnitsTo (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                    (sink: int -> BaselineUnit -> unit) : int =
     compileUnitsCore ValueNone validated maxFrameBytes maxEmittedBytes sink
 
 /// Materialising convenience: compile every unit into one array in module
 /// function index order (imports first). The cold writer can instead stream
 /// each unit at emission time with `compileUnitsTo`.
-let compileUnitsWithHot (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+let compileUnitsWithHot (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                         (hot: WasmEngine.TierUp.HotOptions) : BaselineUnit[] * int =
     let units = Array.zeroCreate<BaselineUnit> validated.CallableSignatures.Length
     let total =
         compileUnitsCore (ValueSome hot) validated maxFrameBytes maxEmittedBytes (fun index unit -> units.[index] <- unit)
     units, total
 
-let compileUnits (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int) : BaselineUnit[] * int =
+let compileUnits (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int) : BaselineUnit[] * int =
     let units = Array.zeroCreate<BaselineUnit> validated.CallableSignatures.Length
     let total =
         compileUnitsCore ValueNone validated maxFrameBytes maxEmittedBytes (fun index unit -> units.[index] <- unit)
@@ -1684,12 +1685,12 @@ let relocateUnits (importAddr: int64) (units: BaselineUnit[]) : struct (byte[] *
 /// In-process convenience: compile and resolve symbolic import calls against
 /// the checked trampoline address. Returns the same chunk shape the checked
 /// tier produces.
-let compileValidatedWithHot (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+let compileValidatedWithHot (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                             (importAddr: int64) (hot: WasmEngine.TierUp.HotOptions) =
     let units, _ = compileUnitsWithHot validated maxFrameBytes maxEmittedBytes hot
     relocateUnits importAddr units
 
-let compileValidated (validated: ValidatedModule) (maxFrameBytes: int) (maxEmittedBytes: int)
+let compileValidated (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                      (importAddr: int64) =
     let units, _ = compileUnits validated maxFrameBytes maxEmittedBytes
     relocateUnits importAddr units

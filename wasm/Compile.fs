@@ -18,6 +18,7 @@ open Js.Asm.Jit
 open WasmEngine.Parser
 open WasmEngine.ToIR
 open WasmEngine.Validation
+open WasmEngine.WasmIR
 open WasmEngine.TierUp
 open Js.IR.Types
 module Wasm = WasmEngine.Ast
@@ -114,7 +115,7 @@ let private checkAdapterSlot (bytes: byte[]) offset target =
        bytes.[offset + 10] <> 0xFFuy || bytes.[offset + 11] <> 0xD0uy then
         invalidOp "Invalid Wasm adapter call slot"
 
-let inline private checkedUnits profile (output: BinaryWriter option) builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: ValidatedModule) =
+let inline private checkedUnits profile (output: BinaryWriter option) builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: WasmIR.Module) =
     WasmEngine.WasmPack.install ()
     let count = validated.CallableSignatures.Length
     if count <> typeIds.Length then invalidOp "Inconsistent Wasm function descriptors"
@@ -226,7 +227,7 @@ let private artifactStamp (tier: ArtifactTier) =
     Array.concat [
         "WASMUNIT2"B
         [| artifactTag tier |]
-        typeof<ValidatedModule>.Module.ModuleVersionId.ToByteArray()
+        typeof<WasmIR.Module>.Module.ModuleVersionId.ToByteArray()
         typeof<LowIR.VReg>.Module.ModuleVersionId.ToByteArray()
         typeof<X64Backend>.Module.ModuleVersionId.ToByteArray() ]
 
@@ -466,7 +467,7 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
 
 /// One speculative hot-call compilation. Bounded before any translation by
 /// the function's validated entry work and the module's code budget.
-let private compileCallUnit (validated: ValidatedModule) (index: int) : struct (byte[] * int) voption =
+let private compileCallUnit (validated: WasmIR.Module) (index: int) : struct (byte[] * int) voption =
     let charges = WasmEngine.Validation.functionCharges validated
     if index < 0 || index >= charges.Length then ValueNone
     elif charges.[index] <= 0 || charges.[index] > TierUp.MaxSpeculativeWork then ValueNone
@@ -477,7 +478,7 @@ let private compileCallUnit (validated: ValidatedModule) (index: int) : struct (
 /// One speculative OSR compilation keyed by the validated loop site. The
 /// side-entry unit is selected by its own label because its `<main>` is a
 /// dummy; the snapshot must fit the invocation packet the loader reserved.
-let private compileOsrUnit (validated: ValidatedModule) (site: LoopSite) (ordinal: int) (packetWords: int) :
+let private compileOsrUnit (validated: WasmIR.Module) (site: LoopSite) (ordinal: int) (packetWords: int) :
         struct (byte[] * int) voption =
     let charges = WasmEngine.Validation.functionCharges validated
     if site.FunctionIndex < 0 || site.FunctionIndex >= charges.Length then ValueNone
@@ -568,7 +569,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            tier: string,
                            sites: LoopSite[],
                            hot: HotOptions voption,
-                           validatedForTierUp: ValidatedModule option,
+                           validatedForTierUp: WasmIR.Module option,
                            argumentReserve: int,
                            baselineBytes: int) =
     let sync = obj()
@@ -1139,7 +1140,7 @@ type private PreparedUnits =
       Chunks: struct (byte[] * int * int)[]
       Size: int }
 
-let private createCompiledCode (validated: ValidatedModule) (prepared: PreparedUnits option) =
+let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUnits option) =
         if isNull (box validated) then nullArg (nameof validated)
         let module' = WasmEngine.Validation.moduleAst validated
         let types = List.toArray module'.Types
@@ -1280,7 +1281,7 @@ type CompiledModule internal (code: CompiledCode) =
     let sync = obj()
     let mutable disposed = false
 
-    new(validated: ValidatedModule) = new CompiledModule(createCompiledCode validated None)
+    new(validated: WasmIR.Module) = new CompiledModule(createCompiledCode validated None)
 
     member _.ExportCount = code.Exports.Length
     member _.CompilationTier = code.CompilationTier
