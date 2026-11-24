@@ -280,9 +280,19 @@ let private localRaEnabled () =
     | "0" -> false
     | _ -> true
 
-let mutable private diagLocalRaReleases = 0
-let mutable private diagLocalRaRegReuses = 0
-let mutable private diagLocalRaStackReuses = 0
+/// Local register-allocation counters of the compilations on this thread (each thread
+/// compiles its own programs; several may compile at once).
+[<AbstractClass; Sealed>]
+type private LocalRaDiag =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private releases: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private regReuses: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private stackReuses: int
+    static member Releases with get () = LocalRaDiag.releases and set v = LocalRaDiag.releases <- v
+    static member RegReuses with get () = LocalRaDiag.regReuses and set v = LocalRaDiag.regReuses <- v
+    static member StackReuses with get () = LocalRaDiag.stackReuses and set v = LocalRaDiag.stackReuses <- v
 
 let private insertFreeReg (ctx: AllocCtx) (reg: Reg) =
     let reusable =
@@ -339,7 +349,7 @@ let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
                     insertFreeStackSlot ctx home
                 | false, _ -> ()
                 ctx.LocalRaReleases <- ctx.LocalRaReleases + 1
-                diagLocalRaReleases <- diagLocalRaReleases + 1
+                LocalRaDiag.Releases <- LocalRaDiag.Releases + 1
         | false, _ -> ()
 
 let private protectCurrentlyAllocated (ctx: AllocCtx) =
@@ -371,26 +381,70 @@ let contextSize = Context.size
 let mutable private indirectCallGuardStart = 0L
 let mutable private indirectCallGuardEnd = 0L
 let mutable private indirectCallValidatorAddr = 0L
-let mutable private guardLabelCounter = 0
-let mutable private icGetCounter = 0
-/// Map from IC data address to property hash (for diagnostics)
+/// Map from IC data address to property hash (for diagnostics). Written under its own lock:
+/// programs may be compiled on several threads at once.
 let icPropHashes = System.Collections.Generic.Dictionary<int64, int64>()
-let mutable private diagLetHeapLoad = 0
-let mutable private diagHeapStore = 0
-let mutable private diagLetAllocPtr = 0
-let mutable private diagCallIndirect = 0
-let mutable private diagJsCallIndirect = 0
-let mutable private diagCopyCoalesced = 0
-let mutable private diagFlattenSFallback = 0
-let mutable private diagFlattenSCalls = 0
 let mutable private diagGcStackMapsBuilt = 0
 let mutable private diagGcStackMapFrames = 0
 let mutable private diagGcStackMapRootSlots = 0
 let mutable private diagGcStackMapBitmapWords = 0
 let mutable private diagGcStackMapMaxRootSlots = 0
 let mutable private diagGcStackMapMaxBitmapWords = 0
-let mutable private currentCompileFuncName = ""
-let mutable private currentRootTraceFilter : string option = None
+
+/// The state of the compilation running on this thread: label and site counters (labels
+/// need only be unique within one program), the function being compiled, and the
+/// per-function diagnostic counters. Each thread has its own, so independent programs
+/// can be compiled on several threads at once.
+[<AbstractClass; Sealed>]
+type private CodegenThread =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private guardLabelCounter: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private icGetCounter: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private twuSiteCounter: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private diagLetHeapLoad: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private diagHeapStore: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private diagLetAllocPtr: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private diagCallIndirect: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private diagJsCallIndirect: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private diagCopyCoalesced: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private diagFlattenSFallback: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private diagFlattenSCalls: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private currentCompileFuncName: string
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private currentRootTraceFilter: string option
+    static member GuardLabelCounter with get () = CodegenThread.guardLabelCounter and set v = CodegenThread.guardLabelCounter <- v
+    static member IcGetCounter with get () = CodegenThread.icGetCounter and set v = CodegenThread.icGetCounter <- v
+    static member TwuSiteCounter with get () = CodegenThread.twuSiteCounter and set v = CodegenThread.twuSiteCounter <- v
+    static member DiagLetHeapLoad with get () = CodegenThread.diagLetHeapLoad and set v = CodegenThread.diagLetHeapLoad <- v
+    static member DiagHeapStore with get () = CodegenThread.diagHeapStore and set v = CodegenThread.diagHeapStore <- v
+    static member DiagLetAllocPtr with get () = CodegenThread.diagLetAllocPtr and set v = CodegenThread.diagLetAllocPtr <- v
+    static member DiagCallIndirect with get () = CodegenThread.diagCallIndirect and set v = CodegenThread.diagCallIndirect <- v
+    static member DiagJsCallIndirect with get () = CodegenThread.diagJsCallIndirect and set v = CodegenThread.diagJsCallIndirect <- v
+    static member DiagCopyCoalesced with get () = CodegenThread.diagCopyCoalesced and set v = CodegenThread.diagCopyCoalesced <- v
+    static member DiagFlattenSFallback with get () = CodegenThread.diagFlattenSFallback and set v = CodegenThread.diagFlattenSFallback <- v
+    static member DiagFlattenSCalls with get () = CodegenThread.diagFlattenSCalls and set v = CodegenThread.diagFlattenSCalls <- v
+    static member CurrentCompileFuncName
+        with get () = match CodegenThread.currentCompileFuncName with null -> "" | name -> name
+        and set (v: string) = CodegenThread.currentCompileFuncName <- v
+    static member CurrentRootTraceFilter with get () = CodegenThread.currentRootTraceFilter and set v = CodegenThread.currentRootTraceFilter <- v
+
+/// Raise `cell` to at least `value` (diagnostic maxima shared by all compiling threads).
+let private atomicMax (cell: byref<int>, value: int) =
+    let mutable current = System.Threading.Volatile.Read(&cell)
+    while value > current &&
+          System.Threading.Interlocked.CompareExchange(&cell, value, current) <> current do
+        current <- System.Threading.Volatile.Read(&cell)
 /// JS_DEBUG_VREG_MAP_FUNC, read at each compile.
 let private vregMapFuncSetting () = System.Environment.GetEnvironmentVariable("JS_DEBUG_VREG_MAP_FUNC")
 /// JS_GC_ROOT_TRACE_FUNC, read at each compile.
@@ -398,8 +452,8 @@ let private rootTraceFuncSetting () = System.Environment.GetEnvironmentVariable(
 
 
 let private shouldTraceGcRoots () =
-    match currentRootTraceFilter with
-    | Some s when s <> "" -> currentCompileFuncName.Contains(s)
+    match CodegenThread.CurrentRootTraceFilter with
+    | Some s when s <> "" -> CodegenThread.CurrentCompileFuncName.Contains(s)
     | _ -> false
 
 let configureIndirectCallGuard (startAddr: int64) (endAddr: int64) =
@@ -416,9 +470,9 @@ let resetGcStackMapDiagnostics () =
     diagGcStackMapBitmapWords <- 0
     diagGcStackMapMaxRootSlots <- 0
     diagGcStackMapMaxBitmapWords <- 0
-    diagLocalRaReleases <- 0
-    diagLocalRaRegReuses <- 0
-    diagLocalRaStackReuses <- 0
+    LocalRaDiag.Releases <- 0
+    LocalRaDiag.RegReuses <- 0
+    LocalRaDiag.StackReuses <- 0
 
 let getGcStackMapDiagnostics () =
     (diagGcStackMapsBuilt,
@@ -429,8 +483,8 @@ let getGcStackMapDiagnostics () =
      diagGcStackMapMaxBitmapWords)
 
 let freshGuardLabel (prefix: string) =
-    guardLabelCounter <- guardLabelCounter + 1
-    sprintf "%s_%d" prefix guardLabelCounter
+    CodegenThread.GuardLabelCounter <- CodegenThread.GuardLabelCounter + 1
+    sprintf "%s_%d" prefix CodegenThread.GuardLabelCounter
 
 let compactArrayFieldDisp (index: int64) =
     if index < 0L || index > int64 ((System.Int32.MaxValue - 8) / 4) then
@@ -584,7 +638,6 @@ do for i in 0..5 do Marshal.WriteInt64(throwWithUnwindCountBuf + nativeint (i * 
 let throwWithUnwindCountPtr = throwWithUnwindCountBuf
 let getThrowWithUnwindCount () = Marshal.ReadInt64(throwWithUnwindCountBuf)
 let getThrowWithUnwindTookAbort () = Marshal.ReadInt64(throwWithUnwindCountBuf + 40n)
-let mutable private twuSiteCounter = 0
 
 let private smiLit (n: int) : Atom =
     Lit (int64 ((n <<< 3) ||| 1))
@@ -800,7 +853,7 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
                     let home = plan.Offsets.[color]
                     if home <> 0 then
                         ctx.LocalRaStackReuses <- ctx.LocalRaStackReuses + 1
-                        diagLocalRaStackReuses <- diagLocalRaStackReuses + 1
+                        LocalRaDiag.StackReuses <- LocalRaDiag.StackReuses + 1
                         home
                     else
                         let fresh = ctx.StackOffset
@@ -811,7 +864,7 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
                     let slot, rest = ctx.FreeStackSlots.Head, ctx.FreeStackSlots.Tail
                     ctx.FreeStackSlots <- rest
                     ctx.LocalRaStackReuses <- ctx.LocalRaStackReuses + 1
-                    diagLocalRaStackReuses <- diagLocalRaStackReuses + 1
+                    LocalRaDiag.StackReuses <- LocalRaDiag.StackReuses + 1
                     slot
                 | _ ->
                     let fresh = ctx.StackOffset
@@ -1100,7 +1153,7 @@ let private currentRootVRegs (ctx: AllocCtx) =
     ctx.VRegLoc.Keys |> Seq.filter isRootReg |> Seq.toArray
 
 let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
-    diagGcStackMapsBuilt <- diagGcStackMapsBuilt + 1
+    System.Threading.Interlocked.Increment(&diagGcStackMapsBuilt) |> ignore
     let rootHomes =
         liveRoots
         |> Array.choose (fun vr ->
@@ -1138,11 +1191,11 @@ let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
         ctx.GcStackMapCount <- ctx.GcStackMapCount + 1
         ctx.GcStackMapRootSlots <- ctx.GcStackMapRootSlots + rootOffsets.Length
         ctx.GcStackMapBitmapWords <- ctx.GcStackMapBitmapWords + bitmapWords.Length
-        diagGcStackMapFrames <- diagGcStackMapFrames + 1
-        diagGcStackMapRootSlots <- diagGcStackMapRootSlots + rootOffsets.Length
-        diagGcStackMapBitmapWords <- diagGcStackMapBitmapWords + bitmapWords.Length
-        diagGcStackMapMaxRootSlots <- max diagGcStackMapMaxRootSlots rootOffsets.Length
-        diagGcStackMapMaxBitmapWords <- max diagGcStackMapMaxBitmapWords bitmapWords.Length
+        System.Threading.Interlocked.Increment(&diagGcStackMapFrames) |> ignore
+        System.Threading.Interlocked.Add(&diagGcStackMapRootSlots, rootOffsets.Length) |> ignore
+        System.Threading.Interlocked.Add(&diagGcStackMapBitmapWords, bitmapWords.Length) |> ignore
+        atomicMax(&diagGcStackMapMaxRootSlots, rootOffsets.Length)
+        atomicMax(&diagGcStackMapMaxBitmapWords, bitmapWords.Length)
         { RootHomes = rootHomes
           BaseOffset = baseOffset
           SlotCount = slotCount
@@ -1262,10 +1315,14 @@ let private popGcBitmapRootFrame (map: GcStackMap) =
 
 /// The node the code generator is compiling (SafepointRootTable.KeyOf), set by
 /// the linear loops before each node.
-let mutable private currentSafepointKey : (VReg * Expr) option = None
+[<AbstractClass; Sealed>]
+type private SafepointThread =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private key: (VReg * Expr) option
+    static member CurrentKey with get () = SafepointThread.key and set v = SafepointThread.key <- v
 
 let private noteSafepointNode (node: Expr) =
-    currentSafepointKey <- SafepointRootTable.KeyOf node
+    SafepointThread.CurrentKey <- SafepointRootTable.KeyOf node
 
 /// Safepoints that found no pre-computed root set (JS_GC_ROOT_TRACE_FUNC prints them).
 let mutable private diagSafepointRootMisses = 0
@@ -1273,17 +1330,17 @@ let mutable private diagSafepointRootMisses = 0
 let private consumeAllocSafepointStackMap (ctx: AllocCtx) (kind: string) =
     ctx.NextAllocSafepoint <- ctx.NextAllocSafepoint + 1
     let liveRoots =
-        match ctx.AllocSafepointRoots.TryFind currentSafepointKey with
+        match ctx.AllocSafepointRoots.TryFind SafepointThread.CurrentKey with
         | Some roots -> roots
         | None ->
-            diagSafepointRootMisses <- diagSafepointRootMisses + 1
+            System.Threading.Interlocked.Increment(&diagSafepointRootMisses) |> ignore
             if shouldTraceGcRoots () then
-                eprintfn "[gc-root-trace] func=%s kind=%s MISS (no pre-computed roots; all current roots used)" currentCompileFuncName kind
+                eprintfn "[gc-root-trace] func=%s kind=%s MISS (no pre-computed roots; all current roots used)" CodegenThread.CurrentCompileFuncName kind
             currentRootVRegs ctx
     let map = buildGcStackMap ctx liveRoots
     if shouldTraceGcRoots () then
         eprintfn "[gc-root-trace] func=%s kind=%s ap=%d liveRoots=%d stackRootSlots=%d bitmapWords=%d base=%d slots=%d sampleLive=%A"
-            currentCompileFuncName
+            CodegenThread.CurrentCompileFuncName
             kind
             ctx.NextAllocSafepoint
             liveRoots.Length
@@ -1293,7 +1350,7 @@ let private consumeAllocSafepointStackMap (ctx: AllocCtx) (kind: string) =
             map.SlotCount
             (liveRoots |> Array.truncate 24)
         eprintfn "[gc-root-trace] func=%s kind=%s ap=%d rootDetails=%s"
-            currentCompileFuncName
+            CodegenThread.CurrentCompileFuncName
             kind
             ctx.NextAllocSafepoint
             (formatRootMapDetails ctx liveRoots |> String.concat "; ")
@@ -1302,15 +1359,15 @@ let private consumeAllocSafepointStackMap (ctx: AllocCtx) (kind: string) =
 let private consumeCallSafepointStackMap (ctx: AllocCtx) (kind: string) =
     ctx.NextJsCallSafepoint <- ctx.NextJsCallSafepoint + 1
     let found, liveRoots =
-        match ctx.JsCallSafepointRoots.TryFind currentSafepointKey with
+        match ctx.JsCallSafepointRoots.TryFind SafepointThread.CurrentKey with
         | Some roots -> true, roots
         | None ->
-            diagSafepointRootMisses <- diagSafepointRootMisses + 1
+            System.Threading.Interlocked.Increment(&diagSafepointRootMisses) |> ignore
             false, currentRootVRegs ctx
     let map = buildGcStackMap ctx liveRoots
     if shouldTraceGcRoots () then
         eprintfn "[gc-root-trace] func=%s kind=%s ap=%d found=%b liveRoots=%d stackRootSlots=%d bitmapWords=%d base=%d slots=%d sampleLive=%A"
-            currentCompileFuncName
+            CodegenThread.CurrentCompileFuncName
             kind
             ctx.NextJsCallSafepoint
             found
@@ -1321,7 +1378,7 @@ let private consumeCallSafepointStackMap (ctx: AllocCtx) (kind: string) =
             map.SlotCount
             (liveRoots |> Array.truncate 24)
         eprintfn "[gc-root-trace] func=%s kind=%s ap=%d rootDetails=%s"
-            currentCompileFuncName
+            CodegenThread.CurrentCompileFuncName
             kind
             ctx.NextJsCallSafepoint
             (formatRootMapDetails ctx liveRoots |> String.concat "; ")
@@ -1371,7 +1428,7 @@ let private catchSavedRegsRootBitmap (ctx: AllocCtx) (liveAtEntry: LiveRegSet) :
             | _ -> ()
     if shouldTraceGcRoots () then
         eprintfn "[gc-root-trace] func=%s kind=try-saved-regs bitmap=0x%X regs=%s"
-            currentCompileFuncName bits
+            CodegenThread.CurrentCompileFuncName bits
             (liveAtEntry
              |> typedLiveRegs ctx.LiveRegisters
              |> Seq.choose (fun vr ->
@@ -1494,7 +1551,7 @@ let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg
     if gcTrampolineAddr = 0L then
         Nil
     else
-        gcCheckCount <- gcCheckCount + 1
+        System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
         let lblGcCheck = freshGuardLabel "gc_alloc_c"
         let lblGcTrig = freshGuardLabel "gc_alloc_trig"
         let lblGcOk = freshGuardLabel "gc_alloc_ok"
@@ -1568,7 +1625,7 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
             else ctx.KnownAllocPtrs.Remove dst |> ignore
             if ctx.KnownFreshHeapRefs.Contains src then ctx.KnownFreshHeapRefs.Add dst |> ignore
             else ctx.KnownFreshHeapRefs.Remove dst |> ignore
-            diagCopyCoalesced <- diagCopyCoalesced + 1
+            CodegenThread.DiagCopyCoalesced <- CodegenThread.DiagCopyCoalesced + 1
             true
         | false, _ ->
             false
@@ -1643,7 +1700,7 @@ let resetProcessLocalJitStateForTesting () =
     toPrimStrAddr <- 0L
     toPrimNumAddr <- 0L
     runtimeContextAddress <- 0L
-    icPropHashes.Clear()
+    lock icPropHashes (fun () -> icPropHashes.Clear())
 
 
 type private ContextLoadKind =
@@ -2467,7 +2524,7 @@ let private tryBuildCallRootFrame (ctx: AllocCtx) (maySafepoint: bool) (kind: st
         if shouldTraceGcRoots () then
             eprintfn
                 "[gc-root-trace] func=%s kind=%s liveRoots=%d stackRootSlots=%d bitmapWords=%d base=%d slots=%d sampleLive=%A"
-                currentCompileFuncName
+                CodegenThread.CurrentCompileFuncName
                 kind
                 liveRoots.Length
                 map.RootSlotCount
@@ -2476,7 +2533,7 @@ let private tryBuildCallRootFrame (ctx: AllocCtx) (maySafepoint: bool) (kind: st
                 map.SlotCount
                 (liveRoots |> Array.truncate 24)
             eprintfn "[gc-root-trace] func=%s kind=%s rootDetails=%s"
-                currentCompileFuncName
+                CodegenThread.CurrentCompileFuncName
                 kind
                 (formatRootMapDetails ctx liveRoots |> String.concat "; ")
         if map.RootSlotCount = 0 && not map.ArgsArea then None else Some map
@@ -2521,15 +2578,19 @@ let private enterICGetRootFrame (mapOpt: GcStackMap option) : S =
 /// The root frame of the function around the slow path of the JS operator being
 /// compiled (the arithmetic operators: genArithSlowWithConversion). Set by the
 /// LetPrim that binds the operator's result, which knows what is live after it.
-let mutable private jsOpSlowPathRootFrame : GcStackMap option = None
+[<AbstractClass; Sealed>]
+type private JsOpSlowPathThread =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private frame: GcStackMap option
+    static member RootFrame with get () = JsOpSlowPathThread.frame and set v = JsOpSlowPathThread.frame <- v
 
 let private withJsOpSlowPathRootFrame (ctx: AllocCtx) (bound: VReg) (primop: Primop) (args: Atom list) (body: Expr) (emit: unit -> S) : S =
     match primop with
     | LowJsOp _ ->
-        let saved = jsOpSlowPathRootFrame
-        jsOpSlowPathRootFrame <- tryBuildCallRootFrame ctx true "jsop" bound body args
+        let saved = JsOpSlowPathThread.RootFrame
+        JsOpSlowPathThread.RootFrame <- tryBuildCallRootFrame ctx true "jsop" bound body args
         try emit ()
-        finally jsOpSlowPathRootFrame <- saved
+        finally JsOpSlowPathThread.RootFrame <- saved
     | _ -> emit ()
 
 let private enterJsOpSlowPathRootFrame (mapOpt: GcStackMap option) : S = enterICGetRootFrame mapOpt
@@ -2553,7 +2614,7 @@ let private leaveJsOpSlowPathRootFrame (mapOpt: GcStackMap option) : S =
 // every one of those calls can collect. One frame makes all of them GC-safe, the
 // same way for every operator (arithmetic, relational, loose equality, negate)
 // and for the getter / proxy-trap call of an inline-cache read:
-//  - the function's live roots (jsOpSlowPathRootFrame, built by the LetPrim of
+//  - the function's live roots (JsOpSlowPathThread.RootFrame, built by the LetPrim of
 //    the operator; for an IC read its own root frame) go to their homes before
 //    and are reloaded from them after;
 //  - the allocatable registers are pushed (raw words: whatever in them is a live
@@ -2619,7 +2680,7 @@ let private jsOpSavedRegCount = allocatableRegs.Length
 let private enterJsOpSlowPath (operands: Reg list) : S =
     seqList [
         yield Context.syncAllocPtr
-        yield enterJsOpSlowPathRootFrame jsOpSlowPathRootFrame
+        yield enterJsOpSlowPathRootFrame JsOpSlowPathThread.RootFrame
         yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
         yield pushJsOperandFrame jsOpSavedRegCount (pushRegOperands operands)
     ]
@@ -2629,7 +2690,7 @@ let private leaveJsOpSlowPath (operandCount: int) : S =
     seqList [
         yield popJsOperandFrame jsOpSavedRegCount operandCount
         yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-        yield leaveJsOpSlowPathRootFrame jsOpSlowPathRootFrame
+        yield leaveJsOpSlowPathRootFrame JsOpSlowPathThread.RootFrame
         yield Context.reloadAllocPtr
     ]
 
@@ -4360,7 +4421,7 @@ let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value:
         // slot, regardless of the tag in its low word.
         || (width = W32 && (match value with Vreg v -> ctx.NonReferenceWords.Contains v | _ -> false))
     if provablyNoReference then [||]
-    elif noStoreBarrierBuiltins.Contains (builtinNameOfFunction currentCompileFuncName) then [||]
+    elif noStoreBarrierBuiltins.Contains (builtinNameOfFunction CodegenThread.CurrentCompileFuncName) then [||]
     else
         match width with
         | W64 -> storeBarrierWideBytes Reg.RAX Reg.RCX
@@ -5729,7 +5790,7 @@ let rec private genPrimopWithCallerSaved
                 Context.syncAllocPtr
             ]
         if gcTrampolineAddr <> 0L then
-            gcCheckCount <- gcCheckCount + 1
+            System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
             let lblGcCheck = freshGuardLabel "gc_alloc_bytes_c"
             let lblGcTrig = freshGuardLabel "gc_alloc_bytes_trig"
             let lblGcOk = freshGuardLabel "gc_alloc_bytes_ok"
@@ -5841,7 +5902,7 @@ let rec private genPrimopWithCallerSaved
         // lose it (nothing refers to it and it is not inside the allocated part of
         // the space). The read then returns the pointer without collecting.
         if gcTrampolineAddr <> 0L then
-            gcCheckCount <- gcCheckCount + 1
+            System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
             let stackMap = consumeAllocSafepointStackMap ctx "alloc-ptr"
             // Save live caller-saved regs plus RBX, then realign RSP before the reverse P/Invoke.
             let saves =
@@ -7642,7 +7703,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             setKnownFreshHeapRef ctx vr false
             // GC pre-check: if R12 >= AllocEnd, collect before allocating
             if gcTrampolineAddr <> 0L then
-                gcCheckCount <- gcCheckCount + 1
+                System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
                 let lblGcCheck = freshGuardLabel "gc_c"
                 let lblGcTrig = freshGuardLabel "gc_trig"
                 let lblGcOk = freshGuardLabel "gc_ok"
@@ -8259,8 +8320,8 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
                 acc.Add(LabelBlock ["pc_push", setup; "pc_body", bodyCode; "pc_stub", stub]))
 
         | ThrowWithUnwind(ctxAddr, value) ->
-            twuSiteCounter <- twuSiteCounter + 1
-            let siteId = twuSiteCounter
+            CodegenThread.TwuSiteCounter <- CodegenThread.TwuSiteCounter + 1
+            let siteId = CodegenThread.TwuSiteCounter
             let exnChainOffset = Context.ExceptionHandlerChain
             let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
             let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
@@ -8601,6 +8662,7 @@ let mutable private kindCheckFunctions = 0
 let mutable private kindVerifyErrors = 0
 let mutable private kindUseErrors = 0
 let mutable private kindCheckSummaryHooked = false
+let private kindCheckSummaryGate = obj()
 
 let private printKindCheckSummary () =
     eprintfn "[gc-kind-check] summary functions=%d verify-errors=%d use-errors=%d"
@@ -8610,8 +8672,10 @@ let private printKindCheckSummary () =
 
 let private hookKindCheckSummary () =
     if not kindCheckSummaryHooked then
-        kindCheckSummaryHooked <- true
-        System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> printKindCheckSummary ())
+        lock kindCheckSummaryGate (fun () ->
+            if not kindCheckSummaryHooked then
+                kindCheckSummaryHooked <- true
+                System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> printKindCheckSummary ()))
 
 /// A short description of what defines each register of `body` (its first definition).
 let private describeDefinitions (pars: VReg list) (body: Expr) =
@@ -8651,7 +8715,7 @@ let private verifyFunctionKinds (funcName: string) (pars: VReg list) (body: Expr
     if kindVerifyEnabled.Value then
         hookKindCheckSummary ()
         for error in LowIR.verifyKinds funcName pars body do
-            kindVerifyErrors <- kindVerifyErrors + 1
+            System.Threading.Interlocked.Increment(&kindVerifyErrors) |> ignore
             eprintfn "[gc-kind-verify] %s" error
 
 /// The uses of `body` that need a heap reference (see above): (register, what the use is).
@@ -8697,7 +8761,7 @@ let private referenceUses (functionsByName: Map<string, FunDef>) (body: Expr) =
 /// live across a safepoint of the compiled function.
 let private checkReferenceUses (funcName: string) (pars: VReg list) (ctx: AllocCtx) (functionsByName: Map<string, FunDef>) (body: Expr) =
     hookKindCheckSummary ()
-    kindCheckFunctions <- kindCheckFunctions + 1
+    System.Threading.Interlocked.Increment(&kindCheckFunctions) |> ignore
     let live = System.Collections.Generic.HashSet<VReg>()
     for e in ctx.AllocSafepointRoots.Entries do for v in e do live.Add v |> ignore
     for e in ctx.JsCallSafepointRoots.Entries do for v in e do live.Add v |> ignore
@@ -8717,7 +8781,7 @@ let private checkReferenceUses (funcName: string) (pars: VReg list) (ctx: AllocC
     let defs = lazy (describeDefinitions pars body)
     for (v, what) in referenceUses functionsByName body do
         if not (isRootReg v) && live.Contains v && reported.Add v.Id then
-            kindUseErrors <- kindUseErrors + 1
+            System.Threading.Interlocked.Increment(&kindUseErrors) |> ignore
             if kindCheckMode.Value >= 2 then
                 eprintfn "[gc-kind-verify] %s: v%d is %s, live across a safepoint and used as a reference (%s) name=%s def=%s"
                     funcName v.Id (ValueKind.name v.Kind) what (LowIR.diagnosticRegisterName funcName v.Id)
@@ -8731,8 +8795,8 @@ let private checkReferenceUses (funcName: string) (pars: VReg list) (ctx: AllocC
 /// Args passed on stack at [rbp+16], [rbp+24], ...
 let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func: FunDef) : byte[] =
     let func = { func with Body = LowIR.normalizeSemanticBuiltins func.Body }
-    currentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
-    currentCompileFuncName <- func.Name
+    CodegenThread.CurrentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
+    CodegenThread.CurrentCompileFuncName <- func.Name
     verifyFunctionKinds func.Name func.Params func.Body
     let initialStackOffset = Frame.firstInternalSpillSlot
     let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
@@ -8796,7 +8860,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         ) |> seqList
 
     let body = compile ctx builtins func.Body
-    currentCompileFuncName <- ""
+    CodegenThread.CurrentCompileFuncName <- ""
 
     // Compute exact frame size after compilation
     let frameSize = computeFrameSize ctx initialStackOffset
@@ -9124,12 +9188,12 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     }
     planSpills mainCtx [] prog.Main
     let argReg = entryContextReg
-    currentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
-    currentCompileFuncName <- "<main>"
+    CodegenThread.CurrentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
+    CodegenThread.CurrentCompileFuncName <- "<main>"
     let mainBody = compile mainCtx builtins prog.Main
     verifyFunctionKinds "<main>" [] prog.Main
     if kindVerifyEnabled.Value then checkReferenceUses "<main>" [] mainCtx functionsByName prog.Main
-    currentCompileFuncName <- ""
+    CodegenThread.CurrentCompileFuncName <- ""
     let mainFrameSize2 = computeFrameSize mainCtx mainInitialStackOffset2
     let mainPrologue = seqList [
         Frame.enter
@@ -9238,8 +9302,8 @@ let private jitNewBlock (cfg: JitCfg) : int =
     idx
 
 let private jitScopedLabelKey (name: string) =
-    if System.String.IsNullOrEmpty(currentCompileFuncName) then name
-    else currentCompileFuncName + "::" + name
+    if System.String.IsNullOrEmpty(CodegenThread.CurrentCompileFuncName) then name
+    else CodegenThread.CurrentCompileFuncName + "::" + name
 
 let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
     let b = cfg.Blocks.[block]
@@ -9439,7 +9503,7 @@ let private jitLowerS (cfg: JitCfg) (block: int) (s: S) : int =
     cur
 
 let private jitFlattenLeaf (cfg: JitCfg) block s =
-    diagFlattenSCalls <- diagFlattenSCalls + 1
+    CodegenThread.DiagFlattenSCalls <- CodegenThread.DiagFlattenSCalls + 1
     match s with
     | Nil -> block
     | Instr bytes -> jitEmit cfg block (CRaw bytes); block
@@ -9450,7 +9514,7 @@ let private jitFlattenLeaf (cfg: JitCfg) block s =
     | CallLabel label -> jitEmit cfg block (CCallLabel (jitLabel cfg label)); block
     | LeaLabel(reg, label) -> jitEmit cfg block (CLeaLabel(reg, jitLabel cfg label)); block
     | other ->
-        diagFlattenSFallback <- diagFlattenSFallback + 1
+        CodegenThread.DiagFlattenSFallback <- CodegenThread.DiagFlattenSFallback + 1
         jitLowerS cfg block other
 
 /// No pending stack for the usual, right-associated seqList output.
@@ -9462,7 +9526,7 @@ let private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
     while running do
         match stmt with
         | Seq(a, b) ->
-            diagFlattenSCalls <- diagFlattenSCalls + 1
+            CodegenThread.DiagFlattenSCalls <- CodegenThread.DiagFlattenSCalls + 1
             match a with
             | Seq _ ->
                 if isNull pending then pending <- System.Collections.Generic.Stack<S>()
@@ -9539,7 +9603,7 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
     if gcTrampolineAddr = 0L then
         block
     else
-        gcCheckCount <- gcCheckCount + 1
+        System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
         let lblGcTrig = jitNewBlock cfg
         let lblGcOk = jitNewBlock cfg
         let stackMap = consumeAllocSafepointStackMap ctx "jit-inline-alloc"
@@ -9814,7 +9878,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body [ptr; offset]
         | LetHeapLoad(vr, width, ptr, offset, body) ->
-            diagLetHeapLoad <- diagLetHeapLoad + 1
+            CodegenThread.DiagLetHeapLoad <- CodegenThread.DiagLetHeapLoad + 1
             let loc = allocate ctx vr
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
             // Inline guard: emit tag check + heap load as single CRaw with forward jumps
@@ -9875,7 +9939,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitStoreResult cfg block loc
             advance body [ptr]
         | HeapStore(width, ptr, offset, value, body) ->
-            diagHeapStore <- diagHeapStore + 1
+            CodegenThread.DiagHeapStore <- CodegenThread.DiagHeapStore + 1
             jitLoadAtomTo ctx cfg block ptr Reg.RAX
             let valueLoadBytes = loadAtomToBytes ctx value Reg.RCX
             let guardBytes =
@@ -9939,12 +10003,12 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw (storeBarrierAfter ctx width ptr value))
             advance body [ptr; value]
         | LetAllocPtr(vr, body) ->
-            diagLetAllocPtr <- diagLetAllocPtr + 1
+            CodegenThread.DiagLetAllocPtr <- CodegenThread.DiagLetAllocPtr + 1
             setKnownAllocPtr ctx vr true
             setKnownFreshHeapRef ctx vr false
             // GC pre-check — direct block emission
             if gcTrampolineAddr <> 0L then
-                gcCheckCount <- gcCheckCount + 1
+                System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
                 let lblGcTrig = jitNewBlock cfg
                 let lblGcOk = jitNewBlock cfg
                 let stackMap = consumeAllocSafepointStackMap ctx "let-alloc-ptr"
@@ -10100,7 +10164,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitStoreResult cfg block loc
             advance body args
         | CallIndirect(vr, addr, args, body) ->
-            diagCallIndirect <- diagCallIndirect + 1
+            CodegenThread.DiagCallIndirect <- CodegenThread.DiagCallIndirect + 1
             let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "call_indirect" vr body (addr :: args)
             let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
@@ -10191,7 +10255,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitStoreResult cfg block loc
             advance body (thisArg :: args)
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
-            diagJsCallIndirect <- diagJsCallIndirect + 1
+            CodegenThread.DiagJsCallIndirect <- CodegenThread.DiagJsCallIndirect + 1
             let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "jscall_indirect" vr body (addr :: thisArg :: args)
             let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
@@ -10530,8 +10594,8 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     iterating <- false
 
                 | TerminalExpr(ThrowWithUnwind(ctxAddr, value)) ->
-                    twuSiteCounter <- twuSiteCounter + 1
-                    let siteId = twuSiteCounter
+                    CodegenThread.TwuSiteCounter <- CodegenThread.TwuSiteCounter + 1
+                    let siteId = CodegenThread.TwuSiteCounter
                     let exnChainOffset = Context.ExceptionHandlerChain
                     let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
                     let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
@@ -10592,8 +10656,8 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     iterating <- false
 
                 | TerminalExpr(LetICGet(vr, obj, propHash, icDataAddr, body)) ->
-                    icGetCounter <- icGetCounter + 1
-                    icPropHashes.[icDataAddr] <- propHash
+                    CodegenThread.IcGetCounter <- CodegenThread.IcGetCounter + 1
+                    lock icPropHashes (fun () -> icPropHashes.[icDataAddr] <- propHash)
                     let loc = allocate ctx vr
                     let icRootFrame = icGetRootFrame ctx vr obj body
                     let icEntryBlock = jitFlattenS cfg curBlock (enterICGetRootFrame icRootFrame)
@@ -10683,8 +10747,8 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let func = dedupedFuncs.[fi]
         let swFuncTotal = System.Diagnostics.Stopwatch.StartNew()
         let markFunc () = swFuncTotal.ElapsedMilliseconds
-        currentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
-        currentCompileFuncName <- func.Name
+        CodegenThread.CurrentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
+        CodegenThread.CurrentCompileFuncName <- func.Name
         match System.Environment.GetEnvironmentVariable("JS_DEBUG_LOWIR_FUNC") with
         | null | "" -> ()
         | target when func.Name.Contains target ->
@@ -10775,27 +10839,27 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         // Step 2: compile body to a temporary block
         let bodyStartBlock = jitNewBlock cfg
         let swFunc = System.Diagnostics.Stopwatch.StartNew()
-        let icBefore = icGetCounter
+        let icBefore = CodegenThread.IcGetCounter
         let blocksBefore = cfg.Blocks.Count
-        let flatBefore = diagFlattenSCalls
-        let flatFallBefore = diagFlattenSFallback
-        let hlBefore = diagLetHeapLoad
-        let hsBefore = diagHeapStore
-        let apBefore = diagLetAllocPtr
-        let ciBefore = diagCallIndirect
-        let jcBefore = diagJsCallIndirect
+        let flatBefore = CodegenThread.DiagFlattenSCalls
+        let flatFallBefore = CodegenThread.DiagFlattenSFallback
+        let hlBefore = CodegenThread.DiagLetHeapLoad
+        let hsBefore = CodegenThread.DiagHeapStore
+        let apBefore = CodegenThread.DiagLetAllocPtr
+        let ciBefore = CodegenThread.DiagCallIndirect
+        let jcBefore = CodegenThread.DiagJsCallIndirect
         try jitCompile ctx builtins cfg bodyStartBlock func.Body |> ignore
         with ex -> failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params.Length ex.Message
         verifyFunctionKinds func.Name func.Params func.Body
         if kindVerifyEnabled.Value then checkReferenceUses func.Name func.Params ctx functionsByName func.Body
-        currentCompileFuncName <- ""
+        CodegenThread.CurrentCompileFuncName <- ""
         let tFunc = swFunc.ElapsedMilliseconds
-        let icCount = icGetCounter - icBefore
+        let icCount = CodegenThread.IcGetCounter - icBefore
         let blocksCreated = cfg.Blocks.Count - blocksBefore
         if tFunc > 500L then
             eprintfn "[jit-codegen-func] '%s' compiled in %dms (frame=%d blocks=%d)" func.Name tFunc (computeFrameSize ctx initialStackOffset) blocksCreated
-            eprintfn "  icgets=%d heapload=%d heapstore=%d allocptr=%d callind=%d jscallind=%d" icCount (diagLetHeapLoad-hlBefore) (diagHeapStore-hsBefore) (diagLetAllocPtr-apBefore) (diagCallIndirect-ciBefore) (diagJsCallIndirect-jcBefore)
-            eprintfn "  flattenS calls=%d fallbacks=%d" (diagFlattenSCalls-flatBefore) (diagFlattenSFallback-flatFallBefore)
+            eprintfn "  icgets=%d heapload=%d heapstore=%d allocptr=%d callind=%d jscallind=%d" icCount (CodegenThread.DiagLetHeapLoad-hlBefore) (CodegenThread.DiagHeapStore-hsBefore) (CodegenThread.DiagLetAllocPtr-apBefore) (CodegenThread.DiagCallIndirect-ciBefore) (CodegenThread.DiagJsCallIndirect-jcBefore)
+            eprintfn "  flattenS calls=%d fallbacks=%d" (CodegenThread.DiagFlattenSCalls-flatBefore) (CodegenThread.DiagFlattenSFallback-flatFallBefore)
         // Step 3: compute frame size
         let frameSize = computeFrameSize ctx initialStackOffset
         reportSpillColors codegenPhaseTrace func.Name ctx frameSize
@@ -10905,12 +10969,12 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let argReg = entryContextReg
     let mainBodyStartBlock = jitNewBlock cfg
     let swMain = System.Diagnostics.Stopwatch.StartNew()
-    currentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
-    currentCompileFuncName <- "<main>"
+    CodegenThread.CurrentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
+    CodegenThread.CurrentCompileFuncName <- "<main>"
     jitCompile mainCtx builtins cfg mainBodyStartBlock prog.Main |> ignore
     verifyFunctionKinds "<main>" [] prog.Main
     if kindVerifyEnabled.Value then checkReferenceUses "<main>" [] mainCtx functionsByName prog.Main
-    currentCompileFuncName <- ""
+    CodegenThread.CurrentCompileFuncName <- ""
     let tMainCompile = swMain.ElapsedMilliseconds
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset
     reportSpillColors codegenPhaseTrace "<main>" mainCtx mainFrameSize

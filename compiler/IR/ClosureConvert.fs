@@ -33,27 +33,50 @@ let private ccTimingThresholdMs =
     match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("TRACE_CC_TIMING_MS")) with
     | true, ms when ms >= 0 -> ms
     | _ -> 50
-let private simpleEscapingSingletonCache = System.Collections.Generic.Dictionary<struct(Ident * C.Var list), C.FunDef>()
 let private termComparer = RefComparer<C.Term>()
-let private definedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
-let private freeVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
-let private allFuncAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
-let private escapingAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
-let private setTargetsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
-let private mutatedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
-let private nestedFunAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
-let private nonTailCallsInTailCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
-let private nonTailCallsNotTailCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
-let private seqLetVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
-/// The SSet targets of a term that are function names (the names a sibling pre-replacement
-/// can rename), and every TLetRec function name of the module being converted.
-let private funNameSetTargetsCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
-let mutable private moduleFunNames : Set<Ident> = Set.empty
-/// The BoxAccum of the module's top-level scope in the current fixpoint round, and whether
-/// that round's term is certain to be discarded once the top-level scope boxes a variable
-/// (see `runRound`).
-let mutable private rootBoxAccum : System.Collections.Generic.Dictionary<C.Var, C.Var> = null
-let mutable private earlyRound = false
+/// The memo tables and round state of one conversion. A conversion runs on one thread from
+/// start to end and clears what it uses first; each thread has its own, so independent
+/// programs can be converted on several threads at once.
+[<Sealed; AllowNullLiteral>]
+type private ConvertState() =
+    member val SimpleEscapingSingletonCache = System.Collections.Generic.Dictionary<struct(Ident * C.Var list), C.FunDef>()
+    member val DefinedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+    member val FreeVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+    member val AllFuncAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+    member val EscapingAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+    member val SetTargetsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+    member val MutatedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+    member val NestedFunAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+    member val NonTailCallsInTailCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+    member val NonTailCallsNotTailCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+    member val SeqLetVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+    /// The SSet targets of a term that are function names (the names a sibling pre-replacement
+    /// can rename), and every TLetRec function name of the module being converted.
+    member val FunNameSetTargetsCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+    member val ModuleFunNames : Set<Ident> = Set.empty with get, set
+    /// The BoxAccum of the module's top-level scope in the current fixpoint round, and whether
+    /// that round's term is certain to be discarded once the top-level scope boxes a variable
+    /// (see `runRound`).
+    member val RootBoxAccum : System.Collections.Generic.Dictionary<C.Var, C.Var> = null with get, set
+    member val EarlyRound = false with get, set
+    /// Variables (globally unique after CoreUniquify) whose ClosureConvert box must
+    /// hold a TAGGED value. Set once per `convert`; read at box read/write/alloc sites.
+    member val RawFloatVars : Set<C.Var> = Set.empty with get, set
+    member val AllBoxingsThisRound = ResizeArray<C.Var * C.Var>()
+
+[<AbstractClass; Sealed>]
+type private ConvertThread =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private state: ConvertState
+    static member State =
+        let s = ConvertThread.state
+        if isNull s then
+            let fresh = ConvertState()
+            ConvertThread.state <- fresh
+            fresh
+        else s
+
+let inline private cc () = ConvertThread.State
 
 let private memoTermSet (cache: System.Collections.Generic.Dictionary<C.Term, Set<'T>>) (term: C.Term) compute =
     match cache.TryGetValue term with
@@ -88,10 +111,7 @@ type RawBoxValueHook = {
 
 let mutable packRawBoxValueHook : RawBoxValueHook option = None
 
-/// Variables (globally unique after CoreUniquify) whose ClosureConvert box must
-/// hold a TAGGED value. Set once per `convert`; read at box read/write/alloc sites.
-let mutable private rawFloatVars : Set<C.Var> = Set.empty
-let private isRawFloatVar (v: C.Var) : bool = Set.contains v rawFloatVars
+let private isRawFloatVar (v: C.Var) : bool = Set.contains v (cc().RawFloatVars)
 
 let private tagBoxValue (e: C.Expr) : C.Expr =
     match packRawBoxValueHook with
@@ -293,7 +313,7 @@ let private unionParts = seqTermParts, (fun get parts -> List.fold (fun acc part
 
 /// Variables defined in a term, excluding the bodies of its nested functions.
 let private definedVarsTerm t =
-    cachedTermSet definedVarsTermCache false None (fun get t ->
+    cachedTermSet (cc().DefinedVarsTermCache) false None (fun get t ->
         match t with
         | C.TSeq(stmts, term) ->
             let stmtDefs = stmts |> List.fold (fun acc s ->
@@ -367,7 +387,7 @@ let private computeFreeVarsTerm full t =
             Set.union (setMinus bodyFree funcNameIdents) (setMinus funsFree bodyDefined)
         | C.TTry(body, exnVar, handler) ->
             Set.union (get body) (Set.remove exnVar (get handler))
-    if full then cachedTermSet freeVarsTermCache true (Some (split,sequence)) reduce t
+    if full then cachedTermSet (cc().FreeVarsTermCache) true (Some (split,sequence)) reduce t
     else
         // Only the full scan is queried repeatedly by enclosing groups. The
         // shallow scan is one-shot: consume results as their parent finishes,
@@ -424,7 +444,7 @@ let private computeFunFreeVars (funs: C.FunDef list) : Map<Ident, Set<C.Var>> =
 
 /// Collect all variables that are targets of SSet in a term
 let private mutatedVarsTerm t =
-    cachedTermSet mutatedVarsTermCache true (Some unionParts) (fun get t ->
+    cachedTermSet (cc().MutatedVarsTermCache) true (Some unionParts) (fun get t ->
         match t with
         | C.THalt _ -> Set.empty
         | C.TSeq(stmts, term) ->
@@ -472,7 +492,7 @@ let private escapingAddrsStmt (s: C.Stmt) : Set<Ident> =
     | C.SStoreBox(b, v) -> Set.union (escapingAddrsExpr b) (escapingAddrsExpr v)
 
 let private escapingAddrsTerm t =
-    cachedTermSet escapingAddrsTermCache true (Some unionParts) (fun get t ->
+    cachedTermSet (cc().EscapingAddrsTermCache) true (Some unionParts) (fun get t ->
         match t with
         | C.THalt e -> escapingAddrsExpr e
         | C.TSeq(stmts, term) ->
@@ -515,7 +535,7 @@ let private nonTailCallAddrsStmt (s: C.Stmt) : Set<Ident> =
 /// left of a TSeqTerm runs for its effects and the program goes on; a loop body runs again; a
 /// protected body has a handler to return through.
 let private nonTailCallAddrsTermIn tail root =
-    let cache tail = if tail then nonTailCallsInTailCache else nonTailCallsNotTailCache
+    let cache tail = if tail then (cc().NonTailCallsInTailCache) else (cc().NonTailCallsNotTailCache)
     let get tail t = (cache tail).[t]
     let reduce tail t =
         match t with
@@ -595,7 +615,7 @@ let private allFuncAddrsStmt (s: C.Stmt) : Set<Ident> =
     | C.SStoreBox(b, v) -> Set.union (allFuncAddrsExpr b) (allFuncAddrsExpr v)
 
 let private allFuncAddrsTerm t =
-    cachedTermSet allFuncAddrsTermCache true (Some unionParts) (fun get t ->
+    cachedTermSet (cc().AllFuncAddrsTermCache) true (Some unionParts) (fun get t ->
         match t with
         | C.THalt e -> allFuncAddrsExpr e
         | C.TSeq(stmts, term) ->
@@ -615,7 +635,7 @@ let private allFuncAddrsTerm t =
 
 /// Every variable assigned by an SSet anywhere in a term, nested function bodies included.
 let private setTargetsTerm t =
-    cachedTermSet setTargetsTermCache true (Some unionParts) (fun get t ->
+    cachedTermSet (cc().SetTargetsTermCache) true (Some unionParts) (fun get t ->
         let ofStmts stmts = stmts |> List.fold (fun acc s -> match s with C.SSet(v, _) -> Set.add v acc | _ -> acc) Set.empty
         match t with
         | C.TSeq(stmts, term) -> Set.union (ofStmts stmts) (get term)
@@ -629,7 +649,7 @@ let private setTargetsTerm t =
 
 /// The variables an SLet defines in a term, outside nested function bodies.
 let private seqLetVarsTerm t =
-    cachedTermSet seqLetVarsTermCache false (Some unionParts) (fun get t ->
+    cachedTermSet (cc().SeqLetVarsTermCache) false (Some unionParts) (fun get t ->
         match t with
         | C.TSeq(stmts, term) ->
             stmts |> List.fold (fun a s -> match s with C.SLet(v, _) -> Set.add v a | _ -> a) (get term)
@@ -645,7 +665,7 @@ let private seqLetVarsTerm t =
 /// Functions in nested TLetRec groups may be compiled as separate functions by
 /// CoreToCFG, so any EFuncAddr target they reference must be a module-level symbol.
 let private funcAddrsInNestedFunBodies t =
-    cachedTermSet nestedFunAddrsTermCache false (Some unionParts) (fun get t ->
+    cachedTermSet (cc().NestedFunAddrsTermCache) false (Some unionParts) (fun get t ->
         match t with
         | C.TLetRec(funs, body) ->
             let inFunBodies = funs |> List.fold (fun acc f ->
@@ -775,7 +795,6 @@ let private namedClosureCall (ctx: RewriteCtx) (name: Ident) (clo: C.Expr) (args
 /// Every (var, box) boxing decision made during the current rewrite round,
 /// including inside nested function-body scopes whose BoxAccum is private.
 /// Cleared per fixpoint round in `convert`; used only for final validation.
-let private allBoxingsThisRound = ResizeArray<C.Var * C.Var>()
 
 let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term) : unit =
     if not boxedVars.IsEmpty then
@@ -1164,7 +1183,7 @@ let private sibNonTailCallAddrsWithin (ctx: RewriteCtx) (t: C.Term) within = sib
 /// on the replaced term itself (none seen so far; this keeps them exact).
 let private sibRenamesSets (ctx: RewriteCtx) (t: C.Term) : bool =
     not (Map.isEmpty ctx.PendingSib)
-    && (memoTermSet funNameSetTargetsCache t (fun () -> setTargetsTerm t |> Set.filter moduleFunNames.Contains)
+    && (memoTermSet (cc().FunNameSetTargetsCache) t (fun () -> setTargetsTerm t |> Set.filter (cc().ModuleFunNames).Contains)
         |> Set.exists (fun v -> Map.containsKey v ctx.PendingSib))
 
 let private sibMutatedVars (ctx: RewriteCtx) (t: C.Term) : Set<C.Var> =
@@ -1272,7 +1291,7 @@ let private rewriteNonSeqTerm (last: C.Term ref) ctx t : seq<RewriteStep> = seq 
         let newBoxEntries =
             [ for kv in ctx.BoxAccum do
                 if not (Map.containsKey kv.Key ctx.BoxedVars) then yield (kv.Key,kv.Value) ]
-        if not newBoxEntries.IsEmpty && not (earlyRound && obj.ReferenceEquals(ctx.BoxAccum,rootBoxAccum)) then
+        if not newBoxEntries.IsEmpty && not ((cc().EarlyRound) && obj.ReferenceEquals(ctx.BoxAccum,(cc().RootBoxAccum))) then
             let boxed = newBoxEntries |> List.fold (fun acc (k,v) -> Map.add k v acc) ctx.BoxedVars
             let updated = { ctx with BoxedVars = boxed }
             let count = if hasPendingBoxesAtEntry then parts.Count else lastNewBoxPart + 1
@@ -1933,7 +1952,7 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                 ctx.BoxAccum.[v] <- boxName
                 // Record globally so the end-of-convert validation covers vars boxed
                 // inside nested function-body scopes (whose BoxAccum is scoped).
-                allBoxingsThisRound.Add((v, boxName))
+                (cc().AllBoxingsThisRound).Add((v, boxName))
                 Map.add v boxName acc) Map.empty
         let allBoxedVars = Map.foldBack Map.add newBoxedVars ctx.BoxedVars
 
@@ -2158,12 +2177,12 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                         Walk.mapFlatTerm false checkFlat fastTopExpr rewriteFastStmt id t
                     if simpleCacheable then
                         let cacheKey = struct (f.Name, captureList)
-                        match simpleEscapingSingletonCache.TryGetValue(cacheKey) with
+                        match (cc().SimpleEscapingSingletonCache).TryGetValue(cacheKey) with
                         | true, cached -> output.Add cached
                         | _ ->
                             let rewrittenBody = rewriteFastTerm f.Body
                             let cached = { f with Params = newParams; Conv = newConv; Body = rewrittenBody }
-                            simpleEscapingSingletonCache.[cacheKey] <- cached
+                            (cc().SimpleEscapingSingletonCache).[cacheKey] <- cached
                             output.Add(finishRewrite "simple-cacheable" f.Body cached)
                     elif simpleSelfOnly then
                         output.Add(finishRewrite "simple-self" f.Body { f with Params = newParams; Conv = newConv; Body = rewriteFastTerm f.Body })
@@ -2455,19 +2474,19 @@ let private isClosedDirectUnit (main: C.Term) =
     entryPrefix 256 main
 
 let private convertSlow (m: C.Module) : C.Module =
-    simpleEscapingSingletonCache.Clear()
-    definedVarsTermCache.Clear()
-    freeVarsTermCache.Clear()
-    allFuncAddrsTermCache.Clear()
-    escapingAddrsTermCache.Clear()
-    setTargetsTermCache.Clear()
-    mutatedVarsTermCache.Clear()
-    nestedFunAddrsTermCache.Clear()
-    nonTailCallsInTailCache.Clear()
-    nonTailCallsNotTailCache.Clear()
-    seqLetVarsTermCache.Clear()
-    funNameSetTargetsCache.Clear()
-    moduleFunNames <-
+    (cc().SimpleEscapingSingletonCache).Clear()
+    (cc().DefinedVarsTermCache).Clear()
+    (cc().FreeVarsTermCache).Clear()
+    (cc().AllFuncAddrsTermCache).Clear()
+    (cc().EscapingAddrsTermCache).Clear()
+    (cc().SetTargetsTermCache).Clear()
+    (cc().MutatedVarsTermCache).Clear()
+    (cc().NestedFunAddrsTermCache).Clear()
+    (cc().NonTailCallsInTailCache).Clear()
+    (cc().NonTailCallsNotTailCache).Clear()
+    (cc().SeqLetVarsTermCache).Clear()
+    (cc().FunNameSetTargetsCache).Clear()
+    cc().ModuleFunNames <-
         let names = System.Collections.Generic.HashSet<Ident>()
         let work = System.Collections.Generic.Stack<C.Term>()
         work.Push m.Main
@@ -2484,14 +2503,14 @@ let private convertSlow (m: C.Module) : C.Module =
         Set.ofSeq names
     // Which variables hold raw 64-bit bits that the installed language pack wants
     // tagged through a box (the box value slot is 32-bit). None without a pack hook.
-    rawFloatVars <-
+    cc().RawFloatVars <-
         match packRawBoxValueHook with
         | Some hook -> hook.Analyze m.Main
         | None -> Set.empty
-    if traceCC && not (Set.isEmpty rawFloatVars) then
+    if traceCC && not (Set.isEmpty (cc().RawFloatVars)) then
         eprintfn "[CC-RAWF64] %d raw-f64 vars: %s"
-            (Set.count rawFloatVars)
-            (rawFloatVars |> Set.toList |> List.truncate 16 |> List.map Ident.toLabel |> String.concat ", ")
+            (Set.count (cc().RawFloatVars))
+            ((cc().RawFloatVars) |> Set.toList |> List.truncate 16 |> List.map Ident.toLabel |> String.concat ", ")
     let gen = FreshGen()
     let scopeMutations = mutatedVarsTerm m.Main
     let mkCtx (preBoxed: Map<C.Var, C.Var>) = {
@@ -2517,12 +2536,12 @@ let private convertSlow (m: C.Module) : C.Module =
     // in the converged round no group discovers a new box, so no mid-term box
     // hoisting fires and the pre-seeded boxes are allocated once up front.
     let rec runRound (preBoxed: Map<C.Var, C.Var>) (round: int) : C.Term * Map<C.Var, C.Var> =
-        allBoxingsThisRound.Clear()
+        (cc().AllBoxingsThisRound).Clear()
         let ctx = mkCtx preBoxed
-        rootBoxAccum <- ctx.BoxAccum
+        cc().RootBoxAccum <- ctx.BoxAccum
         // A round that finds a new top-level box is followed by another (round >= 4 stops);
         // the last rounds keep the full rewrite, in case convergence takes them.
-        earlyRound <- round < 3
+        cc().EarlyRound <- round < 3
         let main' = rewriteTerm ctx m.Main
         let late =
             [ for kv in ctx.BoxAccum do
@@ -2544,11 +2563,11 @@ let private convertSlow (m: C.Module) : C.Module =
     // Validate the converged term against every boxing made in the final round
     // (function-body-scoped boxings included), plus the fixpoint-seeded set.
     let validationBoxed =
-        allBoxingsThisRound |> Seq.fold (fun acc (v, b) -> Map.add v b acc) finalBoxed
+        (cc().AllBoxingsThisRound) |> Seq.fold (fun acc (v, b) -> Map.add v b acc) finalBoxed
     validateNoStaleBoxedAccess validationBoxed main'
-    allBoxingsThisRound.Clear()
-    rootBoxAccum <- null
-    funNameSetTargetsCache.Clear()
+    (cc().AllBoxingsThisRound).Clear()
+    cc().RootBoxAccum <- null
+    (cc().FunNameSetTargetsCache).Clear()
     { C.Module.Main = main' }
 
 let convert (m: C.Module) : C.Module =

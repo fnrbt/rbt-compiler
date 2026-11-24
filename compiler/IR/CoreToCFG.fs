@@ -11,7 +11,22 @@ open Js.IR.SemanticDomains
 
 /// Maps function label → number of lambda-lifted capture params.
 /// Set during CoreToCFG conversion, read by LowerToLowIR to adjust js_arg_count/js_args_base.
-let mutable captureParamCounts: System.Collections.Generic.Dictionary<string, int> = System.Collections.Generic.Dictionary()
+/// A program goes through CoreToCFG and LowerToLowIR on one thread; each thread has its
+/// own table, so independent programs can be compiled on several threads at once.
+[<AbstractClass; Sealed>]
+type CaptureParamCounts =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private table: System.Collections.Generic.Dictionary<string, int>
+    /// The table of the program this thread last converted (empty before the first).
+    static member Current
+        with get () =
+            let t = CaptureParamCounts.table
+            if isNull t then
+                let fresh = System.Collections.Generic.Dictionary<string, int>()
+                CaptureParamCounts.table <- fresh
+                fresh
+            else t
+        and set (value: System.Collections.Generic.Dictionary<string, int>) = CaptureParamCounts.table <- value
 
 module C = Js.IR.Core
 
@@ -1307,7 +1322,7 @@ and private convertGroup (ctx: ConvertCtx) (funs: C.FunDef list) body (lastResul
                 CaptureCount = captures.Length
             })
             if captures.Length > 0 then
-                captureParamCounts.[Ident.toLabel uniqueName] <- captures.Length
+                CaptureParamCounts.Current.[Ident.toLabel uniqueName] <- captures.Length
 
         // Compile extractable functions (no captures). Done AFTER lambda-lifting
         // so that extractable functions calling lambda-lifted siblings can see the
@@ -1448,7 +1463,7 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
       CaptureCount = 0 }
 
 let convert (m: C.Module) : CoreModule =
-    captureParamCounts <- System.Collections.Generic.Dictionary()
+    CaptureParamCounts.Current <- System.Collections.Generic.Dictionary()
     let gen = FreshGen()
     let extras = ResizeArray<CoreFunDef>()
     let bb = BlockBuilder(gen)

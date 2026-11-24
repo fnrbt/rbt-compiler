@@ -78,14 +78,38 @@ let mutable heapBaseAddr: int64 = 0L
 let mutable typeErrorNullValueOffset: int64 = 0L
 let mutable typeErrorUndefinedValueOffset: int64 = 0L
 
-/// Track funcTable indices for Linearity continuation functions
-let mutable private linearityFuncTableIndices = System.Collections.Generic.Dictionary<string, int>()
-
-/// Map function Ident → user-visible parameter count (for function.length)
-let mutable private funcUserParamCounts = System.Collections.Generic.Dictionary<Ident, int>()
-
-/// Map function Ident → JS name string (for function.name)
-let mutable private funcJsNames = System.Collections.Generic.Dictionary<Ident, string>()
+/// The tables of the program being lowered. A program is lowered on one thread, and
+/// the caller reads what lowering recorded (getLinearityFuncTableIndices) on that
+/// thread; each thread has its own, so independent programs can be lowered at once.
+[<AbstractClass; Sealed>]
+type private LoweringThread =
+    /// Track funcTable indices for Linearity continuation functions
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private linearityFuncTableIndices: System.Collections.Generic.Dictionary<string, int>
+    /// Map function Ident → user-visible parameter count (for function.length)
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private funcUserParamCounts: System.Collections.Generic.Dictionary<Ident, int>
+    /// Map function Ident → JS name string (for function.name)
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private funcJsNames: System.Collections.Generic.Dictionary<Ident, string>
+    static member LinearityFuncTableIndices
+        with get () =
+            if isNull LoweringThread.linearityFuncTableIndices then
+                LoweringThread.linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
+            LoweringThread.linearityFuncTableIndices
+        and set value = LoweringThread.linearityFuncTableIndices <- value
+    static member FuncUserParamCounts
+        with get () =
+            if isNull LoweringThread.funcUserParamCounts then
+                LoweringThread.funcUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
+            LoweringThread.funcUserParamCounts
+        and set value = LoweringThread.funcUserParamCounts <- value
+    static member FuncJsNames
+        with get () =
+            if isNull LoweringThread.funcJsNames then
+                LoweringThread.funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
+            LoweringThread.funcJsNames
+        and set value = LoweringThread.funcJsNames <- value
 
 /// Function JS names to pre-seed before lowering. QuoteLang runtime builders use
 /// this to keep object-definition code declarative while closure allocation still
@@ -97,16 +121,16 @@ let mutable allocPermanentString: (string -> int64) = fun _ -> 3L
 
 /// Get all Linearity funcTable indices for patching after compilation
 let getLinearityFuncTableIndices() =
-    linearityFuncTableIndices |> Seq.map (|KeyValue|) |> Map.ofSeq
+    LoweringThread.LinearityFuncTableIndices |> Seq.map (|KeyValue|) |> Map.ofSeq
 
 
 /// Reserve a funcTable slot for a Linearity function and return the Smi-encoded index
 let private reserveFuncTableSlot (funcName: string) : int64 =
-    match linearityFuncTableIndices.TryGetValue(funcName) with
+    match LoweringThread.LinearityFuncTableIndices.TryGetValue(funcName) with
     | true, idx -> (int64 idx <<< 3) ||| 1L  // already reserved, return Smi
     | false, _ ->
         let idx = funcTableRegister 0L  // reserve slot with dummy address
-        linearityFuncTableIndices.[funcName] <- idx
+        LoweringThread.LinearityFuncTableIndices.[funcName] <- idx
         (int64 idx <<< 3) ||| 1L  // Smi-encode
 
 // ============================================================================
@@ -740,7 +764,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let smiIdx = reserveFuncTableSlot funcLabel
                     let headerVal = 3L ||| (ClosureLayout.HeaderMagic <<< 8) ||| ((4L + int64 captures.Length) <<< 16)
                     let callMetaVal =
-                        match funcUserParamCounts.TryGetValue(funcName) with
+                        match LoweringThread.FuncUserParamCounts.TryGetValue(funcName) with
                         | true, pc ->
                             let hasEnv =
                                 match ctx.FuncEnvParams.TryGetValue(funcName) with
@@ -750,7 +774,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             ((-(payload + 1L)) <<< 3) ||| 1L
                         | false, _ -> 3L
                     let nameVal =
-                        match funcJsNames.TryGetValue(funcName) with
+                        match LoweringThread.FuncJsNames.TryGetValue(funcName) with
                         | true, "" -> 3L
                         | true, jsName -> allocPermanentString jsName
                         | false, _ -> 3L
@@ -1024,8 +1048,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let contUserParamCount = List.length pars - (if contHasEnvParam then 1 else 0)
                     ctx.FuncThisParams.[name] <- false
                     ctx.FuncEnvParams.[name] <- contHasEnvParam
-                    funcUserParamCounts.[name] <- max 0 contUserParamCount
-                    funcJsNames.[name] <- ""
+                    LoweringThread.FuncUserParamCounts.[name] <- max 0 contUserParamCount
+                    LoweringThread.FuncJsNames.[name] <- ""
                     let contCtx = {
                         FuncName = ctx.FuncName + "/" + nameLabel
                         Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
@@ -1185,9 +1209,9 @@ let resetProcessLocalStateForTesting () =
     funcTableRegister <- fun _ -> 0
     funcTablePatch <- fun _ _ -> ()
     heapBaseAddr <- 0L
-    linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
-    funcUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
-    funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
+    LoweringThread.LinearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
+    LoweringThread.FuncUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
+    LoweringThread.FuncJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     preseedFunctionNames <- []
     allocPermanentString <- fun _ -> 3L
     preseedIndices <- []
@@ -1200,15 +1224,19 @@ let lowerProgramWithOptimizationContract
     (forceOneShotLabels: bool)
     : Low.Program =
     // Reset Linearity funcTable tracking for fresh compilation
-    linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
+    LoweringThread.LinearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
     // Apply pre-seeded FuncTable indices (for lazy compilation — reuse JsToIR indices)
-    for (name, idx) in preseedIndices do
-        linearityFuncTableIndices.[name] <- idx
-    preseedIndices <- []
+    // Consumed by the lowering that follows the caller's assignment. Lowerings that
+    // were given none (several may run at once on different threads) do not write it.
+    let preseed = preseedIndices
+    if not preseed.IsEmpty then
+        for (name, idx) in preseed do
+            LoweringThread.LinearityFuncTableIndices.[name] <- idx
+        preseedIndices <- []
     // Build function param count map for function.length support
-    funcUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
+    LoweringThread.FuncUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
     // Build function name map for function.name support
-    funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
+    LoweringThread.FuncJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     let funcThisParams = System.Collections.Generic.Dictionary<Ident, bool>()
     let funcResultKinds = System.Collections.Generic.Dictionary<Ident, ValueKind>()
     let funcEnvParams = System.Collections.Generic.Dictionary<Ident, bool>()
@@ -1216,9 +1244,11 @@ let lowerProgramWithOptimizationContract
         if jsCallConvention then computeDirectCallAbiCandidates prog
         else System.Collections.Generic.HashSet<Ident>()
     let explicitFunctionNames = System.Collections.Generic.Dictionary<string, string>()
-    for (funcLabel, jsName) in preseedFunctionNames do
-        explicitFunctionNames.[funcLabel] <- jsName
-    preseedFunctionNames <- []
+    let preseedNames = preseedFunctionNames
+    if not preseedNames.IsEmpty then
+        for (funcLabel, jsName) in preseedNames do
+            explicitFunctionNames.[funcLabel] <- jsName
+        preseedFunctionNames <- []
     for f in prog.Functions do
         let hasThis, hasEnv = f.Conv.HasThis, f.Conv.HasEnv
         funcThisParams.[f.Name] <- hasThis
@@ -1236,9 +1266,9 @@ let lowerProgramWithOptimizationContract
                 eprintfn "%s" msg
         let fLabel = Ident.toLabel f.Name
         let captureCount =
-            match CoreToCFG.captureParamCounts.TryGetValue(fLabel) with true, c -> c | _ -> 0
+            match CoreToCFG.CaptureParamCounts.Current.TryGetValue(fLabel) with true, c -> c | _ -> 0
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0) - captureCount
-        funcUserParamCounts.[f.Name] <- userParams
+        LoweringThread.FuncUserParamCounts.[f.Name] <- userParams
         // Extract JS-visible name: source names keep their name, generated names
         // (compiler-minted idents) have no JS-visible name.
         let jsName =
@@ -1246,7 +1276,7 @@ let lowerProgramWithOptimizationContract
             | true, n -> n
             | false, _ ->
                 if Ident.isSource f.Name then Ident.name f.Name else ""
-        funcJsNames.[f.Name] <- jsName
+        LoweringThread.FuncJsNames.[f.Name] <- jsName
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
 
@@ -1281,7 +1311,7 @@ let lowerProgramWithOptimizationContract
         let hasEnvParam = callConvention && f.Conv.HasEnv
         ctx.HasEnvParam <- hasEnvParam
         let captureCount =
-            match CoreToCFG.captureParamCounts.TryGetValue(fNameLabel) with
+            match CoreToCFG.CaptureParamCounts.Current.TryGetValue(fNameLabel) with
             | true, c -> c
             | false, _ -> 0
         ctx.CaptureParamCount <- captureCount
