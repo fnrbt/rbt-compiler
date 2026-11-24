@@ -893,11 +893,9 @@ let private invalidateVReg
     aggregateState.Remove target
     aggregateState.Invalidate target
 
-let private cseExpr expr =
+let private cseExpr forwardFSharpAggregateFields foldSignClean expr =
     let mutable stats = emptyStats
     let mutable uncountedRewrite = false
-    let forwardFSharpAggregateFields = fsharpAggregateFieldForwardEnabled()
-    let foldSignClean = signCleanFoldEnabled()
     let factGroups = lazy (System.Collections.Generic.Dictionary<Expr, bool>(HashIdentity.Reference))
 
     let rebuildFrames (frames: ResizeArray<Expr -> Expr>) terminal =
@@ -1942,8 +1940,8 @@ type private BoolLabelSpec = {
     Raw: bool
 }
 
-let private specializeBoolLabelParams expr =
-    if not (labelBoolParamSpecializationEnabled()) then
+let private specializeBoolLabelParams enabled expr =
+    if not enabled then
         expr, emptyStats
     else
         let protectedLabels = collectReferencedLabels false expr
@@ -2066,12 +2064,15 @@ let private specializeBoolLabelParams expr =
 
 /// Expose raw comparisons to codegen and propagate their results in the
 /// dominated arms. The pass can be run independently of CSE and label cleanup.
-let exposeCompareBranches expr =
-    if compareBranchExposureEnabled() then
+let private exposeCompareBranchesWith enabled expr =
+    if enabled then
         let struct (body, exposed, folded) = rewriteKnownLiterals (Some(collectReferencedLabels true expr)) Map.empty expr
         body, { emptyStats with CompareBranchesExposed = exposed; BranchesFolded = folded }
     else
         expr, emptyStats
+
+let exposeCompareBranches expr =
+    exposeCompareBranchesWith (compareBranchExposureEnabled()) expr
 
 let private simpleDirectInlineBuiltin = function
     | name when pureCseBuiltin name -> true
@@ -2323,11 +2324,10 @@ let private collectProtectedVRegs expr =
 let private literalAtomForwardingEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_LITERAL_ATOMS") <> "0"
 
-let private optimizeExpr foldBranches purePrimDce expr =
+let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
     let protectedVRegs = collectProtectedVRegs expr
     let mutable stats = emptyStats
     let mutable uncountedRewrite = false
-    let forwardLiteralAtoms = literalAtomForwardingEnabled()
 
     let isProtected v = protectedVRegs.Contains v
     let removeParam free (v: VReg) = Set.remove v.Id free
@@ -2631,8 +2631,11 @@ let private optimizeExpr foldBranches purePrimDce expr =
 let optionsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPTIMIZE") <> "0"
 
-let traceEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_TRACE") = "1"
+let private traceSetting = lazy (System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_TRACE") = "1")
+/// Diagnostic switch, read once per process (nothing sets it in-process).
+let traceEnabled () = traceSetting.Value
+
+let private profileSetting = lazy (System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_PROFILE") = "1")
 
 let private runPackPasses (passes: FunctionPass list) body =
     ((body, emptyStats), passes)
@@ -2640,28 +2643,53 @@ let private runPackPasses (passes: FunctionPass list) body =
         let next, passStats = pass.Run current
         next, addStats stats passStats)
 
-let private optimizeBodyOnce foldBranches purePrimDce body =
+/// The environment switches of the per-body passes, read once per program
+/// optimization rather than once per function body (an environment read costs
+/// microseconds on Unix; there are many bodies per unit).
+type private BodyPassSwitches =
+    { FoldBranches: bool
+      PurePrimDce: bool
+      PrimitiveCse: bool
+      ForwardFSharpAggregateFields: bool
+      FoldSignClean: bool
+      BoolLabelParams: bool
+      LiteralAtoms: bool
+      CompareBranchExposure: bool
+      JumpLabelCleanup: bool }
+
+let private readBodyPassSwitches () =
+    { FoldBranches = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FOLD_BRANCHES") <> "0"
+      PurePrimDce = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_PRIM_DCE") <> "0"
+      PrimitiveCse = primitiveCseEnabled()
+      ForwardFSharpAggregateFields = fsharpAggregateFieldForwardEnabled()
+      FoldSignClean = signCleanFoldEnabled()
+      BoolLabelParams = labelBoolParamSpecializationEnabled()
+      LiteralAtoms = literalAtomForwardingEnabled()
+      CompareBranchExposure = compareBranchExposureEnabled()
+      JumpLabelCleanup = jumpLabelCleanupEnabled() }
+
+let private optimizeBodyOnce (switches: BodyPassSwitches) body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
     let cseBody, cseStats =
-        if primitiveCseEnabled() then
-            cseExpr preCseBody
+        if switches.PrimitiveCse then
+            cseExpr switches.ForwardFSharpAggregateFields switches.FoldSignClean preCseBody
         else
             preCseBody, emptyStats
     let postCseBody, postCseStats = runPackPasses packPassesAfterCse cseBody
     let constParamBody, constParamStats = specializeConstantLabelParams postCseBody
-    let boolParamBody, boolParamStats = specializeBoolLabelParams constParamBody
-    let body0, bodyStats = optimizeExpr foldBranches purePrimDce boolParamBody
-    let body1, exposeStats = exposeCompareBranches body0
+    let boolParamBody, boolParamStats = specializeBoolLabelParams switches.BoolLabelParams constParamBody
+    let body0, bodyStats = optimizeExpr switches.FoldBranches switches.PurePrimDce switches.LiteralAtoms boolParamBody
+    let body1, exposeStats = exposeCompareBranchesWith switches.CompareBranchExposure body0
     let body', jumpStats =
-        if jumpLabelCleanupEnabled() then
+        if switches.JumpLabelCleanup then
             simplifyJumpLabels body1
         else
             body1, emptyStats
     body',
     addStats preCseStats (addStats cseStats (addStats postCseStats (addStats constParamStats (addStats boolParamStats (addStats bodyStats (addStats exposeStats jumpStats))))))
 
-let private optimizeProgramOnce foldBranches purePrimDce (previous: Program option) (program: Program) : Program * OptimizeStats =
-    let profile = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_PROFILE") = "1"
+let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program option) (program: Program) : Program * OptimizeStats =
+    let profile = profileSetting.Value
     let mutable visited = 0L
     let mutable rewritten = 0L
     let mutable reused = 0L
@@ -2671,7 +2699,7 @@ let private optimizeProgramOnce foldBranches purePrimDce (previous: Program opti
             body, emptyStats
         else
             visited <- visited + 1L
-            let result, stats = optimizeBodyOnce foldBranches purePrimDce body
+            let result, stats = optimizeBodyOnce switches body
             if obj.ReferenceEquals(result, body) then reused <- reused + 1L
             else rewritten <- rewritten + 1L
             result, stats
@@ -2709,19 +2737,18 @@ let private optimizeProgramOnce foldBranches purePrimDce (previous: Program opti
     addStats funStats mainStats
 
 let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
-    let foldBranches = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FOLD_BRANCHES") <> "0"
-    let purePrimDce = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_PRIM_DCE") <> "0"
+    let switches = readBodyPassSwitches ()
     let inlined, inlineStats =
         if System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_DIRECT") = "0"
            || (not contract.WholeProgram && not (simpleDirectInliningEnabled())) then
             program, emptyStats
         else
             inlineSmallDirectCalls contract program
-    let pass1, stats1 = optimizeProgramOnce foldBranches purePrimDce None inlined
+    let pass1, stats1 = optimizeProgramOnce switches None inlined
     if obj.ReferenceEquals(pass1, inlined) then
         pass1, addStats inlineStats stats1
     else
-        let pass2, stats2 = optimizeProgramOnce foldBranches purePrimDce (Some inlined) pass1
+        let pass2, stats2 = optimizeProgramOnce switches (Some inlined) pass1
         pass2, addStats inlineStats (addStats stats1 stats2)
 
 let optimizeProgramWithStats (program: Program) : Program * OptimizeStats =

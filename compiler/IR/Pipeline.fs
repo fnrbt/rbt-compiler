@@ -8,22 +8,31 @@ open Js.IR.Ident
 
 module HL = Js.IR.HighLang
 
-let private traceEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_CPS_TRACE") = "1"
+// Diagnostic switches, read once per process: they are consulted per function and
+// an environment read costs microseconds. Nothing sets them in-process.
+let private traceSetting = lazy (System.Environment.GetEnvironmentVariable("JS_CPS_TRACE") = "1")
+let private traceEnabled () = traceSetting.Value
 
 let private optimizeEnabled () =
     System.Environment.GetEnvironmentVariable("JS_CPS_OPTIMIZE") <> "0"
 
-let private optimizeTraceEnabled () =
-    traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
+let private optimizeTraceSetting =
+    lazy (traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1")
+let private optimizeTraceEnabled () = optimizeTraceSetting.Value
 
-let private cpsPhaseTraceEnabled () =
-    traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_PHASE_TRACE") = "1"
+let private cpsPhaseTraceSetting =
+    lazy (traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_PHASE_TRACE") = "1")
+let private cpsPhaseTraceEnabled () = cpsPhaseTraceSetting.Value
 
-let private cpsPhaseTraceThresholdMs () =
-    match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_PHASE_TRACE_MS")) with
-    | true, value when value >= 0L -> value
-    | _ -> 100L
+let private cpsPhaseTraceThresholdSetting =
+    lazy (
+        match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_PHASE_TRACE_MS")) with
+        | true, value when value >= 0L -> value
+        | _ -> 100L)
+let private cpsPhaseTraceThresholdMs () = cpsPhaseTraceThresholdSetting.Value
+
+let private precfgTimingSetting =
+    lazy (System.Environment.GetEnvironmentVariable("JS_CPS_PRECFG_TIMING") = "1")
 
 // ============================================================================
 // Exception edge helpers
@@ -157,7 +166,7 @@ let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     if trace then eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1b)
     let cfg = CoreToCFG.convert core
     let t3 = sw.ElapsedMilliseconds
-    if t3 > 500L || System.Environment.GetEnvironmentVariable("JS_CPS_PRECFG_TIMING") = "1" then
+    if t3 > 500L || precfgTimingSetting.Value then
         eprintfn
             "[cps-precfg] hlToCore=%dms coreUniquify=%dms closureConvert=%dms coreToCfg=%dms total=%dms functions=%d mainBlocks=%d"
             t1
