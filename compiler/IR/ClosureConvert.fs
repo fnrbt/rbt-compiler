@@ -2508,7 +2508,99 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
 // Entry point
 // ============================================================================
 
-let convert (m: C.Module) : C.Module =
+// Prove the small closed-unit shape before allocating any of the conversion
+// pass's analysis tables. Bindings in the entry and in the function are kept
+// separate: an entry local referenced by the function is a capture.
+let private isClosedDirectUnit (main: C.Term) =
+    let locals = System.Collections.Generic.HashSet<Ident>()
+    let added = System.Collections.Generic.List<Ident>()
+    let bind v =
+        if locals.Add v then
+            added.Add v
+            true
+        else false
+    let rollback mark =
+        while added.Count > mark do
+            let i = added.Count - 1
+            locals.Remove added.[i] |> ignore
+            added.RemoveAt i
+    let isSelf self v =
+        match self with Some name -> name = v | None -> false
+    let rec expr depth (self: Ident option) e =
+        if depth = 0 then false else
+        let nested = expr (depth - 1) self
+        match e with
+        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> true
+        | C.EVar v -> not (isSelf self v) && locals.Contains v
+        | C.EPrim(_, xs) | C.EJsPrim(_, xs) | C.ESemanticBuiltin(_, xs)
+        | C.EIntrinsic(_, xs) -> List.forall nested xs
+        | C.ELoad(_, _, p) -> nested p
+        | C.ECall(C.EFuncAddr name, args) when isSelf self name -> List.forall nested args
+        // In particular, never accept function addresses as values, opaque
+        // callees, closure operations, or the legacy builtin representation.
+        | _ -> false
+    let stmt self s =
+        let check = expr 256 self
+        match s with
+        | C.SLet(v, e) -> not (isSelf self v) && check e && bind v
+        | C.SSet(v, e) -> not (isSelf self v) && locals.Contains v && check e
+        | C.SDo e -> check e
+        | C.SStore(_, p, v) -> check p && check v
+        | _ -> false
+    let rec term depth self t =
+        if depth = 0 then false else
+        let scoped f =
+            let mark = added.Count
+            let result = f ()
+            rollback mark
+            result
+        let nested = term (depth - 1) self
+        let check = expr 256 self
+        match t with
+        | C.TSeq(stmts, body) ->
+            scoped (fun () -> List.forall (stmt self) stmts && nested body)
+        | C.TSeqTerm(a, b) -> nested a && nested b
+        | C.TIfTaggedBool(c, a, b) | C.TIfRawBool(c, a, b) ->
+            check c && nested a && nested b
+        | C.TBlock body | C.TLoop body -> nested body
+        | C.TBreak(_, xs) | C.TContinue(_, xs) | C.TReturn xs | C.TThrow(_, xs) ->
+            List.forall check xs
+        | C.THalt e -> check e
+        | C.TLetRec _ | C.TTry _ -> false
+    let rec entryPrefix depth t =
+        if depth = 0 then false else
+        match t with
+        | C.TSeq(stmts, body) ->
+            (stmts |> List.forall (function C.SLet(v, e) -> expr 256 None e && bind v | _ -> false))
+            && entryPrefix (depth - 1) body
+        | C.TLetRec([f], continuation) ->
+            // Check the closed body with only its parameters in scope.
+            let entryLocals = added.ToArray()
+            rollback 0
+            let closed =
+                f.Rest.IsNone
+                && List.forall bind f.Params
+                && not (locals.Contains f.Name)
+                && term 256 (Some f.Name) f.Body
+            rollback 0
+            for v in entryLocals do bind v |> ignore
+            let self = Some f.Name
+            let rec directEntry depth t =
+                if depth = 0 then false else
+                match t with
+                | C.TSeq([C.SLet(v, C.ECall(C.EFuncAddr name, args))], C.TReturn [C.EVar result])
+                    when name = f.Name && v = result && not (isSelf self v) && not (locals.Contains v) ->
+                    List.forall (expr 256 self) args
+                | C.TSeq(stmts, body) ->
+                    List.forall (stmt self) stmts && directEntry (depth - 1) body
+                | C.TReturn [C.ECall(C.EFuncAddr name, args)] when name = f.Name ->
+                    List.forall (expr 256 self) args
+                | _ -> false
+            closed && not (locals.Contains f.Name) && directEntry 256 continuation
+        | _ -> false
+    entryPrefix 256 main
+
+let private convertSlow (m: C.Module) : C.Module =
     simpleEscapingSingletonCache.Clear()
     definedVarsTermCache.Clear()
     freeVarsTermCache.Clear()
@@ -2604,3 +2696,20 @@ let convert (m: C.Module) : C.Module =
     rootBoxAccum <- null
     funNameSetTargetsCache.Clear()
     { C.Module.Main = main' }
+
+let convert (m: C.Module) : C.Module =
+    // Most modules do not have a singleton definition at the end of an entry
+    // let-prefix; reject them without allocating the proof's local tables.
+    let mutable cursor = m.Main
+    let mutable depth = 256
+    while depth > 0 && (match cursor with C.TSeq _ -> true | _ -> false) do
+        match cursor with C.TSeq(_, body) -> cursor <- body | _ -> ()
+        depth <- depth - 1
+    let candidate =
+        depth > 0 && (match cursor with C.TLetRec([_], _) -> true | _ -> false)
+    if candidate && isClosedDirectUnit m.Main then
+        // This proof admits no boxing, but retain the same postcondition check.
+        validateNoStaleBoxedAccess Map.empty m.Main
+        m
+    else
+        convertSlow m

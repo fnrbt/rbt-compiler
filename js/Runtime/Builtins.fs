@@ -15211,6 +15211,7 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
             let mutable byteOffset = 0L
             let mutable sourceBuffer = Val 0
             let mutable copySource = Val 0
+            let mutable copyByteSlots = false
             if (int64 value) <> int64 jsUndefined then
                 if (int64 value) <> 0L && ((int64 value) &&& 7L) = 0L then
                     let sourceElemBytesBits = hidden_slot_get value typedArrayBytesPerElementSlot
@@ -15222,6 +15223,15 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                         let sourceByteLength = int64 (hidden_slot_get value typedArrayByteLengthHiddenSlot) >>> 3
                         length <- sourceByteLength / (int64 sourceElemBytesBits >>> 3)
                         let sourceCtorBits = hidden_slot_get value typedArrayCtorNameSlot
+                        // Both unsigned byte brands expose the same 0..255 element values,
+                        // including zero-filled holes; signed/wider views need indexed reads.
+                        copyByteSlots <-
+                            elementBytes = 1L
+                            && sourceElemBytesBits = Val (int32 elementBytesBits)
+                            && (stringEquals ctorNameBits (int64 (Str.literal "Uint8Array"))
+                                || stringEquals ctorNameBits (int64 (Str.literal "Uint8ClampedArray")))
+                            && (stringEquals (int64 sourceCtorBits) (int64 (Str.literal "Uint8Array"))
+                                || stringEquals (int64 sourceCtorBits) (int64 (Str.literal "Uint8ClampedArray")))
                         let mutable hostCopyBuffer = Val 0
                         if sourceData = Val jsUndefined && stringEquals (int64 sourceCtorBits) ctorNameBits then
                             let sourceByteOffset = int64 (hidden_slot_get value typedArrayByteOffsetHiddenSlot) >>> 3
@@ -15293,10 +15303,34 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                 objSetNamedObjectProp viewBits (Val (int32 setName)) setFn |> ignore
                 obj_set_prop_flags viewBits (Val (int32 setName)) (int64 (mkSmi 5)) |> ignore
             if (int64 copySource) <> 0L then
-                let mutable i = 0L
-                while i < length do
-                    obj_set_by_val viewBits ((mkSmi (int32 i))) (Val (int32 (obj_get_by_val copySource ((mkSmi (int32 i)))))) |> ignore
-                    i <- i + 1L
+                let mutable copied = false
+                if copyByteSlots then
+                    let sourceBufferBits = hidden_slot_get copySource typedArrayBufferHiddenSlot
+                    let sourceData = hidden_slot_get sourceBufferBits arrayBufferDataSlot
+                    let targetData = hidden_slot_get sourceBuffer arrayBufferDataSlot
+                    let sourceOffsetBits = int64 (hidden_slot_get copySource typedArrayByteOffsetHiddenSlot)
+                    let sourceLengthBits = int64 (hidden_slot_get copySource typedArrayByteLengthHiddenSlot)
+                    // The arrays are private raw byte stores. The destination is fresh and
+                    // separate; a hole (7) or zero slot has the same observable zero value.
+                    // Recheck after prototype lookup, which can run page code and detach.
+                    if (sourceOffsetBits &&& 7L) = 1L
+                        && (sourceLengthBits &&& 7L) = 1L
+                        && sourceLengthBits >>> 3 = byteLength
+                        && arr_is_array sourceData = int64 jsTrue
+                        && arr_is_array targetData = int64 jsTrue then
+                        let src = Arr.open_ sourceData
+                        let dst = Arr.open_ targetData
+                        let offset = sourceOffsetBits >>> 3
+                        let sourceCapacity = Arr.length src
+                        if offset >= 0L && offset <= sourceCapacity && byteLength <= sourceCapacity - offset
+                            && byteLength <= Arr.length dst then
+                            Arr.copy dst 0L src offset byteLength
+                            copied <- true
+                if not copied then
+                    let mutable i = 0L
+                    while i < length do
+                        obj_set_by_val viewBits ((mkSmi (int32 i))) (Val (int32 (obj_get_by_val copySource ((mkSmi (int32 i)))))) |> ignore
+                        i <- i + 1L
             (int64 viewBits)
     @>
     defineBuiltin builtinName quot.Raw
