@@ -43,22 +43,28 @@ let private precfgTimingSetting =
 /// A block may contain multiple SPushCatch (from nested try-catch);
 /// all handler blocks must be added to successors.
 let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
-    let blocks' =
-        cfg.Blocks |> Map.map (fun _ block ->
-            let handlers =
-                block.Stmts |> List.choose (fun s ->
-                    match s with
-                    | SPushCatch(handlerBlock) -> Some handlerBlock
-                    | _ -> None)
-            match handlers with
-            | [] -> block
-            | _ ->
-                let seen = System.Collections.Generic.HashSet<BlockId>(block.Succs)
-                let mutable succs = block.Succs
-                for h in handlers do
-                    if seen.Add(h) then succs <- h :: succs
-                { block with CFG.Block.ExnSucc = Some (List.last handlers); Succs = succs })
-    { cfg with CFG.FunCFG.Blocks = blocks' }
+    let hasCatch =
+        cfg.Blocks |> Map.exists (fun _ block ->
+            block.Stmts |> List.exists (function SPushCatch _ -> true | _ -> false))
+    // Without a SPushCatch every block maps to itself: keep the map.
+    if not hasCatch then cfg
+    else
+        let blocks' =
+            cfg.Blocks |> Map.map (fun _ block ->
+                let handlers =
+                    block.Stmts |> List.choose (fun s ->
+                        match s with
+                        | SPushCatch(handlerBlock) -> Some handlerBlock
+                        | _ -> None)
+                match handlers with
+                | [] -> block
+                | _ ->
+                    let seen = System.Collections.Generic.HashSet<BlockId>(block.Succs)
+                    let mutable succs = block.Succs
+                    for h in handlers do
+                        if seen.Add(h) then succs <- h :: succs
+                    { block with CFG.Block.ExnSucc = Some (List.last handlers); Succs = succs })
+        { cfg with CFG.FunCFG.Blocks = blocks' }
 
 /// Prepare a CFG for dominance and SSA, including catch edges and reachability.
 let prepareCFG name parameters conv entry blocks =

@@ -102,14 +102,13 @@ let computePreds (cfg: FunCFG) : FunCFG =
             | false, _ -> preds.[handler] <- [id]
         | None -> ()
 
-    // Update blocks
-    let blocks' =
-        cfg.Blocks |> Map.map (fun id block ->
-            match preds.TryGetValue(id) with
-            | true, ps -> block.Preds <- ps
-            | false, _ -> block.Preds <- []
-            block)
-    { cfg with Blocks = blocks' }
+    // Update blocks in place (Preds is mutable): the map keeps the same blocks,
+    // so it is not rebuilt.
+    for KeyValue(id, block) in cfg.Blocks do
+        match preds.TryGetValue(id) with
+        | true, ps -> block.Preds <- ps
+        | false, _ -> block.Preds <- []
+    cfg
 
 // ============================================================================
 // Unreachable block pruning
@@ -119,19 +118,24 @@ let computePreds (cfg: FunCFG) : FunCFG =
 let pruneUnreachable (cfg: FunCFG) : FunCFG =
     let visited = System.Collections.Generic.HashSet<BlockId>()
     let pending = System.Collections.Generic.Stack<BlockId>()
+    let mutable reachedBlocks = 0
     pending.Push(cfg.Entry)
     while pending.Count > 0 do
         let bid = pending.Pop()
         if visited.Add(bid) then
             match Map.tryFind bid cfg.Blocks with
             | Some block ->
+                reachedBlocks <- reachedBlocks + 1
                 for succ in block.Succs do pending.Push(succ)
                 match block.ExnSucc with
                 | Some h -> pending.Push(h)
                 | None -> ()
             | None -> ()
-    let blocks' = cfg.Blocks |> Map.filter (fun id _ -> visited.Contains(id))
-    { cfg with Blocks = blocks' }
+    // Every block reachable (the usual case): the filtered map would equal this one.
+    if reachedBlocks = cfg.Blocks.Count then cfg
+    else
+        let blocks' = cfg.Blocks |> Map.filter (fun id _ -> visited.Contains(id))
+        { cfg with Blocks = blocks' }
 
 // ============================================================================
 // Exception edge insertion

@@ -603,12 +603,15 @@ let private pruneDeadPhis (ssa: SSACFG) : SSACFG =
             let phi = phiByResult.[work.Pop()]
             for KeyValue(_, arg) in phi.Args do iterAtomVars addLive arg
 
-        let blocks' =
-            ssa.Blocks
-            |> Map.map (fun _ block ->
-                { block with Phis = block.Phis |> List.filter (fun phi -> live.Contains phi.Result) })
-
-        { ssa with Blocks = blocks' }
+        if live.Count = phiByResult.Count then
+            ssa
+        else
+            // Rebuild only the blocks that lose a phi.
+            let mutable blocks' = ssa.Blocks
+            for KeyValue(bid, block) in ssa.Blocks do
+                if block.Phis |> List.exists (fun phi -> not (live.Contains phi.Result)) then
+                    blocks' <- Map.add bid { block with Phis = block.Phis |> List.filter (fun phi -> live.Contains phi.Result) } blocks'
+            { ssa with Blocks = blocks' }
 
 // ============================================================================
 // Combined: place phis + rename
