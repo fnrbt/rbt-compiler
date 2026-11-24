@@ -11,22 +11,29 @@ open Js.IR.SemanticDomains
 
 /// Maps function label → number of lambda-lifted capture params.
 /// Set during CoreToCFG conversion, read by LowerToLowIR to adjust js_arg_count/js_args_base.
-/// A program goes through CoreToCFG and LowerToLowIR on one thread; each thread has its
-/// own table, so independent programs can be compiled on several threads at once.
+/// The table of the last conversion in the process: the JS engine converts a program and
+/// may lower (parts of) it later, on another thread (a deferred body compiled from JIT code).
+let mutable private sharedCaptureParamCounts = System.Collections.Generic.Dictionary<string, int>()
+
 [<AbstractClass; Sealed>]
 type CaptureParamCounts =
+    /// Inside `Isolated`: this thread's own table.
     [<System.ThreadStatic; DefaultValue>]
-    static val mutable private table: System.Collections.Generic.Dictionary<string, int>
-    /// The table of the program this thread last converted (empty before the first).
+    static val mutable private isolated: System.Collections.Generic.Dictionary<string, int>
     static member Current
         with get () =
-            let t = CaptureParamCounts.table
-            if isNull t then
-                let fresh = System.Collections.Generic.Dictionary<string, int>()
-                CaptureParamCounts.table <- fresh
-                fresh
-            else t
-        and set (value: System.Collections.Generic.Dictionary<string, int>) = CaptureParamCounts.table <- value
+            let t = CaptureParamCounts.isolated
+            if isNull t then sharedCaptureParamCounts else t
+        and set (value: System.Collections.Generic.Dictionary<string, int>) =
+            if isNull CaptureParamCounts.isolated then sharedCaptureParamCounts <- value
+            else CaptureParamCounts.isolated <- value
+    /// Run `body` (a whole conversion and lowering on this thread) with a table of its own,
+    /// so programs compiled this way on several threads at once neither see nor replace
+    /// each other's or the process's table.
+    static member Isolated(body: unit -> 'T) : 'T =
+        let saved = CaptureParamCounts.isolated
+        CaptureParamCounts.isolated <- System.Collections.Generic.Dictionary<string, int>()
+        try body () finally CaptureParamCounts.isolated <- saved
 
 module C = Js.IR.Core
 

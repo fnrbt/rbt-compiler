@@ -78,26 +78,35 @@ let mutable heapBaseAddr: int64 = 0L
 let mutable typeErrorNullValueOffset: int64 = 0L
 let mutable typeErrorUndefinedValueOffset: int64 = 0L
 
-/// The tables of the program being lowered. A program is lowered on one thread, and
-/// the caller reads what lowering recorded (getLinearityFuncTableIndices) on that
-/// thread; each thread has its own, so independent programs can be lowered at once.
+/// Track funcTable indices for Linearity continuation functions: those of the last lowering
+/// in the process (the caller reads them with getLinearityFuncTableIndices), or, inside
+/// `isolatedProgramTables`, of the last lowering on this thread.
+let mutable private sharedLinearityFuncTableIndices = System.Collections.Generic.Dictionary<string, int>()
+
+/// The tables of the program being lowered. funcUserParamCounts and funcJsNames live only
+/// for one lowering on one thread; each thread has its own, so independent programs can be
+/// lowered at once.
 [<AbstractClass; Sealed>]
 type private LoweringThread =
-    /// Track funcTable indices for Linearity continuation functions
     [<System.ThreadStatic; DefaultValue>]
-    static val mutable private linearityFuncTableIndices: System.Collections.Generic.Dictionary<string, int>
-    /// Map function Ident → user-visible parameter count (for function.length)
+    static val mutable private isolatedLinearityFuncTableIndices: System.Collections.Generic.Dictionary<string, int>
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private isolating: bool
     [<System.ThreadStatic; DefaultValue>]
     static val mutable private funcUserParamCounts: System.Collections.Generic.Dictionary<Ident, int>
-    /// Map function Ident → JS name string (for function.name)
     [<System.ThreadStatic; DefaultValue>]
     static val mutable private funcJsNames: System.Collections.Generic.Dictionary<Ident, string>
+    static member Isolating with get () = LoweringThread.isolating and set v = LoweringThread.isolating <- v
+    static member IsolatedLinearityFuncTableIndices
+        with get () = LoweringThread.isolatedLinearityFuncTableIndices
+        and set v = LoweringThread.isolatedLinearityFuncTableIndices <- v
     static member LinearityFuncTableIndices
         with get () =
-            if isNull LoweringThread.linearityFuncTableIndices then
-                LoweringThread.linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
-            LoweringThread.linearityFuncTableIndices
-        and set value = LoweringThread.linearityFuncTableIndices <- value
+            if LoweringThread.isolating then LoweringThread.isolatedLinearityFuncTableIndices
+            else sharedLinearityFuncTableIndices
+        and set value =
+            if LoweringThread.isolating then LoweringThread.isolatedLinearityFuncTableIndices <- value
+            else sharedLinearityFuncTableIndices <- value
     static member FuncUserParamCounts
         with get () =
             if isNull LoweringThread.funcUserParamCounts then
@@ -110,6 +119,21 @@ type private LoweringThread =
                 LoweringThread.funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
             LoweringThread.funcJsNames
         and set value = LoweringThread.funcJsNames <- value
+
+/// Run `body` - converting and lowering programs on this thread, start to end - with the
+/// tables that otherwise belong to the process (CoreToCFG's capture counts, the Linearity
+/// funcTable indices) private to this thread. Programs compiled this way on several threads
+/// at once neither see nor replace each other's tables or the process's. getLinearityFuncTableIndices
+/// called inside reads this thread's.
+let isolatedProgramTables (body: unit -> 'T) : 'T =
+    if LoweringThread.Isolating then body ()
+    else
+        LoweringThread.Isolating <- true
+        LoweringThread.IsolatedLinearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
+        try CoreToCFG.CaptureParamCounts.Isolated body
+        finally
+            LoweringThread.IsolatedLinearityFuncTableIndices <- null
+            LoweringThread.Isolating <- false
 
 /// Function JS names to pre-seed before lowering. QuoteLang runtime builders use
 /// this to keep object-definition code declarative while closure allocation still

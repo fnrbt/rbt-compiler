@@ -134,6 +134,7 @@ type private CompiledUnit =
 /// checked here depends on the unit alone, so units can be compiled in any
 /// order and on any thread: the passes keep their per-compilation state per thread.
 let private compileUnitCode profile (ticks: int64[]) frameObserver backend builtins (types: Wasm.FuncType[]) (typeIds: int[]) i (unit: HL.Module) =
+  LowerToLowIR.isolatedProgramTables (fun () ->
     let cps = timed profile ticks 1 (fun () -> Pipeline.compile unit)
     let linear = timed profile ticks 2 (fun () -> Linearity.linearizeProgram cps)
     // The binding is closed; any continuations subsequently lifted by
@@ -159,7 +160,7 @@ let private compileUnitCode profile (ticks: int64[]) frameObserver backend built
     if not found then invalidOp "Wasm link entry was eliminated"
     let bytes, patches, labels =
         timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver)
-    { Bytes = bytes; Patches = patches; Labels = labels; Root = root }
+    { Bytes = bytes; Patches = patches; Labels = labels; Root = root })
 
 /// In unit order: charge the module's native code budget, check the unit's
 /// relocations and entries, and emit it. Returns the new total.
@@ -576,6 +577,7 @@ type private TierHook = delegate of nativeint * int64 -> int64
 /// accepts may appear as relocations. Returns the emitted bytes and the
 /// entry's byte offset; the caller owns mapping and budget accounting.
 let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideEntry: bool) : struct (byte[] * int) =
+  LowerToLowIR.isolatedProgramTables (fun () ->
     WasmEngine.WasmPack.install ()
     let _, builtins, linkAddr, importAddr = checkedBuiltins.Value
     let backend = X64Backend() :> IBackend
@@ -621,7 +623,7 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
         match Map.tryFind root labels with
         | Some offset when uint offset < uint bytes.Length -> offset
         | _ -> invalidOp "Missing native Wasm tier-up entry"
-    struct (bytes, offset)
+    struct (bytes, offset))
 
 /// One speculative hot-call compilation. Bounded before any translation by
 /// the function's validated entry work and the module's code budget.
