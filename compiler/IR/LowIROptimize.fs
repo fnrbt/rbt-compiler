@@ -126,6 +126,11 @@ type private ScopedChange<'K, 'V when 'K: equality> =
     | Reset of entries: System.Collections.Generic.Dictionary<'K, 'V>
              * reverse: System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.HashSet<'K>>
 
+/// A clear inside a branch with at most this many entries records them
+/// one by one instead of swapping in fresh tables.
+[<Literal>]
+let private scopedClearRecordLimit = 16
+
 // A branch reads its parent's facts and records only writes made in that arm.
 // Rolling the arm back restores exactly the incoming environment; no dictionary
 // is cloned just because a branch was encountered.
@@ -135,29 +140,50 @@ type private ScopedDictionary<'K, 'V when 'K: equality>
     let mutable reverse = System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.HashSet<'K>>()
     let changes = ResizeArray<ScopedChange<'K, 'V>>()
     let mutable depth = 0
+    // Emptied reverse sets are kept for reuse: facts are added and dropped at
+    // every binding, and a scoped clear and its rollback re-add them.
+    // Both made on first use: most instances (one per label body) never need them.
+    let mutable spareKeySets : System.Collections.Generic.Stack<System.Collections.Generic.HashSet<'K>> = null
+    let mutable invalidateScratch : System.Collections.Generic.List<'K> = null
+    let spare (keys: System.Collections.Generic.HashSet<'K>) =
+        if isNull spareKeySets then spareKeySets <- System.Collections.Generic.Stack()
+        spareKeySets.Push keys
     let addDependency key v =
         match reverse.TryGetValue v with
         | true, keys -> keys.Add key |> ignore
         | false, _ ->
-            let keys = System.Collections.Generic.HashSet<'K>()
+            let keys =
+                if not (isNull spareKeySets) && spareKeySets.Count <> 0 then spareKeySets.Pop()
+                else System.Collections.Generic.HashSet<'K>()
             keys.Add key |> ignore
             reverse.[v] <- keys
     let removeDependency key v =
         match reverse.TryGetValue v with
         | true, keys ->
             keys.Remove key |> ignore
-            if keys.Count = 0 then reverse.Remove v |> ignore
+            if keys.Count = 0 then
+                reverse.Remove v |> ignore
+                spare keys
         | false, _ -> ()
+    // The key the dependency visitors below act for; `dependencies` calls them
+    // synchronously, so one pair of visitors serves every key (no closure per fact).
+    let mutable dependencyKey = Unchecked.defaultof<'K>
+    let addDependencyOfKey = fun v -> addDependency dependencyKey v
+    let removeDependencyOfKey = fun v -> removeDependency dependencyKey v
     let setRaw key value =
+        dependencyKey <- key
         match data.TryGetValue key with
-        | true, old -> dependencies key old (removeDependency key)
+        | true, old -> dependencies key old removeDependencyOfKey
         | false, _ -> ()
         data.[key] <- value
-        dependencies key value (addDependency key)
+        dependencies key value addDependencyOfKey
+        dependencyKey <- Unchecked.defaultof<'K>
     let removeRaw key =
         match data.TryGetValue key with
         | true, old ->
-            dependencies key old (removeDependency key)
+            dependencyKey <- key
+            dependencies key old removeDependencyOfKey
+            dependencyKey <- Unchecked.defaultof<'K>
             data.Remove key |> ignore
         | false, _ -> ()
     member _.Data = data
@@ -189,7 +215,21 @@ type private ScopedDictionary<'K, 'V when 'K: equality>
             removeRaw key
         | false, _ -> ()
     member _.Clear() =
-        if depth <> 0 then
+        if depth <> 0 && data.Count = 0 then
+            // Nothing to restore and nothing to clear: effects in a branch mostly
+            // find the effect facts already empty.
+            ()
+        elif depth <> 0 && data.Count <= scopedClearRecordLimit then
+            // Record the few live entries; rollback re-adds them. Cheaper than
+            // two fresh tables per clear.
+            for entry in data do
+                changes.Add(Entry(entry.Key, ValueSome entry.Value))
+            for keys in reverse.Values do
+                keys.Clear()
+                spare keys
+            data.Clear()
+            reverse.Clear()
+        elif depth <> 0 then
             changes.Add(Reset(data, reverse))
             data <- System.Collections.Generic.Dictionary<'K, 'V>()
             reverse <- System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.HashSet<'K>>()
@@ -201,8 +241,11 @@ type private ScopedDictionary<'K, 'V when 'K: equality>
         | true, keys ->
             // Removing a fact edits its reverse set. Snapshot only the affected
             // keys, never the entire live fact table.
-            let affected = System.Collections.Generic.List<'K>(keys)
-            for key in affected do this.Remove key
+            if isNull invalidateScratch then invalidateScratch <- System.Collections.Generic.List()
+            invalidateScratch.Clear()
+            invalidateScratch.AddRange keys
+            for key in invalidateScratch do this.Remove key
+            invalidateScratch.Clear()
         | false, _ -> ()
 
 let private atomUses = function
