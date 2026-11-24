@@ -20,6 +20,20 @@ module C = Js.IR.Core
 
 type private FlowFrame = CheckRight of HL.Expr * HL.Expr | Cache of HL.Expr
 
+/// The nodes HasControlFlow looks through: everything else answers by itself.
+let inline private isFlowSpine (e: HL.Expr) =
+    match e with
+    | HL.Seq _ | HL.Let _ | HL.Set _ -> true
+    | _ -> false
+
+/// HasControlFlow of a node that is not a Seq, Let or Set.
+let private isControlFlowNode (e: HL.Expr) =
+    match e with
+    | HL.IfTaggedBool _ | HL.IfRawBool _ | HL.Block _ | HL.Loop _
+    | HL.Break _ | HL.Continue _ | HL.Return _ | HL.LetRec _
+    | HL.Throw _ | HL.Try _ | HL.Lambda _ -> true
+    | _ -> false
+
 type FreshGen() =
     let mutable counter = 0
     let mutable sourceCounter = 2
@@ -46,6 +60,13 @@ type FreshGen() =
                 | HL.IfTaggedBool _ | HL.IfRawBool _ | HL.Block _ | HL.Loop _
                 | HL.Break _ | HL.Continue _ | HL.Return _ | HL.LetRec _
                 | HL.Throw _ | HL.Try _ | HL.Lambda _ -> result <- true
+                // A node whose operands answer by themselves costs no more than a
+                // cache lookup: answer it without hashing it (an identity hash is
+                // costly the first time an object is hashed).
+                | HL.Seq(a, b) | HL.Let(_, a, b) when not (isFlowSpine a) && not (isFlowSpine b) ->
+                    result <- isControlFlowNode a || isControlFlowNode b
+                | HL.Set(_, v) when not (isFlowSpine v) ->
+                    result <- isControlFlowNode v
                 | HL.Seq(a, b) | HL.Let(_, a, b) ->
                     match flowCache.TryGetValue node with
                     | true, hit -> result <- hit
