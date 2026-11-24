@@ -253,6 +253,50 @@ let exprStep (e: Expr) : VReg voption * Expr list =
     | MultiLabel blocks -> ValueNone, blocks |> List.map (fun (_, _, b) -> b)
     | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ValueNone, []
 
+/// exprStep's binder alone, without allocating.
+let exprBinder (e: Expr) : VReg voption =
+    match e with
+    | LetAtom(v, _, _) | LetPrim(v, _, _, _) | LetLoad(v, _, _, _) | LetHeapLoad(v, _, _, _, _)
+    | LetPtrAdd(v, _, _, _) | LetAllocPtr(v, _) | LetFuncAddr(v, _, _) | LetArgsBase(v, _)
+    | LetArgCount(v, _) | LetICGet(v, _, _, _, _) | LetJsNewArray(v, _, _) | LetHeapRecord(v, _, _, _)
+    | Call(v, _, _, _) | CallIndirect(v, _, _, _) | CallDirect(v, _, _, _) | JsCall(v, _, _, _, _)
+    | JsCallIndirect(v, _, _, _, _) -> ValueSome v
+    | _ -> ValueNone
+
+/// Apply `f` to exprStep's continuations, in the same order, without building the list.
+let inline iterExprSteps ([<InlineIfLambda>] f: Expr -> unit) (e: Expr) =
+    match e with
+    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetHeapLoad(_, _, _, _, b)
+    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
+    | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
+    | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b) | JsCall(_, _, _, _, b)
+    | JsCallIndirect(_, _, _, _, b)
+    | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
+    | Label(_, b) -> f b
+    | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b) | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) ->
+        f a
+        f b
+    | MultiLabel blocks ->
+        let mutable rest = blocks
+        while not rest.IsEmpty do
+            let (_, _, b) = rest.Head
+            f b
+            rest <- rest.Tail
+    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
+
+/// The only continuation of a node that has exactly one (exprStep's `[body]`), without allocating.
+let exprSingleStep (e: Expr) : Expr voption =
+    match e with
+    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetHeapLoad(_, _, _, _, b)
+    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
+    | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
+    | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b) | JsCall(_, _, _, _, b)
+    | JsCallIndirect(_, _, _, _, b)
+    | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
+    | Label(_, b) -> ValueSome b
+    | MultiLabel [ (_, _, b) ] -> ValueSome b
+    | _ -> ValueNone
+
 let inline private mapNodeWith reg regs atom atoms child (e: Expr) =
     match e with
     | LetAtom(v, a, b) -> LetAtom(reg v, atom a, child b)
@@ -340,7 +384,7 @@ let iterRegisters (visit: VReg -> unit) (expr: Expr) =
     while work.Count > 0 do
         let e = work.Pop()
         nodeRegisters e visit
-        for c in snd (exprStep e) do work.Push c
+        iterExprSteps (fun c -> work.Push c) e
 
 let exprMaxVReg expr =
     let mutable m = -1
@@ -409,9 +453,8 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
                 lowered <- lowered + 1
                 results.Add(buildJump scope label args)
             | _ ->
-                let _, children = exprStep e
-                match children with
-                | [] -> results.Add e
+                match e with
+                | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ | MultiLabel [] -> results.Add e
                 | _ ->
                     let nested =
                         match e with
@@ -419,10 +462,17 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
                         | _ -> scope
                     work.Push(struct (e, Map.empty, results.Count, lowered))
                     // Visit source order so staged jump temporaries retain their numbering.
-                    match children with
-                    | [body] -> visit nested body
-                    | [first; second] -> visit nested second; visit nested first
-                    | _ -> for child in List.rev children do visit nested child
+                    match e with
+                    | CaseTaggedBool(_, first, second) | CaseRawBool(_, first, second)
+                    | PushCatchFrame(_, _, first, second) | Loop(_, _, _, first, second) ->
+                        visit nested second
+                        visit nested first
+                    | MultiLabel blocks ->
+                        for (_, _, child) in List.rev blocks do visit nested child
+                    | _ ->
+                        match exprSingleStep e with
+                        | ValueSome body -> visit nested body
+                        | ValueNone -> ()
     results.[0]
 
 let lowerProgramGotoArgsToAssignments (program: Program) : Program =
@@ -576,11 +626,11 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | ThrowWithUnwind _ ->
             resume ()
         | other ->
-            match exprStep other with
-            | _, [body] ->
+            match exprSingleStep other with
+            | ValueSome body ->
                 current <- body
                 bodyCount <- bodyCount + 1
-            | _ -> resume ()
+            | ValueNone -> resume ()
     List.ofSeq errors
 
 let requireSemanticBuiltinDomains context expr =
@@ -737,7 +787,7 @@ let resolvePendingKinds (expr: Expr) : Expr =
         | Loop(vars, inits, _, _, _) -> List.iter2 addIncoming vars inits
         | GotoArgs(name, args) -> gotos.Add((name, args))
         | _ -> ()
-        for c in snd (exprStep e) do work.Push c
+        iterExprSteps (fun c -> work.Push c) e
     for (name, args) in gotos do
         match labelParams.TryGetValue name with
         | true, pars ->
@@ -827,7 +877,7 @@ let verifyKinds (name: string) (pars: VReg list) (body: Expr) : string list =
         | GotoArgs(n, args) -> gotos.Add((n, args))
         | Loop(vars, inits, _, _, _) -> List.iter2 checkInto vars inits
         | _ -> ()
-        for c in snd (exprStep e) do work.Push c
+        iterExprSteps (fun c -> work.Push c) e
     for (n, args) in gotos do
         match labelParams.TryGetValue n with
         | true, pars -> for (p, a) in List.zip (List.truncate args.Length pars) (List.truncate pars.Length args) do checkInto p a

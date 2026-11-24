@@ -2278,7 +2278,7 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
             | PushCatchFrame(_, _, _, handler) -> pinned.UnionWith(typedLiveRegs ctx.LiveRegisters (freeVRegsCached ctx handler))
             | MultiLabel [] -> hasImplicitFallthrough <- true
             | _ -> ()
-            match fst (exprStep node) with
+            match exprBinder node with
             | ValueSome v ->
                 point <- point + 1
                 Set.iter occupyInput live

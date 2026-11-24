@@ -1781,9 +1781,8 @@ let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<
                 visit facts after
             | _ ->
                 finish facts node
-                let binder, children = exprStep node
-                let bodyFacts = match binder with ValueSome v -> shadow facts v | ValueNone -> facts
-                for child in children do visit bodyFacts child
+                let bodyFacts = match exprBinder node with ValueSome v -> shadow facts v | ValueNone -> facts
+                iterExprSteps (fun child -> visit bodyFacts child) node
     struct (results.[0], exposed, folded)
 
 // The original jump positions bound nested groups. A newly rewritten group
@@ -1817,8 +1816,7 @@ let private indexLabelEdges expr =
                     positions.[label] <- entries
                 position <- position + 1
             | _ -> ()
-            let _, children = exprStep node
-            for child in children do work.Push(struct (child, -1))
+            iterExprSteps (fun child -> work.Push(struct (child, -1))) node
     { Intervals = intervals; Positions = positions }
 
 let private edgeIndexMayTarget (index: LabelEdgeIndex) (paramsByLabel: Map<string, VReg list>) nested =
@@ -1862,7 +1860,7 @@ let private iterLabelEdges getIndex (blockParams: Map<string, VReg list>) blocks
             | Some _ -> visit label assignmentsRev
             | None -> ()
         | MultiLabel _ when not (edgeIndexMayTarget (getIndex()) blockParams node) -> ()
-        | _ -> for child in snd (exprStep node) do work.Push child
+        | _ -> iterExprSteps (fun child -> work.Push child) node
 
 let private specializeConstantLabelParams expr =
     let protectedLabels = collectReferencedLabels false expr
