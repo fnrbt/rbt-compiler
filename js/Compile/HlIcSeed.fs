@@ -66,85 +66,98 @@ let private tryRegisterStaticObjectSeq (shapeRegistry: Js.Object.Shape.ShapeRegi
     | _ -> ()
 
 let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Module) : HL.Module =
-    let rec go allowRewrite inLoop expr =
-        match expr with
-        | HL.Lit _
-        | HL.Var _
-        | HL.Continue _ ->
-            expr
-        | HL.Let(names, value, body) ->
-            match names, value with
-            | [objId], HL.SemanticBuiltin(builtin, [HL.Lit HL.LNull]) when builtin.Name = "obj_create" ->
-                tryRegisterStaticObjectSeq shapeRegistry objId body
-            | _ -> ()
-            HL.Let(names, go allowRewrite inLoop value, go allowRewrite inLoop body)
-        | HL.Set(name, value) ->
-            HL.Set(name, go allowRewrite inLoop value)
-        | HL.LetRec(bindings, body) ->
-            let bindings' =
-                bindings
-                |> List.map (fun (name, parms, rest, body) -> name, parms, rest, go false false body)
-            HL.LetRec(bindings', go allowRewrite inLoop body)
-        | HL.Lambda(parms, rest, body) ->
-            HL.Lambda(parms, rest, go false false body)
-        | HL.Seq(a, b) ->
-            HL.Seq(go allowRewrite inLoop a, go allowRewrite inLoop b)
-        | HL.IfTaggedBool(c, t, e) ->
-            HL.IfTaggedBool(go allowRewrite inLoop c, go allowRewrite inLoop t, go allowRewrite inLoop e)
-        | HL.IfRawBool(c, t, e) ->
-            HL.IfRawBool(go allowRewrite inLoop c, go allowRewrite inLoop t, go allowRewrite inLoop e)
-        | HL.Block body ->
-            HL.Block(go allowRewrite inLoop body)
-        | HL.Loop body ->
-            HL.Loop(go allowRewrite true body)
-        | HL.Break(depth, values) ->
-            HL.Break(depth, List.map (go allowRewrite inLoop) values)
-        | HL.Return values ->
-            HL.Return(List.map (go allowRewrite inLoop) values)
-        | HL.Op(op, args) ->
-            HL.Op(op, List.map (go allowRewrite inLoop) args)
-        | HL.Load(width, lk, ptr) ->
-            HL.Load(width, lk, go allowRewrite inLoop ptr)
-        | HL.Store(width, ptr, value) ->
-            HL.Store(width, go allowRewrite inLoop ptr, go allowRewrite inLoop value)
-        | HL.JsOp(op, args) ->
-            HL.JsOp(op, List.map (go allowRewrite inLoop) args)
-        | HL.JsPropGet(obj, name) when allowRewrite && inLoop ->
-            Js.Runtime.StructuredClone.registerPropertyName name
-            let propHash, icDataAddr = allocNamedICSlot name
-            HL.ICGet(go allowRewrite inLoop obj, propHash, icDataAddr)
-        | HL.JsPropGet(obj, name) ->
-            HL.JsPropGet(go allowRewrite inLoop obj, name)
-        | HL.JsPropSet(obj, name, value) ->
-            HL.JsPropSet(go allowRewrite inLoop obj, name, go allowRewrite inLoop value)
-        | HL.JsPropGetDyn(obj, key) ->
-            HL.JsPropGetDyn(go allowRewrite inLoop obj, go allowRewrite inLoop key)
-        | HL.JsPropSetDyn(obj, key, value) ->
-            HL.JsPropSetDyn(go allowRewrite inLoop obj, go allowRewrite inLoop key, go allowRewrite inLoop value)
-        | HL.JsNewArray elems ->
-            HL.JsNewArray(List.map (go allowRewrite inLoop) elems)
-        | HL.RuntimeCall(func, args) ->
-            HL.RuntimeCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
-        | HL.JsCall(func, args) ->
-            HL.JsCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
-        | HL.PlainClosureCall(func, args) ->
-            HL.PlainClosureCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
-        | HL.WasmCall(func, args) ->
-            HL.WasmCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
-        | HL.SemanticBuiltin(builtin, args) ->
-            HL.SemanticBuiltin(builtin, List.map (go allowRewrite inLoop) args)
-        | HL.Intrinsic(intrinsic, args) ->
-            HL.Intrinsic(intrinsic, List.map (go allowRewrite inLoop) args)
-        | HL.Throw(tag, payload) ->
-            HL.Throw(tag, List.map (go allowRewrite inLoop) payload)
-        | HL.Try(body, catches, catchAll) ->
-            let catches' =
-                catches
-                |> List.map (fun (tag, bindings, handler) -> tag, bindings, go allowRewrite inLoop handler)
-            HL.Try(go allowRewrite inLoop body, catches', Option.map (go allowRewrite inLoop) catchAll)
-        | HL.ICGet(obj, propHash, icDataAddr) ->
-            HL.ICGet(go allowRewrite inLoop obj, propHash, icDataAddr)
-    { module' with Main = go true false module'.Main }
+    // Register shapes and allocate ICs on entry, in the original visit order.
+    // On exit only rebuild paths on which a property read actually changed.
+    let work = ResizeArray<struct (HL.Expr * bool * bool * int)>()
+    let results = ResizeArray<struct (HL.Expr * bool)>()
+    let push allow inLoop expr = work.Add(struct (expr, allow, inLoop, -1))
+    let mutable cursor = 0
+    let take _ =
+        let struct (e, _) = results.[cursor]
+        cursor <- cursor + 1
+        e
+    push true false module'.Main
+    while work.Count > 0 do
+        let i = work.Count - 1
+        let struct (original, allow, inLoop, start) = work.[i]
+        work.RemoveAt i
+        if start < 0 then
+            let e, changed =
+                match original with
+                | HL.Let([objId], HL.SemanticBuiltin(b, [HL.Lit HL.LNull]), body) when b.Name = "obj_create" ->
+                    tryRegisterStaticObjectSeq shapeRegistry objId body
+                    original, false
+                | HL.JsPropGet(obj, name) when allow && inLoop ->
+                    Js.Runtime.StructuredClone.registerPropertyName name
+                    let hash, addr = allocNamedICSlot name
+                    HL.ICGet(obj, hash, addr), true
+                | _ -> original, false
+            work.Add(struct (e, changed, false, results.Count))
+            let child = push allow inLoop
+            match e with
+            | HL.Lit _ | HL.Var _ | HL.Continue _ -> ()
+            | HL.Let(_, a, b) | HL.Seq(a, b) | HL.Store(_, a, b) | HL.JsPropSet(a, _, b)
+            | HL.JsPropGetDyn(a, b) -> child a; child b
+            | HL.Set(_, v) | HL.Block v | HL.Load(_, _, v) | HL.JsPropGet(v, _) | HL.ICGet(v, _, _) -> child v
+            | HL.Loop v -> push allow true v
+            | HL.LetRec(bs, b) ->
+                for _, _, _, v in bs do push false false v
+                child b
+            | HL.Lambda(_, _, v) -> push false false v
+            | HL.IfRawBool(a,b,c) | HL.IfTaggedBool(a,b,c) | HL.JsPropSetDyn(a,b,c) -> child a; child b; child c
+            | HL.Break(_, vs) | HL.Return vs | HL.Op(_, vs) | HL.JsOp(_, vs) | HL.JsNewArray vs
+            | HL.SemanticBuiltin(_, vs) | HL.Intrinsic(_, vs) | HL.Throw(_, vs) -> List.iter child vs
+            | HL.RuntimeCall(f, vs) | HL.JsCall(f, vs) | HL.PlainClosureCall(f, vs) | HL.WasmCall(f, vs) ->
+                child f; List.iter child vs
+            | HL.Try(b, catches, all) ->
+                for _, _, h in catches do child h
+                child b; Option.iter child all
+            if work.Count > i + 2 then work.Reverse(i + 1, work.Count - i - 1)
+        else
+            let mutable changedChild = false
+            for j = start to results.Count - 1 do
+                let struct (_, changed) = results.[j]
+                changedChild <- changedChild || changed
+            cursor <- start
+            let e =
+                if not changedChild then original else
+                match original with
+                | HL.Lit _ | HL.Var _ | HL.Continue _ -> original
+                | HL.Let(ns,a,b) -> HL.Let(ns,take a,take b)
+                | HL.Set(n,v) -> HL.Set(n,take v)
+                | HL.LetRec(bs,b) -> HL.LetRec(bs |> List.map (fun (n,p,r,v) -> n,p,r,take v), take b)
+                | HL.Lambda(p,r,v) -> HL.Lambda(p,r,take v)
+                | HL.Seq(a,b) -> HL.Seq(take a,take b)
+                | HL.IfTaggedBool(a,b,c) -> HL.IfTaggedBool(take a,take b,take c)
+                | HL.IfRawBool(a,b,c) -> HL.IfRawBool(take a,take b,take c)
+                | HL.Block v -> HL.Block(take v)
+                | HL.Loop v -> HL.Loop(take v)
+                | HL.Break(d,vs) -> HL.Break(d,List.map take vs)
+                | HL.Return vs -> HL.Return(List.map take vs)
+                | HL.Op(op,vs) -> HL.Op(op,List.map take vs)
+                | HL.Load(w,k,v) -> HL.Load(w,k,take v)
+                | HL.Store(w,a,b) -> HL.Store(w,take a,take b)
+                | HL.JsOp(op,vs) -> HL.JsOp(op,List.map take vs)
+                | HL.JsPropGet(v,n) -> HL.JsPropGet(take v,n)
+                | HL.JsPropSet(a,n,b) -> HL.JsPropSet(take a,n,take b)
+                | HL.JsPropGetDyn(a,b) -> HL.JsPropGetDyn(take a,take b)
+                | HL.JsPropSetDyn(a,b,c) -> HL.JsPropSetDyn(take a,take b,take c)
+                | HL.JsNewArray vs -> HL.JsNewArray(List.map take vs)
+                | HL.RuntimeCall(f,vs) -> HL.RuntimeCall(take f,List.map take vs)
+                | HL.JsCall(f,vs) -> HL.JsCall(take f,List.map take vs)
+                | HL.PlainClosureCall(f,vs) -> HL.PlainClosureCall(take f,List.map take vs)
+                | HL.WasmCall(f,vs) -> HL.WasmCall(take f,List.map take vs)
+                | HL.SemanticBuiltin(op,vs) -> HL.SemanticBuiltin(op,List.map take vs)
+                | HL.Intrinsic(op,vs) -> HL.Intrinsic(op,List.map take vs)
+                | HL.Throw(tag,vs) -> HL.Throw(tag,List.map take vs)
+                | HL.Try(b,cs,all) ->
+                    let cs = cs |> List.map (fun (tag,ns,h) -> tag,ns,take h)
+                    HL.Try(take b,cs,Option.map take all)
+                | HL.ICGet(v,h,a) -> HL.ICGet(take v,h,a)
+            results.RemoveRange(start, results.Count - start)
+            results.Add(struct (e, allow || changedChild))
+    let struct (main, _) = results.[0]
+    { module' with Main = main }
 
 let clearPerWorldCaches () =
     permanentStringOffsets.Clear()

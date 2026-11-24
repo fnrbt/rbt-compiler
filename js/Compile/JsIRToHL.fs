@@ -47,8 +47,19 @@ type private Exit =
     | ExitReturn of HL.Expr
     | ExitJump of Stmt
 
+// A rewritten JsIR may contain equal but separate receiver DAGs. Cache
+// comparisons for this lowering only; never hash/equal an expression by value.
+type private ReceiverPair = System.ValueTuple<Expr,Expr>
+let private receiverPairs =
+    { new System.Collections.Generic.IEqualityComparer<ReceiverPair> with
+        member _.Equals(struct (a,b), struct (x,y)) = obj.ReferenceEquals(a,x) && obj.ReferenceEquals(b,y)
+        member _.GetHashCode(struct (a,b)) =
+            System.HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode a,
+                                    System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode b) }
+
 type private LowerCtx = {
-    MutableLocals: Set<string>
+    FunctionMentions: System.Collections.Generic.Dictionary<FuncDef,Set<string>>
+    ReceiverEquality: System.Collections.Generic.Dictionary<ReceiverPair,bool>
     ScopeNames: Set<string>
     WithScopes: Ident list
     Frames: Frame list
@@ -73,8 +84,9 @@ let defaultCompileOptions = {
     PreferBuiltinNamedGet = false
 }
 
-let private emptyCtx = {
-    MutableLocals = Set.empty
+let private emptyCtx () = {
+    FunctionMentions = System.Collections.Generic.Dictionary<FuncDef,Set<string>>(HashIdentity.Reference)
+    ReceiverEquality = System.Collections.Generic.Dictionary<ReceiverPair,bool>(receiverPairs)
     ScopeNames = Set.empty
     WithScopes = []
     Frames = []
@@ -143,31 +155,28 @@ let private writeLocal (ctx: LowerCtx) name (valueExpr: HL.Expr) =
 let private bindLocal (ctx: LowerCtx) name (valueExpr: HL.Expr) (body: HL.Expr) =
     HL.Let([id name], (if isCell ctx name then newCell valueExpr else valueExpr), body)
 
+/// Construct tests in lookup order, then surround the fallback from outside
+/// in. Both phases create fresh identifiers; a single foldBack would number
+/// the probes and the truthiness conversions differently.
+let private chooseWith scopes name success fallback =
+    let mutable probes = []
+    for obj in scopes do
+        probes <- (withHasName obj name, success obj) :: probes
+    (fallback (), probes)
+    ||> List.fold (fun rest (test, found) -> truthyIf(test, found, rest))
+
 let private lowerNameRead (ctx: LowerCtx) name =
     if isLexical ctx name then
         readLocal ctx name
     else
-        let rec loop = function
-            | [] -> globalRead name
-            | withObj :: rest ->
-                truthyIf(
-                    withHasName withObj name,
-                    HL.JsPropGet(HL.Var withObj, name),
-                    loop rest)
-        loop ctx.WithScopes
+        chooseWith ctx.WithScopes name (fun obj -> HL.JsPropGet(HL.Var obj, name)) (fun () -> globalRead name)
 
 let private lowerNameWriteValue (ctx: LowerCtx) name valueExpr =
     if isLexical ctx name then
         writeLocal ctx name valueExpr
     else
-        let rec loop = function
-            | [] -> HL.JsPropSet(globalThis (), name, valueExpr)
-            | withObj :: rest ->
-                truthyIf(
-                    withHasName withObj name,
-                    HL.JsPropSet(HL.Var withObj, name, valueExpr),
-                    loop rest)
-        loop ctx.WithScopes
+        chooseWith ctx.WithScopes name (fun obj -> HL.JsPropSet(HL.Var obj, name, valueExpr))
+            (fun () -> HL.JsPropSet(globalThis (), name, valueExpr))
 
 let private completionNormal = 0
 let private completionThrow = 1
@@ -239,70 +248,67 @@ let private withOperand ctx value next =
     | _ -> next value
 
 let private arrayOfOperands ctx items =
-    let rec bind acc = function
-        | [] -> HL.JsNewArray(List.rev acc)
-        | item :: rest -> withOperand ctx item (fun saved -> bind (saved :: acc) rest)
-    if ctx.FromBaseline then bind [] items else HL.JsNewArray items
+    if not ctx.FromBaseline then HL.JsNewArray items else
+    let mutable bindings = []
+    let operands =
+        items |> List.map (function
+            | HL.Lit _ as literal -> literal
+            | value ->
+                let saved = fresh "operand"
+                bindings <- (saved, value) :: bindings
+                HL.Var saved)
+    (HL.JsNewArray operands, bindings)
+    ||> List.fold (fun body (saved, value) -> HL.Let([saved], value, body))
 
 /// Every name mentioned (read, assigned, declared) anywhere in `stmts`, nested
 /// function bodies included. Total over the JsIR: there is no wildcard arm, so a new
 /// node kind cannot be silently skipped.
-let private mentionedNames (stmts: Stmt list) : Set<string> =
-    let names = System.Collections.Generic.HashSet<string>()
-    let rec key = function
-        | Named _ | Private _ -> ()
-        | Computed e -> expr e
-    and expr (e: Expr) =
-        match e with
-        | ELiteral _ | EThis | EGlobalThis | EIntrinsic _ -> ()
-        | EVar name -> names.Add name |> ignore
-        | EObject props -> props |> List.iter (fun (k, v) -> key k; expr v)
-        | EArray items | ESequence items -> List.iter expr items
-        | EFunction fn -> func fn
-        | ERead(b, k, _) -> expr b; key k
-        | EWrite(b, k, v, _) -> expr b; key k; expr v
-        | EDelete(b, k) -> expr b; key k
-        | ECall(target, thisArg, args, _, _) -> expr target; Option.iter expr thisArg; List.iter expr args
-        | EBuiltinCall(_, args) -> List.iter expr args
-        | EAwait(_, inner) | EYieldStar(_, inner) | EUnary(_, inner) -> expr inner
-        | EYield(_, inner) -> Option.iter expr inner
-        | EBinary(_, a, b) | EAssign(a, b) -> expr a; expr b
-        | EConditional(c, t, f) -> expr c; expr t; expr f
-    and func (fn: FuncDef) =
-        fn.Parameters |> List.iter (fun p -> names.Add p |> ignore)
-        fn.RestParameter |> Option.iter (fun p -> names.Add p |> ignore)
-        List.iter stmt fn.Body
-    and stmt (s: Stmt) =
-        match s with
-        | SExpr e | SThrow e | SExportDefault e -> expr e
-        | SBlock body | SLabel(_, body) -> List.iter stmt body
-        | SVarDecl decls ->
-            decls |> List.iter (fun d -> names.Add d.Name |> ignore; Option.iter expr d.Value)
-        | SFunctionDecl(name, fn) -> names.Add name |> ignore; func fn
-        | SReturn value -> Option.iter expr value
-        | SIf(cond, thn, els) -> expr cond; List.iter stmt thn; Option.iter (List.iter stmt) els
-        | SBreak _ | SContinue _ | SExportNamed _ -> ()
-        | STry(body, catchClause, finallyBody) ->
-            List.iter stmt body
-            catchClause |> Option.iter (fun c ->
-                c.Binding |> Option.iter (fun b -> names.Add b |> ignore)
-                List.iter stmt c.Body)
-            Option.iter (List.iter stmt) finallyBody
-        | SSwitch(test, cases) ->
-            expr test
-            cases |> List.iter (fun c -> Option.iter expr c.Test; List.iter stmt c.Body)
-        | SLoop(_, _, init, cond, step, body) ->
-            Option.iter stmt init; Option.iter expr cond; Option.iter expr step; List.iter stmt body
-        | SWith(scope, body) -> expr scope; List.iter stmt body
-    List.iter stmt stmts
-    Set.ofSeq names
+let private collectMentions stmts visitFunction =
+    let mutable names = Set.empty
+    let add n = names <- Set.add n names
+    Walk.run (Walk.body stmts) (fun push node ->
+        match node with
+        | Walk.Function fn ->
+            if visitFunction fn then
+                List.iter add fn.Parameters; Option.iter add fn.RestParameter
+                Walk.body fn.Body push
+        | _ ->
+            match node with
+            | Walk.Expression(EVar name) | Walk.Statement(SFunctionDecl(name, _)) -> add name
+            | Walk.Declaration d -> add d.Name
+            | Walk.Catch c -> Option.iter add c.Binding
+            | _ -> ()
+            Walk.children push node
+        true) |> ignore
+    names
 
-/// The names a function body shares with its nested functions: everything any
-/// function declared directly in `body` mentions, at any depth. Shadowing is
-/// ignored, which can only make a local a cell that did not need to be one.
-let private capturedNames (body: Stmt list) : Set<string> =
-    Traversal.collectChildFunctions body
-    |> List.fold (fun acc fn -> Set.union acc (mentionedNames [SExpr(EFunction fn)])) Set.empty
+let private mentionedNames stmts = collectMentions stmts (fun _ -> true)
+
+/// A function's transitive mention set is also needed by every enclosing
+/// function. Compute it once in postorder, even when all cache entries are
+/// initially cold. Shadowing does not subtract names in this analysis.
+let private capturedNames ctx body =
+    let roots = Traversal.collectChildFunctions body
+    if roots.IsEmpty then Set.empty else
+    let cache = ctx.FunctionMentions
+    let pending = System.Collections.Generic.Stack<Choice<FuncDef, FuncDef * Set<string> * ResizeArray<FuncDef>>>()
+    for fn in roots do pending.Push(Choice1Of2 fn)
+    while pending.Count > 0 do
+        match pending.Pop() with
+        | Choice1Of2 fn when not (cache.ContainsKey fn) ->
+            let nested = ResizeArray<FuncDef>()
+            let direct = collectMentions fn.Body (fun child -> nested.Add child; false)
+            let locals = List.fold (fun names n -> Set.add n names) direct fn.Parameters
+            let names = match fn.RestParameter with Some n -> Set.add n locals | None -> locals
+            if nested.Count = 0 then cache.[fn] <- names else
+            pending.Push(Choice2Of2(fn,names,nested))
+            for child in nested do pending.Push(Choice1Of2 child)
+        | Choice1Of2 _ -> ()
+        | Choice2Of2(fn,names,nested) ->
+            let mutable result = names
+            for child in nested do result <- Set.union result cache.[child]
+            cache.[fn] <- result
+    roots |> List.fold (fun names child -> Set.union names cache.[child]) Set.empty
 
 /// Function declarations directly in a function (or program) body are initialized
 /// before any other statement of that body runs.
@@ -310,124 +316,300 @@ let private hoistFunctionDeclarations (body: Stmt list) =
     let decls, others = body |> List.partition (function SFunctionDecl _ -> true | _ -> false)
     decls @ others
 
-let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
+/// Each visit and each delivery returns to this pass's own driver. In
+/// particular a chain of completed binds cannot call its parents recursively.
+type private LowerStep = Finished | Next of (unit -> LowerStep)
+type private Lowering<'a> = Lowering of (('a -> LowerStep) -> LowerStep)
+let private startLower (Lowering f) k = f k
+
+type private LowerBuilder() =
+    member _.Return value = Lowering (fun k -> k value)
+    member _.ReturnFrom(work: Lowering<'a>) = work
+    member _.Delay f = Lowering (fun k -> Next(fun () -> startLower (f()) k))
+    member _.Bind(work, next) =
+        Lowering (fun k -> startLower work (fun value -> Next(fun () -> startLower (next value) k)))
+    member _.Zero() = Lowering (fun k -> k ())
+    member this.Combine(first, second) = this.Bind(first, fun () -> second)
+
+let private lower = LowerBuilder()
+let private runLower work =
+    let mutable result = Unchecked.defaultof<_>
+    let mutable step = startLower work (fun value -> result <- value; Finished)
+    let mutable running = true
+    while running do
+        match step with
+        | Next next -> step <- next()
+        | Finished -> running <- false
+    result
+
+let rec private foldLower f acc xs = lower {
+    match xs with
+    | [] -> return acc
+    | x :: rest ->
+        let! acc = f acc x
+        return! foldLower f acc rest
+}
+
+let private mapLower f items = lower {
+    let! rev = foldLower (fun acc x -> lower {
+        let! value = f x
+        return value :: acc }) [] items
+    return List.rev rev
+}
+
+let private optLower f = function
+    | Some v -> f v
+    | None -> lower.Return(HL.Lit HL.LUndefined)
+
+// Allocate the temporary before visiting the next operand. Wrapping the
+// finished operation is independent of the number of children below it.
+let private saveOperand ctx value =
+    match value with
+    | HL.Lit _ -> value, (fun body -> body)
+    | _ when ctx.FromBaseline ->
+        let temp = fresh "operand"
+        HL.Var temp, (fun body -> HL.Let([temp], value, body))
+    | _ -> value, (fun body -> body)
+
+/// The JsIR API also accepts a separately built receiver equal to the read's
+/// base. Compare structurally, without asking generated equality to descend
+/// through an arbitrary operand, function, or statement tree.
+let private sameReceiver (facts: System.Collections.Generic.Dictionary<ReceiverPair,bool>) left right =
+    let root = struct (left,right)
+    match facts.TryGetValue root with
+    | true, same -> same
+    | _ ->
+        let work = System.Collections.Generic.Stack<struct (Walk.Node * Walk.Node)>()
+        let mutable equal = true
+        let pair a b = work.Push(struct (a,b))
+        let visited = System.Collections.Generic.HashSet<ReceiverPair>(receiverPairs)
+        let expr a b =
+            let p = struct (a,b)
+            match facts.TryGetValue p with
+            | true, same -> equal <- equal && same
+            | _ when visited.Add p -> pair (Walk.Expression a) (Walk.Expression b)
+            | _ -> ()
+        let stmt a b = pair (Walk.Statement a) (Walk.Statement b)
+        let key a b = pair (Walk.Key a) (Walk.Key b)
+        let fn a b = pair (Walk.Function a) (Walk.Function b)
+        let optional f a b =
+            if equal then
+                match a,b with Some x,Some y -> f x y | None,None -> () | _ -> equal <- false
+        let many f xs ys =
+            let mutable xs, ys = xs, ys
+            while equal && not (List.isEmpty xs) && not (List.isEmpty ys) do
+                f xs.Head ys.Head
+                xs <- xs.Tail; ys <- ys.Tail
+            equal <- equal && xs.IsEmpty && ys.IsEmpty
+        expr left right
+        while equal && work.Count > 0 do
+            let struct (left,right) = work.Pop()
+            match left,right with
+            | Walk.Expression a, Walk.Expression b ->
+                match a,b with
+                | ELiteral x, ELiteral y -> equal <- x = y
+                | EVar x,EVar y -> equal <- x = y
+                | EThis,EThis | EGlobalThis,EGlobalThis -> ()
+                | EIntrinsic x,EIntrinsic y -> equal <- x = y
+                | EArray x,EArray y | ESequence x,ESequence y -> many expr x y
+                | EObject x,EObject y -> many (fun (k,v) (l,w) -> key k l; expr v w) x y
+                | EFunction x,EFunction y -> fn x y
+                | ERead(x,k,o),ERead(y,l,p) -> equal <- o = p; expr x y; key k l
+                | EDelete(x,k),EDelete(y,l) -> expr x y; key k l
+                | EWrite(x,k,v,s),EWrite(y,l,w,t) -> equal <- s = t; expr x y; key k l; expr v w
+                | ECall(x,r,vs,k,o),ECall(y,s,ws,l,p) ->
+                    equal <- k = l && o = p; expr x y; optional expr r s; many expr vs ws
+                | EBuiltinCall(x,vs),EBuiltinCall(y,ws) -> equal <- x = y; many expr vs ws
+                | EAwait(i,x),EAwait(j,y) | EYieldStar(i,x),EYieldStar(j,y) -> equal <- i = j; expr x y
+                | EYield(i,x),EYield(j,y) -> equal <- i = j; optional expr x y
+                | EUnary(i,x),EUnary(j,y) -> equal <- i = j; expr x y
+                | EBinary(i,x,u),EBinary(j,y,v) -> equal <- i = j; expr x y; expr u v
+                | EAssign(x,u),EAssign(y,v) -> expr x y; expr u v
+                | EConditional(c,t,f),EConditional(d,u,g) -> expr c d; expr t u; expr f g
+                | _ -> equal <- false
+            | Walk.Key(Computed x),Walk.Key(Computed y) -> expr x y
+            | Walk.Key(Named x),Walk.Key(Named y) -> equal <- x = y
+            | Walk.Key(Private x),Walk.Key(Private y) -> equal <- x = y
+            | Walk.Function x, Walk.Function y ->
+                // Erase recursive fields before comparing the flat source metadata.
+                equal <- { x with Parameters = []; Body = [] } = { y with Parameters = []; Body = [] }
+                many (fun a b -> equal <- a = b) x.Parameters y.Parameters
+                many stmt x.Body y.Body
+            | Walk.Statement a,Walk.Statement b ->
+                match a,b with
+                | SExpr x,SExpr y | SThrow x,SThrow y | SExportDefault x,SExportDefault y -> expr x y
+                | SBlock x,SBlock y -> many stmt x y
+                | SLabel(n,x),SLabel(m,y) -> equal <- n = m; many stmt x y
+                | SWith(e,x),SWith(f,y) -> expr e f; many stmt x y
+                | SBreak n,SBreak m | SContinue n,SContinue m -> equal <- n = m
+                | SVarDecl x,SVarDecl y ->
+                    many (fun (a: VarInit) (b: VarInit) ->
+                        equal <- a.Kind = b.Kind && a.Name = b.Name
+                        optional expr a.Value b.Value) x y
+                | SFunctionDecl(n,x),SFunctionDecl(m,y) -> equal <- n = m; fn x y
+                | SReturn x,SReturn y -> optional expr x y
+                | SIf(c,t,f),SIf(d,u,g) -> expr c d; many stmt t u; optional (many stmt) f g
+                | STry(x,c,f),STry(y,d,g) ->
+                    many stmt x y
+                    optional (fun (a: CatchClause) b -> equal <- a.Binding = b.Binding; many stmt a.Body b.Body) c d
+                    optional (many stmt) f g
+                | SSwitch(e,c),SSwitch(f,d) ->
+                    expr e f
+                    many (fun (a: SwitchCase) b -> optional expr a.Test b.Test; many stmt a.Body b.Body) c d
+                | SLoop(i,k,a,b,c,ss),SLoop(j,l,d,e,f,ts) ->
+                    equal <- i = j && k = l
+                    optional stmt a d; optional expr b e; optional expr c f; many stmt ss ts
+                | SExportNamed xs,SExportNamed ys -> many (fun a b -> equal <- a = b) xs ys
+                | _ -> equal <- false
+            | _ -> equal <- false
+        if equal then
+            for p in visited do facts.[p] <- true
+        else facts.[root] <- false
+        equal
+
+let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = lower {
     match expr with
-    | ELiteral lit -> lowerLiteral lit
-    | EVar name -> lowerNameRead ctx name
-    | EThis -> HL.Var(id "this")
-    | EGlobalThis -> globalThis ()
-    | EIntrinsic intrinsic -> runtimeContextSlotValue (intrinsicSlot intrinsic)
+    | ELiteral lit -> return lowerLiteral lit
+    | EVar name -> return lowerNameRead ctx name
+    | EThis -> return HL.Var(id "this")
+    | EGlobalThis -> return globalThis ()
+    | EIntrinsic intrinsic -> return runtimeContextSlotValue (intrinsicSlot intrinsic)
     | EObject props ->
         let objId = fresh "obj"
-        let writes =
-            props
-            |> List.map (fun (k, v) ->
+        let obj = HL.Var objId
+        let! writes = props |> mapLower (fun (k,v) -> lower {
+            match k with
+            | Computed key ->
+                let! k = lowerExpr ctx key
+                let! value = lowerExpr ctx v
+                return HL.JsPropSetDyn(obj,k,value)
+            | _ ->
+                let! value = lowerExpr ctx v
                 match k with
-                | Named name -> HL.JsPropSet(HL.Var objId, name, lowerExpr ctx v)
-                | Computed key -> HL.JsPropSetDyn(HL.Var objId, lowerExpr ctx key, lowerExpr ctx v)
-                | Private pid -> HL.JsPropSetDyn(HL.Var objId, HL.Lit(HL.LFloat(float pid)), lowerExpr ctx v))
-        HL.Let([objId], HL.javaScriptFrontendBuiltin "obj_create" [HL.Lit HL.LNull], HL.seqList (writes @ [HL.Var objId]))
+                | Named name -> return HL.JsPropSet(obj,name,value)
+                | Private pid -> return HL.JsPropSetDyn(obj,HL.Lit(HL.LFloat(float pid)),value)
+                | Computed _ -> return failwith "computed key handled above" })
+        return HL.Let([objId], HL.javaScriptFrontendBuiltin "obj_create" [HL.Lit HL.LNull], HL.seqList (writes @ [obj]))
     | EArray items ->
-        arrayOfOperands ctx (items |> List.map (lowerExpr ctx))
-    | EFunction fn ->
-        lowerFuncDef ctx fn
-    | ERead(baseExpr, Named name, _) ->
-        HL.JsPropGet(lowerExpr ctx baseExpr, name)
-    | ERead(baseExpr, Computed key, _) ->
-        withOperand ctx (lowerExpr ctx baseExpr) (fun obj -> HL.JsPropGetDyn(obj, lowerExpr ctx key))
-    | ERead(baseExpr, Private pid, _) ->
-        HL.JsPropGetDyn(lowerExpr ctx baseExpr, HL.Lit(HL.LFloat(float pid)))
-    | EWrite(baseExpr, Named name, value, _) ->
-        withOperand ctx (lowerExpr ctx baseExpr) (fun obj ->
-            withOperand ctx (lowerExpr ctx value) (fun v -> HL.JsPropSet(obj, name, v)))
-    | EWrite(baseExpr, Computed key, value, _) ->
-        withOperand ctx (lowerExpr ctx baseExpr) (fun obj ->
-            withOperand ctx (lowerExpr ctx key) (fun k ->
-                withOperand ctx (lowerExpr ctx value) (fun v -> HL.JsPropSetDyn(obj, k, v))))
-    | EWrite(baseExpr, Private pid, value, _) ->
-        HL.JsPropSetDyn(lowerExpr ctx baseExpr, HL.Lit(HL.LFloat(float pid)), lowerExpr ctx value)
-    | EDelete(baseExpr, Named name) ->
-        builtin "obj_delete_by_name" [lowerExpr ctx baseExpr; HL.Lit(HL.LString name)]
-    | EDelete(baseExpr, Computed key) ->
-        withOperand ctx (lowerExpr ctx baseExpr) (fun obj -> builtin "obj_delete_by_key" [obj; lowerExpr ctx key])
-    | EDelete(baseExpr, Private pid) ->
-        builtin "obj_delete_by_key" [lowerExpr ctx baseExpr; HL.Lit(HL.LFloat(float pid))]
-    | ECall(target, thisArg, args, kind, _) ->
-        lowerCall ctx target thisArg args kind
-    | EBuiltinCall(name, args) ->
-        builtin name (args |> List.map (lowerExpr ctx))
-    | EAwait _ -> unsupportedSuspension "await"
-    | EYield _ -> unsupportedSuspension "yield"
-    | EYieldStar _ -> unsupportedSuspension "yield*"
-    | EUnary(op, inner) ->
-        lowerUnary ctx op inner
-    | EBinary(op, a, b) ->
-        lowerBinary ctx op a b
-    | EConditional(c, t, e) ->
-        truthyIf(lowerExpr ctx c, lowerExpr ctx t, lowerExpr ctx e)
-    | EAssign(EVar name, rhs) ->
-        let valueTmp = fresh "assign"
-        HL.Let([valueTmp], lowerExpr ctx rhs, lowerNameWriteValue ctx name (HL.Var valueTmp))
-    | EAssign(lhs, rhs) ->
-        lowerAssignTargetExpr ctx lhs rhs
+        let! values = mapLower (lowerExpr ctx) items
+        return arrayOfOperands ctx values
+    | EFunction fn -> return! lowerFuncDef ctx fn
+    | ERead(baseExpr, key, _) ->
+        let! obj = lowerExpr ctx baseExpr
+        match key with
+        | Named name -> return HL.JsPropGet(obj,name)
+        | Private pid -> return HL.JsPropGetDyn(obj,HL.Lit(HL.LFloat(float pid)))
+        | Computed k ->
+            let obj, wrap = saveOperand ctx obj
+            let! value = lowerExpr ctx k
+            return wrap (HL.JsPropGetDyn(obj,value))
+    | EWrite(baseExpr, key, value, _) ->
+        let! obj = lowerExpr ctx baseExpr
+        match key with
+        | Private pid ->
+            let! v = lowerExpr ctx value
+            return HL.JsPropSetDyn(obj,HL.Lit(HL.LFloat(float pid)),v)
+        | Named name ->
+            let obj, wrap = saveOperand ctx obj
+            let! v = lowerExpr ctx value
+            return wrap (withOperand ctx v (fun v -> HL.JsPropSet(obj,name,v)))
+        | Computed k ->
+            let obj, wrapObj = saveOperand ctx obj
+            let! k = lowerExpr ctx k
+            let k, wrapKey = saveOperand ctx k
+            let! v = lowerExpr ctx value
+            return wrapObj (wrapKey (withOperand ctx v (fun v -> HL.JsPropSetDyn(obj,k,v))))
+    | EDelete(baseExpr, key) ->
+        let! obj = lowerExpr ctx baseExpr
+        match key with
+        | Named name -> return builtin "obj_delete_by_name" [obj;HL.Lit(HL.LString name)]
+        | Private pid -> return builtin "obj_delete_by_key" [obj;HL.Lit(HL.LFloat(float pid))]
+        | Computed k ->
+            let obj, wrap = saveOperand ctx obj
+            let! k = lowerExpr ctx k
+            return wrap (builtin "obj_delete_by_key" [obj;k])
+    | ECall(target, receiver, args, kind, _) -> return! lowerCall ctx target receiver args kind
+    | EBuiltinCall(name,args) ->
+        let! args = mapLower (lowerExpr ctx) args
+        return builtin name args
+    | EAwait _ -> return unsupportedSuspension "await"
+    | EYield _ -> return unsupportedSuspension "yield"
+    | EYieldStar _ -> return unsupportedSuspension "yield*"
+    | EUnary(op,e) -> return! lowerUnary ctx op e
+    | EBinary(op,a,b) -> return! lowerBinary ctx op a b
+    | EConditional(c,t,f) ->
+        let! c = lowerExpr ctx c
+        let! t = lowerExpr ctx t
+        let! f = lowerExpr ctx f
+        return truthyIf(c,t,f)
+    | EAssign(lhs,rhs) ->
+        let temp = fresh "assign"
+        let! value = lowerExpr ctx rhs
+        let! assignment = lowerAssignTargetValue ctx lhs (HL.Var temp)
+        return HL.Let([temp],value,assignment)
     | ESequence items ->
-        items |> List.map (lowerExpr ctx) |> HL.seqList
+        let! values = mapLower (lowerExpr ctx) items
+        return HL.seqList values
+}
 
-and private lowerAssignTargetExpr ctx lhs rhs =
-    let valueTmp = fresh "assign"
-    HL.Let([valueTmp], lowerExpr ctx rhs, lowerAssignTargetValue ctx lhs (HL.Var valueTmp))
 
-and private lowerAssignTargetValue ctx lhs valueExpr =
+
+and private lowerAssignTargetValue ctx lhs valueExpr = lower {
     match lhs with
     | EVar name ->
-        lowerNameWriteValue ctx name valueExpr
+        return lowerNameWriteValue ctx name valueExpr
     | ERead(baseExpr, Named name, _) ->
         let objTmp = fresh "assignObj"
-        HL.Let([objTmp], lowerExpr ctx baseExpr, HL.JsPropSet(HL.Var objTmp, name, valueExpr))
+        let! obj = lowerExpr ctx baseExpr
+        return HL.Let([objTmp], obj, HL.JsPropSet(HL.Var objTmp, name, valueExpr))
     | ERead(baseExpr, Computed key, _) ->
         let objTmp = fresh "assignObj"
         let keyTmp = fresh "assignKey"
-        HL.Let(
-            [objTmp],
-            lowerExpr ctx baseExpr,
-            HL.Let([keyTmp], lowerExpr ctx key, HL.JsPropSetDyn(HL.Var objTmp, HL.Var keyTmp, valueExpr)))
+        let! obj = lowerExpr ctx baseExpr
+        let! k = lowerExpr ctx key
+        return HL.Let(
+            [objTmp], obj,
+            HL.Let([keyTmp], k, HL.JsPropSetDyn(HL.Var objTmp, HL.Var keyTmp, valueExpr)))
     | ERead(baseExpr, Private pid, _) ->
         let objTmp = fresh "assignObj"
-        HL.Let(
-            [objTmp],
-            lowerExpr ctx baseExpr,
+        let! obj = lowerExpr ctx baseExpr
+        return HL.Let(
+            [objTmp], obj,
             HL.JsPropSetDyn(HL.Var objTmp, HL.Lit(HL.LFloat(float pid)), valueExpr))
     | _ ->
-        unsupported "unsupported assignment target in JsIR->HL: %A" lhs
+        return unsupported "unsupported assignment target in JsIR->HL: %A" lhs
+}
 
-and private lowerCall ctx target thisArg args kind =
-    let argExprs = args |> List.map (lowerExpr ctx)
+and private lowerCall ctx target thisArg args kind = lower {
+    let! argExprs = args |> mapLower (lowerExpr ctx)
     match kind, target, thisArg with
     | CallKind.Construct, _, _ ->
         let ctorTmp = fresh "ctor"
         let argsTmp = fresh "ctorArgs"
-        let ctorExpr = lowerExpr ctx target
-        HL.Let(
+        let! ctorExpr = lowerExpr ctx target
+        return HL.Let(
             [ctorTmp],
             ctorExpr,
                 HL.Let(
                     [argsTmp],
                     arrayOfOperands ctx argExprs,
                     builtin "js_construct_apply" [HL.Var ctorTmp; HL.Var argsTmp; HL.Lit HL.LUndefined]))
-    | CallKind.Method, ERead(baseExpr, key, _), thisArg when thisArg.IsNone || thisArg = Some baseExpr ->
+    | CallKind.Method, ERead(baseExpr, key, _), thisArg when Option.forall (sameReceiver ctx.ReceiverEquality baseExpr) thisArg ->
         // `base.key(args)`: the receiver is evaluated ONCE, then the key, then the
         // property is read from that receiver, then the arguments.
         let thisId = fresh "thisArg"
         let calleeId = fresh "callee"
         let argsId = fresh "callArgs"
-        let calleeExpr =
+        let! calleeExpr =
             match key with
-            | Named name -> HL.JsPropGet(HL.Var thisId, name)
-            | Computed keyExpr -> HL.JsPropGetDyn(HL.Var thisId, lowerExpr ctx keyExpr)
-            | Private pid -> HL.JsPropGetDyn(HL.Var thisId, HL.Lit(HL.LFloat(float pid)))
-        HL.Let(
-            [thisId],
-            lowerExpr ctx baseExpr,
+            | Named name -> lower.Return(HL.JsPropGet(HL.Var thisId, name))
+            | Computed keyExpr -> lower {
+                let! k = lowerExpr ctx keyExpr
+                return HL.JsPropGetDyn(HL.Var thisId,k) }
+            | Private pid -> lower.Return(HL.JsPropGetDyn(HL.Var thisId, HL.Lit(HL.LFloat(float pid))))
+        let! obj = lowerExpr ctx baseExpr
+        return HL.Let(
+            [thisId], obj,
             HL.Let(
                 [calleeId],
                 calleeExpr,
@@ -442,22 +624,18 @@ and private lowerCall ctx target thisArg args kind =
             match kind, target, thisArg with
             | CallKind.Method, ERead(baseExpr, _, _), None -> Some baseExpr
             | _ -> thisArg
-        let calleeExpr = lowerExpr ctx target
-        let thisExpr =
+        let! calleeExpr = lowerExpr ctx target
+        let! thisExpr =
             match kind, effectiveThisArg with
             | CallKind.Method, Some thisExpr -> lowerExpr ctx thisExpr
             | CallKind.Plain, None ->
                 match target, ctx.WithScopes with
                 | EVar name, _ :: _ when not (isLexical ctx name) ->
-                    let rec loop = function
-                        | [] -> callThisArg
-                        | withObj :: rest ->
-                            truthyIf(withHasName withObj name, HL.Var withObj, loop rest)
-                    loop ctx.WithScopes
-                | _ when ctx.FromBaseline -> HL.Lit HL.LUndefined
-                | _ -> callThisArg
+                    lower.Return(chooseWith ctx.WithScopes name HL.Var (fun () -> callThisArg))
+                | _ when ctx.FromBaseline -> lower.Return(HL.Lit HL.LUndefined)
+                | _ -> lower.Return callThisArg
             | _, Some thisExpr -> lowerExpr ctx thisExpr
-            | _ -> callThisArg
+            | _ -> lower.Return callThisArg
         // Calls go through the runtime's generic fn_apply:
         // it dispatches BOTH compiled closures and native builtin methods with
         // the correct this/args separation. A direct HL.JsCall(callee, this::args)
@@ -465,7 +643,7 @@ and private lowerCall ctx target thisArg args kind =
         // user args from the arg window and would see `this` as arg0 (observed:
         // Object.assign treating `Object` itself as the copy target).
         let argsId = fresh "callArgs"
-        HL.Let(
+        return HL.Let(
             [calleeId],
             calleeExpr,
             HL.Let(
@@ -475,11 +653,12 @@ and private lowerCall ctx target thisArg args kind =
                     [argsId],
                     arrayOfOperands ctx argExprs,
                     builtin "fn_apply" [HL.Var calleeId; HL.Var thisId; HL.Var argsId])))
+}
 
-and private lowerUnary ctx op inner =
-    let e = lowerExpr ctx inner
+and private lowerUnary ctx op inner = lower {
+    let! e = lowerExpr ctx inner
     let one = HL.Const((1L <<< 3) ||| 1L)
-    let emitPrePostIncDec (isPre: bool) (isInc: bool) =
+    let emitPrePostIncDec (isPre: bool) (isInc: bool) = lower {
         let jsOp = if isInc then Js.IR.Types.JsAdd else Js.IR.Types.JsSub
         let oldVal = fresh "old"
         let numVal = fresh "num"
@@ -489,7 +668,8 @@ and private lowerUnary ctx op inner =
               HL.Set(newVal, HL.JsOp(jsOp, [HL.Var numVal; one])) ]
         match inner with
         | EVar name ->
-            if isLexical ctx name then
+            return
+              if isLexical ctx name then
                 HL.Let(
                     [oldVal],
                     readLocal ctx name,
@@ -497,7 +677,7 @@ and private lowerUnary ctx op inner =
                         computeNew @
                         [ writeLocal ctx name (HL.Var newVal)
                           if isPre then HL.Var newVal else HL.Var oldVal ]))
-            else
+              else
                 let objTmp = fresh "global"
                 HL.Let(
                     [objTmp],
@@ -511,9 +691,10 @@ and private lowerUnary ctx op inner =
                               if isPre then HL.Var newVal else HL.Var oldVal ])))
         | ERead(baseExpr, Named name, _) ->
             let objTmp = fresh "obj"
-            HL.Let(
+            let! obj = lowerExpr ctx baseExpr
+            return HL.Let(
                 [objTmp],
-                lowerExpr ctx baseExpr,
+                obj,
                 HL.Let(
                     [oldVal],
                     HL.JsPropGet(HL.Var objTmp, name),
@@ -524,12 +705,14 @@ and private lowerUnary ctx op inner =
         | ERead(baseExpr, Computed keyExpr, _) ->
             let objTmp = fresh "obj"
             let keyTmp = fresh "key"
-            HL.Let(
+            let! obj = lowerExpr ctx baseExpr
+            let! k = lowerExpr ctx keyExpr
+            return HL.Let(
                 [objTmp],
-                lowerExpr ctx baseExpr,
+                obj,
                 HL.Let(
                     [keyTmp],
-                    lowerExpr ctx keyExpr,
+                    k,
                     HL.Let(
                         [oldVal],
                         HL.JsPropGetDyn(HL.Var objTmp, HL.Var keyTmp),
@@ -540,9 +723,10 @@ and private lowerUnary ctx op inner =
         | ERead(baseExpr, Private pid, _) ->
             let objTmp = fresh "obj"
             let keyExpr = HL.Lit(HL.LFloat(float pid))
-            HL.Let(
+            let! obj = lowerExpr ctx baseExpr
+            return HL.Let(
                 [objTmp],
-                lowerExpr ctx baseExpr,
+                obj,
                 HL.Let(
                     [oldVal],
                     HL.JsPropGetDyn(HL.Var objTmp, keyExpr),
@@ -551,35 +735,37 @@ and private lowerUnary ctx op inner =
                         [ HL.JsPropSetDyn(HL.Var objTmp, keyExpr, HL.Var newVal)
                           if isPre then HL.Var newVal else HL.Var oldVal ])))
         | _ ->
-            HL.Let(
+            return HL.Let(
                 [oldVal],
                 e,
-                HL.seqList (computeNew @ [if isPre then HL.Var newVal else HL.Var oldVal]))
+                HL.seqList (computeNew @ [if isPre then HL.Var newVal else HL.Var oldVal])) }
     match op with
-    | Js.Lang.Ast.UnaryOp.TypeOf -> HL.JsOp(Js.IR.Types.JsTypeOf, [e])
-    | Js.Lang.Ast.UnaryOp.Not -> HL.JsOp(Js.IR.Types.JsNot, [e])
-    | Js.Lang.Ast.UnaryOp.Neg -> HL.JsOp(Js.IR.Types.JsNeg, [e])
-    | Js.Lang.Ast.UnaryOp.Pos -> builtin "to_number" [e]
-    | Js.Lang.Ast.UnaryOp.BitNot -> builtin "js_bitnot" [e]
-    | Js.Lang.Ast.UnaryOp.Void -> HL.seqList [e; HL.Lit HL.LUndefined]
+    | Js.Lang.Ast.UnaryOp.TypeOf -> return HL.JsOp(Js.IR.Types.JsTypeOf, [e])
+    | Js.Lang.Ast.UnaryOp.Not -> return HL.JsOp(Js.IR.Types.JsNot, [e])
+    | Js.Lang.Ast.UnaryOp.Neg -> return HL.JsOp(Js.IR.Types.JsNeg, [e])
+    | Js.Lang.Ast.UnaryOp.Pos -> return builtin "to_number" [e]
+    | Js.Lang.Ast.UnaryOp.BitNot -> return builtin "js_bitnot" [e]
+    | Js.Lang.Ast.UnaryOp.Void -> return HL.seqList [e; HL.Lit HL.LUndefined]
     | Js.Lang.Ast.UnaryOp.Delete ->
         match inner with
-        | EVar name when isLexical ctx name -> HL.Lit(HL.LBool false)
-        | EVar name -> builtin "reflect_delete_property" [globalThis (); HL.Lit(HL.LString name)]
-        | ERead(baseExpr, key, _) -> lowerExpr ctx (EDelete(baseExpr, key))
-        | _ -> HL.Lit(HL.LBool true)
-    | Js.Lang.Ast.UnaryOp.PreInc -> emitPrePostIncDec true true
-    | Js.Lang.Ast.UnaryOp.PreDec -> emitPrePostIncDec true false
-    | Js.Lang.Ast.UnaryOp.PostInc -> emitPrePostIncDec false true
-    | Js.Lang.Ast.UnaryOp.PostDec -> emitPrePostIncDec false false
+        | EVar name when isLexical ctx name -> return HL.Lit(HL.LBool false)
+        | EVar name -> return builtin "reflect_delete_property" [globalThis (); HL.Lit(HL.LString name)]
+        | ERead(baseExpr, key, _) -> return! lowerExpr ctx (EDelete(baseExpr, key))
+        | _ -> return HL.Lit(HL.LBool true)
+    | Js.Lang.Ast.UnaryOp.PreInc -> return! emitPrePostIncDec true true
+    | Js.Lang.Ast.UnaryOp.PreDec -> return! emitPrePostIncDec true false
+    | Js.Lang.Ast.UnaryOp.PostInc -> return! emitPrePostIncDec false true
+    | Js.Lang.Ast.UnaryOp.PostDec -> return! emitPrePostIncDec false false
+}
 
-and private lowerBinary ctx op a b =
-    let l = lowerExpr ctx a
-    let r = lowerExpr ctx b
+and private lowerBinary ctx op a b = lower {
+    let! l = lowerExpr ctx a
+    let! r = lowerExpr ctx b
     match op, b with
     | (Js.Lang.Ast.BinOp.And | Js.Lang.Ast.BinOp.Or | Js.Lang.Ast.BinOp.NullCoalesce), _
-    | _, (ELiteral _ | EThis | EVar _) -> lowerBinaryValues op l r
-    | _ -> withOperand ctx l (fun saved -> lowerBinaryValues op saved r)
+    | _, (ELiteral _ | EThis | EVar _) -> return lowerBinaryValues op l r
+    | _ -> return withOperand ctx l (fun saved -> lowerBinaryValues op saved r)
+}
 
 and private lowerBinaryValues op l r =
     match op with
@@ -621,7 +807,7 @@ and private lowerBinaryValues op l r =
     | Js.Lang.Ast.BinOp.In -> builtin "js_in" [l; r]
     | Js.Lang.Ast.BinOp.InstanceOf -> builtin "js_instanceof" [l; r]
 
-and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
+and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     match fn.Kind with
     | Ordinary -> ()
     | Async -> unsupportedSuspension (sprintf "async function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
@@ -643,8 +829,9 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
                     SVarDecl [ { Name = rest; Kind = Var; Value = Some(EArray(forwarded |> List.map EVar)) } ]
                     :: fn.Body }
         | _ -> fn
+    let declared = collectDeclaredNames fn.Body
     let localScope =
-        collectDeclaredNames fn.Body
+        declared
         |> Set.union ctx.ScopeNames
         |> Set.union (fn.Parameters |> Set.ofList)
         |> Set.add "this"
@@ -659,7 +846,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
     // Names this function binds (parameters, declarations, catch parameters) that a
     // nested function mentions are held in cells; names it binds hide outer cells.
     let boundNames =
-        collectDeclaredNames fn.Body
+        declared
         |> Set.union (Set.ofList fn.Parameters)
         |> fun names ->
             match fn.RestParameter with
@@ -672,9 +859,10 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
             match fn.Name with
             | Some name -> Set.add name names
             | None -> names
-    let cellNames = Set.intersect boundNames (capturedNames fn.Body)
+    let cellNames = Set.intersect boundNames (capturedNames ctx fn.Body)
     let bodyCtx = {
-        MutableLocals = collectMutableLocals fn.Body
+        FunctionMentions = ctx.FunctionMentions
+        ReceiverEquality = ctx.ReceiverEquality
         ScopeNames = localScope
         // Break/continue targets and completion scopes never cross a function boundary.
         Frames = []
@@ -692,8 +880,8 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
         fn.Parameters @ (fn.RestParameter |> Option.toList)
     let hoistedNames =
         boundNames |> Set.filter (fun name -> name <> "this" && not (List.contains name parameterNames))
+    let! body = lowerStmtList bodyCtx (hoistFunctionDeclarations fn.Body)
     let bodyExpr =
-        let body = lowerStmtList bodyCtx (hoistFunctionDeclarations fn.Body)
         let withDeclarations =
             Set.foldBack (fun name rest -> bindLocal bodyCtx name (HL.Lit HL.LUndefined) rest) hoistedNames body
         List.foldBack
@@ -707,7 +895,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
     let restId = fn.RestParameter |> Option.map id
     match fn.Name with
     | Some name ->
-        HL.LetRec([id name, paramIds, restId, bodyExpr], HL.Var(id name))
+        return HL.LetRec([id name, paramIds, restId, bodyExpr], HL.Var(id name))
     | None ->
         // The anonymous-function label is the canonical JsIR name (FuncId based),
         // so the CPS tier names the same function the baseline does.
@@ -724,12 +912,11 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
         // CPS tier working names is a separate fix, below HL, and when it lands the
         // inferred name is already on the FuncDef node waiting for it.
         let anonName = genStated (Js.Compile.JsIR.canonicalFunctionName fn) Js.IR.Types.ValueKind.Value
-        HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
+        return HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
+}
 
 and private lowerStmtListWithFallthrough (ctx: LowerCtx) (fallthrough: HL.Expr) (stmts: Stmt list) =
-    stmts
-    |> List.rev
-    |> List.fold (fun acc stmt -> lowerStmtInto ctx stmt acc) fallthrough
+    foldLower (fun rest stmt -> lowerStmtInto ctx stmt rest) fallthrough (List.rev stmts)
 
 and private lowerStmtList (ctx: LowerCtx) (stmts: Stmt list) =
     lowerStmtListWithFallthrough ctx (HL.Lit HL.LUndefined) stmts
@@ -741,8 +928,10 @@ and private lowerReturnValue (valueExpr: HL.Expr) =
     let valueId = fresh "ret"
     HL.Let([valueId], valueExpr, HL.Return([HL.Var valueId]))
 
-and private lowerReturnExpr (ctx: LowerCtx) (expr: Expr) =
-    lowerReturnValue (lowerExpr ctx expr)
+and private lowerReturnExpr (ctx: LowerCtx) (expr: Expr) = lower {
+    let! value = lowerExpr ctx expr
+    return lowerReturnValue value
+}
 
 /// Leave the current statement by `return` or by a jump (`break` / `continue`).
 ///
@@ -761,17 +950,14 @@ and private lowerExit (ctx: LowerCtx) (exit: Exit) : HL.Expr =
             match jumpTargetIndex ctx.Frames jump with
             | Some index -> Some index
             | None -> unsupported "jump without an enclosing target in JsIR->HL: %A" jump
-    let leaving =
-        match targetIndex with
-        | Some index -> List.take index ctx.Frames
-        | None -> ctx.Frames
-    let gate =
-        leaving
-        |> List.indexed
-        |> List.tryPick (fun (index, frame) ->
-            match frame with
-            | GateFrame scope -> Some(index, scope)
-            | _ -> None)
+    let limit = Option.defaultValue System.Int32.MaxValue targetIndex
+    let rec findGate index frames =
+        match frames with
+        | _ when index >= limit -> None
+        | GateFrame scope :: _ -> Some(index,scope)
+        | _ :: rest -> findGate (index + 1) rest
+        | [] -> None
+    let gate = findGate 0 ctx.Frames
     match gate, exit with
     | Some(gateIndex, scope), ExitReturn value ->
         scope.HasReturn <- true
@@ -822,9 +1008,9 @@ and private lowerExit (ctx: LowerCtx) (exit: Exit) : HL.Expr =
 /// the enclosing scopes' gates.
 and private lowerCompletionScope
     (ctx: LowerCtx)
-    (protectedRegion: LowerCtx -> HL.Expr)
-    (finalizer: CompletionScope -> HL.Expr)
-    : HL.Expr =
+    (protectedRegion: LowerCtx -> Lowering<HL.Expr>)
+    (finalizer: CompletionScope -> Lowering<HL.Expr>)
+    : Lowering<HL.Expr> = lower {
     let scope = {
         KindVar = fresh "completionKind"
         ValueVar = fresh "completionValue"
@@ -832,7 +1018,7 @@ and private lowerCompletionScope
         HasReturn = false
     }
     let exnId = fresh "completionExn"
-    let region = protectedRegion { ctx with Frames = GateFrame scope :: ctx.Frames }
+    let! region = protectedRegion { ctx with Frames = GateFrame scope :: ctx.Frames }
     let gate =
         HL.Block(
             HL.Try(
@@ -845,7 +1031,7 @@ and private lowerCompletionScope
                       HL.Lit HL.LUndefined
                   ] ],
                 None))
-    let finalizerExpr = finalizer scope
+    let! finalizerExpr = finalizer scope
     // Built after the region was lowered: `scope.Jumps` / `HasReturn` are complete.
     let dispatch =
         let jumpArms =
@@ -860,15 +1046,16 @@ and private lowerCompletionScope
             (fun (kind, arm) rest -> HL.IfRawBool(completionKindIs scope kind, arm, rest))
             arms
             (HL.Lit HL.LUndefined)
-    HL.Let(
+    return HL.Let(
         [scope.KindVar],
         completionKindConst completionNormal,
         HL.Let(
             [scope.ValueVar],
             HL.Lit HL.LUndefined,
             HL.seqList [ gate; finalizerExpr; dispatch; HL.Lit HL.LUndefined ]))
+}
 
-and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchClause option) (finallyBody: Stmt list option) (rest: HL.Expr) =
+and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchClause option) (finallyBody: Stmt list option) (rest: HL.Expr) = lower {
     // A catch parameter is block-scoped (lexical) to the catch body, even at the
     // program level: `try{}catch(e){e}` binds `e`, it is never a globalThis
     // property. Function bodies already have it in ScopeNames (collectDeclaredNames
@@ -882,32 +1069,37 @@ and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchCl
     // The try block with its catch clause. With a finally this whole expression is the
     // protected region: a throw from the catch body is not caught here (the handler
     // runs outside this HL.Try), so it reaches the completion scope's catch-all.
-    let tryCatch (regionCtx: LowerCtx) =
+    let tryCatch (regionCtx: LowerCtx) = lower {
         match catchClause with
-        | None -> lowerStmtListNested regionCtx body
+        | None -> return! lowerStmtListNested regionCtx body
         | Some c ->
             let handlerCtx = catchBodyCtx regionCtx c
-            let ids, handler =
+            let ids, wrap =
                 match c.Binding with
                 | Some b when isCell handlerCtx b ->
                     // The catch parameter is shared with a nested function: a fresh
                     // cell per entry to the handler.
                     let exnId = fresh "caught"
-                    [exnId], bindLocal handlerCtx b (HL.Var exnId) (lowerStmtListNested handlerCtx c.Body)
-                | Some b -> [id b], lowerStmtListNested handlerCtx c.Body
-                | None -> [], lowerStmtListNested handlerCtx c.Body
-            HL.Try(lowerStmtListNested regionCtx body, [0, ids, handler], None)
+                    [exnId], bindLocal handlerCtx b (HL.Var exnId)
+                | Some b -> [id b], (fun x -> x)
+                | None -> [], (fun x -> x)
+            let! handler = lowerStmtListNested handlerCtx c.Body
+            let! region = lowerStmtListNested regionCtx body
+            return HL.Try(region, [0, ids, wrap handler], None) }
     match finallyBody with
     | None ->
-        HL.Seq(tryCatch ctx, rest)
+        let! managed = tryCatch ctx
+        return HL.Seq(managed, rest)
     | Some finalStmts ->
-        HL.Seq(lowerCompletionScope ctx tryCatch (fun _ -> lowerStmtListNested ctx finalStmts), rest)
+        let! managed = lowerCompletionScope ctx tryCatch (fun _ -> lowerStmtListNested ctx finalStmts)
+        return HL.Seq(managed, rest)
+}
 
-and private lowerStmtListWithTopLevelReturn (ctx: LowerCtx) (stmts: Stmt list) =
+and private lowerStmtListWithTopLevelReturn (ctx: LowerCtx) (stmts: Stmt list) = lower {
     match List.rev stmts with
-    | [] -> HL.Lit HL.LUndefined
+    | [] -> return HL.Lit HL.LUndefined
     | lastStmt :: restRev ->
-        let lastExpr =
+        let! lastExpr =
             match lastStmt with
             | SExpr expr -> lowerReturnExpr ctx expr
             | other -> lowerStmtInto ctx other (HL.Lit HL.LUndefined)
@@ -915,7 +1107,8 @@ and private lowerStmtListWithTopLevelReturn (ctx: LowerCtx) (stmts: Stmt list) =
         // (SVarDecl/SFunctionDecl Lets) scope over the statements that follow.
         // Lowering each statement against a dummy Undefined continuation and
         // concatenating leaves every Let with an empty body and later reads unbound.
-        restRev |> List.fold (fun rest stmt -> lowerStmtInto ctx stmt rest) lastExpr
+        return! foldLower (fun rest stmt -> lowerStmtInto ctx stmt rest) lastExpr restRev
+}
 
 /// Loops. Shape shared by every kind:
 ///
@@ -926,46 +1119,39 @@ and private lowerStmtListWithTopLevelReturn (ctx: LowerCtx) (stmts: Stmt list) =
 ///     }
 ///
 /// so `continue` always reaches the update expression and the test.
-and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond step body =
+and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond step body = lower {
     let one = HL.Const((1L <<< 3) ||| 1L)
     let bodyCtx = { ctx with Frames = ContinueFrame labels :: BreakFrame(labels, true) :: ctx.Frames; InLoopBody = true }
-    let iteration () = HL.Block(HL.Seq(lowerStmtListNested bodyCtx body, HL.Lit HL.LUndefined))
-    // The init statement's bindings (e.g. SVarDecl Lets) must scope over the
-    // loop condition/step/body, so the loop is lowered INTO the init statement's
-    // continuation rather than sequenced after an init lowered against Undefined.
-    let withInit (loopExpr: HL.Expr) =
-        match init with
-        | Some stmt -> lowerStmtInto ctx stmt loopExpr
-        | None -> loopExpr
-    let stepExpr () = step |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
-    let branchOnLoopCond thn els =
+    let iteration () = lower {
+        let! e = lowerStmtListNested bodyCtx body
+        return HL.Block(HL.Seq(e,HL.Lit HL.LUndefined)) }
+    let withInit expr =
+        match init with Some s -> lowerStmtInto ctx s expr | None -> lower.Return expr
+    let branchOnLoopCond thn els = lower {
         match cond with
-        | Some condAst -> truthyIf(lowerExpr ctx condAst, thn, els)
-        | None -> HL.IfRawBool(HL.Lit(HL.LInt 1L), thn, els)
+        | Some e ->
+            let! test = lowerExpr ctx e
+            return truthyIf(test,thn,els)
+        | None -> return HL.IfRawBool(HL.Lit(HL.LInt 1L),thn,els) }
     match kind with
-    | IterationKind.While
-    | IterationKind.For ->
-        withInit (
-            HL.Loop(
-                branchOnLoopCond
-                    (HL.seqList [iteration (); stepExpr (); HL.Continue 0])
-                    (HL.Break(0, []))))
+    | IterationKind.While | IterationKind.For ->
+        let! iteration = iteration ()
+        let! update = optLower (lowerExpr ctx) step
+        let! branch = branchOnLoopCond (HL.seqList [iteration; update; HL.Continue 0]) (HL.Break(0,[]))
+        return! withInit (HL.Loop branch)
     | IterationKind.DoWhile ->
-        withInit (
-            HL.Loop(
-                HL.seqList [
-                    iteration ()
-                    branchOnLoopCond (HL.seqList [stepExpr (); HL.Continue 0]) (HL.Break(0, []))
-                ]))
+        let! iteration = iteration ()
+        let! update = optLower (lowerExpr ctx) step
+        let! branch = branchOnLoopCond (HL.seqList [update; HL.Continue 0]) (HL.Break(0,[]))
+        return! withInit (HL.Loop(HL.seqList [iteration; branch]))
     | IterationKind.ForIn
     | IterationKind.ForOf ->
-        let loopTargetOpt, declaredLoopNameOpt =
+        let loopTargetOpt =
             match init with
-            | Some (SVarDecl [{ Name = name; Value = None }]) -> Some(EVar name), Some name
-            | Some (SExpr target) -> Some target, None
-            | _ -> None, None
+            | Some (SVarDecl [{ Name = name; Value = None }]) -> Some(EVar name)
+            | Some (SExpr target) -> Some target
+            | _ -> None
         // A declared loop variable is bound at function entry like any other `var`.
-        let declareLoopName (loopExpr: HL.Expr) = ignore declaredLoopNameOpt; loopExpr
         match kind, loopTargetOpt, cond with
         | IterationKind.ForIn, Some loopTarget, Some sourceExpr ->
             // The enumerable keys (own, then inherited), snapshotted up front by the
@@ -974,10 +1160,14 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
             let lenTmp = fresh "iterLen"
             let idxTmp = fresh "iterIdx"
             let valueTmp = fresh "iterValue"
-            let loopExpr =
+            let! source = lowerExpr ctx sourceExpr
+            let keys = builtin "obj_keys_enum_proto" [source]
+            let! assign = lowerAssignTargetValue ctx loopTarget (HL.Var valueTmp)
+            let! iteration = iteration ()
+            return
                 HL.Let(
                     [itemsTmp],
-                    builtin "obj_keys_enum_proto" [lowerExpr ctx sourceExpr],
+                    keys,
                     HL.Let(
                         [lenTmp],
                         HL.JsPropGet(HL.Var itemsTmp, "length"),
@@ -993,16 +1183,16 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
                                         HL.seqList [
                                             HL.Set(valueTmp, HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp))
                                             HL.Set(idxTmp, HL.JsOp(Js.IR.Types.JsAdd, [HL.Var idxTmp; one]))
-                                            lowerAssignTargetValue ctx loopTarget (HL.Var valueTmp)
-                                            iteration ()
+                                            assign
+                                            iteration
                                             HL.Continue 0
                                         ],
                                         HL.Break(0, [])))))))
-            declareLoopName loopExpr
         | IterationKind.ForOf, Some loopTarget, Some sourceExpr ->
-            lowerForOf ctx labels loopTarget sourceExpr body |> declareLoopName
+            return! lowerForOf ctx labels loopTarget sourceExpr body
         | _ ->
-            unsupported "loops are not yet supported in JsIR->HL: kind=%A init=%A cond=%A step=%A bodyLen=%d" kind init cond step body.Length
+            return unsupported "loops are not yet supported in JsIR->HL: kind=%A init=%A cond=%A step=%A bodyLen=%d" kind init cond step body.Length
+}
 
 /// `for (target of source) body`, on the runtime's lazy iteration protocol - the same
 /// three intrinsics the baseline tier calls (compiler/QuoteLang/ForOfRuntime.fs),
@@ -1027,7 +1217,7 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
 /// is the same mechanism as `finally` and composes with it. Exhaustion is the only
 /// normal completion and does not close. For a throw completion whatever `return()`
 /// does or throws is discarded and the original exception continues.
-and private lowerForOf (ctx: LowerCtx) (labels: string list) (loopTarget: Expr) (sourceExpr: Expr) (body: Stmt list) =
+and private lowerForOf (ctx: LowerCtx) (labels: string list) (loopTarget: Expr) (sourceExpr: Expr) (body: Stmt list) = lower {
     let one = HL.Const((1L <<< 3) ||| 1L)
     let recordTmp = fresh "forofRecord"
     let idxTmp = fresh "forofIdx"
@@ -1036,24 +1226,27 @@ and private lowerForOf (ctx: LowerCtx) (labels: string list) (loopTarget: Expr) 
     let intrinsic slot args =
         builtin "fn_apply" [runtimeContextSlotValue slot; HL.Lit HL.LUndefined; HL.JsNewArray args]
     let outerCtx = { ctx with Frames = BreakFrame(labels, true) :: ctx.Frames }
-    let protectedLoop (regionCtx: LowerCtx) =
+    let protectedLoop (regionCtx: LowerCtx) = lower {
         // HL.Loop is a frame of its own that no JS statement targets by itself: the
         // loop is left through the gate (exhaustion) or through the outer BreakFrame.
         let loopCtx = { regionCtx with Frames = BreakFrame([], false) :: regionCtx.Frames }
         let bodyCtx = { loopCtx with Frames = ContinueFrame labels :: loopCtx.Frames; InLoopBody = true }
-        HL.Loop(
+        let next = intrinsic IterationSlots.forofNext [HL.Var recordTmp; HL.Var idxTmp]
+        let! assign = lowerAssignTargetValue loopCtx loopTarget (HL.Var valueTmp)
+        let! statements = lowerStmtListNested bodyCtx body
+        return HL.Loop(
             HL.seqList [
-                HL.Set(valueTmp, intrinsic IterationSlots.forofNext [HL.Var recordTmp; HL.Var idxTmp])
+                HL.Set(valueTmp, next)
                 HL.IfTaggedBool(
                     HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var valueTmp; HL.Var doneTmp]),
                     // Exhausted: leave the gate with the completion still normal.
                     HL.Break(1, []),
                     HL.Lit HL.LUndefined)
                 HL.Set(idxTmp, HL.JsOp(Js.IR.Types.JsAdd, [HL.Var idxTmp; one]))
-                lowerAssignTargetValue loopCtx loopTarget (HL.Var valueTmp)
-                HL.Block(HL.Seq(lowerStmtListNested bodyCtx body, HL.Lit HL.LUndefined))
+                assign
+                HL.Block(HL.Seq(statements, HL.Lit HL.LUndefined))
                 HL.Continue 0
-            ])
+            ]) }
     let close (scope: CompletionScope) =
         let closeExn = fresh "forofCloseExn"
         HL.IfRawBool(
@@ -1066,9 +1259,11 @@ and private lowerForOf (ctx: LowerCtx) (labels: string list) (loopTarget: Expr) 
                     [0, [closeExn], HL.Lit HL.LUndefined],
                     None),
                 HL.Seq(intrinsic IterationSlots.forofClose [HL.Var recordTmp; HL.Lit(HL.LInt Js.Value.Tagged.Tag.False)], HL.Lit HL.LUndefined)))
-    HL.Let(
-        [recordTmp],
-        intrinsic IterationSlots.forofOpen [lowerExpr ctx sourceExpr],
+    let! source = lowerExpr ctx sourceExpr
+    let opened = intrinsic IterationSlots.forofOpen [source]
+    let! completion = lowerCompletionScope outerCtx protectedLoop (fun scope -> lower.Return(close scope))
+    return HL.Let(
+        [recordTmp], opened,
         HL.Let(
             [idxTmp],
             HL.Const((0L <<< 3) ||| 1L),
@@ -1078,50 +1273,59 @@ and private lowerForOf (ctx: LowerCtx) (labels: string list) (loopTarget: Expr) 
                 HL.Let(
                     [doneTmp],
                     runtimeContextSlotValue IterationSlots.forofDone,
-                    HL.Block(HL.Seq(lowerCompletionScope outerCtx protectedLoop close, HL.Lit HL.LUndefined))))))
+                    HL.Block(HL.Seq(completion, HL.Lit HL.LUndefined))))))
+}
 
-and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
+and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) = lower {
     match stmt with
     | SExpr expr ->
-        HL.Seq(lowerExpr ctx expr, rest)
+        let! value = lowerExpr ctx expr
+        return HL.Seq(value,rest)
     | SBlock body ->
-        HL.Seq(lowerStmtListNested ctx body, rest)
+        let! value = lowerStmtListNested ctx body
+        return HL.Seq(value,rest)
     | SVarDecl decls ->
         // Names in ScopeNames are lexical (function/block scope) → HL.Let.
         // Names NOT in ScopeNames are program-scope vars → globalThis properties
         // (JS semantics). Binding them as Lets breaks
         // closures created in the initializer that reference the name (capture
         // before definition) and diverges from `globalThis.x === x`.
-        decls
-        |> List.rev
-        |> List.fold (fun body decl ->
-            let valueExpr = decl.Value |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
+        let bind body decl = lower {
+            let! valueExpr = optLower (lowerExpr ctx) decl.Value
             if isLexical ctx decl.Name then
                 // The binding itself was made at function entry (see lowerFuncDef).
                 match decl.Value, decl.Kind with
-                | None, Var -> body
+                | None, Var -> return body
                 | _, (Let | Const) when ctx.InLoopBody && isCell ctx decl.Name ->
                     // A block-scoped binding shared with a closure, declared in a loop
                     // body: each iteration's closures get their own cell.
-                    bindLocal ctx decl.Name valueExpr body
-                | _ -> HL.Seq(writeLocal ctx decl.Name valueExpr, body)
+                    return bindLocal ctx decl.Name valueExpr body
+                | _ -> return HL.Seq(writeLocal ctx decl.Name valueExpr, body)
             else
-                HL.Seq(HL.JsPropSet(globalThis (), decl.Name, valueExpr), body)) rest
+                return HL.Seq(HL.JsPropSet(globalThis (), decl.Name, valueExpr), body) }
+        return! foldLower bind rest (List.rev decls)
     | SFunctionDecl(name, fn) ->
         if isLexical ctx name then
-            HL.Seq(writeLocal ctx name (lowerFuncDef ctx fn), rest)
+            let! f = lowerFuncDef ctx fn
+            return HL.Seq(writeLocal ctx name f, rest)
         else
-            HL.Seq(HL.JsPropSet(globalThis (), name, lowerFuncDef ctx fn), rest)
+            let g = globalThis ()
+            let! f = lowerFuncDef ctx fn
+            return HL.Seq(HL.JsPropSet(g, name, f), rest)
     | SReturn value ->
-        let valueExpr = value |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
-        lowerExit ctx (ExitReturn valueExpr)
+        let! valueExpr = optLower (lowerExpr ctx) value
+        return lowerExit ctx (ExitReturn valueExpr)
     | SThrow expr ->
-        HL.Throw(0, [lowerExpr ctx expr])
+        let! value = lowerExpr ctx expr
+        return HL.Throw(0,[value])
     | SIf(cond, thn, els) ->
-        HL.Seq(truthyIf(lowerExpr ctx cond, lowerStmtListNested ctx thn, els |> Option.map (lowerStmtListNested ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)), rest)
+        let! c = lowerExpr ctx cond
+        let! t = lowerStmtListNested ctx thn
+        let! f = optLower (lowerStmtListNested ctx) els
+        return HL.Seq(truthyIf(c,t,f),rest)
     | SBreak _
     | SContinue _ ->
-        HL.Seq(lowerExit ctx (ExitJump stmt), rest)
+        return HL.Seq(lowerExit ctx (ExitJump stmt), rest)
     | SLabel _ ->
         // `a: b: for (...)`: every label in front of a loop names that loop, for
         // `break` and `continue` alike. A label on anything else names a block that
@@ -1132,32 +1336,35 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
             | other -> labels, other
         match peel [] stmt with
         | labels, SLoop(_, kind, init, cond, step, body) ->
-            HL.Seq(lowerLoopExpr ctx labels kind init cond step body, rest)
+            let! loop = lowerLoopExpr ctx labels kind init cond step body
+            return HL.Seq(loop,rest)
         | labels, labeled ->
             let labelCtx = { ctx with Frames = BreakFrame(labels, false) :: ctx.Frames }
-            HL.Seq(HL.Block(HL.Seq(lowerStmtInto labelCtx labeled (HL.Lit HL.LUndefined), HL.Lit HL.LUndefined)), rest)
+            let! e = lowerStmtInto labelCtx labeled (HL.Lit HL.LUndefined)
+            return HL.Seq(HL.Block(HL.Seq(e,HL.Lit HL.LUndefined)),rest)
     | STry(body, catchClause, finallyBody) ->
-        lowerTryStmt ctx body catchClause finallyBody rest
+        return! lowerTryStmt ctx body catchClause finallyBody rest
     | SSwitch(expr, cases) ->
         let switchTmp = fresh "switch"
         let matchIdx = fresh "midx"
         let defaultIdx = cases |> List.tryFindIndex (fun c -> c.Test.IsNone)
         let numCases = List.length cases
         let noMatchVal = int64 numCases <<< 1 ||| 1L
-        let idxChecks =
+        let! idxChecks =
             cases
-            |> List.mapi (fun i case ->
+            |> List.indexed
+            |> mapLower (fun (i,case) -> lower {
                 match case.Test with
                 | Some test ->
-                    [ HL.IfRawBool(
+                    let! test = lowerExpr ctx test
+                    return [ HL.IfRawBool(
                         HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq), [HL.Var matchIdx; HL.Const noMatchVal]),
                         HL.IfTaggedBool(
-                            HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var switchTmp; lowerExpr ctx test]),
+                            HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var switchTmp; test]),
                             HL.Set(matchIdx, HL.Const(int64 i <<< 1 ||| 1L)),
                             HL.Lit HL.LUndefined),
                         HL.Lit HL.LUndefined) ]
-                | None -> [])
-            |> List.concat
+                | None -> return [] })
         let defaultFallback =
             match defaultIdx with
             | Some di ->
@@ -1166,165 +1373,53 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
                     HL.Set(matchIdx, HL.Const(int64 di <<< 1 ||| 1L)),
                     HL.Lit HL.LUndefined) ]
             | None -> []
-        let bodyExec =
-            let switchCtx = { ctx with Frames = BreakFrame([], true) :: ctx.Frames }
-            cases
-            |> List.mapi (fun i case ->
-                let caseBody = HL.Seq(lowerStmtListNested switchCtx case.Body, HL.Lit HL.LUndefined)
-                [ HL.IfRawBool(
+        let switchCtx = { ctx with Frames = BreakFrame([], true) :: ctx.Frames }
+        let! bodyExec =
+            cases |> List.indexed |> mapLower (fun (i,case) -> lower {
+                let! body = lowerStmtListNested switchCtx case.Body
+                let caseBody = HL.Seq(body, HL.Lit HL.LUndefined)
+                return HL.IfRawBool(
                     HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Le), [HL.Var matchIdx; HL.Const(int64 i <<< 1 ||| 1L)]),
                     caseBody,
-                    HL.Lit HL.LUndefined) ])
-            |> List.concat
+                    HL.Lit HL.LUndefined) })
+        let! test = lowerExpr ctx expr
         let switchExpr =
             HL.Let(
                 [switchTmp],
-                lowerExpr ctx expr,
+                test,
                 HL.Let(
                     [matchIdx],
                     HL.Const noMatchVal,
-                    HL.Block(HL.seqList (idxChecks @ defaultFallback @ bodyExec))))
-        HL.Seq(switchExpr, rest)
+                    HL.Block(HL.seqList (List.concat idxChecks @ defaultFallback @ bodyExec))))
+        return HL.Seq(switchExpr, rest)
     | SLoop(_, kind, init, cond, step, body) ->
-        HL.Seq(lowerLoopExpr ctx [] kind init cond step body, rest)
+        let! loop = lowerLoopExpr ctx [] kind init cond step body
+        return HL.Seq(loop,rest)
     | SWith(scopeExpr, body) ->
         let withObj = fresh "withObj"
         let withCtx = { ctx with WithScopes = withObj :: ctx.WithScopes }
-        HL.Seq(HL.Let([withObj], lowerExpr ctx scopeExpr, lowerStmtListNested withCtx body), rest)
+        let! obj = lowerExpr ctx scopeExpr
+        let! inner = lowerStmtListNested withCtx body
+        return HL.Seq(HL.Let([withObj],obj,inner),rest)
     | SExportDefault expr ->
-        HL.Seq(lowerExpr ctx expr, rest)
-    | SExportNamed _ ->
-        rest
-
-and private collectMutableLocals (stmts: Stmt list) =
-    let rec expr acc = function
-        | EAssign(EVar name, rhs) -> expr (Set.add name acc) rhs
-        | EAssign(lhs, rhs) -> expr (expr acc lhs) rhs
-        | EWrite(baseExpr, PropertyKey.Computed key, value, _) -> expr (expr (expr acc baseExpr) key) value
-        | EWrite(baseExpr, _, value, _) -> expr (expr acc baseExpr) value
-        | ERead(baseExpr, PropertyKey.Computed key, _) -> expr (expr acc baseExpr) key
-        | ERead(baseExpr, _, _) -> expr acc baseExpr
-        | EDelete(baseExpr, PropertyKey.Computed key) -> expr (expr acc baseExpr) key
-        | EDelete(baseExpr, _) -> expr acc baseExpr
-        | ECall(target, thisArg, args, _, _) ->
-            let acc = expr acc target
-            let acc = thisArg |> Option.map (expr acc) |> Option.defaultValue acc
-            args |> List.fold expr acc
-        | EBuiltinCall(_, args) ->
-            args |> List.fold expr acc
-        | EObject props ->
-            props |> List.fold (fun acc (_, v) -> expr acc v) acc
-        | EArray items
-        | ESequence items ->
-            items |> List.fold expr acc
-        | EFunction fn ->
-            stmtList acc fn.Body
-        | EAwait(_, inner)
-        | EYieldStar(_, inner)
-        | EUnary(_, inner) -> expr acc inner
-        | EYield(_, inner) -> inner |> Option.map (expr acc) |> Option.defaultValue acc
-        | EBinary(_, a, b) ->
-            expr (expr acc a) b
-        | EConditional(c, t, e) -> expr (expr (expr acc c) t) e
-        | _ -> acc
-    and stmt acc = function
-        | SExpr e -> expr acc e
-        | SBlock body
-        | SLabel(_, body) -> stmtList acc body
-        | SVarDecl decls ->
-            decls |> List.fold (fun acc d -> d.Value |> Option.map (expr acc) |> Option.defaultValue acc) acc
-        | SFunctionDecl(_, fn) -> stmtList acc fn.Body
-        | SReturn value -> value |> Option.map (expr acc) |> Option.defaultValue acc
-        | SThrow e -> expr acc e
-        | SIf(cond, thn, els) ->
-            let acc = expr acc cond
-            let acc = stmtList acc thn
-            els |> Option.map (stmtList acc) |> Option.defaultValue acc
-        | STry(body, catchClause, finallyBody) ->
-            let acc = stmtList acc body
-            let acc = catchClause |> Option.map (fun c -> stmtList acc c.Body) |> Option.defaultValue acc
-            finallyBody |> Option.map (stmtList acc) |> Option.defaultValue acc
-        | SSwitch(test, cases) ->
-            let acc = expr acc test
-            cases |> List.fold (fun acc c -> stmtList acc c.Body) acc
-        | SLoop(_, _, init, cond, step, body) ->
-            let acc = init |> Option.map (stmt acc) |> Option.defaultValue acc
-            let acc = cond |> Option.map (expr acc) |> Option.defaultValue acc
-            let acc = step |> Option.map (expr acc) |> Option.defaultValue acc
-            stmtList acc body
-        | SWith(scopeExpr, body) ->
-            stmtList (expr acc scopeExpr) body
-        | _ -> acc
-    and stmtList acc body = body |> List.fold stmt acc
-    stmtList Set.empty stmts
+        let! value = lowerExpr ctx expr
+        return HL.Seq(value,rest)
+    | SExportNamed _ -> return rest
+}
 
 and private collectDeclaredNames (stmts: Stmt list) =
-    let rec expr acc = function
-        | EFunction _ -> acc
-        | EAssign(lhs, rhs) -> expr (expr acc lhs) rhs
-        | EWrite(baseExpr, PropertyKey.Computed key, value, _) -> expr (expr (expr acc baseExpr) key) value
-        | EWrite(baseExpr, _, value, _) -> expr (expr acc baseExpr) value
-        | ERead(baseExpr, PropertyKey.Computed key, _) -> expr (expr acc baseExpr) key
-        | ERead(baseExpr, _, _) -> expr acc baseExpr
-        | EDelete(baseExpr, PropertyKey.Computed key) -> expr (expr acc baseExpr) key
-        | EDelete(baseExpr, _) -> expr acc baseExpr
-        | ECall(target, thisArg, args, _, _) ->
-            let acc = expr acc target
-            let acc = thisArg |> Option.map (expr acc) |> Option.defaultValue acc
-            args |> List.fold expr acc
-        | EBuiltinCall(_, args) ->
-            args |> List.fold expr acc
-        | EObject props ->
-            props |> List.fold (fun acc (_, v) -> expr acc v) acc
-        | EArray items
-        | ESequence items ->
-            items |> List.fold expr acc
-        | EAwait(_, inner)
-        | EYieldStar(_, inner)
-        | EUnary(_, inner) -> expr acc inner
-        | EYield(_, inner) -> inner |> Option.map (expr acc) |> Option.defaultValue acc
-        | EBinary(_, a, b) ->
-            expr (expr acc a) b
-        | EConditional(c, t, e) -> expr (expr (expr acc c) t) e
-        | _ -> acc
-    and stmt acc = function
-        | SExpr e -> expr acc e
-        | SBlock body
-        | SLabel(_, body) -> stmtList acc body
-        | SVarDecl decls ->
-            decls
-            |> List.fold (fun acc d ->
-                let acc = Set.add d.Name acc
-                d.Value |> Option.map (expr acc) |> Option.defaultValue acc) acc
-        | SFunctionDecl(name, _) -> Set.add name acc
-        | SReturn value -> value |> Option.map (expr acc) |> Option.defaultValue acc
-        | SThrow e -> expr acc e
-        | SIf(cond, thn, els) ->
-            let acc = expr acc cond
-            let acc = stmtList acc thn
-            els |> Option.map (stmtList acc) |> Option.defaultValue acc
-        | STry(body, catchClause, finallyBody) ->
-            let acc = stmtList acc body
-            let acc =
-                catchClause
-                |> Option.map (fun c ->
-                    let acc = c.Binding |> Option.map (fun b -> Set.add b acc) |> Option.defaultValue acc
-                    stmtList acc c.Body)
-                |> Option.defaultValue acc
-            finallyBody |> Option.map (stmtList acc) |> Option.defaultValue acc
-        | SSwitch(test, cases) ->
-            let acc = expr acc test
-            cases |> List.fold (fun acc c -> stmtList acc c.Body) acc
-        | SLoop(_, _, init, cond, step, body) ->
-            let acc = init |> Option.map (stmt acc) |> Option.defaultValue acc
-            let acc = cond |> Option.map (expr acc) |> Option.defaultValue acc
-            let acc = step |> Option.map (expr acc) |> Option.defaultValue acc
-            stmtList acc body
-        | SWith(scopeExpr, body) ->
-            stmtList (expr acc scopeExpr) body
-        | _ -> acc
-    and stmtList acc body = body |> List.fold stmt acc
-    stmtList Set.empty stmts
+    let mutable names = Set.empty
+    Walk.run (Walk.body stmts) (fun push node ->
+        match node with
+        | Walk.Statement(SFunctionDecl(name, _)) -> names <- Set.add name names
+        | Walk.Catch c ->
+            c.Binding |> Option.iter (fun name -> names <- Set.add name names)
+            Walk.body c.Body push
+        | Walk.Declaration d -> names <- Set.add d.Name names
+        | Walk.Statement _ -> Walk.children push node
+        | _ -> ()
+        true) |> ignore
+    names
 
 let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.Module =
     tmpCounter <- 0
@@ -1340,15 +1435,15 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
         program.ScriptLexicalDecls |> Seq.map fst |> Set.ofSeq
     let programLocals = Set.union scriptLexicals (Set.ofList program.SyntheticLocals)
     let topScope = Set.add "this" programLocals
+    let outer = emptyCtx ()
     let ctx = {
-        emptyCtx with
-            MutableLocals = collectMutableLocals program.Body
+        outer with
             ScopeNames = topScope
             // A top-level lexical captured by a closure needs a shared cell.
-            CellNames = Set.remove "this" (capturedNames program.Body)
+            CellNames = Set.remove "this" (capturedNames outer program.Body)
     }
     let mainBody =
-        let body = lowerStmtListWithTopLevelReturn ctx (hoistFunctionDeclarations program.Body)
+        let body = runLower (lowerStmtListWithTopLevelReturn ctx (hoistFunctionDeclarations program.Body))
         (programLocals, body)
         ||> Set.foldBack (fun name body -> bindLocal ctx name (HL.Lit HL.LUndefined) body)
     { HL.Main =
@@ -1367,45 +1462,26 @@ let compileProgram (program: Program) : HL.Module =
 /// use the normal dynamic JS operations, not a transfer-specific representation.
 let private checkTierBody scope body =
     let mutable readsReceiver = false
-    let rec key = function
-        | Named _ -> ()
-        | Computed e -> expr e
-        | Private _ -> unsupported "private property"
-    and expr = function
-        | EThis -> readsReceiver <- true
-        | EVar name ->
-            if not (Set.contains name scope) then unsupported "non-local binding: %s" name
-        | ELiteral _ -> ()
-        | ERead(obj, k, false) | EDelete(obj, k) -> expr obj; key k
-        | EWrite(obj, k, value, _) -> expr obj; key k; expr value
-        | ERead(_, _, true) | ECall(_, _, _, _, true) -> unsupported "optional access"
-        | ECall(fn, receiver, args, _, false) ->
-            expr fn; Option.iter expr receiver; List.iter expr args
-        | EAssign((EVar _ as lhs), rhs) | EBinary(_, lhs, rhs) -> expr lhs; expr rhs
-        | EAssign _ -> unsupported "non-binding assignment"
-        | EUnary(_, value) -> expr value
-        | EConditional(c, t, f) -> expr c; expr t; expr f
-        | ESequence items | EArray items -> List.iter expr items
-        | EObject _ -> unsupported "object literal construction"
-        | EGlobalThis | EIntrinsic _ | EBuiltinCall _ -> unsupported "intrinsic or global binding context"
-        | EFunction _ -> unsupported "nested function environment"
-        | EAwait _ | EYield _ | EYieldStar _ -> unsupported "suspension"
-    and stmt = function
-        | SExpr e | SThrow e -> expr e
-        | SReturn v -> Option.iter expr v
-        | SBlock stmts | SLabel(_, stmts) -> List.iter stmt stmts
-        | SIf(c, t, f) -> expr c; List.iter stmt t; Option.iter (List.iter stmt) f
-        | SBreak _ | SContinue _ -> ()
-        | SVarDecl decls -> decls |> List.iter (fun d -> Option.iter expr d.Value)
-        | SLoop(_, (While | DoWhile | For), init, cond, step, stmts) ->
-            Option.iter stmt init; Option.iter expr cond; Option.iter expr step; List.iter stmt stmts
-        | SLoop _ -> unsupported "iterator loop state"
-        | SFunctionDecl _ -> unsupported "nested function environment"
-        | STry _ -> unsupported "exception handler state"
-        | SSwitch _ -> unsupported "switch dispatch"
-        | SWith _ -> unsupported "dynamic scope"
-        | SExportNamed _ | SExportDefault _ -> unsupported "module exports"
-    List.iter stmt body
+    Walk.run (Walk.body body) (fun push node ->
+        match node with
+        | Walk.Key(Private _) -> unsupported "private property"
+        | Walk.Expression EThis -> readsReceiver <- true
+        | Walk.Expression(EVar name) when not (Set.contains name scope) -> unsupported "non-local binding: %s" name
+        | Walk.Expression(ERead(_, _, true) | ECall(_, _, _, _, true)) -> unsupported "optional access"
+        | Walk.Expression(EAssign(EVar _, _)) -> ()
+        | Walk.Expression(EAssign _) -> unsupported "non-binding assignment"
+        | Walk.Expression(EObject _) -> unsupported "object literal construction"
+        | Walk.Expression(EGlobalThis | EIntrinsic _ | EBuiltinCall _) -> unsupported "intrinsic or global binding context"
+        | Walk.Expression(EFunction _) | Walk.Statement(SFunctionDecl _) -> unsupported "nested function environment"
+        | Walk.Expression(EAwait _ | EYield _ | EYieldStar _) -> unsupported "suspension"
+        | Walk.Statement(SLoop(_, (ForOf | ForIn), _, _, _, _)) -> unsupported "iterator loop state"
+        | Walk.Statement(STry _) -> unsupported "exception handler state"
+        | Walk.Statement(SSwitch _) -> unsupported "switch dispatch"
+        | Walk.Statement(SWith _) -> unsupported "dynamic scope"
+        | Walk.Statement(SExportNamed _ | SExportDefault _) -> unsupported "module exports"
+        | _ -> ()
+        Walk.children push node
+        true) |> ignore
     readsReceiver
 
 let private tryTierEntry (fn: FuncDef) makeEntry =
@@ -1421,8 +1497,8 @@ let private tryTierEntry (fn: FuncDef) makeEntry =
         if paramSet.Count <> List.length parameters then unsupported "duplicate entry parameter"
         let scope = Set.union paramSet initialized
         let readsReceiver = checkTierBody scope body
-        let ctx = { emptyCtx with ScopeNames = scope; FromBaseline = true }
-        let lowered = lowerStmtList ctx body
+        let ctx = { emptyCtx () with ScopeNames = scope; FromBaseline = true }
+        let lowered = runLower (lowerStmtList ctx body)
         let withLocals =
             (initialized, lowered)
             ||> Set.foldBack (fun name rest -> bindLocal ctx name (HL.Lit HL.LUndefined) rest)

@@ -983,187 +983,19 @@ let private emitResyncFrameFromOwnRootFrame (buf: CodeBuffer) =
     patchRel32 buf donePatch buf.Position
     patchRel32 buf nonePatch buf.Position
 
-let rec private exprRefs (expr: Expr) =
-    seq {
-        match expr with
-        | EVar name -> yield name
-        | EObject props ->
-            for key, value in props do
-                match key with
-                | Computed keyExpr -> yield! exprRefs keyExpr
-                | _ -> ()
-                yield! exprRefs value
-        | EArray items
-        | ESequence items ->
-            for item in items do yield! exprRefs item
-        | EFunction _ -> ()
-        | ERead(baseExpr, Computed key, _)
-        | EDelete(baseExpr, Computed key) ->
-            yield! exprRefs baseExpr
-            yield! exprRefs key
-        | ERead(baseExpr, _, _)
-        | EDelete(baseExpr, _) -> yield! exprRefs baseExpr
-        | EWrite(baseExpr, Computed key, value, _) ->
-            yield! exprRefs baseExpr
-            yield! exprRefs key
-            yield! exprRefs value
-        | EWrite(baseExpr, _, value, _) ->
-            yield! exprRefs baseExpr
-            yield! exprRefs value
-        | ECall(target, thisArg, args, _, _) ->
-            yield! exprRefs target
-            match thisArg with Some thisExpr -> yield! exprRefs thisExpr | None -> ()
-            for arg in args do yield! exprRefs arg
-        | EBuiltinCall(_, args) ->
-            for arg in args do yield! exprRefs arg
-        | EAwait(_, inner)
-        | EYield(_, Some inner)
-        | EYieldStar(_, inner)
-        | EUnary(_, inner) ->
-            yield! exprRefs inner
-        | EBinary(_, a, b)
-        | EAssign(a, b) ->
-            yield! exprRefs a
-            yield! exprRefs b
-        | EConditional(cond, thn, els) ->
-            yield! exprRefs cond
-            yield! exprRefs thn
-            yield! exprRefs els
-        | ELiteral _
-        | EThis
-        | EGlobalThis
-        | EIntrinsic _
-        | EYield(_, None) -> ()
-    }
-
-let rec private stmtRefs (stmt: Stmt) =
-    seq {
-        match stmt with
-        | SExpr expr
-        | SThrow expr
-        | SExportDefault expr -> yield! exprRefs expr
-        | SReturn value ->
-            match value with
-            | Some expr -> yield! exprRefs expr
-            | None -> ()
-        | SBlock body
-        | SLabel(_, body) -> for stmt in body do yield! stmtRefs stmt
-        | SWith(expr, body) ->
-            yield! exprRefs expr
-            for stmt in body do yield! stmtRefs stmt
-        | SVarDecl decls ->
-            for decl in decls do
-                match decl.Value with Some expr -> yield! exprRefs expr | None -> ()
-        | SFunctionDecl(_, _) -> ()
-        | SIf(cond, thn, els) ->
-            yield! exprRefs cond
-            for stmt in thn do yield! stmtRefs stmt
-            match els with
-            | Some body -> for stmt in body do yield! stmtRefs stmt
-            | None -> ()
-        | STry(body, catchClause, finallyBody) ->
-            for stmt in body do yield! stmtRefs stmt
-            match catchClause with
-            | Some c -> for stmt in c.Body do yield! stmtRefs stmt
-            | None -> ()
-            match finallyBody with
-            | Some body -> for stmt in body do yield! stmtRefs stmt
-            | None -> ()
-        | SSwitch(expr, cases) ->
-            yield! exprRefs expr
-            for case in cases do
-                match case.Test with
-                | Some test -> yield! exprRefs test
-                | None -> ()
-                for stmt in case.Body do yield! stmtRefs stmt
-        | SLoop(_, _, init, cond, step, body) ->
-            match init with
-            | Some stmt -> yield! stmtRefs stmt
-            | None -> ()
-            match cond with
-            | Some expr -> yield! exprRefs expr
-            | None -> ()
-            match step with
-            | Some expr -> yield! exprRefs expr
-            | None -> ()
-            for stmt in body do yield! stmtRefs stmt
-        | SBreak _
-        | SContinue _
-        | SExportNamed _ -> ()
-    }
-
-let rec private stmtDecls (stmt: Stmt) =
-    seq {
-        match stmt with
-        | SVarDecl decls ->
-            for decl in decls do yield decl.Name
-        | SFunctionDecl(name, _) -> yield name
-        | SBlock body
-        | SLabel(_, body)
-        | SWith(_, body) -> for stmt in body do yield! stmtDecls stmt
-        | SIf(_, thn, els) ->
-            for stmt in thn do yield! stmtDecls stmt
-            match els with
-            | Some body -> for stmt in body do yield! stmtDecls stmt
-            | None -> ()
-        | STry(body, catchClause, finallyBody) ->
-            for stmt in body do yield! stmtDecls stmt
-            match catchClause with
-            | Some c ->
-                match c.Binding with
-                | Some name -> yield name
-                | None -> ()
-                for stmt in c.Body do yield! stmtDecls stmt
-            | None -> ()
-            match finallyBody with
-            | Some body -> for stmt in body do yield! stmtDecls stmt
-            | None -> ()
-        | SSwitch(_, cases) ->
-            for case in cases do
-                for stmt in case.Body do yield! stmtDecls stmt
-        | SLoop(_, _, init, _, _, body) ->
-            match init with
-            | Some stmt -> yield! stmtDecls stmt
-            | None -> ()
-            for stmt in body do yield! stmtDecls stmt
+/// Visit declarations in slot order: a catch parameter follows the protected
+/// body and precedes its handler's locals. Never enter a nested function.
+let private iterDeclarations varsOnly body add =
+    Walk.run (Walk.body body) (fun push node ->
+        match node with
+        | Walk.Declaration d -> if not varsOnly || d.Kind = Var then add d.Name
+        | Walk.Statement(SFunctionDecl(name, _)) -> if not varsOnly then add name
+        | Walk.Catch c ->
+            if not varsOnly then Option.iter add c.Binding
+            Walk.body c.Body push
+        | Walk.Statement _ -> Walk.children push node
         | _ -> ()
-    }
-
-let rec private stmtVarDecls (stmt: Stmt) =
-    seq {
-        match stmt with
-        | SVarDecl decls ->
-            for decl in decls do
-                if decl.Kind = Var then yield decl.Name
-        | SBlock body
-        | SLabel(_, body)
-        | SWith(_, body) -> for stmt in body do yield! stmtVarDecls stmt
-        | SIf(_, thn, els) ->
-            for stmt in thn do yield! stmtVarDecls stmt
-            match els with
-            | Some body -> for stmt in body do yield! stmtVarDecls stmt
-            | None -> ()
-        | STry(body, catchClause, finallyBody) ->
-            for stmt in body do yield! stmtVarDecls stmt
-            match catchClause with
-            | Some c -> for stmt in c.Body do yield! stmtVarDecls stmt
-            | None -> ()
-            match finallyBody with
-            | Some body -> for stmt in body do yield! stmtVarDecls stmt
-            | None -> ()
-        | SSwitch(_, cases) ->
-            for case in cases do
-                for stmt in case.Body do yield! stmtVarDecls stmt
-        | SLoop(_, _, init, _, _, body) ->
-            match init with
-            | Some stmt -> yield! stmtVarDecls stmt
-            | None -> ()
-            for stmt in body do yield! stmtVarDecls stmt
-        | _ -> ()
-    }
-
-let private referencedNamesOfFunc (fn: FuncDef) =
-    fn.Body |> Seq.collect stmtRefs |> Set.ofSeq
+        true) |> ignore
 
 let private tryRestFrameReadIndexExpr expr =
     match expr with
@@ -1203,138 +1035,32 @@ let private computeRestFrameReadNames (fn: FuncDef) =
                 tryRestFrameReadIndexExpr keyExpr |> Option.isSome
             | _ -> false
 
-        let rec mentionsCandidate expr =
-            match expr with
-            | EVar name -> Set.contains name candidates
-            | EFunction _ -> false
-            | EObject props ->
-                props
-                |> List.exists (fun (key, value) ->
-                    (match key with Computed keyExpr -> mentionsCandidate keyExpr | _ -> false) ||
-                    mentionsCandidate value)
-            | EArray items
-            | ESequence items -> List.exists mentionsCandidate items
-            | ERead(baseExpr, Computed keyExpr, _)
-            | EDelete(baseExpr, Computed keyExpr) ->
-                mentionsCandidate baseExpr || mentionsCandidate keyExpr
-            | ERead(baseExpr, _, _)
-            | EDelete(baseExpr, _) -> mentionsCandidate baseExpr
-            | EWrite(baseExpr, Computed keyExpr, value, _) ->
-                mentionsCandidate baseExpr || mentionsCandidate keyExpr || mentionsCandidate value
-            | EWrite(baseExpr, _, value, _) ->
-                mentionsCandidate baseExpr || mentionsCandidate value
-            | ECall(target, thisArg, args, _, _) ->
-                mentionsCandidate target ||
-                (thisArg |> Option.exists mentionsCandidate) ||
-                List.exists mentionsCandidate args
-            | EBuiltinCall(_, args) -> List.exists mentionsCandidate args
-            | EAwait(_, inner)
-            | EYield(_, Some inner)
-            | EYieldStar(_, inner)
-            | EUnary(_, inner) ->
-                mentionsCandidate inner
-            | EBinary(_, a, b)
-            | EAssign(a, b) ->
-                mentionsCandidate a || mentionsCandidate b
-            | EConditional(cond, thn, els) ->
-                mentionsCandidate cond || mentionsCandidate thn || mentionsCandidate els
-            | ELiteral _
-            | EThis
-            | EGlobalThis
-            | EIntrinsic _
-            | EYield(_, None) -> false
+        let mentionsCandidate target =
+            not (Walk.run (Walk.single (Walk.Expression target)) (fun push node ->
+                match node with
+                | Walk.Expression(EVar name) -> not (Set.contains name candidates)
+                | Walk.Function _ -> true
+                | _ -> Walk.children push node; true))
 
-        let rec validateExpr expr =
-            if isAllowedRestRead expr then true
-            else
-                match expr with
-                | EVar name -> not (Set.contains name candidates)
-                | EFunction _ -> true
-                | EObject props ->
-                    props
-                    |> List.forall (fun (key, value) ->
-                        (match key with Computed keyExpr -> validateExpr keyExpr | _ -> true) &&
-                        validateExpr value)
-                | EArray items
-                | ESequence items -> List.forall validateExpr items
-                | ERead(baseExpr, Computed keyExpr, _)
-                | EDelete(baseExpr, Computed keyExpr) ->
-                    validateExpr baseExpr && validateExpr keyExpr
-                | ERead(baseExpr, _, _)
-                | EDelete(baseExpr, _) -> validateExpr baseExpr
-                | EWrite(baseExpr, Computed keyExpr, value, _) ->
-                    validateExpr baseExpr && validateExpr keyExpr && validateExpr value
-                | EWrite(baseExpr, _, value, _) ->
-                    validateExpr baseExpr && validateExpr value
-                | ECall(target, thisArg, args, _, _) ->
-                    validateExpr target &&
-                    (thisArg |> Option.forall validateExpr) &&
-                    List.forall validateExpr args
-                | EBuiltinCall(_, args) -> List.forall validateExpr args
-                | EAwait(_, inner)
-                | EYield(_, Some inner)
-                | EYieldStar(_, inner)
-                | EUnary(_, inner) ->
-                    validateExpr inner
-                | EBinary(_, a, b) ->
-                    validateExpr a && validateExpr b
-                | EAssign(target, value) ->
-                    not (mentionsCandidate target) && validateExpr value
-                | EConditional(cond, thn, els) ->
-                    validateExpr cond && validateExpr thn && validateExpr els
-                | ELiteral _
-                | EThis
-                | EGlobalThis
-                | EIntrinsic _
-                | EYield(_, None) -> true
-
-        let validateDecl decl =
-            if Set.contains decl.Name candidates then
-                match decl.Value with
-                | Some(EVar name) when decl.Name <> restName && name = restName -> true
-                | _ -> false
-            else
-                decl.Value |> Option.forall validateExpr
-
-        let rec validateStmt stmt =
-            match stmt with
-            | SExpr expr
-            | SThrow expr
-            | SExportDefault expr -> validateExpr expr
-            | SReturn value -> value |> Option.forall validateExpr
-            | SBlock body
-            | SLabel(_, body) -> List.forall validateStmt body
-            | SVarDecl decls -> List.forall validateDecl decls
-            | SFunctionDecl(name, _) -> not (Set.contains name candidates)
-            | SIf(cond, thn, els) ->
-                validateExpr cond &&
-                List.forall validateStmt thn &&
-                (els |> Option.forall (List.forall validateStmt))
-            | SBreak _
-            | SContinue _
-            | SExportNamed _ -> true
-            | STry(body, catchClause, finallyBody) ->
-                List.forall validateStmt body &&
-                (catchClause
-                 |> Option.forall (fun catch ->
-                     (catch.Binding |> Option.forall (fun name -> not (Set.contains name candidates))) &&
-                     List.forall validateStmt catch.Body)) &&
-                (finallyBody |> Option.forall (List.forall validateStmt))
-            | SSwitch(expr, cases) ->
-                validateExpr expr &&
-                (cases
-                 |> List.forall (fun case ->
-                     (case.Test |> Option.forall validateExpr) &&
-                     List.forall validateStmt case.Body))
-            | SLoop(_, _, init, cond, step, body) ->
-                (init |> Option.forall validateStmt) &&
-                (cond |> Option.forall validateExpr) &&
-                (step |> Option.forall validateExpr) &&
-                List.forall validateStmt body
-            | SWith(expr, body) ->
-                validateExpr expr && List.forall validateStmt body
-
-        if fn.Body |> List.forall validateStmt then candidates else Set.empty
+        let valid =
+            Walk.run (Walk.body fn.Body) (fun push node ->
+                match node with
+                | Walk.Expression e when isAllowedRestRead e -> true
+                | Walk.Expression(EVar name) | Walk.Statement(SFunctionDecl(name, _)) ->
+                    not (Set.contains name candidates)
+                | Walk.Expression(EAssign(target, value)) ->
+                    push (Walk.Expression value)
+                    not (mentionsCandidate target)
+                | Walk.Declaration d when Set.contains d.Name candidates ->
+                    match d.Value with
+                    | Some(EVar name) -> d.Name <> restName && name = restName
+                    | _ -> false
+                | Walk.Catch c ->
+                    Walk.body c.Body push
+                    Option.forall (fun n -> not (Set.contains n candidates)) c.Binding
+                | Walk.Function _ -> true
+                | _ -> Walk.children push node; true)
+        if valid then candidates else Set.empty
     | _ -> Set.empty
 
 [<Struct>]
@@ -1343,346 +1069,46 @@ type private FunctionChildRef = {
     Fn: FuncDef
 }
 
-let rec private addExprChildRefs (refs: ResizeArray<FunctionChildRef>) (expr: Expr) =
-    match expr with
-    | EFunction fn ->
-        refs.Add { DeclName = None; Fn = fn }
-    | EObject props ->
-        for key, value in props do
-            match key with
-            | Computed keyExpr -> addExprChildRefs refs keyExpr
-            | _ -> ()
-            addExprChildRefs refs value
-    | EArray items
-    | ESequence items ->
-        for item in items do addExprChildRefs refs item
-    | ERead(baseExpr, Computed key, _)
-    | EDelete(baseExpr, Computed key) ->
-        addExprChildRefs refs baseExpr
-        addExprChildRefs refs key
-    | ERead(baseExpr, _, _)
-    | EDelete(baseExpr, _) ->
-        addExprChildRefs refs baseExpr
-    | EWrite(baseExpr, Computed key, value, _) ->
-        addExprChildRefs refs baseExpr
-        addExprChildRefs refs key
-        addExprChildRefs refs value
-    | EWrite(baseExpr, _, value, _) ->
-        addExprChildRefs refs baseExpr
-        addExprChildRefs refs value
-    | ECall(ERead(baseExpr, Computed key, false), Some _, args, Method, _) ->
-        addExprChildRefs refs baseExpr
-        addExprChildRefs refs key
-        for arg in args do addExprChildRefs refs arg
-    | ECall(ERead(baseExpr, _, false), Some _, args, Method, _) ->
-        addExprChildRefs refs baseExpr
-        for arg in args do addExprChildRefs refs arg
-    | ECall(target, thisArg, args, _, _) ->
-        addExprChildRefs refs target
-        match thisArg with
-        | Some thisExpr -> addExprChildRefs refs thisExpr
-        | None -> ()
-        for arg in args do addExprChildRefs refs arg
-    | EBuiltinCall(_, args) ->
-        for arg in args do addExprChildRefs refs arg
-    | EAwait(_, inner)
-    | EYield(_, Some inner)
-    | EYieldStar(_, inner)
-    | EUnary(_, inner) ->
-        addExprChildRefs refs inner
-    | EBinary(_, a, b)
-    | EAssign(a, b) ->
-        addExprChildRefs refs a
-        addExprChildRefs refs b
-    | EConditional(cond, thn, els) ->
-        addExprChildRefs refs cond
-        addExprChildRefs refs thn
-        addExprChildRefs refs els
-    | ELiteral _
-    | EVar _
-    | EThis
-    | EGlobalThis
-    | EIntrinsic _
-    | EYield(_, None) -> ()
-
-and private addStmtChildRefs (refs: ResizeArray<FunctionChildRef>) (stmt: Stmt) =
-    match stmt with
-    | SExpr expr
-    | SThrow expr
-    | SExportDefault expr ->
-        addExprChildRefs refs expr
-    | SReturn value ->
-        match value with
-        | Some expr -> addExprChildRefs refs expr
-        | None -> ()
-    | SBlock body
-    | SLabel(_, body) ->
-        for stmt in body do addStmtChildRefs refs stmt
-    | SWith(expr, body) ->
-        addExprChildRefs refs expr
-        for stmt in body do addStmtChildRefs refs stmt
-    | SVarDecl decls ->
-        for decl in decls do
-            match decl.Value with
-            | Some expr -> addExprChildRefs refs expr
-            | None -> ()
-    | SFunctionDecl(name, fn) ->
-        refs.Add { DeclName = Some name; Fn = fn }
-    | SIf(cond, thn, els) ->
-        addExprChildRefs refs cond
-        for stmt in thn do addStmtChildRefs refs stmt
-        match els with
-        | Some body -> for stmt in body do addStmtChildRefs refs stmt
-        | None -> ()
-    | STry(body, catchClause, finallyBody) ->
-        for stmt in body do addStmtChildRefs refs stmt
-        match catchClause with
-        | Some c -> for stmt in c.Body do addStmtChildRefs refs stmt
-        | None -> ()
-        match finallyBody with
-        | Some body -> for stmt in body do addStmtChildRefs refs stmt
-        | None -> ()
-    | SSwitch(expr, cases) ->
-        addExprChildRefs refs expr
-        for case in cases do
-            match case.Test with
-            | Some test -> addExprChildRefs refs test
-            | None -> ()
-            for stmt in case.Body do addStmtChildRefs refs stmt
-    | SLoop(_, _, init, cond, step, body) ->
-        match init with
-        | Some stmt -> addStmtChildRefs refs stmt
-        | None -> ()
-        match cond with
-        | Some expr -> addExprChildRefs refs expr
-        | None -> ()
-        match step with
-        | Some expr -> addExprChildRefs refs expr
-        | None -> ()
-        for stmt in body do addStmtChildRefs refs stmt
-    | SBreak _
-    | SContinue _
-    | SExportNamed _ -> ()
-
-let private bodyChildRefs (body: Stmt list) =
+let private bodyChildRefs body =
     let refs = ResizeArray<FunctionChildRef>()
-    for stmt in body do
-        addStmtChildRefs refs stmt
+    Walk.run (Walk.body body) (fun push node ->
+        match node with
+        | Walk.Statement(SFunctionDecl(name, fn)) -> refs.Add { DeclName = Some name; Fn = fn }
+        | Walk.Function fn -> refs.Add { DeclName = None; Fn = fn }
+        | _ -> Walk.scopeChildren push node
+        true) |> ignore
     refs
 
-let private childFunctionReferencesAny names (body: Stmt list) =
-    if Set.isEmpty names then false
-    else
-        let rec functionReferencesAnyRecursive (fn: FuncDef) =
-            let refs = referencedNamesOfFunc fn
-            not (Set.isEmpty (Set.intersect names refs)) ||
-            (bodyChildRefs fn.Body
-             |> Seq.exists (fun child -> functionReferencesAnyRecursive child.Fn))
-        body
-        |> bodyChildRefs
-        |> Seq.exists (fun child -> functionReferencesAnyRecursive child.Fn)
+let private childFunctionReferencesAny names body =
+    if Set.isEmpty names then false else
+    let pending = Stack<FuncDef>()
+    let addChildren body =
+        let children = bodyChildRefs body
+        for i = children.Count - 1 downto 0 do pending.Push children.[i].Fn
+    addChildren body
+    let mutable found = false
+    while not found && pending.Count <> 0 do
+        let fn = pending.Pop()
+        found <- not (Walk.run (Walk.body fn.Body) (fun push node ->
+            match node with
+            | Walk.Expression(EVar name) -> not (Set.contains name names)
+            | Walk.Function _ -> true
+            | _ -> Walk.children push node; true))
+        if not found then addChildren fn.Body
+    found
 
-let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) =
-    match expr with
-    | EVar name ->
-        Set.add name acc
-    | ECall(EVar _, thisArg, args, _, _) ->
-        let acc =
-            match thisArg with
-            | Some expr -> collectEscapingFunctionRefsExpr acc expr
-            | None -> acc
-        List.fold collectEscapingFunctionRefsExpr acc args
-    | EFunction _ ->
-        acc
-    | EObject props ->
-        (acc, props)
-        ||> List.fold (fun acc (key, value) ->
-            let acc =
-                match key with
-                | Computed keyExpr -> collectEscapingFunctionRefsExpr acc keyExpr
-                | _ -> acc
-            collectEscapingFunctionRefsExpr acc value)
-    | EArray items
-    | ESequence items ->
-        List.fold collectEscapingFunctionRefsExpr acc items
-    | ERead(baseExpr, Computed key, _)
-    | EDelete(baseExpr, Computed key) ->
-        collectEscapingFunctionRefsExpr (collectEscapingFunctionRefsExpr acc baseExpr) key
-    | ERead(baseExpr, _, _)
-    | EDelete(baseExpr, _) ->
-        collectEscapingFunctionRefsExpr acc baseExpr
-    | EWrite(baseExpr, Computed key, value, _) ->
-        collectEscapingFunctionRefsExpr acc baseExpr
-        |> fun acc -> collectEscapingFunctionRefsExpr acc key
-        |> fun acc -> collectEscapingFunctionRefsExpr acc value
-    | EWrite(baseExpr, _, value, _) ->
-        collectEscapingFunctionRefsExpr acc baseExpr
-        |> fun acc -> collectEscapingFunctionRefsExpr acc value
-    | ECall(target, thisArg, args, _, _) ->
-        let acc = collectEscapingFunctionRefsExpr acc target
-        let acc =
-            match thisArg with
-            | Some expr -> collectEscapingFunctionRefsExpr acc expr
-            | None -> acc
-        List.fold collectEscapingFunctionRefsExpr acc args
-    | EBuiltinCall(_, args) ->
-        List.fold collectEscapingFunctionRefsExpr acc args
-    | EAwait(_, inner)
-    | EYield(_, Some inner)
-    | EYieldStar(_, inner)
-    | EUnary(_, inner) ->
-        collectEscapingFunctionRefsExpr acc inner
-    | EBinary(_, a, b)
-    | EAssign(a, b) ->
-        collectEscapingFunctionRefsExpr acc a
-        |> fun acc -> collectEscapingFunctionRefsExpr acc b
-    | EConditional(cond, thn, els) ->
-        collectEscapingFunctionRefsExpr acc cond
-        |> fun acc -> collectEscapingFunctionRefsExpr acc thn
-        |> fun acc -> collectEscapingFunctionRefsExpr acc els
-    | ELiteral _
-    | EThis
-    | EGlobalThis
-    | EIntrinsic _
-    | EYield(_, None) ->
-        acc
-
-let rec private collectEscapingFunctionRefsStmt (acc: Set<string>) (stmt: Stmt) =
-    match stmt with
-    | SExpr expr
-    | SThrow expr
-    | SExportDefault expr ->
-        collectEscapingFunctionRefsExpr acc expr
-    | SReturn(Some expr) ->
-        collectEscapingFunctionRefsExpr acc expr
-    | SVarDecl decls ->
-        (acc, decls)
-        ||> List.fold (fun acc decl ->
-            match decl.Value with
-            | Some expr -> collectEscapingFunctionRefsExpr acc expr
-            | None -> acc)
-    | SBlock body
-    | SLabel(_, body) ->
-        List.fold collectEscapingFunctionRefsStmt acc body
-    | SWith(expr, body) ->
-        let acc = collectEscapingFunctionRefsExpr acc expr
-        List.fold collectEscapingFunctionRefsStmt acc body
-    | SIf(cond, thn, els) ->
-        let acc = collectEscapingFunctionRefsExpr acc cond
-        let acc = List.fold collectEscapingFunctionRefsStmt acc thn
-        els |> Option.map (List.fold collectEscapingFunctionRefsStmt acc) |> Option.defaultValue acc
-    | STry(body, catchClause, finallyBody) ->
-        let acc = List.fold collectEscapingFunctionRefsStmt acc body
-        let acc =
-            match catchClause with
-            | Some c -> List.fold collectEscapingFunctionRefsStmt acc c.Body
-            | None -> acc
-        finallyBody |> Option.map (List.fold collectEscapingFunctionRefsStmt acc) |> Option.defaultValue acc
-    | SSwitch(expr, cases) ->
-        let acc = collectEscapingFunctionRefsExpr acc expr
-        (acc, cases)
-        ||> List.fold (fun acc case ->
-            let acc = case.Test |> Option.map (collectEscapingFunctionRefsExpr acc) |> Option.defaultValue acc
-            List.fold collectEscapingFunctionRefsStmt acc case.Body)
-    | SLoop(_, _, init, cond, step, body) ->
-        let acc = init |> Option.map (collectEscapingFunctionRefsStmt acc) |> Option.defaultValue acc
-        let acc = cond |> Option.map (collectEscapingFunctionRefsExpr acc) |> Option.defaultValue acc
-        let acc = step |> Option.map (collectEscapingFunctionRefsExpr acc) |> Option.defaultValue acc
-        List.fold collectEscapingFunctionRefsStmt acc body
-    | SFunctionDecl _
-    | SReturn None
-    | SBreak _
-    | SContinue _
-    | SExportNamed _ ->
-        acc
-
-let private collectEscapingFunctionRefs (body: Stmt list) =
-    List.fold collectEscapingFunctionRefsStmt Set.empty body
-
-let rec private exprHasChildFunction (expr: Expr) =
-    match expr with
-    | EFunction _ -> true
-    | EObject props ->
-        props
-        |> List.exists (fun (key, value) ->
-            (match key with Computed keyExpr -> exprHasChildFunction keyExpr | _ -> false)
-            || exprHasChildFunction value)
-    | EArray items
-    | ESequence items -> items |> List.exists exprHasChildFunction
-    | ERead(baseExpr, Computed key, _)
-    | EDelete(baseExpr, Computed key) ->
-        exprHasChildFunction baseExpr || exprHasChildFunction key
-    | ERead(baseExpr, _, _)
-    | EDelete(baseExpr, _) ->
-        exprHasChildFunction baseExpr
-    | EWrite(baseExpr, Computed key, value, _) ->
-        exprHasChildFunction baseExpr || exprHasChildFunction key || exprHasChildFunction value
-    | EWrite(baseExpr, _, value, _) ->
-        exprHasChildFunction baseExpr || exprHasChildFunction value
-    | ECall(ERead(baseExpr, Computed key, false), Some _, args, Method, _) ->
-        exprHasChildFunction baseExpr || exprHasChildFunction key || List.exists exprHasChildFunction args
-    | ECall(ERead(baseExpr, _, false), Some _, args, Method, _) ->
-        exprHasChildFunction baseExpr || List.exists exprHasChildFunction args
-    | ECall(target, thisArg, args, _, _) ->
-        exprHasChildFunction target
-        || (thisArg |> Option.exists exprHasChildFunction)
-        || List.exists exprHasChildFunction args
-    | EBuiltinCall(_, args) ->
-        List.exists exprHasChildFunction args
-    | EAwait(_, inner)
-    | EYield(_, Some inner)
-    | EYieldStar(_, inner)
-    | EUnary(_, inner) ->
-        exprHasChildFunction inner
-    | EBinary(_, a, b)
-    | EAssign(a, b) ->
-        exprHasChildFunction a || exprHasChildFunction b
-    | EConditional(cond, thn, els) ->
-        exprHasChildFunction cond || exprHasChildFunction thn || exprHasChildFunction els
-    | ELiteral _
-    | EVar _
-    | EThis
-    | EGlobalThis
-    | EIntrinsic _
-    | EYield(_, None) -> false
-
-let rec private stmtHasChildFunction (stmt: Stmt) =
-    match stmt with
-    | SExpr expr
-    | SThrow expr
-    | SExportDefault expr ->
-        exprHasChildFunction expr
-    | SReturn value ->
-        value |> Option.exists exprHasChildFunction
-    | SBlock body
-    | SLabel(_, body) ->
-        List.exists stmtHasChildFunction body
-    | SWith(expr, body) ->
-        exprHasChildFunction expr || List.exists stmtHasChildFunction body
-    | SVarDecl decls ->
-        decls |> List.exists (fun decl -> decl.Value |> Option.exists exprHasChildFunction)
-    | SFunctionDecl _ -> true
-    | SIf(cond, thn, els) ->
-        exprHasChildFunction cond
-        || List.exists stmtHasChildFunction thn
-        || (els |> Option.exists (List.exists stmtHasChildFunction))
-    | STry(body, catchClause, finallyBody) ->
-        List.exists stmtHasChildFunction body
-        || (catchClause |> Option.exists (fun c -> List.exists stmtHasChildFunction c.Body))
-        || (finallyBody |> Option.exists (List.exists stmtHasChildFunction))
-    | SSwitch(expr, cases) ->
-        exprHasChildFunction expr
-        || (cases |> List.exists (fun case ->
-            (case.Test |> Option.exists exprHasChildFunction)
-            || List.exists stmtHasChildFunction case.Body))
-    | SLoop(_, _, init, cond, step, body) ->
-        (init |> Option.exists stmtHasChildFunction)
-        || (cond |> Option.exists exprHasChildFunction)
-        || (step |> Option.exists exprHasChildFunction)
-        || List.exists stmtHasChildFunction body
-    | SBreak _
-    | SContinue _
-    | SExportNamed _ -> false
+let private collectEscapingFunctionRefs body =
+    let mutable names = Set.empty
+    Walk.run (Walk.body body) (fun push node ->
+        match node with
+        | Walk.Expression(EVar name) -> names <- Set.add name names
+        | Walk.Function _ -> ()
+        | Walk.Expression(ECall(EVar _, receiver, args, _, _)) ->
+            receiver |> Option.iter (Walk.Expression >> push)
+            for arg in args do push (Walk.Expression arg)
+        | _ -> Walk.children push node
+        true) |> ignore
+    names
 
 let private hoistedFunctionDecls (body: Stmt list) =
     let children = bodyChildRefs body
@@ -1705,261 +1131,25 @@ let private differenceNameHashSet (left: HashSet<string>) (right: HashSet<string
     result.ExceptWith(right)
     result
 
-let rec private collectLayoutExprInfo
-    (childFns: ResizeArray<FuncDef>)
-    (refs: HashSet<string>)
-    (expr: Expr)
-    =
-    match expr with
-    | EVar name ->
-        refs.Add name |> ignore
-    | EObject props ->
-        for key, value in props do
-            match key with
-            | Computed keyExpr -> collectLayoutExprInfo childFns refs keyExpr
-            | _ -> ()
-            collectLayoutExprInfo childFns refs value
-    | EArray items
-    | ESequence items ->
-        for item in items do collectLayoutExprInfo childFns refs item
-    | EFunction fn ->
-        childFns.Add fn
-    | ERead(baseExpr, Computed key, _)
-    | EDelete(baseExpr, Computed key) ->
-        collectLayoutExprInfo childFns refs baseExpr
-        collectLayoutExprInfo childFns refs key
-    | ERead(baseExpr, _, _)
-    | EDelete(baseExpr, _) ->
-        collectLayoutExprInfo childFns refs baseExpr
-    | EWrite(baseExpr, Computed key, value, _) ->
-        collectLayoutExprInfo childFns refs baseExpr
-        collectLayoutExprInfo childFns refs key
-        collectLayoutExprInfo childFns refs value
-    | EWrite(baseExpr, _, value, _) ->
-        collectLayoutExprInfo childFns refs baseExpr
-        collectLayoutExprInfo childFns refs value
-    | ECall(ERead(baseExpr, Computed key, false), Some _, args, Method, _) ->
-        collectLayoutExprInfo childFns refs baseExpr
-        collectLayoutExprInfo childFns refs key
-        for arg in args do collectLayoutExprInfo childFns refs arg
-    | ECall(ERead(baseExpr, _, false), Some _, args, Method, _) ->
-        collectLayoutExprInfo childFns refs baseExpr
-        for arg in args do collectLayoutExprInfo childFns refs arg
-    | ECall(target, thisArg, args, _, _) ->
-        collectLayoutExprInfo childFns refs target
-        match thisArg with
-        | Some thisExpr -> collectLayoutExprInfo childFns refs thisExpr
-        | None -> ()
-        for arg in args do collectLayoutExprInfo childFns refs arg
-    | EBuiltinCall(_, args) ->
-        for arg in args do collectLayoutExprInfo childFns refs arg
-    | EAwait(_, inner)
-    | EYield(_, Some inner)
-    | EYieldStar(_, inner)
-    | EUnary(_, inner) ->
-        collectLayoutExprInfo childFns refs inner
-    | EBinary(_, a, b)
-    | EAssign(a, b) ->
-        collectLayoutExprInfo childFns refs a
-        collectLayoutExprInfo childFns refs b
-    | EConditional(cond, thn, els) ->
-        collectLayoutExprInfo childFns refs cond
-        collectLayoutExprInfo childFns refs thn
-        collectLayoutExprInfo childFns refs els
-    | ELiteral _
-    | EThis
-    | EGlobalThis
-    | EIntrinsic _
-    | EYield(_, None) -> ()
-
-and private collectLayoutStmtInfo
-    (childFns: ResizeArray<FuncDef>)
-    (refs: HashSet<string>)
-    (stmt: Stmt)
-    =
-    match stmt with
-    | SExpr expr
-    | SThrow expr
-    | SExportDefault expr ->
-        collectLayoutExprInfo childFns refs expr
-    | SReturn value ->
-        match value with
-        | Some expr -> collectLayoutExprInfo childFns refs expr
-        | None -> ()
-    | SBlock body
-    | SLabel(_, body) ->
-        for stmt in body do collectLayoutStmtInfo childFns refs stmt
-    | SWith(expr, body) ->
-        collectLayoutExprInfo childFns refs expr
-        for stmt in body do collectLayoutStmtInfo childFns refs stmt
-    | SVarDecl decls ->
-        for decl in decls do
-            match decl.Value with
-            | Some expr -> collectLayoutExprInfo childFns refs expr
-            | None -> ()
-    | SFunctionDecl(_, fn) ->
-        childFns.Add fn
-    | SIf(cond, thn, els) ->
-        collectLayoutExprInfo childFns refs cond
-        for stmt in thn do collectLayoutStmtInfo childFns refs stmt
-        match els with
-        | Some body -> for stmt in body do collectLayoutStmtInfo childFns refs stmt
-        | None -> ()
-    | STry(body, catchClause, finallyBody) ->
-        for stmt in body do collectLayoutStmtInfo childFns refs stmt
-        match catchClause with
-        | Some c -> for stmt in c.Body do collectLayoutStmtInfo childFns refs stmt
-        | None -> ()
-        match finallyBody with
-        | Some body -> for stmt in body do collectLayoutStmtInfo childFns refs stmt
-        | None -> ()
-    | SSwitch(expr, cases) ->
-        collectLayoutExprInfo childFns refs expr
-        for case in cases do
-            match case.Test with
-            | Some test -> collectLayoutExprInfo childFns refs test
-            | None -> ()
-            for stmt in case.Body do collectLayoutStmtInfo childFns refs stmt
-    | SLoop(_, _, init, cond, step, body) ->
-        match init with
-        | Some stmt -> collectLayoutStmtInfo childFns refs stmt
-        | None -> ()
-        match cond with
-        | Some expr -> collectLayoutExprInfo childFns refs expr
-        | None -> ()
-        match step with
-        | Some expr -> collectLayoutExprInfo childFns refs expr
-        | None -> ()
-        for stmt in body do collectLayoutStmtInfo childFns refs stmt
-    | SBreak _
-    | SContinue _
-    | SExportNamed _ -> ()
-
 let private collectLayoutBodyInfo (body: Stmt list) =
     let childFns = ResizeArray<FuncDef>()
     let refs = newNameHashSet()
-    for stmt in body do
-        collectLayoutStmtInfo childFns refs stmt
+    Walk.run (Walk.body body) (fun push node ->
+        match node with
+        | Walk.Function fn -> childFns.Add fn
+        | Walk.Expression(EVar name) -> refs.Add name |> ignore
+        | _ -> Walk.scopeChildren push node
+        true) |> ignore
     childFns.ToArray(), refs
-
-let rec private collectDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
-    match stmt with
-    | SVarDecl vars ->
-        for decl in vars do decls.Add decl.Name |> ignore
-    | SFunctionDecl(name, _) ->
-        decls.Add name |> ignore
-    | SBlock body
-    | SLabel(_, body)
-    | SWith(_, body) ->
-        for stmt in body do collectDeclsInto decls stmt
-    | SIf(_, thn, els) ->
-        for stmt in thn do collectDeclsInto decls stmt
-        match els with
-        | Some body -> for stmt in body do collectDeclsInto decls stmt
-        | None -> ()
-    | STry(body, catchClause, finallyBody) ->
-        for stmt in body do collectDeclsInto decls stmt
-        match catchClause with
-        | Some c ->
-            match c.Binding with
-            | Some name -> decls.Add name |> ignore
-            | None -> ()
-            for stmt in c.Body do collectDeclsInto decls stmt
-        | None -> ()
-        match finallyBody with
-        | Some body -> for stmt in body do collectDeclsInto decls stmt
-        | None -> ()
-    | SSwitch(_, cases) ->
-        for case in cases do
-            for stmt in case.Body do collectDeclsInto decls stmt
-    | SLoop(_, _, init, _, _, body) ->
-        match init with
-        | Some stmt -> collectDeclsInto decls stmt
-        | None -> ()
-        for stmt in body do collectDeclsInto decls stmt
-    | _ -> ()
-
-/// The same names `collectDeclsInto` collects, in JsIR declaration order.
-/// Frame slot order comes from the IR; nothing sorts or prefix-matches names.
-let rec private collectDeclOrderInto (order: ResizeArray<string>) (seen: HashSet<string>) (stmt: Stmt) =
-    let add (name: string) =
-        if seen.Add name then order.Add name
-    match stmt with
-    | SVarDecl vars ->
-        for decl in vars do add decl.Name
-    | SFunctionDecl(name, _) ->
-        add name
-    | SBlock body
-    | SLabel(_, body)
-    | SWith(_, body) ->
-        for stmt in body do collectDeclOrderInto order seen stmt
-    | SIf(_, thn, els) ->
-        for stmt in thn do collectDeclOrderInto order seen stmt
-        match els with
-        | Some body -> for stmt in body do collectDeclOrderInto order seen stmt
-        | None -> ()
-    | STry(body, catchClause, finallyBody) ->
-        for stmt in body do collectDeclOrderInto order seen stmt
-        match catchClause with
-        | Some c ->
-            match c.Binding with
-            | Some name -> add name
-            | None -> ()
-            for stmt in c.Body do collectDeclOrderInto order seen stmt
-        | None -> ()
-        match finallyBody with
-        | Some body -> for stmt in body do collectDeclOrderInto order seen stmt
-        | None -> ()
-    | SSwitch(_, cases) ->
-        for case in cases do
-            for stmt in case.Body do collectDeclOrderInto order seen stmt
-    | SLoop(_, _, init, _, _, body) ->
-        match init with
-        | Some stmt -> collectDeclOrderInto order seen stmt
-        | None -> ()
-        for stmt in body do collectDeclOrderInto order seen stmt
-    | _ -> ()
-
-let rec private collectVarDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
-    match stmt with
-    | SVarDecl vars ->
-        for decl in vars do
-            if decl.Kind = Var then decls.Add decl.Name |> ignore
-    | SBlock body
-    | SLabel(_, body)
-    | SWith(_, body) ->
-        for stmt in body do collectVarDeclsInto decls stmt
-    | SIf(_, thn, els) ->
-        for stmt in thn do collectVarDeclsInto decls stmt
-        match els with
-        | Some body -> for stmt in body do collectVarDeclsInto decls stmt
-        | None -> ()
-    | STry(body, catchClause, finallyBody) ->
-        for stmt in body do collectVarDeclsInto decls stmt
-        match catchClause with
-        | Some c -> for stmt in c.Body do collectVarDeclsInto decls stmt
-        | None -> ()
-        match finallyBody with
-        | Some body -> for stmt in body do collectVarDeclsInto decls stmt
-        | None -> ()
-    | SSwitch(_, cases) ->
-        for case in cases do
-            for stmt in case.Body do collectVarDeclsInto decls stmt
-    | SLoop(_, _, init, _, _, body) ->
-        match init with
-        | Some stmt -> collectVarDeclsInto decls stmt
-        | None -> ()
-        for stmt in body do collectVarDeclsInto decls stmt
-    | _ -> ()
 
 let private collectBodyDecls (body: Stmt list) =
     let decls = newNameHashSet()
-    for stmt in body do collectDeclsInto decls stmt
+    iterDeclarations false body (fun name -> decls.Add name |> ignore)
     decls
 
 let private collectBodyVarDecls (body: Stmt list) =
     let decls = newNameHashSet()
-    for stmt in body do collectVarDeclsInto decls stmt
+    iterDeclarations true body (fun name -> decls.Add name |> ignore)
     decls
 
 
@@ -1972,7 +1162,7 @@ let private localNamesOfFuncFast (fn: FuncDef) =
     match fn.RestParameter with
     | Some name -> locals.Add name |> ignore
     | None -> ()
-    for stmt in fn.Body do collectDeclsInto locals stmt
+    iterDeclarations false fn.Body (fun name -> locals.Add name |> ignore)
     locals
 
 type private RawFunctionLayout = {
@@ -1986,34 +1176,45 @@ type private RawFunctionLayout = {
 }
 
 let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (body: Stmt list) =
-    let rec analyze hasParent fnOpt locals body =
-        let id = nextId.Value
-        nextId.Value <- nextId.Value + 1
-        let childFns, directRefs =
-            let childFns, directRefs = collectLayoutBodyInfo body
-            if not hasParent && childFns.Length = 0 then [||], emptyNameHashSet() else childFns, directRefs
-        let children = childFns |> Array.map (fun fn -> analyze true (Some fn) (localNamesOfFuncFast fn) fn.Body)
-        let capturedLocals = newNameHashSet()
-        let upwardRefs = newNameHashSet()
-        for name in directRefs do
-            if not (locals.Contains name) then upwardRefs.Add name |> ignore
-        for child in children do
-            for name in child.UpwardRefs do
-                if locals.Contains name then capturedLocals.Add name |> ignore
-                else upwardRefs.Add name |> ignore
-        {
-            Id = id
-            Fn = fnOpt
-            Locals = locals
-            DirectRefs = directRefs
-            UpwardRefs = upwardRefs
-            CapturedLocals = capturedLocals
-            Children = children
-        }
-    analyze false None locals body
+    // Allocate the child array on entry; publish upward captures only on exit.
+    let root = Array.zeroCreate<RawFunctionLayout> 1
+    let work = Stack<Choice<RawFunctionLayout array * int * FuncDef option, RawFunctionLayout>>()
+    work.Push(Choice1Of2(root, 0, None))
+    while work.Count > 0 do
+        match work.Pop() with
+        | Choice1Of2(target, slot, fnOpt) ->
+            let locals, body =
+                match fnOpt with Some fn -> localNamesOfFuncFast fn, fn.Body | None -> locals, body
+            let id = nextId.Value
+            nextId.Value <- id + 1
+            let childFns, refs = collectLayoutBodyInfo body
+            let directRefs = if fnOpt.IsNone && childFns.Length = 0 then emptyNameHashSet() else refs
+            let children = Array.zeroCreate childFns.Length
+            let upwardRefs = newNameHashSet()
+            for name in directRefs do
+                if not (locals.Contains name) then upwardRefs.Add name |> ignore
+            let node = {
+                Id = id; Fn = fnOpt; Locals = locals; DirectRefs = directRefs
+                UpwardRefs = upwardRefs; CapturedLocals = newNameHashSet(); Children = children
+            }
+            target.[slot] <- node
+            if childFns.Length > 0 then
+                work.Push(Choice2Of2 node)
+                for i = childFns.Length - 1 downto 0 do
+                    work.Push(Choice1Of2(children, i, Some childFns.[i]))
+        | Choice2Of2 node ->
+            for child in node.Children do
+                for name in child.UpwardRefs do
+                    if node.Locals.Contains name then node.CapturedLocals.Add name |> ignore
+                    else node.UpwardRefs.Add name |> ignore
+    root.[0]
 
 let private buildFunctionLayouts tiering rootRaw =
-    let rec build (ancestors: System.Collections.Generic.Dictionary<string, int> list) (raw: RawFunctionLayout) =
+    let root = Array.zeroCreate<FunctionLayout> 1
+    let work = Stack<struct (Dictionary<string, int> list * RawFunctionLayout * FunctionLayout array * int * Dictionary<FuncDef,FunctionLayout> option)>()
+    work.Push(struct ([], rootRaw, root, 0, None))
+    while work.Count > 0 do
+        let struct (ancestors, raw, target, slot, parentIndex) = work.Pop()
         let envSlots = System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
         raw.CapturedLocals |> Seq.iteri (fun i name -> envSlots.[name] <- i)
         let resolve name =
@@ -2040,14 +1241,9 @@ let private buildFunctionLayouts tiering rootRaw =
         // depth and breaks nested callbacks.
         let childAncestors =
             if envSlots.Count > 0 then envSlots :: ancestors else ancestors
-        let children = raw.Children |> Array.map (build childAncestors)
-        let childByFunction = System.Collections.Generic.Dictionary<FuncDef, FunctionLayout>(HashIdentity.Reference)
-        raw.Children
-        |> Array.iteri (fun i rawChild ->
-            match rawChild.Fn with
-            | Some fn -> childByFunction.[fn] <- children.[i]
-            | None -> ())
-        {
+        let children = Array.zeroCreate raw.Children.Length
+        let childByFunction = Dictionary<FuncDef, FunctionLayout>(HashIdentity.Reference)
+        let layout = {
             Id = raw.Id
             Function = raw.Fn
             Tiering = tiering
@@ -2059,7 +1255,13 @@ let private buildFunctionLayouts tiering rootRaw =
             ChildByFunction = childByFunction
             NeedsEnv = envSlots.Count > 0
         }
-    build [] rootRaw
+        target.[slot] <- layout
+        match raw.Fn, parentIndex with
+        | Some fn, Some index -> index.[fn] <- layout
+        | _ -> ()
+        for i = raw.Children.Length - 1 downto 0 do
+            work.Push(struct (childAncestors, raw.Children.[i], children, i, Some childByFunction))
+    root.[0]
 
 let private analyzeProgram tiering (program: Program) =
     let nextId = ref 0
@@ -2078,156 +1280,65 @@ let private analyzeProgram tiering (program: Program) =
     let raw = analyzeFunctionTree nextId rootLocals program.Body
     buildFunctionLayouts tiering raw
 
-let rec private exprValueStackSlots (expr: Expr) =
-    let cumulativeMax initial items =
-        let mutable maxSlots = initial
-        let mutable i = 0
-        for item in items do
-            let slots = initial + i + exprValueStackSlots item
-            if slots > maxSlots then maxSlots <- slots
-            i <- i + 1
-        maxSlots
-    match expr with
-    | ELiteral _
-    | EVar _
-    | EThis
-    | EGlobalThis
-    | EIntrinsic _
-    | EFunction _ -> 1
-    | ESequence items ->
-        match items with
-        | [] -> 1
-        | _ ->
-            let mutable maxSlots = 1
-            for item in items do
-                let slots = exprValueStackSlots item
-                if slots > maxSlots then maxSlots <- slots
-            maxSlots
-    | EObject props ->
-        match tryStaticObjectLiteralNames props with
-        | Some _ ->
-            let mutable maxSlots = 1
-            let mutable i = 0
-            for _, value in props do
-                let slots = i + exprValueStackSlots value
-                if slots > maxSlots then maxSlots <- slots
-                i <- i + 1
-            maxSlots
-        | None ->
-            let mutable maxSlots = 1
-            for key, value in props do
-                let slots =
-                    match key with
-                    | Computed keyExpr -> max (2 + exprValueStackSlots keyExpr) (3 + exprValueStackSlots value)
-                    | _ -> 2 + exprValueStackSlots value
-                if slots > maxSlots then maxSlots <- slots
-            maxSlots
-    | EArray items ->
-        max 1 (cumulativeMax 0 items)
-    | ERead(baseExpr, Computed key, _) ->
-        max (exprValueStackSlots baseExpr) (1 + exprValueStackSlots key)
-    | ERead(baseExpr, _, _) ->
-        exprValueStackSlots baseExpr
-    | EWrite(baseExpr, Computed key, value, _) ->
-        max (exprValueStackSlots baseExpr) (max (1 + exprValueStackSlots key) (2 + exprValueStackSlots value))
-    | EWrite(baseExpr, _, value, _) ->
-        max (exprValueStackSlots baseExpr) (1 + exprValueStackSlots value)
-    | EDelete(baseExpr, Computed key) ->
-        max (exprValueStackSlots baseExpr) (1 + exprValueStackSlots key)
-    | EDelete(baseExpr, _) ->
-        exprValueStackSlots baseExpr
-    | ECall(ERead(baseExpr, key, false), Some _, args, Method, _) ->
-        let readMax =
-            match key with
-            | Computed keyExpr -> max (exprValueStackSlots baseExpr) (2 + exprValueStackSlots keyExpr)
-            | _ -> max (exprValueStackSlots baseExpr) 2
-        max readMax (cumulativeMax 2 args)
-    | ECall(target, thisArg, args, _, _) ->
-        let targetMax = exprValueStackSlots target
-        let thisMax =
-            match thisArg with
-            | Some thisExpr -> 1 + exprValueStackSlots thisExpr
-            | None -> 2
-        max (max targetMax thisMax) (cumulativeMax 2 args)
-    | EBuiltinCall(_, args) ->
-        max 1 (cumulativeMax 0 args)
-    | EUnary(_, inner) ->
-        exprValueStackSlots inner
-    | EAwait(_, inner) ->
-        // As for a yield: the suspend passes (activation, site, operand) to the save builtin.
-        3 + exprValueStackSlots inner
-    | EYieldStar(_, inner) ->
-        // delegateBegin(iterable) is a call with the operand as its argument;
-        // delegateStep(record, activation) and the suspend need 4 slots.
-        max 4 (2 + exprValueStackSlots inner)
-    | EYield(_, inner) ->
-        // The suspend passes (activation, site, operand) to the save builtin on the eval stack.
-        3 + (inner |> Option.map exprValueStackSlots |> Option.defaultValue 1)
-    | EBinary((Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce), a, b) ->
-        max (exprValueStackSlots a) (exprValueStackSlots b)
-    | EBinary(_, a, b)
-    | EAssign(a, b) ->
-        max (exprValueStackSlots a) (1 + exprValueStackSlots b)
-    | EConditional(cond, thn, els) ->
-        max (exprValueStackSlots cond) (max (exprValueStackSlots thn) (exprValueStackSlots els))
-
-and private stmtValueStackSlots (stmt: Stmt) =
-    match stmt with
-    | SExpr expr
-    | SThrow expr
-    | SExportDefault expr ->
-        exprValueStackSlots expr
-    | SReturn value ->
-        value |> Option.map exprValueStackSlots |> Option.defaultValue 1
-    | SVarDecl decls ->
-        let mutable maxSlots = 1
-        for decl in decls do
-            match decl.Value with
-            | Some expr ->
-                let slots = exprValueStackSlots expr
-                if slots > maxSlots then maxSlots <- slots
-            | None -> ()
-        maxSlots
-    | SBlock body
-    | SLabel(_, body) ->
-        stmtListValueStackSlots body
-    | SWith(expr, body) ->
-        max (exprValueStackSlots expr) (stmtListValueStackSlots body)
-    | SIf(cond, thn, els) ->
-        max (exprValueStackSlots cond)
-            (max (stmtListValueStackSlots thn) (els |> Option.map stmtListValueStackSlots |> Option.defaultValue 1))
-    | STry(body, catchClause, finallyBody) ->
-        max (stmtListValueStackSlots body)
-            (max
-                (catchClause |> Option.map (fun c -> max 1 (stmtListValueStackSlots c.Body)) |> Option.defaultValue 1)
-                (finallyBody |> Option.map stmtListValueStackSlots |> Option.defaultValue 1))
-    | SSwitch(expr, cases) ->
-        let mutable caseMax = 1
-        for c in cases do
-            let testSlots = c.Test |> Option.map (fun test -> 1 + exprValueStackSlots test) |> Option.defaultValue 1
-            let bodySlots = stmtListValueStackSlots c.Body
-            let slots = max testSlots bodySlots
-            if slots > caseMax then caseMax <- slots
-        max (exprValueStackSlots expr) caseMax
-    | SLoop(_, kind, init, cond, step, body) ->
-        let initSlots = init |> Option.map stmtValueStackSlots |> Option.defaultValue 1
-        let condSlots = cond |> Option.map exprValueStackSlots |> Option.defaultValue 1
-        // for-of: forofOpen(source) is a call with the source as its argument;
-        // forofNext(record, index) / forofClose(record, flag) need 4 slots.
-        let condSlots = if kind = ForOf then max 4 (2 + condSlots) else condSlots
-        let stepSlots = step |> Option.map exprValueStackSlots |> Option.defaultValue 1
-        max initSlots (max condSlots (max stepSlots (stmtListValueStackSlots body)))
-    | SFunctionDecl _
-    | SBreak _
-    | SContinue _
-    | SExportNamed _ -> 1
-
-and private stmtListValueStackSlots (stmts: Stmt list) =
-    let mutable maxSlots = 1
-    for stmt in stmts do
-        let slots = stmtValueStackSlots stmt
-        if slots > maxSlots then maxSlots <- slots
-    maxSlots
+/// Each operand runs above a known number of values already on the eval
+/// stack. Propagate that offset downwards and take a single global maximum.
+let private stmtListValueStackSlots (stmts: Stmt list) =
+    let pending = Stack<struct (int * Walk.Node)>()
+    let mutable high = 1
+    let expr offset e = pending.Push(struct (offset, Walk.Expression e))
+    let stmt s = pending.Push(struct (0, Walk.Statement s))
+    let args offset items = List.iteri (fun i e -> expr (offset + i) e) items
+    List.iter stmt stmts
+    while pending.Count > 0 do
+        let struct (n, node) = pending.Pop()
+        high <- max high (n + 1)
+        match node with
+        | Walk.Expression e ->
+            match e with
+            | EVar _ | EThis | ELiteral _ | EFunction _ | EGlobalThis | EIntrinsic _ -> ()
+            | ESequence vs -> List.iter (expr n) vs
+            | EBuiltinCall(_, vs) | EArray vs -> args n vs
+            | EObject props ->
+                match tryStaticObjectLiteralNames props with
+                | Some _ -> props |> List.iteri (fun i (_, v) -> expr (n + i) v)
+                | None ->
+                    for k, v in props do
+                        match k with
+                        | Computed key -> expr (n + 2) key; expr (n + 3) v
+                        | _ -> expr (n + 2) v
+            | ERead(b,k,_) | EDelete(b,k) ->
+                expr n b
+                match k with Computed key -> expr (n + 1) key | _ -> ()
+            | EWrite(b,k,v,_) ->
+                expr n b
+                match k with
+                | Computed key -> expr (n + 1) key; expr (n + 2) v
+                | _ -> expr (n + 1) v
+            | ECall(ERead(b,k,false), Some _, vs, Method, _) ->
+                expr n b
+                match k with Computed key -> expr (n + 2) key | _ -> ()
+                high <- max high (n + 2)
+                args (n + 2) vs
+            | ECall(f,r,vs,_,_) ->
+                expr n f; Option.iter (expr (n + 1)) r
+                high <- max high (n + 2)
+                args (n + 2) vs
+            | EUnary(_,v) -> expr n v
+            | EAwait(_,v) -> expr (n + 3) v
+            | EYield(_,v) -> high <- max high (n + 4); Option.iter (expr (n + 3)) v
+            | EYieldStar(_,v) -> high <- max high (n + 4); expr (n + 2) v
+            | EBinary((Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce), a, b) -> expr n a; expr n b
+            | EBinary(_,a,b) | EAssign(a,b) -> expr n a; expr (n + 1) b
+            | EConditional(c,t,f) -> expr n c; expr n t; expr n f
+        | Walk.Statement(SSwitch(e,cases)) ->
+            expr 0 e
+            for c in cases do Option.iter (expr 1) c.Test; List.iter stmt c.Body
+        | Walk.Statement(SLoop(_,ForOf,i,c,step,body)) ->
+            high <- max high 4
+            Option.iter stmt i; Option.iter (expr 2) c; Option.iter (expr 0) step; List.iter stmt body
+        | Walk.Statement(SFunctionDecl _) -> ()
+        | _ -> Walk.children (fun child -> pending.Push(struct (0,child))) node
+    high
 
 let private taggedLiteralBits = function
     | LUndefined -> Some(int64 Js.Value.Tagged.jsUndefined)
@@ -8492,10 +7603,7 @@ let private declarationOrderedLocalNames (layout: FunctionLayout) (selfBinding: 
     selfBinding |> Option.iter add
     for name in parameters do add name
     restParameter |> Option.iter add
-    let declOrder = ResizeArray<string>()
-    let declSeen = newNameHashSet()
-    for stmt in body do collectDeclOrderInto declOrder declSeen stmt
-    for name in declOrder do add name
+    iterDeclarations false body add
     // Set-preserving safety net: any layout local the IR walk did not surface
     // still gets a slot rather than silently vanishing from the frame.
     for name in layout.Locals do add name
@@ -9116,24 +8224,19 @@ let private forLoopTargetName = function
     | Some(SExpr(EVar name)) -> Some name
     | _ -> None
 
-let rec private capturedLexicalDeclNames (emitter: ThreadedEmitter) (stmt: Stmt) =
-    seq {
-        match stmt with
-        | SVarDecl decls ->
-            for decl in decls do
-                match decl.Kind, bindingRef emitter decl.Name with
-                | Var, _ -> ()
-                | (Let | Const), LocalEnv _ -> yield decl.Name
-                | _ -> ()
-        | SBlock body ->
-            for stmt in body do yield! capturedLexicalDeclNames emitter stmt
-        | _ -> ()
-    }
-
 let private loopNeedsCapturedLexicalClone emitter init =
     match init with
-    | Some stmt -> capturedLexicalDeclNames emitter stmt |> Seq.isEmpty |> not
     | None -> false
+    | Some stmt ->
+        not (Walk.run (Walk.single (Walk.Statement stmt)) (fun push node ->
+            match node with
+            | Walk.Statement(SBlock body) -> Walk.body body push; true
+            | Walk.Statement(SVarDecl decls) ->
+                decls |> List.forall (fun decl ->
+                    match decl.Kind, bindingRef emitter decl.Name with
+                    | (Let | Const), LocalEnv _ -> false
+                    | _ -> true)
+            | _ -> true))
 
 /// At this point the iteration's step (for) or test (do/while) has already
 /// executed. There is no operand stack to translate. The canonical side entry
@@ -9374,6 +8477,35 @@ let private emitSuspendTail
         buf.Emit(BitConverter.GetBytes(int32 (stubPos - tablePos)))
     resumeEntryPos
 
+/// Parent emitters resume immediately after their child's last byte. The
+/// driver owns all descent, including eager compilation of nested functions.
+/// Never yield! a child here: that would nest MoveNext on the native stack.
+type private Emission = Emission of seq<Emission>
+
+let private runEmission (Emission root) =
+    let pending = Stack<IEnumerator<Emission>>()
+    pending.Push(root.GetEnumerator())
+    try
+        while pending.Count <> 0 do
+            let current = pending.Peek()
+            if current.MoveNext() then
+                let (Emission child) = current.Current
+                pending.Push(child.GetEnumerator())
+            else
+                pending.Pop().Dispose()
+    finally
+        while pending.Count <> 0 do pending.Pop().Dispose()
+
+let private suppressedEmission (emitter: ThreadedEmitter) child = Emission (seq {
+    emitFlushStackCache emitter
+    emitter.StackCacheSuppression <- emitter.StackCacheSuppression + 1
+    try
+        yield child
+        emitFlushStackCache emitter
+    finally
+        emitter.StackCacheSuppression <- emitter.StackCacheSuppression - 1
+})
+
 /// `await` outside an async function. In practice this is top-level await: the
 /// program body is not a suspendable function (no activation, no resume entry), so
 /// it cannot suspend. Synchronous peek instead: a fulfilled operand yields its value,
@@ -9381,9 +8513,9 @@ let private emitSuspendTail
 /// returning undefined - the rest of the script never runs. A proper implementation
 /// compiles the program body as a suspendable function driven like an async function
 /// (docs/SUSPENSION-DESIGN.md, Q8).
-let rec private emitTopLevelAwaitSyncPeekInline jit emitter awaited =
+let rec private emitTopLevelAwaitSyncPeekInline jit emitter awaited = Emission (seq {
     let awaitedTemp = "$b4$awaited"
-    emitExpr jit emitter awaited
+    yield emitExpr jit emitter awaited
     emitStoreTopToTempInline emitter awaitedTemp
 
     emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
@@ -9416,6 +8548,7 @@ let rec private emitTopLevelAwaitSyncPeekInline jit emitter awaited =
     let donePos = emitter.Buffer.Position
     patchRel32FromAfterOperand emitter throwDonePatch donePos
     patchRel32FromAfterOperand emitter resolvedDonePatch donePos
+})
 
 and private childLayoutForFunction (emitter: ThreadedEmitter) (fn: FuncDef) fallbackIndex =
     match emitter.Layout.ChildByFunction.TryGetValue fn with
@@ -9464,7 +8597,7 @@ and private compileFunctionBodyIntoSlot
     (funcIdx: int)
     (fn: FuncDef)
     (layout: FunctionLayout)
-    (activationLazy: bool) =
+    (activationLazy: bool) = Emission (seq {
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     // A generator is suspendable: one code blob, a normal entry and a resume entry
@@ -9590,7 +8723,7 @@ and private compileFunctionBodyIntoSlot
             if emitter.DeferFunctionBodies then Set.empty
             else collectEscapingFunctionRefs fn.Body
         for name, hoistedFn, childIndex in hoistedDecls do
-            emitFunctionObjectWithLayout
+            yield emitFunctionObjectWithLayout
                 jit
                 emitter
                 hoistedFn
@@ -9606,11 +8739,11 @@ and private compileFunctionBodyIntoSlot
         if suspend.IsSome && fn.PrologueLength > 0 then List.splitAt fn.PrologueLength fn.Body
         else [], fn.Body
     for stmt in prologue do
-        emitStmt jit emitter stmt
+        yield emitStmt jit emitter stmt
     suspend |> Option.iter (fun state -> emitSuspendStartSite jit emitter state)
 
     for stmt in body do
-        emitStmt jit emitter stmt
+        yield emitStmt jit emitter stmt
     emitPushUndefinedInline emitter
     emitFlushStackCache emitter
     let epiloguePos = emitter.Buffer.Position
@@ -9659,58 +8792,15 @@ and private compileFunctionBodyIntoSlot
         Js.Runtime.FuncTable.patch funcIdx stubAddr
     else
         Js.Runtime.FuncTable.patch funcIdx addr
-    funcIdx
+})
 
-and private compileFunctionBody
-    (jit: JitCompiler)
-    (profile: CompileProfileAccumulator option)
-    (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
-    (syncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option)
-    (lazyStubBatch: ResizeArray<string * int> option)
-    (deferFunctionBodies: bool)
-    (fn: FuncDef)
-    (layout: FunctionLayout)
-    (activationLazy: bool) =
+and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) = Emission (seq {
     let funcIdx = Js.Runtime.FuncTable.allocSlot()
-    // `length` and the source span (toString), read by FuncIdx: nothing per call or per closure.
     Js.Runtime.FuncTable.setMeta funcIdx fn.FormalLength fn.SourceId fn.SourceStart fn.SourceEnd
-    if deferFunctionBodies && activationLazy then
-        registerDeferredFunctionBody
-            jit
-            shapeRegistry
-            syncShapeTable
-            lazyStubBatch
-            deferFunctionBodies
-            funcIdx
-            fn
-            layout
+    if emitter.DeferFunctionBodies && activationLazy then
+        registerDeferredFunctionBody jit emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout
     else
-        compileFunctionBodyIntoSlot
-            jit
-            profile
-            shapeRegistry
-            syncShapeTable
-            lazyStubBatch
-            deferFunctionBodies
-            funcIdx
-            fn
-            layout
-            activationLazy
-        |> ignore
-    funcIdx
-
-and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) =
-    let funcIdx =
-        compileFunctionBody
-            jit
-            emitter.Profile
-            emitter.ShapeRegistry
-            emitter.SyncShapeTable
-            emitter.LazyStubBatch
-            emitter.DeferFunctionBodies
-            fn
-            childLayout
-            activationLazy
+        yield compileFunctionBodyIntoSlot jit emitter.Profile emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout activationLazy
     // `fn.name`: the source name, or the NamedEvaluation name the front-end inferred
     // from the binding context. Both ride on the FuncDef node — the label the
     // function is compiled under (canonicalFunctionName) is a separate question and
@@ -9728,11 +8818,13 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
         emitPushUndefinedInline emitter
         emitPushTempInline emitter coroFunctionTemp
         emitCallFromStackInline emitter 1 Plain
+})
 
-and private emitFunctionExpressionObject (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (activationLazy: bool) =
+and private emitFunctionExpressionObject (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (activationLazy: bool) = Emission (seq {
     let childLayout = childLayoutForFunction emitter fn emitter.NextChildIndex
     emitter.NextChildIndex <- emitter.NextChildIndex + 1
-    emitFunctionObjectWithLayout jit emitter fn childLayout activationLazy
+    yield emitFunctionObjectWithLayout jit emitter fn childLayout activationLazy
+})
 
 /// Return the value on top of the eval stack. Inside a try..finally the return is
 /// a recorded completion (the value moves to a rooted temp, so it survives whatever
@@ -9903,7 +8995,7 @@ and private emitYieldDelegate (jit: JitCompiler) (emitter: ThreadedEmitter) (sus
     emitReturnTopValueAbandoningEvalStack jit emitter
     patchRel32 emitter.Buffer donePatch emitter.Buffer.Position
 
-and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter) (inner: Expr) =
+and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter) (inner: Expr) = Emission (seq {
     match inner with
     | EVar name ->
         match bindingRef emitter name with
@@ -9913,11 +9005,12 @@ and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter)
             emitI32 emitter (getNameSymbol name)
             emitI64 emitter icSlotAddr
         | _ ->
-            emitExpr jit emitter inner
+            yield emitExpr jit emitter inner
     | _ ->
-        emitExpr jit emitter inner
+        yield emitExpr jit emitter inner
+})
 
-and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
+and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) = Emission (seq {
     match expr with
     | ELiteral lit ->
         match lit, taggedLiteralBits lit with
@@ -9938,9 +9031,9 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         | _ ->
             let leading, last = items |> List.rev |> fun xs -> List.rev xs.Tail, xs.Head
             for item in leading do
-                emitExpr jit emitter item
+                yield emitExpr jit emitter item
                 emitDropInline emitter
-            emitExpr jit emitter last
+            yield emitExpr jit emitter last
     | EThis ->
         emitPushThisInline emitter
     | EGlobalThis ->
@@ -9954,7 +9047,7 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         match staticDescriptor with
         | Some descriptorAddr ->
             for _, value in props do
-                withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
+                yield suppressedEmission emitter (emitExpr jit emitter value)
             emitObjectLiteralStaticInline emitter descriptorAddr
         | None ->
             emitThreadedCall emitter (getSemanticObjectWord jit)
@@ -9963,35 +9056,35 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
                 match key with
                 | Named name ->
                     let icSlotAddr = allocNamedWriteICSlot name
-                    withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
+                    yield suppressedEmission emitter (emitExpr jit emitter value)
                     emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
                     emitI32 emitter (propertyKeyOperand key)
                     emitI64 emitter icSlotAddr
                 | Computed((ELiteral(LString _)) as keyExpr) ->
-                    withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
-                    withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
+                    yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
+                    yield suppressedEmission emitter (emitExpr jit emitter value)
                     emitComputedWriteInline jit emitter key
                 | Computed keyExpr ->
-                    withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
-                    withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
+                    yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
+                    yield suppressedEmission emitter (emitExpr jit emitter value)
                     emitComputedWriteInline jit emitter key
                 | _ ->
                     withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
-                    withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
+                    yield suppressedEmission emitter (emitExpr jit emitter value)
                     emitThreadedCall emitter (getSemanticWriteWord jit)
                     emitI32 emitter (propertyKeyOperand key)
                 emitDropInline emitter
     | EArray items ->
         for item in items do
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter item)
+            yield suppressedEmission emitter (emitExpr jit emitter item)
         emitCreateArrayFromStackInline emitter items.Length
     | EFunction fn ->
-        emitFunctionExpressionObject jit emitter fn true
+        yield emitFunctionExpressionObject jit emitter fn true
     | ERead(baseExpr, key, isOptional) ->
         if (not isOptional) && tryEmitRestFrameReadInline emitter baseExpr key then
             ()
         else
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
+            yield suppressedEmission emitter (emitExpr jit emitter baseExpr)
             match key with
             | Named name ->
                 let icSlotAddr = allocNamedReadICSlot name
@@ -10000,19 +9093,19 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
                 let icSlotAddr = allocNamedReadICSlot name
                 emitNamedReadIC jit emitter (getNameSymbol name) icSlotAddr
             | Computed keyExpr ->
-                withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
+                yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
                 emitComputedReadInline jit emitter key
             | _ ->
                 withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
                 emitComputedReadInline jit emitter key
     | EWrite(baseExpr, key, value, _isStrict) ->
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
+        yield suppressedEmission emitter (emitExpr jit emitter baseExpr)
         match key with
-        | Computed((ELiteral(LString _)) as keyExpr) -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
-        | Computed keyExpr -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
+        | Computed((ELiteral(LString _)) as keyExpr) -> yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
+        | Computed keyExpr -> yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
         | Named _ -> ()
         | _ -> withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
+        yield suppressedEmission emitter (emitExpr jit emitter value)
         match key with
         | Computed _ ->
             emitComputedWriteInline jit emitter key
@@ -10025,13 +9118,13 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             emitThreadedCall emitter (getSemanticWriteWord jit)
             emitI32 emitter (propertyKeyOperand key)
     | EDelete(baseExpr, key) ->
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
+        yield suppressedEmission emitter (emitExpr jit emitter baseExpr)
         match key with
-        | Computed keyExpr -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
+        | Computed keyExpr -> yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
         | _ -> withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
         emitThreadedCall emitter (getPropertyDeleteKeyWord jit)
     | ECall(ERead(baseExpr, key, false), Some _, args, Method, _isOptional) ->
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
+        yield suppressedEmission emitter (emitExpr jit emitter baseExpr)
         match key with
         | Named name ->
             let icSlotAddr = allocNamedReadICSlot name
@@ -10040,45 +9133,45 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             let icSlotAddr = allocNamedReadICSlot name
             emitMethodNamedReadICInline emitter (getNameSymbol name) icSlotAddr
         | Computed keyExpr ->
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
+            yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
             emitMethodValueReadInline emitter
         | _ ->
             withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
             emitMethodValueReadInline emitter
         for arg in args do
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
+            yield suppressedEmission emitter (emitExpr jit emitter arg)
         emitCallFromStackInline emitter args.Length Method
     | ECall(target, thisArg, args, kind, _isOptional) ->
         match target with
         | EFunction fn ->
-            withStackCacheSuppressed emitter (fun () -> emitFunctionExpressionObject jit emitter fn false)
+            yield suppressedEmission emitter (emitFunctionExpressionObject jit emitter fn false)
         | ERead(EGlobalThis, Named name, false) ->
             emitGlobalBindingReadInline jit emitter name
-        | _ -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter target)
+        | _ -> yield suppressedEmission emitter (emitExpr jit emitter target)
         match thisArg with
         | Some thisExpr ->
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter thisExpr)
+            yield suppressedEmission emitter (emitExpr jit emitter thisExpr)
             for arg in args do
-                withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
+                yield suppressedEmission emitter (emitExpr jit emitter arg)
             emitCallFromStackInline emitter args.Length kind
         | None ->
             for arg in args do
-                withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
+                yield suppressedEmission emitter (emitExpr jit emitter arg)
             emitCallNoThisFromStackInline emitter args.Length kind
     | EBuiltinCall(name, args) ->
         match args with
         | [] ->
             emitNullaryBuiltinInline emitter name
         | [arg] ->
-            emitExpr jit emitter arg
+            yield emitExpr jit emitter arg
             emitUnaryBuiltinInline emitter name
         | [left; right] ->
-            emitExpr jit emitter left
-            emitExpr jit emitter right
+            yield emitExpr jit emitter left
+            yield emitExpr jit emitter right
             emitBinaryBuiltinInline emitter name false false
         | [_; _; _] | [_; _; _; _] ->
             for arg in args do
-                withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
+                yield suppressedEmission emitter (emitExpr jit emitter arg)
             emitFlushStackCache emitter
             emitThreadedCall emitter (getMultiArgBuiltinWord jit name args.Length)
         | _ ->
@@ -10092,109 +9185,109 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
     | EUnary(Js.Lang.Ast.Neg, inner) ->
         // Not `0 - x`: that is +0 for x = 0. A Smi other than 0 and the smallest one is
         // negated inline; the rest (-0, heap numbers, values to convert) is js_neg_runtime.
-        emitExpr jit emitter inner
+        yield emitExpr jit emitter inner
         emitUnaryBuiltinInline emitter "js_neg_runtime"
     | EUnary(Js.Lang.Ast.Pos, inner) ->
-        emitExpr jit emitter inner
+        yield emitExpr jit emitter inner
         emitUnaryBuiltinInline emitter "to_number_runtime"
     | EUnary(Js.Lang.Ast.Void, inner) ->
-        emitExpr jit emitter inner
+        yield emitExpr jit emitter inner
         emitDropPushUndefinedInline emitter
     | EUnary(Js.Lang.Ast.TypeOf, inner) ->
-        emitTypeofOperandValue jit emitter inner
+        yield emitTypeofOperandValue jit emitter inner
         emitThreadedCall emitter (getTypeofWord jit)
     | EUnary(op, inner) ->
         match tryGetUnaryBuiltinSpec op with
         | Some builtinName ->
-            emitExpr jit emitter inner
+            yield emitExpr jit emitter inner
             emitUnaryBuiltinInline emitter builtinName
         | None ->
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter inner)
+            yield suppressedEmission emitter (emitExpr jit emitter inner)
             match tryGetUnaryWordForOp jit op with
             | Some word -> emitThreadedCall emitter word
             | None ->
                 emitThreadedCall emitter (getSemanticUnaryWord jit)
                 emitI32 emitter (unaryOpcode op)
     | EBinary(Js.Lang.Ast.And, a, b) ->
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter a)
+        yield suppressedEmission emitter (emitExpr jit emitter a)
         let falsePatch = emitAndKeepFalseInline emitter
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter b)
+        yield suppressedEmission emitter (emitExpr jit emitter b)
         patchRel32FromAfterOperand emitter falsePatch emitter.Buffer.Position
     | EBinary(Js.Lang.Ast.Or, a, b) ->
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter a)
+        yield suppressedEmission emitter (emitExpr jit emitter a)
         let keepLeftPatch = emitOrKeepTrueInline emitter
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter b)
+        yield suppressedEmission emitter (emitExpr jit emitter b)
         patchRel32FromAfterOperand emitter keepLeftPatch emitter.Buffer.Position
     | EBinary(Js.Lang.Ast.NullCoalesce, a, b) ->
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter a)
+        yield suppressedEmission emitter (emitExpr jit emitter a)
         let keepLeftPatch = emitNullishKeepInline emitter
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter b)
+        yield suppressedEmission emitter (emitExpr jit emitter b)
         patchRel32FromAfterOperand emitter keepLeftPatch emitter.Buffer.Position
     | TypeofLiteralCompare(inner, expectedCode, invertBool) ->
-        emitTypeofOperandValue jit emitter inner
+        yield emitTypeofOperandValue jit emitter inner
         emitTypeofCompareInline emitter expectedCode invertBool
     | StrictImmediateCompare(inner, bits, invertBool) ->
-        emitExpr jit emitter inner
+        yield emitExpr jit emitter inner
         emitStrictImmediateCompareInline emitter bits invertBool
     | EBinary(Js.Lang.Ast.Add, a, b) ->
-        emitExpr jit emitter a
-        emitExpr jit emitter b
+        yield emitExpr jit emitter a
+        yield emitExpr jit emitter b
         emitAddInline emitter
     | EBinary(op, a, b) ->
         match tryGetBinaryBuiltinSpec op with
         | Some(builtinName, invertBool, swapOperands) ->
-            emitExpr jit emitter a
-            emitExpr jit emitter b
+            yield emitExpr jit emitter a
+            yield emitExpr jit emitter b
             emitBinaryBuiltinInline emitter builtinName invertBool swapOperands
         | None ->
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter a)
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter b)
+            yield suppressedEmission emitter (emitExpr jit emitter a)
+            yield suppressedEmission emitter (emitExpr jit emitter b)
             match tryGetBinaryWordForOp jit op with
             | Some word -> emitThreadedCall emitter word
             | None ->
                 emitThreadedCall emitter (getSemanticBinaryFallbackWord jit)
                 emitI32 emitter (binaryOpcode op)
     | EConditional(cond, thn, els) ->
-        let elsePatches =
-            match cond with
-            | EBinary(Js.Lang.Ast.And, a, b) ->
-                emitExpr jit emitter a
-                let leftFalse = emitJumpIfFalseInline emitter
-                emitExpr jit emitter b
-                let rightFalse = emitJumpIfFalseInline emitter
-                leftFalse @ rightFalse
-            | EBinary(Js.Lang.Ast.Or, a, b) ->
-                emitExpr jit emitter a
-                let evalRightPatches = emitJumpIfFalseInline emitter
-                let thenPatch = emitJumpInline emitter
-                let rightPos = emitter.Buffer.Position
-                patchRel32Operands emitter evalRightPatches rightPos
-                emitExpr jit emitter b
-                let rightFalse = emitJumpIfFalseInline emitter
-                patchRel32FromAfterOperand emitter thenPatch emitter.Buffer.Position
-                rightFalse
-            | _ ->
-                emitExpr jit emitter cond
-                emitJumpIfFalseInline emitter
-        emitExpr jit emitter thn
+        let mutable elsePatches = []
+        match cond with
+        | EBinary(Js.Lang.Ast.And, a, b) ->
+            yield emitExpr jit emitter a
+            let leftFalse = emitJumpIfFalseInline emitter
+            yield emitExpr jit emitter b
+            let rightFalse = emitJumpIfFalseInline emitter
+            elsePatches <- leftFalse @ rightFalse
+        | EBinary(Js.Lang.Ast.Or, a, b) ->
+            yield emitExpr jit emitter a
+            let evalRightPatches = emitJumpIfFalseInline emitter
+            let thenPatch = emitJumpInline emitter
+            let rightPos = emitter.Buffer.Position
+            patchRel32Operands emitter evalRightPatches rightPos
+            yield emitExpr jit emitter b
+            let rightFalse = emitJumpIfFalseInline emitter
+            patchRel32FromAfterOperand emitter thenPatch emitter.Buffer.Position
+            elsePatches <- rightFalse
+        | _ ->
+            yield emitExpr jit emitter cond
+            elsePatches <- emitJumpIfFalseInline emitter
+        yield emitExpr jit emitter thn
         let endPatch = emitJumpInline emitter
         let elsePos = emitter.Buffer.Position
         patchRel32Operands emitter elsePatches elsePos
-        emitExpr jit emitter els
+        yield emitExpr jit emitter els
         emitFlushStackCache emitter
         patchRel32FromAfterOperand emitter endPatch emitter.Buffer.Position
     | EAssign(EVar name, value) ->
-        emitExpr jit emitter value
+        yield emitExpr jit emitter value
         emitStoreLocalInline emitter name
         emitGlobalNamedStoreIfNeeded jit emitter name
     | EAssign(ERead(baseExpr, key, _), value) ->
-        emitExpr jit emitter baseExpr
+        yield emitExpr jit emitter baseExpr
         match key with
-        | Computed((ELiteral(LString _)) as keyExpr) -> emitExpr jit emitter keyExpr
-        | Computed keyExpr -> emitExpr jit emitter keyExpr
+        | Computed((ELiteral(LString _)) as keyExpr) -> yield emitExpr jit emitter keyExpr
+        | Computed keyExpr -> yield emitExpr jit emitter keyExpr
         | Named _ -> ()
         | _ -> emitPushBits jit emitter (propertyKeyBits key)
-        emitExpr jit emitter value
+        yield emitExpr jit emitter value
         match key with
         | Computed _ ->
             emitComputedWriteInline jit emitter key
@@ -10207,31 +9300,32 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             emitThreadedCall emitter (getSemanticWriteWord jit)
             emitI32 emitter (propertyKeyOperand key)
     | EAssign(lhs, value) ->
-        emitExpr jit emitter lhs
-        emitExpr jit emitter value
+        yield emitExpr jit emitter lhs
+        yield emitExpr jit emitter value
         emitThreadedCall emitter (getSemanticWriteWord jit)
         emitI32 emitter 0
     | EAwait(_, inner) ->
         match emitter.Suspend with
         | Some suspend when suspend.IsAsync ->
-            emitExpr jit emitter inner
+            yield emitExpr jit emitter inner
             emitSuspendYield jit emitter CoroLayout.kindAwait suspend
         | _ ->
-            emitTopLevelAwaitSyncPeekInline jit emitter inner
+            yield emitTopLevelAwaitSyncPeekInline jit emitter inner
     | EYield(_, operand) ->
         match operand with
-        | Some inner -> emitExpr jit emitter inner
+        | Some inner -> yield emitExpr jit emitter inner
         | None -> emitPushUndefinedInline emitter
         // Outside a suspendable function (which the parser does not produce) a
         // yield is just its operand, as before.
         emitter.Suspend |> Option.iter (emitSuspendYield jit emitter CoroLayout.kindYield)
     | EYieldStar(_, inner) ->
-        emitExpr jit emitter inner
+        yield emitExpr jit emitter inner
         // Outside a suspendable function (which the parser does not produce) there
         // is nothing to delegate from; the operand is the value, like a bare yield.
         emitter.Suspend |> Option.iter (emitYieldDelegate jit emitter)
     | _ ->
         emitUnsupported jit emitter
+})
 
 /// After a finally body (or a for-of close): continue the completion recorded in
 /// `s`. Emitted outside the scope of `s`, so each re-issued exit passes through the
@@ -10294,7 +9388,7 @@ and private emitForOf
     (init: Stmt option)
     (targetName: string)
     (source: Expr)
-    (body: Stmt list) =
+    (body: Stmt list) = Emission (seq {
     let buf = emitter.Buffer
     let suffix = buf.Position
     let iterTemp = sprintf "$b4$iter%d" suffix
@@ -10308,7 +9402,7 @@ and private emitForOf
           ContinueTarget = { Patches = ResizeArray(); HandlerDepth = outerDepth + 1 } }
     let restoreLabel = bindPendingLabel emitter loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
 
-    emitExpr jit emitter source
+    yield emitExpr jit emitter source
     emitStoreTopToTempInline emitter sourceTemp
     emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.forofOpen
     emitPushUndefinedInline emitter
@@ -10413,7 +9507,7 @@ and private emitForOf
     emitStoreRawToTempInline emitter idxTemp Reg.RAX
     emitStoreLocalAndDropInline jit emitter targetName
 
-    for stmt in body do emitStmt jit emitter stmt
+    for stmt in body do yield emitStmt jit emitter stmt
     let continuePos = buf.Position
     patchJumpTarget emitter loopCtrl.ContinueTarget continuePos
     if loopNeedsCapturedLexicalClone emitter init then
@@ -10498,26 +9592,27 @@ and private emitForOf
     let donePos = buf.Position
     patchJumpTarget emitter loopCtrl.BreakTarget donePos
     restoreLabel ()
+})
 
-and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) =
+and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) = Emission (seq {
     emitValueStackAtBaseCheck emitter.Buffer
     match stmt with
     | SExpr expr ->
-        emitExpr jit emitter expr
+        yield emitExpr jit emitter expr
         emitDropInline emitter
     | SBlock body ->
-        for stmt in body do emitStmt jit emitter stmt
+        for stmt in body do yield emitStmt jit emitter stmt
     | SVarDecl decls ->
         for decl in decls do
             if decl.Kind <> Var && Set.contains decl.Name emitter.GlobalLexicals then
                 match decl.Value with
-                | Some value -> emitExpr jit emitter value
+                | Some value -> yield emitExpr jit emitter value
                 | None -> emitPushUndefinedInline emitter
                 emitGlobalLexicalInit jit emitter decl.Name
             else
                 match decl.Value with
                 | Some value ->
-                    emitExpr jit emitter value
+                    yield emitExpr jit emitter value
                     emitStoreLocalAndDropInline jit emitter decl.Name
                 | None ->
                     match decl.Kind with
@@ -10529,23 +9624,23 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         emitter.NextChildIndex <- emitter.NextChildIndex + 1
     | SReturn value ->
         match value with
-        | Some expr -> emitExpr jit emitter expr
+        | Some expr -> yield emitExpr jit emitter expr
         | None -> emitPushUndefinedInline emitter
         emitReturnTopValue jit emitter
     | SThrow expr ->
-        emitExpr jit emitter expr
+        yield emitExpr jit emitter expr
         emitThreadedCall emitter (getSemanticThrowWord jit)
         emitI32 emitter 0
         emitDropInline emitter
     | SIf(cond, thn, els) ->
-        emitExpr jit emitter cond
+        yield emitExpr jit emitter cond
         let elsePatches = emitJumpIfFalseInline emitter
-        for stmt in thn do emitStmt jit emitter stmt
+        for stmt in thn do yield emitStmt jit emitter stmt
         let endPatch = emitJumpInline emitter
         let elsePos = emitter.Buffer.Position
         patchRel32Operands emitter elsePatches elsePos
         match els with
-        | Some body -> for stmt in body do emitStmt jit emitter stmt
+        | Some body -> for stmt in body do yield emitStmt jit emitter stmt
         | None -> ()
         emitFlushStackCache emitter
         patchRel32FromAfterOperand emitter endPatch emitter.Buffer.Position
@@ -10561,7 +9656,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             let iterTemp = sprintf "$b4$iter%d" suffix
             let lenTemp = sprintf "$b4$iterLen%d" suffix
             let idxTemp = sprintf "$b4$iterIdx%d" suffix
-            emitExpr jit emitter source
+            yield emitExpr jit emitter source
             emitThreadedCall emitter (getForInKeysWord jit)
             emitStoreTopToTempInline emitter iterTemp
             emitArrayLenSmiToTempInline emitter iterTemp lenTemp
@@ -10578,7 +9673,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             let donePatch = emitter.Buffer.Position - 4
             emitArrayGetToStackInline emitter iterTemp idxTemp
             emitStoreLocalAndDropInline jit emitter targetName
-            for stmt in body do emitStmt jit emitter stmt
+            for stmt in body do yield emitStmt jit emitter stmt
             let continuePos = emitter.Buffer.Position
             patchJumpTarget emitter loopCtrl.ContinueTarget continuePos
             if loopNeedsCapturedLexicalClone emitter init then
@@ -10600,37 +9695,40 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             emitUnsupported jit emitter
             emitDropInline emitter
         | Some targetName ->
-            emitForOf jit emitter init targetName source body
+            yield emitForOf jit emitter init targetName source body
     | SLoop(siteId, kind, init, cond, step, body) ->
         let loopCtrl: LoopControl = { BreakTarget = makeJumpTarget emitter; ContinueTarget = makeJumpTarget emitter }
         let restoreLabel = bindPendingLabel emitter loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
-        init |> Option.iter (emitStmt jit emitter)
+        match init with Some s -> yield emitStmt jit emitter s | None -> ()
         emitter.LoopStack <- loopCtrl :: emitter.LoopStack
         emitter.BreakStack <- loopCtrl.BreakTarget :: emitter.BreakStack
         emitFlushStackCache emitter
         let loopPos = emitter.Buffer.Position
-        let exitPatch =
-            match cond with
-            | Some condExpr when kind <> DoWhile ->
-                emitExpr jit emitter condExpr
-                Some(emitJumpIfFalseInline emitter)
-            | None -> None
-            | Some _ -> None
-        for stmt in body do emitStmt jit emitter stmt
+        let mutable exitPatch = None
+        match cond with
+        | Some condExpr when kind <> DoWhile ->
+            yield emitExpr jit emitter condExpr
+            exitPatch <- Some(emitJumpIfFalseInline emitter)
+        | _ -> ()
+        for stmt in body do yield emitStmt jit emitter stmt
         let continuePos = emitter.Buffer.Position
         patchJumpTarget emitter loopCtrl.ContinueTarget continuePos
         if loopNeedsCapturedLexicalClone emitter init then
             emitCloneEnvInline emitter
         match kind, cond with
         | DoWhile, Some condExpr ->
-            emitExpr jit emitter condExpr
+            yield emitExpr jit emitter condExpr
             let donePatch = emitJumpIfFalseInline emitter
             emitBackedgeProbe emitter siteId stmt
             let backPatch = emitJumpInline emitter
             patchRel32FromAfterOperand emitter backPatch loopPos
             patchRel32Operands emitter donePatch emitter.Buffer.Position
         | _ ->
-            step |> Option.iter (fun expr -> emitExpr jit emitter expr; emitDropInline emitter)
+            match step with
+            | Some e ->
+                yield emitExpr jit emitter e
+                emitDropInline emitter
+            | None -> ()
             emitBackedgeProbe emitter siteId stmt
             let backPatch = emitJumpInline emitter
             patchRel32FromAfterOperand emitter backPatch loopPos
@@ -10660,7 +9758,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         emitter.ActiveExceptionHandlers <- outerDepth + 1
         setLiveHandlers [ tryHandlerInfo ]
         scope |> Option.iter (fun s -> emitter.FinallyStack <- s :: outerFinallyStack)
-        for stmt in body do emitStmt jit emitter stmt
+        for stmt in body do yield emitStmt jit emitter stmt
         // Normal completion of the try body.
         let noExceptionPatch =
             match scope with
@@ -10702,7 +9800,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         match catchClause, scope with
         | Some c, None ->
             emitBindCatchParameter c
-            for stmt in c.Body do emitStmt jit emitter stmt
+            for stmt in c.Body do yield emitStmt jit emitter stmt
         | Some c, Some s ->
             emitBindCatchParameter c
             // The catch body is part of the region the finally protects: give it a
@@ -10712,7 +9810,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             patchRel32 emitter.Buffer catchStubPatch restoreStubPos
             emitter.ActiveExceptionHandlers <- outerDepth + 1
             setLiveHandlers [ catchHandlerInfo ]
-            for stmt in c.Body do emitStmt jit emitter stmt
+            for stmt in c.Body do yield emitStmt jit emitter stmt
             emitEnterFinallyInline emitter s finallyKindNormal
             emitter.ActiveExceptionHandlers <- outerDepth
             setLiveHandlers []
@@ -10733,7 +9831,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             emitFlushStackCache emitter
             patchRel32Operands emitter (List.ofSeq s.EntryPatches) emitter.Buffer.Position
             emitValueStackAtBaseCheck emitter.Buffer
-            for stmt in finallyStmts do emitStmt jit emitter stmt
+            for stmt in finallyStmts do yield emitStmt jit emitter stmt
             emitFinallyDispatch jit emitter s
         | _ ->
             noExceptionPatch
@@ -10743,14 +9841,14 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         let restoreLabel = bindPendingLabel emitter switchBreakTarget None
         emitter.BreakStack <- switchBreakTarget :: emitter.BreakStack
         let switchTemp = sprintf "$b4$switch%d" emitter.Buffer.Position
-        emitExpr jit emitter expr
+        yield emitExpr jit emitter expr
         emitStoreTopToTempInline emitter switchTemp
         let switchDisp = localRootDisp emitter switchTemp
         let caseEntries = ResizeArray<SwitchCase * int option>()
         for case in cases do
             match case.Test with
             | Some test ->
-                emitExpr jit emitter test
+                yield emitExpr jit emitter test
                 emitPushCachedRaxResult emitter (fun () ->
                     emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.RBP switchDisp))
                 emitBinaryBuiltinInline emitter "strictEqual" false false
@@ -10765,7 +9863,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             match patchOpt with
             | Some patch -> patchRel32 emitter.Buffer patch casePos
             | None -> defaultCasePos <- Some casePos
-            for stmt in case.Body do emitStmt jit emitter stmt
+            for stmt in case.Body do yield emitStmt jit emitter stmt
         let donePos = emitter.Buffer.Position
         let noMatchTarget = defaultCasePos |> Option.defaultValue donePos
         patchRel32FromAfterOperand emitter noMatchPatch noMatchTarget
@@ -10773,9 +9871,9 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         emitter.BreakStack <- List.tail emitter.BreakStack
         restoreLabel ()
     | SWith(expr, body) ->
-        emitExpr jit emitter expr
+        yield emitExpr jit emitter expr
         emitDropInline emitter
-        for stmt in body do emitStmt jit emitter stmt
+        for stmt in body do yield emitStmt jit emitter stmt
     | SLabel(label, body) ->
         match body with
         | [single] ->
@@ -10783,12 +9881,12 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             | SLoop _
             | SSwitch _ ->
                 emitter.PendingLabel <- Some label
-                emitStmt jit emitter single
+                yield emitStmt jit emitter single
             | _ ->
                 let breakTarget: JumpTarget = makeJumpTarget emitter
                 let hadOld, oldTarget = emitter.Labels.TryGetValue label
                 emitter.Labels.[label] <- { BreakTarget = breakTarget; ContinueTarget = None }
-                for stmt in body do emitStmt jit emitter stmt
+                for stmt in body do yield emitStmt jit emitter stmt
                 let donePos = emitter.Buffer.Position
                 patchJumpTarget emitter breakTarget donePos
                 if hadOld then emitter.Labels.[label] <- oldTarget
@@ -10797,7 +9895,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             let breakTarget: JumpTarget = makeJumpTarget emitter
             let hadOld, oldTarget = emitter.Labels.TryGetValue label
             emitter.Labels.[label] <- { BreakTarget = breakTarget; ContinueTarget = None }
-            for stmt in body do emitStmt jit emitter stmt
+            for stmt in body do yield emitStmt jit emitter stmt
             let donePos = emitter.Buffer.Position
             patchJumpTarget emitter breakTarget donePos
             if hadOld then emitter.Labels.[label] <- oldTarget
@@ -10820,8 +9918,9 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         | _ -> emitUnsupported jit emitter
     | SExportNamed _ -> ()
     | SExportDefault expr ->
-        emitExpr jit emitter expr
+        yield emitExpr jit emitter expr
         emitDropInline emitter
+})
 
 let compileProgramWithOptions
     (jit: JitCompiler)
@@ -10915,7 +10014,9 @@ let compileProgramWithOptions
                 let syntheticLocals = Set.ofList program.SyntheticLocals
                 let vars =
                     Seq.append
-                        (program.Body |> Seq.collect stmtVarDecls)
+                        (let vars = ResizeArray<string>()
+                         iterDeclarations true program.Body vars.Add
+                         vars :> seq<string>)
                         (hoistedDecls |> Seq.map (fun (name, _, _) -> name))
                     |> Seq.filter (fun name -> not (Set.contains name syntheticLocals))
                     |> Seq.distinct
@@ -10952,6 +10053,7 @@ let compileProgramWithOptions
                         hoistedFn
                         (childLayoutForFunction emitter hoistedFn childIndex)
                         (emitter.DeferFunctionBodies || Set.contains name escapingFunctionRefs)
+                    |> runEmission
                     emitStoreLocalInline emitter name
                     if program.Kind = Script then emitGlobalNamedStore jit emitter name
                     else emitGlobalNamedStoreIfNeeded jit emitter name
@@ -10970,11 +10072,11 @@ let compileProgramWithOptions
                         | last :: revLeading -> List.rev revLeading, last
                         | [] -> [], SBlock []
                 for stmt in leading do
-                    emitStmt jit emitter stmt
+                    emitStmt jit emitter stmt |> runEmission
                 match lastStmt with
-                | SExpr expr -> emitExpr jit emitter expr
+                | SExpr expr -> emitExpr jit emitter expr |> runEmission
                 | stmt ->
-                    emitStmt jit emitter stmt
+                    emitStmt jit emitter stmt |> runEmission
                     emitPushUndefinedInline emitter)
 
     let (code, patches), finishTicks =
@@ -11075,7 +10177,7 @@ let private baselineV4LazyCompile (ftIdx: int32) (framePtr: nativeint) =
                 pending.Fn
                 pending.LazyLayout
                 false
-            |> ignore
+            |> runEmission
 
             match pending.LazyShapeRegistry, pending.LazySyncShapeTable, startShapeCounter with
             | Some registry, Some sync, Some start when registry.NextCounter <> start -> sync registry

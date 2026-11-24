@@ -443,25 +443,6 @@ type GcTrampolineFunc = delegate of int64 * int64 -> int64
 // Full Compilation Pipeline
 // ============================================================================
 
-/// Run compilation on a dedicated large-stack thread.
-/// This keeps deep CPS/linearity passes from overflowing the default stack.
-let private runWithLargeStack (f: unit -> 'T) : 'T =
-    let mutable result = Unchecked.defaultof<'T>
-    let mutable exn: System.Exception = null
-    let t =
-        System.Threading.Thread(
-            (fun () ->
-                try result <- f()
-                with e -> exn <- e),
-            1024 * 1024 * 1024)
-    t.IsBackground <- true
-    t.Start()
-    t.Join()
-    if exn <> null then
-        eprintfn "Inner stack trace: %s" exn.StackTrace
-        raise exn
-    result
-
 /// JIT-executed browser scripts can generate multi-megabyte frames in large real-world bundles.
 /// Give those worker threads more headroom than the old 64 MB default.
 let private jitExecutionThreadStackSize = 256 * 1024 * 1024
@@ -756,8 +737,19 @@ let private hashWithMaskedNativeAddresses (code: byte[]) =
     hash.AppendData(code, start, code.Length - start)
     hash.GetHashAndReset()
 
+let private dumpLinearProgram (path: string) (program: Linearity.LProgram) =
+    use writer = System.IO.File.CreateText(path)
+    writer.Write("=== Functions ===\n")
+    for f in program.Functions do
+        fprintf writer "fun %s(%s) this=%b env=%b =\n" (Id.toLabel f.Name)
+            (f.Params |> List.map Id.toLabel |> String.concat ", ") f.Conv.HasThis f.Conv.HasEnv
+        Linearity.writePrettyExpr writer "  " f.Body
+        writer.Write("\n\n")
+    writer.Write("=== Main ===\n")
+    Linearity.writePrettyExpr writer "" program.Main
+
 // Keep each intermediate graph in a separate non-inlined frame. The caller
-// still owns the HL expression (including the large-stack worker's closure).
+// still owns the HL expression.
 [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
 let private compileIRToLinear optimizationContract (ir: HL.Expr) (sw: System.Diagnostics.Stopwatch) =
     let prog: HL.Module = { Main = ir }
@@ -776,18 +768,7 @@ let private compileIRToLow optimizationContract jsCallConvention (ir: HL.Expr) (
     | null | "" -> ()
     | path ->
         try
-            let text =
-                [
-                    yield "=== Functions ==="
-                    for f in linearProg.Functions do
-                        yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.Conv.HasThis f.Conv.HasEnv
-                        yield Js.IR.Linearity.prettyExpr "  " f.Body
-                        yield ""
-                    yield "=== Main ==="
-                    yield Js.IR.Linearity.prettyExpr "" linearProg.Main
-                ]
-                |> String.concat "\n"
-            System.IO.File.WriteAllText(path, text)
+            dumpLinearProgram path linearProg
         with ex ->
             eprintfn "[dump-ir-linearity-pretty] failed: %s" ex.Message
     eprintfn "[compile-ir] stage=lower"
@@ -826,58 +807,56 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
     (jsCallConvention: bool)
     (ir: HL.Expr)
     : nativeint =
-    runWithLargeStack (fun () ->
-        configureJsLowering jit
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let (code, addrPatches, labelOffsets, t1, t2, t3) =
-            compileIRToCode optimizationContract backend jsCallConvention ir sw
-        match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_CODE_PREFIX") with
-        | null | "" -> ()
-        | prefix ->
-            try
-                System.IO.File.WriteAllBytes(prefix + ".bin", code)
-                let lines =
-                    labelOffsets
-                    |> Map.toList
-                    |> List.sortBy snd
-                    |> List.map (fun (name, off) -> sprintf "%08X %s" off name)
-                System.IO.File.WriteAllLines(prefix + ".labels", lines)
-            with ex ->
-                eprintfn "[dump-ir-code] failed: %s" ex.Message
-        let t4 = sw.ElapsedMilliseconds
-        if t4 > 500L || System.Environment.GetEnvironmentVariable("JS_COMPILE_IR_TIMING") = "1" then
-            eprintfn
-                "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d codeHash=%s maskedHash=%s"
-                t1
-                (t2 - t1)
-                (t3 - t2)
-                (t4 - t3)
-                t4
-                code.Length
-                labelOffsets.Count
-                (BitConverter.ToString(SHA256.HashData(code)).Replace("-", "").Substring(0, 16))
-                (BitConverter.ToString(hashWithMaskedNativeAddresses code).Replace("-", "").Substring(0, 16))
-        compileCount <- compileCount + 1
-        timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
-        timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
-        timeTotal <- timeTotal + t4
-        let codeBase = writeCodeWithAddrPatches jit code addrPatches
-        registerCodeBlock (int64 codeBase) code.Length labelOffsets
-        // JS_PERFMAP=1: runtime thunks compiled after start-up (the DOM bridge's
-        // QuoteLang installers) get symbols too, on disk as soon as they exist, so a
-        // fault inside one can be named (tools/gc-trap.sh).
-        if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
-            registerExternalPerfMapCodeBlock (int64 codeBase) code.Length labelOffsets
-            Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- perfMapSymbols
-            Js.Runtime.BuiltinRegistry.dumpPerfMap()
-        for KeyValue(funcName, ftIdx) in LowerToLowIR.getLinearityFuncTableIndices() do
-            match Map.tryFind funcName labelOffsets with
-            | Some byteOffset ->
-                Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
-            | None ->
-                eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in compileIRToMachineCode labels" funcName ftIdx
-        codeBase
-    )
+    configureJsLowering jit
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let (code, addrPatches, labelOffsets, t1, t2, t3) =
+        compileIRToCode optimizationContract backend jsCallConvention ir sw
+    match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_CODE_PREFIX") with
+    | null | "" -> ()
+    | prefix ->
+        try
+            System.IO.File.WriteAllBytes(prefix + ".bin", code)
+            let lines =
+                labelOffsets
+                |> Map.toList
+                |> List.sortBy snd
+                |> List.map (fun (name, off) -> sprintf "%08X %s" off name)
+            System.IO.File.WriteAllLines(prefix + ".labels", lines)
+        with ex ->
+            eprintfn "[dump-ir-code] failed: %s" ex.Message
+    let t4 = sw.ElapsedMilliseconds
+    if t4 > 500L || System.Environment.GetEnvironmentVariable("JS_COMPILE_IR_TIMING") = "1" then
+        eprintfn
+            "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d codeHash=%s maskedHash=%s"
+            t1
+            (t2 - t1)
+            (t3 - t2)
+            (t4 - t3)
+            t4
+            code.Length
+            labelOffsets.Count
+            (BitConverter.ToString(SHA256.HashData(code)).Replace("-", "").Substring(0, 16))
+            (BitConverter.ToString(hashWithMaskedNativeAddresses code).Replace("-", "").Substring(0, 16))
+    compileCount <- compileCount + 1
+    timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
+    timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
+    timeTotal <- timeTotal + t4
+    let codeBase = writeCodeWithAddrPatches jit code addrPatches
+    registerCodeBlock (int64 codeBase) code.Length labelOffsets
+    // JS_PERFMAP=1: runtime thunks compiled after start-up (the DOM bridge's
+    // QuoteLang installers) get symbols too, on disk as soon as they exist, so a
+    // fault inside one can be named (tools/gc-trap.sh).
+    if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
+        registerExternalPerfMapCodeBlock (int64 codeBase) code.Length labelOffsets
+        Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- perfMapSymbols
+        Js.Runtime.BuiltinRegistry.dumpPerfMap()
+    for KeyValue(funcName, ftIdx) in LowerToLowIR.getLinearityFuncTableIndices() do
+        match Map.tryFind funcName labelOffsets with
+        | Some byteOffset ->
+            Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
+        | None ->
+            eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in compileIRToMachineCode labels" funcName ftIdx
+    codeBase
 
 let compileIRToMachineCodeWithOptimizationContract
     (optimizationContract: ProgramOptimizationContract)
@@ -911,18 +890,7 @@ let private compileModuleToLowWithOptimizationContract optimizationContract (pro
     | null | "" -> ()
     | path ->
         try
-            let text =
-                [
-                    yield "=== Functions ==="
-                    for f in linearProg.Functions do
-                        yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.Conv.HasThis f.Conv.HasEnv
-                        yield Js.IR.Linearity.prettyExpr "  " f.Body
-                        yield ""
-                    yield "=== Main ==="
-                    yield Js.IR.Linearity.prettyExpr "" linearProg.Main
-                ]
-                |> String.concat "\n"
-            System.IO.File.WriteAllText(path, text)
+            dumpLinearProgram path linearProg
         with ex ->
             eprintfn "[dump-main-linearity-pretty] failed: %s" ex.Message
     eprintfn "[compile-main] stage=lower"
@@ -944,59 +912,57 @@ let compileProgramToMachineCodeWithOptimizationContract
     (jit: JitCompiler)
     (prog: HL.Module)
     : nativeint =
-    runWithLargeStack (fun () ->
-        configureJsLowering jit
-        let gc0b = System.GC.CollectionCount(0)
-        let gc1b = System.GC.CollectionCount(1)
-        let gc2b = System.GC.CollectionCount(2)
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let lowProg, t1, t2, t3 = compileModuleToLowWithOptimizationContract optimizationContract prog sw
-        dumpLowIR <- false
-        eprintfn "[compile-main] stage=codegen"
-        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
-        match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_CODE_PREFIX") with
-        | null | "" -> ()
-        | prefix ->
-            try
-                System.IO.File.WriteAllBytes(prefix + ".bin", code)
-                let lines =
-                    labelOffsets
-                    |> Map.toList
-                    |> List.sortBy snd
-                    |> List.map (fun (name, off) -> sprintf "%08X %s" off name)
-                System.IO.File.WriteAllLines(prefix + ".labels", lines)
-            with ex ->
-                eprintfn "[dump-main-code] failed: %s" ex.Message
-        lastMainModuleCodeSize <- code.Length
-        let codeHash =
-            let bytes = SHA256.HashData(code)
-            BitConverter.ToString(bytes).Replace("-", "").Substring(0, 16)
-        eprintfn "[code-hash] bytes=%d labels=%d hash=%s" code.Length labelOffsets.Count codeHash
-        // Check for label offsets of 0 (potential null function pointers)
-        let t4 = sw.ElapsedMilliseconds
-        let gc0 = System.GC.CollectionCount(0) - gc0b
-        let gc1 = System.GC.CollectionCount(1) - gc1b
-        let gc2 = System.GC.CollectionCount(2) - gc2b
-        eprintfn "[compile-main] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms gc0=%d gc1=%d gc2=%d" t1 (t2-t1) (t3-t2) (t4-t3) t4 gc0 gc1 gc2
-        compileCount <- compileCount + 1
-        timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
-        timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
-        timeTotal <- timeTotal + t4
-        let codeBase = writeCodeWithAddrPatches jit code addrPatches
-        registerCodeBlock (int64 codeBase) code.Length labelOffsets
-        eprintfn "[code-base] 0x%X (size=%d)" (int64 codeBase) code.Length
-        // Patch FuncTable entries with absolute function addresses
-        // Linearity continuation funcTable entries
-        let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
-        for KeyValue(funcName, ftIdx) in linearityFtIndices do
-            match Map.tryFind funcName labelOffsets with
-            | Some byteOffset ->
-                let absAddr = int64 codeBase + int64 byteOffset
-                Js.Runtime.FuncTable.patch ftIdx absAddr
-            | None ->
-                eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
-        codeBase
-    )
+    configureJsLowering jit
+    let gc0b = System.GC.CollectionCount(0)
+    let gc1b = System.GC.CollectionCount(1)
+    let gc2b = System.GC.CollectionCount(2)
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let lowProg, t1, t2, t3 = compileModuleToLowWithOptimizationContract optimizationContract prog sw
+    dumpLowIR <- false
+    eprintfn "[compile-main] stage=codegen"
+    let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+    match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_CODE_PREFIX") with
+    | null | "" -> ()
+    | prefix ->
+        try
+            System.IO.File.WriteAllBytes(prefix + ".bin", code)
+            let lines =
+                labelOffsets
+                |> Map.toList
+                |> List.sortBy snd
+                |> List.map (fun (name, off) -> sprintf "%08X %s" off name)
+            System.IO.File.WriteAllLines(prefix + ".labels", lines)
+        with ex ->
+            eprintfn "[dump-main-code] failed: %s" ex.Message
+    lastMainModuleCodeSize <- code.Length
+    let codeHash =
+        let bytes = SHA256.HashData(code)
+        BitConverter.ToString(bytes).Replace("-", "").Substring(0, 16)
+    eprintfn "[code-hash] bytes=%d labels=%d hash=%s" code.Length labelOffsets.Count codeHash
+    // Check for label offsets of 0 (potential null function pointers)
+    let t4 = sw.ElapsedMilliseconds
+    let gc0 = System.GC.CollectionCount(0) - gc0b
+    let gc1 = System.GC.CollectionCount(1) - gc1b
+    let gc2 = System.GC.CollectionCount(2) - gc2b
+    eprintfn "[compile-main] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms gc0=%d gc1=%d gc2=%d" t1 (t2-t1) (t3-t2) (t4-t3) t4 gc0 gc1 gc2
+    compileCount <- compileCount + 1
+    timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
+    timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
+    timeTotal <- timeTotal + t4
+    let codeBase = writeCodeWithAddrPatches jit code addrPatches
+    registerCodeBlock (int64 codeBase) code.Length labelOffsets
+    eprintfn "[code-base] 0x%X (size=%d)" (int64 codeBase) code.Length
+    // Patch FuncTable entries with absolute function addresses
+    // Linearity continuation funcTable entries
+    let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
+    for KeyValue(funcName, ftIdx) in linearityFtIndices do
+        match Map.tryFind funcName labelOffsets with
+        | Some byteOffset ->
+            let absAddr = int64 codeBase + int64 byteOffset
+            Js.Runtime.FuncTable.patch ftIdx absAddr
+        | None ->
+            eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
+    codeBase
 
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
@@ -1126,98 +1092,92 @@ let mutable private lazyReturnUndefinedAddr = 0L
 /// Build a full lowered LowIR snapshot from the original HL module.
 /// This captures closure layout and direct-call structure once, up front.
 let private buildDeferredLowSnapshot (jit: JitCompiler) (prog: HL.Module) (preseed: (string * int) list) =
-    runWithLargeStack (fun () ->
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let mark label =
-            eprintfn "[lazy-snapshot] %s (%dms)" label sw.ElapsedMilliseconds
-        configureIndirectCallSafety jit
-        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
-        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
-        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        let allocPermString = allocInternedStringLiteral
-        LowerToLowIR.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
-        LowerToLowIR.preseedIndices <- preseed
-        mark "start-cps"
-        let cpsProg = compileModuleToCps prog
-        mark "done-cps/start-linearity"
-        let linearProg = Linearity.linearizeProgram cpsProg
-        mark "done-linearity/start-lower"
-        let lowProg = LowerToLowIR.lowerProgram linearProg true true
-        mark "done-lower"
-        let linearityFtIndices =
-            LowerToLowIR.getLinearityFuncTableIndices()
-            |> Seq.map (fun kv -> (kv.Key, kv.Value))
-            |> Seq.toList
-        mark "done-indices"
-        (lowProg, linearityFtIndices)
-    )
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let mark label =
+        eprintfn "[lazy-snapshot] %s (%dms)" label sw.ElapsedMilliseconds
+    configureIndirectCallSafety jit
+    LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+    LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+    LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+    let allocPermString = allocInternedStringLiteral
+    LowerToLowIR.allocPermanentString <- allocPermString
+    Js.IR.CpsEmit.allocPermanentString <- allocPermString
+    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+    LowerToLowIR.preseedIndices <- preseed
+    mark "start-cps"
+    let cpsProg = compileModuleToCps prog
+    mark "done-cps/start-linearity"
+    let linearProg = Linearity.linearizeProgram cpsProg
+    mark "done-linearity/start-lower"
+    let lowProg = LowerToLowIR.lowerProgram linearProg true true
+    mark "done-lower"
+    let linearityFtIndices =
+        LowerToLowIR.getLinearityFuncTableIndices()
+        |> Seq.map (fun kv -> (kv.Key, kv.Value))
+        |> Seq.toList
+    mark "done-indices"
+    (lowProg, linearityFtIndices)
 
 let private buildDeferredCfgSnapshot (prog: HL.Module) (preseed: (string * int) list) =
-    runWithLargeStack (fun () ->
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let mark label =
-            eprintfn "[lazy-cfg-snapshot] %s (%dms)" label sw.ElapsedMilliseconds
-        mark "start-cfg"
-        let cfgProg = Pipeline.compileToCfg prog
-        mark "done-cfg"
-        let ft = System.Collections.Generic.Dictionary<string, int>()
-        for (name, idx) in preseed do
-            ft.[name] <- idx
-        for f in cfgProg.Functions do
-            let name = Id.toLabel f.Name
-            if not (ft.ContainsKey(name)) then
-                ft.[name] <- Js.Runtime.FuncTable.register 0L
-        let ftList =
-            ft
-            |> Seq.map (fun kv -> (kv.Key, kv.Value))
-            |> Seq.toList
-        mark "done-ft"
-        (cfgProg, ftList)
-    )
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let mark label =
+        eprintfn "[lazy-cfg-snapshot] %s (%dms)" label sw.ElapsedMilliseconds
+    mark "start-cfg"
+    let cfgProg = Pipeline.compileToCfg prog
+    mark "done-cfg"
+    let ft = System.Collections.Generic.Dictionary<string, int>()
+    for (name, idx) in preseed do
+        ft.[name] <- idx
+    for f in cfgProg.Functions do
+        let name = Id.toLabel f.Name
+        if not (ft.ContainsKey(name)) then
+            ft.[name] <- Js.Runtime.FuncTable.register 0L
+    let ftList =
+        ft
+        |> Seq.map (fun kv -> (kv.Key, kv.Value))
+        |> Seq.toList
+    mark "done-ft"
+    (cfgProg, ftList)
 
 let private lowerCfgModuleToLow (jit: JitCompiler) (cfgProg: Cfg.CoreModule) (preseed: (string * int) list) =
-    runWithLargeStack (fun () ->
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let mark label =
-            eprintfn "[lazy-cfg-lower] %s (%dms)" label sw.ElapsedMilliseconds
-        if cfgProg.Functions.Length <= 32 then
-            let largest =
-                cfgProg.Functions
-                |> List.sortByDescending (fun f -> List.sumBy (fun (b: Cfg.CoreBlock) -> 1 + b.Stmts.Length) f.Blocks)
-                |> List.truncate 8
-                |> List.map (fun f ->
-                    sprintf "%s(blocks=%d,nodes=%d)"
-                        (Id.toLabel f.Name)
-                        f.Blocks.Length
-                        (f.Blocks |> List.sumBy (fun b -> 1 + b.Stmts.Length)))
-            eprintfn "[lazy-cfg-lower] subset funcs=%d top=%A" cfgProg.Functions.Length largest
-        configureIndirectCallSafety jit
-        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
-        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
-        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        let allocPermString = allocInternedStringLiteral
-        LowerToLowIR.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
-        LowerToLowIR.preseedIndices <- preseed
-        mark "start-cfg->cps"
-        let cpsProg = Pipeline.compileCfg cfgProg
-        mark "done-cfg->cps/start-linearity"
-        let linearProg = Linearity.linearizeProgram cpsProg
-        mark "done-linearity/start-lower"
-        let lowProg = LowerToLowIR.lowerProgram linearProg true true
-        mark "done-lower"
-        let linearityFtIndices =
-            LowerToLowIR.getLinearityFuncTableIndices()
-            |> Seq.map (fun kv -> (kv.Key, kv.Value))
-            |> Seq.toList
-        mark "done-indices"
-        (lowProg, linearityFtIndices)
-    )
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let mark label =
+        eprintfn "[lazy-cfg-lower] %s (%dms)" label sw.ElapsedMilliseconds
+    if cfgProg.Functions.Length <= 32 then
+        let largest =
+            cfgProg.Functions
+            |> List.sortByDescending (fun f -> List.sumBy (fun (b: Cfg.CoreBlock) -> 1 + b.Stmts.Length) f.Blocks)
+            |> List.truncate 8
+            |> List.map (fun f ->
+                sprintf "%s(blocks=%d,nodes=%d)"
+                    (Id.toLabel f.Name)
+                    f.Blocks.Length
+                    (f.Blocks |> List.sumBy (fun b -> 1 + b.Stmts.Length)))
+        eprintfn "[lazy-cfg-lower] subset funcs=%d top=%A" cfgProg.Functions.Length largest
+    configureIndirectCallSafety jit
+    LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+    LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+    LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+    let allocPermString = allocInternedStringLiteral
+    LowerToLowIR.allocPermanentString <- allocPermString
+    Js.IR.CpsEmit.allocPermanentString <- allocPermString
+    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+    LowerToLowIR.preseedIndices <- preseed
+    mark "start-cfg->cps"
+    let cpsProg = Pipeline.compileCfg cfgProg
+    mark "done-cfg->cps/start-linearity"
+    let linearProg = Linearity.linearizeProgram cpsProg
+    mark "done-linearity/start-lower"
+    let lowProg = LowerToLowIR.lowerProgram linearProg true true
+    mark "done-lower"
+    let linearityFtIndices =
+        LowerToLowIR.getLinearityFuncTableIndices()
+        |> Seq.map (fun kv -> (kv.Key, kv.Value))
+        |> Seq.toList
+    mark "done-indices"
+    (lowProg, linearityFtIndices)
 
 let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
     let calls = System.Collections.Generic.HashSet<string>()
@@ -1678,56 +1638,52 @@ let private collectHLReachableFromMain (mainExpr: HL.Expr) (bindingDeps: Map<str
 
 /// Compile a mini-module (subset of functions) through the full pipeline
 let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
-    runWithLargeStack (fun () ->
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let mark () =
-            let t = sw.ElapsedMilliseconds
-            sw.Restart()
-            t
-        configureIndirectCallSafety jit
-        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
-        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
-        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-        LowerToLowIR.preseedIndices <- funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        let allocPermString = allocInternedStringLiteral
-        LowerToLowIR.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
-        let backend = X64Backend() :> IBackend
-        let cpsProg = compileModuleToCps prog
-        let tCps = mark()
-        let linearProg = Linearity.linearizeProgram cpsProg
-        let tLin = mark()
-        let lowProg = LowerToLowIR.lowerProgram linearProg true false
-        let tLow = mark()
-        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
-        let tCode = mark()
-        let codeBase = writeCodeWithAddrPatches jit code addrPatches
-        let tWrite = mark()
-        let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
-        for KeyValue(funcName, ftIdx) in linearityFtIndices do
-            match Map.tryFind funcName labelOffsets with
-            | Some byteOffset ->
-                patchFuncTable ftIdx (int64 codeBase + int64 byteOffset)
-            | None -> ()
-        let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-        validateFuncTableState "compileMiniModule:linearity" linearityEntries
-        eprintfn "[lazy-mini] cps=%dms lin=%dms low=%dms codegen=%dms write=%dms funcs=%d"
-            tCps tLin tLow tCode tWrite lowProg.Functions.Length
-        (codeBase, labelOffsets, code.Length)
-    )
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let mark () =
+        let t = sw.ElapsedMilliseconds
+        sw.Restart()
+        t
+    configureIndirectCallSafety jit
+    LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+    LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+    LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.preseedIndices <- funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+    LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+    let allocPermString = allocInternedStringLiteral
+    LowerToLowIR.allocPermanentString <- allocPermString
+    Js.IR.CpsEmit.allocPermanentString <- allocPermString
+    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+    let backend = X64Backend() :> IBackend
+    let cpsProg = compileModuleToCps prog
+    let tCps = mark()
+    let linearProg = Linearity.linearizeProgram cpsProg
+    let tLin = mark()
+    let lowProg = LowerToLowIR.lowerProgram linearProg true false
+    let tLow = mark()
+    let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+    let tCode = mark()
+    let codeBase = writeCodeWithAddrPatches jit code addrPatches
+    let tWrite = mark()
+    let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
+    for KeyValue(funcName, ftIdx) in linearityFtIndices do
+        match Map.tryFind funcName labelOffsets with
+        | Some byteOffset ->
+            patchFuncTable ftIdx (int64 codeBase + int64 byteOffset)
+        | None -> ()
+    let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+    validateFuncTableState "compileMiniModule:linearity" linearityEntries
+    eprintfn "[lazy-mini] cps=%dms lin=%dms low=%dms codegen=%dms write=%dms funcs=%d"
+        tCps tLin tLow tCode tWrite lowProg.Functions.Length
+    (codeBase, labelOffsets, code.Length)
 
 /// Compile an already-lowered LowIR program as a standalone module.
 let private compileLowProgramModule (jit: JitCompiler) (prog: Low.Program) =
-    runWithLargeStack (fun () ->
-        configureIndirectCallSafety jit
-        let backend = X64Backend() :> IBackend
-        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) prog true
-        let codeBase = writeCodeWithAddrPatches jit code addrPatches
-        registerCodeBlock (int64 codeBase) code.Length labelOffsets
-        (codeBase, labelOffsets, code.Length)
-    )
+    configureIndirectCallSafety jit
+    let backend = X64Backend() :> IBackend
+    let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) prog true
+    let codeBase = writeCodeWithAddrPatches jit code addrPatches
+    registerCodeBlock (int64 codeBase) code.Length labelOffsets
+    (codeBase, labelOffsets, code.Length)
 
 let compileLowProgramForTesting (jit: JitCompiler) (prog: Low.Program) : CompiledFuncWithHeap * int =
     let (codeBase, _, codeLength) = compileLowProgramModule jit prog
@@ -2478,42 +2434,40 @@ let registerNumberFormatHelper (jit: JitCompiler) =
 
 /// Compile Main + direct-call-reachable functions eagerly (deferred functions compiled separately)
 let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    runWithLargeStack (fun () ->
-        configureIndirectCallSafety jit
-        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
-        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
-        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        let allocPermString = allocInternedStringLiteral
-        LowerToLowIR.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentString <- allocPermString
-        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let cpsProg = compileModuleToCps prog
-        let t1 = sw.ElapsedMilliseconds
-        let linearProg = Linearity.linearizeProgram cpsProg
-        let t2 = sw.ElapsedMilliseconds
-        let lowProg = LowerToLowIR.lowerProgram linearProg true false
-        let t3 = sw.ElapsedMilliseconds
-        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
-        let t4 = sw.ElapsedMilliseconds
-        compileCount <- compileCount + 1
-        timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
-        timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
-        timeTotal <- timeTotal + t4
-        lastMainModuleCodeSize <- code.Length
-        let codeBase = writeCodeWithAddrPatches jit code addrPatches
-        // Patch Linearity funcTable entries (escaping function entries handled separately)
-        let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
-        for KeyValue(funcName, ftIdx) in linearityFtIndices do
-            match Map.tryFind funcName labelOffsets with
-            | Some byteOffset ->
-                patchFuncTable ftIdx (int64 codeBase + int64 byteOffset)
-            | None -> ()
-        let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-        validateFuncTableState "compileMainOnlyModule:linearity" linearityEntries
-        codeBase
-    )
+    configureIndirectCallSafety jit
+    LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+    LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+    LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+    let allocPermString = allocInternedStringLiteral
+    LowerToLowIR.allocPermanentString <- allocPermString
+    Js.IR.CpsEmit.allocPermanentString <- allocPermString
+    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let cpsProg = compileModuleToCps prog
+    let t1 = sw.ElapsedMilliseconds
+    let linearProg = Linearity.linearizeProgram cpsProg
+    let t2 = sw.ElapsedMilliseconds
+    let lowProg = LowerToLowIR.lowerProgram linearProg true false
+    let t3 = sw.ElapsedMilliseconds
+    let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+    let t4 = sw.ElapsedMilliseconds
+    compileCount <- compileCount + 1
+    timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
+    timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
+    timeTotal <- timeTotal + t4
+    lastMainModuleCodeSize <- code.Length
+    let codeBase = writeCodeWithAddrPatches jit code addrPatches
+    // Patch Linearity funcTable entries (escaping function entries handled separately)
+    let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
+    for KeyValue(funcName, ftIdx) in linearityFtIndices do
+        match Map.tryFind funcName labelOffsets with
+        | Some byteOffset ->
+            patchFuncTable ftIdx (int64 codeBase + int64 byteOffset)
+        | None -> ()
+    let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+    validateFuncTableState "compileMainOnlyModule:linearity" linearityEntries
+    codeBase
 
 /// Default minimum number of deferrable functions to trigger lazy compilation.
 /// Can be overridden with JS_LAZY_THRESHOLD.
@@ -3012,27 +2966,39 @@ let private measureCompileUnitTicks enabled (work: unit -> unit) =
 /// function, not the closure: JS metadata and every existing callee stay intact.
 /// The generic JS prologue handles missing and surplus arguments from argc.
 let private baselineCallableEntry witness (f: Low.FunDef) =
-    let mutable next = 1 + max (Low.exprMaxVReg f.Body) (List.maxBy (fun (r: Low.VReg) -> r.Id) f.Params).Id
-    let fresh kind =
-        let v = Low.VReg.stated next kind
-        next <- next + 1
-        v
+    let mutable maxReg = (List.maxBy (fun (r: Low.VReg) -> r.Id) f.Params).Id
+    let mutable returns = 0
+    let work = System.Collections.Generic.Stack<Low.Expr>()
+    let note (r: Low.VReg) = maxReg <- max maxReg r.Id
+    work.Push f.Body
+    while work.Count <> 0 do
+        let node = work.Pop()
+        Low.nodeRegisters node note
+        match node with
+        | Low.Return _ -> returns <- returns + 1
+        | _ -> for child in snd (Low.exprStep node) do work.Push child
     // Closure conversion can already have inserted an unused env parameter
     // in an escaping, capture-free function. In that case the original B4
     // callee slot is exactly that parameter; inserting another shifts all args.
     let parameters =
         if f.EnvParam then f.Params
-        else f.Params.Head :: fresh ValueKind.Value :: f.Params.Tail
+        else f.Params.Head :: Low.VReg.stated (maxReg + 1) ValueKind.Value :: f.Params.Tail
     // Some page callers (Function.prototype.call, B4 threaded words) reload R12
     // from context at return. Other internal JIT callers consume live R12. Keep
     // both current without copying the JS arguments into a wrapper frame.
     let allocSlot = Low.Lit (int64 contextPtr + int64 ContextOffsets.AllocPtr)
-    let rec publishAllocOnReturn = function
-        | Low.Return _ as ret ->
-            let ptr = fresh ValueKind.RawAddr
-            Low.LetAllocPtr(ptr, Low.Store(W64, allocSlot, Low.Vreg ptr, ret))
-        | node -> Low.mapChildren publishAllocOnReturn node
-    let body = publishAllocOnReturn f.Body
+    // rewriteBottomUp visits siblings right-to-left. Number its returns
+    // backwards so the leftmost still receives the first fresh register.
+    let mutable last = maxReg + (if f.EnvParam then 0 else 1) + returns
+    let body =
+        Low.rewriteBottomUp (fun changed child node ->
+            match node with
+            | Low.Return _ ->
+                let ptr = Low.VReg.stated last ValueKind.RawAddr
+                last <- last - 1
+                Low.LetAllocPtr(ptr, Low.Store(W64, allocSlot, Low.Vreg ptr, node))
+            | _ when changed -> Low.mapChildren child node
+            | _ -> node) f.Body
     let witnessed =
         match witness with
         | Some address -> Low.Store(W64, Low.Lit address, Low.Lit -1L, body)
@@ -3043,41 +3009,40 @@ let private baselineCallableEntry witness (f: Low.FunDef) =
 /// The isolated module returns its single entry as an escaping closure. Its
 /// main is not executed; publish the native JS entry, not the module trampoline.
 let private compilePageTier jit arity (witness: int64 option) produce =
-    runWithLargeStack (fun () ->
-        match produce () with
-        | Error reason -> Error reason
-        | Ok (prog, sourceLabel) ->
-            configureJsLowering jit
-            let contract = ProgramOptimizationContract.openWorld
-            let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
-            let low = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
-            let slots = LowerToLowIR.getLinearityFuncTableIndices()
-            match Map.toList slots with
-            | [entryLabel, _] ->
-                let entry = low.Functions |> List.find (fun f -> f.Name = entryLabel)
-                let frame = sprintf "this=%b env=%b direct=%b params=%d args=%d"
-                                entry.ThisParam entry.EnvParam entry.DirectCallAbi entry.Params.Length arity
-                if witness.IsSome then eprintfn "[tier-frame] %s %s" sourceLabel frame
-                let expected = arity + 1 + (if entry.EnvParam then 1 else 0)
-                let mutable readsEnv = false
-                if entry.EnvParam && entry.ThisParam && entry.Params.Length = expected then
-                    let env = entry.Params.[1]
-                    Low.iterRegisters (fun r -> if r = env then readsEnv <- true) entry.Body
-                if readsEnv || entry.DirectCallAbi || not entry.ThisParam || entry.Params.Length <> expected then
-                    Error (sprintf "%s: incompatible lowered closure frame (%s readsEnv=%b)" sourceLabel frame readsEnv)
-                else
-                    let functions =
-                        low.Functions |> List.map (fun f ->
-                            if f.Name = entryLabel then baselineCallableEntry witness f else f)
-                    let program = { low with Functions = functions }
-                    let bytes, patches, labels =
-                        compileProgramToBytesWithLabels (X64Backend() :> IBackend) (getBuiltinRegistry()) program true
-                    let offset = Map.find entryLabel labels
-                    let addr = int64 (writeCodeWithAddrPatches jit bytes patches)
-                    registerCodeBlock addr bytes.Length labels
-                    registerExternalPerfMapCodeBlock addr bytes.Length (Map.ofList [sourceLabel, offset])
-                    Ok (addr + int64 offset)
-            | _ -> Error (sprintf "%s: expected one escaping entry, found %d" sourceLabel slots.Count))
+    match produce () with
+    | Error reason -> Error reason
+    | Ok (prog, sourceLabel) ->
+        configureJsLowering jit
+        let contract = ProgramOptimizationContract.openWorld
+        let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
+        let low = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
+        let slots = LowerToLowIR.getLinearityFuncTableIndices()
+        match Map.toList slots with
+        | [entryLabel, _] ->
+            let entry = low.Functions |> List.find (fun f -> f.Name = entryLabel)
+            let frame = sprintf "this=%b env=%b direct=%b params=%d args=%d"
+                            entry.ThisParam entry.EnvParam entry.DirectCallAbi entry.Params.Length arity
+            if witness.IsSome then eprintfn "[tier-frame] %s %s" sourceLabel frame
+            let expected = arity + 1 + (if entry.EnvParam then 1 else 0)
+            let mutable readsEnv = false
+            if entry.EnvParam && entry.ThisParam && entry.Params.Length = expected then
+                let env = entry.Params.[1]
+                Low.iterRegisters (fun r -> if r = env then readsEnv <- true) entry.Body
+            if readsEnv || entry.DirectCallAbi || not entry.ThisParam || entry.Params.Length <> expected then
+                Error (sprintf "%s: incompatible lowered closure frame (%s readsEnv=%b)" sourceLabel frame readsEnv)
+            else
+                let functions =
+                    low.Functions |> List.map (fun f ->
+                        if f.Name = entryLabel then baselineCallableEntry witness f else f)
+                let program = { low with Functions = functions }
+                let bytes, patches, labels =
+                    compileProgramToBytesWithLabels (X64Backend() :> IBackend) (getBuiltinRegistry()) program true
+                let offset = Map.find entryLabel labels
+                let addr = int64 (writeCodeWithAddrPatches jit bytes patches)
+                registerCodeBlock addr bytes.Length labels
+                registerExternalPerfMapCodeBlock addr bytes.Length (Map.ofList [sourceLabel, offset])
+                Ok (addr + int64 offset)
+        | _ -> Error (sprintf "%s: expected one escaping entry, found %d" sourceLabel slots.Count)
 
 let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
     let threshold name =

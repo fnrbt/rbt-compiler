@@ -197,193 +197,136 @@ let jsVisibleName (fn: FuncDef) : string option =
     | Some _ as declared -> declared
     | None -> fn.InferredName
 
+/// One-level child expansion in source order. Function bodies are explicit so a
+/// scope analysis can stop at a declaration without accidentally entering it.
+module internal Walk =
+    [<Struct>]
+    type Node =
+        | Expression of expression: Expr
+        | Statement of statement: Stmt
+        | Function of fn: FuncDef
+        | Key of property: PropertyKey
+        | Catch of clause: CatchClause
+        | Declaration of declaration: VarInit
+
+    let children push node =
+        let expr e = push (Expression e)
+        let stmt s = push (Statement s)
+        let key k = push (Key k)
+        let body ss = List.iter stmt ss
+        match node with
+        | Function fn -> body fn.Body
+        | Key(Computed e) -> expr e
+        | Key _ -> ()
+        | Catch c -> body c.Body
+        | Declaration d -> Option.iter expr d.Value
+        | Expression e ->
+            match e with
+            | EVar _ | ELiteral _ | EThis | EGlobalThis | EIntrinsic _ -> ()
+            | EFunction fn -> push (Function fn)
+            | EObject props -> for k, v in props do key k; expr v
+            | EArray items | ESequence items | EBuiltinCall(_, items) -> List.iter expr items
+            | ERead(b, k, _) | EDelete(b, k) -> expr b; key k
+            | EWrite(b, k, v, _) -> expr b; key k; expr v
+            // The parser shares a method receiver with the property read. For
+            // dataflow walks, the second visit adds no facts (and repeated
+            // method calls would otherwise expand the DAG exponentially).
+            | ECall((ERead(b,_,_) as t), Some r, args, Method, _) when obj.ReferenceEquals(b,r) ->
+                expr t; List.iter expr args
+            | ECall(t, r, args, _, _) -> expr t; Option.iter expr r; List.iter expr args
+            | EAwait(_, v) | EYieldStar(_, v) | EUnary(_, v) -> expr v
+            | EYield(_, v) -> Option.iter expr v
+            | EAssign(a, b) | EBinary(_, a, b) -> expr a; expr b
+            | EConditional(c, t, f) -> expr c; expr t; expr f
+        | Statement s ->
+            match s with
+            | SExpr e | SThrow e | SExportDefault e -> expr e
+            | SReturn v -> Option.iter expr v
+            | SBlock ss | SLabel(_, ss) -> body ss
+            | SWith(e, ss) -> expr e; body ss
+            | SVarDecl ds -> for d in ds do push (Declaration d)
+            | SFunctionDecl(_, fn) -> push (Function fn)
+            | SIf(c, t, f) -> expr c; body t; Option.iter body f
+            | STry(ss, c, f) -> body ss; Option.iter (Catch >> push) c; Option.iter body f
+            | SSwitch(e, cases) ->
+                expr e
+                for c in cases do Option.iter expr c.Test; body c.Body
+            | SLoop(_, _, i, c, step, ss) ->
+                Option.iter stmt i; Option.iter expr c; Option.iter expr step; body ss
+            | SBreak _ | SContinue _ | SExportNamed _ -> ()
+
+    /// A visitor enqueues only the edges it wants, in visit order. False
+    /// immediately stops the walk, including previously queued siblings.
+    let run init visit =
+        let pending = ResizeArray<Node>()
+        let push = pending.Add
+        init push
+        pending.Reverse()
+        let mutable more = true
+        while more && pending.Count <> 0 do
+            let i = pending.Count - 1
+            let node = pending.[i]
+            pending.RemoveAt i
+            more <- visit push node
+            if pending.Count > i + 1 then pending.Reverse(i, pending.Count - i)
+        more
+
+    let body stmts push = for s in stmts do push (Statement s)
+    let single node push = push node
+
+    /// Method-call receivers alias the base of their property read. A
+    /// declaration/layout walk must not register the same function twice.
+    let scopeChildren push = function
+        | Function _ -> ()
+        | Expression(ECall((ERead(_, _, false) as target), Some _, args, Method, _)) ->
+            push (Expression target)
+            for arg in args do push (Expression arg)
+        | n -> children push n
+
 module Analysis =
-    let rec exprNodeCount (expr: Expr) =
-        match expr with
-        | ELiteral _
-        | EVar _
-        | EThis
-        | EGlobalThis
-        | EIntrinsic _ -> 1
-        | EObject props ->
-            1 + (props |> List.sumBy (fun (_, v) -> exprNodeCount v))
-        | EArray items
-        | ESequence items ->
-            1 + (items |> List.sumBy exprNodeCount)
-        | EFunction fn ->
-            1 + stmtListNodeCount fn.Body
-        | ERead(baseExpr, PropertyKey.Computed key, _)
-        | EDelete(baseExpr, PropertyKey.Computed key) ->
-            1 + exprNodeCount baseExpr + exprNodeCount key
-        | ERead(baseExpr, _, _)
-        | EDelete(baseExpr, _) ->
-            1 + exprNodeCount baseExpr
-        | EWrite(baseExpr, PropertyKey.Computed key, value, _) ->
-            1 + exprNodeCount baseExpr + exprNodeCount key + exprNodeCount value
-        | EWrite(baseExpr, _, value, _) ->
-            1 + exprNodeCount baseExpr + exprNodeCount value
-        | ECall(target, thisArg, args, _, _) ->
-            1
-            + exprNodeCount target
-            + (thisArg |> Option.map exprNodeCount |> Option.defaultValue 0)
-            + (args |> List.sumBy exprNodeCount)
-        | EBuiltinCall(_, args) ->
-            1 + (args |> List.sumBy exprNodeCount)
-        | EAwait(_, inner)
-        | EYieldStar(_, inner)
-        | EUnary(_, inner) ->
-            1 + exprNodeCount inner
-        | EYield(_, inner) ->
-            1 + (inner |> Option.map exprNodeCount |> Option.defaultValue 0)
-        | EBinary(_, a, b)
-        | EAssign(a, b) ->
-            1 + exprNodeCount a + exprNodeCount b
-        | EConditional(c, t, e) ->
-            1 + exprNodeCount c + exprNodeCount t + exprNodeCount e
+    let private count init =
+        let pending = System.Collections.Generic.Stack<struct (int * Walk.Node)>()
+        let mutable weight = 1
+        let push node = pending.Push(struct (weight,node))
+        init push
+        let mutable nodes = 0
+        while pending.Count <> 0 do
+            let struct (n,node) = pending.Pop()
+            weight <- n
+            match node with
+            | Walk.Statement(SExportNamed names) -> nodes <- nodes + n * (1 + names.Length)
+            | Walk.Statement(SWith(_, body)) -> nodes <- nodes + n; Walk.body body push
+            | Walk.Expression(EObject props) ->
+                nodes <- nodes + n
+                for _, v in props do push (Walk.Expression v)
+            | Walk.Expression(ECall(ERead(b,k,_),Some r,args,Method,_)) when obj.ReferenceEquals(b,r) ->
+                // The metric counts occurrences, not unique nodes. Count the
+                // call and read once apiece, and the shared base twice.
+                nodes <- nodes + 2*n
+                push (Walk.Key k)
+                for arg in args do push (Walk.Expression arg)
+                pending.Push(struct (2*n,Walk.Expression b))
+            | Walk.Statement _ | Walk.Expression _ | Walk.Declaration _ ->
+                nodes <- nodes + n
+                Walk.children push node
+            | _ -> Walk.children push node
+        nodes
 
-    and stmtNodeCount (stmt: Stmt) =
-        match stmt with
-        | SExpr expr -> 1 + exprNodeCount expr
-        | SBlock body
-        | SLabel(_, body)
-        | SWith(_, body) -> 1 + stmtListNodeCount body
-        | SVarDecl decls ->
-            1 + (decls |> List.sumBy (fun d -> 1 + (d.Value |> Option.map exprNodeCount |> Option.defaultValue 0)))
-        | SFunctionDecl(_, fn) ->
-            1 + stmtListNodeCount fn.Body
-        | SReturn value ->
-            1 + (value |> Option.map exprNodeCount |> Option.defaultValue 0)
-        | SThrow expr -> 1 + exprNodeCount expr
-        | SIf(cond, thn, els) ->
-            1 + exprNodeCount cond + stmtListNodeCount thn + (els |> Option.map stmtListNodeCount |> Option.defaultValue 0)
-        | SBreak _
-        | SContinue _ -> 1
-        | STry(body, catchClause, finallyBody) ->
-            1
-            + stmtListNodeCount body
-            + (catchClause |> Option.map (fun c -> stmtListNodeCount c.Body) |> Option.defaultValue 0)
-            + (finallyBody |> Option.map stmtListNodeCount |> Option.defaultValue 0)
-        | SSwitch(expr, cases) ->
-            1 + exprNodeCount expr + (cases |> List.sumBy (fun c -> (c.Test |> Option.map exprNodeCount |> Option.defaultValue 0) + stmtListNodeCount c.Body))
-        | SLoop(_, _, init, cond, step, body) ->
-            1
-            + (init |> Option.map stmtNodeCount |> Option.defaultValue 0)
-            + (cond |> Option.map exprNodeCount |> Option.defaultValue 0)
-            + (step |> Option.map exprNodeCount |> Option.defaultValue 0)
-            + stmtListNodeCount body
-        | SExportDefault expr -> 1 + exprNodeCount expr
-        | SExportNamed names -> 1 + names.Length
-
-    and stmtListNodeCount (stmts: Stmt list) =
-        stmts |> List.sumBy stmtNodeCount
+    let exprNodeCount expr = count (Walk.single (Walk.Expression expr))
+    let stmtNodeCount stmt = count (Walk.single (Walk.Statement stmt))
+    let stmtListNodeCount stmts = count (Walk.body stmts)
 
 module Traversal =
-    /// Every function declared directly in `stmts`, in JsIR declaration order.
-    /// Nested function bodies are separate scopes: a function inside a collected
-    /// function is NOT collected here (walk its body to reach those).
+    /// Every function directly inside this scope, in declaration order.
     let collectChildFunctions (stmts: Stmt list) : FuncDef list =
         let funcs = ResizeArray<FuncDef>()
-        let rec walkExpr expr =
-            match expr with
-            | EFunction fn ->
-                funcs.Add fn
-            | EObject props ->
-                props
-                |> List.iter (fun (key, value) ->
-                    match key with
-                    | Computed keyExpr -> walkExpr keyExpr
-                    | _ -> ()
-                    walkExpr value)
-            | EArray items
-            | ESequence items ->
-                items |> List.iter walkExpr
-            | ERead(baseExpr, Computed key, _)
-            | EDelete(baseExpr, Computed key) ->
-                walkExpr baseExpr
-                walkExpr key
-            | ERead(baseExpr, _, _)
-            | EDelete(baseExpr, _) ->
-                walkExpr baseExpr
-            | EWrite(baseExpr, Computed key, value, _) ->
-                walkExpr baseExpr
-                walkExpr key
-                walkExpr value
-            | EWrite(baseExpr, _, value, _) ->
-                walkExpr baseExpr
-                walkExpr value
-            | ECall(ERead(baseExpr, Computed key, false), Some _, args, CallKind.Method, _) ->
-                // The `this` argument aliases the receiver node; walk it once.
-                walkExpr baseExpr
-                walkExpr key
-                args |> List.iter walkExpr
-            | ECall(ERead(baseExpr, _, false), Some _, args, CallKind.Method, _) ->
-                walkExpr baseExpr
-                args |> List.iter walkExpr
-            | ECall(target, thisArg, args, _, _) ->
-                walkExpr target
-                thisArg |> Option.iter walkExpr
-                args |> List.iter walkExpr
-            | EBuiltinCall(_, args) ->
-                args |> List.iter walkExpr
-            | EAwait(_, inner)
-            | EYield(_, Some inner)
-            | EYieldStar(_, inner)
-            | EUnary(_, inner) ->
-                walkExpr inner
-            | EBinary(_, a, b)
-            | EAssign(a, b) ->
-                walkExpr a
-                walkExpr b
-            | EConditional(cond, thn, els) ->
-                walkExpr cond
-                walkExpr thn
-                walkExpr els
-            | ELiteral _
-            | EVar _
-            | EThis
-            | EGlobalThis
-            | EIntrinsic _
-            | EYield(_, None) -> ()
-        let rec walkStmt stmt =
-            match stmt with
-            | SExpr expr
-            | SThrow expr
-            | SExportDefault expr ->
-                walkExpr expr
-            | SReturn value ->
-                value |> Option.iter walkExpr
-            | SBlock body
-            | SLabel(_, body)
-            | SWith(_, body) ->
-                body |> List.iter walkStmt
-            | SVarDecl decls ->
-                decls |> List.iter (fun decl -> decl.Value |> Option.iter walkExpr)
-            | SFunctionDecl(_, fn) ->
-                funcs.Add fn
-            | SIf(cond, thn, els) ->
-                walkExpr cond
-                thn |> List.iter walkStmt
-                els |> Option.iter (List.iter walkStmt)
-            | STry(body, catchClause, finallyBody) ->
-                body |> List.iter walkStmt
-                catchClause |> Option.iter (fun c -> c.Body |> List.iter walkStmt)
-                finallyBody |> Option.iter (List.iter walkStmt)
-            | SSwitch(expr, cases) ->
-                walkExpr expr
-                cases
-                |> List.iter (fun case ->
-                    case.Test |> Option.iter walkExpr
-                    case.Body |> List.iter walkStmt)
-            | SLoop(_, _, init, cond, step, body) ->
-                init |> Option.iter walkStmt
-                cond |> Option.iter walkExpr
-                step |> Option.iter walkExpr
-                body |> List.iter walkStmt
-            | SBreak _
-            | SContinue _
-            | SExportNamed _ -> ()
-        stmts |> List.iter walkStmt
-        funcs |> List.ofSeq
+        Walk.run (Walk.body stmts) (fun push node ->
+            match node with
+            | Walk.Function fn -> funcs.Add fn
+            | Walk.Statement(SWith(_, body)) -> Walk.body body push
+            | _ -> Walk.scopeChildren push node
+            true) |> ignore
+        List.ofSeq funcs
 
 module Pretty =
     let private propKey = function
@@ -391,31 +334,48 @@ module Pretty =
         | Computed _ -> "[...]"
         | Private id -> sprintf "#%d" id
 
-    let rec exprShape depth expr =
-        if depth <= 0 then "..."
-        else
-            match expr with
-            | ELiteral _ -> "Literal"
-            | EVar name -> sprintf "Var(%s)" name
-            | EThis -> "This"
-            | EGlobalThis -> "GlobalThis"
-            | EIntrinsic intrinsic -> sprintf "Intrinsic(%A)" intrinsic
-            | EObject props -> sprintf "Object(%d)" props.Length
-            | EArray elems -> sprintf "Array(%d)" elems.Length
-            | EFunction fn -> sprintf "Function(%A,%d)" fn.Kind fn.Parameters.Length
-            | ERead(baseExpr, key, opt) -> sprintf "Read(%s%s,%b)" (exprShape (depth - 1) baseExpr) (propKey key) opt
-            | EWrite(baseExpr, key, _, strict) -> sprintf "Write(%s%s,%b)" (exprShape (depth - 1) baseExpr) (propKey key) strict
-            | EDelete(baseExpr, key) -> sprintf "Delete(%s%s)" (exprShape (depth - 1) baseExpr) (propKey key)
-            | ECall(target, _, args, kind, opt) -> sprintf "Call(%A,%b,%s,%d)" kind opt (exprShape (depth - 1) target) args.Length
-            | EBuiltinCall(name, args) -> sprintf "Builtin(%s,%d)" name args.Length
-            | EAwait(id, inner) -> sprintf "Await#%d(%s)" id (exprShape (depth - 1) inner)
-            | EYield(id, inner) -> sprintf "Yield#%d(%s)" id (inner |> Option.map (exprShape (depth - 1)) |> Option.defaultValue "None")
-            | EYieldStar(id, inner) -> sprintf "YieldStar#%d(%s)" id (exprShape (depth - 1) inner)
-            | EUnary(_, inner) -> sprintf "Unary(%s)" (exprShape (depth - 1) inner)
-            | EBinary(_, a, b) -> sprintf "Binary(%s,%s)" (exprShape (depth - 1) a) (exprShape (depth - 1) b)
-            | EConditional(c, t, e) -> sprintf "Cond(%s,%s,%s)" (exprShape (depth - 1) c) (exprShape (depth - 1) t) (exprShape (depth - 1) e)
-            | EAssign(a, b) -> sprintf "Assign(%s,%s)" (exprShape (depth - 1) a) (exprShape (depth - 1) b)
-            | ESequence items -> sprintf "Sequence(%d)" items.Length
+    [<Struct>]
+    type private ShapePart =
+        | ValueShape of depth: int * expr: Expr
+        | Text of suffix: string
+
+    let exprShape depth expr =
+        let output = System.Text.StringBuilder()
+        let work = System.Collections.Generic.Stack<ShapePart>()
+        let text (s: string) = output.Append s |> ignore
+        work.Push(ValueShape(depth,expr))
+        while work.Count <> 0 do
+            match work.Pop() with
+            | Text s -> text s
+            | ValueShape(d,_) when d <= 0 -> text "..."
+            | ValueShape(d,e) ->
+                let child v = work.Push(ValueShape(d - 1,v))
+                let suffix s = work.Push(Text s)
+                let unary prefix v ending = text prefix; suffix ending; child v
+                match e with
+                | ELiteral _ -> text "Literal"
+                | EVar name -> text (sprintf "Var(%s)" name)
+                | EThis -> text "This"
+                | EGlobalThis -> text "GlobalThis"
+                | EIntrinsic i -> text (sprintf "Intrinsic(%A)" i)
+                | EObject props -> text (sprintf "Object(%d)" props.Length)
+                | EArray elems -> text (sprintf "Array(%d)" elems.Length)
+                | EFunction fn -> text (sprintf "Function(%A,%d)" fn.Kind fn.Parameters.Length)
+                | ERead(b,k,opt) -> unary "Read(" b (sprintf "%s,%b)" (propKey k) opt)
+                | EWrite(b,k,_,strict) -> unary "Write(" b (sprintf "%s,%b)" (propKey k) strict)
+                | EDelete(b,k) -> unary "Delete(" b (propKey k + ")")
+                | ECall(t,_,args,kind,opt) -> unary (sprintf "Call(%A,%b," kind opt) t (sprintf ",%d)" args.Length)
+                | EBuiltinCall(name,args) -> text (sprintf "Builtin(%s,%d)" name args.Length)
+                | EAwait(id,v) -> unary (sprintf "Await#%d(" id) v ")"
+                | EYield(id,None) -> text (sprintf "Yield#%d(None)" id)
+                | EYield(id,Some v) -> unary (sprintf "Yield#%d(" id) v ")"
+                | EYieldStar(id,v) -> unary (sprintf "YieldStar#%d(" id) v ")"
+                | EUnary(_,v) -> unary "Unary(" v ")"
+                | EBinary(_,a,b) -> text "Binary("; suffix ")"; child b; suffix ","; child a
+                | EConditional(c,t,f) -> text "Cond("; suffix ")"; child f; suffix ","; child t; suffix ","; child c
+                | EAssign(a,b) -> text "Assign("; suffix ")"; child b; suffix ","; child a
+                | ESequence items -> text (sprintf "Sequence(%d)" items.Length)
+        output.ToString()
 
     let stmtShape depth stmt =
         if depth <= 0 then "..."
