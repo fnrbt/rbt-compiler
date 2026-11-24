@@ -1807,16 +1807,11 @@ let internal translateValidatedUnits (validated: WasmEngine.WasmIR.Module) : seq
 // or call depth is charged, and the result is returned to the baseline's
 // caller through the ordinary body epilogue.
 
-type private ResumeKind =
-    | ResumeBlock
-    | ResumeLoop
-    | ResumeIf
-
-/// One construct enclosing the transferred loop. Floor is its absolute operand
-/// stack height (validation.loopFrameFloors); Body and Rest are the lexical
-/// instruction lists the continuation needs.
+/// A transient, outermost-first view for building one optimized side entry.
+/// Only an enclosing loop may need its body replayed on a later backedge.
+[<Struct>]
 type private ResumeAncestor =
-    { Kind: ResumeKind
+    { IsLoop: bool
       Floor: int
       Result: Wasm.ValType voption
       Body: Wasm.Instr list
@@ -1827,64 +1822,38 @@ let private resumeResult = function
     | Wasm.BlockVal t -> ValueSome t
     | Wasm.BlockTypeIdx _ -> invalidOp "Unexpected validated Wasm block type"
 
-/// Locate the loop node with this validated InstructionId and record every
-/// construct between it and the function body. The walk is the same pre-order
-/// numbering the validator uses (container opening positions, no else/end).
-let private locateResumeLoop (body: Wasm.Instr list) (instructionId: int) =
-    let ancestors = ResizeArray<ResumeAncestor>()
-    let mutable nodeId = 0
-    let mutable found : (Wasm.Instr * Wasm.Instr list * ResumeAncestor list) option = None
-    let rec walk (instrs: Wasm.Instr list) =
-        let rec loop (remaining: Wasm.Instr list) =
-            match remaining with
-            | [] -> ()
-            | instr :: tail ->
-                let id = nodeId
-                nodeId <- nodeId + 1
-                match instr with
-                | Wasm.Loop(bt, nested) ->
-                    if id = instructionId then
-                        found <- Some(instr, tail, List.ofSeq ancestors)
-                    else
-                        ancestors.Add { Kind = ResumeLoop; Floor = 0; Result = resumeResult bt
-                                        Body = nested; Rest = tail }
-                        walk nested
-                        ancestors.RemoveAt(ancestors.Count - 1)
-                        if found.IsNone then loop tail
-                | Wasm.Block(bt, nested) ->
-                    ancestors.Add { Kind = ResumeBlock; Floor = 0; Result = resumeResult bt
-                                    Body = nested; Rest = tail }
-                    walk nested
-                    ancestors.RemoveAt(ancestors.Count - 1)
-                    if found.IsNone then loop tail
-                | Wasm.If(bt, yes, no) ->
-                    let result = resumeResult bt
-                    ancestors.Add { Kind = ResumeIf; Floor = 0; Result = result; Body = yes; Rest = tail }
-                    walk yes
-                    ancestors.RemoveAt(ancestors.Count - 1)
-                    if found.IsNone then
-                        ancestors.Add { Kind = ResumeIf; Floor = 0; Result = result; Body = no; Rest = tail }
-                        walk no
-                        ancestors.RemoveAt(ancestors.Count - 1)
-                        if found.IsNone then loop tail
-                | _ -> if found.IsNone then loop tail
-        loop instrs
-    walk body
-    found
+let private resumeAncestors (m: WasmEngine.WasmIR.Module) (site: WasmEngine.WasmIR.LoopSite) =
+    let spine = m.ControlFloors.[site.FunctionIndex]
+    let frames = Array.zeroCreate<ResumeAncestor> site.ControlDepth
+    let mutable index = site.Enclosing
+    for i = frames.Length - 1 downto 0 do
+        let node = spine.[index - 1]
+        frames.[i] <-
+            match node.Code with
+            | Wasm.Loop(bt, body) :: rest ->
+                { Floor = node.Floor; Result = resumeResult bt; IsLoop = true; Body = body; Rest = rest }
+            | (Wasm.Block(bt, _) | Wasm.If(bt, _, _)) :: rest ->
+                { Floor = node.Floor; Result = resumeResult bt; IsLoop = false; Body = []; Rest = rest }
+            | _ -> invalidOp "Invalid WasmIR enclosing control location"
+        index <- node.Parent
+    frames
 
 /// Every label index a direct branch in this instruction list can target,
 /// counted relative to the list's own labels. One linear walk per list: the
 /// restart analysis asks about several enclosing loops without rescanning.
 let private branchTargets (instrs: Wasm.Instr list) : System.Collections.Generic.HashSet<int> =
     let targets = System.Collections.Generic.HashSet<int>()
+    // Each nested construct consumes one level of branch depth. A target
+    // inside the scanned list cannot restart an enclosing loop.
+    let note opens depth =
+        if depth >= opens then targets.Add(depth - opens) |> ignore
     let rec walk opens (instrs: Wasm.Instr list) =
         for instr in instrs do
             match instr with
-            | Wasm.Br depth -> targets.Add(opens + depth) |> ignore
-            | Wasm.BrIf depth -> targets.Add(opens + depth) |> ignore
+            | Wasm.Br depth | Wasm.BrIf depth -> note opens depth
             | Wasm.BrTable(depths, fallback) ->
-                targets.Add(opens + fallback) |> ignore
-                for depth in depths do targets.Add(opens + depth) |> ignore
+                note opens fallback
+                for depth in depths do note opens depth
             | Wasm.Block(_, nested) | Wasm.Loop(_, nested) -> walk (opens + 1) nested
             | Wasm.If(_, yes, no) -> walk (opens + 1) yes; walk (opens + 1) no
             | _ -> ()
@@ -1912,29 +1881,24 @@ type OsrEntry =
 /// the site is unreachable, not in this function, or its metadata is
 /// inconsistent. Never raises for an ordinary unsupported site.
 let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
-                               (functionIndex: int) (loopOrdinal: int) : OsrEntry voption =
+                               (site: WasmEngine.WasmIR.LoopSite) (loopOrdinal: int) : OsrEntry voption =
     let m = WasmEngine.Validation.moduleAst validated
     let types = moduleTypes true m
-    let sites = WasmEngine.Validation.loopSites validated
-    if functionIndex < types.Imports || loopOrdinal < 0 || loopOrdinal >= sites.Length then ValueNone
+    let functionIndex = site.FunctionIndex
+    if functionIndex < types.Imports || not site.Reachable then ValueNone
     else
-        let site = sites.[loopOrdinal]
         let definition = functionIndex - types.Imports
-        if site.FunctionIndex <> functionIndex || definition >= m.Code.Length || not site.Reachable then ValueNone
+        if definition >= m.Code.Length then ValueNone
         else
             let func = m.Code.[definition]
             let funcType = types.Types.[func.TypeIdx]
-            let floors = WasmEngine.Validation.loopFrameFloors validated site
             let localTypes = WasmEngine.Validation.functionLocalTypes validated functionIndex
             let stackTypes = WasmEngine.Validation.loopStackTypes validated site
-            if stackTypes.Length <> site.StackHeight || localTypes.Length <> funcType.Params.Length + List.sumBy (fun (l: Wasm.Locals) -> l.Count) func.Locals
-               || floors.Length <> site.ControlDepth then ValueNone
+            if stackTypes.Length <> site.StackHeight || localTypes.Length <> funcType.Params.Length + List.sumBy (fun (l: Wasm.Locals) -> l.Count) func.Locals then ValueNone
             else
-                match locateResumeLoop func.Body site.InstructionId with
-                | None -> ValueNone
-                | Some(target, targetRest, located) when located.Length = site.ControlDepth ->
-                    let ancestors =
-                        located |> List.mapi (fun i ancestor -> { ancestor with Floor = floors.[i] })
+                match site.Code with
+                | Wasm.Loop(_, targetBody) :: targetRest ->
+                    let ancestors = resumeAncestors validated site
                     let hasResult = not funcType.Results.IsEmpty
                     let layout = validatedLayout validated m
                     let instance = Ident.genStated "instance" ValueKind.RawAddr
@@ -1969,14 +1933,12 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                         |> List.map (fun j -> Ident.genStated (sprintf "osr_stack_%d" j) ValueKind.Int)
                     let resultSlots =
                         ancestors
-                        |> List.mapi (fun i ancestor ->
+                        |> Array.mapi (fun i ancestor ->
                             match ancestor.Result with
                             | ValueSome _ -> Some (Ident.genStated (sprintf "resume_result_%d" i) ValueKind.Int)
                             | ValueNone -> None)
                     let labelAt i =
-                        match ancestors.[i].Kind, resultSlots.[i] with
-                        | ResumeLoop, _ -> Restart
-                        | _, slot -> Exit slot
+                        if ancestors.[i].IsLoop then Restart else Exit resultSlots.[i]
                     // Labels for code in the function body or in the body of
                     // ancestor i, innermost first: the function label is last.
                     let labelsBelow count =
@@ -1998,22 +1960,19 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                                        ColdExitDepth = length }
                     let mutable resumed =
                         translateCheckedSeq memory hasResult (labelsBelow length) ctxInner
-                            (target :: targetRest) (finishBelow length)
+                            site.Code (finishBelow length)
                     // Which enclosing loops need a restart path (a branch back
                     // to their header): only a loop that is actually targeted
                     // gets a full-body restart copy. When an inner loop needs
                     // one, its full body sits inside every outer loop wrapper
                     // and may continue an outer loop, so propagate outward.
                     let needsRestart = Array.zeroCreate<bool> length
-                    let targetBodyTargets =
-                        match target with
-                        | Wasm.Loop(_, nested) -> branchTargets nested
-                        | _ -> System.Collections.Generic.HashSet<int>()
+                    let targetBodyTargets = branchTargets targetBody
                     let targetRestTargets = branchTargets targetRest
                     let innerRestTargets =
-                        ancestors |> List.map (fun inner -> branchTargets inner.Rest) |> Array.ofList
+                        ancestors |> Array.map (fun inner -> branchTargets inner.Rest)
                     for j = 0 to length - 1 do
-                        if ancestors.[j].Kind = ResumeLoop then
+                        if ancestors.[j].IsLoop then
                             let here = length - 1 - j
                             let inBody = targetBodyTargets.Contains(1 + here)
                             let mutable restTarget = targetRestTargets.Contains(here)
@@ -2023,7 +1982,7 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                             needsRestart.[j] <- inBody || restTarget
                     let mutable innerRestart = false
                     for j = length - 1 downto 0 do
-                        if ancestors.[j].Kind = ResumeLoop then
+                        if ancestors.[j].IsLoop then
                             if innerRestart then needsRestart.[j] <- true
                             innerRestart <- innerRestart || needsRestart.[j]
                     for j = length - 1 downto 0 do
@@ -2041,9 +2000,8 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                             translateCheckedSeq memory hasResult (labelsBelow j) restCtx
                                 ancestor.Rest (finishBelow j)
                         let scope =
-                            match ancestor.Kind with
-                            | ResumeBlock | ResumeIf -> HL.Block(resumed)
-                            | ResumeLoop ->
+                            if not ancestor.IsLoop then HL.Block(resumed)
+                            else
                                 if needsRestart.[j] then
                                     let flag = Ident.genStated (fresh baseCtx "osr_restart") ValueKind.Int
                                     let loopCtx = { baseCtx with Stack = []; ColdExitDepth = j + 1 }
@@ -2112,18 +2070,7 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                           LocalTypes = localTypes
                           StackTypes = stackTypes
                           Module = module' }
-                | Some _ -> ValueNone
-
-/// The side entry's HL module, raising for a declined site so a caller that
-/// already committed to publishing that site fails loudly instead of silently
-/// falling back.
-/// A direct Pipeline.compile consumer must install WasmEngine.WasmPack first.
-let internal translateValidatedOsr (validated: WasmEngine.WasmIR.Module)
-                                   (functionIndex: int) (loopOrdinal: int) : HL.Module =
-    match translateOsrEntry validated functionIndex loopOrdinal with
-    | ValueSome entry -> entry.Module
-    | ValueNone ->
-        invalidOp (sprintf "Wasm loop site %d of function %d has no CPS side entry" loopOrdinal functionIndex)
+                | _ -> invalidOp "Invalid WasmIR loop location"
 
 let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
     let readSlot i =

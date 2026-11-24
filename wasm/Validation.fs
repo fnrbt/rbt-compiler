@@ -596,9 +596,8 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                     let nestedBody = finishSequence body
                     let nested =
                         if frame.IsIf then
-                            If(blockType,
-                               if frame.ElseSeen then frame.ThenBody else nestedBody,
-                               if frame.ElseSeen then nestedBody else [])
+                            if frame.ElseSeen then If(blockType, frame.ThenBody, nestedBody)
+                            else If(blockType, nestedBody, [])
                         elif frame.IsLoop then Loop(blockType, nestedBody)
                         else Block(blockType, nestedBody)
                     body <- frame.Parent

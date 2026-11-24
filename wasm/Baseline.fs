@@ -138,12 +138,6 @@ let private hotLoopBase (hot: HotEmit) (ordinal: int) =
     WasmEngine.TierUp.loopRecordWord hot.FunctionCount ordinal * 8
 
 
-/// A loop site this emitter will use: the validated stable id and the operand
-/// stack height recorded at the header (after the normal loop charge).
-type private LoopSiteUse =
-    { SiteId: int
-      HeaderDepth: int
-      Result: ValType voption }
 
 /// Static shape of one direct-call target, taken from its validated type.
 type private CallInfo =
@@ -194,8 +188,9 @@ let private indirectSignature (shape: ModuleShape) (typeIdx: int) (tableIdx: int
 type private Analysis =
     { MaxDepth: int
       DeclaredLocals: int
-      // Keyed by reference identity of the validated Loop node.
-      Loops: Dictionary<Instr, LoopSiteUse>
+      // Keyed by reference identity of the loop at the validated code tail.
+      Loops: Dictionary<Instr, int>
+      Sites: LoopSite[]
       // Keyed by reference identity of a Block/Loop/If node.
       Exits: Dictionary<Instr, bool> }
 
@@ -224,7 +219,7 @@ type private ScanFrame =
 
 type private ScanState =
     { mutable MaxDepth: int
-      mutable SiteCursor: int
+      mutable LoopsScanned: int
       Sites: LoopSite[]
       /// Shape of every defined function, indexed by module function index.
       Calls: CallInfo[]
@@ -235,7 +230,7 @@ type private ScanState =
       Globals: GlobalType[]
       /// Whether the module declares linear memory.
       HasMemory: bool
-      Loops: Dictionary<Instr, LoopSiteUse>
+      Loops: Dictionary<Instr, int>
       /// Keyed by reference identity of a Block/Loop/If node: whether control
       /// can reach the code just after that construct (fallthrough or a branch
       /// to its own end label).
@@ -246,15 +241,12 @@ type private ScanState =
 let private bumpDepth (state: ScanState) (depth: int) =
     if depth > state.MaxDepth then state.MaxDepth <- depth
 
-/// Consume the next validated loop site. Site order is the per-function
-/// pre-order ordinal over *all* Loop nodes, reachable or not; a mismatch is a
-/// hard failure rather than a silent guess.
+/// Check this loop against the authoritative site selected by instruction identity.
 let private recordLoop (state: ScanState) (instr: Instr) (reachable: bool) (floor: int) (hasResult: ValType voption) =
-    if state.SiteCursor >= state.Sites.Length then
-        reject "validated loop-site metadata is missing a loop"
-    let site = state.Sites.[state.SiteCursor]
-    if site.SiteId <> state.SiteCursor then
-        reject "validated loop-site metadata is out of order"
+    let site =
+        match state.Loops.TryGetValue instr with
+        | true, index -> state.Sites.[index]
+        | _ -> reject "validated loop-site metadata is missing a loop"
     if reachable <> site.Reachable then
         reject (sprintf "loop site %d reachability disagrees with validation" site.SiteId)
     if reachable then
@@ -262,11 +254,7 @@ let private recordLoop (state: ScanState) (instr: Instr) (reachable: bool) (floo
             reject (sprintf "loop site %d header height %d disagrees with %d" site.SiteId site.StackHeight floor)
         if site.Result <> hasResult then
             reject (sprintf "loop site %d result type disagrees with the body" site.SiteId)
-    state.Loops.[instr] <-
-        { SiteId = site.SiteId
-          HeaderDepth = (if reachable then floor else -1)
-          Result = hasResult }
-    state.SiteCursor <- state.SiteCursor + 1
+    state.LoopsScanned <- state.LoopsScanned + 1
 
 /// Resolve a direct-call target's validated shape.
 let private callInfo (state: ScanState) target =
@@ -458,26 +446,35 @@ let rec private scanSeq (state: ScanState) (paramCount: int) (declared: int) (in
 let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (calls: CallInfo[])
                         (shape: ModuleShape) (globals: GlobalType[]) (hasMemory: bool) (hasResult: ValType voption)
                         (body: Instr list) : Analysis =
+    let loops = Dictionary<Instr, int>(HashIdentity.Reference)
+    for index in 0 .. sites.Length - 1 do
+        let site = sites.[index]
+        if site.SiteId <> index then
+            reject "validated loop-site metadata is out of order"
+        match site.Code with
+        | (Loop _ as instr) :: _ when loops.TryAdd(instr, index) -> ()
+        | _ -> reject "validated loop-site code is invalid or duplicated"
     let state =
         { MaxDepth = 0
-          SiteCursor = 0
+          LoopsScanned = 0
           Sites = sites
           Calls = calls
           Shape = shape
           Globals = globals
           HasMemory = hasMemory
-          Loops = Dictionary<Instr, LoopSiteUse>(HashIdentity.Reference)
+          Loops = loops
           Exits = Dictionary<Instr, bool>(HashIdentity.Reference)
           Frames = Array.zeroCreate<ScanFrame> MaxControlNesting }
     let finalDepth, live = scanSeq state paramCount declared true 0 0 body
     let expected = if hasResult.IsSome then 1 else 0
     if live && finalDepth <> expected then
         reject (sprintf "body leaves %d operand values, expected exactly %d" finalDepth expected)
-    if state.SiteCursor <> sites.Length then
+    if state.LoopsScanned <> sites.Length then
         reject "validated loop-site metadata did not cover every loop"
     { MaxDepth = max 1 state.MaxDepth
       DeclaredLocals = declared
       Loops = state.Loops
+      Sites = sites
       Exits = state.Exits }
 
 // ============================================================================
@@ -516,7 +513,8 @@ type private EmitState =
       Globals: GlobalType[]
       /// This body's result type (ValueNone for void).
       ResultType: ValType voption
-      Loops: Dictionary<Instr, LoopSiteUse>
+      Loops: Dictionary<Instr, int>
+      Sites: LoopSite[]
       Exits: Dictionary<Instr, bool>
       /// Active construct frames; innermost at Frames.[top-1].
       Frames: FrameInfo[]
@@ -1177,11 +1175,11 @@ and private emitLoop (state: EmitState) (top: int) (instr: Instr) (bt: BlockType
     let floor = state.Ctx.Depth
     let site =
         match state.Loops.TryGetValue instr with
-        | true, site -> site
+        | true, index -> state.Sites.[index]
         | _ -> reject "loop-site metadata is missing for an emitted loop"
-    if site.HeaderDepth <> floor then
+    if not site.Reachable || site.StackHeight <> floor then
         reject (sprintf "loop site %d header height %d disagrees with emission depth %d"
-                    site.SiteId site.HeaderDepth floor)
+                    site.SiteId site.StackHeight floor)
     if site.Result <> result then
         reject (sprintf "loop site %d result type disagrees with the body" site.SiteId)
     let startLabel = sprintf "loop_%d" site.SiteId
@@ -1388,6 +1386,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
           Globals = globals
           ResultType = resultType
           Loops = analysis.Loops
+          Sites = analysis.Sites
           Exits = analysis.Exits
           Frames = Array.zeroCreate<FrameInfo> MaxControlNesting
           NextLabel = 0

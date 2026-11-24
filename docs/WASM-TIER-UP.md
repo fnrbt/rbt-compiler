@@ -164,6 +164,21 @@ reason and returns zero. A unit without
 checked accesses has no such exit. Core-to-CFG branches directly to a
 valueless break target when the edge need not unwind a catch frame.
 
+### Shared loop locations
+
+`WasmIR.Module` retains the original instruction-list cell at each loop site
+and each enclosing control frame needed by a site. Its head is the construct;
+its tail is the continuation. The validator records these references as it
+finishes each instruction list. Sibling sites share suffixes, and nested sites
+share parent frames; there is no second instruction tree.
+
+Baseline matches a loop instruction by identity to its validated site. A CPS
+side entry follows that site's enclosing frames instead of searching the
+function from its start. It still analyzes branches in the resumed code to
+decide which enclosing loops need a restart path. The tier contract test
+transfers inside each arm of an `if`, finishes that arm, restarts the outer
+loop, and compares the result and effects at fuel exhaustion against baseline.
+
 ## Artifact identity
 
 Prepared artifacts stay on the selected tier. A cold baseline writer emits no

@@ -484,7 +484,7 @@ let private compileOsrUnit (validated: WasmIR.Module) (site: LoopSite) (ordinal:
     if site.FunctionIndex < 0 || site.FunctionIndex >= charges.Length then ValueNone
     elif charges.[site.FunctionIndex] <= 0 || charges.[site.FunctionIndex] > TierUp.MaxSpeculativeWork then ValueNone
     else
-        match WasmEngine.ToIR.translateOsrEntry validated site.FunctionIndex ordinal with
+        match WasmEngine.ToIR.translateOsrEntry validated site ordinal with
         | ValueSome entry when entry.SnapshotWords + 2 <= packetWords ->
             ValueSome(compileCpsUnit entry.Module (ValueSome entry.EntryLabel) true)
         | _ -> ValueNone

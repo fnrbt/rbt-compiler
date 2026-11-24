@@ -401,6 +401,15 @@ let testLoopMetadata () =
     assertEqual "sibling ids match AST pre-order"
         (astIds first)
         (WasmEngine.Validation.loopSites first |> Array.map (fun s -> s.InstructionId, s.SiteId))
+    let siblingCode = (WasmEngine.Validation.moduleAst first).Code.Head.Body
+    let siblingLocations = WasmEngine.Validation.loopSites first
+    assertEqual "loop locations share original sibling tails" true
+        (obj.ReferenceEquals(siblingLocations.[0].Code, siblingCode)
+         && obj.ReferenceEquals(siblingLocations.[1].Code, siblingCode.Tail)
+         && obj.ReferenceEquals(siblingLocations.[2].Code, siblingCode.Tail.Tail))
+    assertEqual "loop locations retain the original continuation" true
+        (obj.ReferenceEquals(siblingLocations.[0].Code.Tail, siblingLocations.[1].Code)
+         && obj.ReferenceEquals(siblingLocations.[1].Code.Tail, siblingLocations.[2].Code))
 
     // Nested loops carry their own header types; the prefix below the frame is
     // shared, bottom to top, and the local types are function-scoped.
@@ -2946,6 +2955,51 @@ let private backedgeTransferBody () =
             assertEqual (label + " no partial store") 0L (instance.Invoke(2, [||]))
             if Option.isSome threshold then
                 assertEqual (label + " transferred into optimized loop") true (module'.TierBackedgeEntryCount 0 > 0L)
+    // Transfer in either arm's inner loop, then finish that arm and restart
+    // the enclosing loop. The global records entry, both iterations and the
+    // selected arm's suffix independently.
+    let addGlobal n = [ GlobalGet 0; I32Const n; I32Add; GlobalSet 0 ]
+    let arm step suffix =
+        [ I32Const 0; LocalSet 3
+          Loop(BlockEmpty,
+            addGlobal step @
+            [ LocalGet 3; I32Const 1; I32Add; LocalTee 3
+              I32Const 2; I32LtS; BrIf 0 ]) ] @ addGlobal suffix
+    let armBytes =
+        { emptyModule with
+            Types = [ { Params = [ I32; I32 ]; Results = [ I32 ] }
+                      { Params = []; Results = [ I32 ] } ]
+            Functions = [ 0; 1 ]
+            Globals = [ { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] } ]
+            Code =
+                [ { TypeIdx = 0; Locals = [ { Count = 2; Type = I32 } ]
+                    Body =
+                        addGlobal 1000 @
+                        [ I32Const 0; LocalSet 2
+                          Loop(BlockEmpty,
+                            [ LocalGet 0; If(BlockEmpty, arm 1 10, arm 2 20)
+                              LocalGet 2; I32Const 1; I32Add; LocalTee 2
+                              LocalGet 1; I32LtS; If(BlockEmpty, [ Br 1 ], []) ])
+                          GlobalGet 0 ] }
+                  { TypeIdx = 1; Locals = []; Body = [ GlobalGet 0 ] } ]
+            Exports = [ { Name = "run"; Desc = ExportFunc 0 }
+                        { Name = "state"; Desc = ExportFunc 1 } ] }
+        |> WasmEngine.Gen.generate
+    for mode, expected, site in [ 1L, 1024L, 1; 0L, 1048L, 2 ] do
+        use plain = promotionCompile (Some "baseline") (Some "0") (Some "0") "nested arms baseline" armBytes
+        use hot = promotionCompile (Some "baseline") (Some "0") (Some "1") "nested arms hot" armBytes
+        use plainInstance = plain.Instantiate()
+        use hotInstance = hot.Instantiate()
+        assertEqual "nested arm baseline result" expected (plainInstance.Invoke(0, [| mode; 2L |]))
+        assertEqual "nested arm hot result" expected (hotInstance.Invoke(0, [| mode; 2L |]))
+        assertEqual "nested arm inner transfer" true (hot.TierBackedgeEntryCount site > 0L)
+        use plainTrap = plain.Instantiate()
+        use hotTrap = hot.Instantiate()
+        assertTrap "nested arm baseline fuel" WasmCompile.Trap.FuelExhausted
+            (fun () -> plainTrap.Invoke(0, [| mode; 1000000L |]) |> ignore)
+        assertTrap "nested arm hot fuel" WasmCompile.Trap.FuelExhausted
+            (fun () -> hotTrap.Invoke(0, [| mode; 1000000L |]) |> ignore)
+        assertEqual "nested arm fuel effects agree" (plainTrap.Invoke(1, [||])) (hotTrap.Invoke(1, [||]))
     printfn "PASS live-loop transfer (single call|typed state|no replay|fuel boundary|recovery)"
 
 let testBackedgeTransfer () =
