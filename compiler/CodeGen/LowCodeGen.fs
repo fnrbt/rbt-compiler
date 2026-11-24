@@ -198,6 +198,7 @@ type AllocCtx = {
     LocalRaEnabled: bool
     DirectCompareBranchEnabled: bool
     DirectCompareBranchW32Enabled: bool
+    DirectPrimBranchEnabled: bool
     VRegLoc: System.Collections.Generic.Dictionary<VReg, Location>
     /// Number of active bindings at each location, including copy aliases.
     LocUsers: System.Collections.Generic.Dictionary<Location, int>
@@ -937,25 +938,26 @@ let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
             | Stack offset ->
                 spillLoad Reg.RAX offset
 
-/// Load atom into specific register
-let loadAtomTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
+let inline private loadAtomToWith nil instr spill (ctx: AllocCtx) (atom: Atom) dest =
     match atom with
-    | Lit n -> Instr(movImmBest dest n)
+    | Lit n -> instr (movImmBest dest n)
     | Vreg vr ->
         match ctx.VRegLoc.TryGetValue(vr) with
         | true, InReg reg ->
-            if reg = dest then Nil
-            else Instr(X64.movRegReg dest reg)
-        | true, Stack offset ->
-            spillLoad dest offset
+            if reg = dest then nil
+            else instr (X64.movRegReg dest reg)
+        | true, Stack offset -> spill dest offset
         | false, _ ->
             // VReg not yet allocated — allocate on the stack as fallback
             eprintfn "WARNING: VReg %O not allocated in loadAtomTo, allocating fallback" vr
             let loc = allocate ctx vr
             match loc with
-            | InReg reg -> Instr(X64.movRegReg dest reg)
-            | Stack offset ->
-                spillLoad dest offset
+            | InReg reg -> instr (X64.movRegReg dest reg)
+            | Stack offset -> spill dest offset
+
+/// Load atom into a specific register.
+let loadAtomTo ctx atom dest : S =
+    loadAtomToWith Nil Instr spillLoad ctx atom dest
 
 let private loadCallTargetTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
     match atom with
@@ -2966,7 +2968,7 @@ let private tryDirectBranchTest (ctx: AllocCtx) primop args =
     | LowBuiltin name, [value] when asciiPredicateBranchEnabled() && Option.isSome (tryAsciiPredicateSpec name) ->
         Some(BranchAsciiPredicate(name, value))
     | LowBuiltin name, value :: Lit length :: charAtoms
-        when directPrimBranchEnabled() && Option.isSome (tryStringLitPredicateFlavor name) ->
+        when ctx.DirectPrimBranchEnabled && Option.isSome (tryStringLitPredicateFlavor name) ->
         tryLiteralStringPredicateArgs length charAtoms
         |> Option.map (fun chars -> BranchFSharpStringLitPredicate(name, value, length, chars))
     | LowOp(ICmp(W64, cmpOp)), [left; right] when ctx.DirectCompareBranchEnabled ->
@@ -2979,7 +2981,7 @@ let private tryDirectBranchTest (ctx: AllocCtx) primop args =
     | LowOp(ICmpU(W32, cmpOp)), [left; right]
         when ctx.DirectCompareBranchEnabled && ctx.DirectCompareBranchW32Enabled ->
         Some(BranchIntCmp(W32, true, cmpOp, left, right))
-    | LowBuiltin name, _ when directPrimBranchEnabled() ->
+    | LowBuiltin name, _ when ctx.DirectPrimBranchEnabled ->
         tryPackInlineBuiltin name
         |> Option.bind (fun entry -> entry.EmitBranch ctx args)
         |> Option.map BranchPackPredicate
@@ -4760,6 +4762,20 @@ let private genArrPushFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (call
         (doneLabel, Nil)
     ]
 
+// Shared instruction selection for structured assembly and direct CFG emission.
+// W32 must execute even an add of zero to clear the upper half of RAX.
+let private selectAdd width a b =
+    match width, a, b with
+    | W32, Lit n, value | W32, value, Lit n ->
+        struct (value, ValueNone, X64.aluEaxImm 0 (int32 (n &&& 0xFFFFFFFFL)))
+    | W64, value, Lit n when n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue ->
+        struct (value, ValueNone, X64.addImmBest Reg.RAX (int32 n))
+    | W64, Lit n, value when n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue ->
+        struct (value, ValueNone, X64.addImmBest Reg.RAX (int32 n))
+    | _ ->
+        let bytes = if width = W32 then X64.addRegReg32 Reg.RAX Reg.RCX else X64.addRegReg Reg.RAX Reg.RCX
+        struct (a, ValueSome b, bytes)
+
 /// Compile Low IR to machine code
 /// Generate primop code (helper for compile)
 let rec private genPrimopWithCallerSaved
@@ -5069,12 +5085,11 @@ let rec private genPrimopWithCallerSaved
     // Sized arithmetic operations
     // W32 operations use only the low word of a literal. The instruction itself
     // must still execute for zero immediates, to clear the upper half of RAX.
-    | LowOp((IAdd W32 | IMul W32 | IAnd W32 | IOr W32 | IXor W32) as op), [Lit n; value]
-    | LowOp((IAdd W32 | IMul W32 | IAnd W32 | IOr W32 | IXor W32 | ISub W32) as op), [value; Lit n] ->
+    | LowOp((IMul W32 | IAnd W32 | IOr W32 | IXor W32) as op), [Lit n; value]
+    | LowOp((IMul W32 | IAnd W32 | IOr W32 | IXor W32 | ISub W32) as op), [value; Lit n] ->
         let imm = int32 (n &&& 0xFFFFFFFFL)
         let instruction =
             match op with
-            | IAdd _ -> X64.aluEaxImm 0 imm
             | IOr _ -> X64.aluEaxImm 1 imm
             | IAnd _ -> X64.aluEaxImm 4 imm
             | ISub _ -> X64.aluEaxImm 5 imm
@@ -5082,28 +5097,11 @@ let rec private genPrimopWithCallerSaved
             | IMul _ -> X64.imulEaxImm imm
             | _ -> failwith "unreachable W32 immediate operation"
         seqList [loadAtomTo ctx value Reg.RAX; Instr instruction]
-    | LowOp(IAdd W64), [a; Lit n] when tryImm32 n |> Option.isSome ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            Instr(X64.addImmBest Reg.RAX (tryImm32 n |> Option.get))
-        ]
-    | LowOp(IAdd W64), [Lit n; b] when tryImm32 n |> Option.isSome ->
-        seqList [
-            loadAtomTo ctx b Reg.RAX
-            Instr(X64.addImmBest Reg.RAX (tryImm32 n |> Option.get))
-        ]
-    | LowOp(IAdd W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(X64.addRegReg32 Reg.RAX Reg.RCX)
-        ]
-    | LowOp(IAdd _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(X64.addRegReg Reg.RAX Reg.RCX)
-        ]
+    | LowOp(IAdd width), [a; b] ->
+        let struct (left, right, bytes) = selectAdd width a b
+        seqList [loadAtomTo ctx left Reg.RAX
+                 match right with ValueSome v -> loadAtomTo ctx v Reg.RCX | ValueNone -> ()
+                 Instr bytes]
     | LowOp(ISub W64), [a; Lit n] when tryImm32 n |> Option.isSome ->
         seqList [
             loadAtomTo ctx a Reg.RAX
@@ -7531,7 +7529,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             | Some test when not (primReturnsScalarBool primop) ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
-            | _ when directPrimBranchEnabled() && not (primReturnsScalarBool primop) ->
+            | _ when ctx.DirectPrimBranchEnabled && not (primReturnsScalarBool primop) ->
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
                 releaseDeadAtomUses ctx body args
@@ -7551,7 +7549,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             | Some test ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
-            | None when directPrimBranchEnabled() ->
+            | None when ctx.DirectPrimBranchEnabled ->
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
                 releaseDeadAtomUses ctx body args
@@ -8846,6 +8844,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         LocalRaEnabled = localRaEnabled()
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
+        DirectPrimBranchEnabled = directPrimBranchEnabled()
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = bindCounts
@@ -9031,6 +9030,7 @@ let rematerializeAddressesForTesting (builtins: BuiltinRegistry) (prog: Program)
 
 /// Compile a program with function definitions
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] =
+    let directPrimBranch = directPrimBranchEnabled()
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
@@ -9104,6 +9104,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 LocalRaEnabled = localRaEnabled()
                 DirectCompareBranchEnabled = directCompareBranchEnabled()
                 DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
+                DirectPrimBranchEnabled = directPrimBranch
                 VRegLoc = System.Collections.Generic.Dictionary()
                 LocUsers = System.Collections.Generic.Dictionary()
                 VRegBindCounts = bindCounts
@@ -9188,6 +9189,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         LocalRaEnabled = localRaEnabled()
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
+        DirectPrimBranchEnabled = directPrimBranch
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = bindCounts
@@ -9362,6 +9364,14 @@ let private jitEmitSpillLoad (cfg: JitCfg) block reg offset =
         else jitEmit cfg block (CRaw (X64.movRegReg reg cfg.LastSpillReg))
     else
         jitEmit cfg block (CRaw (spillLoadBytes reg offset))
+
+let private jitLoadAtomTo ctx cfg block atom dest =
+    loadAtomToWith () (fun bytes -> jitEmit cfg block (CRaw bytes)) (jitEmitSpillLoad cfg block) ctx atom dest
+
+let private jitStoreResult cfg block = function
+    | Stack offset -> jitEmitSpillStore cfg block offset Reg.RAX
+    | InReg reg when reg <> Reg.RAX -> jitEmit cfg block (CRaw (X64.movRegReg reg Reg.RAX))
+    | InReg _ -> ()
 
 let private jitTerm (cfg: JitCfg) (block: int) (term: CTerm) =
     cfg.LastSpillBlock <- -1
@@ -9593,7 +9603,8 @@ let private jitEmitCallArgMove (ctx: AllocCtx) (cfg: JitCfg) (block: int) (sourc
             jitEmit cfg block (CRaw (X64.movRegReg dest Reg.RAX))
         block
     | CallArgAtom atom ->
-        jitFlattenS cfg block (loadAtomTo ctx atom dest)
+        jitLoadAtomTo ctx cfg block atom dest
+        block
 
 let private jitLoadDirectCallRegisterArgs (ctx: AllocCtx) (cfg: JitCfg) (block: int) (args: Atom list) : int =
     let pending = ResizeArray<CallArgMove>()
@@ -9714,12 +9725,12 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
         match tryCmpBranchImmediate width unsignedCmp cmpOp left right thenBlock elseBlock with
         | Some(load, cond, trueBlock, falseBlock) ->
             let mutable cur = block
-            cur <- jitFlattenS cfg cur (loadAtomTo ctx load Reg.RAX)
+            jitLoadAtomTo ctx cfg cur load Reg.RAX
             jitTerm cfg cur (CJcc(cond, trueBlock, falseBlock))
         | None ->
             let mutable cur = block
-            cur <- jitFlattenS cfg cur (loadAtomTo ctx left Reg.RAX)
-            cur <- jitFlattenS cfg cur (loadAtomTo ctx right Reg.RCX)
+            jitLoadAtomTo ctx cfg cur left Reg.RAX
+            jitLoadAtomTo ctx cfg cur right Reg.RCX
             let cond, trueBlock, falseBlock = cmpBranchCondition width unsignedCmp cmpOp thenBlock elseBlock
             jitTerm cfg cur (CJcc(cond, trueBlock, falseBlock))
     | BranchPackPredicate(compare, condition) ->
@@ -9734,7 +9745,7 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
         | Some(matchMeansTrue, parts) ->
             let successBlock = if matchMeansTrue then thenBlock else elseBlock
             let failureBlock = if matchMeansTrue then elseBlock else thenBlock
-            cur <- jitFlattenS cfg cur (loadAtomTo ctx value Reg.RAX)
+            jitLoadAtomTo ctx cfg cur value Reg.RAX
             match parts with
             | [] ->
                 jitTerm cfg cur (CJmp failureBlock)
@@ -9765,7 +9776,7 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
             let fail = jitNewBlock cfg
 
             let mutable cur = block
-            cur <- jitFlattenS cfg cur (loadAtomTo ctx value Reg.RAX)
+            jitLoadAtomTo ctx cfg cur value Reg.RAX
             jitTerm cfg cur (CJcc(Cond.CZero Reg.RAX, fail, nonZero))
 
             jitEmit cfg nonZero (CRaw (X64.movRegReg Reg.RDX Reg.RAX))
@@ -9822,7 +9833,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let loc = allocate ctx vr
             setKnownFactsFromAtom ctx vr atom
             block <- jitFlattenS cfg block (loadAtom ctx atom)
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             advance body [atom]
         | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
             current <- LetAllocPtr(vr, body)
@@ -9835,7 +9846,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             | Some test when not (primReturnsScalarBool primop) ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
-            | _ when directPrimBranchEnabled() && not (primReturnsScalarBool primop) ->
+            | _ when ctx.DirectPrimBranchEnabled && not (primReturnsScalarBool primop) ->
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
                 releaseDeadAtomUses ctx body args
@@ -9846,7 +9857,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 setKnownFactsFromPrim ctx vr primop args
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-                block <- jitFlattenS cfg block (storeTo ctx loc)
+                jitStoreResult cfg block loc
                 advance body args
         | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
@@ -9855,7 +9866,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             | Some test ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
-            | None when directPrimBranchEnabled() ->
+            | None when ctx.DirectPrimBranchEnabled ->
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
                 releaseDeadAtomUses ctx body args
@@ -9866,7 +9877,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 setKnownFactsFromPrim ctx vr primop args
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-                block <- jitFlattenS cfg block (storeTo ctx loc)
+                jitStoreResult cfg block loc
                 advance body args
         | LetPrim(vr, primop, args, body) when canSkipDeadPrimResultStore ctx vr primop body ->
             let callerSaved = callerSavedRegsForBody ctx body
@@ -9879,9 +9890,16 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 | _ -> false
             let loc = if forward then InReg Reg.RAX else allocate ctx vr
             setKnownFactsFromPrim ctx vr primop args
-            let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
-            block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-            if forward then bindForwardedRax ctx vr else block <- jitFlattenS cfg block (storeTo ctx loc)
+            match primop, args with
+            | LowOp(IAdd width), [a; b] ->
+                let struct (left, right, bytes) = selectAdd width a b
+                jitLoadAtomTo ctx cfg block left Reg.RAX
+                match right with ValueSome v -> jitLoadAtomTo ctx cfg block v Reg.RCX | ValueNone -> ()
+                jitEmit cfg block (CRaw bytes)
+            | _ ->
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
+                block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+            if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body args
         | LetLoad(vr, width, ptr, body) ->
             let forward = canForwardRaxResult ctx vr body
@@ -9890,14 +9908,14 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // (chars, flag bytes) are raw ints and must never be root-marked —
             // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
             // would "evacuate" it (see classifyPrimResult comment).
-            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
+            jitLoadAtomTo ctx cfg block ptr Reg.RAX
             let widthInstr = match width with | W8 -> movzxRegMemByte Reg.RAX Reg.RAX | W16 -> movzxRegMemWord Reg.RAX Reg.RAX | W32 -> movReg32Mem Reg.RAX Reg.RAX | W64 -> movRegMem Reg.RAX Reg.RAX
             jitEmit cfg block (CRaw widthInstr)
-            if forward then bindForwardedRax ctx vr else block <- jitFlattenS cfg block (storeTo ctx loc)
+            if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body [ptr]
         | Store(width, ptr, value, body) ->
-            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
-            block <- jitFlattenS cfg block (loadAtomTo ctx value Reg.RCX)
+            jitLoadAtomTo ctx cfg block ptr Reg.RAX
+            jitLoadAtomTo ctx cfg block value Reg.RCX
             let widthInstr = match width with | W8 -> movMemReg8 Reg.RAX Reg.RCX | W16 -> movMemReg16 Reg.RAX Reg.RCX | W32 -> movMemReg32 Reg.RAX Reg.RCX | W64 -> movMemReg Reg.RAX Reg.RCX
             jitEmit cfg block (CRaw widthInstr)
             jitEmit cfg block (CRaw (storeBarrierAfter ctx width ptr value))
@@ -9905,17 +9923,17 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetPtrAdd(vr, ptr, offset, body) ->
             let forward = canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.RAX else allocate ctx vr
-            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
-            block <- jitFlattenS cfg block (loadAtomTo ctx offset Reg.RCX)
+            jitLoadAtomTo ctx cfg block ptr Reg.RAX
+            jitLoadAtomTo ctx cfg block offset Reg.RCX
             jitEmit cfg block (CRaw (X64.addRegReg Reg.RAX Reg.RCX))
-            if forward then bindForwardedRax ctx vr else block <- jitFlattenS cfg block (storeTo ctx loc)
+            if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body [ptr; offset]
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             diagLetHeapLoad <- diagLetHeapLoad + 1
             let loc = allocate ctx vr
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
             // Inline guard: emit tag check + heap load as single CRaw with forward jumps
-            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
+            jitLoadAtomTo ctx cfg block ptr Reg.RAX
             // Build the inline guard bytes:
             //   mov rdx, rax; and rdx, 7; jnz .bad; <heap load>; jmp .done; .bad: mov rax, 3; .done:
             let tagCheck = Array.append (X64.movRegReg Reg.RDX Reg.RAX) (andImmBest Reg.RDX 7)
@@ -9969,11 +9987,11 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                     |]
             jitEmit cfg block (CRaw guardBytes)
             // RAX now has either heap-loaded value or undefined — storeTo in same block
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             advance body [ptr]
         | HeapStore(width, ptr, offset, value, body) ->
             diagHeapStore <- diagHeapStore + 1
-            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
+            jitLoadAtomTo ctx cfg block ptr Reg.RAX
             let valueLoadBytes = loadAtomToBytes ctx value Reg.RCX
             let guardBytes =
                 if atomIsKnownFreshHeapRef ctx ptr then
@@ -10072,7 +10090,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (storeRegToStackSlot offset Reg.RAX)
             current <- body
         | SetAllocPtr(value, body) ->
-            block <- jitFlattenS cfg block (loadAtomTo ctx value allocPtrReg)
+            jitLoadAtomTo ctx cfg block value allocPtrReg
             // Also write R12 to context so callers that reload from context
             // (e.g. after builtin calls) see the updated allocPtr.
             block <- jitFlattenS cfg block (Context.syncAllocPtr)
@@ -10081,18 +10099,18 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let loc = allocate ctx vr
             let idx = jitLabel cfg funcName
             jitEmit cfg block (CLeaLabel(Reg.RAX, idx))
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             current <- body
         | LetArgCount(vr, body) ->
             let loc = allocate ctx vr
             jitEmit cfg block (CRaw (Frame.loadArgCountBytes Reg.RAX))
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             current <- body
         | LetArgsBase(vr, body) ->
             let loc = allocate ctx vr
             jitEmit cfg block (CRaw (X64.movRegReg Reg.RAX framePtr))
             jitEmit cfg block (CRaw (X64.addImmBest Reg.RAX 32))
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             current <- body
         | LetJsNewArray(vr, elems, body) ->
             let loc = allocate ctx vr
@@ -10131,7 +10149,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                     else
                         int Js.QuoteLang.TypedPtr.Offsets.ArrayData
                 block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
-                block <- jitFlattenS cfg block (storeTo ctx loc)
+                jitStoreResult cfg block loc
                 for i = 0 to elems.Length - 1 do
                     block <- jitFlattenS cfg block (seqList [
                         loadAtomTo ctx (Vreg vr) Reg.RAX
@@ -10183,7 +10201,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitLoadDirectCallRegisterArgs ctx cfg block args
             else
                 for arg in List.rev args do
-                    block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RCX)
+                    jitLoadAtomTo ctx cfg block arg Reg.RCX
                     jitEmit cfg block (CRaw (X64.push Reg.RCX))
             let funcIdx = jitLabel cfg funcName
             jitEmit cfg block (CCallLabel funcIdx)
@@ -10194,7 +10212,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block (Context.reloadAllocPtr)
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             advance body args
         | CallIndirect(vr, addr, args, body) ->
             diagCallIndirect <- diagCallIndirect + 1
@@ -10212,7 +10230,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.RAX)
             jitEmit cfg block (CRaw (X64.push Reg.RAX))
             for arg in List.rev args do
-                block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RCX)
+                jitLoadAtomTo ctx cfg block arg Reg.RCX
                 jitEmit cfg block (CRaw (X64.push Reg.RCX))
             jitEmit cfg block (CRaw (movRegMemDisp32 Reg.RAX Reg.RSP (args.Length * 8)))
             let okCallLbl = jitNewBlock cfg
@@ -10233,22 +10251,22 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block (Context.reloadAllocPtr)
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             advance body (addr :: args)
         | CallDirect(vr, addr, args, body) ->
             let loc = allocate ctx vr
             let argRegs = [Reg.RCX; Reg.RDX; Reg.R8; Reg.R9]
             let stackArgs = if args.Length > 4 then args |> List.skip 4 else []
             for arg in List.rev stackArgs do
-                block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RAX)
+                jitLoadAtomTo ctx cfg block arg Reg.RAX
                 jitEmit cfg block (CRaw (X64.push Reg.RAX))
             jitEmit cfg block (CRaw (X64.subImmBest Reg.RSP 32))
             for i, arg in args |> List.truncate 4 |> List.indexed do
-                block <- jitFlattenS cfg block (loadAtomTo ctx arg argRegs.[i])
+                jitLoadAtomTo ctx cfg block arg argRegs.[i]
             jitEmit cfg block (CCallAddr addr)
             jitEmit cfg block (CRaw (X64.addImmBest Reg.RSP 32))
             if stackArgs.Length > 0 then jitEmit cfg block (CRaw (X64.addImmBest Reg.RSP (stackArgs.Length * 8)))
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             advance body args
         | JsCall(vr, funcName, thisArg, args, body) ->
             let loc = allocate ctx vr
@@ -10285,7 +10303,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block (Context.reloadAllocPtr)
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             advance body (thisArg :: args)
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
             diagJsCallIndirect <- diagJsCallIndirect + 1
@@ -10329,7 +10347,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block (Context.reloadAllocPtr)
-            block <- jitFlattenS cfg block (storeTo ctx loc)
+            jitStoreResult cfg block loc
             advance body (addr :: thisArg :: args)
         | PopCatch(body) ->
             let exnChainOffset = Context.ExceptionHandlerChain
@@ -10730,6 +10748,7 @@ let private reportNativeFrame observer frameSize isMain =
 // the final CFunc is built. Keep them out of the frame that emits its bytes.
 [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
 let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver : CFunc =
+    let directPrimBranch = directPrimBranchEnabled()
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
@@ -10814,6 +10833,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             LocalRaEnabled = localRaEnabled()
             DirectCompareBranchEnabled = directCompareBranchEnabled()
             DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
+            DirectPrimBranchEnabled = directPrimBranch
             VRegLoc = System.Collections.Generic.Dictionary()
             LocUsers = System.Collections.Generic.Dictionary()
             VRegBindCounts = vregBindCounts
@@ -10964,6 +10984,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         LocalRaEnabled = localRaEnabled()
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
+        DirectPrimBranchEnabled = directPrimBranch
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = bindCounts
