@@ -412,43 +412,62 @@ let private needsBoundsGuard (memory: CheckedMemory) (memArg: Wasm.MemArg) width
         | _ -> ends.[baseValue] <- ending; true
     | _ -> true
 
-/// The pack keeps the full unsigned u32 offset in a u64 effective address.
-/// Only the successful branch reads the current backing pointer; growth or an
-/// import can change both the length and the base between checked accesses.
+/// The pack keeps a full unsigned u32 base plus unsigned u32 static offset in
+/// a u64 effective address. For zero offset it truncates the captured operand
+/// at the bounds check and backing access, avoiding the effective-address
+/// builtin; atomic operands also avoid its intermediate binding.
+/// The successful branch alone reads the backing, so growth or an import can
+/// change both length and base between accesses.
 let private checkedAddress (ctx: Context) (memory: CheckedMemory)
                            (memArg: Wasm.MemArg) widthBytes addr guard success =
-    let effective = Ident.genStated (fresh ctx "effective") ValueKind.Int
+    let baseIsI32 = memArg.Offset = 0
+    let atomic =
+        match addr with HL.Var _ | HL.Lit _ -> true | _ -> false
     let builtin name args =
         HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics name args
-    let offset = HL.Const (int64 (uint32 memArg.Offset))
-    let access = success (HL.Var effective)
-    let body =
-        if not guard then access
+    let access effective =
+        let body = success baseIsI32 effective
+        if not guard then body
         else
             memory.HasBoundsGuard <- true
             let inBounds =
-                builtin WasmEngine.WasmPack.inBoundsBuiltinName
-                    [memory.Instance; HL.Var effective; HL.Const (int64 widthBytes);
+                builtin
+                    (if baseIsI32 then WasmEngine.WasmPack.inBoundsBaseBuiltinName
+                     else WasmEngine.WasmPack.inBoundsBuiltinName)
+                    [memory.Instance; effective; HL.Const (int64 widthBytes);
                      HL.Const (int64 InstanceLayout.MemoryLengthOffset)]
-            HL.IfRawBool(inBounds, access, HL.Break(ctx.ColdExitDepth, []))
-    HL.Let([effective], builtin WasmEngine.WasmPack.effectiveBuiltinName [addr; offset], body)
+            HL.IfRawBool(inBounds, body, HL.Break(ctx.ColdExitDepth, []))
+    if baseIsI32 then
+        if atomic then access addr
+        else
+            let captured = Ident.genStated (fresh ctx "address") ValueKind.Int
+            HL.Let([captured], addr, access (HL.Var captured))
+    else
+        let effective = Ident.genStated (fresh ctx "effective") ValueKind.Int
+        HL.Let([effective],
+               builtin WasmEngine.WasmPack.effectiveBuiltinName
+                   [addr; HL.Const (int64 (uint32 memArg.Offset))],
+               access (HL.Var effective))
 
-let private backingAddress memory effective =
+let private backingAddress memory baseIsI32 effective =
     HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
-        WasmEngine.WasmPack.addressBuiltinName
+        (if baseIsI32 then WasmEngine.WasmPack.addressBaseBuiltinName
+         else WasmEngine.WasmPack.addressBuiltinName)
         [memory.Instance; effective; HL.Const (int64 InstanceLayout.MemoryOffset); HL.Const 1L]
 
 // A checked exported backing holds each logical byte in a 32-bit Smi slot.
 // The in-bounds arm assembles bytes directly from the current instance base
 // and effective offset; no raw physical-address value crosses the frontend.
-let private loadTaggedBytes memory effective count =
+let private loadTaggedBytes memory baseIsI32 effective count =
     HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
-        (WasmEngine.WasmPack.loadBuiltinName count)
+        (if baseIsI32 then WasmEngine.WasmPack.loadBaseBuiltinName count
+         else WasmEngine.WasmPack.loadBuiltinName count)
         [memory.Instance; effective; HL.Const (int64 InstanceLayout.MemoryOffset)]
 
-let private storeTaggedBytes memory effective count value body =
+let private storeTaggedBytes memory baseIsI32 effective count value body =
     HL.Seq(HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
-               (WasmEngine.WasmPack.storeBuiltinName count)
+               (if baseIsI32 then WasmEngine.WasmPack.storeBaseBuiltinName count
+                else WasmEngine.WasmPack.storeBuiltinName count)
                [memory.Instance; effective; HL.Const (int64 InstanceLayout.MemoryOffset); value],
            body)
 
@@ -461,10 +480,10 @@ let private translateLoad (ctx: Context) memArg width widthBytes extend addr =
         let value = Ident.genStated (fresh ctx "operand") ValueKind.Int
         let guard = needsBoundsGuard memory memArg widthBytes addr
         let wrap body =
-            checkedAddress ctx memory memArg widthBytes addr guard (fun effective ->
+            checkedAddress ctx memory memArg widthBytes addr guard (fun baseIsI32 effective ->
                 let bits =
-                    if memory.TaggedBytes then loadTaggedBytes memory effective widthBytes
-                    else HL.Load(width, kind, backingAddress memory effective)
+                    if memory.TaggedBytes then loadTaggedBytes memory baseIsI32 effective widthBytes
+                    else HL.Load(width, kind, backingAddress memory baseIsI32 effective)
                 HL.Let([value], extend bits, body))
         wrap, push ctx (HL.Var value)
 
@@ -474,9 +493,9 @@ let private translateStore (ctx: Context) memArg width widthBytes addr value =
     | Some memory ->
         let guard = needsBoundsGuard memory memArg widthBytes addr
         fun body ->
-            checkedAddress ctx memory memArg widthBytes addr guard (fun effective ->
-                if memory.TaggedBytes then storeTaggedBytes memory effective widthBytes value body
-                else HL.Seq(HL.Store(width, backingAddress memory effective, value), body))
+            checkedAddress ctx memory memArg widthBytes addr guard (fun baseIsI32 effective ->
+                if memory.TaggedBytes then storeTaggedBytes memory baseIsI32 effective widthBytes value body
+                else HL.Seq(HL.Store(width, backingAddress memory baseIsI32 effective, value), body))
 
 let private descriptor memory offset =
     HL.PtrAdd(instancePointer memory.Instance InstanceLayout.LinkTableOffset, offset)

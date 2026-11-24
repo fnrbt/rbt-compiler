@@ -5032,6 +5032,21 @@ let rec private genPrimopWithCallerSaved
 
     match primop, args with
     // Sized arithmetic operations
+    // W32 operations use only the low word of a literal. The instruction itself
+    // must still execute for zero immediates, to clear the upper half of RAX.
+    | LowOp((IAdd W32 | IMul W32 | IAnd W32 | IOr W32 | IXor W32) as op), [Lit n; value]
+    | LowOp((IAdd W32 | IMul W32 | IAnd W32 | IOr W32 | IXor W32 | ISub W32) as op), [value; Lit n] ->
+        let imm = int32 (n &&& 0xFFFFFFFFL)
+        let instruction =
+            match op with
+            | IAdd _ -> X64.aluEaxImm 0 imm
+            | IOr _ -> X64.aluEaxImm 1 imm
+            | IAnd _ -> X64.aluEaxImm 4 imm
+            | ISub _ -> X64.aluEaxImm 5 imm
+            | IXor _ -> X64.aluEaxImm 6 imm
+            | IMul _ -> X64.imulEaxImm imm
+            | _ -> failwith "unreachable W32 immediate operation"
+        seqList [loadAtomTo ctx value Reg.RAX; Instr instruction]
     | LowOp(IAdd W64), [a; Lit n] when tryImm32 n |> Option.isSome ->
         seqList [
             loadAtomTo ctx a Reg.RAX

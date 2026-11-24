@@ -1464,6 +1464,8 @@ let testStateDifferential () =
     // Stored as the full unsigned u32; without a u64 effective address, address
     // 17 plus 0xffffffff would truncate to byte 16, an in-bounds address.
     let farOffset = { Align = 0; Offset = -1 }
+    let displaced = { Align = 0; Offset = 5 }
+    let highOffset = { Align = 0; Offset = -2147483648 }
     let memoryTypes = [ ([ I32; I32 ], []); ([ I32 ], [ I32 ]); ([], [ I32 ]) ]
     let memoryBodies =
         [ (0, [ LocalGet 0; LocalGet 1; I32Store8 ma ])
@@ -1479,17 +1481,26 @@ let testStateDifferential () =
           (1, [ LocalGet 0; Call 9; Drop
                 I32Const 0; I32Const 99; I32Store ma
                 I32Const 0; I32Load ma ])
-          (2, [ MemorySize ]) ] // exported memory.size, including after JS grow
+          (2, [ MemorySize ]) ]
+    let addressBodies =
+        [ (0, [ LocalGet 0; LocalGet 1; I32Store displaced ])
+          (1, [ LocalGet 0; I32Load displaced ])
+          (1, [ LocalGet 0; I32Const 1; I32Add; I32Load ma ])
+          (1, [ LocalGet 0; I32Load highOffset ]) ]
     let memoryExports =
         [ ("st8", ExportFunc 0); ("st16", ExportFunc 1); ("st32", ExportFunc 2)
           ("ld8s", ExportFunc 3); ("ld8u", ExportFunc 4)
           ("ld16s", ExportFunc 5); ("ld16u", ExportFunc 6)
           ("ld32", ExportFunc 7); ("far", ExportFunc 8); ("caller", ExportFunc 10)
           ("size", ExportFunc 11) ]
+    let addressExports =
+        [ ("displacedStore", ExportFunc 12)
+          ("displacedLoad", ExportFunc 13); ("computedLoad", ExportFunc 14)
+          ("highOffsetLoad", ExportFunc 15) ]
     // Exported memory is a JS raw array with one int32 Smi slot per byte.
     let exportedMemory =
-        stateModule memoryTypes memoryBodies [] [ { Min = 1; Max = Some 2 } ]
-            ([ ("m", ExportMem 0); ("n", ExportMem 0) ] @ memoryExports)
+        stateModule memoryTypes (memoryBodies @ addressBodies) [] [ { Min = 1; Max = Some 2 } ]
+            ([ ("m", ExportMem 0); ("n", ExportMem 0) ] @ memoryExports @ addressExports)
     bothTiers "exported memory" exportedMemory (fun tier module' ->
         let len = 65536
         // The logical grown memory is two pages. Two spare slots past the
@@ -1554,6 +1565,25 @@ let testStateDifferential () =
                 WasmCompile.Trap.OutOfBounds (fun () -> call 8 [| 0L |] |> ignore)
             assertTrap (tier + " a negative i32 address is unsigned")
                 WasmCompile.Trap.OutOfBounds (fun () -> call 2 [| -1L; 1L |] |> ignore)
+            assertTrap (tier + " high-bit static offset remains unsigned")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 15 [| 17L |] |> ignore)
+            // The direct-base path truncates i32 before the u64 bounds check;
+            // a computed address is captured once before guard and access.
+            assertEqual (tier + " computed i32 wraps before zero-offset load")
+                (call 7 [| 0L |]) (call 14 [| -1L |])
+            call 12 [| 11L; int64 (i32u 0x11223344u) |] |> ignore
+            assertEqual (tier + " nonzero static offset stores at base+offset")
+                (int64 (i32u 0x11223344u)) (call 13 [| 11L |])
+            assertTrap (tier + " displaced negative base is unsigned")
+                WasmCompile.Trap.OutOfBounds (fun () -> call 13 [| -1L |] |> ignore)
+            call 0 [| 65533L; 0xABL |] |> ignore
+            assertTrap (tier + " displaced crossing-end store traps")
+                WasmCompile.Trap.OutOfBounds
+                (fun () -> call 12 [| 65528L; 0xCAFEL |] |> ignore)
+            assertEqual (tier + " displaced crossing-end store leaves first byte")
+                0xAB (byteSlot 65533)
+            assertEqual (tier + " displaced crossing-end store leaves earlier word")
+                (int64 (i32u 0x11223344u)) (call 13 [| 11L |])
             // All-or-nothing crossing-end stores: check bytes the guard would
             // have written before any side effect.
             call 2 [| 65532L; int64 (i32u 0x11223344u) |] |> ignore

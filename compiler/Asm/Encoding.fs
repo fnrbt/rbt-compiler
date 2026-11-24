@@ -98,6 +98,25 @@ module X64 =
             b.WriteByte(modrm 0b11 0 (Reg.low3 dst))
             b.WriteInt32LE(imm))
 
+    /// ALU EAX, immediate: group-1 sign-extended imm8 or the one-byte
+    /// accumulator opcode (05/0D/25/2D/35) followed by imm32.
+    let aluEaxImm (ext: int) (imm: int32) =
+        if imm >= -128 && imm <= 127 then [| 0x83uy; modrm 3 ext 0; byte imm |]
+        else
+            let arr = Array.zeroCreate<byte> 5
+            arr.[0] <- byte (5 + (ext <<< 3))
+            writeInt32LE arr 1 imm
+            arr
+
+    let imulEaxImm (imm: int32) =
+        if imm >= -128 && imm <= 127 then [| 0x6Buy; 0xC0uy; byte imm |]
+        else
+            let arr = Array.zeroCreate<byte> 6
+            arr.[0] <- 0x69uy
+            arr.[1] <- 0xC0uy
+            writeInt32LE arr 2 imm
+            arr
+
     /// SUB r64, imm32
     let subImm32 (dst: Reg) (imm: int32) =
         let arr = Array.zeroCreate<byte> 7

@@ -9,7 +9,25 @@ module C = Js.IR.Core
 let private legacyBuiltinError pass name =
     failwithf "%s requires explicit ESemanticBuiltin nodes; found legacy builtin '%s'" pass name
 
-type private Env = Map<Ident, Ident list>
+// Only the innermost binding is visible. Restore shadowed bindings at scope
+// exit rather than building a persistent search tree at each declaration.
+type private Env() =
+    let visible = System.Collections.Generic.Dictionary<Ident, Ident>()
+    let undo = ResizeArray<struct (Ident * Ident voption)>()
+    member _.Mark = undo.Count
+    member _.Lookup(v: Ident) =
+        match visible.TryGetValue v with true, u -> u | _ -> v
+    member _.Bind(v: Ident, fresh: Ident) =
+        let previous = match visible.TryGetValue v with true, u -> ValueSome u | _ -> ValueNone
+        undo.Add(struct (v, previous))
+        visible.[v] <- fresh
+    member _.Restore(mark: int) =
+        for i = undo.Count - 1 downto mark do
+            let struct (v, previous) = undo.[i]
+            match previous with
+            | ValueSome u -> visible.[v] <- u
+            | ValueNone -> visible.Remove v |> ignore
+        undo.RemoveRange(mark, undo.Count - mark)
 
 type private FreshGen(startNs: int) =
     let mutable nextNs = startNs
@@ -18,23 +36,12 @@ type private FreshGen(startNs: int) =
         nextNs <- nextNs + 1
         fresh
 
-let private lookup (env: Env) (v: Ident) : Ident =
-    match Map.tryFind v env with
-    | Some (u :: _) -> u
-    | Some [] | None -> v
+let private lookup (env: Env) v = env.Lookup v
 
-let private push (env: Env) (oldId: Ident) (freshId: Ident) : Env =
-    let stack =
-        match Map.tryFind oldId env with
-        | Some ids -> freshId :: ids
-        | None -> [freshId]
-    Map.add oldId stack env
-
-let private bindFresh (gen: FreshGen) (env: Env) (oldId: Ident) : Ident * Env =
-    let fresh =
-        if Ident.isSource oldId then gen.FreshSourceLike oldId
-        else oldId
-    fresh, push env oldId fresh
+let private bindFresh (gen: FreshGen) (env: Env) (v: Ident) =
+    let fresh = if Ident.isSource v then gen.FreshSourceLike v else v
+    env.Bind(v, fresh)
+    fresh
 
 let rec private maxNsExpr (e: C.Expr) : int =
     let maxExprs xs = xs |> List.fold (fun acc x -> max acc (maxNsExpr x)) 0
@@ -109,29 +116,27 @@ let rec private rewriteExpr (gen: FreshGen) (env: Env) (e: C.Expr) : C.Expr =
     | C.EAllocBox init -> C.EAllocBox(rewriteExpr gen env init)
     | C.ELoadBox box -> C.ELoadBox(rewriteExpr gen env box)
 
-let private rewriteStmt (gen: FreshGen) (env: Env) (s: C.Stmt) : C.Stmt * Env =
+let private rewriteStmt (gen: FreshGen) (env: Env) (s: C.Stmt) : C.Stmt =
     match s with
     | C.SLet(v, e) ->
         let e' = rewriteExpr gen env e
-        let v', env' = bindFresh gen env v
-        C.SLet(v', e'), env'
-    | C.SSet(v, e) -> C.SSet(lookup env v, rewriteExpr gen env e), env
-    | C.SDo e -> C.SDo(rewriteExpr gen env e), env
-    | C.SStore(w, a, b) -> C.SStore(w, rewriteExpr gen env a, rewriteExpr gen env b), env
-    | C.SJsPropSet(a, p, b) -> C.SJsPropSet(rewriteExpr gen env a, p, rewriteExpr gen env b), env
+        C.SLet(bindFresh gen env v, e')
+    | C.SSet(v, e) -> C.SSet(lookup env v, rewriteExpr gen env e)
+    | C.SDo e -> C.SDo(rewriteExpr gen env e)
+    | C.SStore(w, a, b) -> C.SStore(w, rewriteExpr gen env a, rewriteExpr gen env b)
+    | C.SJsPropSet(a, p, b) -> C.SJsPropSet(rewriteExpr gen env a, p, rewriteExpr gen env b)
     | C.SJsPropSetDyn(a, b, c) ->
-        C.SJsPropSetDyn(rewriteExpr gen env a, rewriteExpr gen env b, rewriteExpr gen env c), env
-    | C.SStoreBox(a, b) -> C.SStoreBox(rewriteExpr gen env a, rewriteExpr gen env b), env
+        C.SJsPropSetDyn(rewriteExpr gen env a, rewriteExpr gen env b, rewriteExpr gen env c)
+    | C.SStoreBox(a, b) -> C.SStoreBox(rewriteExpr gen env a, rewriteExpr gen env b)
 
 let rec private rewriteTerm (gen: FreshGen) (env: Env) (t: C.Term) : C.Term =
     match t with
     | C.TSeq(stmts, term) ->
-        let stmts', env' =
-            (([], env), stmts)
-            ||> List.fold (fun (acc, envCur) s ->
-                let s', envNext = rewriteStmt gen envCur s
-                (s' :: acc, envNext))
-        C.TSeq(List.rev stmts', rewriteTerm gen env' term)
+        let mark = env.Mark
+        let stmts' = List.map (rewriteStmt gen env) stmts
+        let body = rewriteTerm gen env term
+        env.Restore mark
+        C.TSeq(stmts', body)
     | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rewriteTerm gen env t1, rewriteTerm gen env t2)
     | C.TIfTaggedBool(c, thn, els) -> C.TIfTaggedBool(rewriteExpr gen env c, rewriteTerm gen env thn, rewriteTerm gen env els)
     | C.TIfRawBool(c, thn, els) -> C.TIfRawBool(rewriteExpr gen env c, rewriteTerm gen env thn, rewriteTerm gen env els)
@@ -141,36 +146,32 @@ let rec private rewriteTerm (gen: FreshGen) (env: Env) (t: C.Term) : C.Term =
     | C.TContinue(n, vs) -> C.TContinue(n, vs |> List.map (rewriteExpr gen env))
     | C.TReturn vs -> C.TReturn(vs |> List.map (rewriteExpr gen env))
     | C.TLetRec(funs, body) ->
-        let funInfo, envWithNames =
-            (([], env), funs)
-            ||> List.fold (fun (acc, envCur) f ->
-                let name', envNext = bindFresh gen envCur f.Name
-                ((f, name') :: acc, envNext))
+        let mark = env.Mark
+        let named = funs |> List.map (fun f -> f, bindFresh gen env f.Name)
         let funs' =
-            funInfo |> List.rev |> List.map (fun (f, name') ->
-                let params', envBody =
-                    (([], envWithNames), f.Params)
-                    ||> List.fold (fun (acc, envCur) p ->
-                        let p', envNext = bindFresh gen envCur p
-                        (p' :: acc, envNext))
-                let rest', envBody =
-                    match f.Rest with
-                    | Some r ->
-                        let r', envNext = bindFresh gen envBody r
-                        Some r', envNext
-                    | None -> None, envBody
-                { f with
-                    Name = name'
-                    Params = List.rev params'
-                    Rest = rest'
-                    Body = rewriteTerm gen envBody f.Body })
-        C.TLetRec(funs', rewriteTerm gen envWithNames body)
+            named |> List.map (fun (f, name) ->
+                let paramsMark = env.Mark
+                let pars = List.map (bindFresh gen env) f.Params
+                let rest = Option.map (bindFresh gen env) f.Rest
+                let body = rewriteTerm gen env f.Body
+                env.Restore paramsMark
+                { f with Name = name; Params = pars; Rest = rest; Body = body })
+        let continuation = rewriteTerm gen env body
+        env.Restore mark
+        C.TLetRec(funs', continuation)
     | C.TTry(body, exn, handler) ->
-        let exn', envHandler = bindFresh gen env exn
-        C.TTry(rewriteTerm gen env body, exn', rewriteTerm gen envHandler handler)
+        // Preserve the namespace order: reserve the exception name before
+        // rewriting the protected body, but bind it only in the handler.
+        let exn' = if Ident.isSource exn then gen.FreshSourceLike exn else exn
+        let protectedBody = rewriteTerm gen env body
+        let mark = env.Mark
+        env.Bind(exn, exn')
+        let catchBody = rewriteTerm gen env handler
+        env.Restore mark
+        C.TTry(protectedBody, exn', catchBody)
     | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map (rewriteExpr gen env))
     | C.THalt e -> C.THalt(rewriteExpr gen env e)
 
 let convert (m: C.Module) : C.Module =
     let gen = FreshGen(maxNsTerm m.Main + 1)
-    { C.Module.Main = rewriteTerm gen Map.empty m.Main }
+    { C.Module.Main = rewriteTerm gen (Env()) m.Main }
