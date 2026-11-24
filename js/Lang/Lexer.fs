@@ -384,6 +384,10 @@ let private identToken ident =
     | "as" -> TAs
     | _ -> TIdent ident
 
+// Immutable one-character tokens recur heavily in minified sources. No
+// interning table grows with input, and none of these lexemes is a keyword.
+let private asciiIdentifiers = Array.init 128 (fun i -> TIdent(string (char i)))
+
 /// Read an identifier or keyword
 let private readIdent state =
     let start = state.Pos
@@ -393,7 +397,9 @@ let private readIdent state =
         state.Column <- state.Column + 1
 
     if atEnd state || not (peek state = '\\' && peekNext state = 'u') then
-        identToken (state.Input.Substring(start, state.Pos - start))
+        if state.Pos - start = 1 && int state.Input.[start] < asciiIdentifiers.Length then
+            asciiIdentifiers.[int state.Input.[start]]
+        else identToken (state.Input.Substring(start, state.Pos - start))
     else
         let sb = StringBuilder()
         sb.Append(state.Input, start, state.Pos - start) |> ignore
@@ -659,23 +665,18 @@ let tokenizeArray (input: string) : TokenInfo array =
     let mutable keepGoing = true
     while keepGoing do
         let tok = nextToken state
-        if tok.Token = TEof then
+        match tok.Token with
+        | TEof ->
             acc.Add(tok)
             keepGoing <- false
-        else
-            let tok =
-                // When '/' appears in regex position, re-lex as regex literal
-                if (tok.Token = TSlash || tok.Token = TSlashAssign) && not (isDivisionContext prevToken) then
-                    // Rewind lexer to just after the '/' character
-                    // For TSlashAssign, the '=' was also consumed, so we go back 1 for TSlash, 2 for TSlashAssign
-                    let offset = if tok.Token = TSlashAssign then 1 else 0
-                    state.Pos <- state.Pos - offset
-                    // Now read regex body (state.Pos points at first char after '/')
-                    let regexTok = readRegexBody state
-                    { tok with Token = regexTok; EndOffset = state.Pos }
-                else
-                    tok
-            prevToken <- tok.Token
+        | (TSlash | TSlashAssign) as slash when not (isDivisionContext prevToken) ->
+            // For /= in regex position, '=' is the first pattern character.
+            if slash = TSlashAssign then state.Pos <- state.Pos - 1
+            let regex = readRegexBody state
+            acc.Add({ tok with Token = regex; EndOffset = state.Pos })
+            prevToken <- regex
+        | other ->
+            prevToken <- other
             acc.Add(tok)
     acc.ToArray()
 

@@ -3075,8 +3075,6 @@ let private compileBaselineV4
             lazyJit <- Some jit)
     let jsir, jsirTicks =
         measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
-    let jsirNodes, nodeCountTicks =
-        measureCompileTicks profileEnabled (fun () -> Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body)
     let lowerMs = sw.ElapsedMilliseconds
     let result, b4CompileTicks =
         measureCompileTicks profileEnabled (fun () ->
@@ -3107,28 +3105,29 @@ let private compileBaselineV4
                 codeBase
                 result.Code.Length
                 (Map.ofList [ sprintf "b4_root_len%d" result.Code.Length, 0 ]))
-    let bytesPerNode = if jsirNodes = 0 then 0.0 else float result.Code.Length / float jsirNodes
     let totalMs = sw.ElapsedMilliseconds
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DUMP_PATH") with
     | null | "" -> ()
     | dumpPath ->
         try System.IO.File.WriteAllBytes(dumpPath, result.Code) with _ -> ()
     eprintfn
-        "[compile-baseline-v4] lower=%dms emit=%dms total=%dms code=%d nodes=%d bytesPerNode=%.2f words=%d unsupported=%d deferBodies=%b base=0x%X"
+        "[compile-baseline-v4] lower=%dms emit=%dms total=%dms code=%d words=%d unsupported=%d deferBodies=%b base=0x%X"
         lowerMs
         emitMs
         totalMs
         result.Code.Length
-        jsirNodes
-        bytesPerNode
         result.WordCount
         result.UnsupportedCount
         deferFunctionBodies
         addr
     if profileEnabled then
+        // The size denominator walks deferred bodies too; only the profiler consumes it.
+        let jsirNodes, nodeCountTicks =
+            measureCompileTicks true (fun () -> Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body)
+        let bytesPerNode = if jsirNodes = 0 then 0.0 else float result.Code.Length / float jsirNodes
         let p = result.Profile
         eprintfn
-            "[compile-baseline-v4-profile] syncShapes=%dus init=%dus astToJsir=%dus nodeCount=%dus b4Total=%dus b4Analyze=%dus b4StackSlots=%dus b4Init=%dus b4Hoist=%dus b4Body=%dus b4Finish=%dus jitWrite=%dus register=%dus rootCode=%d nestedFns=%d nestedCode=%d nestedWrite=%dus totalCode=%d"
+            "[compile-baseline-v4-profile] syncShapes=%dus init=%dus astToJsir=%dus nodeCount=%dus b4Total=%dus b4Analyze=%dus b4StackSlots=%dus b4Init=%dus b4Hoist=%dus b4Body=%dus b4Finish=%dus jitWrite=%dus register=%dus rootCode=%d nestedFns=%d nestedCode=%d nestedWrite=%dus totalCode=%d nodes=%d bytesPerNode=%.2f"
             (compileTicksToUs syncShapeTicks)
             (compileTicksToUs initTicks)
             (compileTicksToUs jsirTicks)
@@ -3147,6 +3146,8 @@ let private compileBaselineV4
             p.NestedFunctionBytes
             p.NestedFunctionWriteUs
             (result.Code.Length + p.NestedFunctionBytes)
+            jsirNodes
+            bytesPerNode
     addr
 
 let private compileBaselineAstOrHl
