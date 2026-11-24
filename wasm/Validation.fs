@@ -345,6 +345,16 @@ let private valueType = function
     | 0x7cuy -> F64
     | _ -> reject "Unsupported Wasm value type"
 
+/// Only control instructions need a location. Marks are sparse, in append
+/// order; finalizing a sequence attaches each location while constructing the
+/// same cons cells that become its AST, without revisiting any suffix.
+type private InstructionSequence =
+    { Instructions: ResizeArray<Instr>
+      mutable Marks: ResizeArray<struct (int * int * int)> }
+
+let private instructionSequence () =
+    { Instructions = ResizeArray<Instr>(); Marks = null }
+
 type private ControlFrame = {
     Floor: int
     Result: ValType voption
@@ -360,8 +370,11 @@ type private ControlFrame = {
     mutable Exited: bool
     /// Fallthrough of the then arm, captured at `else`, for if exits.
     mutable ThenFallthrough: bool
-    Parent: ResizeArray<Instr>
-    ThenBody: ResizeArray<Instr>
+    Parent: InstructionSequence
+    mutable ThenBody: Instr list
+    ControlIndex: int
+    LoopIndex: int
+    NestedLoopStart: int
     mutable ElseSeen: bool
 }
 
@@ -387,7 +400,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
     let mutable instructions = 0
     let mutable nodes = 0
     let frames = ResizeArray<ControlFrame>()
-    let mutable body = ResizeArray<Instr>()
+    let mutable body = instructionSequence ()
     let mutable ended = false
     let mutable usesMemoryGrow = false
     let mutable reachable = true
@@ -423,9 +436,10 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
     let mutable controlTop = 0
     let controlPush frameFloor =
         if shapesOn then
-            controlNodes.Add { Floor = frameFloor; Parent = controlTop }
+            controlNodes.Add { Floor = frameFloor; Parent = controlTop; Code = [] }
             controlStack.Add controlNodes.Count
             controlTop <- controlNodes.Count
+        controlTop
     let controlPop () =
         if shapesOn then
             controlStack.RemoveAt(controlStack.Count - 1)
@@ -434,7 +448,34 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
     // its delimiters or immediate bytes. The separate decoder limits count those.
     let emit instr =
         nodes <- nodes + 1
-        if mode.Emits then body.Add instr
+        if mode.Emits then body.Instructions.Add instr
+    let emitControl instr (frame: ControlFrame) =
+        emit instr
+        if mode.Emits then
+            let controlIndex = if loopSites.Count > frame.NestedLoopStart then frame.ControlIndex else 0
+            if frame.LoopIndex >= 0 || controlIndex > 0 then
+                if isNull body.Marks then body.Marks <- ResizeArray()
+                body.Marks.Add(struct (body.Instructions.Count - 1, frame.LoopIndex, controlIndex))
+    let finishSequence (sequence: InstructionSequence) =
+        if not mode.Emits then []
+        else
+            let instrs = sequence.Instructions
+            let marks = sequence.Marks
+            let mutable mark = if isNull marks then -1 else marks.Count - 1
+            let mutable result = []
+            for i = instrs.Count - 1 downto 0 do
+                result <- instrs.[i] :: result
+                if mark >= 0 then
+                    let struct (position, loopIndex, controlIndex) = marks.[mark]
+                    if position = i then
+                        if loopIndex >= 0 then
+                            let site = loopSites.[loopIndex]
+                            loopSites.[loopIndex] <- { site with Code = result }
+                        if controlIndex > 0 then
+                            let node = controlNodes.[controlIndex - 1]
+                            controlNodes.[controlIndex - 1] <- { node with Code = result }
+                        mark <- mark - 1
+            result
     let floor () = if frames.Count = 0 then 0 else frames.[frames.Count - 1].Floor
     // Unreachable code supplies an arbitrary operand only at the current floor.
     // Values explicitly pushed above it still have to match their consumers.
@@ -550,15 +591,21 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                         bodyFallthrough || frame.Exited
                 frames.RemoveAt(frames.Count - 1)
                 controlPop ()
-                let blockType = match frame.Result with ValueNone -> BlockEmpty | ValueSome t -> BlockVal t
-                let nested =
-                    if frame.IsIf then
-                        If(blockType, List.ofSeq frame.ThenBody,
-                           if frame.ElseSeen then List.ofSeq body else [])
-                    elif frame.IsLoop then Loop(blockType, List.ofSeq body)
-                    else Block(blockType, List.ofSeq body)
-                body <- frame.Parent
-                emit nested
+                if mode.Emits then
+                    let blockType = match frame.Result with ValueNone -> BlockEmpty | ValueSome t -> BlockVal t
+                    let nestedBody = finishSequence body
+                    let nested =
+                        if frame.IsIf then
+                            If(blockType,
+                               if frame.ElseSeen then frame.ThenBody else nestedBody,
+                               if frame.ElseSeen then nestedBody else [])
+                        elif frame.IsLoop then Loop(blockType, nestedBody)
+                        else Block(blockType, nestedBody)
+                    body <- frame.Parent
+                    emitControl nested frame
+                else
+                    body <- frame.Parent
+                    nodes <- nodes + 1
                 pushResult frame.Result
                 polymorphic <- frame.ParentPolymorphic
                 reachable <- exitReachable
@@ -567,11 +614,12 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             let frame = frames.[frames.Count - 1]
             if not frame.IsIf || frame.ElseSeen then reject "Unexpected Wasm else"
             checkEnd frame.Result
+            frame.ThenBody <- finishSequence body
             frame.ElseSeen <- true
             frame.ThenFallthrough <- reachable
             polymorphic <- false
             reachable <- frame.ParentReachable
-            body <- ResizeArray<Instr>()
+            body <- if mode.Emits then instructionSequence () else body
         | 0x02uy | 0x03uy | 0x04uy ->
             if frames.Count >= 256 then reject "Wasm control nesting exceeds limit"
             let blockType = r.Byte()
@@ -583,6 +631,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             if isIf then pop I32
             let parentReachable = reachable
             let isLoop = op = 0x03uy
+            let loopIndex = if isLoop && mode.Emits then loopSites.Count else -1
             if isLoop && mode.Emits then
                 loopSites.Add
                     { FunctionIndex = index
@@ -596,15 +645,18 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                       BranchArgCount = 0
                       BranchArgs = (if parentReachable then 0 else -1)
                       Result = result
-                      Enclosing = controlTop }
+                      Enclosing = controlTop
+                      Code = [] }
                 loopCount <- loopCount + 1
-            let nested = ResizeArray<Instr>()
-            controlPush stack.Count
+            let nested = if mode.Emits then instructionSequence () else body
+            let controlIndex = controlPush stack.Count
             frames.Add { Floor = stack.Count; Result = result; IsIf = isIf; IsLoop = isLoop
                          ParentPolymorphic = polymorphic
                          ParentReachable = parentReachable
                          Exited = false; ThenFallthrough = false
-                         Parent = body; ThenBody = nested; ElseSeen = false }
+                         Parent = body; ThenBody = []; ElseSeen = false
+                         ControlIndex = controlIndex; LoopIndex = loopIndex
+                         NestedLoopStart = loopSites.Count }
             polymorphic <- false
             body <- nested
         | 0x00uy -> emit Unreachable; terminate ()
@@ -809,6 +861,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         instructions <- instructions + r.Position - immediateStart
         if instructions > mode.BodyWork then reject "Too many Wasm instructions in one function"
     r.Finish()
+    let finalBody = finishSequence body
     let sites = loopSites.ToArray()
     // Keep only shared cells reachable from a recorded header prefix. Cell
     // parents always precede their children, so one ascending pass remaps.
@@ -876,7 +929,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
           Locals = retainedLocals
           Control = control
           Cells = sites.Length + shapes.Length + retainedLocals.Length + control.Length }
-    let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = List.ofSeq body }
+    let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = finalBody }
     struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow, metadata)
 
 let private checkHostArity (signature: FuncType) =

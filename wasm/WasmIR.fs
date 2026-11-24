@@ -57,7 +57,10 @@ type LoopSite =
       /// Innermost enclosing control frame in the function's shared control
       /// spine; 0 means the loop is directly in the function body. Resolve with
       /// loopFrameFloors. Never a per-site copy of the enclosing stack.
-      Enclosing: int }
+      Enclosing: int
+      /// The exact AST list cell starting with this loop in its containing
+      /// instruction sequence, followed by its lexical continuation.
+      Code: Instr list }
 
 /// One shared enclosing-control-frame record. A loop site stores only the
 /// innermost index; Parent walks outward, so every path shares its prefix and
@@ -65,7 +68,9 @@ type LoopSite =
 [<Struct>]
 type internal ControlFloor =
     { Floor: int
-      Parent: int }
+      Parent: int
+      /// The exact AST list cell starting with this enclosing construct.
+      Code: Instr list }
 
 /// Validation retains the decoded instructions and attaches shared type and control facts.
 [<Sealed>]
