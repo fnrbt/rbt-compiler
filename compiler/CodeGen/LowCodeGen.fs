@@ -9475,7 +9475,7 @@ and private jitLowerLabelBlockScoped (cfg: JitCfg) (scopes: ResizeArray<System.C
         if cfg.Blocks.[cur].Term.IsNone then
             let firstBlock = scope.[fst items.[0]]
             jitTerm cfg cur (CJmp firstBlock)
-        let mutable continuation = jitNewBlock cfg
+        let mutable continuation = cur
         // Lower each label body
         for i = 0 to items.Length - 1 do
             let (label, body) = items.[i]
@@ -10350,12 +10350,13 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                             curElse <- els
                         | None ->
                             flattening <- false
-                    let checkBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
+                    let checkBlocks =
+                        Array.init cases.Count (fun i ->
+                            if i = 0 && cfg.Blocks.[curBlock].Term.IsNone then curBlock
+                            else jitNewBlock cfg)
                     let thenBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
                     let elseBlock = jitNewBlock cfg
                     let doneBlock = jitNewBlock cfg
-                    if cfg.Blocks.[curBlock].Term.IsNone then
-                        jitTerm cfg curBlock (CJmp checkBlocks.[0])
                     for i = 0 to cases.Count - 1 do
                         let (_, test, _) = cases.[i]
                         let nextCheck = if i < cases.Count - 1 then checkBlocks.[i + 1] else elseBlock
@@ -10442,7 +10443,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                                     jitLabel cfg (jitScopedLabelKey name))
                         if not inlineFirst && cfg.Blocks.[curBlock].Term.IsNone then
                             jitTerm cfg curBlock (CJmp labelBlocks.[0])
-                        let continuation = ref (jitNewBlock cfg)
+                        let continuation = ref curBlock
                         let rec enqueueBlock i =
                             if i >= blocks.Length then
                                 deliver itemCont !continuation
