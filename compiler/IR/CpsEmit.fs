@@ -157,23 +157,24 @@ let private phiArgsForEdge (ssa: SSACFG) (srcBlock: BlockId) (targetBlock: Block
 // Terminator → CpsExpr
 // ============================================================================
 
-let private emitTerm (ssa: SSACFG) (bid: BlockId) (t: Term) : CpsExpr =
+let private emitEdge (ssa: SSACFG) (inlineLeaves: System.Collections.Generic.Dictionary<BlockId, CpsExpr>)
+                     (bid: BlockId) (target: BlockId) : CpsExpr =
+    match inlineLeaves.TryGetValue target with
+    | true, body -> body
+    | _ -> CpsAppCont(contName target, phiArgsForEdge ssa bid target)
+
+let private emitTerm (ssa: SSACFG) (inlineLeaves: System.Collections.Generic.Dictionary<BlockId, CpsExpr>)
+                     (bid: BlockId) (t: Term) : CpsExpr =
     match t with
-    | TGoto target ->
-        let args = phiArgsForEdge ssa bid target
-        CpsAppCont(contName target, args)
+    | TGoto target -> emitEdge ssa inlineLeaves bid target
     | TIfTaggedBool(cond, thenBlock, elseBlock) ->
-        let thenArgs = phiArgsForEdge ssa bid thenBlock
-        let elseArgs = phiArgsForEdge ssa bid elseBlock
         CpsIfTaggedBool(atomToValue cond,
-              CpsAppCont(contName thenBlock, thenArgs),
-              CpsAppCont(contName elseBlock, elseArgs))
+                        emitEdge ssa inlineLeaves bid thenBlock,
+                        emitEdge ssa inlineLeaves bid elseBlock)
     | TIfRawBool(cond, thenBlock, elseBlock) ->
-        let thenArgs = phiArgsForEdge ssa bid thenBlock
-        let elseArgs = phiArgsForEdge ssa bid elseBlock
         CpsIfRawBool(atomToRawBoolValue cond,
-                     CpsAppCont(contName thenBlock, thenArgs),
-                     CpsAppCont(contName elseBlock, elseArgs))
+                     emitEdge ssa inlineLeaves bid thenBlock,
+                     emitEdge ssa inlineLeaves bid elseBlock)
     | TReturn a -> CpsHalt(atomToValue a)
     | THalt a -> CpsHalt(atomToValue a)
     | TThrow(tag, payload) -> CpsThrow(tag, atomsToValues payload)
@@ -267,6 +268,32 @@ type private EmitFrame = {
 /// Read off CPS without recursing down a deep dominator tree or a wide sibling
 /// list. Process siblings from right to left, exactly as the old foldBack did.
 let private emitBody (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
+    // A leaf reached through exactly one ordinary edge needs no continuation:
+    // splice its already SSA-renamed body into that edge instead. Never inline
+    // catch handlers (SPushCatch names their continuation), join points, or
+    // blocks with phi parameters. The dom-tree ordering still scopes sibling
+    // continuations around the inlined body.
+    let handlerTargets = System.Collections.Generic.HashSet<BlockId>()
+    for KeyValue(_, block) in ssa.Blocks do
+        for stmt in block.Stmts do
+            match stmt with
+            | SPushCatch handler -> handlerTargets.Add handler |> ignore
+            | _ -> ()
+    let inlineLeaves = System.Collections.Generic.Dictionary<BlockId, CpsExpr>()
+    for KeyValue(bid, block) in ssa.Blocks do
+        match block.Preds with
+        | [source] when bid <> ssa.Entry && block.Phis.IsEmpty
+                        && not (handlerTargets.Contains bid)
+                        && (Map.tryFind bid dom.DomChildren |> Option.defaultValue []).IsEmpty ->
+            let oneEdge =
+                match ssa.Blocks.[source].Term with
+                | TGoto target -> target = bid
+                | TIfRawBool(_, yes, no) | TIfTaggedBool(_, yes, no) ->
+                    (yes = bid) <> (no = bid)
+                | _ -> false
+            if oneEdge then
+                inlineLeaves.Add(bid, emitStmts block.Stmts (emitTerm ssa inlineLeaves bid block.Term))
+        | _ -> ()
     let frames = System.Collections.Generic.Stack<EmitFrame>()
     let mutable nextBlock = Some(ssa.Entry, None)
     let mutable completed: CpsExpr option = None
@@ -274,11 +301,12 @@ let private emitBody (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
         match nextBlock with
         | Some (bid, after) ->
             let block = ssa.Blocks.[bid]
-            let term = emitTerm ssa bid block.Term
+            let term = emitTerm ssa inlineLeaves bid block.Term
             let children =
                 Map.tryFind bid dom.DomChildren
                 |> Option.defaultValue []
                 |> sortDomChildren ssa dom bid
+                |> List.filter (fun child -> not (inlineLeaves.ContainsKey child))
                 |> List.toArray
             frames.Push {
                 Block = block
@@ -312,7 +340,7 @@ let private emitBody (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
     completed.Value
 
 /// Read off CPS from an SSA CFG by walking the dominator tree.
-/// Each block becomes a CpsLetCont; children in the dom tree are nested.
+/// Shared and join blocks become CpsLetCont; single-edge leaves are inlined.
 let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
     { Name = ssa.Name
       Params = ssa.Params

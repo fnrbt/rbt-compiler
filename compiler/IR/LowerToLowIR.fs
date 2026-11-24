@@ -739,6 +739,10 @@ let private computeDirectCallAbiCandidates (prog: LProgram) =
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     let linearCse = linearPrimCseEnabled()
     let inlineOneShot = inlineSingleUseOneShotContsEnabled()
+    // Copies can inherit Pending, but only a label parameter introduces it.
+    // Once one is in scope, keep using the existing resolver. Until then even
+    // a deeply nested join tree has nothing for that pass to rewrite.
+    let mutable mayHavePending = ctx.Vars.Values |> Seq.exists Low.VReg.isPending
     let applyFrames (result: Low.Expr) (frames: ResizeArray<Low.Expr -> Low.Expr>) =
         let mutable r = result
         for i = frames.Count - 1 downto 0 do
@@ -1181,9 +1185,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
                                 labelName, regs
                         let (labelName, paramVregs) = ensureLoopCont()
+                        if not mayHavePending then
+                            mayHavePending <- List.exists Low.VReg.isPending paramVregs
                         push ctx contBody (fun lowContBody ->
                             push ctx body (fun lowBody ->
-                                deliver itemCont (applyFrames (Low.resolvePendingKinds (Low.MultiLabel([("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)]))) frames)))
+                                let join = Low.MultiLabel [("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)]
+                                let resolved = if mayHavePending then Low.resolvePendingKinds join else join
+                                deliver itemCont (applyFrames resolved frames)))
                 | Linearity.Escaping contHasEnvParam ->
                     let contUserParamCount = List.length pars - (if contHasEnvParam then 1 else 0)
                     ctx.FuncThisParams.[name] <- false
