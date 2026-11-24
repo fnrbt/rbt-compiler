@@ -267,8 +267,12 @@ let private tryTaggedBoolLiteral =
 let private rebuildCase raw cond thn els =
     if raw then CaseRawBool(cond, thn, els) else CaseTaggedBool(cond, thn, els)
 
+// Equal to the union of atomUses, without a singleton set and a union per atom.
 let private atomsUse atoms =
-    atoms |> List.fold (fun acc atom -> Set.union acc (atomUses atom)) Set.empty
+    atoms |> List.fold (fun (acc: Set<int>) atom ->
+        match atom with
+        | Lit _ -> acc
+        | Vreg v -> if acc.Contains v.Id then acc else acc.Add v.Id) Set.empty
 
 let private purePrimitiveCanDrop = function
     | LowOp op ->
@@ -2365,13 +2369,32 @@ let private collectProtectedVRegs expr =
 let private literalAtomForwardingEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_LITERAL_ATOMS") <> "0"
 
+/// Free-register sets of optimizeExpr, updated without rebuilding a set that
+/// would come out equal (F# Set.add / Set.remove copy the search path even when
+/// the element is already there / absent).
+let inline private removeFree (id: int) (free: Set<int>) =
+    if free.Contains id then free.Remove id else free
+
+let private addAtomFree (atom: Atom) (free: Set<int>) =
+    match atom with
+    | Lit _ -> free
+    | Vreg v -> if free.Contains v.Id then free else free.Add v.Id
+
+let rec private addAtomsFree (atoms: Atom list) (free: Set<int>) =
+    match atoms with
+    | [] -> free
+    | atom :: rest -> addAtomsFree rest (addAtomFree atom free)
+
+let private unionFree (a: Set<int>) (b: Set<int>) =
+    if a.IsEmpty then b elif b.IsEmpty then a else Set.union a b
+
 let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
     let protectedVRegs = collectProtectedVRegs expr
     let mutable stats = emptyStats
     let mutable uncountedRewrite = false
 
     let isProtected v = protectedVRegs.Contains v
-    let removeParam free (v: VReg) = Set.remove v.Id free
+    let removeParam free (v: VReg) = removeFree v.Id free
     let bindingIsDead v free = not (isProtected v) && not (Set.contains v.Id free)
     let invalidateAtomAlias target (aliases: ScopedDictionary<VReg, Atom>) =
         aliases.Remove target
@@ -2422,7 +2445,7 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                             stats <- { stats with LetAtomsRemoved = stats.LetAtomsRemoved + 1L }
                             body', bodyFree
                         else
-                            LetAtom(v, atom', body'), Set.union (atomUses atom') (Set.remove v.Id bodyFree))
+                            LetAtom(v, atom', body'), addAtomFree atom' (removeFree v.Id bodyFree))
                 current <- body
             | LetPrim(v, prim, args, body) ->
                 let args' = substList args
@@ -2440,21 +2463,21 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                                 stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
                                 body', bodyFree
                             else
-                                LetAtom(v, Lit lit, body'), Set.remove v.Id bodyFree)
+                                LetAtom(v, Lit lit, body'), removeFree v.Id bodyFree)
                     | None ->
                         frames.Add(fun (body', bodyFree) ->
                             if purePrimDce && bindingIsDead v bodyFree && purePrimitiveCanDrop prim then
                                 stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
                                 body', bodyFree
                             else
-                                LetPrim(v, prim, args', body'), Set.union (atomsUse args') (Set.remove v.Id bodyFree))
+                                LetPrim(v, prim, args', body'), addAtomsFree args' (removeFree v.Id bodyFree))
                 | _ ->
                     frames.Add(fun (body', bodyFree) ->
                         if purePrimDce && bindingIsDead v bodyFree && purePrimitiveCanDrop prim then
                             stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
                             body', bodyFree
                         else
-                            LetPrim(v, prim, args', body'), Set.union (atomsUse args') (Set.remove v.Id bodyFree))
+                            LetPrim(v, prim, args', body'), addAtomsFree args' (removeFree v.Id bodyFree))
                 current <- body
             | LetPtrAdd(v, ptr, offset, body) ->
                 let ptr' = subst ptr
@@ -2465,7 +2488,7 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                         stats <- { stats with PointerBindingsRemoved = stats.PointerBindingsRemoved + 1L }
                         body', bodyFree
                     else
-                        LetPtrAdd(v, ptr', offset', body'), Set.unionMany [ atomUses ptr'; atomUses offset'; Set.remove v.Id bodyFree ])
+                        LetPtrAdd(v, ptr', offset', body'), addAtomFree ptr' (addAtomFree offset' (removeFree v.Id bodyFree)))
                 current <- body
             | LetFuncAddr(v, funcName, body) ->
                 bind v
@@ -2474,33 +2497,33 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                         stats <- { stats with FuncAddrBindingsRemoved = stats.FuncAddrBindingsRemoved + 1L }
                         body', bodyFree
                     else
-                        LetFuncAddr(v, funcName, body'), Set.remove v.Id bodyFree)
+                        LetFuncAddr(v, funcName, body'), removeFree v.Id bodyFree)
                 current <- body
             | Call(v, func, args, body) ->
                 let args' = substList args
                 bind v
                 frames.Add(fun (body', bodyFree) ->
-                    Call(v, func, args', body'), Set.union (atomsUse args') (Set.remove v.Id bodyFree))
+                    Call(v, func, args', body'), addAtomsFree args' (removeFree v.Id bodyFree))
                 current <- body
             | CallIndirect(v, addr, args, body) ->
                 let addr' = subst addr
                 let args' = substList args
                 bind v
                 frames.Add(fun (body', bodyFree) ->
-                    CallIndirect(v, addr', args', body'), Set.unionMany [ atomUses addr'; atomsUse args'; Set.remove v.Id bodyFree ])
+                    CallIndirect(v, addr', args', body'), addAtomFree addr' (addAtomsFree args' (removeFree v.Id bodyFree)))
                 current <- body
             | CallDirect(v, addr, args, body) ->
                 let args' = substList args
                 bind v
                 frames.Add(fun (body', bodyFree) ->
-                    CallDirect(v, addr, args', body'), Set.union (atomsUse args') (Set.remove v.Id bodyFree))
+                    CallDirect(v, addr, args', body'), addAtomsFree args' (removeFree v.Id bodyFree))
                 current <- body
             | JsCall(v, func, thisArg, args, body) ->
                 let thisArg' = subst thisArg
                 let args' = substList args
                 bind v
                 frames.Add(fun (body', bodyFree) ->
-                    JsCall(v, func, thisArg', args', body'), Set.unionMany [ atomUses thisArg'; atomsUse args'; Set.remove v.Id bodyFree ])
+                    JsCall(v, func, thisArg', args', body'), addAtomFree thisArg' (addAtomsFree args' (removeFree v.Id bodyFree)))
                 current <- body
             | JsCallIndirect(v, addr, thisArg, args, body) ->
                 let addr' = subst addr
@@ -2508,48 +2531,48 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                 let args' = substList args
                 bind v
                 frames.Add(fun (body', bodyFree) ->
-                    JsCallIndirect(v, addr', thisArg', args', body'), Set.unionMany [ atomUses addr'; atomUses thisArg'; atomsUse args'; Set.remove v.Id bodyFree ])
+                    JsCallIndirect(v, addr', thisArg', args', body'), addAtomFree addr' (addAtomFree thisArg' (addAtomsFree args' (removeFree v.Id bodyFree))))
                 current <- body
             | LetAllocPtr(v, body) ->
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetAllocPtr(v, body'), Set.remove v.Id bodyFree)
+                frames.Add(fun (body', bodyFree) -> LetAllocPtr(v, body'), removeFree v.Id bodyFree)
                 current <- body
             | SetAllocPtr(atom, body) ->
                 let atom' = subst atom
-                frames.Add(fun (body', bodyFree) -> SetAllocPtr(atom', body'), Set.union (atomUses atom') bodyFree)
+                frames.Add(fun (body', bodyFree) -> SetAllocPtr(atom', body'), addAtomFree atom' bodyFree)
                 current <- body
             | LetLoad(v, width, ptr, body) ->
                 let ptr' = subst ptr
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetLoad(v, width, ptr', body'), Set.union (atomUses ptr') (Set.remove v.Id bodyFree))
+                frames.Add(fun (body', bodyFree) -> LetLoad(v, width, ptr', body'), addAtomFree ptr' (removeFree v.Id bodyFree))
                 current <- body
             | Store(width, ptr, value, body) ->
                 let ptr' = subst ptr
                 let value' = subst value
-                frames.Add(fun (body', bodyFree) -> Store(width, ptr', value', body'), Set.unionMany [ atomUses ptr'; atomUses value'; bodyFree ])
+                frames.Add(fun (body', bodyFree) -> Store(width, ptr', value', body'), addAtomFree ptr' (addAtomFree value' (bodyFree)))
                 current <- body
             | LetHeapLoad(v, width, ptr, offset, body) ->
                 let ptr' = subst ptr
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetHeapLoad(v, width, ptr', offset, body'), Set.union (atomUses ptr') (Set.remove v.Id bodyFree))
+                frames.Add(fun (body', bodyFree) -> LetHeapLoad(v, width, ptr', offset, body'), addAtomFree ptr' (removeFree v.Id bodyFree))
                 current <- body
             | HeapStore(width, ptr, offset, value, body) ->
                 let ptr' = subst ptr
                 let value' = subst value
-                frames.Add(fun (body', bodyFree) -> HeapStore(width, ptr', offset, value', body'), Set.unionMany [ atomUses ptr'; atomUses value'; bodyFree ])
+                frames.Add(fun (body', bodyFree) -> HeapStore(width, ptr', offset, value', body'), addAtomFree ptr' (addAtomFree value' (bodyFree)))
                 current <- body
             | LetArgCount(v, body) ->
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetArgCount(v, body'), Set.remove v.Id bodyFree)
+                frames.Add(fun (body', bodyFree) -> LetArgCount(v, body'), removeFree v.Id bodyFree)
                 current <- body
             | LetArgsBase(v, body) ->
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetArgsBase(v, body'), Set.remove v.Id bodyFree)
+                frames.Add(fun (body', bodyFree) -> LetArgsBase(v, body'), removeFree v.Id bodyFree)
                 current <- body
             | LetICGet(v, obj, propHash, icDataAddr, body) ->
                 let obj' = subst obj
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetICGet(v, obj', propHash, icDataAddr, body'), Set.union (atomUses obj') (Set.remove v.Id bodyFree))
+                frames.Add(fun (body', bodyFree) -> LetICGet(v, obj', propHash, icDataAddr, body'), addAtomFree obj' (removeFree v.Id bodyFree))
                 current <- body
             | PushCatch(handlerLabel, body) ->
                 frames.Add(fun (body', bodyFree) -> PushCatch(handlerLabel, body'), bodyFree)
@@ -2560,7 +2583,7 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
             | LetJsNewArray(v, elems, body) ->
                 let elems' = substList elems
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetJsNewArray(v, elems', body'), Set.union (atomsUse elems') (Set.remove v.Id bodyFree))
+                frames.Add(fun (body', bodyFree) -> LetJsNewArray(v, elems', body'), addAtomsFree elems' (removeFree v.Id bodyFree))
                 current <- body
             | LetHeapRecord(v, record, elems, body) ->
                 let elems' = substList elems
@@ -2570,7 +2593,7 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                         stats <- { stats with DeadFSharpAggregatesRemoved = stats.DeadFSharpAggregatesRemoved + 1L }
                         body', bodyFree
                     else
-                        LetHeapRecord(v, record, elems', body'), Set.union (atomsUse elems') (Set.remove v.Id bodyFree))
+                        LetHeapRecord(v, record, elems', body'), addAtomsFree elems' (removeFree v.Id bodyFree))
                 current <- body
             | Label(name, body) ->
                 frames.Add(fun (body', free) -> Label(name, body'), free)
@@ -2607,7 +2630,7 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                 work.Push(fun () -> goWithAliases aliases (if takeThen then thn else els))
             | None ->
                 let cond' = subst cond
-                pair (fun (t, tf) (e, ef) -> rebuildCase raw cond' t e, Set.union (atomUses cond') (Set.union tf ef))
+                pair (fun (t, tf) (e, ef) -> rebuildCase raw cond' t e, addAtomFree cond' (unionFree tf ef))
                     (withRollback (fun () -> goWithAliases aliases thn))
                     (fun () -> goWithAliases aliases els)
         | Return atom ->
@@ -2616,7 +2639,7 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
         | Goto _ -> finish (current, Set.empty)
         | GotoArgs(name, args) ->
             let args' = substList args
-            finish (GotoArgs(name, args'), atomsUse args')
+            finish (GotoArgs(name, args'), addAtomsFree args' Set.empty)
         | MultiLabel blocks ->
             let reversed = List.rev blocks
             work.Push(fun () ->
@@ -2630,7 +2653,7 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                     if removed <> 0 then
                         stats <- { stats with MultiLabelParamsRemoved = stats.MultiLabelParamsRemoved + int64 removed }
                         keepByLabel <- Map.add name (pars |> List.map (fun p -> Set.contains p.Id bodyFree)) keepByLabel
-                    free <- Set.union free (List.fold removeParam bodyFree pars')
+                    free <- unionFree free (List.fold removeParam bodyFree pars')
                     rebuilt <- (name, pars', body') :: rebuilt
                 if not keepByLabel.IsEmpty then
                     rebuilt <- rebuilt |> List.map (fun (n, ps, b) -> n, ps, dropPrunedGotoArgs keepByLabel b)
@@ -2644,7 +2667,7 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
             let condition' = subst condition
             pair (fun (body', bodyFree) (after', afterFree) ->
                 Loop(loopVars, initValues', condition', body', after'),
-                Set.unionMany [atomsUse initValues'; atomUses condition'; List.fold removeParam bodyFree loopVars; afterFree])
+                addAtomsFree initValues' (addAtomFree condition' (unionFree (List.fold removeParam bodyFree loopVars) afterFree)))
                 (withRollback (fun () ->
                     dropAtomAliasesFor loopVars aliases
                     goWithAliases aliases body))
@@ -2655,13 +2678,13 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
         | PushCatchFrame(ctxAddr, handlerLabel, body, after) ->
             let ctxAddr' = subst ctxAddr
             pair (fun (b, bf) (a, af) ->
-                PushCatchFrame(ctxAddr', handlerLabel, b, a), Set.unionMany [atomUses ctxAddr'; bf; af])
+                PushCatchFrame(ctxAddr', handlerLabel, b, a), addAtomFree ctxAddr' (unionFree bf af))
                 (withRollback (fun () -> goWithAliases aliases body))
                 (fun () -> goWithAliases aliases after)
         | ThrowWithUnwind(ctxAddr, value) ->
             let ctxAddr' = subst ctxAddr
             let value' = subst value
-            finish (ThrowWithUnwind(ctxAddr', value'), Set.union (atomUses ctxAddr') (atomUses value'))
+            finish (ThrowWithUnwind(ctxAddr', value'), addAtomFree ctxAddr' (atomUses value'))
         | _ -> finish (current, Set.empty)
 
     goWithAliases (newAliasFacts()) expr
