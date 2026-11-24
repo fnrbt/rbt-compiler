@@ -43,17 +43,16 @@ let spillStoreBytes (offset: int) (src: Reg) =
         Js.Asm.X64Codec.movMemDisp32Reg Reg.RBP offset src
 
 /// Helper: sequence statements, dropping Nil
-let rec seqList (stmts: S list) : S =
+let seqList (stmts: S list) : S =
     match stmts with
     | [] -> Nil
     | [s] -> s
-    | s :: rest ->
-        match s with
-        | Nil -> seqList rest
-        | _ ->
-            match seqList rest with
-            | Nil -> s
-            | rest' -> Seq(s, rest')
+    | _ ->
+        List.foldBack (fun s rest ->
+            match s, rest with
+            | Nil, _ -> rest
+            | _, Nil -> s
+            | _ -> Seq(s, rest)) stmts Nil
 
 // ============================================================================
 // CFG IR - Control flow graph
@@ -167,12 +166,11 @@ let private setTerm (ctx: LowerCtx) (blockIdx: int) (term: CTerm) =
 let private resolveLabel (ctx: LowerCtx) (name: string) : int =
     // Walk scope stack from innermost to outermost, take first (innermost) match
     let mutable result = None
-    for scope in ctx.LabelScopes do
-        if result.IsNone then
-            match scope.TryGetValue(name) with
-            | true, idx ->
-                result <- Some idx
-            | false, _ -> ()
+    let mutable scopes = ctx.LabelScopes.GetEnumerator()
+    while result.IsNone && scopes.MoveNext() do
+        match scopes.Current.TryGetValue(name) with
+        | true, idx -> result <- Some idx
+        | false, _ -> ()
     match result with
     | Some idx -> idx
     | None ->
@@ -188,140 +186,89 @@ let private resolveLabel (ctx: LowerCtx) (name: string) : int =
             idx
         | false, _ -> failwithf "Undefined label '%s' in %s" name ctx.FuncName
 
-let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
-    // Flatten right-nested Seq chains iteratively to avoid stack overflow
-    let mutable s = stmt
+[<Struct>]
+type private LowerWork =
+    | Statement of stmt: S
+    | StartBody of entry: int * body: S
+    | EndBody of topLevel: bool * next: int
+
+let private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
+    let work = Stack<LowerWork>()
     let mutable c = cur
-    let mutable running = true
-    while running do
-        match s with
-        | Nil -> running <- false
-
-        | Seq(left, right) ->
-            c <- lowerStmt ctx left c
-            s <- right  // continue loop with right (tail position)
-
-        | Instr bytes ->
-            appendInstr ctx c (CRaw bytes)
-            running <- false
-        | SpillLoad(reg, offset) ->
-            appendInstr ctx c (CRaw (spillLoadBytes reg offset))
-            running <- false
-        | SpillStore(offset, reg) ->
-            appendInstr ctx c (CRaw (spillStoreBytes offset reg))
-            running <- false
-
-
-        | CallSym name ->
-            if not (ctx.ModuleFuncs.ContainsKey(name)) then
-                failwithf "Undefined CallSym '%s' in %s" name ctx.FuncName
-            appendInstr ctx c (CCallSym name)
-            running <- false
-
-        | CallLabel label ->
-            let blockIdx = resolveLabel ctx label
-            appendInstr ctx c (CCallLabel blockIdx)
-            running <- false
-
-        | CallAddr addr ->
-            appendInstr ctx c (CCallAddr addr)
-            running <- false
-
-        | MovAddrSlot(reg, addr) ->
-            appendInstr ctx c (CMovAddrSlot(reg, addr))
-            running <- false
-
-        | LeaLabel(reg, label) ->
-            let blockIdx = resolveLabel ctx label
-            appendInstr ctx c (CLeaLabel(reg, blockIdx))
-            running <- false
-
-        | Ret ->
-            setTerm ctx c CRet
-            c <- newDeadBlock ctx
-            running <- false
-
-        | Goto label ->
-            let tgt = resolveLabel ctx label
-            setTerm ctx c (CJmp tgt)
-            c <- newDeadBlock ctx
-            running <- false
-
-        | Br(cond, tLabel, fLabel) ->
-            let t = resolveLabel ctx tLabel
-            let f = resolveLabel ctx fLabel
-            setTerm ctx c (CJcc(cond, t, f))
-            c <- newDeadBlock ctx
-            running <- false
-
-        | LabelBlock items ->
-            c <- lowerLabelBlock ctx items c
-            running <- false
+    work.Push(Statement stmt)
+    while work.Count <> 0 do
+        match work.Pop() with
+        | StartBody(entry, body) ->
+            c <- entry
+            work.Push(Statement body)
+        | EndBody(topLevel, next) ->
+            if ctx.Blocks.[c].Term.IsNone then
+                if topLevel then
+                    setTerm ctx c CRet
+                    c <- newDeadBlock ctx
+                elif next >= 0 then
+                    setTerm ctx c (CJmp next)
+                    c <- newDeadBlock ctx
+            elif next < 0 then
+                c <- newDeadBlock ctx
+            if next < 0 then ctx.LabelScopes.Pop() |> ignore
+        | Statement s ->
+            match s with
+            | Nil -> ()
+            | Seq(left, right) ->
+                work.Push(Statement right)
+                work.Push(Statement left)
+            | Instr bytes -> appendInstr ctx c (CRaw bytes)
+            | SpillLoad(reg, offset) -> appendInstr ctx c (CRaw (spillLoadBytes reg offset))
+            | SpillStore(offset, reg) -> appendInstr ctx c (CRaw (spillStoreBytes offset reg))
+            | CallSym name ->
+                if not (ctx.ModuleFuncs.ContainsKey(name)) then
+                    failwithf "Undefined CallSym '%s' in %s" name ctx.FuncName
+                appendInstr ctx c (CCallSym name)
+            | CallLabel label -> appendInstr ctx c (CCallLabel (resolveLabel ctx label))
+            | CallAddr addr -> appendInstr ctx c (CCallAddr addr)
+            | MovAddrSlot(reg, addr) -> appendInstr ctx c (CMovAddrSlot(reg, addr))
+            | LeaLabel(reg, label) -> appendInstr ctx c (CLeaLabel(reg, resolveLabel ctx label))
+            | Ret ->
+                setTerm ctx c CRet
+                c <- newDeadBlock ctx
+            | Goto label ->
+                setTerm ctx c (CJmp (resolveLabel ctx label))
+                c <- newDeadBlock ctx
+            | Br(cond, tLabel, fLabel) ->
+                let t = resolveLabel ctx tLabel
+                let f = resolveLabel ctx fLabel
+                setTerm ctx c (CJcc(cond, t, f))
+                c <- newDeadBlock ctx
+            | LabelBlock [] -> ()
+            | LabelBlock items ->
+                let items = List.toArray items
+                let scope = Dictionary<string, int>(items.Length)
+                let topLevel = ctx.LabelScopes.Count = 0
+                for label, _ in items do
+                    if scope.ContainsKey(label) then
+                        failwithf "Duplicate label '%s' in %s" label ctx.FuncName
+                    let entry =
+                        match ctx.TopLevelLabels.TryGetValue(label) with
+                        | true, idx when label.StartsWith("join_K_") ->
+                            ctx.PendingForwardJoinLabels.Remove(label) |> ignore
+                            idx
+                        | _ -> newBlock ctx
+                    scope.[label] <- entry
+                    ctx.TopLevelLabels.[label] <- entry
+                ctx.LabelScopes.Push(scope)
+                if ctx.Blocks.[c].Term.IsNone then
+                    setTerm ctx c (CJmp scope.[fst items.[0]])
+                // Keep the group's reserved continuation in block numbering order.
+                newDeadBlock ctx |> ignore
+                let mutable next = -1
+                for i = items.Length - 1 downto 0 do
+                    let label, body = items.[i]
+                    let entry = scope.[label]
+                    work.Push(EndBody(topLevel, next))
+                    work.Push(StartBody(entry, body))
+                    next <- entry
     c
-
-and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int) : int =
-    if items.IsEmpty then cur
-    else
-        // Create scope and pre-allocate blocks (letrec)
-        // Bodies are addressed by index below; index the group in constant time.
-        let items = List.toArray items
-        let scope = Dictionary<string, int>(items.Length)
-        let created = ResizeArray<int>()
-        let isTopLevel = ctx.LabelScopes.Count = 0  // No parent scopes
-
-        for (label, _) in items do
-            if scope.ContainsKey(label) then
-                failwithf "Duplicate label '%s' in %s" label ctx.FuncName
-            let blockIdx =
-                match ctx.TopLevelLabels.TryGetValue(label) with
-                | true, idx when label.StartsWith("join_K_") ->
-                    ctx.PendingForwardJoinLabels.Remove(label) |> ignore
-                    idx
-                | _ -> newBlock ctx
-            scope.[label] <- blockIdx
-            created.Add(blockIdx)
-
-            // Record all labels for cross-scope Goto/Br fallback resolution
-            ctx.TopLevelLabels.[label] <- blockIdx
-
-        // Push scope
-        ctx.LabelScopes.Push(scope)
-
-        // If current block not terminated, jump to entry (first label)
-        let block = ctx.Blocks.[cur]
-        if block.Term.IsNone then
-            setTerm ctx cur (CJmp created.[0])
-        let mutable continuation = newDeadBlock ctx
-
-        // Lower each label body
-        for i = 0 to items.Length - 1 do
-            let (label, body) = items.[i]
-            let blockIdx = scope.[label]
-            let mutable bodyCur = lowerStmt ctx body blockIdx
-            let bodyBlock = ctx.Blocks.[bodyCur]
-            let isLast = i = items.Length - 1
-
-            // Unterminated bodies fall through only inside nested label scopes.
-            // At top level, each label is an independent entrypoint/function.
-            if bodyBlock.Term.IsNone then
-                if isTopLevel then
-                    setTerm ctx bodyCur CRet
-                    bodyCur <- newDeadBlock ctx
-                    if isLast then
-                        continuation <- bodyCur
-                elif not isLast then
-                    // Fall through to next label
-                    setTerm ctx bodyCur (CJmp created.[i + 1])
-                    bodyCur <- newDeadBlock ctx
-                else
-                    // Last body: continuation falls through to caller
-                    continuation <- bodyCur
-            elif isLast then
-                continuation <- newDeadBlock ctx
-
-        // Pop scope
-        ctx.LabelScopes.Pop() |> ignore
-        continuation
 
 let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : CFunc =
     // Count S tree size for diagnostics
@@ -389,28 +336,20 @@ let private runBranchFolding (func: CFunc) =
     // resolved.[i] = ultimate target of block i (if empty forwarder chain), or -1
     let resolved = Array.create n -1  // -1 = not computed
 
-    let rec resolve idx =
-        if resolved.[idx] >= 0 then resolved.[idx]
-        elif blocks.[idx].Insns.Count = 0 then
-            match blocks.[idx].Term with
-            | Some (CJmp tgt) ->
-                resolved.[idx] <- idx  // Mark in-progress to break cycles
-                let r = resolve tgt
-                resolved.[idx] <- r
-                r
-            | Some CRet ->
-                resolved.[idx] <- idx
-                idx
-            | _ ->
-                resolved.[idx] <- idx
-                idx
-        else
-            resolved.[idx] <- idx
-            idx
-
-    // Resolve all blocks
+    let path = Stack<int>()
     for i = 0 to n - 1 do
-        resolve i |> ignore
+        let mutable target = i
+        while resolved.[target] < 0 do
+            // An edge back into this path resolves to its first revisited node,
+            // exactly like a lookup of an in-progress self mark.
+            resolved.[target] <- target
+            match blocks.[target].Term with
+            | Some (CJmp next) when blocks.[target].Insns.Count = 0 ->
+                path.Push target
+                target <- next
+            | _ -> ()
+        let r = resolved.[target]
+        while path.Count <> 0 do resolved.[path.Pop()] <- r
 
     // Apply resolutions: redirect all jump targets through resolved chains
     for i = 0 to n - 1 do

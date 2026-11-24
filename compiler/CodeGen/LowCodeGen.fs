@@ -355,10 +355,6 @@ let private protectCurrentlyAllocated (ctx: AllocCtx) =
         for vr in added do
             ctx.ReleaseProtected.Remove vr |> ignore
 
-let private withProtectedCurrentlyAllocated (ctx: AllocCtx) (f: unit -> 'T) =
-    let unprotect = protectCurrentlyAllocated ctx
-    try f()
-    finally unprotect()
 
 /// Allocation pointer register (pinned). Role defined in JitConvention.
 let allocPtrReg = allocPtr
@@ -1719,46 +1715,50 @@ let private restoreEntryExnChain (ctx: AllocCtx) : S =
 let private exnChainSlotPruningEnabled () =
     System.Environment.GetEnvironmentVariable("JS_CODEGEN_PRUNE_EXN_CHAIN_SLOT") <> "0"
 
-let rec private mutatesExceptionChain expr =
-    match expr with
-    | PushCatch _
-    | PopCatch _
-    | PushCatchFrame _ ->
-        true
-    | LetAtom(_, _, body)
-    | LetPrim(_, _, _, body)
-    | LetLoad(_, _, _, body)
-    | Store(_, _, _, body)
-    | LetPtrAdd(_, _, _, body)
-    | LetHeapLoad(_, _, _, _, body)
-    | HeapStore(_, _, _, _, body)
-    | LetAllocPtr(_, body)
-    | SetAllocPtr(_, body)
-    | LetFuncAddr(_, _, body)
-    | LetArgCount(_, body)
-    | LetArgsBase(_, body)
-    | LetICGet(_, _, _, _, body)
-    | Call(_, _, _, body)
-    | CallIndirect(_, _, _, body)
-    | CallDirect(_, _, _, body)
-    | JsCall(_, _, _, _, body)
-    | JsCallIndirect(_, _, _, _, body)
-    | Label(_, body)
-    | LetJsNewArray(_, _, body)
-    | LetHeapRecord(_, _, _, body) ->
-        mutatesExceptionChain body
-    | CaseTaggedBool(_, thn, els)
-    | CaseRawBool(_, thn, els)
-    | Loop(_, _, _, thn, els) ->
-        mutatesExceptionChain thn || mutatesExceptionChain els
-    | MultiLabel blocks ->
-        blocks |> List.exists (fun (_, _, body) -> mutatesExceptionChain body)
-    | LowIR.Return _
-    | LowIR.Goto _
-    | LowIR.GotoArgs _
-    | Throw _
-    | ThrowWithUnwind _ ->
-        false
+// Schedule children in source order without allocating a one-element list on
+// each linear instruction. The stack is LIFO.
+let inline private pushCodegenChildren push (node: Expr) =
+    match node with
+    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+    | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+    | LetAllocPtr(_, b) | SetAllocPtr(_, b) | LetArgCount(_, b) | LetArgsBase(_, b)
+    | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b) | LetICGet(_, _, _, _, b)
+    | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
+    | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b) | Label(_, b)
+    | PushCatch(_, b) | PopCatch b | LetFuncAddr(_, _, b) -> push b
+    | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b)
+    | Loop(_, _, _, a, b) | PushCatchFrame(_, _, a, b) -> push b; push a
+    | MultiLabel blocks -> for _, _, b in List.rev blocks do push b
+    | LowIR.Return _ | LowIR.Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
+
+[<Struct>]
+type private CodegenScanWork =
+    | ScanNode of node: Expr
+    | ScanLabels of remaining: (string * VReg list * Expr) list
+
+let private existsCodegenNode predicate expr =
+    let work = System.Collections.Generic.Stack<CodegenScanWork>()
+    let visit node = work.Push(ScanNode node)
+    let labels = function
+        | [] -> ()
+        | (_, _, body) :: tail ->
+            if not tail.IsEmpty then work.Push(ScanLabels tail)
+            visit body
+    visit expr
+    let mutable found = false
+    while not found && work.Count <> 0 do
+        match work.Pop() with
+        | ScanLabels tail -> labels tail
+        | ScanNode node ->
+            found <- predicate node
+            if not found then
+                match node with
+                | MultiLabel blocks -> labels blocks
+                | _ -> pushCodegenChildren visit node
+    found
+
+let private mutatesExceptionChain expr =
+    existsCodegenNode (function PushCatch _ | PopCatch _ | PushCatchFrame _ -> true | _ -> false) expr
 
 let private exnChainSlotFor initialStackOffset expr =
     if exnChainSlotPruningEnabled() && not (mutatesExceptionChain expr) then
@@ -1771,34 +1771,18 @@ let private stackOffsetAfterReservedSlots initialStackOffset exnChainSlot =
     | Some _ -> initialStackOffset - 8
     | None -> initialStackOffset
 
-let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
-    let inline union2 a b = Set.union a b
-    match expr with
-    | Label(name, body) ->
-        Set.add name (collectLabelsInExpr body)
-    | MultiLabel blocks ->
-        let names = blocks |> List.map (fun (name, _, _) -> name) |> Set.ofList
-        blocks
-        |> List.fold (fun acc (_, _, body) -> union2 acc (collectLabelsInExpr body)) names
-    | CaseTaggedBool(_, thn, els)
-    | CaseRawBool(_, thn, els) ->
-        union2 (collectLabelsInExpr thn) (collectLabelsInExpr els)
-    | Loop(_, _, _, body, after) ->
-        union2 (collectLabelsInExpr body) (collectLabelsInExpr after)
-    | PushCatchFrame(_, _, body, afterBody) ->
-        union2 (collectLabelsInExpr body) (collectLabelsInExpr afterBody)
-    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-    | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-    | LetArgCount(_, b) | LetArgsBase(_, b)
-    | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
-    | LetICGet(_, _, _, _, b)
-    | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
-    | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
-    | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
-        collectLabelsInExpr b
-    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
-        Set.empty
+let private collectLabelsInExpr (expr: Expr) : Set<string> =
+    let mutable names = Set.empty
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    while work.Count <> 0 do
+        let node = work.Pop()
+        match node with
+        | Label(name, _) -> names <- Set.add name names
+        | MultiLabel blocks -> for name, _, _ in blocks do names <- Set.add name names
+        | _ -> ()
+        pushCodegenChildren work.Push node
+    names
 
 /// JS_GC_ARGS_AREA_FRAME=0 switches the argument-area root frame off (to demonstrate
 /// what it fixes: `[0].concat(a, b, c)` reads b and c from the caller-pushed area
@@ -1808,30 +1792,8 @@ let private argsAreaRootFrameEnabled =
     lazy (System.Environment.GetEnvironmentVariable "JS_GC_ARGS_AREA_FRAME" <> "0")
 
 /// True if the body reads the caller-pushed JS argument area (see AllocCtx.ArgsAreaRoot).
-let private exprReadsArgsArea (expr: Expr) : bool =
-    let mutable found = false
-    let work = System.Collections.Generic.Stack<Expr>()
-    work.Push expr
-    while not found && work.Count > 0 do
-        match work.Pop() with
-        | LetArgsBase _ -> found <- true
-        | Label(_, body) -> work.Push body
-        | MultiLabel blocks -> for (_, _, body) in blocks do work.Push body
-        | CaseTaggedBool(_, thn, els)
-        | CaseRawBool(_, thn, els) -> work.Push thn; work.Push els
-        | Loop(_, _, _, body, after) -> work.Push body; work.Push after
-        | PushCatchFrame(_, _, body, afterBody) -> work.Push body; work.Push afterBody
-        | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-        | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-        | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-        | LetArgCount(_, b)
-        | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
-        | LetICGet(_, _, _, _, b)
-        | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
-        | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
-        | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) -> work.Push b
-        | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
-    found
+let private exprReadsArgsArea expr =
+    existsCodegenNode (function LetArgsBase _ -> true | _ -> false) expr
 
 let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
     let counts = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
@@ -3977,6 +3939,64 @@ let private addressesLiveAcrossSafepoints
 /// Findings of the raw-heap-pointer lint, accumulated per process (tests read them).
 let rawHeapPointerFindings = System.Collections.Generic.List<RawHeapPointerFinding>()
 
+[<Struct>]
+type private CodegenRewrite =
+    | StopWith of replacement: Expr
+    | Descend
+    | ReplaceLinear of body: Expr * finish: (Expr -> Expr)
+
+[<Struct>]
+type private CodegenRewriteWork =
+    | EnterNode of node: Expr
+    | FinishNode of original: Expr * firstChild: int
+    | FinishLinear of rebuild: (Expr -> Expr)
+
+// Unlike rewriteBottomUp, enter runs in source preorder: rematerialization
+// allocates fresh registers at entry, and catch cleanup can prune a subtree.
+let private rewriteCodegenBody enter expr =
+    let work = System.Collections.Generic.Stack<CodegenRewriteWork>()
+    let results = ResizeArray<struct (Expr * bool)>()
+    let mutable cursor = 0
+    let nextChild (_: Expr) =
+        let struct (child, _) = results.[cursor]
+        cursor <- cursor + 1
+        child
+    let visit e = work.Push(EnterNode e)
+    visit expr
+    while work.Count <> 0 do
+        match work.Pop() with
+        | EnterNode e ->
+            match enter e with
+            | StopWith r -> results.Add(struct (r, not (obj.ReferenceEquals(r, e))))
+            | ReplaceLinear(b, rebuild) ->
+                work.Push(FinishLinear rebuild)
+                visit b
+            | Descend ->
+                work.Push(FinishNode(e, results.Count))
+                pushCodegenChildren visit e
+        | FinishLinear rebuild ->
+            let i = results.Count - 1
+            let struct (child, _) = results.[i]
+            results.[i] <- struct (rebuild child, true)
+        | FinishNode(e, first) ->
+            let mutable changed = false
+            let mutable i = first
+            while not changed && i < results.Count do
+                let struct (_, different) = results.[i]
+                changed <- different
+                i <- i + 1
+            cursor <- first
+            let r = if changed then LowIR.mapChildren nextChild e else e
+            results.RemoveRange(first, results.Count - first)
+            results.Add(struct (r, changed))
+    let struct (root, _) = results.[0]
+    root
+
+[<Struct>]
+type private RematDumpWork =
+    | DumpNode of depth: int * node: Expr
+    | DumpLine of indentation: int * text: string
+
 /// Rewrite `body` so that no raw heap address is live across a safepoint (see the
 /// comment block above). Returns the body unchanged when there is nothing to do.
 let private rematerializeAddressesInBody
@@ -3997,56 +4017,62 @@ let private rematerializeAddressesInBody
         eprintfn "[gc-remat-dump] func=%s ctx=0x%X classes=%s"
             funcName runtimeContextAddress
             (classes |> Seq.map (fun kv -> sprintf "%O:%s" kv.Key (addrClassName kv.Value)) |> String.concat ",")
-        // One line per node (%A elides a deeply nested body).
+        // Print each node without formatting its continuation.
         let atom = function Vreg v -> sprintf "%O" v | Lit n -> sprintf "%d" n
         let atoms (xs: Atom list) = xs |> List.map atom |> String.concat ", "
-        let rec dump (indent: string) (e: Expr) =
-            let line fmt = Printf.kprintf (fun text -> eprintfn "[gc-remat-dump] %s%s" indent text) fmt
+        let work = System.Collections.Generic.Stack<RematDumpWork>()
+        let dump depth e = work.Push(DumpNode(depth, e))
+        let later depth text = work.Push(DumpLine(depth, text))
+        let print depth text = eprintfn "[gc-remat-dump] %s%s" (System.String(' ', depth)) text
+        let emit depth e =
+            let line fmt = Printf.kprintf (print depth) fmt
             match e with
-            | LetAtom(v, a, b) -> line "%O = %s" v (atom a); dump indent b
-            | LetPrim(v, prim, args, b) -> line "%O = %A(%s)" v prim (atoms args); dump indent b
-            | LetLoad(v, w, ptr, b) -> line "%O = load %A [%s]" v w (atom ptr); dump indent b
-            | LetHeapLoad(v, w, ptr, off, b) -> line "%O = heapload %A [%s+%d]" v w (atom ptr) off; dump indent b
-            | LetPtrAdd(v, ptr, off, b) -> line "%O = %s + %s" v (atom ptr) (atom off); dump indent b
-            | LetAllocPtr(v, b) -> line "%O = allocptr" v; dump indent b
-            | Store(w, ptr, value, b) -> line "store %A [%s] <- %s" w (atom ptr) (atom value); dump indent b
-            | HeapStore(w, ptr, off, value, b) -> line "heapstore %A [%s+%d] <- %s" w (atom ptr) off (atom value); dump indent b
-            | Call(v, name, args, b) -> line "%O = call %s(%s)" v name (atoms args); dump indent b
-            | CallIndirect(v, addr, args, b) -> line "%O = callindirect %s(%s)" v (atom addr) (atoms args); dump indent b
+            | LetAtom(v, a, b) -> line "%O = %s" v (atom a); dump depth b
+            | LetPrim(v, prim, args, b) -> line "%O = %A(%s)" v prim (atoms args); dump depth b
+            | LetLoad(v, w, ptr, b) -> line "%O = load %A [%s]" v w (atom ptr); dump depth b
+            | LetHeapLoad(v, w, ptr, off, b) -> line "%O = heapload %A [%s+%d]" v w (atom ptr) off; dump depth b
+            | LetPtrAdd(v, ptr, off, b) -> line "%O = %s + %s" v (atom ptr) (atom off); dump depth b
+            | LetAllocPtr(v, b) -> line "%O = allocptr" v; dump depth b
+            | Store(w, ptr, value, b) -> line "store %A [%s] <- %s" w (atom ptr) (atom value); dump depth b
+            | HeapStore(w, ptr, off, value, b) -> line "heapstore %A [%s+%d] <- %s" w (atom ptr) off (atom value); dump depth b
+            | Call(v, name, args, b) -> line "%O = call %s(%s)" v name (atoms args); dump depth b
+            | CallIndirect(v, addr, args, b) -> line "%O = callindirect %s(%s)" v (atom addr) (atoms args); dump depth b
             | CaseRawBool(c, t, f) | CaseTaggedBool(c, t, f) ->
-                line "if %s" (atom c); dump (indent + "  ") t
-                line "else"; dump (indent + "  ") f
+                line "if %s" (atom c)
+                dump (depth + 2) f; later depth "else"; dump (depth + 2) t
             | MultiLabel blocks ->
-                for (name, pars, body) in blocks do
-                    line "label %s(%s):" name (pars |> List.map (sprintf "%O") |> String.concat ", ")
-                    dump (indent + "  ") body
+                for (name, pars, body) in List.rev blocks do
+                    dump (depth + 2) body
+                    later depth (sprintf "label %s(%s):" name (pars |> List.map (sprintf "%O") |> String.concat ", "))
             | Loop(vars, inits, _, body, after) ->
                 line "loop (%s) = (%s)" (vars |> List.map (sprintf "%O") |> String.concat ", ") (atoms inits)
-                dump (indent + "  ") body
-                line "after loop"; dump indent after
+                dump depth after; later depth "after loop"; dump (depth + 2) body
             | GotoArgs(name, args) -> line "goto %s(%s)" name (atoms args)
             | LowIR.Goto name -> line "goto %s" name
             | LowIR.Return a -> line "return %s" (atom a)
-            | Label(name, b) -> line "label %s" name; dump indent b
-            | SetAllocPtr(a, b) -> line "setallocptr %s" (atom a); dump indent b
-            | PushCatch(handler, b) -> line "pushcatch %s" handler; dump indent b
-            | PopCatch b -> line "popcatch"; dump indent b
+            | Label(name, b) -> line "label %s" name; dump depth b
+            | SetAllocPtr(a, b) -> line "setallocptr %s" (atom a); dump depth b
+            | PushCatch(handler, b) -> line "pushcatch %s" handler; dump depth b
+            | PopCatch b -> line "popcatch"; dump depth b
             | PushCatchFrame(_, handler, b, after) ->
-                line "try (handler %s)" handler; dump (indent + "  ") b
-                line "after try"; dump indent after
-            | JsCall(v, name, thisArg, args, b) -> line "%O = jscall %s(this=%s; %s)" v name (atom thisArg) (atoms args); dump indent b
-            | JsCallIndirect(v, addr, thisArg, args, b) -> line "%O = jscallindirect %s(this=%s; %s)" v (atom addr) (atom thisArg) (atoms args); dump indent b
-            | LetFuncAddr(v, name, b) -> line "%O = funcaddr %s" v name; dump indent b
+                line "try (handler %s)" handler
+                dump depth after; later depth "after try"; dump (depth + 2) b
+            | JsCall(v, name, thisArg, args, b) -> line "%O = jscall %s(this=%s; %s)" v name (atom thisArg) (atoms args); dump depth b
+            | JsCallIndirect(v, addr, thisArg, args, b) -> line "%O = jscallindirect %s(this=%s; %s)" v (atom addr) (atom thisArg) (atoms args); dump depth b
+            | LetFuncAddr(v, name, b) -> line "%O = funcaddr %s" v name; dump depth b
             | Throw(label, value) -> line "throw %s -> %s" (atom value) label
             | ThrowWithUnwind(_, value) -> line "throw-unwind %s" (atom value)
-            | LetICGet(v, o, _, _, b) -> line "%O = icget %s" v (atom o); dump indent b
-            | LetJsNewArray(v, xs, b) -> line "%O = newarray(%s)" v (atoms xs); dump indent b
-            | LetArgCount(v, b) -> line "%O = argcount" v; dump indent b
-            | LetArgsBase(v, b) -> line "%O = argsbase" v; dump indent b
-            | other ->
-                let text = sprintf "%A" other
-                line "%s" (text.Substring(0, min text.Length 160).Replace("\n", " "))
-        dump "  " body
+            | LetICGet(v, o, _, _, b) -> line "%O = icget %s" v (atom o); dump depth b
+            | LetJsNewArray(v, xs, b) -> line "%O = newarray(%s)" v (atoms xs); dump depth b
+            | LetArgCount(v, b) -> line "%O = argcount" v; dump depth b
+            | LetArgsBase(v, b) -> line "%O = argsbase" v; dump depth b
+            | CallDirect(v, addr, args, b) -> line "%O = calldirect %d(%s)" v addr (atoms args); dump depth b
+            | LetHeapRecord(v, record, args, b) -> line "%O = heaprecord %s(%s)" v record.Ctor (atoms args); dump depth b
+        dump 2 body
+        while work.Count <> 0 do
+            match work.Pop() with
+            | DumpNode(depth, e) -> emit depth e
+            | DumpLine(depth, text) -> print depth text
      | _ -> ())
     if classes.Count = 0 then body
     else
@@ -4102,78 +4128,24 @@ let private rematerializeAddressesInBody
                         List.foldBack (fun (d, b, off) acc -> LetPrim(d, LowOp (IAdd W64), [Vreg b; Vreg off], acc)) offs rest
                     List.foldBack (fun (o, r) acc -> LetPrim(o, LowBuiltin gcRefToAddrBuiltin, [Vreg r; Vreg o], acc)) refs withInteriors
                 before, after, (objects |> Seq.filter (fun o -> classes.[o] = AddrFresh) |> List.ofSeq)
-            let rec rewrite (expr: Expr) : Expr =
-                let frames = System.Collections.Generic.Stack<Expr -> Expr>()
-                let mutable cur = expr
-                let mutable result = Unchecked.defaultof<Expr>
-                let mutable finished = false
-                /// A linear node: `rebuild` puts a new body under it.
-                let linear (node: Expr) (b: Expr) (rebuild: Expr -> Expr) =
-                    match bySite.TryGetValue node with
-                    | true, (kind, live) ->
-                        let (before, after, freshObjects) = plan kind live
-                        // A read of the allocation pointer does not collect while one
-                        // of these is an allocation in progress (genPrimop "AllocPtr").
-                        let rebuild =
-                            match node with
-                            | LetAllocPtr(v, _) | LetPrim(v, LowBuiltin "AllocPtr", [], _) when not freshObjects.IsEmpty ->
-                                fun b' -> LetPrim(v, LowBuiltin "AllocPtr", freshObjects |> List.map Vreg, b')
-                            | _ -> rebuild
-                        frames.Push(fun b' -> before (rebuild (after b')))
-                    | false, _ -> frames.Push rebuild
-                    cur <- b
-                while not finished do
-                    let node = cur
-                    match node with
-                    | LetAtom(v, a, b) -> linear node b (fun b' -> LetAtom(v, a, b'))
-                    | LetPrim(v, p, args, b) -> linear node b (fun b' -> LetPrim(v, p, args, b'))
-                    | Label(n, b) -> linear node b (fun b' -> Label(n, b'))
-                    | Call(v, f, args, b) -> linear node b (fun b' -> Call(v, f, args, b'))
-                    | CallIndirect(v, addr, args, b) -> linear node b (fun b' -> CallIndirect(v, addr, args, b'))
-                    | CallDirect(v, addr, args, b) -> linear node b (fun b' -> CallDirect(v, addr, args, b'))
-                    | JsCall(v, f, t, args, b) -> linear node b (fun b' -> JsCall(v, f, t, args, b'))
-                    | JsCallIndirect(v, addr, t, args, b) -> linear node b (fun b' -> JsCallIndirect(v, addr, t, args, b'))
-                    | LetAllocPtr(v, b) -> linear node b (fun b' -> LetAllocPtr(v, b'))
-                    | SetAllocPtr(a, b) -> linear node b (fun b' -> SetAllocPtr(a, b'))
-                    | LetLoad(v, w, ptr, b) -> linear node b (fun b' -> LetLoad(v, w, ptr, b'))
-                    | Store(w, ptr, value, b) -> linear node b (fun b' -> Store(w, ptr, value, b'))
-                    | LetPtrAdd(v, ptr, off, b) -> linear node b (fun b' -> LetPtrAdd(v, ptr, off, b'))
-                    | LetHeapLoad(v, w, ptr, off, b) -> linear node b (fun b' -> LetHeapLoad(v, w, ptr, off, b'))
-                    | HeapStore(w, ptr, off, value, b) -> linear node b (fun b' -> HeapStore(w, ptr, off, value, b'))
-                    | LetICGet(v, o, h, ic, b) -> linear node b (fun b' -> LetICGet(v, o, h, ic, b'))
-                    | LetFuncAddr(v, f, b) -> linear node b (fun b' -> LetFuncAddr(v, f, b'))
-                    | LetArgCount(v, b) -> linear node b (fun b' -> LetArgCount(v, b'))
-                    | LetArgsBase(v, b) -> linear node b (fun b' -> LetArgsBase(v, b'))
-                    | PushCatch(h, b) -> linear node b (fun b' -> PushCatch(h, b'))
-                    | PopCatch b -> linear node b (fun b' -> PopCatch b')
-                    | LetJsNewArray(v, elems, b) -> linear node b (fun b' -> LetJsNewArray(v, elems, b'))
-                    | LetHeapRecord(v, c, elems, b) -> linear node b (fun b' -> LetHeapRecord(v, c, elems, b'))
-                    | CaseTaggedBool(c, t, e) ->
-                        let t' = rewrite t
-                        frames.Push(fun e' -> CaseTaggedBool(c, t', e'))
-                        cur <- e
-                    | CaseRawBool(c, t, e) ->
-                        let t' = rewrite t
-                        frames.Push(fun e' -> CaseRawBool(c, t', e'))
-                        cur <- e
-                    | MultiLabel blocks ->
-                        result <- MultiLabel(blocks |> List.map (fun (n, pars, b) -> (n, pars, rewrite b)))
-                        finished <- true
-                    | Loop(vars, inits, cond, b, after) ->
-                        let b' = rewrite b
-                        frames.Push(fun after' -> Loop(vars, inits, cond, b', after'))
-                        cur <- after
-                    | PushCatchFrame(ctxAddr, h, b, after) ->
-                        let b' = rewrite b
-                        frames.Push(fun after' -> PushCatchFrame(ctxAddr, h, b', after'))
-                        cur <- after
-                    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
-                        result <- node
-                        finished <- true
-                while frames.Count > 0 do
-                    result <- frames.Pop() result
-                result
-            rewrite body
+            rewriteCodegenBody (fun node ->
+                match bySite.TryGetValue node with
+                | false, _ -> Descend
+                | true, (kind, live) ->
+                    let before, after, freshObjects = plan kind live
+                    // Safepoint sites are linear; the new reference is live across
+                    // this node, and the raw address is reconstructed on return.
+                    match LowIR.exprStep node with
+                    | _, [b] ->
+                        ReplaceLinear(b, fun b' ->
+                            let resumed = after b'
+                            let instr =
+                                match node with
+                                | LetAllocPtr(v, _) | LetPrim(v, LowBuiltin "AllocPtr", [], _) when not freshObjects.IsEmpty ->
+                                    LetPrim(v, LowBuiltin "AllocPtr", List.map Vreg freshObjects, resumed)
+                                | _ -> LowIR.mapChildren (fun _ -> resumed) node
+                            before instr)
+                    | _ -> failwith "nonlinear safepoint rematerialization site") body
 
 /// Whole-program driver: parameter classes are propagated from call sites, then
 /// each function body (and main) is rewritten.
@@ -4231,62 +4203,17 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
         else
             true
 
-    let rec exprMaySafepoint (known: Map<string, bool>) expr =
-        match expr with
-        | LetAtom(_, _, body)
-        | LetLoad(_, _, _, body)
-        | LetPtrAdd(_, _, _, body)
-        | LetHeapLoad(_, _, _, _, body)
-        | Store(_, _, _, body)
-        | HeapStore(_, _, _, _, body)
-        | SetAllocPtr(_, body)
-        | LetFuncAddr(_, _, body)
-        | LetArgCount(_, body)
-        | LetArgsBase(_, body)
-        | PushCatch(_, body)
-        | PopCatch body
-        | Label(_, body) ->
-            exprMaySafepoint known body
-        | LetPrim(_, LowBuiltin name, args, body) ->
-            name = "AllocPtr"
-            // AllocBytes collects when the nursery has no room, exactly like AllocPtr
-            // (genPrimop "alloc-bytes"). It was missing here, so a helper whose only
-            // safepoint was an Arr.create / Str.create was called without a root frame.
-            || name = "AllocBytes"
-            || lowBuiltinEmitsCallSafepoint builtins name args
-            || isHeapRecordConstructorName name
-            || (match tryPackInlineBuiltin name with Some entry -> entry.Allocates | None -> false)
-            || exprMaySafepoint known body
-        | LetPrim(_, _, _, body) ->
-            exprMaySafepoint known body
-        | LetICGet _ ->
-            true
-        | LetAllocPtr _ ->
-            true
-        | LetJsNewArray _ ->
-            true
-        | LetHeapRecord _ ->
-            true
-        | Call(_, name, _, body)
-        | JsCall(_, name, _, _, body) ->
-            functionMaySafepoint known name || exprMaySafepoint known body
-        | CallIndirect _
-        | CallDirect _
-        | JsCallIndirect _ ->
-            true
-        | PushCatchFrame(_, _, body, afterBody)
-        | Loop(_, _, _, body, afterBody)
-        | CaseTaggedBool(_, body, afterBody)
-        | CaseRawBool(_, body, afterBody) ->
-            exprMaySafepoint known body || exprMaySafepoint known afterBody
-        | MultiLabel blocks ->
-            blocks |> List.exists (fun (_, _, body) -> exprMaySafepoint known body)
-        | LowIR.Return _
-        | LowIR.Goto _
-        | LowIR.GotoArgs _
-        | LowIR.Throw _
-        | LowIR.ThrowWithUnwind _ ->
-            false
+    let exprMaySafepoint (known: Map<string, bool>) expr =
+        existsCodegenNode (function
+            | LetPrim(_, LowBuiltin name, args, _) ->
+                name = "AllocPtr" || name = "AllocBytes"
+                || lowBuiltinEmitsCallSafepoint builtins name args
+                || isHeapRecordConstructorName name
+                || (match tryPackInlineBuiltin name with Some entry -> entry.Allocates | None -> false)
+            | Call(_, name, _, _) | JsCall(_, name, _, _, _) -> functionMaySafepoint known name
+            | LetICGet _ | LetAllocPtr _ | LetJsNewArray _ | LetHeapRecord _
+            | CallIndirect _ | CallDirect _ | JsCallIndirect _ -> true
+            | _ -> false) expr
 
     let mutable known =
         functionsByName
@@ -4317,57 +4244,14 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
 
     known
 
-let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Expr) : Expr =
-    match expr with
-    | Js.IR.LowIR.Return _ ->
-        PopCatch(expr)
-    | Js.IR.LowIR.Goto name when not (Set.contains name localLabels) ->
-        PopCatch(expr)
-    | Js.IR.LowIR.GotoArgs(name, _) when not (Set.contains name localLabels) ->
-        PopCatch(expr)
-    | LetAtom(v, a, b) -> LetAtom(v, a, ensurePopCatchOnNormalExit localLabels b)
-    | LetPrim(v, p, args, b) -> LetPrim(v, p, args, ensurePopCatchOnNormalExit localLabels b)
-    | LetLoad(v, w, ptr, b) -> LetLoad(v, w, ptr, ensurePopCatchOnNormalExit localLabels b)
-    | Store(w, ptr, value, b) -> Store(w, ptr, value, ensurePopCatchOnNormalExit localLabels b)
-    | LetPtrAdd(v, ptr, off, b) -> LetPtrAdd(v, ptr, off, ensurePopCatchOnNormalExit localLabels b)
-    | LetHeapLoad(v, w, ptr, off, b) -> LetHeapLoad(v, w, ptr, off, ensurePopCatchOnNormalExit localLabels b)
-    | HeapStore(w, ptr, off, value, b) -> HeapStore(w, ptr, off, value, ensurePopCatchOnNormalExit localLabels b)
-    | LetAllocPtr(v, b) -> LetAllocPtr(v, ensurePopCatchOnNormalExit localLabels b)
-    | SetAllocPtr(a, b) -> SetAllocPtr(a, ensurePopCatchOnNormalExit localLabels b)
-    | LetArgCount(v, b) -> LetArgCount(v, ensurePopCatchOnNormalExit localLabels b)
-    | LetArgsBase(v, b) -> LetArgsBase(v, ensurePopCatchOnNormalExit localLabels b)
-    | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, ensurePopCatchOnNormalExit localLabels b)
-    | LetHeapRecord(v, record, elems, b) -> LetHeapRecord(v, record, elems, ensurePopCatchOnNormalExit localLabels b)
-    | LetICGet(v, o, h, d, b) -> LetICGet(v, o, h, d, ensurePopCatchOnNormalExit localLabels b)
-    | Call(v, f, args, b) -> Call(v, f, args, ensurePopCatchOnNormalExit localLabels b)
-    | CallIndirect(v, addr, args, b) -> CallIndirect(v, addr, args, ensurePopCatchOnNormalExit localLabels b)
-    | CallDirect(v, addr, args, b) -> CallDirect(v, addr, args, ensurePopCatchOnNormalExit localLabels b)
-    | JsCall(v, f, thisArg, args, b) -> JsCall(v, f, thisArg, args, ensurePopCatchOnNormalExit localLabels b)
-    | JsCallIndirect(v, addr, thisArg, args, b) -> JsCallIndirect(v, addr, thisArg, args, ensurePopCatchOnNormalExit localLabels b)
-    | CaseTaggedBool(cond, thn, els) ->
-        CaseTaggedBool(cond, ensurePopCatchOnNormalExit localLabels thn, ensurePopCatchOnNormalExit localLabels els)
-    | CaseRawBool(cond, thn, els) ->
-        CaseRawBool(cond, ensurePopCatchOnNormalExit localLabels thn, ensurePopCatchOnNormalExit localLabels els)
-    | MultiLabel blocks ->
-        MultiLabel(blocks |> List.map (fun (name, pars, b) -> (name, pars, ensurePopCatchOnNormalExit localLabels b)))
-    | Loop(loopVars, initVals, cond, body, after) ->
-        Loop(loopVars, initVals, cond, ensurePopCatchOnNormalExit localLabels body, ensurePopCatchOnNormalExit localLabels after)
-    | Label(name, body) ->
-        Label(name, ensurePopCatchOnNormalExit localLabels body)
-    | PushCatchFrame(ctxAddr, handler, body, afterBody) ->
-        PushCatchFrame(
-            ctxAddr,
-            handler,
-            ensurePopCatchOnNormalExit localLabels body,
-            ensurePopCatchOnNormalExit localLabels afterBody
-        )
-    // Already-popped region: keep as-is to avoid double-pop.
-    | PopCatch _ ->
-        expr
-    | PushCatch(handler, body) ->
-        PushCatch(handler, ensurePopCatchOnNormalExit localLabels body)
-    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ | LetFuncAddr(_, _, _) ->
-        expr
+let private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Expr) =
+    rewriteCodegenBody (fun node ->
+        match node with
+        | LowIR.Return _ -> StopWith (PopCatch node)
+        | LowIR.Goto n | GotoArgs(n, _) when not (Set.contains n localLabels) -> StopWith (PopCatch node)
+        // Already-popped regions and function-address continuations are opaque here.
+        | PopCatch _ | LetFuncAddr _ -> StopWith node
+        | _ -> Descend) expr
 
 // ============================================================================
 // JS Function Prologue
@@ -8189,34 +8073,61 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
     | Some term -> term
     | None -> TerminalExpr current
 
-/// Compile LowIR to structured assembly
-let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
+let private structuredSequence (acc: ResizeArray<S>) =
+    // Build Seq chain iteratively (right to left) - avoids seqList + Seq.toList overhead
+    if acc.Count = 0 then Nil
+    elif acc.Count = 1 then acc.[0]
+    else
+        let mutable result = acc.[acc.Count - 1]
+        for i = acc.Count - 2 downto 0 do
+            match acc.[i] with
+            | Nil -> ()
+            | s -> result <- Seq(s, result)
+        result
+
+let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
+    (push: Expr -> (S -> unit) -> unit) (pushProtected: Expr -> (S -> unit) -> unit)
+    (finishWith: ResizeArray<S> -> unit) (expr: Expr) =
     let acc = ResizeArray<S>()
-    // Process the linear prefix
+    // Publish this prefix only after its children have appended their blocks.
+    finishWith acc
     let current = compileLinear ctx builtins acc expr
-    let emitBranchChain firstTest firstThen firstElse =
+    let emitBranchChain taggedOnly firstTest firstThen firstElse =
         let cases = ResizeArray<_>()
-        cases.Add((0, firstTest, firstThen))
+        cases.Add((firstTest, firstThen))
         let mutable curElse = firstElse
         let mutable flattening = true
         while flattening do
-            match tryBranchFromExpr ctx curElse with
-            | Some(test, thn, els) ->
-                cases.Add((cases.Count, test, thn))
-                curElse <- els
-            | None ->
-                flattening <- false
+            let next =
+                if taggedOnly then
+                    match curElse with
+                    | CaseTaggedBool(c, t, e) -> Some(BranchTaggedBool c, t, e)
+                    | _ -> None
+                else tryBranchFromExpr ctx curElse
+            match next with
+            | Some(test, thn, els) -> cases.Add((test, thn)); curElse <- els
+            | None -> flattening <- false
         let blocks = ResizeArray<string * S>()
-        for (i, test, thn) in cases do
-            let checkLabel = sprintf "if_chk%d" i
-            let thenLabel = sprintf "if_thn%d" i
-            let nextLabel =
-                if i < cases.Count - 1 then sprintf "if_chk%d" (i + 1)
-                else "if_els"
-            blocks.Add((checkLabel, genBranchTest ctx test thenLabel nextLabel))
-            blocks.Add((thenLabel, withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins thn)))
-        blocks.Add(("if_els", withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins curElse)))
-        acc.Add(LabelBlock (List.ofSeq blocks))
+        let rec enqueueCase i =
+            if i = cases.Count then
+                pushProtected curElse (fun code ->
+                    blocks.Add(("if_els", code))
+                    acc.Add(LabelBlock (List.ofSeq blocks)))
+            else
+                let test, thn = cases.[i]
+                let checkLabel = sprintf "if_chk%d" i
+                let thenLabel = sprintf "if_thn%d" i
+                let nextLabel = if i + 1 < cases.Count then sprintf "if_chk%d" (i + 1) else "if_els"
+                let check =
+                    match test with
+                    | BranchTaggedBool c when taggedOnly ->
+                        seqList [loadAtom ctx c; Br(Cond.CEqualImm32(Reg.RAX, 4), nextLabel, thenLabel)]
+                    | _ -> genBranchTest ctx test thenLabel nextLabel
+                blocks.Add((checkLabel, check))
+                pushProtected thn (fun code ->
+                    blocks.Add((thenLabel, code))
+                    enqueueCase (i + 1))
+        enqueueCase 0
 
     // Handle the terminal/branching node
     let emitExprTerminal current =
@@ -8249,8 +8160,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
 
         | Label(name, body) ->
             allocateLabelInputs ctx name
-            // Compile body (recurses for tree structure, OK)
-            acc.Add(LabelBlock [(name, compile ctx builtins body)])
+            push body (fun code -> acc.Add(LabelBlock [(name, code)]))
 
         | MultiLabel(blocks) ->
             // Multiple named blocks (join points): first is entry, rest are jump targets
@@ -8258,49 +8168,25 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             for (_, paramVregs, _) in blocks do
                 for vr in paramVregs do
                     allocate ctx vr |> ignore
-            // Compile all blocks sharing the same allocation context
-            let compiled = blocks |> List.map (fun (name, _, body) ->
-                allocateLabelInputs ctx name
-                (name, withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins body)))
-            acc.Add(LabelBlock compiled)
+            let compiled = ResizeArray<string * S>()
+            let rec enqueueBlock remaining =
+                match remaining with
+                | [] -> acc.Add(LabelBlock (List.ofSeq compiled))
+                | (name, _, body) :: rest ->
+                    allocateLabelInputs ctx name
+                    pushProtected body (fun code ->
+                        compiled.Add((name, code))
+                        enqueueBlock rest)
+            enqueueBlock blocks
 
         | Loop(_, _, _, _, _) ->
             failwith "Loop construct not yet implemented"
 
         // === Branching cases: flatten if-else chains iteratively ===
         | CaseTaggedBool(cond, thenBranch, elseBranch) ->
-            // Flatten chained CaseTaggedBool(c1, t1, CaseTaggedBool(c2, t2, CaseTaggedBool(c3, t3, ...else)))
-            let cases = ResizeArray<_>()
-            let mutable idx = 0
-            let mutable cur_cond = cond
-            let mutable cur_then = thenBranch
-            let mutable cur_else = elseBranch
-            let mutable flattening = true
-            while flattening do
-                cases.Add((idx, cur_cond, cur_then))
-                idx <- idx + 1
-                match cur_else with
-                | CaseTaggedBool(c, t, e) ->
-                    cur_cond <- c
-                    cur_then <- t
-                    cur_else <- e
-                | _ -> flattening <- false
-            let blocks = ResizeArray<string * S>()
-            for (i, c, t) in cases do
-                let checkLabel = sprintf "if_chk%d" i
-                let thenLabel = sprintf "if_thn%d" i
-                let nextLabel =
-                    if i < cases.Count - 1 then sprintf "if_chk%d" (i + 1)
-                    else "if_els"
-                blocks.Add((checkLabel, seqList [
-                    loadAtom ctx c
-                    Br(Cond.CEqualImm32(Reg.RAX, 4), nextLabel, thenLabel)
-                ]))
-                blocks.Add((thenLabel, withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins t)))
-            blocks.Add(("if_els", withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins cur_else)))
-            acc.Add(LabelBlock (List.ofSeq blocks))
+            emitBranchChain true (BranchTaggedBool cond) thenBranch elseBranch
         | CaseRawBool(cond, thenBranch, elseBranch) ->
-            emitBranchChain (BranchRawBool cond) thenBranch elseBranch
+            emitBranchChain false (BranchRawBool cond) thenBranch elseBranch
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             let exnChainOffset = Context.ExceptionHandlerChain
@@ -8310,9 +8196,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             // Ensure normal exits from the try body always pop the catch frame before leaving scope.
             let bodyLocalLabels = collectLabelsInExpr body
             let bodyWithPop = ensurePopCatchOnNormalExit bodyLocalLabels body
-            acc.Add(LabelBlock [
-                ("push", seqList (
-                    saveInstrs @ [
+            let setup = seqList (
+                saveInstrs @ [
                     Instr(X64.subImmBest Reg.RSP CatchFrame.size)
                     loadContextField Reg.RDX exnChainOffset
                     Instr(movMemReg Reg.RSP Reg.RDX)
@@ -8321,25 +8206,24 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     CatchFrame.storeAtStackTop CatchFrame.savedFramePtrSlot framePtr
                     storeContextField exnChainOffset Reg.RSP
                     Js.Asm.StructuredAsm.Goto "body"
-                ]))
-                ("body", compile ctx builtins bodyWithPop)
-                ("pop", seqList (
+                ])
+            push bodyWithPop (fun bodyCode ->
+                let pop = seqList (
                     [ Instr(movRegMem Reg.RDX Reg.RSP)
                       storeContextField exnChainOffset Reg.RDX
                       Instr(X64.addImmBest Reg.RSP CatchFrame.size) ]
                     @ unlinkCatchRootFrame
                     @ [ Instr(X64.addImmBest Reg.RSP catchSavedRegsBytes)
-                        Js.Asm.StructuredAsm.Goto "after" ]))
-                (handlerLabel, seqList (
-                    [Instr(movRegMem Reg.RDX Reg.RSP)
-                     storeContextField exnChainOffset Reg.RDX
-                     Instr(X64.addImmBest Reg.RSP CatchFrame.size)]
-                    @ unlinkCatchRootFrame
-                    @ restoreInstrs
-                    @ [compile ctx builtins afterBody]
-                ))
-                ("after", seqList [])
-            ])
+                        Js.Asm.StructuredAsm.Goto "after" ])
+                let handler =
+                    [ Instr(movRegMem Reg.RDX Reg.RSP)
+                      storeContextField exnChainOffset Reg.RDX
+                      Instr(X64.addImmBest Reg.RSP CatchFrame.size) ] @ unlinkCatchRootFrame @ restoreInstrs
+                push afterBody (fun afterCode ->
+                    acc.Add(LabelBlock [
+                        "push", setup; "body", bodyCode; "pop", pop
+                        handlerLabel, seqList (handler @ [afterCode]); "after", Nil
+                    ])))
 
         | PushCatch(handlerLabel, body) ->
             let exnChainOffset = Context.ExceptionHandlerChain
@@ -8352,9 +8236,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue Set.empty)
             let saveInstrs = pushCatchSavedRegs ctx liveAtEntry
             let restoreInstrs = allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-            acc.Add(LabelBlock [
-                ("pc_push", seqList (
-                    saveInstrs @ [                                        // save all regs (56 bytes)
+            let setup = seqList (
+                saveInstrs @ [                                        // save all regs (56 bytes)
                     Instr(X64.subImmBest Reg.RSP CatchFrame.size)                       // allocate catch frame
                     loadContextField Reg.RDX exnChainOffset
                     Instr(movMemReg Reg.RSP Reg.RDX)                      // frame[0] = prev handler
@@ -8363,17 +8246,17 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     CatchFrame.storeAtStackTop CatchFrame.savedFramePtrSlot framePtr            // frame[16] = saved RBP
                     storeContextField exnChainOffset Reg.RSP               // link frame into chain
                     Goto "pc_body"
-                ]))
-                ("pc_body", compile ctx builtins body)
-                ("pc_stub", seqList (
+                ])
+            push body (fun bodyCode ->
+                let stub = seqList (
                     // Reached via ThrowWithUnwind. RSP = frame base.
                     // Chain already unlinked, RBP already restored, exn value in context.
                     [Instr(X64.addImmBest Reg.RSP CatchFrame.size)]                     // pop catch frame
                     @ unlinkCatchRootFrame                                // root-frame chain as at the try's entry
                     @ restoreInstrs                                       // restore all regs (56 bytes)
                     @ [Goto handlerLabel]                                 // jump to handler block
-                ))
-            ])
+                )
+                acc.Add(LabelBlock ["pc_push", setup; "pc_body", bodyCode; "pc_stub", stub]))
 
         | ThrowWithUnwind(ctxAddr, value) ->
             twuSiteCounter <- twuSiteCounter + 1
@@ -8454,7 +8337,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             // Monomorphic IC (but uses PolyICData format for compatibility)
             // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)][20:ProtoValidity(4B)]
             let validityCellBaseOff = 144  // RuntimeContext.ValidityCellBase offset
-            acc.Add(LabelBlock [
+            let blocks = [
                 // Guard: if obj is not a heap pointer (tag != 0), return undefined
                 ("ic_start", seqList (
                     saveInstrs @ [
@@ -8605,29 +8488,47 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         storeTo ctx loc
                         Goto "ic_done"
                     ]))
-                ("ic_done", seqList [leaveICGetRootFrame icRootFrame loc; compile ctx builtins body])
-            ])
+            ]
+            let leave = leaveICGetRootFrame icRootFrame loc
+            push body (fun code ->
+                acc.Add(LabelBlock (blocks @ ["ic_done", seqList [leave; code]])))
 
         | other ->
             failwithf "compileLinear returned unexpected node: %A" other
 
     match current with
     | TerminalBranch(test, thenBranch, elseBranch) ->
-        emitBranchChain test thenBranch elseBranch
+        emitBranchChain false test thenBranch elseBranch
     | TerminalExpr expr ->
         emitExprTerminal expr
 
-    // Return accumulated code
-    // Build Seq chain iteratively (right to left) - avoids seqList + Seq.toList overhead
-    if acc.Count = 0 then Nil
-    elif acc.Count = 1 then acc.[0]
-    else
-        let mutable result = acc.[acc.Count - 1]
-        for i = acc.Count - 2 downto 0 do
-            match acc.[i] with
-            | Nil -> ()
-            | s -> result <- Seq(s, result)
+[<Struct>]
+type private StructuredCompileWork =
+    | CompileStructured of expr: Expr * continuation: (S -> unit)
+    | FinishStructured of prefix: ResizeArray<S> * deliver: (S -> unit)
+
+/// Compile LowIR to structured assembly on the caller's stack. A finish item is
+/// queued below its children; it delivers to just one parent, never a chain.
+let compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
+    let work = System.Collections.Generic.Stack<StructuredCompileWork>()
+    let protections = System.Collections.Generic.Stack<unit -> unit>()
+    let push e cont = work.Push(CompileStructured(e, cont))
+    let pushProtected e cont =
+        protections.Push(protectCurrentlyAllocated ctx)
+        push e (fun code ->
+            (protections.Pop())()
+            cont code)
+    let mutable result = Nil
+    push expr (fun code -> result <- code)
+    try
+        while work.Count <> 0 do
+            match work.Pop() with
+            | CompileStructured(e, cont) ->
+                compileStructuredNode ctx builtins push pushProtected (fun acc -> work.Push(FinishStructured(acc, cont))) e
+            | FinishStructured(acc, cont) -> cont (structuredSequence acc)
         result
+    finally
+        while protections.Count <> 0 do (protections.Pop())()
 
 /// Compute frame size from ctx.StackOffset after compilation.
 /// initialStackOffset: the StackOffset value at ctx creation (before any allocations).
@@ -9473,124 +9374,108 @@ let private jitResolveLabelScoped (cfg: JitCfg) (scopes: ResizeArray<System.Coll
         | true, idx -> idx
         | false, _ -> jitLabel cfg name  // fallback to global function labels only
 
-let rec private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
-    let mutable cur = block
-    let mutable stmt = s
-    let mutable running = true
-    while running do
-        diagFlattenSCalls <- diagFlattenSCalls + 1
-        match stmt with
-        | Nil ->
-            running <- false
-        | Instr bytes ->
-            jitEmit cfg cur (CRaw bytes)
-            running <- false
-        | SpillLoad(reg, offset) ->
-            jitEmitSpillLoad cfg cur reg offset
-            running <- false
-        | SpillStore(offset, reg) ->
-            jitEmitSpillStore cfg cur offset reg
-            running <- false
-        | CallAddr addr ->
-            jitEmit cfg cur (CCallAddr addr)
-            running <- false
-        | MovAddrSlot(reg, addr) ->
-            jitEmit cfg cur (CMovAddrSlot(reg, addr))
-            running <- false
-        | CallLabel label ->
-            jitEmit cfg cur (CCallLabel (jitLabel cfg label))
-            running <- false
-        | LeaLabel(reg, label) ->
-            jitEmit cfg cur (CLeaLabel(reg, jitLabel cfg label))
-            running <- false
-        | Seq(a, b) ->
-            cur <- jitFlattenS cfg cur a
-            stmt <- b
-        | other ->
-            diagFlattenSFallback <- diagFlattenSFallback + 1
-            cur <- jitLowerS cfg cur other
-            running <- false
-    cur
+[<Struct>]
+type private JitLowerWork =
+    | LowerStatement of stmt: S
+    | StartLabelBody of entry: int * body: S
+    | EndLabelBody of next: int
 
-/// Lower any S tree into CBlocks (handles LabelBlock/Br/Goto/Ret).
-/// Returns continuation block index.
-and private jitLowerS (cfg: JitCfg) (block: int) (s: S) : int =
+/// Lower any S tree, retaining the label scope through the final body.
+let private jitLowerS (cfg: JitCfg) (block: int) (s: S) : int =
     let scopes = ResizeArray<System.Collections.Generic.Dictionary<string, int>>()
-    jitLowerSScoped cfg scopes block s
+    let work = System.Collections.Generic.Stack<JitLowerWork>()
+    let mutable cur = block
+    work.Push(LowerStatement s)
+    while work.Count <> 0 do
+        match work.Pop() with
+        | StartLabelBody(entry, body) ->
+            cur <- entry
+            work.Push(LowerStatement body)
+        | EndLabelBody next ->
+            if next >= 0 then
+                if cfg.Blocks.[cur].Term.IsNone then jitTerm cfg cur (CJmp next)
+            else
+                if cfg.Blocks.[cur].Term.IsSome then cur <- jitNewBlock cfg
+                scopes.RemoveAt(scopes.Count - 1)
+        | LowerStatement stmt ->
+            match stmt with
+            | Nil -> ()
+            | Instr bytes -> jitEmit cfg cur (CRaw bytes)
+            | SpillLoad(reg, offset) -> jitEmitSpillLoad cfg cur reg offset
+            | SpillStore(offset, reg) -> jitEmitSpillStore cfg cur offset reg
+            | Seq(a, b) -> work.Push(LowerStatement b); work.Push(LowerStatement a)
+            | CallAddr addr -> jitEmit cfg cur (CCallAddr addr)
+            | MovAddrSlot(reg, addr) -> jitEmit cfg cur (CMovAddrSlot(reg, addr))
+            | CallLabel label -> jitEmit cfg cur (CCallLabel (jitResolveLabelScoped cfg scopes label))
+            | LeaLabel(reg, label) -> jitEmit cfg cur (CLeaLabel(reg, jitResolveLabelScoped cfg scopes label))
+            | Ret ->
+                jitTerm cfg cur CRet
+                cur <- jitNewBlock cfg
+            | Goto label ->
+                jitTerm cfg cur (CJmp (jitResolveLabelScoped cfg scopes label))
+                cur <- jitNewBlock cfg
+            | Br(cond, tLabel, fLabel) ->
+                let t = jitResolveLabelScoped cfg scopes tLabel
+                let f = jitResolveLabelScoped cfg scopes fLabel
+                jitTerm cfg cur (CJcc(cond, t, f))
+                cur <- jitNewBlock cfg
+            | LabelBlock [] -> ()
+            | LabelBlock items ->
+                let items = List.toArray items
+                let scope = System.Collections.Generic.Dictionary<string, int>(items.Length)
+                for label, _ in items do
+                    let idx = jitNewBlock cfg
+                    scope.[label] <- idx
+                    cfg.Labels.[jitScopedLabelKey label] <- idx
+                scopes.Add scope
+                if cfg.Blocks.[cur].Term.IsNone then jitTerm cfg cur (CJmp scope.[fst items.[0]])
+                let mutable next = -1
+                for i = items.Length - 1 downto 0 do
+                    let label, body = items.[i]
+                    let entry = scope.[label]
+                    work.Push(EndLabelBody next)
+                    work.Push(StartLabelBody(entry, body))
+                    next <- entry
+    cur
 
-and private jitLowerSScoped (cfg: JitCfg) (scopes: ResizeArray<System.Collections.Generic.Dictionary<string, int>>) (block: int) (s: S) : int =
+let private jitFlattenLeaf (cfg: JitCfg) block s =
+    diagFlattenSCalls <- diagFlattenSCalls + 1
+    match s with
+    | Nil -> block
+    | Instr bytes -> jitEmit cfg block (CRaw bytes); block
+    | SpillLoad(reg, offset) -> jitEmitSpillLoad cfg block reg offset; block
+    | SpillStore(offset, reg) -> jitEmitSpillStore cfg block offset reg; block
+    | CallAddr addr -> jitEmit cfg block (CCallAddr addr); block
+    | MovAddrSlot(reg, addr) -> jitEmit cfg block (CMovAddrSlot(reg, addr)); block
+    | CallLabel label -> jitEmit cfg block (CCallLabel (jitLabel cfg label)); block
+    | LeaLabel(reg, label) -> jitEmit cfg block (CLeaLabel(reg, jitLabel cfg label)); block
+    | other ->
+        diagFlattenSFallback <- diagFlattenSFallback + 1
+        jitLowerS cfg block other
+
+/// No pending stack for the usual, right-associated seqList output.
+let private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
     let mutable cur = block
     let mutable stmt = s
+    let mutable pending: System.Collections.Generic.Stack<S> = null
     let mutable running = true
     while running do
         match stmt with
-        | Nil -> running <- false
-        | Instr bytes -> jitEmit cfg cur (CRaw bytes); running <- false
-        | SpillLoad(reg, offset) -> jitEmitSpillLoad cfg cur reg offset; running <- false
-        | SpillStore(offset, reg) -> jitEmitSpillStore cfg cur offset reg; running <- false
         | Seq(a, b) ->
-            cur <- jitLowerSScoped cfg scopes cur a
-            stmt <- b  // tail iterate
-        | CallAddr addr -> jitEmit cfg cur (CCallAddr addr); running <- false
-        | MovAddrSlot(reg, addr) -> jitEmit cfg cur (CMovAddrSlot(reg, addr)); running <- false
-        | CallLabel label ->
-            let idx = jitResolveLabelScoped cfg scopes label
-            jitEmit cfg cur (CCallLabel idx); running <- false
-        | LeaLabel(reg, label) ->
-            let idx = jitResolveLabelScoped cfg scopes label
-            jitEmit cfg cur (CLeaLabel(reg, idx)); running <- false
-        | Ret ->
-            jitTerm cfg cur CRet
-            cur <- jitNewBlock cfg; running <- false
-        | Goto label ->
-            let tgt = jitResolveLabelScoped cfg scopes label
-            jitTerm cfg cur (CJmp tgt)
-            cur <- jitNewBlock cfg; running <- false
-        | Br(cond, tLabel, fLabel) ->
-            let t = jitResolveLabelScoped cfg scopes tLabel
-            let f = jitResolveLabelScoped cfg scopes fLabel
-            jitTerm cfg cur (CJcc(cond, t, f))
-            cur <- jitNewBlock cfg; running <- false
-        | LabelBlock items ->
-            cur <- jitLowerLabelBlockScoped cfg scopes items cur
-            running <- false
+            diagFlattenSCalls <- diagFlattenSCalls + 1
+            match a with
+            | Seq _ ->
+                if isNull pending then pending <- System.Collections.Generic.Stack<S>()
+                pending.Push b
+                stmt <- a
+            | _ ->
+                cur <- jitFlattenLeaf cfg cur a
+                stmt <- b
+        | leaf ->
+            cur <- jitFlattenLeaf cfg cur leaf
+            if isNull pending || pending.Count = 0 then running <- false
+            else stmt <- pending.Pop()
     cur
-
-and private jitLowerLabelBlockScoped (cfg: JitCfg) (scopes: ResizeArray<System.Collections.Generic.Dictionary<string, int>>) (items: (string * S) list) (cur: int) : int =
-    if items.IsEmpty then cur
-    else
-        // Create scoped labels — each LabelBlock gets its own scope
-        // Also add to global cfg.Labels (like lowerToCfg's TopLevelLabels) for cross-scope access
-        // Indexing a list once per label is quadratic for large generated functions.
-        let items = List.toArray items
-        let scope = System.Collections.Generic.Dictionary<string, int>(items.Length)
-        for (label, _) in items do
-            let blockIdx = jitNewBlock cfg
-            scope.[label] <- blockIdx
-            cfg.Labels.[jitScopedLabelKey label] <- blockIdx
-        scopes.Add(scope)
-        // If current block not terminated, jump to first label
-        if cfg.Blocks.[cur].Term.IsNone then
-            let firstBlock = scope.[fst items.[0]]
-            jitTerm cfg cur (CJmp firstBlock)
-        let mutable continuation = cur
-        // Lower each label body
-        for i = 0 to items.Length - 1 do
-            let (label, body) = items.[i]
-            let blockIdx = scope.[label]
-            let bodyCur = jitLowerSScoped cfg scopes blockIdx body
-            let isLast = i = items.Length - 1
-            if cfg.Blocks.[bodyCur].Term.IsNone then
-                if not isLast then
-                    let nextLabel = fst items.[i + 1]
-                    jitTerm cfg bodyCur (CJmp scope.[nextLabel])
-                else
-                    continuation <- bodyCur
-            elif isLast then
-                continuation <- jitNewBlock cfg
-        // Pop scope
-        scopes.RemoveAt(scopes.Count - 1)
-        continuation
 
 let private jitEmitCallArgMove (ctx: AllocCtx) (cfg: JitCfg) (block: int) (source: CallArgSource) (dest: Reg) : int =
     match source with
