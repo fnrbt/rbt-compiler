@@ -2294,6 +2294,7 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
         // The prologue loads even unused parameters. It may not clobber a
         // later-used parameter as it does so.
         List.iter occupy pars
+        let occupyInput id = occupy ctx.LiveRegisters.[id]
         let mutable hasImplicitFallthrough = false
         for KeyValue(node, live) in ctx.FreeVRegsCache do
             peak <- max peak live.Count
@@ -2311,7 +2312,7 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
             match fst (exprStep node) with
             | ValueSome v ->
                 point <- point + 1
-                for input in live do occupy ctx.LiveRegisters.[input]
+                Set.iter occupyInput live
                 occupy v
             | ValueNone -> ()
         // Empty groups fall through to the emitter continuation, which has no
