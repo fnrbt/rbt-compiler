@@ -2547,26 +2547,41 @@ let private isClosedDirectUnit (main: C.Term) =
         | C.SDo e -> check e
         | C.SStore(_, p, v) -> check p && check v
         | _ -> false
-    let rec term depth self t =
-        if depth = 0 then false else
-        let scoped f =
-            let mark = added.Count
-            let result = f ()
-            rollback mark
-            result
-        let nested = term (depth - 1) self
+    let term self root =
+        // A straight-line descent needs no return frame. Only a pending sibling
+        // can observe a binding after a TSeq ends: restore its entry scope
+        // before visiting it. The caller discards the function scope on exit.
+        let pending = System.Collections.Generic.Stack<struct (C.Term * int)>()
         let check = expr 256 self
-        match t with
-        | C.TSeq(stmts, body) ->
-            scoped (fun () -> List.forall (stmt self) stmts && nested body)
-        | C.TSeqTerm(a, b) -> nested a && nested b
-        | C.TIfTaggedBool(c, a, b) | C.TIfRawBool(c, a, b) ->
-            check c && nested a && nested b
-        | C.TBlock body | C.TLoop body -> nested body
-        | C.TBreak(_, xs) | C.TContinue(_, xs) | C.TReturn xs | C.TThrow(_, xs) ->
-            List.forall check xs
-        | C.THalt e -> check e
-        | C.TLetRec _ | C.TTry _ -> false
+        let mutable current = root
+        let mutable valid = true
+        let mutable running = true
+        let finish accepted =
+            if not accepted then valid <- false
+            elif pending.Count = 0 then running <- false
+            else
+                let struct (next, mark) = pending.Pop()
+                rollback mark
+                current <- next
+        while valid && running do
+            match current with
+            | C.TSeq(stmts, body) ->
+                valid <- List.forall (stmt self) stmts
+                current <- body
+            | C.TSeqTerm(a, b) ->
+                pending.Push(struct (b, added.Count))
+                current <- a
+            | C.TIfTaggedBool(c, a, b) | C.TIfRawBool(c, a, b) ->
+                if check c then
+                    pending.Push(struct (b, added.Count))
+                    current <- a
+                else valid <- false
+            | C.TBlock body | C.TLoop body -> current <- body
+            | C.TBreak(_, xs) | C.TContinue(_, xs) | C.TReturn xs | C.TThrow(_, xs) ->
+                finish (List.forall check xs)
+            | C.THalt e -> finish (check e)
+            | C.TLetRec _ | C.TTry _ -> valid <- false
+        valid
     let rec entryPrefix depth t =
         if depth = 0 then false else
         match t with
@@ -2581,7 +2596,7 @@ let private isClosedDirectUnit (main: C.Term) =
                 f.Rest.IsNone
                 && List.forall bind f.Params
                 && not (locals.Contains f.Name)
-                && term 256 (Some f.Name) f.Body
+                && term (Some f.Name) f.Body
             rollback 0
             for v in entryLocals do bind v |> ignore
             let self = Some f.Name
