@@ -4,11 +4,11 @@
 module Js.IR.HLUniquify
 
 open Js.IR.Ident
-open System.Threading
+open System.Collections.Generic
 
 module HL = Js.IR.HighLang
 
-type private Env = Map<Ident, Ident list>
+type private Env = Map<Ident, Ident>
 
 type private FreshGen(startNs: int) =
     let mutable nextNs = startNs
@@ -18,189 +18,125 @@ type private FreshGen(startNs: int) =
         fresh
 
 let private lookup (env: Env) (v: Ident) : Ident =
-    match Map.tryFind v env with
-    | Some (u :: _) -> u
-    | Some [] -> v
-    | None -> v
-
-let private push (env: Env) (oldId: Ident) (freshId: Ident) : Env =
-    let stack =
-        match Map.tryFind oldId env with
-        | Some ids -> freshId :: ids
-        | None -> [freshId]
-    Map.add oldId stack env
+    match Map.tryFind v env with Some u -> u | None -> v
 
 let private bindFresh (gen: FreshGen) (env: Env) (oldId: Ident) : Ident * Env =
     let fresh =
         if Ident.isSource oldId then gen.FreshSourceLike oldId
         else oldId
-    fresh, push env oldId fresh
+    fresh, Map.add oldId fresh env
 
-let private collectSeq (e: HL.Expr) : HL.Expr list * HL.Expr =
-    let rec loop acc cur =
-        match cur with
-        | HL.Seq(a, b) -> loop (a :: acc) b
-        | _ -> List.rev acc, cur
-    loop [] e
+let private maxNs root =
+    let mutable highest = 0
+    let note v = highest <- max highest (Ident.ns v)
+    let params ps rest = List.iter note (HL.Params.all ps); Option.iter note rest
+    HL.iterNodes (function
+        | HL.Var v | HL.Set(v, _) -> note v
+        | HL.Let(ns, _, _) -> List.iter note ns
+        | HL.LetRec(fs, _) -> for n, ps, rest, _ in fs do note n; params ps rest
+        | HL.Lambda(ps, rest, _) -> params ps rest
+        | HL.Try(_, cs, _) -> for _, ns, _ in cs do List.iter note ns
+        | _ -> ()) root
+    highest
 
-let private rebuildSeq (prefix: HL.Expr list) (tail: HL.Expr) : HL.Expr =
-    (tail, List.rev prefix) ||> List.fold (fun acc part -> HL.Seq(part, acc))
+type private Binding = Ident * HL.Params * Ident option * HL.Expr
+type private Handler = int * Ident list * HL.Expr
+type private Frame =
+    | Visit of Env * HL.Expr
+    | Rebuild of HL.Expr * first:int
+    | BindBody of Env * Ident list * HL.Expr
+    | FinishLet of Ident list
+    | FinishSet of Ident
+    | FinishLambda of HL.Params * Ident option
+    | BindFun of Env * Binding * ResizeArray<Binding>
+    | FinishFun of Ident * HL.Params * Ident option * ResizeArray<Binding>
+    | FinishGroup of ResizeArray<Binding>
+    | BindHandler of Env * Handler * ResizeArray<Handler>
+    | FinishHandler of int * Ident list * ResizeArray<Handler>
+    | FinishTry of ResizeArray<Handler> * hasFallback:bool
 
-let rec private maxNs (e: HL.Expr) : int =
-    let maxExprs xs = xs |> List.fold (fun acc x -> max acc (maxNs x)) 0
-    match e with
-    | HL.Lit _ -> 0
-    | HL.Var v -> Ident.ns v
-    | HL.Let(names, value, body) ->
-        max (names |> List.fold (fun acc n -> max acc (Ident.ns n)) 0) (max (maxNs value) (maxNs body))
-    | HL.Set(name, value) -> max (Ident.ns name) (maxNs value)
-    | HL.LetRec(bindings, body) ->
-        let bindMax =
-            bindings |> List.fold (fun acc (n, ps, rest, b) ->
-                let psMax = HL.Params.all ps |> List.fold (fun pacc p -> max pacc (Ident.ns p)) 0
-                let restMax = rest |> Option.map Ident.ns |> Option.defaultValue 0
-                max acc (max (Ident.ns n) (max psMax (max restMax (maxNs b))))
-            ) 0
-        max bindMax (maxNs body)
-    | HL.Lambda(parms, rest, body) ->
-        let psMax = HL.Params.all parms |> List.fold (fun acc p -> max acc (Ident.ns p)) 0
-        let restMax = rest |> Option.map Ident.ns |> Option.defaultValue 0
-        max (max psMax restMax) (maxNs body)
-    | HL.Seq _ ->
-        let prefix, tail = collectSeq e
-        prefix |> List.fold (fun acc part -> max acc (maxNs part)) (maxNs tail)
-    | HL.IfTaggedBool(c, t, e2)
-    | HL.IfRawBool(c, t, e2) -> max (maxNs c) (max (maxNs t) (maxNs e2))
-    | HL.Block body | HL.Loop body -> maxNs body
-    | HL.Break(_, vs) | HL.Return vs -> maxExprs vs
-    | HL.Continue _ -> 0
-    | HL.Op(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
-    | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
-        maxExprs args
-    | HL.Load(_, _, ptr) -> maxNs ptr
-    | HL.Store(_, ptr, v) -> max (maxNs ptr) (maxNs v)
-    | HL.JsPropGet(obj, _) | HL.ICGet(obj, _, _) -> maxNs obj
-    | HL.JsPropSet(obj, _, v) -> max (maxNs obj) (maxNs v)
-    | HL.JsPropGetDyn(obj, key) -> max (maxNs obj) (maxNs key)
-    | HL.JsPropSetDyn(obj, key, v) ->
-        max (maxNs obj) (max (maxNs key) (maxNs v))
-    | HL.RuntimeCall(f, args)
-    | HL.JsCall(f, args)
-    | HL.PlainClosureCall(f, args)
-    | HL.WasmCall(f, args) -> max (maxNs f) (maxExprs args)
-    | HL.Throw(_, payload) -> maxExprs payload
-    | HL.Try(body, catches, catchAll) ->
-        let catchMax =
-            catches |> List.fold (fun acc (_, binds, handler) ->
-                let bindMax = binds |> List.fold (fun bacc b -> max bacc (Ident.ns b)) 0
-                max acc (max bindMax (maxNs handler))
-            ) 0
-        let catchAllMax = catchAll |> Option.map maxNs |> Option.defaultValue 0
-        max (maxNs body) (max catchMax catchAllMax)
-
-let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
-    match e with
-    | HL.Lit _ -> e
-    | HL.Var v -> HL.Var(lookup env v)
-    | HL.Let(names, value, body) ->
-        let value' = rewrite gen env value
-        let freshNames, env' =
-            (([], env), names)
-            ||> List.fold (fun (acc, envCur) name ->
-                let fresh, envNext = bindFresh gen envCur name
-                (fresh :: acc, envNext))
-        HL.Let(List.rev freshNames, value', rewrite gen env' body)
-    | HL.Set(name, value) -> HL.Set(lookup env name, rewrite gen env value)
-    | HL.LetRec(bindings, body) ->
-        let freshNames, envWithNames =
-            (([], env), bindings)
-            ||> List.fold (fun (acc, envCur) (name, parms, rest, b) ->
-                let fresh, envNext = bindFresh gen envCur name
-                ((name, fresh, parms, rest, b) :: acc, envNext))
-        let bindings' =
-            freshNames |> List.rev |> List.map (fun (_, freshName, parms, rest, b) ->
-                let freshParams, envForBody =
-                    (([], envWithNames), HL.Params.all parms)
-                    ||> List.fold (fun (acc, envCur) p ->
-                        let p', envNext = bindFresh gen envCur p
-                        (p' :: acc, envNext))
-                let freshRest, envForBody =
-                    match rest with
-                    | Some r ->
-                        let r', envNext = bindFresh gen envForBody r
-                        Some r', envNext
-                    | None -> None, envForBody
-                (freshName, HL.Params.ofAll parms (List.rev freshParams), freshRest, rewrite gen envForBody b))
-        HL.LetRec(bindings', rewrite gen envWithNames body)
-    | HL.Lambda(parms, rest, body) ->
-        let freshParams, envBody =
-            (([], env), HL.Params.all parms)
-            ||> List.fold (fun (acc, envCur) p ->
-                let p', envNext = bindFresh gen envCur p
-                (p' :: acc, envNext))
-        let freshRest, envBody =
-            match rest with
-            | Some r ->
-                let r', envNext = bindFresh gen envBody r
-                Some r', envNext
-            | None -> None, envBody
-        HL.Lambda(HL.Params.ofAll parms (List.rev freshParams), freshRest, rewrite gen envBody body)
-    | HL.Seq _ ->
-        let prefix, tail = collectSeq e
-        let prefix' = prefix |> List.map (rewrite gen env)
-        let tail' = rewrite gen env tail
-        rebuildSeq prefix' tail'
-    | HL.IfTaggedBool(c, t, e2) -> HL.IfTaggedBool(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
-    | HL.IfRawBool(c, t, e2) -> HL.IfRawBool(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
-    | HL.Block body -> HL.Block(rewrite gen env body)
-    | HL.Loop body -> HL.Loop(rewrite gen env body)
-    | HL.Break(d, vs) -> HL.Break(d, vs |> List.map (rewrite gen env))
-    | HL.Continue _ -> e
-    | HL.Return vs -> HL.Return(vs |> List.map (rewrite gen env))
-    | HL.Op(op, args) -> HL.Op(op, args |> List.map (rewrite gen env))
-    | HL.Load(w, k, ptr) -> HL.Load(w, k, rewrite gen env ptr)
-    | HL.Store(w, ptr, v) -> HL.Store(w, rewrite gen env ptr, rewrite gen env v)
-    | HL.JsOp(op, args) -> HL.JsOp(op, args |> List.map (rewrite gen env))
-    | HL.JsPropGet(obj, prop) -> HL.JsPropGet(rewrite gen env obj, prop)
-    | HL.JsPropSet(obj, prop, v) -> HL.JsPropSet(rewrite gen env obj, prop, rewrite gen env v)
-    | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(rewrite gen env obj, rewrite gen env key)
-    | HL.JsPropSetDyn(obj, key, v) -> HL.JsPropSetDyn(rewrite gen env obj, rewrite gen env key, rewrite gen env v)
-    | HL.JsNewArray elems -> HL.JsNewArray(elems |> List.map (rewrite gen env))
-    | HL.RuntimeCall(f, args) -> HL.RuntimeCall(rewrite gen env f, args |> List.map (rewrite gen env))
-    | HL.JsCall(f, args) -> HL.JsCall(rewrite gen env f, args |> List.map (rewrite gen env))
-    | HL.PlainClosureCall(f, args) -> HL.PlainClosureCall(rewrite gen env f, args |> List.map (rewrite gen env))
-    | HL.WasmCall(f, args) -> HL.WasmCall(rewrite gen env f, args |> List.map (rewrite gen env))
-    | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, args |> List.map (rewrite gen env))
-    | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, args |> List.map (rewrite gen env))
-    | HL.Throw(tag, payload) -> HL.Throw(tag, payload |> List.map (rewrite gen env))
-    | HL.Try(body, catches, catchAll) ->
-        let catches' =
-            catches |> List.map (fun (tag, binds, handler) ->
-                let freshBinds, envHandler =
-                    (([], env), binds)
-                    ||> List.fold (fun (acc, envCur) b ->
-                        let b', envNext = bindFresh gen envCur b
-                        (b' :: acc, envNext))
-                (tag, List.rev freshBinds, rewrite gen envHandler handler))
-        HL.Try(rewrite gen env body, catches', catchAll |> Option.map (rewrite gen env))
-    | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(rewrite gen env obj, propHash, icDataAddr)
-
-let private convertDirect (m: HL.Module) : HL.Module =
-    let gen = FreshGen(maxNs m.Main + 1)
-    { HL.Module.Main = rewrite gen Map.empty m.Main }
+let private rewrite gen env root =
+    let work = Stack<Frame>()
+    let values = ResizeArray<HL.Expr>()
+    let pop () =
+        let i = values.Count - 1
+        let v = values.[i]
+        values.RemoveAt i
+        v
+    let bindList env names =
+        List.mapFold (fun env name -> bindFresh gen env name) env names
+    let bindParams env ps rest =
+        let args, env = bindList env (HL.Params.all ps)
+        match rest with
+        | None -> HL.Params.ofAll ps args, None, env
+        | Some r ->
+            let r, env = bindFresh gen env r
+            HL.Params.ofAll ps args, Some r, env
+    let visit env e = work.Push(Visit(env, e))
+    visit env root
+    while work.Count <> 0 do
+        match work.Pop() with
+        | Visit(env, e) ->
+            match e with
+            | HL.Lit _ | HL.Continue _ -> values.Add e
+            | HL.Var v -> values.Add(HL.Var(lookup env v))
+            | HL.Let(ns, rhs, body) ->
+                work.Push(BindBody(env, ns, body)); visit env rhs
+            | HL.Set(n, rhs) -> work.Push(FinishSet(lookup env n)); visit env rhs
+            | HL.Lambda(ps, rest, b) ->
+                let ps, rest, env = bindParams env ps rest
+                work.Push(FinishLambda(ps, rest)); visit env b
+            | HL.LetRec(fs, body) ->
+                let defs = ResizeArray<Binding>()
+                let bindEntry env (n, ps, r, b) =
+                    let n, next = bindFresh gen env n
+                    (n, ps, r, b), next
+                let entries, groupEnv = List.mapFold bindEntry env fs
+                work.Push(FinishGroup defs)
+                visit groupEnv body
+                for entry in List.rev entries do work.Push(BindFun(groupEnv, entry, defs))
+            | HL.Try(b, cs, fallback) ->
+                // Historically binder namespaces are assigned to the catch arms
+                // before the protected body (unlike HLToCore's evaluation order).
+                let handlers = ResizeArray<Handler>()
+                work.Push(FinishTry(handlers, Option.isSome fallback))
+                Option.iter (visit env) fallback
+                visit env b
+                for h in List.rev cs do work.Push(BindHandler(env, h, handlers))
+            | _ ->
+                work.Push(Rebuild(e, values.Count))
+                HL.pushChildrenReverse (visit env) e
+        | Rebuild(e, first) ->
+            let mutable i = first
+            let next _ =
+                let v = values.[i]
+                i <- i + 1
+                v
+            let rebuilt = HL.mapImmediate next e
+            values.RemoveRange(first, values.Count - first)
+            values.Add rebuilt
+        | BindBody(env, ns, body) ->
+            let ns, env = bindList env ns
+            work.Push(FinishLet ns); visit env body
+        | FinishLet ns ->
+            let b = pop()
+            values.Add(HL.Let(ns, pop(), b))
+        | FinishSet n -> values.Add(HL.Set(n, pop()))
+        | FinishLambda(ps, rest) -> values.Add(HL.Lambda(ps, rest, pop()))
+        | BindFun(env, (n, ps, rest, b), defs) ->
+            let ps, rest, env = bindParams env ps rest
+            work.Push(FinishFun(n, ps, rest, defs)); visit env b
+        | FinishFun(n, ps, rest, defs) -> defs.Add(n, ps, rest, pop())
+        | FinishGroup defs -> values.Add(HL.LetRec(List.ofSeq defs, pop()))
+        | BindHandler(env, (tag, ns, h), handlers) ->
+            let ns, env = bindList env ns
+            work.Push(FinishHandler(tag, ns, handlers)); visit env h
+        | FinishHandler(tag, ns, handlers) -> handlers.Add(tag, ns, pop())
+        | FinishTry(handlers, hasFallback) ->
+            let fallback = if hasFallback then Some(pop()) else None
+            values.Add(HL.Try(pop(), List.ofSeq handlers, fallback))
+    pop()
 
 let convert (m: HL.Module) : HL.Module =
-    let mutable result = Unchecked.defaultof<HL.Module>
-    let mutable error: exn option = None
-    let worker =
-        Thread(ThreadStart(fun () ->
-            try
-                result <- convertDirect m
-            with ex ->
-                error <- Some ex
-        ), 64 * 1024 * 1024)
-    worker.Start()
-    worker.Join()
-    match error with
-    | Some ex -> raise ex
-    | None -> result
+    let gen = FreshGen(maxNs m.Main + 1)
+    { HL.Module.Main = rewrite gen Map.empty m.Main }

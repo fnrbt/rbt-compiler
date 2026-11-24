@@ -104,85 +104,124 @@ type Module = {
 // Pretty printing
 // ============================================================================
 
-let rec prettyExpr (e: Expr) : string =
-    let exprs xs = xs |> List.map prettyExpr |> String.concat ", "
-    match e with
-    | ELit n -> sprintf "%d" n
-    | EFloat f -> sprintf "%f" f
-    | EString s -> sprintf "\"%s\"" s
-    | EBool b -> if b then "true" else "false"
-    | ENull -> "null"
-    | EUndefined -> "undefined"
-    | EVar v -> Ident.toLabel v
-    | EPrim(op, args) -> sprintf "%A(%s)" op (exprs args)
-    | EJsPrim(op, args) -> sprintf "%A(%s)" op (exprs args)
-    | ELoad(w, _, ptr) -> sprintf "load[%A](%s)" w (prettyExpr ptr)
-    | EJsPropGet(obj, prop) -> sprintf "%s.%s" (prettyExpr obj) prop
-    | EJsPropGetDyn(obj, key) -> sprintf "%s[%s]" (prettyExpr obj) (prettyExpr key)
-    | EJsNewArray elems -> sprintf "[%s]" (exprs elems)
-    | EFuncAddr name -> sprintf "&%s" (Ident.toLabel name)
-    | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyExpr obj) h ic
-    | ECall(f, args) -> sprintf "(%s)(%s)" (prettyExpr f) (exprs args)
-    | ERuntimeCall(f, args) -> sprintf "runtime_call(%s)(%s)" (prettyExpr f) (exprs args)
-    | EJsCall(f, args) -> sprintf "js_call(%s)(%s)" (prettyExpr f) (exprs args)
-    | EJsClosureCall(clo, args) -> sprintf "js_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
-    | EInternalClosureCall(clo, args, _) -> sprintf "internal_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
-    | EPlainClosureCall(clo, args, _) -> sprintf "plain_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
-    | EBuiltin(name, args) -> sprintf "@%s(%s)" name (exprs args)
-    | ESemanticBuiltin(builtin, args) -> sprintf "@%s:%s(%s)" (HighLang.semanticDomainName builtin.Domain) builtin.Name (exprs args)
-    | EIntrinsic(intr, args) -> sprintf "%%%A(%s)" intr (exprs args)
-    | EMakeClosure(f, caps) -> sprintf "make_closure(%s, [%s])" (Ident.toLabel f) (exprs caps)
-    | EEnvGet slot -> sprintf "env_get(%d)" slot
-    | EAllocBox e -> sprintf "alloc_box(%s)" (prettyExpr e)
-    | ELoadBox e -> sprintf "load_box(%s)" (prettyExpr e)
+type private PrintToken =
+    | LiteralText of string
+    | Indent of int
+    | Expression of Expr
+    | Statement of Stmt
+    | TermAt of int * Term
+    | FunctionAt of int * FunDef
 
-let prettyStmt (s: Stmt) : string =
-    match s with
-    | SLet(v, e) -> sprintf "let %s = %s" (Ident.toLabel v) (prettyExpr e)
-    | SSet(v, e) -> sprintf "%s := %s" (Ident.toLabel v) (prettyExpr e)
-    | SDo e -> sprintf "do %s" (prettyExpr e)
-    | SStore(w, ptr, v) -> sprintf "store[%A](%s, %s)" w (prettyExpr ptr) (prettyExpr v)
-    | SJsPropSet(obj, prop, v) -> sprintf "%s.%s = %s" (prettyExpr obj) prop (prettyExpr v)
-    | SJsPropSetDyn(obj, key, v) -> sprintf "%s[%s] = %s" (prettyExpr obj) (prettyExpr key) (prettyExpr v)
-    | SStoreBox(b, v) -> sprintf "store_box(%s, %s)" (prettyExpr b) (prettyExpr v)
+let private writePretty (writer: System.IO.TextWriter) (baseIndent: string) root =
+    let work = System.Collections.Generic.Stack<PrintToken>()
+    let text s = work.Push(LiteralText s)
+    let expr x = work.Push(Expression x)
+    let term d t = work.Push(TermAt(d, t))
+    let emit (s: string) = writer.Write s
+    let spaces = "                                                                "
+    let indent d =
+        emit baseIndent
+        let mutable n = d * 2
+        while n >= spaces.Length do
+            emit spaces
+            n <- n - spaces.Length
+        if n <> 0 then writer.Write(System.MemoryExtensions.AsSpan(spaces, 0, n))
+    let separated separator push xs =
+        let mutable last = true
+        for x in List.rev xs do
+            if not last then text separator
+            push x
+            last <- false
+    let args prefix xs =
+        emit prefix; text ")"; separated ", " expr xs
+    let call prefix f xs = args prefix xs; text ")("; expr f
+    work.Push root
+    while work.Count > 0 do
+        match work.Pop() with
+        | LiteralText s -> emit s
+        | Indent d -> indent d
+        | Expression e ->
+            match e with
+            | ELit n -> emit (sprintf "%d" n)
+            | EFloat f -> emit (sprintf "%f" f)
+            | EString s -> emit (sprintf "\"%s\"" s)
+            | EBool b -> emit (if b then "true" else "false")
+            | ENull -> emit "null"
+            | EUndefined -> emit "undefined"
+            | EVar v -> emit (Ident.toLabel v)
+            | EPrim(op, xs) -> args (sprintf "%A(" op) xs
+            | EJsPrim(op, xs) -> args (sprintf "%A(" op) xs
+            | ELoad(w, _, p) -> emit (sprintf "load[%A](" w); text ")"; expr p
+            | EJsPropGet(o, p) -> text ("." + p); expr o
+            | EJsPropGetDyn(o, k) -> text "]"; expr k; text "["; expr o
+            | EJsNewArray xs -> emit "["; text "]"; separated ", " expr xs
+            | EFuncAddr n -> emit ("&" + Ident.toLabel n)
+            | EICGet(o, h, ic) -> emit "ic_get("; text (sprintf ", 0x%X, 0x%X)" h ic); expr o
+            | ECall(f, xs) -> call "(" f xs
+            | ERuntimeCall(f, xs) -> call "runtime_call(" f xs
+            | EJsCall(f, xs) -> call "js_call(" f xs
+            | EJsClosureCall(f, xs) -> call "js_closure_call(" f xs
+            | EInternalClosureCall(f, xs, _) -> call "internal_closure_call(" f xs
+            | EPlainClosureCall(f, xs, _) -> call "plain_closure_call(" f xs
+            | EBuiltin(n, xs) -> args ("@" + n + "(") xs
+            | ESemanticBuiltin(b, xs) -> args (sprintf "@%s:%s(" (HighLang.semanticDomainName b.Domain) b.Name) xs
+            | EIntrinsic(i, xs) -> args (sprintf "%%%A(" i) xs
+            | EMakeClosure(n, xs) -> emit ("make_closure(" + Ident.toLabel n + ", ["); text "])"; separated ", " expr xs
+            | EEnvGet n -> emit (sprintf "env_get(%d)" n)
+            | EAllocBox v -> emit "alloc_box("; text ")"; expr v
+            | ELoadBox v -> emit "load_box("; text ")"; expr v
+        | Statement s ->
+            match s with
+            | SLet(n, v) -> emit ("let " + Ident.toLabel n + " = "); expr v
+            | SSet(n, v) -> emit (Ident.toLabel n + " := "); expr v
+            | SDo v -> emit "do "; expr v
+            | SStore(w, p, v) -> emit (sprintf "store[%A](" w); text ")"; expr v; text ", "; expr p
+            | SJsPropSet(o, p, v) -> expr v; text ("." + p + " = "); expr o
+            | SJsPropSetDyn(o, k, v) -> expr v; text "] = "; expr k; text "["; expr o
+            | SStoreBox(b, v) -> emit "store_box("; text ")"; expr v; text ", "; expr b
+        | TermAt(d, t) ->
+            match t with
+            | TSeq(ss, b) ->
+                term d b
+                for s in List.rev ss do text "\n"; work.Push(Statement s); work.Push(Indent d)
+            | TSeqTerm(a, b) -> term d b; text "\n"; term d a
+            | TIfTaggedBool(c, a, b) | TIfRawBool(c, a, b) ->
+                indent d; emit (match t with TIfTaggedBool _ -> "if[js-bool] " | _ -> "if[raw-bool] ")
+                term (d + 1) b; text "else\n"; work.Push(Indent d); text "\n"
+                term (d + 1) a; text " then\n"; expr c
+            | TBlock b | TLoop b ->
+                indent d; emit (match t with TBlock _ -> "block {\n" | _ -> "loop {\n")
+                text "}"; work.Push(Indent d); text "\n"; term (d + 1) b
+            | TBreak(n, xs) -> indent d; args (sprintf "break %d (" n) xs
+            | TContinue(n, xs) -> indent d; args (sprintf "continue %d (" n) xs
+            | TReturn xs -> indent d; args "return (" xs
+            | TThrow(n, xs) -> indent d; args (sprintf "throw #%d(" n) xs
+            | THalt x -> indent d; emit "halt "; expr x
+            | TLetRec(fs, b) ->
+                indent d; emit "letrec\n"
+                term d b; text "in\n"; work.Push(Indent d); text "\n"
+                separated "\n" (fun f -> work.Push(FunctionAt(d + 1, f))) fs
+            | TTry(b, n, h) ->
+                indent d; emit "try {\n"
+                text "}"; work.Push(Indent d); text "\n"; term (d + 1) h
+                text (sprintf "} catch (%s) {\n" (Ident.toLabel n)); work.Push(Indent d)
+                text "\n"; term (d + 1) b
+        | FunctionAt(d, f) ->
+            indent d
+            let rest = match f.Rest with Some r -> ", ..." + Ident.toLabel r | None -> ""
+            emit (sprintf "%s(%s%s) =\n" (Ident.toLabel f.Name) (List.map Ident.toLabel f.Params |> String.concat ", ") rest)
+            term (d + 1) f.Body
 
-let rec prettyTerm (indent: string) (t: Term) : string =
-    let i = indent + "  "
-    let exprs xs = xs |> List.map prettyExpr |> String.concat ", "
-    match t with
-    | TSeq(stmts, term) ->
-        let ss = stmts |> List.map (fun s -> indent + prettyStmt s) |> String.concat "\n"
-        if ss = "" then prettyTerm indent term
-        else ss + "\n" + prettyTerm indent term
-    | TSeqTerm(t1, t2) ->
-        sprintf "%s\n%s" (prettyTerm indent t1) (prettyTerm indent t2)
-    | TIfTaggedBool(c, t, e) ->
-        sprintf "%sif[js-bool] %s then\n%s\n%selse\n%s" indent (prettyExpr c) (prettyTerm i t) indent (prettyTerm i e)
-    | TIfRawBool(c, t, e) ->
-        sprintf "%sif[raw-bool] %s then\n%s\n%selse\n%s" indent (prettyExpr c) (prettyTerm i t) indent (prettyTerm i e)
-    | TBlock body ->
-        sprintf "%sblock {\n%s\n%s}" indent (prettyTerm i body) indent
-    | TLoop body ->
-        sprintf "%sloop {\n%s\n%s}" indent (prettyTerm i body) indent
-    | TBreak(n, vs) ->
-        sprintf "%sbreak %d (%s)" indent n (exprs vs)
-    | TContinue(n, vs) ->
-        sprintf "%scontinue %d (%s)" indent n (exprs vs)
-    | TReturn vs ->
-        sprintf "%sreturn (%s)" indent (exprs vs)
-    | TLetRec(funs, body) ->
-        let fs =
-            funs |> List.map (fun fd ->
-                let rest = match fd.Rest with Some r -> sprintf ", ...%s" (Ident.toLabel r) | None -> ""
-                sprintf "%s  %s(%s%s) =\n%s" indent (Ident.toLabel fd.Name) (fd.Params |> List.map Ident.toLabel |> String.concat ", ") rest (prettyTerm (i + "  ") fd.Body))
-            |> String.concat "\n"
-        sprintf "%sletrec\n%s\n%sin\n%s" indent fs indent (prettyTerm indent body)
-    | TTry(body, exn, handler) ->
-        sprintf "%stry {\n%s\n%s} catch (%s) {\n%s\n%s}" indent (prettyTerm i body) indent (Ident.toLabel exn) (prettyTerm i handler) indent
-    | TThrow(tag, payload) ->
-        sprintf "%sthrow #%d(%s)" indent tag (exprs payload)
-    | THalt e ->
-        sprintf "%shalt %s" indent (prettyExpr e)
+let writePrettyTerm writer indent t = writePretty writer indent (TermAt(0, t))
+
+let private render indent token =
+    use writer = new System.IO.StringWriter()
+    writePretty writer indent token
+    writer.ToString()
+
+let prettyExpr e = render "" (Expression e)
+let prettyStmt s = render "" (Statement s)
+let prettyTerm indent t = render indent (TermAt(0, t))
 
 let prettyFun (f: FunDef) : string =
     let rest = match f.Rest with Some r -> sprintf ", ...%s" (Ident.toLabel r) | None -> ""

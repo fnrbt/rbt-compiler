@@ -133,6 +133,72 @@ type Module = {
 // ============================================================================
 // Helpers
 // ============================================================================
+/// Push children onto a LIFO worklist so they are visited in source order.
+let pushChildrenReverse push expr =
+    let many xs = for x in List.rev xs do push x
+    match expr with
+    | Lit _ | Var _ | Continue _ -> ()
+    | Let(_, a, b) | Seq(a, b) | Store(_, a, b)
+    | JsPropGetDyn(a, b) | JsPropSet(a, _, b) -> push b; push a
+    | IfTaggedBool(a, b, c) | IfRawBool(a, b, c) | JsPropSetDyn(a, b, c) ->
+        push c; push b; push a
+    | Set(_, a) | Lambda(_, _, a) | Block a | Loop a | Load(_, _, a)
+    | JsPropGet(a, _) | ICGet(a, _, _) -> push a
+    | Op(_, xs) | JsOp(_, xs) | Intrinsic(_, xs) | SemanticBuiltin(_, xs)
+    | Break(_, xs) | Return xs | Throw(_, xs) | JsNewArray xs -> many xs
+    | RuntimeCall(f, xs) | JsCall(f, xs) | PlainClosureCall(f, xs) | WasmCall(f, xs) ->
+        many xs; push f
+    | LetRec(defs, body) ->
+        push body
+        for _, _, _, b in List.rev defs do push b
+    | Try(b, catches, fallback) ->
+        Option.iter push fallback
+        for _, _, h in List.rev catches do push h
+        push b
+
+/// Rebuild one node, consuming already transformed children in source order.
+let mapImmediate f expr =
+    let many xs = List.map f xs
+    match expr with
+    | Lit _ | Var _ | Continue _ -> expr
+    | Let(ns, a, b) -> Let(ns, f a, f b)
+    | Set(n, a) -> Set(n, f a)
+    | Lambda(ps, rest, b) -> Lambda(ps, rest, f b)
+    | LetRec(defs, b) -> LetRec(List.map (fun (n, ps, r, d) -> n, ps, r, f d) defs, f b)
+    | Seq(a, b) -> Seq(f a, f b)
+    | IfTaggedBool(a, b, c) -> IfTaggedBool(f a, f b, f c)
+    | IfRawBool(a, b, c) -> IfRawBool(f a, f b, f c)
+    | Block b -> Block(f b)
+    | Loop b -> Loop(f b)
+    | Break(d, xs) -> Break(d, many xs)
+    | Return xs -> Return(many xs)
+    | Op(op, xs) -> Op(op, many xs)
+    | Load(w, k, a) -> Load(w, k, f a)
+    | Store(w, a, b) -> Store(w, f a, f b)
+    | JsOp(op, xs) -> JsOp(op, many xs)
+    | JsPropGet(a, prop) -> JsPropGet(f a, prop)
+    | JsPropSet(a, prop, b) -> JsPropSet(f a, prop, f b)
+    | JsPropGetDyn(a, b) -> JsPropGetDyn(f a, f b)
+    | JsPropSetDyn(a, b, c) -> JsPropSetDyn(f a, f b, f c)
+    | JsNewArray xs -> JsNewArray(many xs)
+    | RuntimeCall(a, xs) -> RuntimeCall(f a, many xs)
+    | JsCall(a, xs) -> JsCall(f a, many xs)
+    | PlainClosureCall(a, xs) -> PlainClosureCall(f a, many xs)
+    | WasmCall(a, xs) -> WasmCall(f a, many xs)
+    | SemanticBuiltin(b, xs) -> SemanticBuiltin(b, many xs)
+    | Intrinsic(i, xs) -> Intrinsic(i, many xs)
+    | Throw(t, xs) -> Throw(t, many xs)
+    | Try(b, cs, h) -> Try(f b, List.map (fun (t, ns, d) -> t, ns, f d) cs, Option.map f h)
+    | ICGet(a, h, ic) -> ICGet(f a, h, ic)
+
+let internal iterNodes visit root =
+    let work = Collections.Generic.Stack<Expr>()
+    work.Push root
+    while work.Count <> 0 do
+        let node = work.Pop()
+        visit node
+        pushChildrenReverse work.Push node
+
 
 /// Create a simple int constant
 let lit n = Lit(LInt n)
@@ -445,11 +511,9 @@ let private semanticChildren (labels: bool) (expr: Expr) : (string * Expr) list 
         | None -> ("body", body) :: catchChildren
 
 let collectSemanticDomains (expr: Expr) =
-    let rec loop acc expr =
-        let acc' = Set.add (exprNodeSemanticDomain expr) acc
-        semanticChildren false expr
-        |> List.fold (fun state (_, child) -> loop state child) acc'
-    loop Set.empty expr
+    let mutable domains = Set.empty
+    iterNodes (fun node -> domains <- Set.add (exprNodeSemanticDomain node) domains) expr
+    domains
 
 let semanticNodeName = function
     | Lit _ -> "Lit"
@@ -608,128 +672,115 @@ let requireCoreBoundarySemantics context expr =
 // Pretty printing
 // ============================================================================
 
-let rec prettyPrint (expr: Expr) : string =
-    let indent s = s |> String.collect (fun c -> if c = '\n' then "\n  " else string c)
-    match expr with
-    | Lit(LInt n) -> sprintf "%d" n
-    | Lit(LFloat f) -> sprintf "%f" f
-    | Lit(LBool b) -> if b then "true" else "false"
-    | Lit(LString s) -> sprintf "\"%s\"" s
-    | Lit LNull -> "null"
-    | Lit LUndefined -> "undefined"
-    | Var v -> Ident.toLabel v
-    | Let(names, value, body) ->
-        sprintf "let %s = %s in\n%s" (names |> List.map Ident.toLabel |> String.concat ", ") (prettyPrint value) (prettyPrint body)
-    | Set(name, value) ->
-        sprintf "%s := %s" (Ident.toLabel name) (prettyPrint value)
-    | LetRec(bindings, body) ->
-        let bindStr = bindings |> List.map (fun (n, ps, rest, b) ->
-            let restStr = rest |> Option.map (Ident.toLabel >> sprintf ", ...%s") |> Option.defaultValue ""
-            sprintf "%s(%s%s) = %s" (Ident.toLabel n) (Params.all ps |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint b))
-        sprintf "letrec %s in\n%s" (String.concat " and " bindStr) (prettyPrint body)
-    | Lambda(params, rest, body) ->
-        let restStr = rest |> Option.map (Ident.toLabel >> sprintf ", ...%s") |> Option.defaultValue ""
-        sprintf "fun(%s%s) -> %s" (Params.all params |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint body)
-    | Seq(a, b) ->
-        sprintf "%s;\n%s" (prettyPrint a) (prettyPrint b)
-    | IfTaggedBool(c, t, e) ->
-        sprintf "if[tagged-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
-    | IfRawBool(c, t, e) ->
-        sprintf "if[raw-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
-    | Block body ->
-        sprintf "block {\n  %s\n}" (indent (prettyPrint body))
-    | Loop body ->
-        sprintf "loop {\n  %s\n}" (indent (prettyPrint body))
-    | Break(d, vs) ->
-        sprintf "break %d (%s)" d (vs |> List.map prettyPrint |> String.concat ", ")
-    | Continue d ->
-        sprintf "continue %d" d
-    | Return vs ->
-        sprintf "return (%s)" (vs |> List.map prettyPrint |> String.concat ", ")
-    | Op(op, args) ->
-        sprintf "%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
-    | Load(w, _, ptr) ->
-        sprintf "load%A(%s)" w (prettyPrint ptr)
-    | Store(w, ptr, v) ->
-        sprintf "store%A(%s, %s)" w (prettyPrint ptr) (prettyPrint v)
-    | JsOp(op, args) ->
-        sprintf "%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
-    | JsPropGet(obj, prop) ->
-        sprintf "%s.%s" (prettyPrint obj) prop
-    | JsPropSet(obj, prop, v) ->
-        sprintf "%s.%s = %s" (prettyPrint obj) prop (prettyPrint v)
-    | JsPropGetDyn(obj, key) ->
-        sprintf "%s[%s]" (prettyPrint obj) (prettyPrint key)
-    | JsPropSetDyn(obj, key, v) ->
-        sprintf "%s[%s] = %s" (prettyPrint obj) (prettyPrint key) (prettyPrint v)
-    | JsNewArray elems ->
-        sprintf "[%s]" (elems |> List.map prettyPrint |> String.concat ", ")
-    | RuntimeCall(f, args) ->
-        sprintf "runtime_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
-    | JsCall(f, args) ->
-        sprintf "js_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
-    | PlainClosureCall(f, args) ->
-        sprintf "fsharp_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
-    | WasmCall(f, args) ->
-        sprintf "wasm_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
-    | SemanticBuiltin(builtin, args) ->
-        sprintf "@%s:%s(%s)" (semanticDomainName builtin.Domain) builtin.Name (args |> List.map prettyPrint |> String.concat ", ")
-    | Intrinsic(intr, args) ->
-        sprintf "%%%A(%s)" intr (args |> List.map prettyPrint |> String.concat ", ")
-    | Throw(tag, payload) ->
-        sprintf "throw #%d (%s)" tag (payload |> List.map prettyPrint |> String.concat ", ")
-    | Try(body, catches, catchAll) ->
-        let catchStr = catches |> List.map (fun (tag, bindings, handler) ->
-            sprintf "catch #%d (%s) -> %s" tag (bindings |> List.map Ident.toLabel |> String.concat ", ") (prettyPrint handler))
-        let catchAllStr = catchAll |> Option.map (fun h -> sprintf "catch_all -> %s" (prettyPrint h)) |> Option.defaultValue ""
-        sprintf "try {\n  %s\n} %s %s" (indent (prettyPrint body)) (String.concat " " catchStr) catchAllStr
-    | ICGet(obj, propHash, icDataAddr) ->
-        sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyPrint obj) propHash icDataAddr
+type private PrintToken = Text of string | Node of Expr
+
+/// Write incrementally; depth counts enclosing `indent` transformations, each
+/// of which adds two spaces after every newline (even inside a string literal).
+let writePretty (writer: IO.TextWriter) (expr: Expr) =
+    let work = Collections.Generic.Stack<struct (int * PrintToken)>()
+    let names xs = xs |> List.map Ident.toLabel |> String.concat ", "
+    let parameters ps rest =
+        let suffix = rest |> Option.map (Ident.toLabel >> sprintf ", ...%s") |> Option.defaultValue ""
+        names (Params.all ps) + suffix
+    let spaces = "                                                                "
+    let writeText depth (s: string) =
+        if depth = 0 then writer.Write s
+        else
+            let mutable start = 0
+            let mutable index = s.IndexOf '\n'
+            while index >= 0 do
+                writer.Write(s.AsSpan(start, index - start + 1))
+                let mutable n = depth * 2
+                while n > 0 do
+                    let chunk = min n spaces.Length
+                    writer.Write(spaces.AsSpan(0, chunk))
+                    n <- n - chunk
+                start <- index + 1
+                index <- s.IndexOf('\n', start)
+            writer.Write(s.AsSpan(start))
+    work.Push(struct (0, Node expr))
+    while work.Count > 0 do
+        let struct (d, token) = work.Pop()
+        match token with
+        | Text s -> writeText d s
+        | Node e ->
+            let emit s = writeText d s
+            let text s = work.Push(struct (d, Text s))
+            let child x = work.Push(struct (d, Node x))
+            let nested x = work.Push(struct (d + 1, Node x))
+            let separated sep push xs =
+                let mutable last = true
+                for x in List.rev xs do
+                    if not last then text sep
+                    push x
+                    last <- false
+            let args prefix xs =
+                emit prefix; text ")"; separated ", " child xs
+            let call prefix f xs =
+                args prefix xs; text ")("; child f
+            match e with
+            | Lit(LInt n) -> emit (sprintf "%d" n)
+            | Lit(LFloat f) -> emit (sprintf "%f" f)
+            | Lit(LBool b) -> emit (if b then "true" else "false")
+            | Lit(LString s) -> emit (sprintf "\"%s\"" s)
+            | Lit LNull -> emit "null"
+            | Lit LUndefined -> emit "undefined"
+            | Var v -> emit (Ident.toLabel v)
+            | Let(ns, v, b) -> emit ("let " + names ns + " = "); child b; text " in\n"; child v
+            | Set(n, v) -> emit (Ident.toLabel n + " := "); child v
+            | LetRec(fs, b) ->
+                emit "letrec "; child b; text " in\n"
+                fs |> separated " and " (fun (n, ps, r, body) ->
+                    child body; text (sprintf "%s(%s) = " (Ident.toLabel n) (parameters ps r)))
+            | Lambda(ps, r, b) -> emit (sprintf "fun(%s) -> " (parameters ps r)); child b
+            | Seq(a, b) -> child b; text ";\n"; child a
+            | IfTaggedBool(c, t, f) | IfRawBool(c, t, f) ->
+                emit (match e with IfTaggedBool _ -> "if[tagged-bool] " | _ -> "if[raw-bool] ")
+                nested f; text "\nelse\n  "; nested t; text " then\n  "; child c
+            | Block b | Loop b ->
+                emit (match e with Block _ -> "block {\n  " | _ -> "loop {\n  ")
+                text "\n}"; nested b
+            | Break(n, xs) -> args (sprintf "break %d (" n) xs
+            | Continue n -> emit (sprintf "continue %d" n)
+            | Return xs -> args "return (" xs
+            | Op(op, xs) -> args (sprintf "%A(" op) xs
+            | JsOp(op, xs) -> args (sprintf "%A(" op) xs
+            | Load(w, _, p) -> emit (sprintf "load%A(" w); text ")"; child p
+            | Store(w, p, v) -> emit (sprintf "store%A(" w); text ")"; child v; text ", "; child p
+            | JsPropGet(o, p) -> text ("." + p); child o
+            | JsPropSet(o, p, v) -> child v; text ("." + p + " = "); child o
+            | JsPropGetDyn(o, k) -> text "]"; child k; text "["; child o
+            | JsPropSetDyn(o, k, v) -> child v; text "] = "; child k; text "["; child o
+            | JsNewArray xs -> emit "["; text "]"; separated ", " child xs
+            | RuntimeCall(f, xs) -> call "runtime_call(" f xs
+            | JsCall(f, xs) -> call "js_call(" f xs
+            | PlainClosureCall(f, xs) -> call "fsharp_call(" f xs
+            | WasmCall(f, xs) -> call "wasm_call(" f xs
+            | SemanticBuiltin(b, xs) -> args (sprintf "@%s:%s(" (semanticDomainName b.Domain) b.Name) xs
+            | Intrinsic(i, xs) -> args (sprintf "%%%A(" i) xs
+            | Throw(t, xs) -> args (sprintf "throw #%d (" t) xs
+            | Try(b, cs, fallback) ->
+                emit "try {\n  "
+                fallback |> Option.iter (fun h -> child h; text "catch_all -> ")
+                text " "
+                cs |> separated " " (fun (t, ns, h) -> child h; text (sprintf "catch #%d (%s) -> " t (names ns)))
+                text "\n} "; nested b
+            | ICGet(o, h, ic) -> emit "ic_get("; text (sprintf ", 0x%X, 0x%X)" h ic); child o
+
+let prettyPrint (expr: Expr) : string =
+    use writer = new IO.StringWriter()
+    writePretty writer expr
+    writer.ToString()
 
 // ============================================================================
 // Analysis: find modified variables
 // ============================================================================
 
 /// Find all variables that are modified (Set) in an expression
-let rec modifiedVars (expr: Expr) : Set<Ident> =
-    match expr with
-    | Lit _ | Var _ -> Set.empty
-    | Let(_, value, body) -> Set.union (modifiedVars value) (modifiedVars body)
-    | Set(name, value) -> Set.add name (modifiedVars value)
-    | LetRec(bindings, body) ->
-        let bindingMods = bindings |> List.map (fun (_, _, _, b) -> modifiedVars b) |> Set.unionMany
-        Set.union bindingMods (modifiedVars body)
-    | Lambda(_, _, body) -> modifiedVars body
-    | Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
-    | IfTaggedBool(c, t, e)
-    | IfRawBool(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
-    | Block body -> modifiedVars body
-    | Loop body -> modifiedVars body
-    | Break(_, vs) -> vs |> List.map modifiedVars |> Set.unionMany
-    | Continue _ -> Set.empty
-    | Return vs -> vs |> List.map modifiedVars |> Set.unionMany
-    | Op(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | Load(_, _, ptr) -> modifiedVars ptr
-    | Store(_, ptr, v) -> Set.union (modifiedVars ptr) (modifiedVars v)
-    | JsOp(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | JsPropGet(obj, _) -> modifiedVars obj
-    | JsPropSet(obj, _, v) -> Set.union (modifiedVars obj) (modifiedVars v)
-    | JsPropGetDyn(obj, key) -> Set.union (modifiedVars obj) (modifiedVars key)
-    | JsPropSetDyn(obj, key, v) -> Set.unionMany [modifiedVars obj; modifiedVars key; modifiedVars v]
-    | JsNewArray elems -> elems |> List.map modifiedVars |> Set.unionMany
-    | RuntimeCall(f, args)
-    | JsCall(f, args)
-    | PlainClosureCall(f, args)
-    | WasmCall(f, args) -> Set.union (modifiedVars f) (args |> List.map modifiedVars |> Set.unionMany)
-    | SemanticBuiltin(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | Intrinsic(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | Throw(_, payload) -> payload |> List.map modifiedVars |> Set.unionMany
-    | Try(body, catches, catchAll) ->
-        let bodyMods = modifiedVars body
-        let catchMods = catches |> List.map (fun (_, _, h) -> modifiedVars h) |> Set.unionMany
-        let catchAllMods = catchAll |> Option.map modifiedVars |> Option.defaultValue Set.empty
-        Set.unionMany [bodyMods; catchMods; catchAllMods]
-    | ICGet(obj, _, _) -> modifiedVars obj
+let modifiedVars (expr: Expr) : Set<Ident> =
+    let mutable modified = Set.empty
+    iterNodes (function Set(name, _) -> modified <- Set.add name modified | _ -> ()) expr
+    modified
 
 /// Find all free variables in an expression (referenced but not locally bound).
 /// Iterative to stay stack-safe on deeply nested JS-generated HL trees.
