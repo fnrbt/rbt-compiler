@@ -15,6 +15,8 @@ type ParserState = {
     mutable SourceId: int
     mutable ModuleUrl: string voption
     mutable UsesImportMeta: bool
+    /// Lazily computed matching ')' token index for each '(' token; -1 if unmatched.
+    mutable MatchingParens: int array
 }
 
 /// A typed parser computation whose continuation is resumed by the iterative
@@ -26,69 +28,111 @@ type private ParseAction =
     | FinishParse
 
 [<Struct>]
-type private Parse<'T> = Parse of (('T -> ParseAction) -> ParseAction)
+type private Parse<'T> =
+    | Completed of value: 'T
+    // A deferred producer returns a driver action without invoking its continuation.
+    | Deferred of start: (('T -> ParseAction) -> ParseAction)
+    // A bound producer can contain another producer; starting it needs a driver step.
+    | Suspended of resume: (('T -> ParseAction) -> ParseAction)
+
+let private resumeNext (next: 'T -> Parse<'U>) (continuation: 'U -> ParseAction) value =
+    ResumeParse(fun () ->
+        match next value with
+        | Completed result -> continuation result
+        | Deferred resume | Suspended resume -> resume continuation)
 
 type private ParseBuilder() =
-    member _.Return(value: 'T) : Parse<'T> =
-        Parse(fun continuation -> ResumeParse(fun () -> continuation value))
+    member _.Return(value: 'T) : Parse<'T> = Completed value
 
     member _.ReturnFrom(task: Parse<'T>) = task
 
-    member _.Bind(Parse task: Parse<'T>, next: 'T -> Parse<'U>) : Parse<'U> =
-        Parse(fun continuation ->
-            ResumeParse(fun () ->
-                task (fun value ->
-                    ResumeParse(fun () ->
-                        let (Parse resume) = next value
-                        resume continuation))))
+    member _.Bind(task: Parse<'T>, next: 'T -> Parse<'U>) : Parse<'U> =
+        match task with
+        | Completed value -> next value
+        | Deferred start ->
+            Suspended(fun continuation -> start (resumeNext next continuation))
+        | Suspended resume ->
+            Suspended(fun continuation ->
+                ResumeParse(fun () -> resume (resumeNext next continuation)))
 
     member _.Delay(next: unit -> Parse<'T>) : Parse<'T> =
-        Parse(fun continuation ->
+        Deferred(fun continuation ->
             ResumeParse(fun () ->
-                let (Parse resume) = next()
-                resume continuation))
+                match next() with
+                | Completed value -> continuation value
+                | Deferred resume | Suspended resume -> resume continuation))
 
     member this.Zero() = this.Return()
     member this.Combine(first: Parse<unit>, second: Parse<'T>) =
         this.Bind(first, fun () -> second)
 
-    member this.While(guard: unit -> bool, body: Parse<unit>) =
-        this.Delay(fun () ->
-            if guard() then this.Bind(body, fun () -> this.While(guard, body))
-            else this.Zero())
+    member _.While(guard: unit -> bool, body: Parse<unit>) : Parse<unit> =
+        Deferred(fun continuation ->
+            let rec step () =
+                if guard() then
+                    match body with
+                    | Completed () -> ResumeParse step
+                    | Deferred resume -> resume continueLoop
+                    | Suspended resume -> ResumeParse(fun () -> resume continueLoop)
+                else continuation ()
+            and continueLoop () = ResumeParse step
+            ResumeParse step)
 
-    member this.For(items: seq<'T>, body: 'T -> Parse<unit>) =
-        this.Delay(fun () ->
+    member _.For(items: seq<'T>, body: 'T -> Parse<unit>) : Parse<unit> =
+        Deferred(fun continuation ->
             let cursor = items.GetEnumerator()
-            let rec loop () =
-                this.Delay(fun () ->
-                    if cursor.MoveNext() then this.Bind(body cursor.Current, fun () -> loop())
-                    else
-                        cursor.Dispose()
-                        this.Zero())
-            loop())
+            let rec step () =
+                if cursor.MoveNext() then
+                    match body cursor.Current with
+                    | Completed () -> ResumeParse step
+                    | Deferred resume -> resume continueLoop
+                    | Suspended resume -> ResumeParse(fun () -> resume continueLoop)
+                else
+                    cursor.Dispose()
+                    continuation ()
+            and continueLoop () = ResumeParse step
+            ResumeParse step)
 
 let private parseTask = ParseBuilder()
 
-let private parseRun (Parse task: Parse<'T>) : 'T =
-    let mutable value = Unchecked.defaultof<'T>
-    let mutable finished = false
-    let mutable action = task (fun result ->
-        value <- result
-        FinishParse)
-    while not finished do
-        match action with
-        | ResumeParse next -> action <- next()
-        | FinishParse -> finished <- true
-    value
+let private parseRun (task: Parse<'T>) : 'T =
+    match task with
+    | Completed value -> value
+    | Deferred resume | Suspended resume ->
+        let mutable value = Unchecked.defaultof<'T>
+        let mutable finished = false
+        let mutable action = resume (fun result ->
+            value <- result
+            FinishParse)
+        while not finished do
+            match action with
+            | ResumeParse next -> action <- next()
+            | FinishParse -> finished <- true
+        value
 
 let create (tokens: TokenInfo list) =
     { Tokens = Array.ofList tokens; Pos = 0; OriginalInput = ""; SourceId = -1
-      ModuleUrl = ValueNone; UsesImportMeta = false }
+      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null }
 
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
     { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1
-      ModuleUrl = ValueNone; UsesImportMeta = false }
+      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null }
+
+/// The arrow probe only needs the close of its opening parenthesis. Cache all
+/// pairs on first use so a run of nested groups never rescans the same prefix.
+/// Match the original probe's token-level parentheses (including those inside
+/// defaults); parameter grammar still validates brackets, braces, and contents.
+let private matchingParen state opening =
+    if isNull state.MatchingParens then
+        let matches = Array.create state.Tokens.Length -1
+        let opens = System.Collections.Generic.Stack<int>()
+        for i = 0 to state.Tokens.Length - 1 do
+            match state.Tokens.[i].Token with
+            | TLParen -> opens.Push i
+            | TRParen when opens.Count > 0 -> matches.[opens.Pop()] <- i
+            | _ -> ()
+        state.MatchingParens <- matches
+    state.MatchingParens.[opening]
 
 [<AbstractClass; Sealed>]
 type private ParserThreadState =
@@ -318,6 +362,24 @@ let private tryBinaryOp = function
     | TAnd -> Some(And, 2)
     | TOr -> Some(Or, 1)
     | TQuestionQuestion -> Some(NullCoalesce, 0)
+    | _ -> None
+
+let private tryCompoundOp = function
+    | TPlusAssign -> Some AddAssign
+    | TMinusAssign -> Some SubAssign
+    | TStarAssign -> Some MulAssign
+    | TSlashAssign -> Some DivAssign
+    | TPercentAssign -> Some ModAssign
+    | TStarStarAssign -> Some ExpAssign
+    | TBitAndAssign -> Some BitAndAssign
+    | TBitOrAssign -> Some BitOrAssign
+    | TBitXorAssign -> Some BitXorAssign
+    | TLeftShiftAssign -> Some ShlAssign
+    | TRightShiftAssign -> Some ShrAssign
+    | TUnsignedRightShiftAssign -> Some UShrAssign
+    | TAndAssign -> Some AndAssign
+    | TOrAssign -> Some OrAssign
+    | TQuestionQuestionAssign -> Some NullCoalesceAssign
     | _ -> None
 
 let private sepByUntilParse state stop sep parseItem = parseTask {
@@ -652,28 +714,34 @@ let private rewriteStmts rewrite includeAsyncArrow body =
     | StmtNode(SBlock result) -> result
     | _ -> failwith "Expected statement body"
 
-let rec private parsePrimary state = parseTask {
+let rec private parsePrimary state =
+    match peek state with
+    | TNumber n -> advance state |> ignore; Completed(ENumber n)
+    | TBigInt digits ->
+        advance state |> ignore
+        Completed(EBuiltinCall("js_bigint_from_string", [EString digits]))
+    | TString s -> advance state |> ignore; Completed(EString s)
+    | TTrue -> advance state |> ignore; Completed(EBool true)
+    | TFalse -> advance state |> ignore; Completed(EBool false)
+    | TNull -> advance state |> ignore; Completed ENull
+    | TUndefined -> advance state |> ignore; Completed EUndefined
+    | TThis -> advance state |> ignore; Completed EThis
+    | TSuper -> advance state |> ignore; Completed(EVar "super")
+    | TIdent name when not (checkAt state 1 TArrow) ->
+        advance state |> ignore
+        Completed(EVar name)
+    | TFrom -> advance state |> ignore; Completed(EVar "from")
+    | TAs -> advance state |> ignore; Completed(EVar "as")
+    | TOf -> advance state |> ignore; Completed(EVar "of")
+    | TStatic -> advance state |> ignore; Completed(EVar "static")
+    | TTemplateNoSub(s, _) -> advance state |> ignore; Completed(EString s)
+    | TRegex(pattern, flags) -> advance state |> ignore; Completed(ERegex(pattern, flags))
+    | _ -> parsePrimaryNested state
+and private parsePrimaryNested state = parseTask {
     match! tryParseArrowFunction state with
     | Some arrowFn -> return arrowFn
     | None ->
         match peek state with
-        | TNumber n -> advance state |> ignore; return ENumber n
-        | TBigInt digits ->
-            advance state |> ignore
-            return EBuiltinCall("js_bigint_from_string", [EString digits])
-        | TString s -> advance state |> ignore; return EString s
-        | TTrue -> advance state |> ignore; return EBool true
-        | TFalse -> advance state |> ignore; return EBool false
-        | TNull -> advance state |> ignore; return ENull
-        | TUndefined -> advance state |> ignore; return EUndefined
-        | TThis -> advance state |> ignore; return EThis
-        | TSuper -> advance state |> ignore; return EVar "super"
-        | TIdent name -> advance state |> ignore; return EVar name
-        | TFrom -> advance state |> ignore; return EVar "from"
-        | TAs -> advance state |> ignore; return EVar "as"
-        | TOf -> advance state |> ignore; return EVar "of"
-        | TStatic -> advance state |> ignore; return EVar "static"
-        | TTemplateNoSub(s, _) -> advance state |> ignore; return EString s
         | TTemplateHead _ -> return! parseTemplateLiteral state
         | TLParen -> return! bracketedParse state TLParen TRParen parseExpr
         | TLBrace -> return! parseObjectLiteral state
@@ -699,7 +767,6 @@ let rec private parsePrimary state = parseTask {
         | TAsync -> return! parseAsyncFunctionExpr state
         | TClass -> return! parseClassExpr state
         | TSlash | TSlashAssign -> return! parseRegexLiteral state
-        | TRegex(pattern, flags) -> advance state |> ignore; return ERegex(pattern, flags)
         | _ ->
             let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
             let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
@@ -983,17 +1050,11 @@ and private tryParseArrowFunction state = parseTask {
             state.Pos <- startPos
             return None
     | TLParen ->
-        advance state |> ignore
-        let mutable depth = 1
-        let mutable scanOk = true
-        while depth > 0 && scanOk && state.Pos < state.Tokens.Length do
-            match advance state with
-            | TLParen -> depth <- depth + 1
-            | TRParen -> depth <- depth - 1
-            | TEof -> scanOk <- false
-            | _ -> ()
-        let isArrow = scanOk && depth = 0 && peek state = TArrow
-        state.Pos <- startPos
+        let closing = matchingParen state startPos
+        let isArrow =
+            closing >= 0
+            && closing + 1 < state.Tokens.Length
+            && state.Tokens.[closing + 1].Token = TArrow
         if isArrow then
             let! (paramNames, defaults) = parseParametersWithDefaults state
             if peek state = TArrow then
@@ -1069,16 +1130,158 @@ and private parseNewAfterCtor state initialCtor = parseTask {
     else return ENew(ctor, [])
 }
 
-and private parseCallArguments state =
-    sepByUntilParse state TRParen TComma (fun state -> parseTask {
-        if matchTok state TDotDotDot then
-            let! value = parseAssignment state
-            return ESpread value
-        else return! parseAssignment state
-    })
+and private parseCallArgument state =
+    if matchTok state TDotDotDot then
+        match parseAssignment state with
+        | Completed value -> Completed(ESpread value)
+        | _ as pending ->
+            parseTask.Bind(pending, fun value -> Completed(ESpread value))
+    else parseAssignment state
 
-and private parseCall state = parseTask {
-    let! baseExpr = parsePrimary state
+and private hasNestedCallArgument state =
+    let mutable index = state.Pos
+    let mutable nested = false
+    let mutable doneScanning = false
+    while not nested && not doneScanning && index < state.Tokens.Length do
+        match state.Tokens.[index].Token with
+        | TLParen -> nested <- true
+        | TRParen | TEof -> doneScanning <- true
+        | _ -> index <- index + 1
+    nested
+
+and private parseCallArguments state =
+    if check state TRParen || atEnd state then Completed []
+    elif hasNestedCallArgument state then
+        // Enter nested call arguments through the driver, not the managed stack.
+        parseTask.Delay(fun () -> parseCallArgumentsFlat state)
+    else parseCallArgumentsFlat state
+
+and private parseCallArgumentsFlat state =
+        match parseCallArgument state with
+        | Completed first ->
+            if check state TRParen || atEnd state then Completed [first]
+            else parseCallArgumentsTail state first
+        | _ as pending ->
+            parseTask.Bind(pending, fun first ->
+                if check state TRParen || atEnd state then Completed [first]
+                else parseCallArgumentsTail state first)
+
+and private parseCallArgumentsTail state first =
+    let items = ResizeArray<Expr>()
+    items.Add first
+    parseCallArgumentsContinue state items
+
+and private parseCallArgumentsContinue state (items: ResizeArray<Expr>) =
+    let mutable pending: Parse<Expr list> voption = ValueNone
+    while pending.IsNone && not (check state TRParen) && not (atEnd state) do
+        expect state TComma
+        if not (check state TRParen) && not (atEnd state) then
+            match parseCallArgument state with
+            | Completed arg -> items.Add arg
+            | _ as task ->
+                pending <- ValueSome(
+                    parseTask.Bind(task, fun arg ->
+                        items.Add arg
+                        parseCallArgumentsContinue state items))
+    match pending with
+    | ValueSome task -> task
+    | ValueNone -> Completed(List.ofSeq items)
+
+and private parseDotSuffix state expr =
+    advance state |> ignore
+    let tok = advance state
+    match tok with
+    | TPrivateIdent name -> EIndex(expr, resolvePrivateIdent name)
+    | _ ->
+        let propOpt =
+            match tok with
+            | TIdent p -> Some p
+            | TReturn -> Some "return"
+            | TDelete -> Some "delete"
+            | TNew -> Some "new"
+            | TThis -> Some "this"
+            | TTypeOf -> Some "typeof"
+            | TVoid -> Some "void"
+            | TVar -> Some "var"
+            | TLet -> Some "let"
+            | TConst -> Some "const"
+            | TFunction -> Some "function"
+            | TIf -> Some "if"
+            | TElse -> Some "else"
+            | TWhile -> Some "while"
+            | TFor -> Some "for"
+            | TDo -> Some "do"
+            | TIn -> Some "in"
+            | TOf -> Some "of"
+            | TTrue -> Some "true"
+            | TFalse -> Some "false"
+            | TNull -> Some "null"
+            | TUndefined -> Some "undefined"
+            | TThrow -> Some "throw"
+            | TTry -> Some "try"
+            | TCatch -> Some "catch"
+            | TFinally -> Some "finally"
+            | TBreak -> Some "break"
+            | TContinue -> Some "continue"
+            | TSwitch -> Some "switch"
+            | TCase -> Some "case"
+            | TDefault -> Some "default"
+            | TClass -> Some "class"
+            | TExtends -> Some "extends"
+            | TSuper -> Some "super"
+            | TStatic -> Some "static"
+            | TInstanceOf -> Some "instanceof"
+            | TYield -> Some "yield"
+            | TAsync -> Some "async"
+            | TAwait -> Some "await"
+            | TFrom -> Some "from"
+            | TAs -> Some "as"
+            | TImport -> Some "import"
+            | TExport -> Some "export"
+            // NOTE: "get" and "set" lex as TIdent, handled above by TIdent n
+            | _ -> None
+        match propOpt with
+        | Some prop -> EProperty(expr, prop)
+        | None -> failwith "Expected property name after '.'"
+
+and private hasCallSuffix = function
+    | TLParen | TDot | TQuestionDot | TLBracket | TTemplateHead _ | TTemplateNoSub _ -> true
+    | _ -> false
+
+and private finishCall state baseExpr =
+    let mutable expr = baseExpr
+    let mutable pending: Parse<Expr> voption = ValueNone
+    let mutable scanning = true
+    while scanning do
+        match peek state with
+        | TDot -> expr <- parseDotSuffix state expr
+        | TLParen ->
+            advance state |> ignore
+            match parseCallArguments state with
+            | Completed args ->
+                expect state TRParen
+                expr <- ECall(expr, args)
+            | _ as arguments ->
+                let receiver = expr
+                pending <- ValueSome(
+                    parseTask.Bind(arguments, fun args ->
+                        expect state TRParen
+                        finishCall state (ECall(receiver, args))))
+                scanning <- false
+        | _ -> scanning <- false
+    match pending with
+    | ValueSome task -> task
+    | ValueNone ->
+        if hasCallSuffix (peek state) then parseCallSuffix state expr
+        else Completed expr
+
+and private parseCall state =
+    match parsePrimary state with
+    | Completed baseExpr -> finishCall state baseExpr
+    | _ as pending ->
+        parseTask.Bind(pending, fun baseExpr -> finishCall state baseExpr)
+
+and private parseCallSuffix state baseExpr = parseTask {
     let mutable expr = baseExpr
     let mutable cont = true
     while cont do
@@ -1088,63 +1291,7 @@ and private parseCall state = parseTask {
             let! args = parseCallArguments state
             expect state TRParen
             expr <- ECall(expr, args)
-        | TDot ->
-            advance state |> ignore
-            let tok = advance state
-            match tok with
-            | TPrivateIdent name ->
-                expr <- EIndex(expr, resolvePrivateIdent name)
-            | _ ->
-                let propOpt =
-                    match tok with
-                    | TIdent p -> Some p
-                    | TReturn -> Some "return"
-                    | TDelete -> Some "delete"
-                    | TNew -> Some "new"
-                    | TThis -> Some "this"
-                    | TTypeOf -> Some "typeof"
-                    | TVoid -> Some "void"
-                    | TVar -> Some "var"
-                    | TLet -> Some "let"
-                    | TConst -> Some "const"
-                    | TFunction -> Some "function"
-                    | TIf -> Some "if"
-                    | TElse -> Some "else"
-                    | TWhile -> Some "while"
-                    | TFor -> Some "for"
-                    | TDo -> Some "do"
-                    | TIn -> Some "in"
-                    | TOf -> Some "of"
-                    | TTrue -> Some "true"
-                    | TFalse -> Some "false"
-                    | TNull -> Some "null"
-                    | TUndefined -> Some "undefined"
-                    | TThrow -> Some "throw"
-                    | TTry -> Some "try"
-                    | TCatch -> Some "catch"
-                    | TFinally -> Some "finally"
-                    | TBreak -> Some "break"
-                    | TContinue -> Some "continue"
-                    | TSwitch -> Some "switch"
-                    | TCase -> Some "case"
-                    | TDefault -> Some "default"
-                    | TClass -> Some "class"
-                    | TExtends -> Some "extends"
-                    | TSuper -> Some "super"
-                    | TStatic -> Some "static"
-                    | TInstanceOf -> Some "instanceof"
-                    | TYield -> Some "yield"
-                    | TAsync -> Some "async"
-                    | TAwait -> Some "await"
-                    | TFrom -> Some "from"
-                    | TAs -> Some "as"
-                    | TImport -> Some "import"
-                    | TExport -> Some "export"
-                    // NOTE: "get" and "set" lex as TIdent, handled above by TIdent n
-                    | _ -> None
-                match propOpt with
-                | Some prop -> expr <- EProperty(expr, prop)
-                | None -> failwith "Expected property name after '.'"
+        | TDot -> expr <- parseDotSuffix state expr
         | TQuestionDot ->
             advance state |> ignore
             // Use temp var to avoid exponential expression duplication in chains:
@@ -1400,7 +1547,14 @@ and private parseCall state = parseTask {
     return expr
 }
 
-and private parseUnary state = parseTask {
+and private parseUnary state =
+    match peek state with
+    | TPlus | TMinus | TNot | TTypeOf | TVoid | TBitNot
+    | TPlusPlus | TMinusMinus | TAwait | TDelete | TYield ->
+        parseUnaryPrefixed state
+    | _ -> parsePostfix state
+
+and private parseUnaryPrefixed state = parseTask {
     let mutable prefixes: ResizeArray<UnaryPrefix> = null
     let add prefix =
         if isNull prefixes then prefixes <- ResizeArray()
@@ -1441,19 +1595,30 @@ and private parseUnary state = parseTask {
     return result
 }
 
-and private parsePostfix state = parseTask {
-    let! expr = parseCall state
+and private finishPostfix state expr =
     match peek state with
-    | TPlusPlus -> advance state |> ignore; return EUnary(PostInc, expr)
-    | TMinusMinus -> advance state |> ignore; return EUnary(PostDec, expr)
-    | _ -> return expr
-}
+    | TPlusPlus -> advance state |> ignore; EUnary(PostInc, expr)
+    | TMinusMinus -> advance state |> ignore; EUnary(PostDec, expr)
+    | _ -> expr
+
+and private parsePostfix state =
+    match parseCall state with
+    | Completed expr -> Completed(finishPostfix state expr)
+    | _ as pending ->
+        parseTask.Bind(pending, fun expr -> Completed(finishPostfix state expr))
 
 // ** is right-associative and binds tighter than every binary operator.
-and private parseExp state = parseTask {
-    let! first = parseUnary state
-    if not (matchTok state TStarStar) then return first
-    else
+and private parseExp state =
+    match parseUnary state with
+    | Completed first ->
+        if matchTok state TStarStar then parseExpTail state first
+        else Completed first
+    | _ as pending ->
+        parseTask.Bind(pending, fun first ->
+            if matchTok state TStarStar then parseExpTail state first
+            else Completed first)
+
+and private parseExpTail state first = parseTask {
         let operands = ResizeArray<Expr>()
         operands.Add first
         let! second = parseUnary state
@@ -1466,15 +1631,42 @@ and private parseExp state = parseTask {
             result <- EBinary(Exp, operands.[i], result)
         return result
 }
-and private parseBinary state = parseTask {
-    let! first = parseExp state
-    let mutable next = tryBinaryOp (peek state)
-    match next with
-    | None -> return first
-    | Some _ ->
+and private parseBinary state =
+    match parseExp state with
+    | Completed first ->
+        match tryBinaryOp (peek state) with
+        | None -> Completed first
+        | Some _ -> parseBinaryTail state first
+    | _ as pending ->
+        parseTask.Bind(pending, fun first ->
+            match tryBinaryOp (peek state) with
+            | None -> Completed first
+            | Some _ -> parseBinaryTail state first)
+
+and private parseBinaryTail state first =
+    let firstOp, firstPrecedence =
+        match tryBinaryOp (peek state) with
+        | Some item -> item
+        | None -> failwith "Expected binary operator"
+    advance state |> ignore
+    match parseExp state with
+    | Completed second ->
+        if (tryBinaryOp (peek state)).IsNone then
+            Completed(EBinary(firstOp, first, second))
+        else parseBinaryRest state first firstOp firstPrecedence second
+    | _ as pending ->
+        parseTask.Bind(pending, fun second ->
+            if (tryBinaryOp (peek state)).IsNone then
+                Completed(EBinary(firstOp, first, second))
+            else parseBinaryRest state first firstOp firstPrecedence second)
+
+and private parseBinaryRest state first firstOp firstPrecedence second = parseTask {
+        let mutable next = tryBinaryOp (peek state)
         let operands = ResizeArray<Expr>()
         let operators = ResizeArray<BinOp * int>()
         operands.Add first
+        operands.Add second
+        operators.Add(firstOp, firstPrecedence)
         let reduce () =
             let rightIndex = operands.Count - 1
             let right = operands.[rightIndex]
@@ -1496,15 +1688,22 @@ and private parseBinary state = parseTask {
         return operands.[0]
 }
 
-and private parseTernary state = parseTask {
-        let! cond = parseBinary state
-        if matchTok state TQuestion then
-            let! thenExpr = parseAssignment state
-            expect state TColon
-            let! elseExpr = parseAssignment state
-            return ETernary(cond, thenExpr, elseExpr)
-        else return cond
-    }
+and private parseTernary state =
+    match parseBinary state with
+    | Completed cond ->
+        if matchTok state TQuestion then parseTernaryTail state cond
+        else Completed cond
+    | _ as pending ->
+        parseTask.Bind(pending, fun cond ->
+            if matchTok state TQuestion then parseTernaryTail state cond
+            else Completed cond)
+
+and private parseTernaryTail state cond = parseTask {
+    let! thenExpr = parseAssignment state
+    expect state TColon
+    let! elseExpr = parseAssignment state
+    return ETernary(cond, thenExpr, elseExpr)
+}
 
 and private desugarDestructuringAssignment state pattern rhs =
         ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
@@ -1570,67 +1769,92 @@ and private desugarDestructuringAssignment state pattern rhs =
         stmts.Add(SReturn(Some (EVar sourceTmp)))
         ECall(EArrowFunction([], List.ofSeq stmts), [])
 
-and private parseAssignment state = parseTask {
-        let pending = ResizeArray<Expr * CompoundOp option>()
-        let mutable result = EUndefined
-        let mutable scanning = true
-        while scanning do
-            let! expr = parseTernary state
-            if matchTok state TAssign then
-                match expr with
-                | EArray _ | EObject _ -> ()
-                | _ when not (Expr.isLValue expr) -> failAt state "Invalid assignment target"
-                | _ -> ()
-                pending.Add(expr, None)
-            else
-                let compoundOp =
-                    match peek state with
-                    | TPlusAssign -> Some AddAssign
-                    | TMinusAssign -> Some SubAssign
-                    | TStarAssign -> Some MulAssign
-                    | TSlashAssign -> Some DivAssign
-                    | TPercentAssign -> Some ModAssign
-                    | TStarStarAssign -> Some ExpAssign
-                    | TBitAndAssign -> Some BitAndAssign
-                    | TBitOrAssign -> Some BitOrAssign
-                    | TBitXorAssign -> Some BitXorAssign
-                    | TLeftShiftAssign -> Some ShlAssign
-                    | TRightShiftAssign -> Some ShrAssign
-                    | TUnsignedRightShiftAssign -> Some UShrAssign
-                    | TAndAssign -> Some AndAssign
-                    | TOrAssign -> Some OrAssign
-                    | TQuestionQuestionAssign -> Some NullCoalesceAssign
-                    | _ -> None
-                match compoundOp with
-                | Some op ->
-                    advance state |> ignore
-                    if not (Expr.isLValue expr) then failAt state "Invalid assignment target"
-                    pending.Add(expr, Some op)
-                | None ->
-                    result <- expr
-                    scanning <- false
-        for i = pending.Count - 1 downto 0 do
-            let lhs, op = pending.[i]
-            match op, lhs with
-            | None, (EArray _ | EObject _) ->
-                result <- desugarDestructuringAssignment state lhs result
-            | None, _ -> result <- EAssign(lhs, result)
-            | Some compound, _ -> result <- ECompoundAssign(compound, lhs, result)
-        return result
-    }
+and private hasAssignmentToken state =
+    let token = peek state
+    token = TAssign || (tryCompoundOp token).IsSome
 
-and private parseExpr state = parseTask {
-    let! first = parseAssignment state
-    if peek state = TComma then
-        let exprs = ResizeArray<Expr>()
-        exprs.Add first
-        while peek state = TComma do
+and private consumeAssignmentOperator state expr =
+    if matchTok state TAssign then
+        match expr with
+        | EArray _ | EObject _ -> ()
+        | _ when not (Expr.isLValue expr) -> failAt state "Invalid assignment target"
+        | _ -> ()
+        ValueSome None
+    else
+        match tryCompoundOp (peek state) with
+        | Some op ->
             advance state |> ignore
-            let! next = parseAssignment state
-            exprs.Add next
-        if exprs.Count = 1 then return first
-        else return EComma(List.ofSeq exprs)
-    else return first
+            if not (Expr.isLValue expr) then failAt state "Invalid assignment target"
+            ValueSome(Some op)
+        | None -> ValueNone
+
+and private assignmentResult state lhs op rhs =
+    match op, lhs with
+    | None, (EArray _ | EObject _) -> desugarDestructuringAssignment state lhs rhs
+    | None, _ -> EAssign(lhs, rhs)
+    | Some compound, _ -> ECompoundAssign(compound, lhs, rhs)
+
+and private parseAssignment state =
+    match parseTernary state with
+    | Completed expr ->
+        if hasAssignmentToken state then parseAssignmentTail state expr
+        else Completed expr
+    | _ as pending ->
+        parseTask.Bind(pending, fun expr ->
+            if hasAssignmentToken state then parseAssignmentTail state expr
+            else Completed expr)
+
+and private parseAssignmentTail state lhs =
+    let op =
+        match consumeAssignmentOperator state lhs with
+        | ValueSome op -> op
+        | ValueNone -> failwith "Expected assignment operator"
+    match parseTernary state with
+    | Completed rhs ->
+        if hasAssignmentToken state then parseAssignmentRest state lhs op rhs
+        else Completed(assignmentResult state lhs op rhs)
+    | _ as pending ->
+        parseTask.Bind(pending, fun rhs ->
+            if hasAssignmentToken state then parseAssignmentRest state lhs op rhs
+            else Completed(assignmentResult state lhs op rhs))
+
+and private parseAssignmentRest state first firstOp second = parseTask {
+    let pending = ResizeArray<Expr * CompoundOp option>()
+    pending.Add(first, firstOp)
+    let mutable expr = second
+    while hasAssignmentToken state do
+        let op =
+            match consumeAssignmentOperator state expr with
+            | ValueSome op -> op
+            | ValueNone -> failwith "Expected assignment operator"
+        pending.Add(expr, op)
+        let! nextExpr = parseTernary state
+        expr <- nextExpr
+    let mutable result = expr
+    for i = pending.Count - 1 downto 0 do
+        let lhs, op = pending.[i]
+        result <- assignmentResult state lhs op result
+    return result
+}
+
+and private parseExpr state =
+    match parseAssignment state with
+    | Completed first ->
+        if peek state = TComma then parseExprTail state first
+        else Completed first
+    | _ as pending ->
+        parseTask.Bind(pending, fun first ->
+            if peek state = TComma then parseExprTail state first
+            else Completed first)
+
+and private parseExprTail state first = parseTask {
+    let exprs = ResizeArray<Expr>()
+    exprs.Add first
+    while peek state = TComma do
+        advance state |> ignore
+        let! next = parseAssignment state
+        exprs.Add next
+    return EComma(List.ofSeq exprs)
 }
 
 /// Parse parameter list, returning (names, defaultStmts)
@@ -1888,43 +2112,47 @@ and private parseBlock state = parseTask {
     return List.ofSeq stmts
 }
 
-and private parseStmt state : Parse<Stmt> = parseTask {
+and private parseStmt state : Parse<Stmt> =
     match peek state with
-    | TVar -> return! parseVarDecl state
-    | TLet -> return! parseLetDecl state
-    | TConst -> return! parseConstDecl state
-    | TFunction -> return! parseFunctionDecl state
-    | TAsync -> return! parseAsyncFunctionDecl state
+    | TVar -> parseVarDecl state
+    | TLet -> parseLetDecl state
+    | TConst -> parseConstDecl state
+    | TFunction -> parseFunctionDecl state
+    | TAsync -> parseAsyncFunctionDecl state
+    | TImport when not (checkAt state 1 TLParen || checkAt state 1 TDot) -> parseImport state
+    | TExport -> parseExport state
+    | TIf -> parseIf state
+    | TWhile -> parseWhile state
+    | TDo -> parseDoWhile state
+    | TFor -> parseFor state
+    | TSwitch -> parseSwitch state
+    | TReturn -> parseReturn state
+    | TThrow -> parseThrow state
+    | TTry -> parseTryCatch state
+    | TClass -> parseClassDecl state
+    | TBreak ->
+        advance state |> ignore
+        let label = match peek state with TIdent n -> advance state |> ignore; Some n | _ -> None
+        matchTok state TSemi |> ignore
+        Completed(SBreak label)
+    | TContinue ->
+        advance state |> ignore
+        let label = match peek state with TIdent n -> advance state |> ignore; Some n | _ -> None
+        matchTok state TSemi |> ignore
+        Completed(SContinue label)
+    | TSemi -> advance state |> ignore; Completed SEmpty
+    | _ -> parseStmtNested state
+
+and private parseStmtNested state : Parse<Stmt> = parseTask {
+    match peek state with
     | TImport when checkAt state 1 TLParen || checkAt state 1 TDot ->
         // Dynamic import and module metadata are expression statements.
         let! expr = parseExpr state
         matchTok state TSemi |> ignore
         return SExpr expr
-    | TImport -> return! parseImport state
-    | TExport -> return! parseExport state
-    | TIf -> return! parseIf state
-    | TWhile -> return! parseWhile state
-    | TDo -> return! parseDoWhile state
-    | TFor -> return! parseFor state
-    | TSwitch -> return! parseSwitch state
-    | TReturn -> return! parseReturn state
-    | TThrow -> return! parseThrow state
-    | TTry -> return! parseTryCatch state
-    | TClass -> return! parseClassDecl state
-    | TBreak ->
-        advance state |> ignore
-        let label = match peek state with TIdent n -> advance state |> ignore; Some n | _ -> None
-        matchTok state TSemi |> ignore
-        return SBreak label
-    | TContinue ->
-        advance state |> ignore
-        let label = match peek state with TIdent n -> advance state |> ignore; Some n | _ -> None
-        matchTok state TSemi |> ignore
-        return SContinue label
     | TLBrace ->
         let! body = parseBlock state
         return SBlock body
-    | TSemi -> advance state |> ignore; return SEmpty
     | TIdent "with" when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLParen ->
         advance state |> ignore  // consume 'with'
         expect state TLParen
@@ -2171,12 +2399,13 @@ and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Pars
     return SSeq(tmpDecl :: List.ofSeq stmts)
 }
 
-and private parseOptionalAssignment state : Parse<Expr option> = parseTask {
+and private parseOptionalAssignment state : Parse<Expr option> =
     if matchTok state TAssign then
-        let! expr = parseAssignment state
-        return Some expr
-    else return None
-}
+        match parseAssignment state with
+        | Completed expr -> Completed(Some expr)
+        | _ as pending ->
+            parseTask.Bind(pending, fun expr -> Completed(Some expr))
+    else Completed None
 
 and private parseVarDecl state = parseTask {
     expect state TVar
