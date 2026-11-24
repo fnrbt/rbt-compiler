@@ -135,108 +135,134 @@ let private foldExpr (visit: 'a -> C.Expr -> 'a) (initial: 'a) (expr: C.Expr) : 
             | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> ()
         result
 
-/// Collect all variable references in a Core.Expr.
-let private freeVarsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
-    foldExpr (fun vars -> function C.EVar v -> Set.add v vars | _ -> vars) acc e
+/// The journal records only additions, so restoring a branch/function/loop
+/// scope costs its own definitions rather than copying the entire bound set.
+type private FreeVarStep =
+    | Visit of C.Term
+    | Restore of int
+    | OtherBranch of C.Term * Ident option * int
+    | JoinBranches of ResizeArray<Ident> * int
+    | LetRecFunctions of C.FunDef array * ResizeArray<Ident>
+    | EndLetRec of ResizeArray<Ident>
+    | VisitFunction of C.FunDef
 
-/// Collect free variables in a Core.Stmt, returning (freeVars, definedVars)
-let private freeVarsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> * Set<Ident> =
-    match s with
-    | C.SLet(v, e) ->
-        (freeVarsExpr e acc, Set.singleton v)
-    | C.SSet(v, e) ->
-        // SSet mutates an existing variable — v is a reference (free var), not a new definition
-        (freeVarsExpr e (Set.add v acc), Set.empty)
-    | C.SDo e -> (freeVarsExpr e acc, Set.empty)
-    | C.SStore(_, ptr, v) -> (freeVarsExpr v (freeVarsExpr ptr acc), Set.empty)
-    | C.SJsPropSet(obj, _, v) -> (freeVarsExpr v (freeVarsExpr obj acc), Set.empty)
-    | C.SJsPropSetDyn(obj, key, v) -> (freeVarsExpr v (freeVarsExpr key (freeVarsExpr obj acc)), Set.empty)
-    | C.SStoreBox(b, v) -> (freeVarsExpr v (freeVarsExpr b acc), Set.empty)
-
-
-/// Variables defined on every normal path through a term. This is deliberately
-/// an under-approximation for sequence binding: branch-local definitions must
-/// not hide real free variables from lambda-lift capture analysis.
-let rec private definitelyDefinedVarsTerm (t: C.Term) : Set<Ident> =
-    match t with
-    | C.THalt _ -> Set.empty
-    | C.TSeq(stmts, term) ->
-        let mutable defs = Set.empty
-        for s in stmts do
-            match s with
-            | C.SLet(v, _) -> defs <- Set.add v defs
-            | _ -> ()
-        Set.union defs (definitelyDefinedVarsTerm term)
-    | C.TSeqTerm(t1, t2) ->
-        Set.union (definitelyDefinedVarsTerm t1) (definitelyDefinedVarsTerm t2)
-    | C.TIfTaggedBool(_, thn, els)
-    | C.TIfRawBool(_, thn, els) ->
-        Set.intersect (definitelyDefinedVarsTerm thn) (definitelyDefinedVarsTerm els)
-    | C.TBlock body -> definitelyDefinedVarsTerm body
-    | C.TLoop _ -> Set.empty
-    | C.TLetRec(_, body) -> definitelyDefinedVarsTerm body
-    | C.TTry(body, _, handler) ->
-        Set.intersect (definitelyDefinedVarsTerm body) (definitelyDefinedVarsTerm handler)
-    | _ -> Set.empty
-
-/// Collect free variables in a Core.Term (variables used but not bound locally)
-let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
-    match t with
-    | C.THalt e -> freeVarsExpr e Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
-    | C.TSeq(stmts, term) ->
-        let mutable b = bound
-        let mutable free = Set.empty
-        for s in stmts do
-            let (refs, defs) = freeVarsStmt s Set.empty
-            free <- Set.union free (refs |> Set.filter (fun v -> not (Set.contains v b)))
-            b <- Set.union b defs
-        Set.union free (freeVarsTerm term b)
-    | C.TSeqTerm _ ->
-        // Flatten the sequence before analyzing it. In a left-deep tree,
-        // recomputing the definitions of every left prefix at each parent
-        // revisits the same nodes quadratically.
-        let work = System.Collections.Generic.Stack<C.Term>()
-        work.Push t
-        let mutable b = bound
-        let mutable free = Set.empty
-        while work.Count > 0 do
-            match work.Pop() with
+/// Collect free variables and definite definitions in one traversal. The bound
+/// set carries incoming bindings, definite predecessors, and scoped binders;
+/// the definite set distinguishes body definitions from letrec names.
+let private freeVarsTerm (term: C.Term) (initialBound: Set<Ident>) : Set<Ident> =
+    let bound = System.Collections.Generic.HashSet<Ident>(initialBound)
+    let defined = System.Collections.Generic.HashSet<Ident>()
+    let free = System.Collections.Generic.HashSet<Ident>()
+    // false = a bound addition, true = a definite-definition addition.
+    let journal = ResizeArray<struct (Ident * bool)>()
+    let addBound v =
+        if bound.Add v then journal.Add(struct (v, false))
+    let addDefinition v =
+        if defined.Add v then journal.Add(struct (v, true))
+        addBound v
+    let restore mark =
+        for i = journal.Count - 1 downto mark do
+            let struct (v, isDefinition) = journal.[i]
+            if isDefinition then defined.Remove v |> ignore
+            else bound.Remove v |> ignore
+        journal.RemoveRange(mark, journal.Count - mark)
+    let visitExpr e =
+        foldExpr (fun () -> function
+            | C.EVar v when not (bound.Contains v) -> free.Add v |> ignore
+            | _ -> ()) () e
+    let visitExprs es =
+        for e in es do visitExpr e
+    let visitStmt = function
+        | C.SLet(v, e) ->
+            visitExpr e
+            addDefinition v
+        | C.SSet(v, e) ->
+            if not (bound.Contains v) then free.Add v |> ignore
+            visitExpr e
+        | C.SDo e -> visitExpr e
+        | C.SStore(_, ptr, v) -> visitExpr ptr; visitExpr v
+        | C.SJsPropSet(obj, _, v) -> visitExpr obj; visitExpr v
+        | C.SJsPropSetDyn(obj, key, v) -> visitExpr obj; visitExpr key; visitExpr v
+        | C.SStoreBox(b, v) -> visitExpr b; visitExpr v
+    let work = System.Collections.Generic.Stack<FreeVarStep>()
+    work.Push(Visit term)
+    while work.Count > 0 do
+        match work.Pop() with
+        | Restore mark -> restore mark
+        | Visit t ->
+            match t with
+            | C.THalt e -> visitExpr e
+            | C.TSeq(stmts, body) ->
+                for stmt in stmts do visitStmt stmt
+                work.Push(Visit body)
             | C.TSeqTerm(first, next) ->
-                work.Push next
-                work.Push first
-            | term ->
-                free <- Set.union free (freeVarsTerm term b)
-                if work.Count <> 0 then b <- Set.union b (definitelyDefinedVarsTerm term)
-        free
-    | C.TIfTaggedBool(cond, thn, els)
-    | C.TIfRawBool(cond, thn, els) ->
-        let condFree = freeVarsExpr cond Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
-        Set.union condFree (Set.union (freeVarsTerm thn bound) (freeVarsTerm els bound))
-    | C.TBlock body | C.TLoop body -> freeVarsTerm body bound
-    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs ->
-        vs |> List.fold (fun a e -> Set.union a (freeVarsExpr e Set.empty)) Set.empty
-        |> Set.filter (fun v -> not (Set.contains v bound))
-    | C.TLetRec(funs, body) ->
-        // Function names are bound in the body and in each other's bodies
-        let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-        let b = Set.union bound funNames
-        // Variables defined in the body continuation are accessible to functions
-        // because CC hoists closure allocations before the body. Subtract body-defined
-        // vars from function free vars to avoid false positives in capture analysis.
-        let bodyDefined = definitelyDefinedVarsTerm body
-        let bodyBound = Set.union b bodyDefined
-        let funFree =
-            funs |> List.fold (fun acc f ->
-                let paramBound = Set.union bodyBound (Set.ofList f.Params)
-                let restBound = match f.Rest with Some r -> Set.add r paramBound | None -> paramBound
-                let fFree = freeVarsTerm f.Body restBound
-                Set.union acc fFree) Set.empty
-        Set.union funFree (freeVarsTerm body b)
-    | C.TTry(body, exnVar, handler) ->
-        Set.union (freeVarsTerm body bound) (freeVarsTerm handler (Set.add exnVar bound))
-    | C.TThrow(_, payload) ->
-        payload |> List.fold (fun a e -> Set.union a (freeVarsExpr e Set.empty)) Set.empty
-        |> Set.filter (fun v -> not (Set.contains v bound))
+                work.Push(Visit next)
+                work.Push(Visit first)
+            | C.TIfTaggedBool(cond, thn, els)
+            | C.TIfRawBool(cond, thn, els) ->
+                visitExpr cond
+                let mark = journal.Count
+                work.Push(OtherBranch(els, None, mark))
+                work.Push(Visit thn)
+            | C.TBlock body -> work.Push(Visit body)
+            | C.TLoop body ->
+                let mark = journal.Count
+                work.Push(Restore mark)
+                work.Push(Visit body)
+            | C.TBreak(_, es) | C.TContinue(_, es) | C.TReturn es ->
+                visitExprs es
+            | C.TLetRec(funs, body) ->
+                let functions = List.toArray funs
+                let newNames = ResizeArray<Ident>()
+                for f in functions do
+                    if bound.Add f.Name then
+                        journal.Add(struct (f.Name, false))
+                        newNames.Add f.Name
+                work.Push(LetRecFunctions(functions, newNames))
+                work.Push(Visit body)
+            | C.TTry(body, exnVar, handler) ->
+                let mark = journal.Count
+                work.Push(OtherBranch(handler, Some exnVar, mark))
+                work.Push(Visit body)
+            | C.TThrow(_, payload) -> visitExprs payload
+        | OtherBranch(other, binder, mark) ->
+            // Only definitions added by this arm can change the outgoing set.
+            let firstDefs = ResizeArray<Ident>()
+            for i = mark to journal.Count - 1 do
+                let struct (v, isDefinition) = journal.[i]
+                if isDefinition then firstDefs.Add v
+            restore mark
+            match binder with
+            | Some v -> addBound v
+            | None -> ()
+            work.Push(JoinBranches(firstDefs, mark))
+            work.Push(Visit other)
+        | JoinBranches(firstDefs, mark) ->
+            // Compact in place before restoring the second arm's facts.
+            let mutable sharedCount = 0
+            for i = 0 to firstDefs.Count - 1 do
+                let v = firstDefs.[i]
+                if defined.Contains v then
+                    firstDefs.[sharedCount] <- v
+                    sharedCount <- sharedCount + 1
+            restore mark
+            for i = 0 to sharedCount - 1 do addDefinition firstDefs.[i]
+        | LetRecFunctions(functions, newNames) ->
+            // Body definitions remain live for every function. Names remain
+            // bound for the functions, but not for the outgoing continuation.
+            work.Push(EndLetRec newNames)
+            for i = functions.Length - 1 downto 0 do
+                work.Push(VisitFunction functions.[i])
+        | VisitFunction f ->
+            let mark = journal.Count
+            for param in f.Params do addBound param
+            match f.Rest with Some r -> addBound r | None -> ()
+            work.Push(Restore mark)
+            work.Push(Visit f.Body)
+        | EndLetRec newNames ->
+            for name in newNames do
+                if not (defined.Contains name) then bound.Remove name |> ignore
+    Set.ofSeq free
 
 /// Collect all EFuncAddr name references in a Core.Expr
 let private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
