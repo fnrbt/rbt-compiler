@@ -316,50 +316,48 @@ let private primitivePreservesLocalFacts = function
     | LowOp _ -> true
     | _ -> false
 
-let rec private exprPreservesLocalFacts =
-    function
-    | LetAtom(_, _, body) ->
-        exprPreservesLocalFacts body
-    | LetPrim(_, prim, _, body) ->
-        (purePrimitiveCanCse prim || primitivePreservesLocalFacts prim)
-        && exprPreservesLocalFacts body
-    | CaseTaggedBool(_, thn, els)
-    | CaseRawBool(_, thn, els) ->
-        exprPreservesLocalFacts thn && exprPreservesLocalFacts els
-    | Label(_, body)
-    | PushCatch(_, body)
-    | PopCatch body ->
-        exprPreservesLocalFacts body
-    | MultiLabel blocks ->
-        blocks |> List.forall (fun (_, _, body) -> exprPreservesLocalFacts body)
-    | Return _
-    | Goto _ ->
-        true
-    | GotoArgs _ ->
-        true
-    | LetLoad _
-    | Store _
-    | LetPtrAdd _
-    | LetHeapLoad _
-    | HeapStore _
-    | LetAllocPtr _
-    | SetAllocPtr _
-    | LetFuncAddr _
-    | LetArgCount _
-    | LetArgsBase _
-    | LetICGet _
-    | Call _
-    | CallIndirect _
-    | CallDirect _
-    | JsCall _
-    | JsCallIndirect _
-    | LetJsNewArray _
-    | LetHeapRecord _
-    | Loop _
-    | Throw _
-    | PushCatchFrame _
-    | ThrowWithUnwind _ ->
-        false
+[<Struct>]
+type private FactVisit =
+    | CheckFacts of node: Expr
+    | CheckFactBlocks of remaining: (string * VReg list * Expr) list
+    | FinishFactGroup of group: Expr
+
+// CSE asks again about each nested group when it reaches that group. Cache
+// only groups, by identity, and stop at the first invalidating instruction.
+let private exprPreservesLocalFacts (groups: System.Collections.Generic.Dictionary<Expr, bool>) expr =
+    let work = System.Collections.Generic.Stack<FactVisit>()
+    let mutable preserves = true
+    work.Push(CheckFacts expr)
+    while preserves && work.Count <> 0 do
+        match work.Pop() with
+        | FinishFactGroup group -> groups.[group] <- true
+        | CheckFactBlocks [] -> ()
+        | CheckFactBlocks ((_, _, body) :: rest) ->
+            if not rest.IsEmpty then work.Push(CheckFactBlocks rest)
+            work.Push(CheckFacts body)
+        | CheckFacts node ->
+            match node with
+            | LetPrim(_, prim, _, body) when purePrimitiveCanCse prim || primitivePreservesLocalFacts prim ->
+                work.Push(CheckFacts body)
+            | LetAtom(_, _, body) | Label(_, body) | PushCatch(_, body) | PopCatch body ->
+                work.Push(CheckFacts body)
+            | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) ->
+                work.Push(CheckFacts els)
+                work.Push(CheckFacts thn)
+            | MultiLabel blocks ->
+                match groups.TryGetValue node with
+                | true, value -> preserves <- value
+                | false, _ ->
+                    work.Push(FinishFactGroup node)
+                    work.Push(CheckFactBlocks blocks)
+            | Return _ | Goto _ | GotoArgs _ -> ()
+            | _ -> preserves <- false
+    if not preserves then
+        for pending in work do
+            match pending with
+            | FinishFactGroup group -> groups.[group] <- false
+            | _ -> ()
+    preserves
 
 type private PrimitiveCseKey = {
     Prim: Primop
@@ -606,74 +604,55 @@ let private inferMultiLabelParamRanges blocks =
                 entries.Add(snapshot, guards)
                 incoming.[label] <- entries
 
-    let rec collectSites (defs: System.Collections.Generic.Dictionary<VReg, SimpleDef>) guards e =
-        let bindAlias v atom =
-            defs.[v] <- SimpleAlias atom
-            defs
-        let bindPrim v prim args =
-            defs.[v] <- SimplePrim(prim, args)
-            defs
-        match e with
-        | LetAtom(v, atom, body) ->
-            collectSites (bindAlias v atom) guards body
-        | LetPrim(cond, (LowOp(ICmp(W32, Lt)) as prim), ([Vreg param; _] as args), CaseRawBool(Vreg cond', thn, els))
-            when cond = cond' ->
-            let defs' = bindPrim cond prim args
-            collectSites (copySimpleDefs defs') (Set.add param guards) thn
-            collectSites defs' guards els
-        | LetPrim(v, prim, args, body)
-            when purePrimitiveCanCse prim || primitivePreservesLocalFacts prim ->
-            collectSites (bindPrim v prim args) guards body
-        | CaseTaggedBool(_, thn, els)
-        | CaseRawBool(_, thn, els) ->
-            collectSites (copySimpleDefs defs) guards thn
-            collectSites defs guards els
-        | Label(_, body)
-        | PopCatch body ->
-            collectSites defs guards body
-        | PushCatch(handlerLabel, body) ->
-            protectedLabels.Add handlerLabel |> ignore
-            collectSites defs guards body
-        | PushCatchFrame(_, handlerLabel, _, _) ->
-            protectedLabels.Add handlerLabel |> ignore
-        | Throw(contLabel, _) ->
-            protectedLabels.Add contLabel |> ignore
-        | Goto label ->
-            addIncoming label defs guards None
-        | GotoArgs(label, args) ->
-            match Map.tryFind label labelParams with
-            | Some pars when pars.Length = args.Length ->
-                addIncoming label defs guards (Some(pars, args))
-            | _ ->
-                addIncoming label defs guards None
-        | MultiLabel _
-        | LetPrim _
-        | LetLoad _
-        | Store _
-        | LetPtrAdd _
-        | LetHeapLoad _
-        | HeapStore _
-        | LetAllocPtr _
-        | SetAllocPtr _
-        | LetFuncAddr _
-        | LetArgCount _
-        | LetArgsBase _
-        | LetICGet _
-        | Call _
-        | CallIndirect _
-        | CallDirect _
-        | JsCall _
-        | JsCallIndirect _
-        | LetJsNewArray _
-        | LetHeapRecord _
-        | Loop _
-        | Return _
-        | ThrowWithUnwind _ ->
-            ()
-
-    blocks
-    |> List.iter (fun (_, _, body) ->
-        collectSites (System.Collections.Generic.Dictionary<VReg, SimpleDef>()) Set.empty body)
+    for _, _, body in blocks do
+        // Save only writes made in the then arm; the else arm inherits the
+        // original definitions. A jump still takes its own persistent snapshot.
+        let defs = ScopedDictionary<VReg, SimpleDef>(fun _ _ _ -> ())
+        let branches = System.Collections.Generic.Stack<struct (Expr * Set<VReg> * int)>()
+        let mutable current = body
+        let mutable guards = Set.empty
+        let mutable visiting = true
+        let branch thn els thenGuards =
+            branches.Push(struct (els, guards, defs.Checkpoint()))
+            current <- thn
+            guards <- thenGuards
+        let resume () =
+            if branches.Count = 0 then visiting <- false
+            else
+                let struct (els, savedGuards, mark) = branches.Pop()
+                defs.Rollback mark
+                current <- els
+                guards <- savedGuards
+        while visiting do
+            match current with
+            | LetAtom(v, atom, next) ->
+                defs.Set(v, SimpleAlias atom)
+                current <- next
+            | LetPrim(cond, (LowOp(ICmp(W32, Lt)) as prim), ([Vreg param; _] as args), CaseRawBool(Vreg cond', thn, els))
+                when cond = cond' ->
+                defs.Set(cond, SimplePrim(prim, args))
+                branch thn els (Set.add param guards)
+            | LetPrim(v, prim, args, next) when purePrimitiveCanCse prim || primitivePreservesLocalFacts prim ->
+                defs.Set(v, SimplePrim(prim, args))
+                current <- next
+            | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) -> branch thn els guards
+            | Label(_, next) | PopCatch next -> current <- next
+            | PushCatch(handlerLabel, next) ->
+                protectedLabels.Add handlerLabel |> ignore
+                current <- next
+            | PushCatchFrame(_, handlerLabel, _, _) | Throw(handlerLabel, _) ->
+                protectedLabels.Add handlerLabel |> ignore
+                resume()
+            | Goto label ->
+                addIncoming label defs.Data guards None
+                resume()
+            | GotoArgs(label, args) ->
+                match Map.tryFind label labelParams with
+                | Some pars when pars.Length = args.Length ->
+                    addIncoming label defs.Data guards (Some(pars, args))
+                | _ -> addIncoming label defs.Data guards None
+                resume()
+            | _ -> resume()
 
     let rec isNonNegativeAssignment param (defs: System.Collections.Generic.Dictionary<VReg, SimpleDef>) guards atom =
         let rec go seen current =
@@ -825,75 +804,82 @@ let private tryEvalLiteralLowOp op args =
     | _ ->
         None
 
-let rec smiFoldExprUsesVReg target expr =
-    let atomUsesTarget =
-        function
-        | Lit _ -> false
-        | Vreg v -> v = target
-    let atomsUseTarget atoms = atoms |> List.exists atomUsesTarget
-    match expr with
-    | LetAtom(v, atom, body) ->
-        atomUsesTarget atom || (v <> target && smiFoldExprUsesVReg target body)
-    | LetPrim(v, _, args, body) ->
-        atomsUseTarget args || (v <> target && smiFoldExprUsesVReg target body)
-    | LetLoad(v, _, ptr, body) ->
-        atomUsesTarget ptr || (v <> target && smiFoldExprUsesVReg target body)
-    | Store(_, ptr, value, body) ->
-        atomUsesTarget ptr || atomUsesTarget value || smiFoldExprUsesVReg target body
-    | LetPtrAdd(v, ptr, offset, body) ->
-        atomUsesTarget ptr || atomUsesTarget offset || (v <> target && smiFoldExprUsesVReg target body)
-    | LetHeapLoad(v, _, ptr, _, body) ->
-        atomUsesTarget ptr || (v <> target && smiFoldExprUsesVReg target body)
-    | HeapStore(_, ptr, _, value, body) ->
-        atomUsesTarget ptr || atomUsesTarget value || smiFoldExprUsesVReg target body
-    | LetAllocPtr(v, body)
-    | LetFuncAddr(v, _, body)
-    | LetArgCount(v, body)
-    | LetArgsBase(v, body) ->
-        v <> target && smiFoldExprUsesVReg target body
-    | SetAllocPtr(atom, body) ->
-        atomUsesTarget atom || smiFoldExprUsesVReg target body
-    | LetICGet(v, obj, _, _, body) ->
-        atomUsesTarget obj || (v <> target && smiFoldExprUsesVReg target body)
-    | Call(v, _, args, body)
-    | CallDirect(v, _, args, body) ->
-        atomsUseTarget args || (v <> target && smiFoldExprUsesVReg target body)
-    | CallIndirect(v, addr, args, body) ->
-        atomUsesTarget addr || atomsUseTarget args || (v <> target && smiFoldExprUsesVReg target body)
-    | JsCall(v, _, thisArg, args, body) ->
-        atomUsesTarget thisArg || atomsUseTarget args || (v <> target && smiFoldExprUsesVReg target body)
-    | JsCallIndirect(v, addr, thisArg, args, body) ->
-        atomUsesTarget addr || atomUsesTarget thisArg || atomsUseTarget args || (v <> target && smiFoldExprUsesVReg target body)
-    | CaseTaggedBool(cond, thn, els)
-    | CaseRawBool(cond, thn, els) ->
-        atomUsesTarget cond || smiFoldExprUsesVReg target thn || smiFoldExprUsesVReg target els
-    | Return atom ->
-        atomUsesTarget atom
-    | Label(_, body)
-    | PushCatch(_, body)
-    | PopCatch body ->
-        smiFoldExprUsesVReg target body
-    | Goto _ ->
-        false
-    | GotoArgs(_, args) ->
-        atomsUseTarget args
-    | MultiLabel blocks ->
-        blocks |> List.exists (fun (_, pars, body) -> List.contains target pars || smiFoldExprUsesVReg target body)
-    | Loop(loopVars, initValues, condition, body, after) ->
-        atomsUseTarget initValues
-        || atomUsesTarget condition
-        || (not (List.contains target loopVars) && smiFoldExprUsesVReg target body)
-        || smiFoldExprUsesVReg target after
-    | Throw(_, value) ->
-        atomUsesTarget value
-    | PushCatchFrame(ctxAddr, _, body, afterBody) ->
-        atomUsesTarget ctxAddr || smiFoldExprUsesVReg target body || smiFoldExprUsesVReg target afterBody
-    | ThrowWithUnwind(ctxAddr, value) ->
-        atomUsesTarget ctxAddr || atomUsesTarget value
-    | LetJsNewArray(v, elems, body) ->
-        atomsUseTarget elems || (v <> target && smiFoldExprUsesVReg target body)
-    | LetHeapRecord(v, _, elems, body) ->
-        atomsUseTarget elems || (v <> target && smiFoldExprUsesVReg target body)
+// Operands only: a binder at this node shadows an outer fact in its body,
+// not in the operands used to compute the new value.
+let private anyOperand test = function
+    | LetAtom(_, a, _) | LetLoad(_, _, a, _) | LetHeapLoad(_, _, a, _, _)
+    | SetAllocPtr(a, _) | LetICGet(_, a, _, _, _) | Return a | Throw(_, a)
+    | CaseRawBool(a, _, _) | CaseTaggedBool(a, _, _) | PushCatchFrame(a, _, _, _) -> test a
+    | Store(_, a, b, _) | HeapStore(_, a, _, b, _) | LetPtrAdd(_, a, b, _) | ThrowWithUnwind(a, b) ->
+        test a || test b
+    | Call(_, _, args, _) | CallDirect(_, _, args, _) | LetPrim(_, _, args, _)
+    | LetJsNewArray(_, args, _) | LetHeapRecord(_, _, args, _) | GotoArgs(_, args) -> List.exists test args
+    | Loop(_, args, a, _, _) -> List.exists test args || test a
+    | CallIndirect(_, a, args, _) | JsCall(_, _, a, args, _) ->
+        test a || List.exists test args
+    | JsCallIndirect(_, a, b, args, _) -> test a || test b || List.exists test args
+    | LetAllocPtr _ | LetFuncAddr _ | LetArgCount _ | LetArgsBase _ | Label _ | PushCatch _ | PopCatch _
+    | MultiLabel _ | Goto _ -> false
+
+// Unlike exprStep, this view does not allocate a list of children for every
+// instruction or copy a wide group's block list before a short-circuit query.
+[<Struct>]
+type private Successors =
+    | OneBody of binder: VReg voption * single: Expr
+    | TwoBodies of first: Expr * second: Expr
+    | BlockBodies of blocks: (string * VReg list * Expr) list
+    | NoBodies
+
+let private successors = function
+    | LetAtom(v, _, b) | LetPrim(v, _, _, b) | LetLoad(v, _, _, b) | LetHeapLoad(v, _, _, _, b)
+    | LetPtrAdd(v, _, _, b) | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgsBase(v, b)
+    | LetArgCount(v, b) | LetICGet(v, _, _, _, b) | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
+    | Call(v, _, _, b) | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b) | JsCall(v, _, _, _, b)
+    | JsCallIndirect(v, _, _, _, b) -> OneBody(ValueSome v, b)
+    | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
+    | Label(_, b) -> OneBody(ValueNone, b)
+    | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b) | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) ->
+        TwoBodies(a, b)
+    | MultiLabel blocks -> BlockBodies blocks
+    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> NoBodies
+
+[<Struct>]
+type private ScanWork =
+    | Scan of node: Expr
+    | ScanBlocks of tail: (string * VReg list * Expr) list
+
+let private exprUsesVReg target expr =
+    let work = System.Collections.Generic.Stack<ScanWork>()
+    let matches = function Vreg v -> v = target | Lit _ -> false
+    let mutable found = false
+    work.Push(Scan expr)
+    while not found && work.Count <> 0 do
+        match work.Pop() with
+        | ScanBlocks [] -> ()
+        | ScanBlocks ((_, pars, body) :: rest) ->
+            if List.contains target pars then found <- true
+            else
+                if not rest.IsEmpty then work.Push(ScanBlocks rest)
+                work.Push(Scan body)
+        | Scan node ->
+            if anyOperand matches node then found <- true
+            else
+                match node with
+                | Loop(vars, _, _, body, after) ->
+                    work.Push(Scan after)
+                    if not (List.contains target vars) then work.Push(Scan body)
+                | _ ->
+                    match successors node with
+                    | OneBody(binder, body) ->
+                        if binder <> ValueSome target then work.Push(Scan body)
+                    | TwoBodies(first, second) ->
+                        work.Push(Scan second)
+                        work.Push(Scan first)
+                    | BlockBodies blocks -> work.Push(ScanBlocks blocks)
+                    | NoBodies -> ()
+    found
+
+let smiFoldExprUsesVReg target expr = exprUsesVReg target expr
 
 let private invalidateVReg
     target
@@ -912,6 +898,7 @@ let private cseExpr expr =
     let mutable uncountedRewrite = false
     let forwardFSharpAggregateFields = fsharpAggregateFieldForwardEnabled()
     let foldSignClean = signCleanFoldEnabled()
+    let factGroups = lazy (System.Collections.Generic.Dictionary<Expr, bool>(HashIdentity.Reference))
 
     let rebuildFrames (frames: ResizeArray<Expr -> Expr>) terminal =
         let mutable result = terminal
@@ -1369,8 +1356,7 @@ let private cseExpr expr =
                 work.Push(fun () -> fresh body)
 
             | MultiLabel blocks ->
-                let carryAggregateFields =
-                    blocks |> List.forall (fun (_, _, body) -> exprPreservesLocalFacts body)
+                let carryAggregateFields = exprPreservesLocalFacts factGroups.Value current
                 let labelParamRanges =
                     if carryAggregateFields then
                         inferMultiLabelParamRanges blocks
@@ -1617,44 +1603,6 @@ let private isDirectBranchComparePrim = function
     | LowOp(ICmp(W64, _))
     | LowOp(ICmpU(W64, _)) -> true
     | _ -> false
-
-// Operands only: a binder at this node shadows an outer fact in its body,
-// not in the operands used to compute the new value.
-let private anyOperand test = function
-    | LetAtom(_, a, _) | LetLoad(_, _, a, _) | LetHeapLoad(_, _, a, _, _)
-    | SetAllocPtr(a, _) | LetICGet(_, a, _, _, _) | Return a | Throw(_, a)
-    | CaseRawBool(a, _, _) | CaseTaggedBool(a, _, _) | PushCatchFrame(a, _, _, _) -> test a
-    | Store(_, a, b, _) | HeapStore(_, a, _, b, _) | LetPtrAdd(_, a, b, _) | ThrowWithUnwind(a, b) ->
-        test a || test b
-    | Call(_, _, args, _) | CallDirect(_, _, args, _) | LetPrim(_, _, args, _)
-    | LetJsNewArray(_, args, _) | LetHeapRecord(_, _, args, _) | GotoArgs(_, args) -> List.exists test args
-    | CallIndirect(_, a, args, _) | JsCall(_, _, a, args, _) | Loop(_, args, a, _, _) ->
-        test a || List.exists test args
-    | JsCallIndirect(_, a, b, args, _) -> test a || test b || List.exists test args
-    | LetAllocPtr _ | LetFuncAddr _ | LetArgCount _ | LetArgsBase _ | Label _ | PushCatch _ | PopCatch _
-    | MultiLabel _ | Goto _ -> false
-
-let private exprUsesVReg target expr =
-    let work = System.Collections.Generic.Stack<Expr>()
-    work.Push expr
-    let matches = function Vreg v -> v = target | Lit _ -> false
-    let mutable found = false
-    while not found && work.Count <> 0 do
-        let node = work.Pop()
-        if anyOperand matches node then found <- true
-        else
-            match node with
-            | MultiLabel blocks ->
-                for _, pars, body in blocks do
-                    if List.contains target pars then found <- true else work.Push body
-            | Loop(vars, _, _, body, after) ->
-                if not (List.contains target vars) then work.Push body
-                work.Push after
-            | _ ->
-                let binder, children = exprStep node
-                if binder <> ValueSome target then
-                    for child in children do work.Push child
-    found
 
 let private literalOperand (facts: Map<VReg, int64>) = function
     | Vreg v -> Map.containsKey v facts
@@ -2125,62 +2073,6 @@ let exposeCompareBranches expr =
     else
         expr, emptyStats
 
-let rec private exprSize expr =
-    match expr with
-    | LetAtom(_, _, body)
-    | LetPrim(_, _, _, body)
-    | LetLoad(_, _, _, body)
-    | Store(_, _, _, body)
-    | LetPtrAdd(_, _, _, body)
-    | LetHeapLoad(_, _, _, _, body)
-    | HeapStore(_, _, _, _, body)
-    | LetAllocPtr(_, body)
-    | SetAllocPtr(_, body)
-    | LetFuncAddr(_, _, body)
-    | LetArgCount(_, body)
-    | LetArgsBase(_, body)
-    | LetICGet(_, _, _, _, body)
-    | Call(_, _, _, body)
-    | CallIndirect(_, _, _, body)
-    | CallDirect(_, _, _, body)
-    | JsCall(_, _, _, _, body)
-    | JsCallIndirect(_, _, _, _, body)
-    | LetJsNewArray(_, _, body)
-    | LetHeapRecord(_, _, _, body)
-    | PushCatch(_, body)
-    | PopCatch body
-    | Label(_, body) ->
-        1 + exprSize body
-    | CaseTaggedBool(_, thn, els)
-    | CaseRawBool(_, thn, els) ->
-        1 + exprSize thn + exprSize els
-    | MultiLabel blocks ->
-        1 + (blocks |> List.sumBy (fun (_, _, body) -> exprSize body))
-    | Loop(_, _, _, body, after) ->
-        1 + exprSize body + exprSize after
-    | PushCatchFrame(_, _, body, afterBody) ->
-        1 + exprSize body + exprSize afterBody
-    | Return _
-    | Goto _
-    | GotoArgs _
-    | Throw _
-    | ThrowWithUnwind _ ->
-        1
-
-let rec private pureInlineableBody expr =
-    match expr with
-    | LetAtom(_, _, body) ->
-        pureInlineableBody body
-    | LetPrim(_, prim, _, body) when purePrimitiveCanDrop prim ->
-        pureInlineableBody body
-    | CaseTaggedBool(_, thn, els)
-    | CaseRawBool(_, thn, els) ->
-        pureInlineableBody thn && pureInlineableBody els
-    | Return _ ->
-        true
-    | _ ->
-        false
-
 let private simpleDirectInlineBuiltin = function
     | name when pureCseBuiltin name -> true
     | name when BuiltinMetadata.isSimpleDirectInlineEffectBuiltinName name -> true
@@ -2195,19 +2087,31 @@ let private simpleDirectInlinePrim = function
         | Some name -> simpleDirectInlineBuiltin name
         | None -> false
 
-let rec private simpleDirectInlineableBody expr =
-    match expr with
-    | LetAtom(_, _, body) ->
-        simpleDirectInlineableBody body
-    | LetPrim(_, prim, _, body) when simpleDirectInlinePrim prim ->
-        simpleDirectInlineableBody body
-    | CaseTaggedBool(_, thn, els)
-    | CaseRawBool(_, thn, els) ->
-        simpleDirectInlineableBody thn && simpleDirectInlineableBody els
-    | Return _ ->
-        true
-    | _ ->
-        false
+// All pure-inlineable primitives are LowOps accepted by simpleDirectInlinePrim.
+// Check the one resulting body predicate and its size budget in the same walk.
+// At node 25 do not inspect that node or enqueue its children.
+let private smallDirectInlineable expr =
+    let work = System.Collections.Generic.Stack<Expr>()
+    let mutable remaining = 24
+    let mutable allowed = true
+    work.Push expr
+    while allowed && remaining <> 0 && work.Count <> 0 do
+        remaining <- remaining - 1
+        match work.Pop() with
+        | LetAtom(_, _, body) -> work.Push body
+        | LetPrim(_, prim, _, body) when simpleDirectInlinePrim prim -> work.Push body
+        | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) ->
+            work.Push els
+            work.Push thn
+        | Return _ -> ()
+        | _ -> allowed <- false
+    allowed && work.Count = 0
+
+[<Struct>]
+type private InlineWork =
+    | VisitInline of input: Expr
+    | InlineBlocks of tail: (string * VReg list * Expr) list
+    | FinishInline of original: Expr * resultBase: int * before: int64
 
 let private simpleDirectInliningEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_SIMPLE_DIRECT") with
@@ -2215,22 +2119,16 @@ let private simpleDirectInliningEnabled () =
     | _ -> false
 
 let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
-    let inlineThreshold = 24
     let allowSimpleOpenWorld = simpleDirectInliningEnabled()
     let inlineables =
         program.Functions
         |> List.choose (fun f ->
-            let inlineableBody =
-                if contract.WholeProgram then
-                    pureInlineableBody f.Body || simpleDirectInlineableBody f.Body
-                else
-                    allowSimpleOpenWorld && simpleDirectInlineableBody f.Body
             if f.DirectCallAbi
                && f.Params.Length <= 4
                && not (contract.IsPinnedFunction f.Name)
                && not (contract.IsPinnedRuntimeContract f.Name)
-               && exprSize f.Body <= inlineThreshold
-               && inlineableBody then
+               && (contract.WholeProgram || allowSimpleOpenWorld)
+               && smallDirectInlineable f.Body then
                 Some(f.Name, f)
             else
                 None)
@@ -2271,52 +2169,53 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 | _ ->
                     failwithf "non-inlineable body reached in LowIR direct-call inliner: %A" (e.GetType().Name)
             clone callee.Body
-        let rec rewriteExpr (next: unit -> int) expr =
-            match expr with
-            | Call(v, func, args, body) ->
-                let body' = rewriteExpr next body
-                match inlineables.TryFind func with
-                | Some callee when args.Length = callee.Params.Length ->
-                    inlined <- inlined + 1L
-                    inlineBody next callee args v body'
-                | _ ->
-                    Call(v, func, args, body')
-            | LetAtom(v, atom, body) -> LetAtom(v, atom, rewriteExpr next body)
-            | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, rewriteExpr next body)
-            | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, rewriteExpr next body)
-            | Store(width, ptr, value, body) -> Store(width, ptr, value, rewriteExpr next body)
-            | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, rewriteExpr next body)
-            | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, rewriteExpr next body)
-            | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, rewriteExpr next body)
-            | LetAllocPtr(v, body) -> LetAllocPtr(v, rewriteExpr next body)
-            | SetAllocPtr(atom, body) -> SetAllocPtr(atom, rewriteExpr next body)
-            | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, rewriteExpr next body)
-            | LetArgCount(v, body) -> LetArgCount(v, rewriteExpr next body)
-            | LetArgsBase(v, body) -> LetArgsBase(v, rewriteExpr next body)
-            | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, rewriteExpr next body)
-            | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, rewriteExpr next body)
-            | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteExpr next body)
-            | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, rewriteExpr next body)
-            | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, rewriteExpr next body)
-            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, rewriteExpr next thn, rewriteExpr next els)
-            | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, rewriteExpr next thn, rewriteExpr next els)
-            | Label(name, body) -> Label(name, rewriteExpr next body)
-            | MultiLabel blocks ->
-                MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, rewriteExpr next body))
-            | Loop(loopVars, initValues, condition, body, after) ->
-                Loop(loopVars, initValues, condition, rewriteExpr next body, rewriteExpr next after)
-            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-                PushCatchFrame(ctxAddr, handlerLabel, rewriteExpr next body, rewriteExpr next afterBody)
-            | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteExpr next body)
-            | PopCatch body -> PopCatch(rewriteExpr next body)
-            | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteExpr next body)
-            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, rewriteExpr next body)
-            | Return _
-            | Goto _
-            | GotoArgs _
-            | Throw _
-            | ThrowWithUnwind _ ->
-                expr
+        let rewriteExpr (next: unit -> int) expr =
+            // rewriteBottomUp visits siblings right-to-left. Register numbers
+            // depend on the original left-to-right, continuation-first order.
+            let work = System.Collections.Generic.Stack<InlineWork>()
+            let results = ResizeArray<Expr>()
+            let mutable cursor = 0
+            let child (_: Expr) =
+                let body = results.[cursor]
+                cursor <- cursor + 1
+                body
+            let finish node = work.Push(FinishInline(node, results.Count, inlined))
+            work.Push(VisitInline expr)
+            while work.Count <> 0 do
+                match work.Pop() with
+                | VisitInline node ->
+                    match successors node with
+                    | NoBodies -> results.Add node
+                    | OneBody(_, body) ->
+                        finish node
+                        work.Push(VisitInline body)
+                    | TwoBodies(first, second) ->
+                        finish node
+                        work.Push(VisitInline second)
+                        work.Push(VisitInline first)
+                    | BlockBodies blocks ->
+                        finish node
+                        work.Push(InlineBlocks blocks)
+                | InlineBlocks [] -> ()
+                | InlineBlocks ((_, _, body) :: rest) ->
+                    if not rest.IsEmpty then work.Push(InlineBlocks rest)
+                    work.Push(VisitInline body)
+                | FinishInline(node, start, before) ->
+                    cursor <- start
+                    let result =
+                        match node with
+                        | Call(v, func, args, _) ->
+                            match inlineables.TryFind func with
+                            | Some callee when args.Length = callee.Params.Length ->
+                                inlined <- inlined + 1L
+                                inlineBody next callee args v results.[start]
+                            | _ when before <> inlined -> Call(v, func, args, results.[start])
+                            | _ -> node
+                        | _ when before <> inlined -> mapChildren child node
+                        | _ -> node
+                    results.RemoveRange(start, results.Count - start)
+                    results.Add result
+            results.[0]
         let rewriteFunction f =
             let mutable nextVReg = exprMaxVReg f.Body + 1
             let next () =
@@ -2334,39 +2233,31 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
               Main = rewriteExpr mainFresh program.Main }
 
         let refs = System.Collections.Generic.HashSet<string>()
-        let rec collectRefs expr =
-            match expr with
-            | Call(_, func, _, body)
-            | JsCall(_, func, _, _, body) ->
-                refs.Add func |> ignore
-                collectRefs body
-            | LetFuncAddr(_, func, body) ->
-                refs.Add func |> ignore
-                collectRefs body
-            | LetAtom(_, _, body) | LetPrim(_, _, _, body) | LetLoad(_, _, _, body)
-            | Store(_, _, _, body) | LetPtrAdd(_, _, _, body)
-            | LetHeapLoad(_, _, _, _, body) | HeapStore(_, _, _, _, body)
-            | LetAllocPtr(_, body) | SetAllocPtr(_, body) | LetArgCount(_, body)
-            | LetArgsBase(_, body) | LetICGet(_, _, _, _, body)
-            | CallIndirect(_, _, _, body) | CallDirect(_, _, _, body)
-            | JsCallIndirect(_, _, _, _, body) | Label(_, body)
-            | PushCatch(_, body) | PopCatch body
-            | LetJsNewArray(_, _, body)
-            | LetHeapRecord(_, _, _, body) ->
-                collectRefs body
-            | CaseTaggedBool(_, thn, els)
-            | CaseRawBool(_, thn, els) ->
-                collectRefs thn
-                collectRefs els
-            | MultiLabel blocks ->
-                blocks |> List.iter (fun (_, _, body) -> collectRefs body)
-            | Loop(_, _, _, body, after) ->
-                collectRefs body
-                collectRefs after
-            | PushCatchFrame(_, _, body, afterBody) ->
-                collectRefs body
-                collectRefs afterBody
-            | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
+        // A cloned conditional returns through the same continuation in both
+        // arms. Scan shared tails only once, even for a chain of such calls.
+        let seen = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference)
+        let refWork = System.Collections.Generic.Stack<ScanWork>()
+        let collectRefs expr =
+            refWork.Push(Scan expr)
+            while refWork.Count <> 0 do
+                match refWork.Pop() with
+                | ScanBlocks [] -> ()
+                | ScanBlocks ((_, _, body) :: rest) ->
+                    if not rest.IsEmpty then refWork.Push(ScanBlocks rest)
+                    refWork.Push(Scan body)
+                | Scan node when seen.Add node ->
+                    match node with
+                    | Call(_, func, _, _) | JsCall(_, func, _, _, _) | LetFuncAddr(_, func, _) ->
+                        refs.Add func |> ignore
+                    | _ -> ()
+                    match successors node with
+                    | OneBody(_, body) -> refWork.Push(Scan body)
+                    | TwoBodies(first, second) ->
+                        refWork.Push(Scan second)
+                        refWork.Push(Scan first)
+                    | BlockBodies blocks -> refWork.Push(ScanBlocks blocks)
+                    | NoBodies -> ()
+                | Scan _ -> ()
         rewritten.Functions |> List.iter (fun f -> collectRefs f.Body)
         collectRefs rewritten.Main
         let functions' =
