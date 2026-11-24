@@ -43,21 +43,205 @@ let private bindFresh (gen: FreshGen) (env: Env) (v: Ident) =
     env.Bind(v, fresh)
     fresh
 
-let rec private maxNsExpr (e: C.Expr) : int =
-    let maxExprs xs = xs |> List.fold (fun acc x -> max acc (maxNsExpr x)) 0
-    match e with
-    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> 0
-    | C.EVar v -> Ident.ns v
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args)
-    | C.ECall(_, args) | C.ERuntimeCall(_, args) | C.EJsCall(_, args) | C.EJsClosureCall(_, args) | C.EInternalClosureCall(_, args, _) | C.EPlainClosureCall(_, args, _) | C.EMakeClosure(_, args) ->
-        maxExprs args
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr
-    | C.EJsPropGet(ptr, _) | C.EICGet(ptr, _, _) -> maxNsExpr ptr
-    | C.EJsPropGetDyn(obj, key) ->
-        max (maxNsExpr obj) (maxNsExpr key)
-    | C.EFuncAddr f -> Ident.ns f
-    | C.EEnvGet _ -> 0
+/// Ordered Core traversal primitives also used by closure conversion and extraction.
+module internal Walk =
+    open System.Collections.Generic
+
+    let operands = function
+        | C.EPrim(_, xs) | C.EJsPrim(_, xs) | C.EJsNewArray xs | C.EMakeClosure(_, xs)
+        | C.EBuiltin(_, xs) | C.ESemanticBuiltin(_, xs) | C.EIntrinsic(_, xs) -> xs
+        | C.ECall(f, xs) | C.ERuntimeCall(f, xs) | C.EJsCall(f, xs) | C.EJsClosureCall(f, xs)
+        | C.EInternalClosureCall(f, xs, _) | C.EPlainClosureCall(f, xs, _) -> f :: xs
+        | C.ELoad(_, _, x) | C.EAllocBox x | C.ELoadBox x | C.EJsPropGet(x, _) | C.EICGet(x, _, _) -> [x]
+        | C.EJsPropGetDyn(x, y) -> [x; y]
+        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> []
+
+    let pushList (work: Stack<'a>) xs =
+        match xs with
+        | [] -> ()
+        | [x] -> work.Push x
+        | [x;y] -> work.Push y; work.Push x
+        | _ -> for x in List.rev xs do work.Push x
+
+    let existsExpr children predicate root =
+        if predicate root then true else
+        match children root with
+        | [] -> false
+        | xs ->
+            let work = Stack<C.Expr>()
+            pushList work xs
+            let mutable found = false
+            while not found && work.Count > 0 do
+                let e = work.Pop()
+                found <- predicate e
+                if not found then pushList work (children e)
+            found
+
+    // 'finish' consumes each visited child's result once, in operand order.
+    // Only a nested expression needs a work stack; atom and flat-op fast paths
+    // are important for the naming, closure and extraction passes.
+    let mapExpr children (finish: (C.Expr -> 'a) -> C.Expr -> 'a) root =
+        let noChild _ = invalidOp "Unexpected Core expression operand"
+        let leaf e = finish noChild e
+        match children root with
+        | [] -> leaf root
+        | xs when List.forall (children >> List.isEmpty) xs -> finish leaf root
+        | xs ->
+            let work = Stack<struct (C.Expr * int)>()
+            let values = ResizeArray<'a>()
+            let descend e args =
+                work.Push(struct (e, values.Count))
+                for x in List.rev args do work.Push(struct (x, -1))
+            descend root xs
+            while work.Count > 0 do
+                let struct (e, start) = work.Pop()
+                if start < 0 then
+                    match children e with
+                    | [] -> values.Add(leaf e)
+                    | args -> descend e args
+                else
+                    let mutable i = start
+                    let take _ =
+                        let value = values.[i]
+                        i <- i + 1
+                        value
+                    let rebuilt = finish take e
+                    values.RemoveRange(start, values.Count - start)
+                    values.Add rebuilt
+            values.[0]
+
+    let pushTerms (push: C.Term -> unit) full = function
+        | C.TSeq(_, t) | C.TBlock t | C.TLoop t -> push t
+        | C.TSeqTerm(a,b) | C.TTry(a,_,b) | C.TIfRawBool(_,a,b) | C.TIfTaggedBool(_,a,b) -> push b; push a
+        | C.TLetRec(fs,b) ->
+            push b
+            if full then for f in List.rev fs do push f.Body
+        | C.TBreak _ | C.TContinue _ | C.TThrow _ | C.TReturn _ | C.THalt _ -> ()
+
+    let existsTerm full predicate root =
+        let work = Stack<C.Term>()
+        work.Push root
+        let mutable found = false
+        while not found && work.Count > 0 do
+            let t = work.Pop()
+            found <- predicate t
+            if not found then pushTerms work.Push full t
+        found
+
+    let iterTerm full visit root =
+        existsTerm full (fun t -> visit t; false) root |> ignore
+
+    type private NameStep =
+        | Visit of C.Term
+        | Finish of C.Term
+        | Restore of int
+        | Handler of C.Var * C.Var * C.Term
+        | Function of C.FunDef * C.Var
+        | EndFunction of C.FunDef * int
+        | EndGroup of int * int
+        | EndSequence of int
+
+    // The same reconstruction also serves the context-free local renamers. A
+    // skipped subtree keeps its identity (and hence its cached analyses).
+    let mapTerm flattenSequence skip expr stmt mark restore reserve reserveCatch bind (root: C.Term) =
+        let work = Stack<NameStep>()
+        let values = Stack<C.Term>()
+        let functions = Stack<C.FunDef>()
+        let visit t = work.Push(Visit t)
+        let binary node a b = work.Push(Finish node); visit b; visit a
+        visit root
+        while work.Count > 0 do
+            match work.Pop() with
+            | Restore n -> restore n
+            | Handler(v, fresh, t) ->
+                work.Push(Restore(mark()))
+                bind v fresh
+                visit t
+            | Function(f, fresh) ->
+                let scope = mark()
+                let declare p = let p' = reserve p in bind p p'; p'
+                let ps = List.map declare f.Params
+                let rest = Option.map declare f.Rest
+                work.Push(EndFunction({ f with Name = fresh; Params = ps; Rest = rest }, scope))
+                visit f.Body
+            | EndFunction(f, n) ->
+                restore n
+                functions.Push({ f with Body = values.Pop() })
+            | EndGroup(n, count) ->
+                restore n
+                let mutable fs = []
+                for _ = 1 to count do fs <- functions.Pop() :: fs
+                values.Push(C.TLetRec(fs, values.Pop()))
+            | EndSequence count ->
+                let mutable tail = values.Pop()
+                for _ = 2 to count do tail <- C.TSeqTerm(values.Pop(), tail)
+                values.Push tail
+            | Visit t when skip t -> values.Push t
+            | Visit t ->
+                match t with
+                | C.TSeq(ss,b) ->
+                    work.Push(Restore(mark()))
+                    work.Push(Finish(C.TSeq(List.map stmt ss,b)))
+                    visit b
+                | C.TSeqTerm _ when flattenSequence ->
+                    let parts = ResizeArray<C.Term>()
+                    let pending = Stack<C.Term>()
+                    pending.Push t
+                    while pending.Count > 0 do
+                        match pending.Pop() with
+                        | C.TSeqTerm(a,b) -> pending.Push b; pending.Push a
+                        | part -> parts.Add part
+                    work.Push(EndSequence parts.Count)
+                    for i = parts.Count - 1 downto 0 do visit parts.[i]
+                | C.TSeqTerm(a,b) -> binary t a b
+                | C.TIfTaggedBool(c,a,b) -> binary (C.TIfTaggedBool(expr c,a,b)) a b
+                | C.TIfRawBool(c,a,b) -> binary (C.TIfRawBool(expr c,a,b)) a b
+                | C.TBlock b | C.TLoop b -> work.Push(Finish t); visit b
+                | C.TTry(a,v,b) ->
+                    let fresh = reserveCatch v
+                    work.Push(Finish(C.TTry(a,fresh,b)))
+                    work.Push(Handler(v,fresh,b))
+                    visit a
+                | C.TLetRec(fs,b) ->
+                    work.Push(EndGroup(mark(), fs.Length))
+                    visit b
+                    let mutable reversed = []
+                    for f in fs do
+                        let fresh = reserve f.Name
+                        bind f.Name fresh
+                        reversed <- Function(f, fresh) :: reversed
+                    for step in reversed do work.Push step
+                | C.TBreak(n,xs) -> values.Push(C.TBreak(n,List.map expr xs))
+                | C.TContinue(n,xs) -> values.Push(C.TContinue(n,List.map expr xs))
+                | C.TThrow(n,xs) -> values.Push(C.TThrow(n,List.map expr xs))
+                | C.TReturn xs -> values.Push(C.TReturn(List.map expr xs))
+                | C.THalt e -> values.Push(C.THalt(expr e))
+            | Finish t ->
+                let last = values.Pop()
+                match t with
+                | C.TSeq(ss,_) -> values.Push(C.TSeq(ss,last))
+                | C.TBlock _ -> values.Push(C.TBlock last)
+                | C.TLoop _ -> values.Push(C.TLoop last)
+                | C.TSeqTerm _ -> values.Push(C.TSeqTerm(values.Pop(),last))
+                | C.TIfTaggedBool(c,_,_) -> values.Push(C.TIfTaggedBool(c,values.Pop(),last))
+                | C.TIfRawBool(c,_,_) -> values.Push(C.TIfRawBool(c,values.Pop(),last))
+                | C.TTry(_,v,_) -> values.Push(C.TTry(values.Pop(),v,last))
+                | _ -> invalidOp "Unexpected Core finish frame"
+        values.Pop()
+
+    let mapFlatTerm flattenSequence skip expr stmt catchName root =
+        mapTerm flattenSequence skip expr stmt (fun () -> 0) ignore id catchName (fun _ _ -> ()) root
+
+let private maxNsExpr e =
+    let children = function
+        | C.ECall(_, xs) | C.ERuntimeCall(_, xs) | C.EJsCall(_, xs) | C.EJsClosureCall(_, xs)
+        | C.EInternalClosureCall(_, xs, _) | C.EPlainClosureCall(_, xs, _) -> xs
+        | node -> Walk.operands node
+    let mutable maximum = 0
+    Walk.existsExpr children (fun node ->
+        match node with C.EVar v | C.EFuncAddr v -> maximum <- max maximum (Ident.ns v) | _ -> ()
+        false) e |> ignore
+    maximum
 
 let private maxNsStmt (s: C.Stmt) : int =
     match s with
@@ -68,109 +252,68 @@ let private maxNsStmt (s: C.Stmt) : int =
     | C.SJsPropSetDyn(a, b, c) ->
         max (maxNsExpr a) (max (maxNsExpr b) (maxNsExpr c))
 
-let rec private maxNsTerm (t: C.Term) : int =
-    match t with
-    | C.TSeq(stmts, term) ->
-        max (stmts |> List.fold (fun acc s -> max acc (maxNsStmt s)) 0) (maxNsTerm term)
-    | C.TSeqTerm(t1, t2) -> max (maxNsTerm t1) (maxNsTerm t2)
-    | C.TIfTaggedBool(c, thn, els)
-    | C.TIfRawBool(c, thn, els) -> max (maxNsExpr c) (max (maxNsTerm thn) (maxNsTerm els))
-    | C.TBlock body | C.TLoop body -> maxNsTerm body
-    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-        vs |> List.fold (fun acc v -> max acc (maxNsExpr v)) 0
-    | C.TLetRec(funs, body) ->
-        let funMax =
-            funs |> List.fold (fun acc f ->
-                let paramsMax = f.Params |> List.fold (fun pacc p -> max pacc (Ident.ns p)) 0
-                let restMax = f.Rest |> Option.map Ident.ns |> Option.defaultValue 0
-                max acc (max (Ident.ns f.Name) (max paramsMax (max restMax (maxNsTerm f.Body))))
-            ) 0
-        max funMax (maxNsTerm body)
-    | C.TTry(body, exn, handler) ->
-        max (Ident.ns exn) (max (maxNsTerm body) (maxNsTerm handler))
-    | C.THalt e -> maxNsExpr e
+let private maxNsTerm t =
+    let mutable maximum = 0
+    let note n = maximum <- max maximum n
+    Walk.iterTerm true (function
+        | C.TSeq(ss,_) -> for s in ss do note (maxNsStmt s)
+        | C.TIfRawBool(c,_,_) | C.TIfTaggedBool(c,_,_) | C.THalt c -> note (maxNsExpr c)
+        | C.TTry(_,v,_) -> note (Ident.ns v)
+        | C.TLetRec(fs,_) ->
+            for f in fs do
+                note (Ident.ns f.Name)
+                for p in f.Params do note (Ident.ns p)
+                Option.iter (Ident.ns >> note) f.Rest
+        | C.TBreak(_,xs) | C.TContinue(_,xs) | C.TReturn xs | C.TThrow(_,xs) -> for e in xs do note (maxNsExpr e)
+        | _ -> ()) t
+    maximum
 
-let rec private rewriteExpr (gen: FreshGen) (env: Env) (e: C.Expr) : C.Expr =
-    match e with
-    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
-    | C.EVar v -> C.EVar(lookup env v)
-    | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteExpr gen env))
-    | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteExpr gen env))
-    | C.ELoad(w, k, ptr) -> C.ELoad(w, k, rewriteExpr gen env ptr)
-    | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteExpr gen env obj, prop)
-    | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteExpr gen env obj, rewriteExpr gen env key)
-    | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteExpr gen env))
-    | C.EFuncAddr f -> C.EFuncAddr(lookup env f)
-    | C.EICGet(obj, h, ic) -> C.EICGet(rewriteExpr gen env obj, h, ic)
-    | C.ECall(f, args) -> C.ECall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
-    | C.ERuntimeCall(f, args) -> C.ERuntimeCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
-    | C.EJsCall(f, args) -> C.EJsCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
-    | C.EJsClosureCall(f, args) -> C.EJsClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
-    | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env), result)
-    | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env), result)
-    | C.EBuiltin(name, _) -> legacyBuiltinError "CoreUniquify" name
-    | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map (rewriteExpr gen env))
-    | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteExpr gen env))
-    | C.EMakeClosure(f, caps) -> C.EMakeClosure(lookup env f, caps |> List.map (rewriteExpr gen env))
-    | C.EEnvGet _ -> e
-    | C.EAllocBox init -> C.EAllocBox(rewriteExpr gen env init)
-    | C.ELoadBox box -> C.ELoadBox(rewriteExpr gen env box)
+let private rewriteExpr (env: Env) e =
+    let children = function C.EBuiltin _ -> [] | node -> Walk.operands node
+    let rebuild re e =
+        match e with
+        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
+        | C.EVar v -> C.EVar(lookup env v)
+        | C.EPrim(op, args) -> C.EPrim(op, args |> List.map re)
+        | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map re)
+        | C.ELoad(w, k, ptr) -> C.ELoad(w, k, re ptr)
+        | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
+        | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
+        | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map re)
+        | C.EFuncAddr f -> C.EFuncAddr(lookup env f)
+        | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
+        | C.ECall(f, args) -> C.ECall(re f, args |> List.map re)
+        | C.ERuntimeCall(f, args) -> C.ERuntimeCall(re f, args |> List.map re)
+        | C.EJsCall(f, args) -> C.EJsCall(re f, args |> List.map re)
+        | C.EJsClosureCall(f, args) -> C.EJsClosureCall(re f, args |> List.map re)
+        | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(re f, args |> List.map re, result)
+        | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(re f, args |> List.map re, result)
+        | C.EBuiltin(name, _) -> legacyBuiltinError "CoreUniquify" name
+        | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map re)
+        | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map re)
+        | C.EMakeClosure(f, caps) -> C.EMakeClosure(lookup env f, caps |> List.map re)
+        | C.EEnvGet _ -> e
+        | C.EAllocBox init -> C.EAllocBox(re init)
+        | C.ELoadBox box -> C.ELoadBox(re box)
+    Walk.mapExpr children rebuild e
 
 let private rewriteStmt (gen: FreshGen) (env: Env) (s: C.Stmt) : C.Stmt =
     match s with
     | C.SLet(v, e) ->
-        let e' = rewriteExpr gen env e
+        let e' = rewriteExpr env e
         C.SLet(bindFresh gen env v, e')
-    | C.SSet(v, e) -> C.SSet(lookup env v, rewriteExpr gen env e)
-    | C.SDo e -> C.SDo(rewriteExpr gen env e)
-    | C.SStore(w, a, b) -> C.SStore(w, rewriteExpr gen env a, rewriteExpr gen env b)
-    | C.SJsPropSet(a, p, b) -> C.SJsPropSet(rewriteExpr gen env a, p, rewriteExpr gen env b)
+    | C.SSet(v, e) -> C.SSet(lookup env v, rewriteExpr env e)
+    | C.SDo e -> C.SDo(rewriteExpr env e)
+    | C.SStore(w, a, b) -> C.SStore(w, rewriteExpr env a, rewriteExpr env b)
+    | C.SJsPropSet(a, p, b) -> C.SJsPropSet(rewriteExpr env a, p, rewriteExpr env b)
     | C.SJsPropSetDyn(a, b, c) ->
-        C.SJsPropSetDyn(rewriteExpr gen env a, rewriteExpr gen env b, rewriteExpr gen env c)
-    | C.SStoreBox(a, b) -> C.SStoreBox(rewriteExpr gen env a, rewriteExpr gen env b)
+        C.SJsPropSetDyn(rewriteExpr env a, rewriteExpr env b, rewriteExpr env c)
+    | C.SStoreBox(a, b) -> C.SStoreBox(rewriteExpr env a, rewriteExpr env b)
 
-let rec private rewriteTerm (gen: FreshGen) (env: Env) (t: C.Term) : C.Term =
-    match t with
-    | C.TSeq(stmts, term) ->
-        let mark = env.Mark
-        let stmts' = List.map (rewriteStmt gen env) stmts
-        let body = rewriteTerm gen env term
-        env.Restore mark
-        C.TSeq(stmts', body)
-    | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rewriteTerm gen env t1, rewriteTerm gen env t2)
-    | C.TIfTaggedBool(c, thn, els) -> C.TIfTaggedBool(rewriteExpr gen env c, rewriteTerm gen env thn, rewriteTerm gen env els)
-    | C.TIfRawBool(c, thn, els) -> C.TIfRawBool(rewriteExpr gen env c, rewriteTerm gen env thn, rewriteTerm gen env els)
-    | C.TBlock body -> C.TBlock(rewriteTerm gen env body)
-    | C.TLoop body -> C.TLoop(rewriteTerm gen env body)
-    | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (rewriteExpr gen env))
-    | C.TContinue(n, vs) -> C.TContinue(n, vs |> List.map (rewriteExpr gen env))
-    | C.TReturn vs -> C.TReturn(vs |> List.map (rewriteExpr gen env))
-    | C.TLetRec(funs, body) ->
-        let mark = env.Mark
-        let named = funs |> List.map (fun f -> f, bindFresh gen env f.Name)
-        let funs' =
-            named |> List.map (fun (f, name) ->
-                let paramsMark = env.Mark
-                let pars = List.map (bindFresh gen env) f.Params
-                let rest = Option.map (bindFresh gen env) f.Rest
-                let body = rewriteTerm gen env f.Body
-                env.Restore paramsMark
-                { f with Name = name; Params = pars; Rest = rest; Body = body })
-        let continuation = rewriteTerm gen env body
-        env.Restore mark
-        C.TLetRec(funs', continuation)
-    | C.TTry(body, exn, handler) ->
-        // Preserve the namespace order: reserve the exception name before
-        // rewriting the protected body, but bind it only in the handler.
-        let exn' = if Ident.isSource exn then gen.FreshSourceLike exn else exn
-        let protectedBody = rewriteTerm gen env body
-        let mark = env.Mark
-        env.Bind(exn, exn')
-        let catchBody = rewriteTerm gen env handler
-        env.Restore mark
-        C.TTry(protectedBody, exn', catchBody)
-    | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map (rewriteExpr gen env))
-    | C.THalt e -> C.THalt(rewriteExpr gen env e)
+let private rewriteTerm (gen: FreshGen) (env: Env) t =
+    let reserve v = if Ident.isSource v then gen.FreshSourceLike v else v
+    Walk.mapTerm false (fun _ -> false) (rewriteExpr env) (rewriteStmt gen env)
+        (fun () -> env.Mark) env.Restore reserve reserve (fun v fresh -> env.Bind(v,fresh)) t
 
 let convert (m: C.Module) : C.Module =
     let gen = FreshGen(maxNsTerm m.Main + 1)

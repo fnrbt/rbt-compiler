@@ -171,35 +171,20 @@ let private seqTermParts (t: C.Term) : C.Term list =
         | part -> parts.Add part
     List.ofSeq parts
 
-/// Compute free variables in a Core.Expr
-let rec private freeVarsExpr (e: C.Expr) : Set<C.Var> =
-    match e with
-    | C.EVar v -> Set.singleton v
-    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> Set.empty
-    | C.EFuncAddr _ | C.EEnvGet _ -> Set.empty
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (freeVarsExpr a)) Set.empty
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> freeVarsExpr obj
-    | C.EJsPropGetDyn(obj, key) -> Set.union (freeVarsExpr obj) (freeVarsExpr key)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-        args |> List.fold (fun acc a -> Set.union acc (freeVarsExpr a)) (freeVarsExpr f)
-    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
+module Walk = Js.IR.CoreUniquify.Walk
 
-let rec private containsEnvGetExpr (e: C.Expr) : bool =
-    match e with
-    | C.EEnvGet _ -> true
-    | C.EVar _ | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EFuncAddr _ -> false
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.exists containsEnvGetExpr
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> containsEnvGetExpr ptr
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> containsEnvGetExpr obj
-    | C.EJsPropGetDyn(obj, key) -> containsEnvGetExpr obj || containsEnvGetExpr key
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-        containsEnvGetExpr f || (args |> List.exists containsEnvGetExpr)
-    | C.EMakeClosure(_, caps) -> caps |> List.exists containsEnvGetExpr
+let private collectExprNames children select root =
+    // Ident equality ignores its stated kind. Keep union grouping, rather than
+    // inserting into one accumulator and potentially changing the representative.
+    let merge child e =
+        let seed = match select e with ValueSome v -> Set.singleton v | ValueNone -> Set.empty
+        List.fold (fun acc x -> Set.union acc (child x)) seed (children e)
+    Walk.mapExpr children merge root
+
+let private freeVarsExpr e =
+    collectExprNames Walk.operands (function C.EVar v -> ValueSome v | _ -> ValueNone) e
+
+let private containsEnvGetExpr e = Walk.existsExpr Walk.operands (function C.EEnvGet _ -> true | _ -> false) e
 
 let private containsEnvGetStmt (s: C.Stmt) : bool =
     match s with
@@ -209,21 +194,12 @@ let private containsEnvGetStmt (s: C.Stmt) : bool =
     | C.SJsPropSetDyn(obj, key, v) -> containsEnvGetExpr obj || containsEnvGetExpr key || containsEnvGetExpr v
     | C.SStoreBox(b, v) -> containsEnvGetExpr b || containsEnvGetExpr v
 
-let rec private containsEnvGetTerm (t: C.Term) : bool =
-    match t with
-    | C.THalt e -> containsEnvGetExpr e
-    | C.TSeq(stmts, term) ->
-        (stmts |> List.exists containsEnvGetStmt) || containsEnvGetTerm term
-    | C.TSeqTerm(t1, t2) -> containsEnvGetTerm t1 || containsEnvGetTerm t2
-    | (C.TIfTaggedBool(cond, thn, els)
-    | C.TIfRawBool(cond, thn, els)) as term ->
-        containsEnvGetExpr cond || containsEnvGetTerm thn || containsEnvGetTerm els
-    | C.TBlock body | C.TLoop body -> containsEnvGetTerm body
-    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-        vs |> List.exists containsEnvGetExpr
-    | C.TLetRec(funs, body) ->
-        (funs |> List.exists (fun f -> containsEnvGetTerm f.Body)) || containsEnvGetTerm body
-    | C.TTry(body, _, handler) -> containsEnvGetTerm body || containsEnvGetTerm handler
+let private containsEnvGetTerm t =
+    Walk.existsTerm true (function
+        | C.THalt e | C.TIfRawBool(e,_,_) | C.TIfTaggedBool(e,_,_) -> containsEnvGetExpr e
+        | C.TSeq(ss,_) -> List.exists containsEnvGetStmt ss
+        | C.TBreak(_,xs) | C.TContinue(_,xs) | C.TReturn xs | C.TThrow(_,xs) -> List.exists containsEnvGetExpr xs
+        | _ -> false) t
 
 let private containsNestedLetRecTerm (t: C.Term) : bool =
     let work = System.Collections.Generic.Stack<C.Term>()
@@ -288,27 +264,77 @@ let private freeVarsStmt (s: C.Stmt) : Set<C.Var> * Set<C.Var> =
         (Set.unionMany [freeVarsExpr obj; freeVarsExpr key; freeVarsExpr v], Set.empty)
     | C.SStoreBox(b, v) -> (Set.union (freeVarsExpr b) (freeVarsExpr v), Set.empty)
 
-/// Variables defined (via SLet) in a term — used for scope tracking in TSeqTerm.
-let rec private definedVarsTerm (t: C.Term) : Set<C.Var> =
-    memoTermSet definedVarsTermCache t (fun () ->
+// Cache misses schedule children before publishing their parent's result.
+// A hit skips the subtree, including when two edges share the same term.
+let private cachedTermSet (cache: System.Collections.Generic.Dictionary<C.Term, Set<Ident>>) full sequence reduce root =
+    match cache.TryGetValue root with
+    | true, value -> value
+    | _ ->
+        let work = System.Collections.Generic.Stack<struct (bool * C.Term * C.Term list)>()
+        let push t = work.Push(struct (false,t,[]))
+        let get t = cache.[t]
+        push root
+        while work.Count > 0 do
+            let struct (finish,t,parts) = work.Pop()
+            if finish then
+                cache.[t] <- match parts, sequence with _ :: _, Some (_,merge) -> merge get parts | _ -> reduce get t
+            elif not (cache.ContainsKey t) then
+                match t, sequence with
+                | C.TSeqTerm _, Some (split,_) ->
+                    let parts = split t
+                    work.Push(struct (true,t,parts))
+                    for part in List.rev parts do push part
+                | _ ->
+                    work.Push(struct (true,t,[]))
+                    Walk.pushTerms push full t
+        get root
+
+let private unionParts = seqTermParts, (fun get parts -> List.fold (fun acc part -> Set.union acc (get part)) Set.empty parts)
+
+/// Variables defined in a term, excluding the bodies of its nested functions.
+let private definedVarsTerm t =
+    cachedTermSet definedVarsTermCache false None (fun get t ->
         match t with
         | C.TSeq(stmts, term) ->
             let stmtDefs = stmts |> List.fold (fun acc s ->
                 match s with C.SLet(v, _) -> Set.add v acc | _ -> acc) Set.empty
-            Set.union stmtDefs (definedVarsTerm term)
-        | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
+            Set.union stmtDefs (get term)
+        | C.TSeqTerm(t1, t2) -> Set.union (get t1) (get t2)
         | C.TIfTaggedBool(_, t, e)
-        | C.TIfRawBool(_, t, e) -> Set.union (definedVarsTerm t) (definedVarsTerm e)
-        | C.TBlock body | C.TLoop body -> definedVarsTerm body
+        | C.TIfRawBool(_, t, e) -> Set.union (get t) (get e)
+        | C.TBlock body | C.TLoop body -> get body
         | C.TLetRec(funs, body) ->
             let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-            Set.union funcNames (definedVarsTerm body)
+            Set.union funcNames (get body)
         | C.TTry(body, exn, handler) ->
-            Set.add exn (Set.union (definedVarsTerm body) (definedVarsTerm handler))
-        | _ -> Set.empty)
+            Set.add exn (Set.union (get body) (get handler))
+        | _ -> Set.empty) t
 
-let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
-    memoTermSet freeVarsTermCache t (fun () ->
+type private ShallowStep =
+    | ShallowVisit of C.Term
+    | ShallowFinish of C.Term * int
+    | ShallowPart of C.Term * C.Term list * Set<Ident> * Set<Ident>
+
+let private computeFreeVarsTerm full t =
+    let sequence get parts =
+        let mutable free = Set.empty
+        let mutable defined = Set.empty
+        for part in parts do
+            free <- Set.union free (setMinus (get part) defined)
+            defined <- Set.union defined (definedVarsTerm part)
+        free
+    // The original free-variable equation groups the left operand as a unit;
+    // flatten only the right spine, so definitions and union grouping agree.
+    let split root =
+        let mutable rest = root
+        let mutable rev = []
+        let mutable more = true
+        while more do
+            match rest with
+            | C.TSeqTerm(a,b) -> rev <- a :: rev; rest <- b
+            | _ -> more <- false
+        List.rev (rest :: rev)
+    let reduce get t =
         match t with
         | C.THalt e -> freeVarsExpr e
         | C.TSeq(stmts, term) ->
@@ -318,88 +344,69 @@ let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
                 let (sfree, sdefined) = freeVarsStmt s
                 free <- Set.union free (setMinus sfree bound)
                 bound <- Set.union bound sdefined
-            Set.union free (setMinus (freeVarsTerm term) bound)
-        | C.TSeqTerm _ ->
-            // Iterative processing avoids quadratic recomputation of definedVarsTerm on
-            // long cons-shaped sequence chains.
-            let parts = ResizeArray<C.Term>()
-            let mutable cur = t
-            let mutable looping = true
-            while looping do
-                match cur with
-                | C.TSeqTerm(t1, t2) ->
-                    parts.Add(t1)
-                    cur <- t2
-                | _ ->
-                    parts.Add(cur)
-                    looping <- false
-            let mutable free = Set.empty
-            let mutable defined = Set.empty
-            for part in parts do
-                free <- Set.union free (setMinus (freeVarsTerm part) defined)
-                defined <- Set.union defined (definedVarsTerm part)
-            free
+            Set.union free (setMinus (get term) bound)
+        | C.TSeqTerm _ -> invalidOp "Sequence handled by cachedTermSet"
         | C.TIfTaggedBool(cond, thn, els)
         | C.TIfRawBool(cond, thn, els) ->
-            Set.unionMany [freeVarsExpr cond; freeVarsTerm thn; freeVarsTerm els]
-        | C.TBlock body | C.TLoop body -> freeVarsTerm body
+            Set.unionMany [freeVarsExpr cond; get thn; get els]
+        | C.TBlock body | C.TLoop body -> get body
         | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
             vs |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
         | C.TLetRec(funs, body) ->
             let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
-            let bodyFree = freeVarsTerm body
+            let bodyFree = get body
+            if not full then setMinus bodyFree funcNameIdents else
             let bodyDefined = definedVarsTerm body
             let funsFree =
                 funs |> List.fold (fun acc (f: C.FunDef) ->
                     let paramBound = Set.ofList f.Params
                     let restBound = match f.Rest with Some r -> Set.singleton (r) | None -> Set.empty
                     let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
-                    let fv = setMinus (freeVarsTerm f.Body) localBound
+                    let fv = setMinus (get f.Body) localBound
                     Set.union acc fv) Set.empty
             Set.union (setMinus bodyFree funcNameIdents) (setMinus funsFree bodyDefined)
         | C.TTry(body, exnVar, handler) ->
-            Set.union (freeVarsTerm body) (Set.remove exnVar (freeVarsTerm handler)))
+            Set.union (get body) (Set.remove exnVar (get handler))
+    if full then cachedTermSet freeVarsTermCache true (Some (split,sequence)) reduce t
+    else
+        // Only the full scan is queried repeatedly by enclosing groups. The
+        // shallow scan is one-shot: consume results as their parent finishes,
+        // rather than retaining every intermediate persistent set.
+        let work = System.Collections.Generic.Stack<ShallowStep>()
+        let values = ResizeArray<Set<Ident>>()
+        let visit t = work.Push(ShallowVisit t)
+        visit t
+        while work.Count > 0 do
+            match work.Pop() with
+            | ShallowVisit(C.TSeqTerm _ as t) ->
+                let parts = split t
+                work.Push(ShallowPart(parts.Head,parts.Tail,Set.empty,Set.empty))
+                visit parts.Head
+            | ShallowPart(part,remaining,free,defined) ->
+                let i = values.Count - 1
+                let free = Set.union free (setMinus values.[i] defined)
+                match remaining with
+                | [] -> values.[i] <- free
+                | next :: rest ->
+                    values.RemoveAt i
+                    work.Push(ShallowPart(next,rest,free,Set.union defined (definedVarsTerm part)))
+                    visit next
+            | ShallowVisit t ->
+                work.Push(ShallowFinish(t,values.Count))
+                Walk.pushTerms visit false t
+            | ShallowFinish(t,start) ->
+                let mutable i = start
+                let take _ =
+                    let value = values.[i]
+                    i <- i + 1
+                    value
+                let free = reduce take t
+                values.RemoveRange(start,values.Count - start)
+                values.Add free
+        values.[0]
 
-let rec private shallowFreeVarsTerm (t: C.Term) : Set<C.Var> =
-    match t with
-    | C.THalt e -> freeVarsExpr e
-    | C.TSeq(stmts, term) ->
-        let mutable free = Set.empty
-        let mutable bound = Set.empty
-        for s in stmts do
-            let (sfree, sdefined) = freeVarsStmt s
-            free <- Set.union free (setMinus sfree bound)
-            bound <- Set.union bound sdefined
-        Set.union free (setMinus (shallowFreeVarsTerm term) bound)
-    | C.TSeqTerm _ ->
-        let parts = ResizeArray<C.Term>()
-        let mutable cur = t
-        let mutable looping = true
-        while looping do
-            match cur with
-            | C.TSeqTerm(t1, t2) ->
-                parts.Add(t1)
-                cur <- t2
-            | _ ->
-                parts.Add(cur)
-                looping <- false
-        let mutable free = Set.empty
-        let mutable defined = Set.empty
-        for part in parts do
-            free <- Set.union free (setMinus (shallowFreeVarsTerm part) defined)
-            defined <- Set.union defined (definedVarsTerm part)
-        free
-    | C.TIfTaggedBool(cond, thn, els)
-    | C.TIfRawBool(cond, thn, els) ->
-        Set.unionMany [freeVarsExpr cond; shallowFreeVarsTerm thn; shallowFreeVarsTerm els]
-    | C.TBlock body | C.TLoop body -> shallowFreeVarsTerm body
-    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-        vs |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
-    | C.TLetRec(funs, body) ->
-        let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
-        setMinus (shallowFreeVarsTerm body) funcNameIdents
-    | C.TTry(body, exnVar, handler) ->
-        Set.union (shallowFreeVarsTerm body) (Set.remove exnVar (shallowFreeVarsTerm handler))
+let private freeVarsTerm t = computeFreeVarsTerm true t
+let private shallowFreeVarsTerm t = computeFreeVarsTerm false t
 
 /// Compute free variables for each function in a TLetRec group.
 /// Do not filter out compiler-generated names here: closure conversion can
@@ -416,8 +423,8 @@ let private computeFunFreeVars (funs: C.FunDef list) : Map<Ident, Set<C.Var>> =
     |> Map.ofList
 
 /// Collect all variables that are targets of SSet in a term
-let rec private mutatedVarsTerm (t: C.Term) : Set<C.Var> =
-    memoTermSet mutatedVarsTermCache t (fun () ->
+let private mutatedVarsTerm t =
+    cachedTermSet mutatedVarsTermCache true (Some unionParts) (fun get t ->
         match t with
         | C.THalt _ -> Set.empty
         | C.TSeq(stmts, term) ->
@@ -426,20 +433,20 @@ let rec private mutatedVarsTerm (t: C.Term) : Set<C.Var> =
                     match s with
                     | C.SSet(v, _) -> Set.add v acc
                     | _ -> acc) Set.empty
-            Set.union stmtMuts (mutatedVarsTerm term)
-        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (mutatedVarsTerm part)) Set.empty
+            Set.union stmtMuts (get term)
+        | C.TSeqTerm _ -> invalidOp "Sequence handled by cachedTermSet"
         | C.TIfTaggedBool(_, thn, els)
-        | C.TIfRawBool(_, thn, els) -> Set.union (mutatedVarsTerm thn) (mutatedVarsTerm els)
-        | C.TBlock body | C.TLoop body -> mutatedVarsTerm body
+        | C.TIfRawBool(_, thn, els) -> Set.union (get thn) (get els)
+        | C.TBlock body | C.TLoop body -> get body
         | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> Set.empty
         | C.TLetRec(funs, body) ->
             let funMuts = funs |> List.fold (fun acc f ->
                 let paramBound = Set.ofList f.Params
                 let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
                 let localBound = Set.union paramBound restBound
-                Set.union acc (setMinus (mutatedVarsTerm f.Body) localBound)) Set.empty
-            Set.union funMuts (mutatedVarsTerm body)
-        | C.TTry(body, _, handler) -> Set.union (mutatedVarsTerm body) (mutatedVarsTerm handler))
+                Set.union acc (setMinus (get f.Body) localBound)) Set.empty
+            Set.union funMuts (get body)
+        | C.TTry(body, _, handler) -> Set.union (get body) (get handler)) t
 
 // ============================================================================
 // Escape analysis: which TLetRec functions are used as values?
@@ -448,41 +455,12 @@ let rec private mutatedVarsTerm (t: C.Term) : Set<C.Var> =
 /// Collect EFuncAddr names that appear in "escaping" positions.
 /// A name escapes if EFuncAddr(name) appears anywhere except as the callee in
 /// a known direct call form.
-let rec private escapingAddrsExpr (e: C.Expr) : Set<Ident> =
-    match e with
-    | C.ECall(C.EFuncAddr _, args)
-    | C.ERuntimeCall(C.EFuncAddr _, args)
-    | C.EJsCall(C.EFuncAddr _, args) ->
-        // Callee is NOT escaping — but args might contain escaping refs
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) Set.empty
-    | C.EPlainClosureCall(C.EFuncAddr _, args, _) ->
-        // F# direct calls are initially represented as EPlainClosureCall so
-        // first-class F# function values can use the F# calling convention.
-        // A literal EFuncAddr callee is still a direct call, not a value escape.
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) Set.empty
-    | C.EFuncAddr name -> Set.singleton name
-    | C.EVar _ | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _
-    | C.ENull | C.EUndefined | C.EEnvGet _ -> Set.empty
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) Set.empty
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> escapingAddrsExpr ptr
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> escapingAddrsExpr obj
-    | C.EJsPropGetDyn(obj, key) -> Set.union (escapingAddrsExpr obj) (escapingAddrsExpr key)
-    | C.ECall(f, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr f)
-    | C.ERuntimeCall(f, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr f)
-    | C.EJsCall(f, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr f)
-    | C.EJsClosureCall(clo, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr clo)
-    | C.EInternalClosureCall(clo, args, _) ->
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr clo)
-    | C.EPlainClosureCall(clo, args, _) ->
-        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr clo)
-    | C.EMakeClosure(_, caps) ->
-        caps |> List.fold (fun acc e -> Set.union acc (escapingAddrsExpr e)) Set.empty
+let private escapingAddrsExpr e =
+    let children = function
+        | C.ECall(C.EFuncAddr _,xs) | C.EJsCall(C.EFuncAddr _,xs)
+        | C.ERuntimeCall(C.EFuncAddr _,xs) | C.EPlainClosureCall(C.EFuncAddr _,xs,_) -> xs
+        | x -> Walk.operands x
+    collectExprNames children (function C.EFuncAddr v -> ValueSome v | _ -> ValueNone) e
 
 let private escapingAddrsStmt (s: C.Stmt) : Set<Ident> =
     match s with
@@ -493,24 +471,24 @@ let private escapingAddrsStmt (s: C.Stmt) : Set<Ident> =
         Set.unionMany [escapingAddrsExpr obj; escapingAddrsExpr key; escapingAddrsExpr v]
     | C.SStoreBox(b, v) -> Set.union (escapingAddrsExpr b) (escapingAddrsExpr v)
 
-let rec private escapingAddrsTerm (t: C.Term) : Set<Ident> =
-    memoTermSet escapingAddrsTermCache t (fun () ->
+let private escapingAddrsTerm t =
+    cachedTermSet escapingAddrsTermCache true (Some unionParts) (fun get t ->
         match t with
         | C.THalt e -> escapingAddrsExpr e
         | C.TSeq(stmts, term) ->
             let ss = stmts |> List.fold (fun acc s -> Set.union acc (escapingAddrsStmt s)) Set.empty
-            Set.union ss (escapingAddrsTerm term)
-        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (escapingAddrsTerm part)) Set.empty
+            Set.union ss (get term)
+        | C.TSeqTerm _ -> invalidOp "Sequence handled by cachedTermSet"
         | (C.TIfTaggedBool(cond, thn, els)
           | C.TIfRawBool(cond, thn, els)) as term ->
-            Set.unionMany [escapingAddrsExpr cond; escapingAddrsTerm thn; escapingAddrsTerm els]
-        | C.TBlock body | C.TLoop body -> escapingAddrsTerm body
+            Set.unionMany [escapingAddrsExpr cond; get thn; get els]
+        | C.TBlock body | C.TLoop body -> get body
         | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
             vs |> List.fold (fun acc e -> Set.union acc (escapingAddrsExpr e)) Set.empty
         | C.TLetRec(funs, body) ->
-            let fe = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
-            Set.union fe (escapingAddrsTerm body)
-        | C.TTry(body, _, handler) -> Set.union (escapingAddrsTerm body) (escapingAddrsTerm handler))
+            let fe = funs |> List.fold (fun acc f -> Set.union acc (get f.Body)) Set.empty
+            Set.union fe (get body)
+        | C.TTry(body, _, handler) -> Set.union (get body) (get handler)) t
 
 // ============================================================================
 // Non-tail direct call collection
@@ -519,39 +497,11 @@ let rec private escapingAddrsTerm (t: C.Term) : Set<Ident> =
 /// Collect names that appear in NON-TAIL direct call position.
 /// Tail calls (THalt(ECall(EFuncAddr name, ...))) are safe for CoreToCFG inline dispatch.
 /// Non-tail calls overwrite the shared return-address variable, breaking recursion.
-let rec private nonTailCallAddrsExpr (e: C.Expr) : Set<Ident> =
-    match e with
-    | C.ECall(C.EFuncAddr name, args) ->
-        // ALL ECall(EFuncAddr) in expr position are non-tail (result is used)
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (Set.singleton name)
-    | C.ERuntimeCall(C.EFuncAddr name, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (Set.singleton name)
-    | C.EJsCall(C.EFuncAddr name, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (Set.singleton name)
-    | C.EPlainClosureCall(C.EFuncAddr name, args, _) ->
-        // Same direct-call shape as ECall(EFuncAddr, ...) once closure conversion
-        // lowers it, so preserve the non-tail promotion rule for capturable locals.
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (Set.singleton name)
-    | C.ECall(f, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr f)
-    | C.ERuntimeCall(f, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr f)
-    | C.EJsCall(f, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr f)
-    | C.EJsClosureCall(clo, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr clo)
-    | C.EInternalClosureCall(clo, args, _) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr clo)
-    | C.EPlainClosureCall(clo, args, _) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr clo)
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> nonTailCallAddrsExpr ptr
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> nonTailCallAddrsExpr obj
-    | C.EJsPropGetDyn(obj, key) -> Set.union (nonTailCallAddrsExpr obj) (nonTailCallAddrsExpr key)
-    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun acc e -> Set.union acc (nonTailCallAddrsExpr e)) Set.empty
-    | _ -> Set.empty
+let private nonTailCallAddrsExpr e =
+    collectExprNames Walk.operands (function
+        | C.ECall(C.EFuncAddr v,_) | C.ERuntimeCall(C.EFuncAddr v,_) | C.EJsCall(C.EFuncAddr v,_)
+        | C.EPlainClosureCall(C.EFuncAddr v,_,_) -> ValueSome v
+        | _ -> ValueNone) e
 
 let private nonTailCallAddrsStmt (s: C.Stmt) : Set<Ident> =
     match s with
@@ -564,8 +514,10 @@ let private nonTailCallAddrsStmt (s: C.Stmt) : Set<Ident> =
 /// `tail`: is this term the last thing its function does? A THalt is a tail call only there. The
 /// left of a TSeqTerm runs for its effects and the program goes on; a loop body runs again; a
 /// protected body has a handler to return through.
-let rec private nonTailCallAddrsTermIn (tail: bool) (t: C.Term) : Set<Ident> =
-    memoTermSet (if tail then nonTailCallsInTailCache else nonTailCallsNotTailCache) t (fun () ->
+let private nonTailCallAddrsTermIn tail root =
+    let cache tail = if tail then nonTailCallsInTailCache else nonTailCallsNotTailCache
+    let get tail t = (cache tail).[t]
+    let reduce tail t =
         match t with
         | C.THalt(C.ECall(C.EFuncAddr _, args))
         | C.THalt(C.ERuntimeCall(C.EFuncAddr _, args))
@@ -575,23 +527,53 @@ let rec private nonTailCallAddrsTermIn (tail: bool) (t: C.Term) : Set<Ident> =
         | C.THalt e -> nonTailCallAddrsExpr e
         | C.TSeq(stmts, term) ->
             let ss = stmts |> List.fold (fun acc s -> Set.union acc (nonTailCallAddrsStmt s)) Set.empty
-            Set.union ss (nonTailCallAddrsTermIn tail term)
-        | C.TSeqTerm _ ->
-            // Every part but the last is in non-tail position.
-            let parts = seqTermParts t
-            let last = List.length parts - 1
-            parts |> List.mapi (fun i part -> nonTailCallAddrsTermIn (tail && i = last) part) |> List.fold Set.union Set.empty
+            Set.union ss (get tail term)
+        | C.TSeqTerm _ -> invalidOp "Sequence handled by the non-tail call worklist"
         | (C.TIfTaggedBool(cond, thn, els)
           | C.TIfRawBool(cond, thn, els)) as term ->
-            Set.unionMany [nonTailCallAddrsExpr cond; nonTailCallAddrsTermIn tail thn; nonTailCallAddrsTermIn tail els]
-        | C.TBlock body -> nonTailCallAddrsTermIn tail body
-        | C.TLoop body -> nonTailCallAddrsTermIn false body
+            Set.unionMany [nonTailCallAddrsExpr cond; get tail thn; get tail els]
+        | C.TBlock body -> get tail body
+        | C.TLoop body -> get false body
         | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
             vs |> List.fold (fun acc e -> Set.union acc (nonTailCallAddrsExpr e)) Set.empty
         | C.TLetRec(funs, body) ->
-            let fe = funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTermIn true f.Body)) Set.empty
-            Set.union fe (nonTailCallAddrsTermIn tail body)
-        | C.TTry(body, _, handler) -> Set.union (nonTailCallAddrsTermIn false body) (nonTailCallAddrsTermIn false handler))
+            let fe = funs |> List.fold (fun acc f -> Set.union acc (get true f.Body)) Set.empty
+            Set.union fe (get tail body)
+        | C.TTry(body, _, handler) -> Set.union (get false body) (get false handler)
+    match (cache tail).TryGetValue root with
+    | true, value -> value
+    | _ ->
+        let work = System.Collections.Generic.Stack<struct (bool * bool * C.Term * C.Term list)>()
+        let push tail t = work.Push(struct (false,tail,t,[]))
+        push tail root
+        while work.Count > 0 do
+            let struct (finish,tail,t,parts) = work.Pop()
+            if finish then
+                if parts.IsEmpty then (cache tail).[t] <- reduce tail t
+                else
+                    let mutable acc = Set.empty
+                    let mutable rest = parts
+                    while not rest.IsEmpty do
+                        acc <- Set.union acc (get (tail && rest.Tail.IsEmpty) rest.Head)
+                        rest <- rest.Tail
+                    (cache tail).[t] <- acc
+            elif not ((cache tail).ContainsKey t) then
+                match t with
+                | C.TSeqTerm _ ->
+                    let parts = seqTermParts t
+                    work.Push(struct (true,tail,t,parts))
+                    let mutable partTail = tail
+                    for child in List.rev parts do
+                        push partTail child
+                        partTail <- false
+                | _ ->
+                    work.Push(struct (true,tail,t,[]))
+                    match t with
+                    | C.TLoop b -> push false b
+                    | C.TLetRec(fs,b) -> push tail b; for f in List.rev fs do push true f.Body
+                    | C.TTry(a,_,b) -> push false b; push false a
+                    | _ -> Walk.pushTerms (push tail) false t
+        get tail root
 
 let private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> = nonTailCallAddrsTermIn true t
 
@@ -600,21 +582,8 @@ let private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> = nonTailCallAddrsTerm
 // ============================================================================
 
 /// Collect ALL EFuncAddr names from an expression (including call position).
-let rec private allFuncAddrsExpr (e: C.Expr) : Set<Ident> =
-    match e with
-    | C.EFuncAddr name -> Set.singleton name
-    | C.EVar _ | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _
-    | C.ENull | C.EUndefined | C.EEnvGet _ -> Set.empty
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun acc a -> Set.union acc (allFuncAddrsExpr a)) Set.empty
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> allFuncAddrsExpr ptr
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> allFuncAddrsExpr obj
-    | C.EJsPropGetDyn(obj, key) -> Set.union (allFuncAddrsExpr obj) (allFuncAddrsExpr key)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-        args |> List.fold (fun acc a -> Set.union acc (allFuncAddrsExpr a)) (allFuncAddrsExpr f)
-    | C.EMakeClosure(name, caps) ->
-        caps |> List.fold (fun acc e -> Set.union acc (allFuncAddrsExpr e)) (Set.singleton name)
+let private allFuncAddrsExpr e =
+    collectExprNames Walk.operands (function C.EFuncAddr v | C.EMakeClosure(v,_) -> ValueSome v | _ -> ValueNone) e
 
 let private allFuncAddrsStmt (s: C.Stmt) : Set<Ident> =
     match s with
@@ -625,70 +594,70 @@ let private allFuncAddrsStmt (s: C.Stmt) : Set<Ident> =
         Set.unionMany [allFuncAddrsExpr obj; allFuncAddrsExpr key; allFuncAddrsExpr v]
     | C.SStoreBox(b, v) -> Set.union (allFuncAddrsExpr b) (allFuncAddrsExpr v)
 
-let rec private allFuncAddrsTerm (t: C.Term) : Set<Ident> =
-    memoTermSet allFuncAddrsTermCache t (fun () ->
+let private allFuncAddrsTerm t =
+    cachedTermSet allFuncAddrsTermCache true (Some unionParts) (fun get t ->
         match t with
         | C.THalt e -> allFuncAddrsExpr e
         | C.TSeq(stmts, term) ->
             let ss = stmts |> List.fold (fun acc s -> Set.union acc (allFuncAddrsStmt s)) Set.empty
-            Set.union ss (allFuncAddrsTerm term)
-        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (allFuncAddrsTerm part)) Set.empty
+            Set.union ss (get term)
+        | C.TSeqTerm _ -> invalidOp "Sequence handled by cachedTermSet"
         | (C.TIfTaggedBool(cond, thn, els)
           | C.TIfRawBool(cond, thn, els)) as term ->
-            Set.unionMany [allFuncAddrsExpr cond; allFuncAddrsTerm thn; allFuncAddrsTerm els]
-        | C.TBlock body | C.TLoop body -> allFuncAddrsTerm body
+            Set.unionMany [allFuncAddrsExpr cond; get thn; get els]
+        | C.TBlock body | C.TLoop body -> get body
         | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
             vs |> List.fold (fun acc e -> Set.union acc (allFuncAddrsExpr e)) Set.empty
         | C.TLetRec(funs, body) ->
-            let fe = funs |> List.fold (fun acc f -> Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
-            Set.union fe (allFuncAddrsTerm body)
-        | C.TTry(body, _, handler) -> Set.union (allFuncAddrsTerm body) (allFuncAddrsTerm handler))
+            let fe = funs |> List.fold (fun acc f -> Set.union acc (get f.Body)) Set.empty
+            Set.union fe (get body)
+        | C.TTry(body, _, handler) -> Set.union (get body) (get handler)) t
 
 /// Every variable assigned by an SSet anywhere in a term, nested function bodies included.
-let rec private setTargetsTerm (t: C.Term) : Set<C.Var> =
-    memoTermSet setTargetsTermCache t (fun () ->
+let private setTargetsTerm t =
+    cachedTermSet setTargetsTermCache true (Some unionParts) (fun get t ->
         let ofStmts stmts = stmts |> List.fold (fun acc s -> match s with C.SSet(v, _) -> Set.add v acc | _ -> acc) Set.empty
         match t with
-        | C.TSeq(stmts, term) -> Set.union (ofStmts stmts) (setTargetsTerm term)
-        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (setTargetsTerm part)) Set.empty
-        | C.TIfTaggedBool(_, thn, els) | C.TIfRawBool(_, thn, els) -> Set.union (setTargetsTerm thn) (setTargetsTerm els)
-        | C.TBlock body | C.TLoop body -> setTargetsTerm body
+        | C.TSeq(stmts, term) -> Set.union (ofStmts stmts) (get term)
+        | C.TSeqTerm _ -> invalidOp "Sequence handled by cachedTermSet"
+        | C.TIfTaggedBool(_, thn, els) | C.TIfRawBool(_, thn, els) -> Set.union (get thn) (get els)
+        | C.TBlock body | C.TLoop body -> get body
         | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> Set.empty
         | C.TLetRec(funs, body) ->
-            funs |> List.fold (fun acc f -> Set.union acc (setTargetsTerm f.Body)) (setTargetsTerm body)
-        | C.TTry(body, _, handler) -> Set.union (setTargetsTerm body) (setTargetsTerm handler))
+            funs |> List.fold (fun acc f -> Set.union acc (get f.Body)) (get body)
+        | C.TTry(body, _, handler) -> Set.union (get body) (get handler)) t
 
 /// The variables an SLet defines in a term, outside nested function bodies.
-let rec private seqLetVarsTerm (t: C.Term) : Set<C.Var> =
-    memoTermSet seqLetVarsTermCache t (fun () ->
+let private seqLetVarsTerm t =
+    cachedTermSet seqLetVarsTermCache false (Some unionParts) (fun get t ->
         match t with
         | C.TSeq(stmts, term) ->
-            stmts |> List.fold (fun a s -> match s with C.SLet(v, _) -> Set.add v a | _ -> a) (seqLetVarsTerm term)
-        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (seqLetVarsTerm part)) Set.empty
+            stmts |> List.fold (fun a s -> match s with C.SLet(v, _) -> Set.add v a | _ -> a) (get term)
+        | C.TSeqTerm _ -> invalidOp "Sequence handled by cachedTermSet"
         | C.TIfTaggedBool(_, thn, els)
-        | C.TIfRawBool(_, thn, els) -> Set.union (seqLetVarsTerm thn) (seqLetVarsTerm els)
-        | C.TBlock b | C.TLoop b -> seqLetVarsTerm b
-        | C.TLetRec(_, b) -> seqLetVarsTerm b
-        | C.TTry(b, _, h) -> Set.union (seqLetVarsTerm b) (seqLetVarsTerm h)
-        | _ -> Set.empty)
+        | C.TIfRawBool(_, thn, els) -> Set.union (get thn) (get els)
+        | C.TBlock b | C.TLoop b -> get b
+        | C.TLetRec(_, b) -> get b
+        | C.TTry(b, _, h) -> Set.union (get b) (get h)
+        | _ -> Set.empty) t
 
 /// Collect EFuncAddr names that appear inside nested function definition bodies.
 /// Functions in nested TLetRec groups may be compiled as separate functions by
 /// CoreToCFG, so any EFuncAddr target they reference must be a module-level symbol.
-let rec private funcAddrsInNestedFunBodies (t: C.Term) : Set<Ident> =
-    memoTermSet nestedFunAddrsTermCache t (fun () ->
+let private funcAddrsInNestedFunBodies t =
+    cachedTermSet nestedFunAddrsTermCache false (Some unionParts) (fun get t ->
         match t with
         | C.TLetRec(funs, body) ->
             let inFunBodies = funs |> List.fold (fun acc f ->
                 Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
-            Set.union inFunBodies (funcAddrsInNestedFunBodies body)
-        | C.TSeq(_, term) -> funcAddrsInNestedFunBodies term
-        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (funcAddrsInNestedFunBodies part)) Set.empty
+            Set.union inFunBodies (get body)
+        | C.TSeq(_, term) -> get term
+        | C.TSeqTerm _ -> invalidOp "Sequence handled by cachedTermSet"
         | C.TIfTaggedBool(_, thn, els)
-        | C.TIfRawBool(_, thn, els) -> Set.union (funcAddrsInNestedFunBodies thn) (funcAddrsInNestedFunBodies els)
-        | C.TBlock body | C.TLoop body -> funcAddrsInNestedFunBodies body
-        | C.TTry(body, _, handler) -> Set.union (funcAddrsInNestedFunBodies body) (funcAddrsInNestedFunBodies handler)
-        | _ -> Set.empty)
+        | C.TIfRawBool(_, thn, els) -> Set.union (get thn) (get els)
+        | C.TBlock body | C.TLoop body -> get body
+        | C.TTry(body, _, handler) -> Set.union (get body) (get handler)
+        | _ -> Set.empty) t
 
 // ============================================================================
 // Rewriting
@@ -814,28 +783,22 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
         let boxNameSet0 = boxedVars |> Map.toSeq |> Seq.map snd |> Set.ofSeq
         let fail kind v detail =
             failwithf "ClosureConvert invariant failed: stale %s of boxed var '%s'%s" kind (Ident.toLabel v) detail
-        let rec validateExpr boxedSet allowBoxInit e =
-            match e with
-            | C.EVar v when Set.contains v boxedSet && not allowBoxInit -> fail "read" v (sprintf " in expr `%s`" (C.prettyExpr e))
-            // A raw-value box's init is `alloc_box(<pack tag>(<initial value>))`;
-            // the initial-value read is the same legitimate capture read a bare init is,
-            // so thread allowBoxInit through the tagging wrapper.
-            | C.ESemanticBuiltin(_, [_]) when (packRawBoxValueHook |> Option.bind (fun hook -> hook.TryUntagged e)).IsSome ->
-                let inner = (packRawBoxValueHook |> Option.bind (fun hook -> hook.TryUntagged e)).Value
-                validateExpr boxedSet allowBoxInit inner
-            | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-            | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) | C.EMakeClosure(_, args) ->
-                args |> List.iter (validateExpr boxedSet false)
-            | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> validateExpr boxedSet false ptr
-            | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> validateExpr boxedSet false obj
-            | C.EJsPropGetDyn(obj, key) ->
-                validateExpr boxedSet false obj
-                validateExpr boxedSet false key
-            | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-                validateExpr boxedSet false f
-                args |> List.iter (validateExpr boxedSet false)
-            | _ -> ()
-        let rec validateStmt boxedSet boxNameSet s =
+        let validateExpr boxedSet allowBoxInit root =
+            // Only tag wrappers pass the initial-value exemption to their child.
+            let mutable allowed = allowBoxInit
+            let children e =
+                match e with
+                | C.ESemanticBuiltin(_, [_]) when allowed ->
+                    match packRawBoxValueHook |> Option.bind (fun hook -> hook.TryUntagged e) with
+                    | Some inner -> [inner]
+                    | None -> allowed <- false; Walk.operands e
+                | _ -> allowed <- false; Walk.operands e
+            Walk.existsExpr children (fun e ->
+                match e with
+                | C.EVar v when Set.contains v boxedSet && not allowed -> fail "read" v (sprintf " in expr `%s`" (C.prettyExpr e))
+                | _ -> ()
+                false) root |> ignore
+        let validateStmt boxedSet boxNameSet s =
             try
                 match s with
                 | C.SLet(v, C.EAllocBox init) when Set.contains v boxNameSet ->
@@ -856,194 +819,199 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
                     validateExpr boxedSet false v
             with ex ->
                 failwithf "%s\nwhile validating stmt `%s`" ex.Message (C.prettyStmt s)
-        let rec validateTerm boxedSet boxNameSet t =
-            match t with
-            | C.THalt e -> validateExpr boxedSet false e
-            | C.TSeq(stmts, term) ->
-                stmts |> List.iter (validateStmt boxedSet boxNameSet)
-                validateTerm boxedSet boxNameSet term
-            | C.TSeqTerm(t1, t2) ->
-                validateTerm boxedSet boxNameSet t1
-                validateTerm boxedSet boxNameSet t2
-            | C.TIfTaggedBool(cond, thn, els)
-            | C.TIfRawBool(cond, thn, els) ->
-                validateExpr boxedSet false cond
-                validateTerm boxedSet boxNameSet thn
-                validateTerm boxedSet boxNameSet els
-            | C.TBlock body | C.TLoop body -> validateTerm boxedSet boxNameSet body
-            | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-                vs |> List.iter (validateExpr boxedSet false)
-            | C.TLetRec(funs, body) ->
-                funs |> List.iter (fun f ->
-                    try validateTerm boxedSet boxNameSet f.Body
-                    with ex ->
-                        failwithf "%s\nin function '%s'" ex.Message (Ident.toLabel f.Name))
-                validateTerm boxedSet boxNameSet body
-            | C.TTry(body, _, handler) ->
-                validateTerm boxedSet boxNameSet body
-                validateTerm boxedSet boxNameSet handler
-        validateTerm boxedSet0 boxNameSet0 t
+        let pending = System.Collections.Generic.Stack<struct (C.Term * Ident list)>()
+        pending.Push(struct (t, []))
+        while pending.Count > 0 do
+            let struct (term, parents) = pending.Pop()
+            let push child = pending.Push(struct (child, parents))
+            try
+                match term with
+                | C.THalt e | C.TIfTaggedBool(e,_,_) | C.TIfRawBool(e,_,_) -> validateExpr boxedSet0 false e
+                | C.TSeq(ss,_) -> List.iter (validateStmt boxedSet0 boxNameSet0) ss
+                | C.TBreak(_,xs) | C.TContinue(_,xs) | C.TReturn xs | C.TThrow(_,xs) -> List.iter (validateExpr boxedSet0 false) xs
+                | _ -> ()
+                match term with
+                | C.TLetRec(fs,b) ->
+                    push b
+                    for f in List.rev fs do pending.Push(struct (f.Body, f.Name :: parents))
+                | _ -> Walk.pushTerms push false term
+            with ex ->
+                if List.isEmpty parents then reraise()
+                let message = System.Text.StringBuilder(ex.Message)
+                for f in parents do message.AppendFormat("\nin function '{0}'", Ident.toLabel f) |> ignore
+                failwith (message.ToString())
 
-let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
-    match e with
-    | C.EVar v ->
-        match Map.tryFind v ctx.EnvVars with
-        | Some slot ->
-            if Map.containsKey v ctx.BoxedVars then wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
-            else C.EEnvGet slot
-        | None ->
-            match Map.tryFind v ctx.BoxedVars with
-            | Some boxName ->
-                match Map.tryFind boxName ctx.EnvVars with
-                | Some slot -> wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
-                | None -> wrapBoxLoad v (C.ELoadBox(C.EVar boxName))
+let private rewriteOperands = function
+    | C.EBuiltin _ -> []
+    | C.ECall(C.EFuncAddr _,xs) | C.ECall(C.ELit _,xs) | C.EJsCall(C.EFuncAddr _,xs)
+    | C.EPlainClosureCall(C.EFuncAddr _,xs,_) -> xs
+    // These calls decide the call form from the original callee *after*
+    // rewriting their arguments; a computed callee is visited last.
+    | C.ECall(f,xs) | C.EJsCall(f,xs) | C.EPlainClosureCall(f,xs,_) -> xs @ [f]
+    | e -> Walk.operands e
+
+let private rewriteExpr (ctx: RewriteCtx) e =
+    let rebuild re e =
+        match e with
+        | C.EVar v ->
+            match Map.tryFind v ctx.EnvVars with
+            | Some slot ->
+                if Map.containsKey v ctx.BoxedVars then wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
+                else C.EEnvGet slot
             | None ->
-            // EVar for a sibling LetRec function name (e.g., `new Constructor()` compiles
-            // via compileExpr producing EVar, not EFuncAddr). Resolve the same way as
-            // EFuncAddr in non-call position — return the closure object.
-            if ctx.CurrentFunc = Some v && ctx.IsEscaping then
+                match Map.tryFind v ctx.BoxedVars with
+                | Some boxName ->
+                    match Map.tryFind boxName ctx.EnvVars with
+                    | Some slot -> wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
+                    | None -> wrapBoxLoad v (C.ELoadBox(C.EVar boxName))
+                | None ->
+                // EVar for a sibling LetRec function name (e.g., `new Constructor()` compiles
+                // via compileExpr producing EVar, not EFuncAddr). Resolve the same way as
+                // EFuncAddr in non-call position — return the closure object.
+                if ctx.CurrentFunc = Some v && ctx.IsEscaping then
+                    C.EVar envIdent
+                else
+                match Map.tryFind v ctx.ClosureVars with
+                | Some closVar -> C.EVar closVar
+                | None ->
+                match Map.tryFind v ctx.SiblingClosureBoxSlots with
+                | Some slot when ctx.IsEscaping -> C.ELoadBox(C.EEnvGet slot)
+                | _ ->
+                match Map.tryFind v ctx.SiblingClosureBoxVars with
+                | Some boxVar -> C.ELoadBox(C.EVar boxVar)
+                | None ->
+                match Map.tryFind v ctx.EscapingSiblingCaptures with
+                | Some captures ->
+                    let captureExprs = captures |> List.map (resolveForCapture ctx)
+                    C.EMakeClosure(v, captureExprs)
+                | None -> e
+        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
+        // EFuncAddr in non-call position — rewrite to closure variable when escaping
+        | C.EFuncAddr name ->
+            // Self-reference in value position: env IS the closure for the current function.
+            // Without this, EFuncAddr returns a raw code address that segfaults when called
+            // via EInternalClosureCall (e.g., passing `next` to a callback: `fn(next)`).
+            if ctx.CurrentFunc = Some name && ctx.IsEscaping then
                 C.EVar envIdent
             else
-            match Map.tryFind v ctx.ClosureVars with
+            match Map.tryFind name ctx.ClosureVars with
             | Some closVar -> C.EVar closVar
             | None ->
-            match Map.tryFind v ctx.SiblingClosureBoxSlots with
-            | Some slot when ctx.IsEscaping -> C.ELoadBox(C.EEnvGet slot)
+                // Check if sibling closure is available via boxed env slot (escaping context)
+                // or via box variable (non-escaping context). This ensures we get the SAME
+                // closure object (not a fresh copy) so property mutations are shared.
+                match Map.tryFind name ctx.SiblingClosureBoxSlots with
+                | Some slot when ctx.IsEscaping -> C.ELoadBox(C.EEnvGet slot)
+                | _ ->
+                match Map.tryFind name ctx.SiblingClosureBoxVars with
+                | Some boxVar -> C.ELoadBox(C.EVar boxVar)
+                | None ->
+                // Check if target is an escaping sibling — create inline closure
+                match Map.tryFind name ctx.EscapingSiblingCaptures with
+                | Some captures ->
+                    let captureExprs = captures |> List.map (resolveForCapture ctx)
+                    C.EMakeClosure(name, captureExprs)
+                | None -> e
+        | C.EEnvGet _ -> e
+        | C.EPrim(op, args) -> C.EPrim(op, args |> List.map re)
+        | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map re)
+        | C.ELoad(w, k, ptr) -> C.ELoad(w, k, re ptr)
+        | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
+        | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
+        | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map re)
+        | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
+        | C.ECall(f, args) ->
+            let args' = args |> List.map re
+            let result = callResult ctx ValueNone f
+            match f with
+            | C.EFuncAddr name ->
+                // Self-recursive calls — pass env through
+                if ctx.CurrentFunc = Some name && ctx.IsEscaping then
+                    C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
+                else
+                    // Check if target has a closure variable (body continuation scope)
+                    match Map.tryFind name ctx.ClosureVars with
+                    | Some closVar ->
+                        C.EInternalClosureCall(C.EVar closVar, args', result)
+                    | None ->
+                        // Check if target is an escaping sibling in the same TLetRec group
+                        match Map.tryFind name ctx.EscapingSiblingCaptures with
+                        | Some _ when ctx.IsEscaping ->
+                            // Escaping sibling call from an escaping function body:
+                            // siblings in the group share env layout, so reuse current env
+                            // and call target directly instead of synthesizing inline closures.
+                            C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
+                        | Some captures ->
+                            // Non-escaping context: materialize inline closure for sibling target.
+                            let captureExprs = captures |> List.map (resolveForCapture ctx)
+                            C.EInternalClosureCall(C.EMakeClosure(name, captureExprs), args', result)
+                        | None ->
+                            C.ECall(C.EFuncAddr name, args')
+            | C.EVar _ ->
+                // Opaque compiler-internal callee values use the internal closure-object ABI.
+                C.EInternalClosureCall(re f, args', result)
+            | C.ELit _ ->
+                // Literal callee = raw code address from callIndirect — NOT a closure.
+                // Preserve as ECall so it lowers to CallIndirect, not ClosureCall.
+                C.ECall(f, args')
             | _ ->
-            match Map.tryFind v ctx.SiblingClosureBoxVars with
-            | Some boxVar -> C.ELoadBox(C.EVar boxVar)
-            | None ->
-            match Map.tryFind v ctx.EscapingSiblingCaptures with
-            | Some captures ->
-                let captureExprs = captures |> List.map (resolveForCapture ctx)
-                C.EMakeClosure(v, captureExprs)
-            | None -> e
-    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
-    // EFuncAddr in non-call position — rewrite to closure variable when escaping
-    | C.EFuncAddr name ->
-        // Self-reference in value position: env IS the closure for the current function.
-        // Without this, EFuncAddr returns a raw code address that segfaults when called
-        // via EInternalClosureCall (e.g., passing `next` to a callback: `fn(next)`).
-        if ctx.CurrentFunc = Some name && ctx.IsEscaping then
-            C.EVar envIdent
-        else
-        match Map.tryFind name ctx.ClosureVars with
-        | Some closVar -> C.EVar closVar
-        | None ->
-            // Check if sibling closure is available via boxed env slot (escaping context)
-            // or via box variable (non-escaping context). This ensures we get the SAME
-            // closure object (not a fresh copy) so property mutations are shared.
-            match Map.tryFind name ctx.SiblingClosureBoxSlots with
-            | Some slot when ctx.IsEscaping -> C.ELoadBox(C.EEnvGet slot)
+                // Computed compiler-internal callees use the internal closure-object ABI.
+                C.EInternalClosureCall(re f, args', result)
+        | C.ERuntimeCall(f, args) ->
+            C.ERuntimeCall(re f, args |> List.map re)
+        | C.EJsCall(f, args) ->
+            let args' = args |> List.map re
+            match f with
+            | C.EFuncAddr name ->
+                if ctx.CurrentFunc = Some name && ctx.IsEscaping then
+                    C.EJsCall(C.EFuncAddr name, insertEnvArg ctx name args')
+                else
+                    match Map.tryFind name ctx.ClosureVars with
+                    | Some closVar ->
+                        C.EJsClosureCall(C.EVar closVar, args')
+                    | None ->
+                        match Map.tryFind name ctx.EscapingSiblingCaptures with
+                        | Some _ when ctx.IsEscaping ->
+                            C.EJsCall(C.EFuncAddr name, insertEnvArg ctx name args')
+                        | Some captures ->
+                            let captureExprs = captures |> List.map (resolveForCapture ctx)
+                            C.EJsClosureCall(C.EMakeClosure(name, captureExprs), args')
+                        | None ->
+                            C.EJsCall(C.EFuncAddr name, args')
             | _ ->
-            match Map.tryFind name ctx.SiblingClosureBoxVars with
-            | Some boxVar -> C.ELoadBox(C.EVar boxVar)
-            | None ->
-            // Check if target is an escaping sibling — create inline closure
-            match Map.tryFind name ctx.EscapingSiblingCaptures with
-            | Some captures ->
-                let captureExprs = captures |> List.map (resolveForCapture ctx)
-                C.EMakeClosure(name, captureExprs)
-            | None -> e
-    | C.EEnvGet _ -> e
-    | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteExpr ctx))
-    | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteExpr ctx))
-    | C.ELoad(w, k, ptr) -> C.ELoad(w, k, rewriteExpr ctx ptr)
-    | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteExpr ctx obj, prop)
-    | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteExpr ctx obj, rewriteExpr ctx key)
-    | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteExpr ctx))
-    | C.EICGet(obj, h, ic) -> C.EICGet(rewriteExpr ctx obj, h, ic)
-    | C.ECall(f, args) ->
-        let args' = args |> List.map (rewriteExpr ctx)
-        let result = callResult ctx ValueNone f
-        match f with
-        | C.EFuncAddr name ->
-            // Self-recursive calls — pass env through
-            if ctx.CurrentFunc = Some name && ctx.IsEscaping then
-                C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
-            else
-                // Check if target has a closure variable (body continuation scope)
-                match Map.tryFind name ctx.ClosureVars with
-                | Some closVar ->
-                    C.EInternalClosureCall(C.EVar closVar, args', result)
-                | None ->
-                    // Check if target is an escaping sibling in the same TLetRec group
-                    match Map.tryFind name ctx.EscapingSiblingCaptures with
-                    | Some _ when ctx.IsEscaping ->
-                        // Escaping sibling call from an escaping function body:
-                        // siblings in the group share env layout, so reuse current env
-                        // and call target directly instead of synthesizing inline closures.
-                        C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
-                    | Some captures ->
-                        // Non-escaping context: materialize inline closure for sibling target.
-                        let captureExprs = captures |> List.map (resolveForCapture ctx)
-                        C.EInternalClosureCall(C.EMakeClosure(name, captureExprs), args', result)
+                C.EJsClosureCall(re f, args')
+        | C.EJsClosureCall(clo, args) ->
+            C.EJsClosureCall(re clo, args |> List.map re)
+        | C.EInternalClosureCall(clo, args, result) ->
+            C.EInternalClosureCall(re clo, args |> List.map re, callResult ctx result clo)
+        | C.EPlainClosureCall(clo, args, result) ->
+            let args' = args |> List.map re
+            match clo with
+            | C.EFuncAddr name ->
+                if ctx.CurrentFunc = Some name && ctx.IsEscaping then
+                    C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
+                else
+                    match Map.tryFind name ctx.ClosureVars with
+                    | Some closVar ->
+                        C.ECall(C.EFuncAddr name, insertEnvArgExpr ctx name (C.EVar closVar) args')
                     | None ->
-                        C.ECall(C.EFuncAddr name, args')
-        | C.EVar _ ->
-            // Opaque compiler-internal callee values use the internal closure-object ABI.
-            C.EInternalClosureCall(rewriteExpr ctx f, args', result)
-        | C.ELit _ ->
-            // Literal callee = raw code address from callIndirect — NOT a closure.
-            // Preserve as ECall so it lowers to CallIndirect, not ClosureCall.
-            C.ECall(f, args')
-        | _ ->
-            // Computed compiler-internal callees use the internal closure-object ABI.
-            C.EInternalClosureCall(rewriteExpr ctx f, args', result)
-    | C.ERuntimeCall(f, args) ->
-        C.ERuntimeCall(rewriteExpr ctx f, args |> List.map (rewriteExpr ctx))
-    | C.EJsCall(f, args) ->
-        let args' = args |> List.map (rewriteExpr ctx)
-        match f with
-        | C.EFuncAddr name ->
-            if ctx.CurrentFunc = Some name && ctx.IsEscaping then
-                C.EJsCall(C.EFuncAddr name, insertEnvArg ctx name args')
-            else
-                match Map.tryFind name ctx.ClosureVars with
-                | Some closVar ->
-                    C.EJsClosureCall(C.EVar closVar, args')
-                | None ->
-                    match Map.tryFind name ctx.EscapingSiblingCaptures with
-                    | Some _ when ctx.IsEscaping ->
-                        C.EJsCall(C.EFuncAddr name, insertEnvArg ctx name args')
-                    | Some captures ->
-                        let captureExprs = captures |> List.map (resolveForCapture ctx)
-                        C.EJsClosureCall(C.EMakeClosure(name, captureExprs), args')
-                    | None ->
-                        C.EJsCall(C.EFuncAddr name, args')
-        | _ ->
-            C.EJsClosureCall(rewriteExpr ctx f, args')
-    | C.EJsClosureCall(clo, args) ->
-        C.EJsClosureCall(rewriteExpr ctx clo, args |> List.map (rewriteExpr ctx))
-    | C.EInternalClosureCall(clo, args, result) ->
-        C.EInternalClosureCall(rewriteExpr ctx clo, args |> List.map (rewriteExpr ctx), callResult ctx result clo)
-    | C.EPlainClosureCall(clo, args, result) ->
-        let args' = args |> List.map (rewriteExpr ctx)
-        match clo with
-        | C.EFuncAddr name ->
-            if ctx.CurrentFunc = Some name && ctx.IsEscaping then
-                C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
-            else
-                match Map.tryFind name ctx.ClosureVars with
-                | Some closVar ->
-                    C.ECall(C.EFuncAddr name, insertEnvArgExpr ctx name (C.EVar closVar) args')
-                | None ->
-                    match Map.tryFind name ctx.EscapingSiblingCaptures with
-                    | Some _ when ctx.IsEscaping ->
-                        C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
-                    | Some captures ->
-                        let captureExprs = captures |> List.map (resolveForCapture ctx)
-                        namedClosureCall ctx name (C.EMakeClosure(name, captureExprs)) args'
-                    | None ->
-                        C.ECall(C.EFuncAddr name, args')
-        | _ ->
-            C.EPlainClosureCall(rewriteExpr ctx clo, args', callResult ctx result clo)
-    | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
-    | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map (rewriteExpr ctx))
-    | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteExpr ctx))
-    | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map (rewriteExpr ctx))
-    | C.EAllocBox e -> C.EAllocBox(rewriteExpr ctx e)
-    | C.ELoadBox e -> C.ELoadBox(rewriteExpr ctx e)
+                        match Map.tryFind name ctx.EscapingSiblingCaptures with
+                        | Some _ when ctx.IsEscaping ->
+                            C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
+                        | Some captures ->
+                            let captureExprs = captures |> List.map (resolveForCapture ctx)
+                            namedClosureCall ctx name (C.EMakeClosure(name, captureExprs)) args'
+                        | None ->
+                            C.ECall(C.EFuncAddr name, args')
+            | _ ->
+                C.EPlainClosureCall(re clo, args', callResult ctx result clo)
+        | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
+        | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map re)
+        | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map re)
+        | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map re)
+        | C.EAllocBox e -> C.EAllocBox(re e)
+        | C.ELoadBox e -> C.ELoadBox(re e)
+    Walk.mapExpr rewriteOperands rebuild e
 
 let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
     match s with
@@ -1082,58 +1050,6 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
     | C.SJsPropSetDyn(obj, key, v) -> C.SJsPropSetDyn(rewriteExpr ctx obj, rewriteExpr ctx key, rewriteExpr ctx v)
     | C.SStoreBox(b, v) -> C.SStoreBox(rewriteExpr ctx b, rewriteExpr ctx v)
 
-/// Fast-path rewrite for escaping singleton wrappers with no captures/boxes/env state.
-/// In this shape, closure conversion only needs to:
-/// - rewrite self references to the closure/env object
-/// - thread env through self-recursive direct calls
-/// - recursively process nested TLetRec groups
-/// Everything else can remain structurally unchanged.
-/// What a call of `callee` returns in a function whose only function in scope is itself (`selfName`).
-let private selfCallResult (selfName: Ident) (stated: ValueKind voption) (callee: C.Expr) : ValueKind voption =
-    match stated, callee with
-    | ValueNone, (C.EFuncAddr name | C.EVar name) when name = selfName -> Ident.kind selfName
-    | _ -> stated
-
-let rec private rewriteSelfOnlyExpr (selfName: Ident) (selfConv: FunConv) (e: C.Expr) : C.Expr =
-    match e with
-    | C.EVar v when v = selfName -> C.EVar envIdent
-    | C.EFuncAddr name when name = selfName -> C.EVar envIdent
-    | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.ELoad(w, k, ptr) -> C.ELoad(w, k, rewriteSelfOnlyExpr selfName selfConv ptr)
-    | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteSelfOnlyExpr selfName selfConv obj, prop)
-    | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteSelfOnlyExpr selfName selfConv obj, rewriteSelfOnlyExpr selfName selfConv key)
-    | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EICGet(obj, h, ic) -> C.EICGet(rewriteSelfOnlyExpr selfName selfConv obj, h, ic)
-    | C.ECall(C.EFuncAddr name, args) when name = selfName ->
-        let args' = args |> List.map (rewriteSelfOnlyExpr selfName selfConv)
-        C.ECall(C.EFuncAddr name, insertEnvArgForConv selfConv args')
-    | C.EJsCall(C.EFuncAddr name, args) when name = selfName ->
-        let args' = args |> List.map (rewriteSelfOnlyExpr selfName selfConv)
-        C.EJsCall(C.EFuncAddr name, insertEnvArgForConv selfConv args')
-    | C.ECall(f, args) -> C.ECall(rewriteSelfOnlyExpr selfName selfConv f, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.ERuntimeCall(f, args) -> C.ERuntimeCall(rewriteSelfOnlyExpr selfName selfConv f, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EJsCall(f, args) -> C.EJsCall(rewriteSelfOnlyExpr selfName selfConv f, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EJsClosureCall(clo, args) ->
-        C.EJsClosureCall(rewriteSelfOnlyExpr selfName selfConv clo, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EInternalClosureCall(clo, args, result) ->
-        C.EInternalClosureCall(rewriteSelfOnlyExpr selfName selfConv clo, args |> List.map (rewriteSelfOnlyExpr selfName selfConv), selfCallResult selfName result clo)
-    | C.EPlainClosureCall(clo, args, result) ->
-        let args' = args |> List.map (rewriteSelfOnlyExpr selfName selfConv)
-        match clo with
-        | C.EFuncAddr name when name = selfName ->
-            C.ECall(C.EFuncAddr name, insertEnvArgForConv selfConv args')
-        | C.EFuncAddr name ->
-            C.ECall(C.EFuncAddr name, args')
-        | _ ->
-            C.EPlainClosureCall(rewriteSelfOnlyExpr selfName selfConv clo, args', selfCallResult selfName result clo)
-    | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
-    | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EAllocBox e -> C.EAllocBox(rewriteSelfOnlyExpr selfName selfConv e)
-    | C.ELoadBox e -> C.ELoadBox(rewriteSelfOnlyExpr selfName selfConv e)
-    | _ -> e
 
 // ============================================================================
 // Pre-replacement of EFuncAddr → EVar for outer sibling closures
@@ -1146,39 +1062,44 @@ let rec private rewriteSelfOnlyExpr (selfName: Ident) (selfConv: FunConv) (e: C.
 /// sibling closure from the callee's capture list is only valid in scopes where
 /// every capture is directly available; nested callers generally only have the
 /// closure value itself.
-let rec private preSibExpr (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (e: C.Expr) : C.Expr =
-    let r = preSibExpr ctx m
-    match e with
-    | C.EFuncAddr name ->
-        match Map.tryFind name m with
-        | Some v -> C.EVar v
-        | None -> e
-    | C.ECall(C.EFuncAddr name, args) when Map.containsKey name m ->
-        C.EInternalClosureCall(C.EVar(Map.find name m), List.map r args, callResult ctx ValueNone (C.EFuncAddr name))
-    | C.ERuntimeCall(f, args) -> C.ERuntimeCall(r f, List.map r args)
-    | C.EJsCall(C.EFuncAddr name, args) when Map.containsKey name m ->
-        C.EJsClosureCall(C.EVar(Map.find name m), List.map r args)
-    | C.EPlainClosureCall(C.EFuncAddr name, args, _) when Map.containsKey name m ->
-        namedClosureCall ctx name (C.EVar(Map.find name m)) (List.map r args)
-    | C.ECall(f, args) -> C.ECall(r f, List.map r args)
-    | C.EJsCall(f, args) -> C.EJsCall(r f, List.map r args)
-    | C.EJsClosureCall(f, args) -> C.EJsClosureCall(r f, List.map r args)
-    | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(r f, List.map r args, callResult ctx result f)
-    | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(r f, List.map r args, callResult ctx result f)
-    | C.EPrim(op, args) -> C.EPrim(op, List.map r args)
-    | C.EJsPrim(op, args) -> C.EJsPrim(op, List.map r args)
-    | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
-    | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, List.map r args)
-    | C.EIntrinsic(i, args) -> C.EIntrinsic(i, List.map r args)
-    | C.EJsNewArray elems -> C.EJsNewArray(List.map r elems)
-    | C.ELoad(w, k, p) -> C.ELoad(w, k, r p)
-    | C.EJsPropGet(o, p) -> C.EJsPropGet(r o, p)
-    | C.EJsPropGetDyn(o, k) -> C.EJsPropGetDyn(r o, r k)
-    | C.EICGet(o, h, ic) -> C.EICGet(r o, h, ic)
-    | C.EAllocBox e -> C.EAllocBox(r e)
-    | C.ELoadBox e -> C.ELoadBox(r e)
-    | C.EMakeClosure(n, c) -> C.EMakeClosure(n, List.map r c)
-    | _ -> e
+let private preSibExpr (ctx: RewriteCtx) (m: Map<Ident, C.Var>) e =
+    let children = function
+        | C.EBuiltin _ -> []
+        | C.ECall(C.EFuncAddr n,xs) | C.EJsCall(C.EFuncAddr n,xs) | C.EPlainClosureCall(C.EFuncAddr n,xs,_) when m.ContainsKey n -> xs
+        | x -> Walk.operands x
+    let rebuild r e =
+        match e with
+        | C.EFuncAddr name ->
+            match Map.tryFind name m with
+            | Some v -> C.EVar v
+            | None -> e
+        | C.ECall(C.EFuncAddr name, args) when Map.containsKey name m ->
+            C.EInternalClosureCall(C.EVar(Map.find name m), List.map r args, callResult ctx ValueNone (C.EFuncAddr name))
+        | C.ERuntimeCall(f, args) -> C.ERuntimeCall(r f, List.map r args)
+        | C.EJsCall(C.EFuncAddr name, args) when Map.containsKey name m ->
+            C.EJsClosureCall(C.EVar(Map.find name m), List.map r args)
+        | C.EPlainClosureCall(C.EFuncAddr name, args, _) when Map.containsKey name m ->
+            namedClosureCall ctx name (C.EVar(Map.find name m)) (List.map r args)
+        | C.ECall(f, args) -> C.ECall(r f, List.map r args)
+        | C.EJsCall(f, args) -> C.EJsCall(r f, List.map r args)
+        | C.EJsClosureCall(f, args) -> C.EJsClosureCall(r f, List.map r args)
+        | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(r f, List.map r args, callResult ctx result f)
+        | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(r f, List.map r args, callResult ctx result f)
+        | C.EPrim(op, args) -> C.EPrim(op, List.map r args)
+        | C.EJsPrim(op, args) -> C.EJsPrim(op, List.map r args)
+        | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
+        | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, List.map r args)
+        | C.EIntrinsic(i, args) -> C.EIntrinsic(i, List.map r args)
+        | C.EJsNewArray elems -> C.EJsNewArray(List.map r elems)
+        | C.ELoad(w, k, p) -> C.ELoad(w, k, r p)
+        | C.EJsPropGet(o, p) -> C.EJsPropGet(r o, p)
+        | C.EJsPropGetDyn(o, k) -> C.EJsPropGetDyn(r o, r k)
+        | C.EICGet(o, h, ic) -> C.EICGet(r o, h, ic)
+        | C.EAllocBox e -> C.EAllocBox(r e)
+        | C.ELoadBox e -> C.ELoadBox(r e)
+        | C.EMakeClosure(n, c) -> C.EMakeClosure(n, List.map r c)
+        | _ -> e
+    Walk.mapExpr children rebuild e
 
 let private preSibStmt (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (s: C.Stmt) : C.Stmt =
     let r = preSibExpr ctx m
@@ -1193,53 +1114,13 @@ let private preSibStmt (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (s: C.Stmt) : C.
     | C.SJsPropSetDyn(o, k, v) -> C.SJsPropSetDyn(r o, r k, r v)
     | C.SStoreBox(b, v) -> C.SStoreBox(r b, r v)
 
-let rec private preSibTerm (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (t: C.Term) : C.Term =
-    // A term that names none of the replaced functions (and assigns none of them) is returned
-    // as it is: every nested TLetRec of an escaping function re-applies the enclosing map to the
-    // rest of the function, which made this quadratic in the number of local functions, and an
-    // unchanged term keeps its identity for the memoized analyses above.
-    let mentions () =
+let private preSibTerm (ctx: RewriteCtx) (m: Map<Ident, C.Var>) t =
+    let skip t =
+        if Map.isEmpty m then true else
         let addrs = allFuncAddrsTerm t
         let sets = setTargetsTerm t
-        m |> Map.exists (fun name _ -> addrs.Contains name || sets.Contains name)
-    if Map.isEmpty m || not (mentions ()) then t
-    else
-    let re = preSibExpr ctx m
-    let rt = preSibTerm ctx m
-    match t with
-    | C.THalt e -> C.THalt(re e)
-    | C.TSeq(stmts, term) -> C.TSeq(List.map (preSibStmt ctx m) stmts, rt term)
-    | C.TSeqTerm _ ->
-        let parts = ResizeArray<C.Term>()
-        let work = System.Collections.Generic.Stack<C.Term>()
-        work.Push(t)
-        while work.Count > 0 do
-            match work.Pop() with
-            | C.TSeqTerm(t1, t2) ->
-                work.Push(t2)
-                work.Push(t1)
-            | part ->
-                parts.Add(part)
-
-        let rewritten = ResizeArray<C.Term>(parts.Count)
-        for part in parts do
-            rewritten.Add(rt part)
-
-        let mutable result = rewritten.[rewritten.Count - 1]
-        for i = rewritten.Count - 2 downto 0 do
-            result <- C.TSeqTerm(rewritten.[i], result)
-        result
-    | C.TIfTaggedBool(c, th, el) -> C.TIfTaggedBool(re c, rt th, rt el)
-    | C.TIfRawBool(c, th, el) -> C.TIfRawBool(re c, rt th, rt el)
-    | C.TBlock b -> C.TBlock(rt b)
-    | C.TLoop b -> C.TLoop(rt b)
-    | C.TBreak(n, vs) -> C.TBreak(n, List.map re vs)
-    | C.TContinue(n, vs) -> C.TContinue(n, List.map re vs)
-    | C.TReturn vs -> C.TReturn(List.map re vs)
-    | C.TThrow(tag, vs) -> C.TThrow(tag, List.map re vs)
-    | C.TLetRec(funs, body) ->
-        C.TLetRec(funs |> List.map (fun f -> { f with Body = rt f.Body }), rt body)
-    | C.TTry(body, exn, handler) -> C.TTry(rt body, exn, rt handler)
+        not (m |> Map.exists (fun name _ -> addrs.Contains name || sets.Contains name))
+    Walk.mapFlatTerm true skip (preSibExpr ctx m) (preSibStmt ctx m) id t
 
 // ----------------------------------------------------------------------------
 // Pending sibling pre-replacement
@@ -1310,36 +1191,21 @@ let private sibComputeFunFreeVars (ctx: RewriteCtx) (funs: C.FunDef list) : Map<
             (f.Name, setMinus (sibFreeVars ctx f.Body) localBound))
         |> Map.ofList
 
-let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
-    match t with
-    | C.THalt e -> C.THalt(rewriteExpr ctx (sibExpr ctx e))
-    | C.TSeq(stmts, (C.TSeq _ as tail)) ->
-        // Statements in the tail can discover a box needed by an earlier
-        // prefix, so unwind in the same order as the original recursive walk.
-        let prefixes = ResizeArray<_>()
-        prefixes.Add(struct (stmts, tail))
-        let mutable rest = tail
-        let mutable scanning = true
-        while scanning do
-            match rest with
-            | C.TSeq(stmts, tail) ->
-                prefixes.Add(struct (stmts, tail))
-                rest <- tail
-            | _ -> scanning <- false
-        let mutable result = rewriteTerm ctx rest
-        for i = prefixes.Count - 1 downto 0 do
-            let struct (stmts, originalTail) = prefixes.[i]
-            result <- rewritePrefixStmts ctx stmts originalTail result
-        result
-    | C.TSeq(stmts, tail) -> rewritePrefixStmts ctx stmts tail (rewriteTerm ctx tail)
-    | _ -> rewriteNonSeqTerm ctx t
+// Each sequence frame is one suspended rewrite phase: its yielded child is
+// run by the driver, never by invoking a nested enumerator on the CLR stack.
+type private RewriteStep =
+    | Rewrite of RewriteCtx * C.Term
+    | Group of Set<Ident> * RewriteCtx * C.FunDef list * C.Term
+    | Prefix of RewriteCtx * C.Stmt list * C.Term
+    | WrapPrefix of C.Stmt list
+    | Resume of System.Collections.Generic.IEnumerator<RewriteStep>
 
-and private rewritePrefixStmts ctx stmts term tail =
+let private rewritePrefixStmts ctx stmts =
         let pending =
             [ for kv in ctx.BoxAccum do
                 if not (Map.containsKey kv.Key ctx.BoxedVars) then yield kv.Key, kv.Value ]
         if pending.IsEmpty then
-            C.TSeq(stmts |> List.map (fun s -> rewriteStmt ctx (sibStmt ctx s)), tail)
+            struct (stmts |> List.map (fun s -> rewriteStmt ctx (sibStmt ctx s)), None)
         else
             let uses, definitions =
                 stmts |> List.fold (fun (uses, definitions) statement ->
@@ -1352,7 +1218,7 @@ and private rewritePrefixStmts ctx stmts term tail =
             let prefixVars = Set.union uses definitions
             let boxes = pending |> List.filter (fun (variable, _) -> Set.contains variable prefixVars)
             if boxes.IsEmpty then
-                C.TSeq(stmts |> List.map (fun s -> rewriteStmt ctx (sibStmt ctx s)), tail)
+                struct (stmts |> List.map (fun s -> rewriteStmt ctx (sibStmt ctx s)), None)
             else
                 let boxed = boxes |> List.fold (fun vars (variable, box) -> Map.add variable box vars) ctx.BoxedVars
                 let updatedCtx = { ctx with BoxedVars = boxed }
@@ -1363,9 +1229,9 @@ and private rewritePrefixStmts ctx stmts term tail =
                             else rewriteExpr ctx (C.EVar variable)
                         C.SLet(box, C.EAllocBox(wrapBoxInit variable initial)))
                 let prefix = stmts |> List.map (fun s -> rewriteStmt updatedCtx (sibStmt updatedCtx s))
-                C.TSeq(allocations @ prefix, rewriteTerm updatedCtx term)
+                struct (allocations @ prefix, Some updatedCtx)
 
-and private rewriteNonSeqTerm ctx t =
+let private rewriteNonSeqTerm (last: C.Term ref) ctx t : seq<RewriteStep> = seq {
     match t with
     | C.THalt _ | C.TSeq _ -> invalidOp "Expected non-sequential closure conversion term"
     | C.TSeqTerm _ ->
@@ -1388,84 +1254,39 @@ and private rewriteNonSeqTerm ctx t =
             ctx.BoxAccum
             |> Seq.exists (fun kv -> not (Map.containsKey kv.Key ctx.BoxedVars))
 
-        let rewriteChain (baseCtx: RewriteCtx) : struct (ResizeArray<C.Term> * int) =
-            let rewritten = ResizeArray<C.Term>(parts.Count)
-            let mutable curCtx = baseCtx
-            let mutable lastNewBoxPart = -1
-            for part in parts do
-                let partIndex = rewritten.Count
-                rewritten.Add(rewriteTerm curCtx part)
-                if curCtx.BoxAccum.Count > 0 then
-                    let mutable newBoxed = curCtx.BoxedVars
-                    let mutable anyNew = false
-                    for kv in curCtx.BoxAccum do
-                        if not (Map.containsKey kv.Key newBoxed) then
-                            newBoxed <- Map.add kv.Key kv.Value newBoxed
-                            anyNew <- true
-                            if not (Map.containsKey kv.Key baseCtx.BoxedVars) then
-                                lastNewBoxPart <- partIndex
-                    if anyNew then curCtx <- { curCtx with BoxedVars = newBoxed }
-            struct (rewritten, lastNewBoxPart)
-
-        let rewritePrefix (baseCtx: RewriteCtx) (count: int) : ResizeArray<C.Term> =
-            let rewritten = ResizeArray<C.Term>(count)
-            let mutable curCtx = baseCtx
-            for i = 0 to count - 1 do
-                rewritten.Add(rewriteTerm curCtx parts.[i])
-                if curCtx.BoxAccum.Count > 0 then
-                    let mutable newBoxed = curCtx.BoxedVars
-                    let mutable anyNew = false
-                    for kv in curCtx.BoxAccum do
-                        if not (Map.containsKey kv.Key newBoxed) then
-                            newBoxed <- Map.add kv.Key kv.Value newBoxed
-                            anyNew <- true
-                    if anyNew then curCtx <- { curCtx with BoxedVars = newBoxed }
-            rewritten
-
-        let struct (firstPass, lastNewBoxPart) = rewriteChain ctx
+        let firstPass = ResizeArray<C.Term>(parts.Count)
+        let mutable lastNewBoxPart = -1
+        let mutable curCtx = ctx
+        let propagate (baseCtx: RewriteCtx) partIndex =
+            let mutable boxed = curCtx.BoxedVars
+            for kv in curCtx.BoxAccum do
+                if not (Map.containsKey kv.Key boxed) then
+                    boxed <- Map.add kv.Key kv.Value boxed
+                    if not (Map.containsKey kv.Key baseCtx.BoxedVars) then lastNewBoxPart <- partIndex
+            if not (obj.ReferenceEquals(curCtx.BoxedVars, boxed)) then
+                curCtx <- { curCtx with BoxedVars = boxed }
+        for part in parts do
+            yield Rewrite(curCtx,part)
+            firstPass.Add last.Value
+            if curCtx.BoxAccum.Count > 0 then propagate ctx (firstPass.Count - 1)
         let newBoxEntries =
             [ for kv in ctx.BoxAccum do
-                if not (Map.containsKey kv.Key ctx.BoxedVars) then
-                    yield (kv.Key, kv.Value) ]
-        let finalParts =
-            if newBoxEntries.IsEmpty then
-                firstPass
-            elif earlyRound && obj.ReferenceEquals(ctx.BoxAccum, rootBoxAccum) then
-                // A new box of the top-level scope: this round's term is discarded, and the next
-                // round rewrites the original with the box seeded. Rewriting the chain again
-                // here only finds boxes that round finds too, and in a chain nested at every
-                // local function (the thin DOM install) it was most of the conversion.
-                firstPass
-            else
-                let updatedBoxed =
-                    newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
-                let updatedCtx = { ctx with BoxedVars = updatedBoxed }
-                let rewritePrefixCount =
-                    if hasPendingBoxesAtEntry then parts.Count
-                    // A box introduced by a later sibling can affect any earlier sibling.
-                    // Siblings after the last new box already saw the final boxed context.
-                    // The sibling that introduced the box is rewritten too: its first-pass
-                    // form allocates the box itself, from the variable's unboxed value, and
-                    // the box hoisted below would be shadowed by that second, stale one
-                    // (a closure captured `undefined` instead of what the earlier siblings
-                    // stored).
-                    elif lastNewBoxPart < 0 then 0
-                    else lastNewBoxPart + 1
-                if rewritePrefixCount = 0 then
-                    firstPass
-                else
-                    let prefix = rewritePrefix updatedCtx rewritePrefixCount
-                    let finalParts = ResizeArray<C.Term>(parts.Count)
-                    for i = 0 to parts.Count - 1 do
-                        if i < rewritePrefixCount then finalParts.Add(prefix.[i])
-                        else finalParts.Add(firstPass.[i])
-                    finalParts
-
+                if not (Map.containsKey kv.Key ctx.BoxedVars) then yield (kv.Key,kv.Value) ]
+        if not newBoxEntries.IsEmpty && not (earlyRound && obj.ReferenceEquals(ctx.BoxAccum,rootBoxAccum)) then
+            let boxed = newBoxEntries |> List.fold (fun acc (k,v) -> Map.add k v acc) ctx.BoxedVars
+            let updated = { ctx with BoxedVars = boxed }
+            let count = if hasPendingBoxesAtEntry then parts.Count else lastNewBoxPart + 1
+            curCtx <- updated
+            for i = 0 to count - 1 do
+                yield Rewrite(curCtx,parts.[i])
+                firstPass.[i] <- last.Value
+                if curCtx.BoxAccum.Count > 0 then propagate updated i
+        let finalParts = firstPass
         let mutable result = finalParts.[finalParts.Count - 1]
         for i = finalParts.Count - 2 downto 0 do
             result <- C.TSeqTerm(finalParts.[i], result)
         if newBoxEntries.IsEmpty then
-            result
+            last.Value <- result
         else
             let chainDefined =
                 parts |> Seq.fold (fun acc part -> Set.union acc (definedVarsTerm part)) Set.empty
@@ -1475,7 +1296,7 @@ and private rewriteNonSeqTerm ctx t =
                         if Set.contains origVar chainDefined then C.EUndefined
                         else rewriteExpr ctx (C.EVar origVar)
                     C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
-            C.TSeq(hoistStmts, result)
+            last.Value <- C.TSeq(hoistStmts, result)
     | (C.TIfTaggedBool(cond, thn, els)
       | C.TIfRawBool(cond, thn, els)) as term ->
         let rebuild cond thn els =
@@ -1489,7 +1310,8 @@ and private rewriteNonSeqTerm ctx t =
         // always defined.  If the branch does run, its allocation overwrites
         // the guard (both closures share the branch-allocated box).
         let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
-        let thn' = rewriteTerm ctx thn
+        yield Rewrite(ctx,thn)
+        let thn' = last.Value
         // Propagate boxing decisions from then-branch to else-branch context
         // (same pattern as TSeqTerm). Without this, assignments to captured
         // variables in the else branch use unboxed slots while reads elsewhere
@@ -1504,13 +1326,14 @@ and private rewriteNonSeqTerm ctx t =
                         anyNew <- true
                 if anyNew then { ctx with BoxedVars = newBoxed } else ctx
             else ctx
-        let els' = rewriteTerm elsCtx els
+        yield Rewrite(elsCtx,els)
+        let els' = last.Value
         let newBoxEntries =
             [ for kv in ctx.BoxAccum do
                 if not (savedKeys.Contains kv.Key) then
                     yield (kv.Key, kv.Value) ]
         if newBoxEntries.IsEmpty then
-            rebuild (rewriteExpr ctx (sibExpr ctx cond)) thn' els'
+            last.Value <- rebuild (rewriteExpr ctx (sibExpr ctx cond)) thn' els'
         else
             // Re-rewrite both branches with the shared boxed context. Without this,
             // a branch that does not introduce the boxing itself can still emit
@@ -1519,42 +1342,47 @@ and private rewriteNonSeqTerm ctx t =
             let updatedBoxed =
                 newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
             let updatedCtx = { ctx with BoxedVars = updatedBoxed }
-            let thn'' = rewriteTerm updatedCtx thn
-            let els'' = rewriteTerm updatedCtx els
+            yield Rewrite(updatedCtx,thn)
+            let thn'' = last.Value
+            yield Rewrite(updatedCtx,els)
+            let els'' = last.Value
             let branchDefined = Set.union (definedVarsTerm thn) (definedVarsTerm els)
             let hoistStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
                 let initExpr =
                     if Set.contains origVar branchDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
-            C.TSeq(hoistStmts, rebuild (rewriteExpr updatedCtx (sibExpr updatedCtx cond)) thn'' els'')
+            last.Value <- C.TSeq(hoistStmts, rebuild (rewriteExpr updatedCtx (sibExpr updatedCtx cond)) thn'' els'')
     | C.TBlock body ->
         // Track boxing introduced inside a block. Blocks execute exactly once,
         // so any required box allocation can be inserted at the block entry.
         let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
-        let body' = rewriteTerm ctx body
+        yield Rewrite(ctx,body)
+        let body' = last.Value
         let newBoxEntries =
             [ for kv in ctx.BoxAccum do
                 if not (savedKeys.Contains kv.Key) then
                     yield (kv.Key, kv.Value) ]
         if newBoxEntries.IsEmpty then
-            C.TBlock(body')
+            last.Value <- C.TBlock(body')
         else
             let updatedCtx =
                 newBoxEntries |> List.fold (fun c (origVar, boxName) ->
                     { c with BoxedVars = Map.add origVar boxName c.BoxedVars }) ctx
-            let body'' = rewriteTerm updatedCtx body
+            yield Rewrite(updatedCtx,body)
+            let body'' = last.Value
             let blockDefined = definedVarsTerm body
             let blockStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
                 let initExpr =
                     if Set.contains origVar blockDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
-            C.TBlock(C.TSeq(blockStmts, body''))
+            last.Value <- C.TBlock(C.TSeq(blockStmts, body''))
     | C.TLoop body ->
         // Track box allocations created inside the loop body.
         let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
-        let body' = rewriteTerm ctx body
+        yield Rewrite(ctx,body)
+        let body' = last.Value
         let newBoxEntries =
             [ for kv in ctx.BoxAccum do
                 if not (savedKeys.Contains kv.Key) then
@@ -1568,11 +1396,11 @@ and private rewriteNonSeqTerm ctx t =
             [ for KeyValue(origVar, boxName) in ctx.BoxedVars do
                 if Set.contains origVar loopBodyDefs then yield (origVar, boxName) ]
         if newBoxEntries.IsEmpty then
-            if inheritedLoopLocal.IsEmpty then C.TLoop(body')
+            if inheritedLoopLocal.IsEmpty then last.Value <- C.TLoop(body')
             else
                 let perIterAllocs = inheritedLoopLocal |> List.map (fun (origVar, boxName) ->
                     C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar C.EUndefined)))
-                C.TLoop(C.TSeq(perIterAllocs, body'))
+                last.Value <- C.TLoop(C.TSeq(perIterAllocs, body'))
         else
             // Partition: variables defined inside the loop body (block-scoped const/let)
             // need a fresh box per iteration. Variables defined outside (var) get one box
@@ -1586,7 +1414,8 @@ and private rewriteNonSeqTerm ctx t =
             let updatedCtx =
                 newBoxEntries |> List.fold (fun c (origVar, boxName) ->
                     { c with BoxedVars = Map.add origVar boxName c.BoxedVars }) ctx
-            let body'' = rewriteTerm updatedCtx body
+            yield Rewrite(updatedCtx,body)
+            let body'' = last.Value
             // Per-iteration box allocations go at the start of the loop body
             let perIterAllocs = loopLocalEntries |> List.map (fun (origVar, boxName) ->
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar C.EUndefined)))
@@ -1596,24 +1425,26 @@ and private rewriteNonSeqTerm ctx t =
             // Outer box allocations are hoisted before the loop
             let hoistStmts = outerEntries |> List.map (fun (origVar, boxName) ->
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar (rewriteExpr ctx (C.EVar origVar)))))
-            if hoistStmts.IsEmpty then C.TLoop(bodyWithPerIter)
-            else C.TSeq(hoistStmts, C.TLoop(bodyWithPerIter))
-    | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
-    | C.TContinue(n, vs) -> C.TContinue(n, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
-    | C.TReturn vs -> C.TReturn(vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
-    | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
+            if hoistStmts.IsEmpty then last.Value <- C.TLoop(bodyWithPerIter)
+            else last.Value <- C.TSeq(hoistStmts, C.TLoop(bodyWithPerIter))
+    | C.TBreak(n, vs) -> last.Value <- C.TBreak(n, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
+    | C.TContinue(n, vs) -> last.Value <- C.TContinue(n, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
+    | C.TReturn vs -> last.Value <- C.TReturn(vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
+    | C.TThrow(tag, vs) -> last.Value <- C.TThrow(tag, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
     | C.TTry(body, exnVar, handler) ->
         // Track boxing introduced by the try body (e.g., from a LetRec with
         // mutable captured variables). The handler also needs to see this boxing,
         // otherwise it reads stale unboxed copies of variables mutated in the body.
         let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
-        let body1 = rewriteTerm ctx body
+        yield Rewrite(ctx,body)
+        let body1 = last.Value
         let newBoxEntries =
             [ for kv in ctx.BoxAccum do
                 if not (savedKeys.Contains kv.Key) then
                     yield (kv.Key, kv.Value) ]
         if newBoxEntries.IsEmpty then
-            C.TTry(body1, exnVar, rewriteTerm ctx handler)
+            yield Rewrite(ctx,handler)
+            last.Value <- C.TTry(body1,exnVar,last.Value)
         else
             // Boxing was introduced inside the try body. Both body and handler
             // need to share the same box variables. Pre-allocate boxes before
@@ -1622,15 +1453,17 @@ and private rewriteNonSeqTerm ctx t =
             // in BoxedVars).
             let updatedBoxed = newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
             let updatedCtx = { ctx with BoxedVars = updatedBoxed }
-            let body2 = rewriteTerm updatedCtx body
-            let handler' = rewriteTerm updatedCtx handler
+            yield Rewrite(updatedCtx,body)
+            let body2 = last.Value
+            yield Rewrite(updatedCtx,handler)
+            let handler' = last.Value
             let tryDefined = definedVarsTerm body
             let boxStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
                 let initExpr =
                     if Set.contains origVar tryDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
-            C.TSeq(boxStmts, C.TTry(body2, exnVar, handler'))
+            last.Value <- C.TSeq(boxStmts, C.TTry(body2, exnVar, handler'))
     | C.TLetRec(funs, body) ->
         let selfRefBindings, preReplaceMap =
             let m = ctx.ClosureVars
@@ -1656,7 +1489,8 @@ and private rewriteNonSeqTerm ctx t =
             if List.isEmpty selfRefBindings then result
             else C.TSeq(selfRefBindings, result)
         if Map.isEmpty ctx.EscapingSiblingCaptures then
-            wrapSelfRef (convertLetRec ctx funs body)
+            yield Group(Set.empty,ctx,funs,body)
+            last.Value <- wrapSelfRef last.Value
         else
             // Outer escaping siblings exist. Nested closures may reference them via
             // EFuncAddr, but those functions are closure-converted and need env.
@@ -1673,7 +1507,8 @@ and private rewriteNonSeqTerm ctx t =
                 |> List.filter (fun (name, _) -> Set.contains name referencedSiblingNames)
 
             if List.isEmpty neededSiblingCaptures then
-                wrapSelfRef (convertLetRec ctx funs body)
+                yield Group(Set.empty,ctx,funs,body)
+                last.Value <- wrapSelfRef last.Value
             else
             let siblingInfo =
                 neededSiblingCaptures |> List.map (fun (name, captures) ->
@@ -1707,13 +1542,15 @@ and private rewriteNonSeqTerm ctx t =
                     EscapingSiblingCaptures = Map.empty
                     PendingSib = composeSib ctx.PendingSib nameToVar
             }
-            wrapSelfRef (C.TSeq(stmts, convertLetRec newCtx funs body))
+            yield Group(Set.empty,newCtx,funs,body)
+            last.Value <- wrapSelfRef (C.TSeq(stmts,last.Value))
+}
 
 /// Handle a TLetRec node.
 ///
 /// Only performs closure conversion on functions that ESCAPE (used as values).
 /// Non-escaping functions are left untouched for CoreToCFG inline dispatch.
-and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term) : C.Term =
+let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Ident>) (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term) : seq<RewriteStep> = seq {
     let ccSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
     let sampleNames =
         funs
@@ -1983,23 +1820,19 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // lambda-liftable as a plain capture-param function. This usually comes from
     // nested closure/self-box rewriting inside the body. Promote it so closure
     // conversion gives it an env parameter explicitly.
-    let residualEnvPromoted =
-        let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-        let res =
-            funs |> List.fold (fun acc f ->
-                if Set.contains f.Name allEscaping then acc
-                else
-                    let probeCtx =
-                        { ctx with
-                            CurrentFunc = Some f.Name
-                            IsEscaping = false
-                            BoxAccum = System.Collections.Generic.Dictionary<_,_>()
-                            ScopeMutations = Map.find f.Name funMutationsMap }
-                    let rewrittenBody = rewriteTerm probeCtx f.Body
-                    if containsEnvGetTerm rewrittenBody then Set.add f.Name acc else acc
-            ) Set.empty
-        match sw with | Some s -> timeResidualProbe <- timeResidualProbe + s.ElapsedMilliseconds | None -> ()
-        res
+    let probeSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+    let mutable residualEnvPromoted = Set.empty
+    for f in funs do
+        if not (Set.contains f.Name allEscaping) then
+            let probeCtx =
+                { ctx with
+                    CurrentFunc = Some f.Name
+                    IsEscaping = false
+                    BoxAccum = System.Collections.Generic.Dictionary<_,_>()
+                    ScopeMutations = Map.find f.Name funMutationsMap }
+            yield Rewrite(probeCtx,f.Body)
+            if containsEnvGetTerm last.Value then residualEnvPromoted <- Set.add f.Name residualEnvPromoted
+    match probeSw with Some s -> timeResidualProbe <- timeResidualProbe + s.ElapsedMilliseconds | None -> ()
     markCc "residual-probe" (sprintf "promoted=%d ms=%d" residualEnvPromoted.Count timeResidualProbe)
     let allEscaping =
         if Set.isEmpty residualEnvPromoted then allEscaping
@@ -2018,8 +1851,12 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // If no functions need closure conversion, just recurse into bodies for nested TLetRec
     if Set.isEmpty needsClosureConversion then
         markCc "rewrite-nonclosure-start" ""
-        let funs' = funs |> List.map (fun f ->
-            { f with Body = rewriteTerm { ctx with BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap } f.Body })
+        let rewritten = ResizeArray<C.FunDef>()
+        for f in funs do
+            let inner = { ctx with BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+            yield Rewrite(inner,f.Body)
+            rewritten.Add({ f with Body = last.Value })
+        let funs' = List.ofSeq rewritten
         markCc "rewrite-nonclosure-done" ""
         let residualEnvPromoted =
             funs'
@@ -2029,10 +1866,10 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             if traceCC then
                 eprintfn "[CC] Promoting non-escaping group due to residual env dependency: %s"
                     (residualEnvPromoted |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
-            convertLetRecWithForced (Set.union forcedEscaping residualEnvPromoted) ctx funs body
+            yield Group(Set.union forcedEscaping residualEnvPromoted,ctx,funs,body)
         else
-            let body' = rewriteTerm ctx body
-            C.TLetRec(funs', body')
+            yield Rewrite(ctx,body)
+            last.Value <- C.TLetRec(funs',last.Value)
     else
         // Split functions into three categories:
         // 1. closureFuns: escaping + has free vars → full closure conversion
@@ -2171,16 +2008,15 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         // Rewrite "other" function bodies (non-escaping + escaping-no-capture)
         // Use allBoxedVars (not filtered by fv) because non-escaping functions may create
         // inline closures for escaping siblings that need boxed var pointers as captures.
-        let rwOther =
-            let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-            let res =
-                otherFuns |> List.map (fun f ->
-                    let funCtx =
-                        { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
-                    let body = rewriteTerm funCtx f.Body
-                    { f with Body = body })
-            match sw with | Some s -> timeRwOther <- timeRwOther + s.ElapsedMilliseconds | None -> ()
-            res
+        let otherSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+        let rewrittenOther = ResizeArray<C.FunDef>()
+        for f in otherFuns do
+            let funCtx =
+                { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+            yield Rewrite(funCtx,f.Body)
+            rewrittenOther.Add({ f with Body = last.Value })
+        let rwOther = List.ofSeq rewrittenOther
+        match otherSw with Some s -> timeRwOther <- timeRwOther + s.ElapsedMilliseconds | None -> ()
 
         let residualEnvPromoted =
             rwOther
@@ -2190,7 +2026,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             if traceCC then
                 eprintfn "[CC] Promoting due to residual env dependency: %s"
                     (residualEnvPromoted |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
-            convertLetRecWithForced (Set.union forcedEscaping residualEnvPromoted) ctx funs body
+            yield Group(Set.union forcedEscaping residualEnvPromoted,ctx,funs,body)
         else
 
             // Shared env layout for all escaping functions in the group.
@@ -2208,7 +2044,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     aliases |> List.fold (fun m name -> Map.add name i m) acc
                 ) Map.empty
 
-            let rewriteClosureWithCaptures (captureList: C.Var list) =
+            let rewriteClosureWithCaptures (captureList: C.Var list) (output: ResizeArray<C.FunDef>) : seq<RewriteStep> = seq {
                 let sharedEnvVars = mkSharedEnvVars captureList
                 // Nested groups can introduce boxing after an earlier assignment.
                 // The expression-only fast path cannot propagate those decisions.
@@ -2227,7 +2063,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     && Map.isEmpty ctx.EscapingSiblingCaptures
                     && Map.isEmpty ctx.SiblingClosureBoxSlots
                     && Map.isEmpty ctx.SiblingClosureBoxVars
-                closureFuns |> List.map (fun f ->
+                for f in closureFuns do
                     let funRewriteSw =
                         if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
                     let finishRewrite mode (bodyBefore: C.Term) (result: C.FunDef) =
@@ -2247,62 +2083,64 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     let newConv, newParams = withEnvParam f
                     let funCtx =
                         { bodyCtx with EnvVars = sharedEnvVars; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = Map.empty; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
-                    let rec rewriteFastExpr (e: C.Expr) : C.Expr =
-                        match e with
-                        | C.EVar v ->
-                            match Map.tryFind v sharedEnvVars with
-                            | Some slot -> C.EEnvGet slot
-                            | None when v = f.Name -> C.EVar envIdent
-                            | None -> e
-                        | C.EFuncAddr name when name = f.Name -> C.EVar envIdent
-                        | C.EPrim(op, args) -> C.EPrim(op, args |> List.map rewriteFastExpr)
-                        | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map rewriteFastExpr)
-                        | C.ELoad(w, k, ptr) -> C.ELoad(w, k, rewriteFastExpr ptr)
-                        | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteFastExpr obj, prop)
-                        | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteFastExpr obj, rewriteFastExpr key)
-                        | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map rewriteFastExpr)
-                        | C.EICGet(obj, h, ic) -> C.EICGet(rewriteFastExpr obj, h, ic)
-                        | C.ECall(callee, args) ->
-                            let args' = args |> List.map rewriteFastExpr
-                            match callee with
-                            | C.EFuncAddr name when name = f.Name ->
-                                C.ECall(C.EFuncAddr name, insertEnvArgForConv f.Conv args')
-                            | C.EFuncAddr name ->
-                                C.ECall(C.EFuncAddr name, args')
-                            | C.ELit _ ->
-                                C.ECall(callee, args')
-                            | _ ->
-                                C.EInternalClosureCall(rewriteFastExpr callee, args', callResult funCtx ValueNone callee)
-                        | C.ERuntimeCall(callee, args) ->
-                            C.ERuntimeCall(rewriteFastExpr callee, args |> List.map rewriteFastExpr)
-                        | C.EJsCall(callee, args) ->
-                            let args' = args |> List.map rewriteFastExpr
-                            match callee with
-                            | C.EFuncAddr name when name = f.Name ->
-                                C.EJsCall(C.EFuncAddr name, insertEnvArgForConv f.Conv args')
-                            | C.EFuncAddr name ->
-                                C.EJsCall(C.EFuncAddr name, args')
-                            | _ ->
-                                C.EJsClosureCall(rewriteFastExpr callee, args')
-                        | C.EJsClosureCall(clo, args) -> C.EJsClosureCall(rewriteFastExpr clo, args |> List.map rewriteFastExpr)
-                        | C.EInternalClosureCall(clo, args, result) ->
-                            C.EInternalClosureCall(rewriteFastExpr clo, args |> List.map rewriteFastExpr, callResult funCtx result clo)
-                        | C.EPlainClosureCall(clo, args, result) ->
-                            let args' = args |> List.map rewriteFastExpr
-                            match clo with
-                            | C.EFuncAddr name when name = f.Name ->
-                                C.ECall(C.EFuncAddr name, insertEnvArgForConv f.Conv args')
-                            | C.EFuncAddr name ->
-                                C.ECall(C.EFuncAddr name, args')
-                            | _ ->
-                                C.EPlainClosureCall(rewriteFastExpr clo, args', callResult funCtx result clo)
-                        | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
-                        | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map rewriteFastExpr)
-                        | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map rewriteFastExpr)
-                        | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map rewriteFastExpr)
-                        | C.EAllocBox e -> C.EAllocBox(rewriteFastExpr e)
-                        | C.ELoadBox e -> C.ELoadBox(rewriteFastExpr e)
-                        | _ -> e
+                    let rewriteFastExpr e =
+                        let rebuild re e =
+                            match e with
+                            | C.EVar v ->
+                                match Map.tryFind v sharedEnvVars with
+                                | Some slot -> C.EEnvGet slot
+                                | None when v = f.Name -> C.EVar envIdent
+                                | None -> e
+                            | C.EFuncAddr name when name = f.Name -> C.EVar envIdent
+                            | C.EPrim(op, args) -> C.EPrim(op, args |> List.map re)
+                            | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map re)
+                            | C.ELoad(w, k, ptr) -> C.ELoad(w, k, re ptr)
+                            | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
+                            | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
+                            | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map re)
+                            | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
+                            | C.ECall(callee, args) ->
+                                let args' = args |> List.map re
+                                match callee with
+                                | C.EFuncAddr name when name = f.Name ->
+                                    C.ECall(C.EFuncAddr name, insertEnvArgForConv f.Conv args')
+                                | C.EFuncAddr name ->
+                                    C.ECall(C.EFuncAddr name, args')
+                                | C.ELit _ ->
+                                    C.ECall(callee, args')
+                                | _ ->
+                                    C.EInternalClosureCall(re callee, args', callResult funCtx ValueNone callee)
+                            | C.ERuntimeCall(callee, args) ->
+                                C.ERuntimeCall(re callee, args |> List.map re)
+                            | C.EJsCall(callee, args) ->
+                                let args' = args |> List.map re
+                                match callee with
+                                | C.EFuncAddr name when name = f.Name ->
+                                    C.EJsCall(C.EFuncAddr name, insertEnvArgForConv f.Conv args')
+                                | C.EFuncAddr name ->
+                                    C.EJsCall(C.EFuncAddr name, args')
+                                | _ ->
+                                    C.EJsClosureCall(re callee, args')
+                            | C.EJsClosureCall(clo, args) -> C.EJsClosureCall(re clo, args |> List.map re)
+                            | C.EInternalClosureCall(clo, args, result) ->
+                                C.EInternalClosureCall(re clo, args |> List.map re, callResult funCtx result clo)
+                            | C.EPlainClosureCall(clo, args, result) ->
+                                let args' = args |> List.map re
+                                match clo with
+                                | C.EFuncAddr name when name = f.Name ->
+                                    C.ECall(C.EFuncAddr name, insertEnvArgForConv f.Conv args')
+                                | C.EFuncAddr name ->
+                                    C.ECall(C.EFuncAddr name, args')
+                                | _ ->
+                                    C.EPlainClosureCall(re clo, args', callResult funCtx result clo)
+                            | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
+                            | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map re)
+                            | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map re)
+                            | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map re)
+                            | C.EAllocBox e -> C.EAllocBox(re e)
+                            | C.ELoadBox e -> C.ELoadBox(re e)
+                            | _ -> e
+                        Walk.mapExpr rewriteOperands rebuild e
                     let fastTopExpr (e: C.Expr) : C.Expr = rewriteFastExpr (sibExpr funCtx e)
                     let rewriteFastStmt (s: C.Stmt) : C.Stmt =
                         match sibStmt funCtx s with
@@ -2313,48 +2151,22 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         | C.SJsPropSet(obj, prop, v) -> C.SJsPropSet(rewriteFastExpr obj, prop, rewriteFastExpr v)
                         | C.SJsPropSetDyn(obj, key, v) -> C.SJsPropSetDyn(rewriteFastExpr obj, rewriteFastExpr key, rewriteFastExpr v)
                         | C.SStoreBox(b, v) -> C.SStoreBox(rewriteFastExpr b, rewriteFastExpr v)
-                    let rec rewriteFastTerm (t: C.Term) : C.Term =
-                        match t with
-                        | C.THalt e -> C.THalt(fastTopExpr e)
-                        | C.TSeq(stmts, term) -> C.TSeq(stmts |> List.map rewriteFastStmt, rewriteFastTerm term)
-                        | C.TSeqTerm _ ->
-                            let parts = ResizeArray<C.Term>()
-                            let mutable cur = t
-                            let mutable looping = true
-                            while looping do
-                                match cur with
-                                | C.TSeqTerm(t1, t2) ->
-                                    parts.Add(t1)
-                                    cur <- t2
-                                | _ ->
-                                    parts.Add(cur)
-                                    looping <- false
-                            let rewritten = parts |> Seq.map rewriteFastTerm |> ResizeArray
-                            let mutable result = rewritten.[rewritten.Count - 1]
-                            for i = rewritten.Count - 2 downto 0 do
-                                result <- C.TSeqTerm(rewritten.[i], result)
-                            result
-                        | C.TIfTaggedBool(cond, thn, els) -> C.TIfTaggedBool(fastTopExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
-                        | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(fastTopExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
-                        | C.TBlock body -> C.TBlock(rewriteFastTerm body)
-                        | C.TLoop body -> C.TLoop(rewriteFastTerm body)
-                        | C.TBreak(label, vs) -> C.TBreak(label, vs |> List.map fastTopExpr)
-                        | C.TContinue(label, vs) -> C.TContinue(label, vs |> List.map fastTopExpr)
-                        | C.TReturn vs -> C.TReturn(vs |> List.map fastTopExpr)
-                        | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map fastTopExpr)
-                        | C.TLetRec _ -> failwith "ClosureConvert: nested function reached flat rewrite"
-                        | C.TTry(body, exn, handler) -> C.TTry(rewriteFastTerm body, exn, rewriteFastTerm handler)
+                    let rewriteFastTerm t =
+                        let checkFlat = function
+                            | C.TLetRec _ -> failwith "ClosureConvert: nested function reached flat rewrite"
+                            | _ -> false
+                        Walk.mapFlatTerm false checkFlat fastTopExpr rewriteFastStmt id t
                     if simpleCacheable then
                         let cacheKey = struct (f.Name, captureList)
                         match simpleEscapingSingletonCache.TryGetValue(cacheKey) with
-                        | true, cached -> cached
+                        | true, cached -> output.Add cached
                         | _ ->
                             let rewrittenBody = rewriteFastTerm f.Body
                             let cached = { f with Params = newParams; Conv = newConv; Body = rewrittenBody }
                             simpleEscapingSingletonCache.[cacheKey] <- cached
-                            finishRewrite "simple-cacheable" f.Body cached
+                            output.Add(finishRewrite "simple-cacheable" f.Body cached)
                     elif simpleSelfOnly then
-                        finishRewrite "simple-self" f.Body { f with Params = newParams; Conv = newConv; Body = rewriteFastTerm f.Body }
+                        output.Add(finishRewrite "simple-self" f.Body { f with Params = newParams; Conv = newConv; Body = rewriteFastTerm f.Body })
                     else
                         // Keep all boxed vars visible in closure bodies because nested rewrites can
                         // reference sibling-box symbols even when not directly in this function's FV set.
@@ -2364,7 +2176,8 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         let selfRemoved = Map.remove f.Name bodyCtx.EscapingSiblingCaptures
                         let funCtx =
                             { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
-                        let rewrittenBody = rewriteTerm funCtx f.Body
+                        yield Rewrite(funCtx,f.Body)
+                        let rewrittenBody = last.Value
                         // Extract env-captured variables into locals. Non-escaping lambda-lifted
                         // siblings may reference these as captures. CoreToCFG passes captures
                         // as AVar at call sites, but inside this escaping body the var was
@@ -2376,28 +2189,30 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         let bodyWithExtracts =
                             if boxExtractStmts.IsEmpty then rewrittenBody
                             else C.TSeq(boxExtractStmts, rewrittenBody)
-                        finishRewrite "full" f.Body
+                        output.Add(finishRewrite "full" f.Body
                             { f with
                                 Params = newParams
                                 Conv = newConv
                                 Body = bodyWithExtracts })
+            }
 
             // First rewrite pass
-            let rwClosure0 =
-                let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-                let res = rewriteClosureWithCaptures sharedCaptureList0
-                match sw with
-                | Some s ->
-                    timeRwClosureFirst <- timeRwClosureFirst + s.ElapsedMilliseconds
-                    timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds
-                | None -> ()
-                res
+            let firstSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+            let rewrittenClosures = ResizeArray<C.FunDef>()
+            yield! rewriteClosureWithCaptures sharedCaptureList0 rewrittenClosures
+            let rwClosure0 = List.ofSeq rewrittenClosures
+            match firstSw with
+            | Some s ->
+                timeRwClosureFirst <- timeRwClosureFirst + s.ElapsedMilliseconds
+                timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds
+            | None -> ()
             // Nested conversion can introduce direct references to generated box symbols.
             // If so, expand the shared capture list and rewrite once more with the final env.
             let emergentBoxCaptures =
                 let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
                 let boxSymbolSet = allBoxedVars |> Map.toList |> List.map snd |> Set.ofList
                 let res =
+                    if boxSymbolSet.IsEmpty then Set.empty else
                     rwClosure0
                     |> List.fold (fun acc f ->
                         let paramBound = Set.ofList f.Params
@@ -2413,24 +2228,23 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                 else
                     let extras = emergentBoxCaptures |> Set.toList |> List.sort
                     sharedCaptureList0 @ extras
-            let rwClosure =
-                if sharedCaptureList = sharedCaptureList0 then rwClosure0
-                else
-                    rwClosureSecondPasses <- rwClosureSecondPasses + 1
-                    let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-                    let res = rewriteClosureWithCaptures sharedCaptureList
-                    match sw with
-                    | Some s ->
-                        timeRwClosureSecond <- timeRwClosureSecond + s.ElapsedMilliseconds
-                        timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds
-                    | None -> ()
-                    res
-
-            let body' =
+            let mutable rwClosure = rwClosure0
+            if not emergentBoxCaptures.IsEmpty then
+                rwClosureSecondPasses <- rwClosureSecondPasses + 1
                 let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-                let res = rewriteTerm contCtx body
-                match sw with | Some s -> timeBody <- timeBody + s.ElapsedMilliseconds | None -> ()
-                res
+                rewrittenClosures.Clear()
+                yield! rewriteClosureWithCaptures sharedCaptureList rewrittenClosures
+                rwClosure <- List.ofSeq rewrittenClosures
+                match sw with
+                | Some s ->
+                    timeRwClosureSecond <- timeRwClosureSecond + s.ElapsedMilliseconds
+                    timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds
+                | None -> ()
+
+            let bodySw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+            yield Rewrite(contCtx,body)
+            let body' = last.Value
+            match bodySw with Some s -> timeBody <- timeBody + s.ElapsedMilliseconds | None -> ()
 
             // Emit AllocBox for each newly boxed variable
             let boxAllocStmts =
@@ -2499,10 +2313,35 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     sharedCaptureList.Length newBoxedVars.Count ctx.EnvVars.Count ctx.ClosureVars.Count ctx.EscapingSiblingCaptures.Count sampleNames
                     timeFree timeEscape timeCross timeFixpoint timeNested timeResidualProbe timeRwOther timeRwClosure timeRwClosureFirst timeRwClosureScan timeRwClosureSecond rwClosureSecondPasses rwClosureEmergentCaptures timeBody timeValidate
             | _ -> ()
-            finalResult
+            last.Value <- finalResult
+}
 
-and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term) : C.Term =
-    convertLetRecWithForced Set.empty ctx funs body
+let private rewriteTerm ctx t =
+    let work = System.Collections.Generic.Stack<RewriteStep>()
+    let last = ref t
+    work.Push(Rewrite(ctx,t))
+    while work.Count > 0 do
+        match work.Pop() with
+        | Rewrite(ctx,C.THalt e) -> last.Value <- C.THalt(rewriteExpr ctx (sibExpr ctx e))
+        | Rewrite(ctx,C.TSeq(ss,b)) ->
+            work.Push(Prefix(ctx,ss,b))
+            work.Push(Rewrite(ctx,b))
+        | Prefix(ctx,ss,originalTail) ->
+            let struct (prefix, updated) = rewritePrefixStmts ctx ss
+            match updated with
+            | None -> last.Value <- C.TSeq(prefix,last.Value)
+            | Some updatedCtx ->
+                work.Push(WrapPrefix prefix)
+                work.Push(Rewrite(updatedCtx,originalTail))
+        | WrapPrefix ss -> last.Value <- C.TSeq(ss,last.Value)
+        | Rewrite(ctx,t) -> work.Push(Resume((rewriteNonSeqTerm last ctx t).GetEnumerator()))
+        | Group(forced,ctx,fs,b) -> work.Push(Resume((convertLetRecWithForced last forced ctx fs b).GetEnumerator()))
+        | Resume frame as step ->
+            if frame.MoveNext() then
+                work.Push step
+                work.Push frame.Current
+            else frame.Dispose()
+    last.Value
 
 // ============================================================================
 // Entry point

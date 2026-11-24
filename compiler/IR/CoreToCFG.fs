@@ -279,40 +279,21 @@ let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
     | C.SJsPropSetDyn(o, k, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr k (collectFuncAddrsExpr o acc))
     | C.SStoreBox(b, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr b acc)
 
-/// Collect all EFuncAddr name references in a Core.Term
-let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
-    match t with
-    | C.THalt e -> collectFuncAddrsExpr e acc
-    | C.TSeq(stmts, term) ->
-        let acc' = stmts |> List.fold (fun a s -> collectFuncAddrsStmt s a) acc
-        collectFuncAddrsTerm term acc'
-    | C.TSeqTerm(t1, t2) -> collectFuncAddrsTerm t2 (collectFuncAddrsTerm t1 acc)
-    | C.TIfTaggedBool(c, t, e)
-    | C.TIfRawBool(c, t, e) -> collectFuncAddrsTerm e (collectFuncAddrsTerm t (collectFuncAddrsExpr c acc))
-    | C.TBlock b | C.TLoop b -> collectFuncAddrsTerm b acc
-    | C.TLetRec(fs, b) ->
-        let acc' = fs |> List.fold (fun a f -> collectFuncAddrsTerm f.Body a) acc
-        collectFuncAddrsTerm b acc'
-    | C.TTry(b, _, h) -> collectFuncAddrsTerm h (collectFuncAddrsTerm b acc)
-    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
-        vs |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
+module Walk = Js.IR.CoreUniquify.Walk
 
-let rec private collectShallowFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
-    match t with
-    | C.THalt e -> collectFuncAddrsExpr e acc
-    | C.TSeq(stmts, term) ->
-        let acc' = stmts |> List.fold (fun a s -> collectFuncAddrsStmt s a) acc
-        collectShallowFuncAddrsTerm term acc'
-    | C.TSeqTerm(t1, t2) -> collectShallowFuncAddrsTerm t2 (collectShallowFuncAddrsTerm t1 acc)
-    | C.TIfTaggedBool(c, t, e)
-    | C.TIfRawBool(c, t, e) -> collectShallowFuncAddrsTerm e (collectShallowFuncAddrsTerm t (collectFuncAddrsExpr c acc))
-    | C.TBlock b | C.TLoop b -> collectShallowFuncAddrsTerm b acc
-    | C.TLetRec(_, b) -> collectShallowFuncAddrsTerm b acc
-    | C.TTry(b, _, h) -> collectShallowFuncAddrsTerm h (collectShallowFuncAddrsTerm b acc)
-    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
-        vs |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
+/// Full scans include separately compiled functions; shallow scans never do.
+let private foldTermInputs full expr stmt root initial =
+    let mutable acc = initial
+    Walk.iterTerm full (function
+        | C.THalt e | C.TIfRawBool(e,_,_) | C.TIfTaggedBool(e,_,_) -> acc <- expr e acc
+        | C.TSeq(ss,_) -> for s in ss do acc <- stmt s acc
+        | C.TBreak(_,xs) | C.TContinue(_,xs) | C.TReturn xs | C.TThrow(_,xs) ->
+            for e in xs do acc <- expr e acc
+        | _ -> ()) root
+    acc
+
+let private collectFuncAddrsTerm t acc = foldTermInputs true collectFuncAddrsExpr collectFuncAddrsStmt t acc
+let private collectShallowFuncAddrsTerm t acc = foldTermInputs false collectFuncAddrsExpr collectFuncAddrsStmt t acc
 
 /// Compute direct captures once, then propagate them only along affected call edges.
 /// A full sweep for each newly discovered capture makes a reverse-ordered call chain
@@ -369,55 +350,41 @@ let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, 
 // ============================================================================
 
 /// Collect all SLet-defined variable names in a Core.Term
-let rec private collectSLetVarsTerm (t: C.Term) : Set<Ident> =
-    match t with
-    | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TThrow _ | C.TReturn _ -> Set.empty
-    | C.TSeq(stmts, term) ->
-        let defs =
-            stmts |> List.fold (fun a s ->
-                match s with
-                | C.SLet(v, _) -> Set.add v a
-                | _ -> a) Set.empty
-        Set.union defs (collectSLetVarsTerm term)
-    | C.TSeqTerm(t1, t2) -> Set.union (collectSLetVarsTerm t1) (collectSLetVarsTerm t2)
-    | C.TIfTaggedBool(_, thn, els)
-    | C.TIfRawBool(_, thn, els) -> Set.union (collectSLetVarsTerm thn) (collectSLetVarsTerm els)
-    | C.TBlock body | C.TLoop body -> collectSLetVarsTerm body
-    | C.TLetRec(_, body) ->
-        // Only recurse into the body continuation, NOT into function bodies.
-        // Variables SLet-defined inside nested function bodies are locals of THOSE
-        // functions, not of the current scope. Renaming them via prefixLocalVars
-        // would break free variable references in the outer scope.
-        collectSLetVarsTerm body
-    | C.TTry(body, exnVar, handler) ->
-        Set.add exnVar (Set.union (collectSLetVarsTerm body) (collectSLetVarsTerm handler))
+let private collectSLetVarsTerm t =
+    let mutable defs = Set.empty
+    Walk.iterTerm false (function
+        | C.TSeq(ss,_) -> for s in ss do match s with C.SLet(v,_) -> defs <- Set.add v defs | _ -> ()
+        | C.TTry(_,v,_) -> defs <- Set.add v defs
+        | _ -> ()) t
+    defs
 
 /// Rename variables in a Core.Expr according to a renaming map
-let rec private renameExpr (m: Map<Ident, Ident>) (e: C.Expr) : C.Expr =
-    let re = renameExpr m
-    match e with
-    | C.EVar v -> C.EVar(Map.tryFind v m |> Option.defaultValue v)
-    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
-    | C.EFuncAddr _ | C.EEnvGet _ -> e
-    | C.EPrim(op, args) -> C.EPrim(op, List.map re args)
-    | C.EJsPrim(op, args) -> C.EJsPrim(op, List.map re args)
-    | C.ELoad(w, k, ptr) -> C.ELoad(w, k, re ptr)
-    | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
-    | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
-    | C.EJsNewArray elems -> C.EJsNewArray(List.map re elems)
-    | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
-    | C.ECall(f, args) -> C.ECall(re f, List.map re args)
-    | C.ERuntimeCall(f, args) -> C.ERuntimeCall(re f, List.map re args)
-    | C.EJsCall(f, args) -> C.EJsCall(re f, List.map re args)
-    | C.EJsClosureCall(f, args) -> C.EJsClosureCall(re f, List.map re args)
-    | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(re f, List.map re args, result)
-    | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(re f, List.map re args, result)
-    | C.EBuiltin(name, args) -> C.EBuiltin(name, List.map re args)
-    | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, List.map re args)
-    | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, List.map re args)
-    | C.EMakeClosure(f, caps) -> C.EMakeClosure(f, List.map re caps)
-    | C.EAllocBox v -> C.EAllocBox(re v)
-    | C.ELoadBox v -> C.ELoadBox(re v)
+let private renameExpr (m: Map<Ident, Ident>) e =
+    let rebuild re e =
+        match e with
+        | C.EVar v -> C.EVar(Map.tryFind v m |> Option.defaultValue v)
+        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
+        | C.EFuncAddr _ | C.EEnvGet _ -> e
+        | C.EPrim(op, args) -> C.EPrim(op, List.map re args)
+        | C.EJsPrim(op, args) -> C.EJsPrim(op, List.map re args)
+        | C.ELoad(w, k, ptr) -> C.ELoad(w, k, re ptr)
+        | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
+        | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
+        | C.EJsNewArray elems -> C.EJsNewArray(List.map re elems)
+        | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
+        | C.ECall(f, args) -> C.ECall(re f, List.map re args)
+        | C.ERuntimeCall(f, args) -> C.ERuntimeCall(re f, List.map re args)
+        | C.EJsCall(f, args) -> C.EJsCall(re f, List.map re args)
+        | C.EJsClosureCall(f, args) -> C.EJsClosureCall(re f, List.map re args)
+        | C.EInternalClosureCall(f, args, result) -> C.EInternalClosureCall(re f, List.map re args, result)
+        | C.EPlainClosureCall(f, args, result) -> C.EPlainClosureCall(re f, List.map re args, result)
+        | C.EBuiltin(name, args) -> C.EBuiltin(name, List.map re args)
+        | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, List.map re args)
+        | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, List.map re args)
+        | C.EMakeClosure(f, caps) -> C.EMakeClosure(f, List.map re caps)
+        | C.EAllocBox v -> C.EAllocBox(re v)
+        | C.ELoadBox v -> C.ELoadBox(re v)
+    Walk.mapExpr Walk.operands rebuild e
 
 /// Rename variables in a Core.Stmt
 let private renameStmt (m: Map<Ident, Ident>) (s: C.Stmt) : C.Stmt =
@@ -433,27 +400,9 @@ let private renameStmt (m: Map<Ident, Ident>) (s: C.Stmt) : C.Stmt =
     | C.SStoreBox(b, v) -> C.SStoreBox(re b, re v)
 
 /// Rename variables in a Core.Term
-let rec private renameTerm (m: Map<Ident, Ident>) (t: C.Term) : C.Term =
-    let re = renameExpr m
-    let rt = renameTerm m
+let private renameTerm (m: Map<Ident, Ident>) t =
     let rv v = Map.tryFind v m |> Option.defaultValue v
-    match t with
-    | C.THalt e -> C.THalt(re e)
-    | C.TSeq(stmts, term) -> C.TSeq(List.map (renameStmt m) stmts, rt term)
-    | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rt t1, rt t2)
-    | C.TIfTaggedBool(cond, thn, els) -> C.TIfTaggedBool(re cond, rt thn, rt els)
-    | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(re cond, rt thn, rt els)
-    | C.TBlock body -> C.TBlock(rt body)
-    | C.TLoop body -> C.TLoop(rt body)
-    | C.TBreak(d, vs) -> C.TBreak(d, List.map re vs)
-    | C.TContinue(d, vs) -> C.TContinue(d, List.map re vs)
-    | C.TReturn vs -> C.TReturn(List.map re vs)
-    | C.TLetRec(funs, body) ->
-        let funs' = funs |> List.map (fun f ->
-            { f with C.FunDef.Body = rt f.Body })
-        C.TLetRec(funs', rt body)
-    | C.TTry(body, exnVar, handler) -> C.TTry(rt body, rv exnVar, renameTerm (Map.add exnVar (rv exnVar) m) handler)
-    | C.TThrow(tag, payload) -> C.TThrow(tag, List.map re payload)
+    Walk.mapFlatTerm false (fun _ -> false) (renameExpr m) (renameStmt m) rv t
 
 /// A fresh variable renaming `v`: it holds what `v` holds.
 let private renamedVar (gen: FreshGen) (v: Ident) : Ident =
@@ -482,38 +431,19 @@ let private maxEnvGetStmt (s: C.Stmt) : int =
     | C.SJsPropSetDyn(o, k, v) -> max (maxEnvGetExpr o) (max (maxEnvGetExpr k) (maxEnvGetExpr v))
     | C.SStoreBox(b, v) -> max (maxEnvGetExpr b) (maxEnvGetExpr v)
 
-let rec private maxEnvGetTerm (t: C.Term) : int =
-    match t with
-    | C.THalt e -> maxEnvGetExpr e
-    | C.TSeq(stmts, term) ->
-        let sMax = stmts |> List.fold (fun a s -> max a (maxEnvGetStmt s)) -1
-        max sMax (maxEnvGetTerm term)
-    | C.TSeqTerm(t1, t2) -> max (maxEnvGetTerm t1) (maxEnvGetTerm t2)
-    | C.TIfTaggedBool(c, t, e)
-    | C.TIfRawBool(c, t, e) -> max (maxEnvGetExpr c) (max (maxEnvGetTerm t) (maxEnvGetTerm e))
-    | C.TBlock b | C.TLoop b -> maxEnvGetTerm b
-    | C.TLetRec(fs, b) ->
-        let fMax = fs |> List.fold (fun a f -> max a (maxEnvGetTerm f.Body)) -1
-        max fMax (maxEnvGetTerm b)
-    | C.TTry(b, _, h) -> max (maxEnvGetTerm b) (maxEnvGetTerm h)
-    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
-        vs |> List.fold (fun a e -> max a (maxEnvGetExpr e)) -1
-    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> max a (maxEnvGetExpr e)) -1
+let private maxEnvGetTerm t =
+    foldTermInputs true (fun e n -> max n (maxEnvGetExpr e)) (fun s n -> max n (maxEnvGetStmt s)) t -1
 
 /// Find the max EMakeClosure capture count for any function in the given names set.
 /// This gives the shared env size from ClosureConvert.
-let rec private maxMakeClosureCapsExpr (names: Set<Ident>) (e: C.Expr) : int =
-    match e with
-    | C.EMakeClosure(name, caps) when Set.contains name names -> List.length caps
-    | C.EMakeClosure(_, caps) ->
-        caps |> List.fold (fun a c -> max a (maxMakeClosureCapsExpr names c)) 0
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args, _) | C.EPlainClosureCall(f, args, _) ->
-        args |> List.fold (fun a x -> max a (maxMakeClosureCapsExpr names x)) (maxMakeClosureCapsExpr names f)
-    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun a x -> max a (maxMakeClosureCapsExpr names x)) 0
-    | C.ELoad(_, _, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxMakeClosureCapsExpr names ptr
-    | _ -> 0
+let private maxMakeClosureCapsExpr (names: Set<Ident>) root =
+    let mutable maximum = 0
+    let children = function
+        | C.EMakeClosure(name, caps) when names.Contains name -> maximum <- max maximum caps.Length; []
+        | C.EJsPropGet _ | C.EJsPropGetDyn _ | C.EICGet _ -> []
+        | e -> Walk.operands e
+    Walk.existsExpr children (fun _ -> false) root |> ignore
+    maximum
 let private maxMakeClosureCapsStmt (names: Set<Ident>) (s: C.Stmt) : int =
     match s with
     | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> maxMakeClosureCapsExpr names e
@@ -521,19 +451,23 @@ let private maxMakeClosureCapsStmt (names: Set<Ident>) (s: C.Stmt) : int =
     | C.SJsPropSet(o, _, v) -> max (maxMakeClosureCapsExpr names o) (maxMakeClosureCapsExpr names v)
     | C.SJsPropSetDyn(o, k, v) -> max (maxMakeClosureCapsExpr names o) (max (maxMakeClosureCapsExpr names k) (maxMakeClosureCapsExpr names v))
     | C.SStoreBox(b, v) -> max (maxMakeClosureCapsExpr names b) (maxMakeClosureCapsExpr names v)
-let rec private maxMakeClosureCapsTerm (names: Set<Ident>) (t: C.Term) : int =
-    match t with
-    | C.THalt e -> maxMakeClosureCapsExpr names e
-    | C.TSeq(stmts, term) ->
-        let sMax = stmts |> List.fold (fun a s -> max a (maxMakeClosureCapsStmt names s)) 0
-        max sMax (maxMakeClosureCapsTerm names term)
-    | C.TSeqTerm(t1, t2) -> max (maxMakeClosureCapsTerm names t1) (maxMakeClosureCapsTerm names t2)
-    | C.TIfTaggedBool(c, t, e)
-    | C.TIfRawBool(c, t, e) -> max (maxMakeClosureCapsExpr names c) (max (maxMakeClosureCapsTerm names t) (maxMakeClosureCapsTerm names e))
-    | C.TLetRec(fs, b) ->
-        let fMax = fs |> List.fold (fun a f -> max a (maxMakeClosureCapsTerm names f.Body)) 0
-        max fMax (maxMakeClosureCapsTerm names b)
-    | _ -> 0
+let private maxMakeClosureCapsTerm names root =
+    let work = System.Collections.Generic.Stack<C.Term>()
+    let mutable maximum = 0
+    work.Push root
+    while work.Count > 0 do
+        match work.Pop() with
+        | C.THalt e -> maximum <- max maximum (maxMakeClosureCapsExpr names e)
+        | C.TSeq(ss,b) ->
+            for s in ss do maximum <- max maximum (maxMakeClosureCapsStmt names s)
+            work.Push b
+        | C.TSeqTerm(a,b) -> work.Push b; work.Push a
+        | C.TIfRawBool(c,a,b) | C.TIfTaggedBool(c,a,b) ->
+            maximum <- max maximum (maxMakeClosureCapsExpr names c)
+            work.Push b; work.Push a
+        | C.TLetRec _ as t -> Walk.pushTerms work.Push true t
+        | _ -> ()
+    maximum
 
 let private blocksContainEnvGet (blocks: CoreBlock list) : bool =
     blocks
@@ -588,10 +522,8 @@ let private formatCoreStmt (s: C.Stmt) : string =
     | C.SStoreBox(_, v) -> sprintf "SStoreBox(%s)" (formatCoreExpr v)
 
 let private dumpCoreTermEnvGetStmts (prefix: string) (t: C.Term) =
-    let rec loop term =
-        match term with
-        | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> ()
-        | C.TSeq(stmts, next) ->
+    Walk.iterTerm true (function
+        | C.TSeq(stmts, _) ->
             for s in stmts do
                 match s with
                 | C.SLet(_, C.EEnvGet _)
@@ -599,16 +531,7 @@ let private dumpCoreTermEnvGetStmts (prefix: string) (t: C.Term) =
                 | C.SDo(C.EEnvGet _) ->
                     eprintfn "%s %s" prefix (formatCoreStmt s)
                 | _ -> ()
-            loop next
-        | C.TSeqTerm(t1, t2) -> loop t1; loop t2
-        | C.TIfTaggedBool(_, thn, els)
-        | C.TIfRawBool(_, thn, els) -> loop thn; loop els
-        | C.TBlock body | C.TLoop body -> loop body
-        | C.TLetRec(funs, body) ->
-            for f in funs do loop f.Body
-            loop body
-        | C.TTry(body, _, handler) -> loop body; loop handler
-    loop t
+        | _ -> ()) t
 
 /// Collect all EMakeClosure target names in a Core.Expr
 let private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
@@ -623,40 +546,7 @@ let private collectClosureTargetsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident>
     | C.SJsPropSetDyn(o, k, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr k (collectClosureTargetsExpr o acc))
     | C.SStoreBox(b, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr b acc)
 
-/// Collect all EMakeClosure target names in a Core.Term
-let rec private collectClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
-    match t with
-    | C.THalt e -> collectClosureTargetsExpr e acc
-    | C.TSeq(stmts, term) ->
-        let acc' = stmts |> List.fold (fun a s -> collectClosureTargetsStmt s a) acc
-        collectClosureTargetsTerm term acc'
-    | C.TSeqTerm(t1, t2) -> collectClosureTargetsTerm t2 (collectClosureTargetsTerm t1 acc)
-    | C.TIfTaggedBool(c, t, e)
-    | C.TIfRawBool(c, t, e) -> collectClosureTargetsTerm e (collectClosureTargetsTerm t (collectClosureTargetsExpr c acc))
-    | C.TBlock b | C.TLoop b -> collectClosureTargetsTerm b acc
-    | C.TLetRec(fs, b) ->
-        let acc' = fs |> List.fold (fun a f -> collectClosureTargetsTerm f.Body a) acc
-        collectClosureTargetsTerm b acc'
-    | C.TTry(b, _, h) -> collectClosureTargetsTerm h (collectClosureTargetsTerm b acc)
-    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
-        vs |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
-    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
-
-let rec private collectShallowClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
-    match t with
-    | C.THalt e -> collectClosureTargetsExpr e acc
-    | C.TSeq(stmts, term) ->
-        let acc' = stmts |> List.fold (fun a s -> collectClosureTargetsStmt s a) acc
-        collectShallowClosureTargetsTerm term acc'
-    | C.TSeqTerm(t1, t2) -> collectShallowClosureTargetsTerm t2 (collectShallowClosureTargetsTerm t1 acc)
-    | C.TIfTaggedBool(c, t, e)
-    | C.TIfRawBool(c, t, e) -> collectShallowClosureTargetsTerm e (collectShallowClosureTargetsTerm t (collectClosureTargetsExpr c acc))
-    | C.TBlock b | C.TLoop b -> collectShallowClosureTargetsTerm b acc
-    | C.TLetRec(_, b) -> collectShallowClosureTargetsTerm b acc
-    | C.TTry(b, _, h) -> collectShallowClosureTargetsTerm h (collectShallowClosureTargetsTerm b acc)
-    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
-        vs |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
-    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
+let private collectShallowClosureTargetsTerm t acc = foldTermInputs false collectClosureTargetsExpr collectClosureTargetsStmt t acc
 
 /// Collect direct label calls that use an explicit function address.
 let private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
@@ -674,43 +564,11 @@ let private collectDirectCallsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
     | C.SJsPropSetDyn(o, k, v) -> collectDirectCallsExpr v (collectDirectCallsExpr k (collectDirectCallsExpr o acc))
     | C.SStoreBox(b, v) -> collectDirectCallsExpr v (collectDirectCallsExpr b acc)
 
-let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
-    match t with
-    | C.THalt e -> collectDirectCallsExpr e acc
-    | C.TSeq(stmts, term) ->
-        let acc' = stmts |> List.fold (fun a s -> collectDirectCallsStmt s a) acc
-        collectDirectCallsTerm term acc'
-    | C.TSeqTerm(t1, t2) -> collectDirectCallsTerm t2 (collectDirectCallsTerm t1 acc)
-    | C.TIfTaggedBool(c, t, e)
-    | C.TIfRawBool(c, t, e) -> collectDirectCallsTerm e (collectDirectCallsTerm t (collectDirectCallsExpr c acc))
-    | C.TBlock b | C.TLoop b -> collectDirectCallsTerm b acc
-    | C.TLetRec(fs, b) ->
-        let acc' = fs |> List.fold (fun a f -> collectDirectCallsTerm f.Body a) acc
-        collectDirectCallsTerm b acc'
-    | C.TTry(b, _, h) -> collectDirectCallsTerm h (collectDirectCallsTerm b acc)
-    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
-        vs |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
-    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
+let private collectDirectCallsTerm t acc = foldTermInputs true collectDirectCallsExpr collectDirectCallsStmt t acc
 
 /// Unlike collectDirectCallsTerm, ignore nested LetRec function bodies. They
 /// compile separately, so their calls are not direct calls from this CFG.
-let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
-    match t with
-    | C.THalt e -> collectDirectCallsExpr e acc
-    | C.TSeq(stmts, term) ->
-        let acc' = stmts |> List.fold (fun a s -> collectDirectCallsStmt s a) acc
-        collectShallowDirectCallsTerm term acc'
-    | C.TSeqTerm(t1, t2) -> collectShallowDirectCallsTerm t2 (collectShallowDirectCallsTerm t1 acc)
-    | C.TIfTaggedBool(c, t, e)
-    | C.TIfRawBool(c, t, e) -> collectShallowDirectCallsTerm e (collectShallowDirectCallsTerm t (collectDirectCallsExpr c acc))
-    | C.TBlock b | C.TLoop b -> collectShallowDirectCallsTerm b acc
-    | C.TLetRec(_, b) ->
-        // Only recurse into the continuation body, NOT into function bodies.
-        collectShallowDirectCallsTerm b acc
-    | C.TTry(b, _, h) -> collectShallowDirectCallsTerm h (collectShallowDirectCallsTerm b acc)
-    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
-        vs |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
-    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
+let private collectShallowDirectCallsTerm t acc = foldTermInputs false collectDirectCallsExpr collectDirectCallsStmt t acc
 
 // ============================================================================
 // Control frame stack for Block/Loop
@@ -1081,9 +939,10 @@ type private ConvertStep =
     | FinishLoop of Ident * BlockId * BlockId
     | FinishTryBody of ConvertCtx * Ident * Ident * Ident * BlockId * BlockId * C.Term
     | FinishTryHandler of Ident * Ident * BlockId
+    | ResumeGroup of BlockBuilder * System.Collections.Generic.IEnumerator<ConvertStep>
 
 let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
-    let bb = ctx.Builder
+    let mutable bb = ctx.Builder
     let work = System.Collections.Generic.Stack<ConvertStep>()
     let mutable result = AUndefined
     work.Push(VisitTerm(ctx, t))
@@ -1122,7 +981,20 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             work.Push(FinishArm(dest, join, noId))
             work.Push(VisitTerm(branchCtx, yes))
     while work.Count > 0 do
-        match work.Pop() with
+        let step = work.Pop()
+        match step with
+        | VisitTerm(ctx, _) -> bb <- ctx.Builder
+        | ResumeGroup(builder, _) -> bb <- builder
+        | _ -> ()
+        match step with
+        | VisitTerm(ctx, C.TLetRec(funs, body)) ->
+            let group = convertGroup ctx funs body (fun () -> result)
+            work.Push(ResumeGroup(bb, group.GetEnumerator()))
+        | ResumeGroup(_, group) ->
+            if group.MoveNext() then
+                work.Push step
+                work.Push group.Current
+            else group.Dispose()
         | VisitTerm(ctx, C.TSeq(stmts, tail)) ->
             for stmt in stmts do emitStmt ctx stmt
             work.Push(VisitTerm(ctx, tail))
@@ -1190,7 +1062,7 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     let bb = ctx.Builder
     match t with
     | C.TSeq _ | C.TSeqTerm _ | C.TIfTaggedBool _ | C.TIfRawBool _
-    | C.TBlock _ | C.TLoop _ | C.TTry _ ->
+    | C.TBlock _ | C.TLoop _ | C.TTry _ | C.TLetRec _ ->
         invalidOp "Structured control terms are handled by the work stack"
 
 
@@ -1245,7 +1117,27 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         bb.FinishAndStartBlock(TReturn v, bb.NewBlock())
         AUndefined
 
-    | C.TLetRec(funs, body) ->
+    | C.TThrow(tag, payload) ->
+        match ctx.TryStack with
+        | tryInfo :: _ ->
+            let payloadVal =
+                if payload.IsEmpty then AInt 0L
+                else exprToAtom ctx (List.head payload)
+            // Store exception value to context field for handler to read
+            bb.Emit(SSemanticBuiltin(Ident.genStated "_exn_store" ValueKind.Int, HighLang.semanticBuiltinRef RuntimeSemantics "store_exn_value", [payloadVal]))
+            // Pop catch frame before jumping to handler (lexical throw bypasses ThrowWithUnwind)
+            bb.Emit(SPopCatch)
+            bb.FinishAndStartBlock(TGoto tryInfo.HandlerBlock, bb.NewBlock())
+            AUndefined
+        | [] ->
+            let payloadAtoms = payload |> List.map (exprToAtom ctx)
+            bb.FinishAndStartBlock(TThrow(tag, payloadAtoms), bb.NewBlock())
+            AUndefined
+
+// The group's state machine yields one body at a time. Resumption, publication
+// and label allocation occur on the caller's worklist in their original order.
+and private convertGroup (ctx: ConvertCtx) (funs: C.FunDef list) body (lastResult: unit -> Atom) : seq<ConvertStep> =
+    seq {
         // Compute free variables for each binding.
         let freeVarsMap = funDefFreeVars funs ctx.LambdaLifted
         // Split extractable functions from functions that need captures.
@@ -1399,8 +1291,8 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 FuncRenames = allRenames
                 UsedFuncNames = ctx.UsedFuncNames
             }
-            let result = convertTerm innerCtx renamedBody
-            let _ = innerBb.Finish(THalt result)
+            yield VisitTerm(innerCtx, renamedBody)
+            let _ = innerBb.Finish(THalt(lastResult()))
             let blocks = innerBb.GetBlocks()
             if blocksContainEnvGet blocks && not f.Conv.HasEnv then
                 eprintfn "[coretocfg-diag] site=lambdaLifted orig=%s name=%s params=%A captures=%A envget=%b"
@@ -1445,8 +1337,8 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 FuncRenames = Map.foldBack Map.add lambdaLiftedRenames extractCtxRenames
                 UsedFuncNames = ctx.UsedFuncNames
             }
-            let result = convertTerm innerCtx f.Body
-            let _ = innerBb.Finish(THalt result)
+            yield VisitTerm(innerCtx, f.Body)
+            let _ = innerBb.Finish(THalt(lastResult()))
             let blocks = innerBb.GetBlocks()
             if (blocksContainEnvGet blocks && not f.Conv.HasEnv) then
                 eprintfn "[coretocfg-diag] site=extractable name=%s params=%A envget=%b" (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
@@ -1474,7 +1366,7 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         // targeting any function in this group and counting the captures.
         // This is the base env size; extra captures go after it.
         let allFunNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-        let sharedEnvSize = maxMakeClosureCapsTerm allFunNames body
+        let sharedEnvSize = lazy (maxMakeClosureCapsTerm allFunNames body)
 
         for f in capturableExtractable do
             let uniqueName = match Map.tryFind f.Name capExtRenames with Some n -> n | None -> f.Name
@@ -1487,7 +1379,7 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 else ensureEnvParam f.Conv f.Params
             if not extraCaps.IsEmpty then
                 for i, c in List.indexed extraCaps do
-                    innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize + i)))
+                    innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize.Value + i)))
             let innerCtx = {
                 Gen = ctx.Gen
                 Builder = innerBb
@@ -1501,8 +1393,8 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 FuncRenames = allRenames
                 UsedFuncNames = ctx.UsedFuncNames
             }
-            let result = convertTerm innerCtx f.Body
-            let _ = innerBb.Finish(THalt result)
+            yield VisitTerm(innerCtx, f.Body)
+            let _ = innerBb.Finish(THalt(lastResult()))
             let blocks = innerBb.GetBlocks()
             if blocksContainEnvGet blocks && not convWithEnv.HasEnv then
                 eprintfn "[coretocfg-diag] site=capturableExtractable name=%s params=%A extraCaps=%A envget=%b" (Ident.toLabel uniqueName) (paramsWithEnv |> List.map Ident.toLabel) (extraCaps |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
@@ -1519,25 +1411,8 @@ and private convertOtherTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                           LambdaLifted = mergedLambdaLifted
                           ClosureExtraCaptures = mergedClosureExtraCaps
                           FuncRenames = allRenames }
-        convertTerm bodyCtx body
-
-
-    | C.TThrow(tag, payload) ->
-        match ctx.TryStack with
-        | tryInfo :: _ ->
-            let payloadVal =
-                if payload.IsEmpty then AInt 0L
-                else exprToAtom ctx (List.head payload)
-            // Store exception value to context field for handler to read
-            bb.Emit(SSemanticBuiltin(Ident.genStated "_exn_store" ValueKind.Int, HighLang.semanticBuiltinRef RuntimeSemantics "store_exn_value", [payloadVal]))
-            // Pop catch frame before jumping to handler (lexical throw bypasses ThrowWithUnwind)
-            bb.Emit(SPopCatch)
-            bb.FinishAndStartBlock(TGoto tryInfo.HandlerBlock, bb.NewBlock())
-            AUndefined
-        | [] ->
-            let payloadAtoms = payload |> List.map (exprToAtom ctx)
-            bb.FinishAndStartBlock(TThrow(tag, payloadAtoms), bb.NewBlock())
-            AUndefined
+        yield VisitTerm(bodyCtx, body)
+    }
 
 
 // ============================================================================
