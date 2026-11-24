@@ -2,6 +2,8 @@
 module Js.Asm.Encoding
 
 open Js.Asm.BinaryWriter
+open System
+open System.Buffers.Binary
 
 /// x64 registers
 type Reg =
@@ -23,6 +25,11 @@ let inline rex w r x b =
 let inline modrm md reg rm =
     byte ((md <<< 6) ||| ((reg &&& 0x7) <<< 3) ||| (rm &&& 0x7))
 
+let private writeMovImm64 (arr: byte[]) offset dst imm =
+    arr.[offset] <- rex 1 0 0 (Reg.rexBit dst)
+    arr.[offset + 1] <- byte (0xB8 + Reg.low3 dst)
+    BinaryPrimitives.WriteUInt64LittleEndian(arr.AsSpan(offset + 2), imm)
+
 /// x64 instruction encodings
 module X64 =
     let inline private writeInt32LE (arr: byte[]) offset (value: int32) =
@@ -35,16 +42,7 @@ module X64 =
     /// MOV r64, imm64 (movabs)
     let movImm64 (dst: Reg) (imm: uint64) =
         let arr = Array.zeroCreate 10
-        arr.[0] <- rex 1 0 0 (Reg.rexBit dst)
-        arr.[1] <- byte (0xB8 + Reg.low3 dst)
-        arr.[2] <- byte imm
-        arr.[3] <- byte (imm >>> 8)
-        arr.[4] <- byte (imm >>> 16)
-        arr.[5] <- byte (imm >>> 24)
-        arr.[6] <- byte (imm >>> 32)
-        arr.[7] <- byte (imm >>> 40)
-        arr.[8] <- byte (imm >>> 48)
-        arr.[9] <- byte (imm >>> 56)
+        writeMovImm64 arr 0 dst imm
         arr
 
     /// MOV r64, r64
@@ -414,25 +412,26 @@ type CodeBuffer(?capacity: int) =
 
     /// Patch bytes at a specific offset
     member _.PatchInt32(offset: int, value: int32) =
-        let bytes = System.BitConverter.GetBytes(value)
-        buffer.[offset] <- bytes.[0]
-        buffer.[offset + 1] <- bytes.[1]
-        buffer.[offset + 2] <- bytes.[2]
-        buffer.[offset + 3] <- bytes.[3]
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(offset), value)
 
     member _.PatchInt64(offset: int, value: int64) =
-        let bytes = System.BitConverter.GetBytes(value)
-        buffer.[offset] <- bytes.[0]
-        buffer.[offset + 1] <- bytes.[1]
-        buffer.[offset + 2] <- bytes.[2]
-        buffer.[offset + 3] <- bytes.[3]
-        buffer.[offset + 4] <- bytes.[4]
-        buffer.[offset + 5] <- bytes.[5]
-        buffer.[offset + 6] <- bytes.[6]
-        buffer.[offset + 7] <- bytes.[7]
+        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(offset), value)
+
+    member _.EmitInt32(value: int32) =
+        ensureCapacity 4
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position), value)
+        position <- position + 4
+
+    member _.EmitInt64(value: int64) =
+        ensureCapacity 8
+        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(position), value)
+        position <- position + 8
 
     // Convenience emitters
-    member this.MovImm64(dst, imm) = this.Emit(X64.movImm64 dst imm)
+    member _.MovImm64(dst, imm) =
+        ensureCapacity 10
+        writeMovImm64 buffer position dst imm
+        position <- position + 10
     member this.EmitCallAddr(addr: int64) =
         this.Emit(X64.callRel32 0)
         addressPatches.Add(position - 4, addr)
@@ -446,7 +445,7 @@ type CodeBuffer(?capacity: int) =
         addressPatches.Add(position - 4, addr)
     member this.EmitMovAddrSlot(dst: Reg, addr: int64) =
         let patchPos = position
-        this.Emit(X64.movImm64 dst (uint64 addr))
+        this.MovImm64(dst, uint64 addr)
         movAddressPatches.Add(patchPos, addr, dst)
     member this.MovImm32(dst, imm) = this.Emit(X64.movImm32 dst imm)
     member this.MovRegReg(dst, src) = this.Emit(X64.movRegReg dst src)

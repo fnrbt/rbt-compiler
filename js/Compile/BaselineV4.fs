@@ -190,6 +190,7 @@ type private ThreadedEmitter = {
     mutable BreakStack: JumpTarget list
     /// Enclosing try..finally scopes whose protected region we are inside, innermost first.
     mutable FinallyStack: FinallyScope list
+    StackCacheEnabled: bool
     mutable StackCacheDepth: int
     mutable StackCacheSuppression: int
 }
@@ -537,7 +538,7 @@ let mutable private wordRestoreSuspendFrameAddr = 0L
 let mutable private wordObjectGetOwnPropertyDescriptorAddr = 0L
 
 let private stackCacheActive (emitter: ThreadedEmitter) =
-    baselineV4StackCacheEnabled () && emitter.StackCacheSuppression = 0
+    emitter.StackCacheEnabled && emitter.StackCacheSuppression = 0
 
 let private emitFlushStackCache (emitter: ThreadedEmitter) =
     if stackCacheActive emitter then
@@ -610,6 +611,8 @@ let private emitValueStackDepthCheckCountedSlots (buf: CodeBuffer) fixedSlots co
         buf.Emit([| 0x73uy; 0x02uy |])  // jae +2
         buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
 
+let private callThreadedWord = X64.callReg Reg.R11
+
 let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64) =
     // Diagnostic: threaded words must be RSP-neutral. Compare live RSP against
     // the shadow slot; drift since the previous checkpoint dies HERE with a
@@ -628,8 +631,8 @@ let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64)
         emitter.Buffer.Emit(X64.cmpRegReg Reg.R13 Reg.R11)
         emitter.Buffer.Emit([| 0x73uy; 0x02uy |])  // jae +2
         emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
-    emitter.Buffer.Emit(X64.movImm64 Reg.R11 (uint64 target))
-    emitter.Buffer.Emit(X64.callReg Reg.R11)
+    emitter.Buffer.MovImm64(Reg.R11, uint64 target)
+    emitter.Buffer.Emit(callThreadedWord)
     emitter.WordCount <- emitter.WordCount + 1
 
 let private emitThreadedCallNoLiveCache (emitter: ThreadedEmitter) (target: int64) =
@@ -647,7 +650,7 @@ let private emitThreadedCall (emitter: ThreadedEmitter) (target: int64) =
     emitThreadedCallNoLiveCache emitter target
 
 let private emitStoreCurrentBaselineFtIdxInline (emitter: ThreadedEmitter) (ftIdx: int) =
-    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 (int64 ftIdx)))
+    emitter.Buffer.MovImm64(Reg.RAX, uint64 (int64 ftIdx))
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 currentBaselineFtIdxDisp Reg.RAX)
 
 let private withStackCacheSuppressed (emitter: ThreadedEmitter) (work: unit -> unit) =
@@ -660,10 +663,10 @@ let private withStackCacheSuppressed (emitter: ThreadedEmitter) (work: unit -> u
         emitter.StackCacheSuppression <- emitter.StackCacheSuppression - 1
 
 let private emitI64 (emitter: ThreadedEmitter) (value: int64) =
-    emitter.Buffer.Emit(BitConverter.GetBytes(value))
+    emitter.Buffer.EmitInt64 value
 
 let private emitI32 (emitter: ThreadedEmitter) (value: int32) =
-    emitter.Buffer.Emit(BitConverter.GetBytes(value))
+    emitter.Buffer.EmitInt32 value
 
 let private emitValueStackEffectSave (emitter: ThreadedEmitter) =
     if effectCheckEnabledLazy.Value then
@@ -8505,31 +8508,66 @@ let private emitSuspendTail
 /// Parent emitters resume immediately after their child's last byte. The
 /// driver owns all descent, including eager compilation of nested functions.
 /// Never yield! a child here: that would nest MoveNext on the native stack.
-type private Emission = Emission of seq<Emission>
+[<Struct>]
+type private Emission =
+    | Emission of seq<Emission>
+    // A leaf is evaluated by the driver, not when constructed: its parent may
+    // need to enter a stack-cache suppression scope before visiting it.
+    | Leaf of ThreadedEmitter * Expr
 
-let private runEmission (Emission root) =
+let private emitLeaf (emitter: ThreadedEmitter) expr =
+    let jit = emitter.Jit
+    match expr with
+    | ELiteral lit ->
+        match lit, taggedLiteralBits lit with
+        | LUndefined, _ -> emitPushUndefinedInline emitter
+        | _, Some bits -> emitPushBits jit emitter bits
+        | LString s, None -> emitPushBits jit emitter (getInternedStringBits s)
+        | LNumber n, None ->
+            emitThreadedCall emitter (getPushNumberWord jit)
+            emitI64 emitter (BitConverter.DoubleToInt64Bits n)
+        | _, None ->
+            emitThreadedCall emitter (getSemanticFunctionWord jit)
+            emitI32 emitter (match lit with | LString s -> stableNameId s | LNumber _ -> 0 | _ -> 0)
+    | EVar name -> emitLoadNameInline jit emitter name
+    | EThis -> emitPushThisInline emitter
+    | EGlobalThis -> emitPushGlobalThisInline emitter
+    | EIntrinsic intrinsic -> emitPushRuntimeContextSlotInline emitter (intrinsicSlot intrinsic)
+    | _ -> invalidOp "Non-leaf expression in baseline leaf emission"
+
+let private runEmission root =
     let pending = Stack<IEnumerator<Emission>>()
-    pending.Push(root.GetEnumerator())
+    let mutable next = root
     try
-        while pending.Count <> 0 do
-            let current = pending.Peek()
-            if current.MoveNext() then
-                let (Emission child) = current.Current
-                pending.Push(child.GetEnumerator())
-            else
-                pending.Pop().Dispose()
+        let mutable running = true
+        while running do
+            match next with
+            | Leaf(emitter, expr) -> emitLeaf emitter expr
+            | Emission children -> pending.Push(children.GetEnumerator())
+            let mutable found = false
+            while not found && pending.Count <> 0 do
+                let current = pending.Peek()
+                if current.MoveNext() then
+                    next <- current.Current
+                    found <- true
+                else
+                    pending.Pop().Dispose()
+            running <- found
     finally
         while pending.Count <> 0 do pending.Pop().Dispose()
 
-let private suppressedEmission (emitter: ThreadedEmitter) child = Emission (seq {
-    emitFlushStackCache emitter
-    emitter.StackCacheSuppression <- emitter.StackCacheSuppression + 1
-    try
-        yield child
+let private suppressedEmission (emitter: ThreadedEmitter) child =
+    // A disabled cache has no live registers to spill and cannot acquire any.
+    if not emitter.StackCacheEnabled then child
+    else Emission (seq {
         emitFlushStackCache emitter
-    finally
-        emitter.StackCacheSuppression <- emitter.StackCacheSuppression - 1
-})
+        emitter.StackCacheSuppression <- emitter.StackCacheSuppression + 1
+        try
+            yield child
+            emitFlushStackCache emitter
+        finally
+            emitter.StackCacheSuppression <- emitter.StackCacheSuppression - 1
+    })
 
 /// `await` outside an async function. In practice this is top-level await: the
 /// program body is not a suspendable function (no activation, no resume entry), so
@@ -8683,6 +8721,7 @@ and private compileFunctionBodyIntoSlot
         LoopStack = []
         BreakStack = []
         FinallyStack = []
+        StackCacheEnabled = baselineV4StackCacheEnabled()
         StackCacheDepth = 0
         StackCacheSuppression = 0
     }
@@ -9035,37 +9074,20 @@ and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter)
         yield emitExpr jit emitter inner
 })
 
-and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) = Emission (seq {
+and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
     match expr with
-    | ELiteral lit ->
-        match lit, taggedLiteralBits lit with
-        | LUndefined, _ -> emitPushUndefinedInline emitter
-        | _, Some bits -> emitPushBits jit emitter bits
-        | LString s, None -> emitPushBits jit emitter (getInternedStringBits s)
-        | LNumber n, None ->
-            emitThreadedCall emitter (getPushNumberWord jit)
-            emitI64 emitter (BitConverter.DoubleToInt64Bits n)
-        | _, None ->
-            emitThreadedCall emitter (getSemanticFunctionWord jit)
-            emitI32 emitter (match lit with | LString s -> stableNameId s | LNumber _ -> 0 | _ -> 0)
-    | EVar name ->
-        emitLoadNameInline jit emitter name
+    | ELiteral _ | EVar _ | EThis | EGlobalThis | EIntrinsic _ -> Leaf(emitter, expr)
+    | _ -> Emission (seq {
+    match expr with
     | ESequence items ->
-        match items with
-        | [] -> emitPushUndefinedInline emitter
-        | _ ->
-            let leading, last = items |> List.rev |> fun xs -> List.rev xs.Tail, xs.Head
-            for item in leading do
-                yield emitExpr jit emitter item
-                emitDropInline emitter
-            yield emitExpr jit emitter last
-    | EThis ->
-        emitPushThisInline emitter
-    | EGlobalThis ->
-        emitPushGlobalThisInline emitter
-    | EIntrinsic intrinsic ->
-        // A language-construct intrinsic: the function in its runtime-context slot.
-        emitPushRuntimeContextSlotInline emitter (intrinsicSlot intrinsic)
+        let mutable remaining = items
+        if remaining.IsEmpty then emitPushUndefinedInline emitter
+        while not remaining.IsEmpty do
+            yield emitExpr jit emitter remaining.Head
+            remaining <- remaining.Tail
+            if not remaining.IsEmpty then emitDropInline emitter
+    | EThis | EGlobalThis | EIntrinsic _ | ELiteral _ | EVar _ ->
+        invalidOp "Leaf expression reached baseline sequence emission"
     | EObject props ->
         let staticDescriptor =
             tryCreateStaticObjectLiteralDescriptor emitter.ShapeRegistry props
@@ -10005,6 +10027,7 @@ let compileProgramWithOptions
         LoopStack = []
         BreakStack = []
         FinallyStack = []
+        StackCacheEnabled = baselineV4StackCacheEnabled()
         StackCacheDepth = 0
         StackCacheSuppression = 0
     }

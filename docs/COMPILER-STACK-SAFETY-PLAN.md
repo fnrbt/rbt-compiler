@@ -67,3 +67,19 @@ Remove the HL and linearity 1 GiB wrappers individually after their local proofs
 - **Per path:** Shared compiler: `test-cps`; JS: baseline and HL suspension conformance plus actual tier-up entry tests; Wasm: tier tests and cold AVIF writer (all 929 serialized unit payloads after the build stamp), then page decode with pixel oracle; FCS: renderer sweep with zero WRONG against .NET and representation checks; QuoteLang: runtime bootstrap/snapshot and runtime suite. Compare known failures against the same-revision reference, not an assumed green baseline. For GC/exception-sensitive changes run the corresponding stressed path with root-map verification and poisoning. Run structural comparison on manageable reference fixtures, not recursive equality on a giant tree.
 - **Cost gate:** Compare interleaved reference/changed Release cold compile and decode, native code size, allocated bytes and peak RSS. Investigate a reproducible regression before merging; do not claim a time improvement from fewer recursive calls. No global traversal framework or pass fusion is required to pass.
 - **Closeout:** Mark each audit finding as **fixed** (commit + exercised mode + test), **removed** (including callers), **bounded/tail/iterative** (invariant + evidence), or **out of compiler scope** (reason). No reachable unbounded finding, hidden compiler-stack enlargement, or untested conditional route may be marked done. The durable regression gate is ordinary-stack execution with correct results, not a grep banning `let rec`.
+
+### JS baseline cost after removing the enlarged compiler stack
+
+Reference: `0fabfea2`, before the stack conversions. Measure source to native entry, not script execution or process startup. Use identical Release assemblies/options, warm the runtime, disable .NET tiered compilation and leave `JS_BASELINE_V4_PROFILE` off for the comparison. `tools/js-baseline-compile-profile.fsx` documents the invocation. Turn profiling on separately for stage attribution: the IR size census is diagnostic work.
+
+Final comparison: six warmups and 24 alternating reference/changed pairs per input, normal GC. Medians in ms; managed allocations in decimal MB per compile, across all threads.
+
+| Input | Compilation mode | Reference ms | Stack-safe ms | Reference MB | Stack-safe MB |
+|---|---|---:|---:|---:|---:|
+| React DOM production | deferred function bodies | 43.32 | 45.76 | 16.41 | 22.53 |
+| jQuery | deferred function bodies | 41.73 | 44.05 | 12.70 | 18.24 |
+| React production | eager function bodies | 5.29 | 6.01 | 3.34 | 5.23 |
+
+The original stack-safe React DOM path allocated 40.27 MB. Main savings came from compact token staging, avoiding needless `arguments` and scope scans, removing per-child iterators and repeated baseline layout walks. Common shallow parser and layout paths now run directly under fixed depth limits; deep paths still use explicit worklists. Eager emission writes threaded-call operands directly into the code buffer rather than allocating short-lived encodings for every call.
+
+This is near the old end-to-end time, not allocation or CPU parity. In a separate no-GC-region comparison the deferred paths still took about 25–34% more aggregate time. For semantic comparison React DOM produced the same canonical JSIR, including nested bodies and IDs; eager React produced the same 150,796 bytes across 142 native blocks after accounting for process-specific address operands.

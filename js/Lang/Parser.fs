@@ -33,7 +33,7 @@ type private ParseAction =
 type private Parse<'T> =
     | Completed of value: 'T
     // A deferred producer returns a driver action without invoking its continuation.
-    | Deferred of start: (('T -> ParseAction) -> ParseAction)
+    | Deferred of resume: (('T -> ParseAction) -> ParseAction)
     // A bound producer can contain another producer; starting it needs a driver step.
     | Suspended of resume: (('T -> ParseAction) -> ParseAction)
 

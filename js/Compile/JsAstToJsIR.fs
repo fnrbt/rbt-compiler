@@ -53,8 +53,19 @@ let private splitParameters (parameters: string list) =
 let private stripRestPrefix (p: string) =
     if p.StartsWith("...") then p.Substring(3) else p
 
+// Only `with` needs the complete set of inherited bindings. Retain each
+// contribution and materialize the chain on demand, caching each prefix.
+type private BoundSource = {
+    Parent: BoundSource option
+    Parameters: string list
+    Additional: string list
+    FunctionBody: AST.Stmt list option
+    KnownFunctionNames: Set<string> voption
+    mutable Cached: Set<string> voption
+}
+
 type private LowerScope = {
-    Bound: Set<string>
+    Bound: BoundSource option
     Lexical: Map<string, string>
     ThisAlias: string option
     InArrow: bool
@@ -70,23 +81,31 @@ let private sanitizeSyntheticPart (name: string) =
 let private freshLexicalName name =
     freshSynthetic ("lex_" + sanitizeSyntheticPart name + "_")
 
-let private resolveLocalName (scope: LowerScope) (name: string) =
-    match Map.tryFind name scope.Lexical with
-    | Some renamed -> Some renamed
-    | None ->
-        if Set.contains name scope.Bound then Some name else None
-
 let private bindName (scope: LowerScope) (name: string) =
-    resolveLocalName scope name |> Option.defaultValue name
+    Map.tryFind name scope.Lexical |> Option.defaultValue name
+
+let private boundChild parent parameters additional body known =
+    Some {
+        Parent = parent
+        Parameters = parameters
+        Additional = additional
+        FunctionBody = body
+        KnownFunctionNames = known
+        Cached = ValueNone
+    }
 
 let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
     let mutable lexical = scope.Lexical
-    let mutable bound = scope.Bound
+    let mutable additional = []
     for name in names do
         let renamed = freshLexicalName name
         lexical <- Map.add name renamed lexical
-        bound <- Set.add renamed bound
-    { scope with Bound = bound; Lexical = lexical }
+        additional <- renamed :: additional
+    if List.isEmpty additional then scope
+    else
+        { scope with
+            Bound = boundChild scope.Bound [] additional None ValueNone
+            Lexical = lexical }
 
 let private freshSyntheticVar (scope: LowerScope) prefix =
     let name = freshSynthetic prefix
@@ -110,13 +129,14 @@ let private prependSyntheticVarDecls (synthetics: ResizeArray<string>) body =
 // A this-reference matters below a lexical arrow or an expression for
 // which this lowering establishes an implicit receiver capture. Ordinary
 // functions stop either search. List cursors keep the query short-circuiting.
+[<Struct>]
 type private CaptureFrame =
-    | Expr of bool * AST.Expr
-    | Stmt of bool * AST.Stmt
-    | Exprs of bool * AST.Expr list
-    | Stmts of bool * AST.Stmt list
-    | Props of bool * (AST.PropKey * AST.Expr) list
-    | Cases of bool * AST.SwitchCase list
+    | Expr of exprArrow: bool * exprValue: AST.Expr
+    | Stmt of stmtArrow: bool * stmtValue: AST.Stmt
+    | Exprs of exprsArrow: bool * exprsValues: AST.Expr list
+    | Stmts of stmtsArrow: bool * stmtsValues: AST.Stmt list
+    | Props of propsArrow: bool * propsValues: (AST.PropKey * AST.Expr) list
+    | Cases of casesArrow: bool * casesValues: AST.SwitchCase list
 
 let private bodyNeedsArrowThisCapture body =
     let work = Stack<CaptureFrame>()
@@ -191,16 +211,36 @@ let private bodyNeedsArrowThisCapture body =
     found
 
 // SSeq is transparent at a statement-list boundary (unlike SBlock).
-let private sequenceLeaves stmts = seq {
-    let pending = Stack<AST.Stmt list>()
+// The cursor is shared by scope scans and lowering, without an iterator for
+// every lowered statement list. Allocate its pending stack only for SSeq.
+type private StmtCursor(stmts: AST.Stmt list) =
     let mutable current = stmts
-    while not (List.isEmpty current) || pending.Count > 0 do
-        match current with
-        | [] -> current <- pending.Pop()
-        | AST.SSeq b::rest ->
-            if not (List.isEmpty rest) then pending.Push rest
-            current <- b
-        | h::rest -> current <- rest; yield h
+    let mutable pending: Stack<AST.Stmt list> = null
+    member _.Next() =
+        let mutable result = ValueNone
+        let mutable scanning = true
+        while scanning do
+            match current with
+            | [] ->
+                if isNull pending || pending.Count = 0 then scanning <- false
+                else current <- pending.Pop()
+            | AST.SSeq b :: rest ->
+                if not (List.isEmpty rest) then
+                    if isNull pending then pending <- Stack<AST.Stmt list>()
+                    pending.Push rest
+                current <- b
+            | h :: rest ->
+                current <- rest
+                result <- ValueSome h
+                scanning <- false
+        result
+
+let private sequenceLeaves stmts = seq {
+    let cursor = StmtCursor stmts
+    let mutable current = cursor.Next()
+    while ValueOption.isSome current do
+        yield ValueOption.get current
+        current <- cursor.Next()
 }
 
 let private lexicalNamesInStmtList stmts =
@@ -254,6 +294,33 @@ let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string
         | _ -> ()
     Set.ofSeq names
 
+let private realizeBoundNames source =
+    let pending = Stack<BoundSource>()
+    let mutable current = source
+    let mutable bound = Set.empty
+    let mutable searching = true
+    while searching do
+        match current with
+        | None -> searching <- false
+        | Some node ->
+            match node.Cached with
+            | ValueSome names -> bound <- names; searching <- false
+            | ValueNone -> pending.Push node; current <- node.Parent
+    while pending.Count <> 0 do
+        let node = pending.Pop()
+        for parameter in node.Parameters do bound <- Set.add (stripRestPrefix parameter) bound
+        for name in node.Additional do bound <- Set.add name bound
+        match node.FunctionBody with
+        | Some body ->
+            let functionNames =
+                match node.KnownFunctionNames with
+                | ValueSome names -> names
+                | ValueNone -> collectFunctionScopedNamesInBody body
+            bound <- Set.union bound functionNames
+        | None -> ()
+        node.Cached <- ValueSome bound
+    bound
+
 let private hasSpreadArgs (args: AST.Expr list) =
     args |> List.exists (function | AST.ESpread _ -> true | _ -> false)
 
@@ -287,14 +354,45 @@ let private constructCall (ctor: JIR.Expr) (argsArray: JIR.Expr) : JIR.Expr =
 let private splitLeading (pred: 'a -> bool) (items: 'a list) : 'a list * 'a list =
     List.takeWhile pred items, List.skipWhile pred items
 
+// Lower leaves without a visit/finish round trip. In particular, a binary
+// parent with a leaf on the right never needs to save its completed left.
+let private leaf sc = function
+    | AST.ENumber n -> ValueSome(JIR.ELiteral(JIR.LNumber n))
+    | AST.EString s -> ValueSome(JIR.ELiteral(JIR.LString s))
+    | AST.EBool b -> ValueSome(JIR.ELiteral(JIR.LBool b))
+    | AST.ENull -> ValueSome(JIR.ELiteral JIR.LNull)
+    | AST.EUndefined -> ValueSome(JIR.ELiteral JIR.LUndefined)
+    | AST.EThis ->
+        ValueSome(match sc.InArrow,sc.ThisAlias with true,Some n -> JIR.EVar n | _ -> JIR.EThis)
+    | AST.EVar n -> ValueSome(JIR.EVar(bindName sc n))
+    | AST.EIntrinsic i -> ValueSome(JIR.EIntrinsic i)
+    | AST.EPrivateSymbol i -> ValueSome(JIR.ELiteral(JIR.LNumber(float i)))
+    | AST.ERegex(p,f) ->
+        ValueSome(JIR.EBuiltinCall("regex_compile",[JIR.ELiteral(JIR.LString p);JIR.ELiteral(JIR.LString f)]))
+    | _ -> ValueNone
+
+let private isLeaf = function
+    | AST.ENumber _ | AST.EString _ | AST.EBool _ | AST.ENull | AST.EUndefined
+    | AST.EThis | AST.EVar _ | AST.EIntrinsic _ | AST.EPrivateSymbol _ | AST.ERegex _ -> true
+    | _ -> false
+
+let private leafList scope xs =
+    List.map (fun x ->
+        match leaf scope x with
+        | ValueSome value -> value
+        | ValueNone -> invalidOp "expected leaf expression") xs
+
 // A suspended lowering operation owns its shallow iterator; recursion between
 // operations is exclusively through requests handled by lowerProgramBody.
 // The common arithmetic/member spines use compact frames, not iterators.
 type private LowerRequest =
     | Value of LowerScope * AST.Expr
+    | CollectValues of LowerScope * AST.Expr list
+    | ContinueValues of LowerScope * AST.Expr list * ResizeArray<JIR.Expr>
     | Named of LowerScope * string * AST.Expr
     | Statement of LowerScope * AST.Stmt
     | Statements of LowerScope * AST.Stmt list
+    | ContinueStatements of LowerScope * StmtCursor * ResizeArray<JIR.Stmt>
     | Function of LowerScope * JIR.FuncKind * bool * string option * string option * string list * AST.Stmt list
     | FinishValues of LowerScope * int
     | FinishName of string
@@ -320,18 +418,17 @@ type private LowerResults = {
     mutable Key: JIR.PropertyKey
 }
 
-let private lowerValues (r: LowerResults) scope items = seq {
-    let values = ResizeArray<JIR.Expr>()
-    for x in items do
-        yield Value(scope,x)
-        values.Add r.V
-    r.Values <- List.ofSeq values
-}
+let private inferredName name expr =
+    match expr with
+    | JIR.EFunction fn when fn.Name.IsNone && fn.InferredName.IsNone ->
+        JIR.EFunction { fn with InferredName = Some name }
+    | _ -> expr
+
 
 let private lowerSpreadArray r scope items = seq {
     let plain = function AST.ESpread _ -> false | _ -> true
     let leading, tail = splitLeading plain items
-    yield! lowerValues r scope leading
+    yield CollectValues(scope,leading)
     let mutable acc = JIR.EArray r.Values
     let mutable rest = tail
     while not (List.isEmpty rest) do
@@ -342,29 +439,33 @@ let private lowerSpreadArray r scope items = seq {
             rest <- xs
         | _ ->
             let run, xs = splitLeading plain rest
-            yield! lowerValues r scope run
+            yield CollectValues(scope,run)
             acc <- intrinsicCall AST.ArrayAppend [acc;JIR.EArray r.Values]
             rest <- xs
     r.V <- acc
 }
 
-let private lowerKey r scope key = seq {
-    match key with
-    | AST.PropName n | AST.PropGetter n | AST.PropSetter n -> r.Key <- JIR.Named n
-    | AST.PropExpr e ->
-        yield Value(scope,e)
-        r.Key <- JIR.Computed r.V
-    | AST.PropSpread -> unsupported "object spread property is not yet supported in JsIR lowering"
-}
 
 let private lowerMembers r scope props = seq {
     let members = ResizeArray<JIR.PropertyKey * JIR.Expr>()
     for k,v in props do
-        match k with
-        | AST.PropName n -> yield Named(scope,n,v)
-        | _ -> yield Value(scope,v)
+        match leaf scope v with
+        | ValueSome value ->
+            r.V <- match k with AST.PropName n -> inferredName n value | _ -> value
+        | ValueNone ->
+            match k with
+            | AST.PropName n -> yield Named(scope,n,v)
+            | _ -> yield Value(scope,v)
         let value = r.V
-        yield! lowerKey r scope k
+        match k with
+        | AST.PropName n | AST.PropGetter n | AST.PropSetter n -> r.Key <- JIR.Named n
+        | AST.PropExpr e ->
+            match leaf scope e with
+            | ValueSome key -> r.Key <- JIR.Computed key
+            | ValueNone ->
+                yield Value(scope,e)
+                r.Key <- JIR.Computed r.V
+        | AST.PropSpread -> unsupported "object spread property is not yet supported in JsIR lowering"
         members.Add(r.Key,value)
     r.V <- JIR.EObject(List.ofSeq members)
 }
@@ -437,9 +538,7 @@ let private lowerForDecl (scope: LowerScope) (decl: AST.ForVarDecl) : JIR.Stmt =
     | AST.ForConst name ->
         JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Const; Value = None }]
     | AST.ForExisting name ->
-        match resolveLocalName scope name with
-        | Some localName -> JIR.SExpr(JIR.EVar localName)
-        | None -> JIR.SExpr(JIR.EVar name)
+        JIR.SExpr(JIR.EVar(bindName scope name))
 
 let private compoundToBinary = function
     | AST.CompoundOp.AddAssign -> AST.BinOp.Add
@@ -519,10 +618,7 @@ let private lowerPostUpdate r (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.
     let updatedValue = JIR.EBinary(binOp, oldVar, one)
     match inner with
     | AST.EVar name ->
-        let write =
-            match resolveLocalName scope name with
-            | Some localName -> JIR.EAssign(JIR.EVar localName, updatedValue)
-            | None -> JIR.EAssign(JIR.EVar name, updatedValue)
+        let write = JIR.EAssign(JIR.EVar(bindName scope name), updatedValue)
         yield Value(scope,inner)
         r.V <- JIR.ESequence [
             JIR.EAssign(oldVar, numericOld r.V)
@@ -578,7 +674,7 @@ let private lowerCall r scope callee args = seq {
             yield! lowerSpreadArray r scope args
             r.V <- applyCall fn receiver r.V
         else
-            yield! lowerValues r scope args
+            yield CollectValues(scope,args)
             r.V <- JIR.ECall(fn,Some receiver,r.Values,JIR.CallKind.Plain,false)
     | AST.EIntrinsic AST.CallWithThis,_ -> unsupported "Intrinsic.CallWithThis needs a callee and a receiver"
     | AST.EIntrinsic AST.ClassDefineMembers,[ctor;AST.EArray groups] ->
@@ -587,7 +683,7 @@ let private lowerCall r scope callee args = seq {
         yield! lowerClassMemberGroups r scope groups
         r.V <- intrinsicCall AST.ClassDefineMembers [ctor;r.V]
     | AST.EIntrinsic i,_ ->
-        yield! lowerValues r scope args
+        yield CollectValues(scope,args)
         r.V <- intrinsicCall i r.Values
     | _ when hasSpreadArgs args ->
         match callee with
@@ -627,14 +723,48 @@ let private lowerCall r scope callee args = seq {
                 r.Key <- JIR.Computed r.V
             | _ -> invalidOp "expected member"
             let fn = JIR.ERead(receiver,r.Key,false)
-            yield! lowerValues r scope args
+            yield CollectValues(scope,args)
             r.V <- JIR.ECall(fn,Some receiver,r.Values,JIR.CallKind.Method,false)
         | _ ->
             yield Value(scope,callee)
             let fn = r.V
-            yield! lowerValues r scope args
+            yield CollectValues(scope,args)
             r.V <- JIR.ECall(fn,None,r.Values,JIR.CallKind.Plain,false)
 }
+
+// A call whose receiver, computed key and arguments are leaves needs no
+// suspended iterator. All other calls retain the same ordered lowering path.
+let private leafCall scope callee args =
+    if not (List.forall isLeaf args) then ValueNone
+    else
+        let target =
+            match callee with
+            | AST.EIntrinsic _ -> ValueNone
+            | AST.EProperty(obj,n) ->
+                match leaf scope obj with
+                | ValueSome receiver ->
+                    ValueSome(JIR.ERead(receiver,JIR.Named n,false),Some receiver,JIR.CallKind.Method)
+                | ValueNone -> ValueNone
+            | AST.EIndex(obj,key) ->
+                match leaf scope obj with
+                | ValueSome receiver ->
+                    match key with
+                    | AST.EPrivateSymbol i ->
+                        ValueSome(JIR.ERead(receiver,JIR.Private i,false),Some receiver,JIR.CallKind.Method)
+                    | _ ->
+                        match leaf scope key with
+                        | ValueSome k ->
+                            ValueSome(JIR.ERead(receiver,JIR.Computed k,false),Some receiver,JIR.CallKind.Method)
+                        | ValueNone -> ValueNone
+                | ValueNone -> ValueNone
+            | _ ->
+                match leaf scope callee with
+                | ValueSome fn -> ValueSome(fn,None,JIR.CallKind.Plain)
+                | ValueNone -> ValueNone
+        match target with
+        | ValueNone -> ValueNone
+        | ValueSome(fn,receiver,kind) ->
+            ValueSome(JIR.ECall(fn,receiver,leafList scope args,kind,false))
 
 let private lowerComplexValue r scope expr = seq {
     match expr with
@@ -672,7 +802,7 @@ let private lowerComplexValue r scope expr = seq {
             yield! lowerSpreadArray r scope args
             r.V <- constructCall ctor r.V
         else
-            yield! lowerValues r scope args
+            yield CollectValues(scope,args)
             r.V <- JIR.ECall(ctor,None,r.Values,JIR.CallKind.Construct,false)
     | AST.ETernary(c,t,f) ->
         yield Value(scope,c)
@@ -709,16 +839,21 @@ let private lowerComplexValue r scope expr = seq {
     | _ -> invalidOp "expected complex expression"
 }
 
-let private lowerFunction r enclosingScope kind isArrow name selfBinding parameters body = seq {
+let private lowerFunction r enclosingScope kind isArrow name (selfBinding: string option) parameters body = seq {
     // Pre-order: a function is numbered before the functions nested inside it.
     let funcId = freshFuncId()
     let prologueLength = AST.FunctionInfo.parameterPrologueLength body
     let (formalLength, sourceId, sourceStart, sourceEnd, body) = AST.FunctionInfo.extract body
     let positional, rest = splitParameters parameters
-    let paramNames = parameters |> List.map stripRestPrefix |> Set.ofList
-    let functionScopedNames = collectFunctionScopedNamesInBody body
+    let inheritedLexical = enclosingScope.Lexical
+    let needFunctionNames = selfBinding.IsSome || not (Map.isEmpty inheritedLexical)
+    let paramNames =
+        if needFunctionNames then parameters |> List.map stripRestPrefix |> Set.ofList
+        else Set.empty
+    let functionScopedNames =
+        if needFunctionNames then ValueSome(collectFunctionScopedNamesInBody body)
+        else ValueNone
     let directLexicalList = lexicalNamesInStmtList body
-    let directLexicalNames = Set.ofList directLexicalList
     let thisAlias =
         if isArrow then None
         elif bodyNeedsArrowThisCapture body then Some(freshSynthetic "arrowThis")
@@ -727,18 +862,27 @@ let private lowerFunction r enclosingScope kind isArrow name selfBinding paramet
         selfBinding
         |> Option.filter (fun selfName ->
             not (Set.contains selfName paramNames)
-            && not (Set.contains selfName functionScopedNames)
-            && not (Set.contains selfName directLexicalNames))
-    let selfName = selfBinding |> Option.map Set.singleton |> Option.defaultValue Set.empty
-    let thisName = thisAlias |> Option.map Set.singleton |> Option.defaultValue Set.empty
-    let localNames = Set.unionMany [paramNames; functionScopedNames; selfName; thisName]
+            && not (Set.contains selfName (ValueOption.defaultValue Set.empty functionScopedNames))
+            && not (List.contains selfName directLexicalList))
+    let lexical =
+        if Map.isEmpty inheritedLexical then inheritedLexical
+        else
+            let localNames =
+                Set.unionMany
+                    [ paramNames
+                      ValueOption.defaultValue Set.empty functionScopedNames
+                      selfBinding |> Option.map Set.singleton |> Option.defaultValue Set.empty
+                      thisAlias |> Option.map Set.singleton |> Option.defaultValue Set.empty ]
+            localNames |> Seq.fold (fun names name -> Map.remove name names) inheritedLexical
     let syntheticVars = ResizeArray<string>()
     let bodyScope =
         {
-            Bound = Set.union enclosingScope.Bound localNames
-            Lexical =
-                localNames
-                |> Seq.fold (fun lexical localName -> Map.remove localName lexical) enclosingScope.Lexical
+            Bound =
+                boundChild enclosingScope.Bound parameters
+                    [ match selfBinding with Some name -> yield name | None -> ()
+                      match thisAlias with Some name -> yield name | None -> () ]
+                    (Some body) functionScopedNames
+            Lexical = lexical
             ThisAlias = if isArrow then enclosingScope.ThisAlias else thisAlias
             InArrow = isArrow
             IsStrict = enclosingScope.IsStrict || hasUseStrict body
@@ -856,7 +1000,11 @@ let private lowerStatement r scope stmt = seq {
         // function and suspension ids precede the body's in the reference IR.
         if n <> "" || not (List.isEmpty h) then
             let name = freshLexicalName n
-            let hs = {scope with Bound=Set.add name scope.Bound; Lexical=Map.add n name scope.Lexical} |> withLexicalBindings (lexicalNamesInStmtList h)
+            let hs =
+                { scope with
+                    Bound = boundChild scope.Bound [] [name] None ValueNone
+                    Lexical = Map.add n name scope.Lexical }
+                |> withLexicalBindings (lexicalNamesInStmtList h)
             yield Statements(hs,h)
             handler <- Some { Binding=Some name; Body=r.Body }
         yield Statements(sc,b)
@@ -884,37 +1032,21 @@ let private lowerStatement r scope stmt = seq {
         r.S <- JIR.SSwitch(value,List.ofSeq arms)
     | AST.SWith(x,b) ->
         let n = freshSynthetic "with"
-        let rewritten = AST.desugarWithBody n (Set.union scope.Bound (scope.Lexical |> Map.toSeq |> Seq.map fst |> Set.ofSeq)) b
+        let visibleNames =
+            Map.fold (fun names original _ -> Set.add original names)
+                (realizeBoundNames scope.Bound) scope.Lexical
+        let rewritten = AST.desugarWithBody n visibleNames b
         yield Value(scope,x)
         let decl = JIR.SVarDecl [{Name=n;Kind=JIR.BindingKind.Let;Value=Some r.V}]
-        let sc = {scope with Bound=Set.add n scope.Bound} |> withLexicalBindings (lexicalNamesInStmtList rewritten)
+        let sc =
+            {scope with Bound=boundChild scope.Bound [] [n] None ValueNone}
+            |> withLexicalBindings (lexicalNamesInStmtList rewritten)
         yield Statements(sc,rewritten)
         r.S <- JIR.SBlock [decl;JIR.SBlock r.Body]
     | _ -> invalidOp "expected complex statement"
 }
 
-let private inferredName name expr =
-    match expr with
-    | JIR.EFunction fn when fn.Name.IsNone && fn.InferredName.IsNone ->
-        JIR.EFunction { fn with InferredName = Some name }
-    | _ -> expr
 
-// Lower leaves without a visit/finish round trip. In particular, a binary
-// parent with a leaf on the right never needs to save its completed left.
-let private leaf sc = function
-    | AST.ENumber n -> ValueSome(JIR.ELiteral(JIR.LNumber n))
-    | AST.EString s -> ValueSome(JIR.ELiteral(JIR.LString s))
-    | AST.EBool b -> ValueSome(JIR.ELiteral(JIR.LBool b))
-    | AST.ENull -> ValueSome(JIR.ELiteral JIR.LNull)
-    | AST.EUndefined -> ValueSome(JIR.ELiteral JIR.LUndefined)
-    | AST.EThis ->
-        ValueSome(match sc.InArrow,sc.ThisAlias with true,Some n -> JIR.EVar n | _ -> JIR.EThis)
-    | AST.EVar n -> ValueSome(JIR.EVar(bindName sc n))
-    | AST.EIntrinsic i -> ValueSome(JIR.EIntrinsic i)
-    | AST.EPrivateSymbol i -> ValueSome(JIR.ELiteral(JIR.LNumber(float i)))
-    | AST.ERegex(p,f) ->
-        ValueSome(JIR.EBuiltinCall("regex_compile",[JIR.ELiteral(JIR.LString p);JIR.ELiteral(JIR.LString f)]))
-    | _ -> ValueNone
 
 // Arithmetic/member spines can be arbitrarily deep. Reuse their backing array
 // rather than allocating every intermediate capacity while walking them.
@@ -944,6 +1076,22 @@ let private lowerProgramBody scope program =
     let work = Stack<LowerRequest>()
     let push x = work.Push x
     let suspend (steps: seq<LowerRequest>) = push (Resume(steps.GetEnumerator()))
+    let collect sc items (buffer: ResizeArray<JIR.Expr>) =
+        let mutable rest = items
+        let mutable paused = false
+        while not paused && not (List.isEmpty rest) do
+            match rest with
+            | x :: xs ->
+                match leaf sc x with
+                | ValueSome value ->
+                    buffer.Add value
+                    rest <- xs
+                | ValueNone ->
+                    push (ContinueValues(sc,xs,buffer))
+                    push (Value(sc,x))
+                    paused <- true
+            | [] -> ()
+        if not paused then r.Values <- List.ofSeq buffer
     // The usual left-associated binary/member chain needs just one pointer
     // per parent. Save the lowered left operand only while evaluating a right
     // child, tagged with its parent depth. Nested complex requests start a
@@ -976,20 +1124,35 @@ let private lowerProgramBody scope program =
                         push (Value(sc,rhs))
                         running <- false
                 | AST.EComma xs ->
-                    if spine.Count > boundary then push (FinishValues(sc,boundary))
-                    push FinishSequence
-                    suspend (lowerValues r sc xs)
-                    running <- false
-                | AST.EArray xs when not (hasSpreadArgs xs) ->
-                    if spine.Count > boundary then push (FinishValues(sc,boundary))
-                    push FinishArray
-                    suspend (lowerValues r sc xs)
-                    running <- false
+                    if List.forall isLeaf xs then r.V <- JIR.ESequence(leafList sc xs)
+                    else
+                        if spine.Count > boundary then push (FinishValues(sc,boundary))
+                        push FinishSequence
+                        push (CollectValues(sc,xs))
+                        running <- false
+                | AST.EArray xs ->
+                    if List.forall isLeaf xs then r.V <- JIR.EArray(leafList sc xs)
+                    else
+                        if spine.Count > boundary then push (FinishValues(sc,boundary))
+                        if hasSpreadArgs xs then suspend (lowerSpreadArray r sc xs)
+                        else
+                            push FinishArray
+                            push (CollectValues(sc,xs))
+                        running <- false
                 | AST.EBuiltinCall(name,xs) ->
-                    if spine.Count > boundary then push (FinishValues(sc,boundary))
-                    push (FinishBuiltinCall name)
-                    suspend (lowerValues r sc xs)
-                    running <- false
+                    if List.forall isLeaf xs then r.V <- JIR.EBuiltinCall(name,leafList sc xs)
+                    else
+                        if spine.Count > boundary then push (FinishValues(sc,boundary))
+                        push (FinishBuiltinCall name)
+                        push (CollectValues(sc,xs))
+                        running <- false
+                | AST.ECall(fn,args) ->
+                    match leafCall sc fn args with
+                    | ValueSome result -> r.V <- result
+                    | ValueNone ->
+                        if spine.Count > boundary then push (FinishValues(sc,boundary))
+                        suspend (lowerCall r sc fn args)
+                        running <- false
                 | _ ->
                     match leaf sc x with
                     | ValueSome v -> r.V <- v
@@ -997,12 +1160,10 @@ let private lowerProgramBody scope program =
                         if spine.Count > boundary then push (FinishValues(sc,boundary))
                         let steps =
                             match x with
-                            | AST.ECall(fn,args) -> lowerCall r sc fn args
                             | AST.EAssign(a,b) -> lowerAssignment r sc a b
                             | AST.ECompoundAssign(op,a,b) -> lowerCompound r sc a (compoundToBinary op) b
                             | AST.EObject props when hasObjectSpread props || hasObjectAccessor props -> lowerObject r sc props
                             | AST.EObject props -> lowerMembers r sc props
-                            | AST.EArray xs when hasSpreadArgs xs -> lowerSpreadArray r sc xs
                             | _ -> lowerComplexValue r sc x
                         suspend steps
                         running <- false
@@ -1037,6 +1198,12 @@ let private lowerProgramBody scope program =
                 push frame
                 push f.Current
             else f.Dispose()
+        | CollectValues(sc,items) ->
+            if List.isEmpty items then r.Values <- []
+            else collect sc items (ResizeArray<JIR.Expr>())
+        | ContinueValues(sc,items,buffer) ->
+            buffer.Add r.V
+            collect sc items buffer
         | FinishValues(sc,boundary) -> values sc boundary ValueNone
         | Named(sc,n,x) -> push (FinishName n); values sc spine.Count (ValueSome x)
         | FinishName n -> r.V <- inferredName n r.V
@@ -1054,12 +1221,23 @@ let private lowerProgramBody scope program =
             let value = match infer with ValueSome n -> inferredName n r.V | ValueNone -> r.V
             r.S <- JIR.SVarDecl [{ Name=name; Kind=kind; Value=Some value }]
         | FinishExpressionStatement -> r.S <- JIR.SExpr r.V
-        | Statements(sc,body) -> suspend (seq {
+        | Statements(sc,body) ->
+            if List.isEmpty body then r.Body <- []
+            else
+                let cursor = StmtCursor body
                 let lowered = ResizeArray<JIR.Stmt>()
-                for s in sequenceLeaves body do
-                    yield Statement(sc,s)
-                    lowered.Add r.S
-                r.Body <- List.ofSeq lowered })
+                match cursor.Next() with
+                | ValueSome next ->
+                    push (ContinueStatements(sc,cursor,lowered))
+                    push (Statement(sc,next))
+                | ValueNone -> r.Body <- []
+        | ContinueStatements(sc,cursor,lowered) ->
+            lowered.Add r.S
+            match cursor.Next() with
+            | ValueSome next ->
+                push (ContinueStatements(sc,cursor,lowered))
+                push (Statement(sc,next))
+            | ValueNone -> r.Body <- List.ofSeq lowered
         | Statement(sc,AST.SBlock body) ->
             push FinishBlock
             push (Statements(withLexicalBindings (lexicalNamesInStmtList body) sc,body))
@@ -1125,9 +1303,9 @@ let compileProgram (program: AST.Program) : JIR.Program =
     let topScope =
         {
             Bound =
-                match thisAlias with
-                | Some alias -> Set.add alias (collectFunctionScopedNamesInBody program)
-                | None -> collectFunctionScopedNamesInBody program
+                boundChild None []
+                    [ match thisAlias with Some name -> yield name | None -> () ]
+                    (Some program) ValueNone
             Lexical = Map.empty
             ThisAlias = thisAlias
             InArrow = false
