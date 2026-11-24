@@ -23,8 +23,10 @@ type FreshGen() =
     let mutable sourceCounter = 2
     let mutable knownFunctions = Set.empty<Ident>
     let mutable declaredVars = Set.empty<Ident>
-    let mutable renames = Map.empty<Ident, Ident list>
-    let scopeStack = System.Collections.Generic.Stack<Set<Ident> * Set<Ident> * Map<Ident, Ident list>>()
+    let renames = System.Collections.Generic.Dictionary<Ident, Ident>()
+    // Each scope saves a mark; undo writes in reverse, including repeated declarations.
+    let renameUndo = System.Collections.Generic.Stack<struct (Ident * Ident voption)>()
+    let scopeStack = System.Collections.Generic.Stack<struct (Set<Ident> * Set<Ident> * int)>()
     // Identity keys: the lowering pre-pass rebuilds nodes but shares their descendants.
     // The same suffix of a Seq/Let chain is queried at every parent; remembering
     // each answer makes that analysis linear rather than quadratic in chain length.
@@ -59,15 +61,19 @@ type FreshGen() =
         sourceCounter <- sourceCounter + 1
         fresh
     member _.Lookup(name: Ident) =
-        match Map.tryFind name renames with
-        | Some (fresh :: _) -> fresh
-        | Some [] | None -> name
-    member _.PushScope() = scopeStack.Push((declaredVars, knownFunctions, renames))
+        match renames.TryGetValue name with
+        | true, fresh -> fresh
+        | false, _ -> name
+    member _.PushScope() = scopeStack.Push(struct (declaredVars, knownFunctions, renameUndo.Count))
     member _.PopScope() =
-        let (dv, kf, rs) = scopeStack.Pop()
+        let struct (dv, kf, mark) = scopeStack.Pop()
         declaredVars <- dv
         knownFunctions <- kf
-        renames <- rs
+        while renameUndo.Count > mark do
+            let struct (name, previous) = renameUndo.Pop()
+            match previous with
+            | ValueSome fresh -> renames.[name] <- fresh
+            | ValueNone -> renames.Remove name |> ignore
     member _.KnownFunctions = knownFunctions
     member _.AddKnownFunction(name: Ident) =
         knownFunctions <- Set.add name knownFunctions
@@ -80,22 +86,21 @@ type FreshGen() =
                 fresh
             else
                 name
-        let stack =
-            match Map.tryFind name renames with
-            | Some ids -> fresh :: ids
-            | None -> [fresh]
-        renames <- Map.add name stack renames
+        if scopeStack.Count <> 0 then
+            let previous =
+                match renames.TryGetValue name with
+                | true, old -> ValueSome old
+                | false, _ -> ValueNone
+            renameUndo.Push(struct (name, previous))
+        renames.[name] <- fresh
         declaredVars <- Set.add fresh declaredVars
         knownFunctions <- Set.remove name knownFunctions
         knownFunctions <- Set.remove fresh knownFunctions
         fresh
     /// Check if a variable is declared (HL.Let, param, or LetRec function name).
     /// HL.Set to an undeclared variable should emit SLet (first definition).
-    member _.IsDeclared(name: Ident) =
-        let resolved =
-            match Map.tryFind name renames with
-            | Some (fresh :: _) -> fresh
-            | Some [] | None -> name
+    member this.IsDeclared(name: Ident) =
+        let resolved = this.Lookup name
         declaredVars.Contains(resolved) || knownFunctions.Contains(name) || knownFunctions.Contains(resolved)
     member _.ScopeDepth = scopeStack.Count
 
