@@ -3354,270 +3354,47 @@ let private bindingFacts pars body =
         nonRefs.RemoveWhere(fun v -> counts.[v] <> 1) |> ignore
     struct (counts, nonRefs)
 
-type private SafepointWorkItem =
-    | VisitSafepoint of Expr
-    | ReduceSafepoint of Expr
-// A subtree's safepoints can be joined in O(1); copying its list at every
-// enclosing branch makes deeply nested branches quadratic in their entries.
-type private SafepointNode = {
-    Entry: Expr * VReg array
-    mutable Next: SafepointNode option
-}
-
-type private SafepointChain = {
-    mutable Head: SafepointNode option
-    mutable Tail: SafepointNode option
-}
-
-
+/// Offer every safepoint node of `expr` (by reference, in pre-order: a node before its
+/// children, children in order) its body's free registers, read from `freeOf` (the
+/// function's shared liveness, see `freeVRegsWithLabelsCached`).
 let private computeSafepointRoots
     (recordSafepoint: Expr -> LiveRegSet -> VReg array option)
-    (labelLiveness: LabelLiveness)
+    (freeOf: Expr -> LiveRegSet)
     (expr: Expr)
     : (Expr * VReg array) array =
-    let labelLiveIns = labelLiveness.LiveIns
-    let recordSafepoint (node: Expr) (bodyFree: LiveRegSet) =
-        recordSafepoint node bodyFree |> Option.map (fun roots -> (node, roots))
-    let work = System.Collections.Generic.Stack<SafepointWorkItem>()
-    let results = System.Collections.Generic.Stack<LiveRegSet * SafepointChain>()
-    let emptySafepoints () = { Head = None; Tail = None }
-    let popResult () = results.Pop()
-    let prependSafepoint entry (chain: SafepointChain) =
-        let node = { Entry = entry; Next = chain.Head }
-        chain.Head <- Some node
-        if chain.Tail.IsNone then chain.Tail <- Some node
-        chain
-    let appendSafepoints (left: SafepointChain) (right: SafepointChain) =
-        match left.Tail, right.Head with
-        | None, _ -> right
-        | _, None -> left
-        | Some tail, Some head ->
-            tail.Next <- Some head
-            left.Tail <- right.Tail
-            left
-
-    work.Push(VisitSafepoint expr)
-
-    while work.Count > 0 do
-        match work.Pop() with
-        | VisitSafepoint node ->
-            work.Push(ReduceSafepoint node)
-            match node with
-            | LetAtom(_, _, b)
-            | LetPrim(_, _, _, b)
-            | Label(_, b)
-            | Call(_, _, _, b)
-            | CallIndirect(_, _, _, b)
-            | CallDirect(_, _, _, b)
-            | JsCall(_, _, _, _, b)
-            | JsCallIndirect(_, _, _, _, b)
-            | LetAllocPtr(_, b)
-            | SetAllocPtr(_, b)
-            | LetLoad(_, _, _, b)
-            | Store(_, _, _, b)
-            | LetPtrAdd(_, _, _, b)
-            | LetHeapLoad(_, _, _, _, b)
-            | HeapStore(_, _, _, _, b)
-            | LetICGet(_, _, _, _, b)
-            | LetFuncAddr(_, _, b)
-            | LetArgCount(_, b)
-            | LetArgsBase(_, b)
-            | PushCatch(_, b)
-            | PopCatch(b)
-            | LetJsNewArray(_, _, b)
-            | LetHeapRecord(_, _, _, b) ->
-                work.Push(VisitSafepoint b)
-            | CaseTaggedBool(_, thn, els)
-            | CaseRawBool(_, thn, els) ->
-                work.Push(VisitSafepoint els)
-                work.Push(VisitSafepoint thn)
-            | MultiLabel blocks ->
-                for (_, _, body) in List.rev blocks do
-                    work.Push(VisitSafepoint body)
-            | Loop(_, _, _, body, after) ->
-                work.Push(VisitSafepoint after)
-                work.Push(VisitSafepoint body)
-            | PushCatchFrame(_, _, body, afterBody) ->
-                work.Push(VisitSafepoint afterBody)
-                work.Push(VisitSafepoint body)
-            | Js.IR.LowIR.Return _
-            | Js.IR.LowIR.Goto _
-            | Js.IR.LowIR.GotoArgs _
-            | Throw _
-            | ThrowWithUnwind _ -> ()
-        | ReduceSafepoint node ->
-            match node with
-            | LetAtom(v, a, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.union (atomUses a) (Set.remove v.Id bodyFree), safepoints)
-            | LetPrim(v, _, args, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                let free = Set.union (atomsUse args) (Set.remove v.Id bodyFree)
-                let safepoints =
-                    match recordSafepoint node bodyFree with
-                    | Some roots -> prependSafepoint roots safepoints
-                    | None -> safepoints
-                results.Push(free, safepoints)
-            | CaseTaggedBool(cond, _, _)
-            | CaseRawBool(cond, _, _) ->
-                let (elsFree, elsSafepoints) = popResult ()
-                let (thnFree, thnSafepoints) = popResult ()
-                results.Push(
-                    Set.union (atomUses cond) (Set.union thnFree elsFree),
-                    appendSafepoints thnSafepoints elsSafepoints)
-            | Js.IR.LowIR.Return a ->
-                results.Push(atomUses a, emptySafepoints ())
-            | Label(_, _) ->
-                let child = popResult ()
-                results.Push child
-            | Js.IR.LowIR.Goto name ->
-                let live = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
-                results.Push(live, emptySafepoints ())
-            | Js.IR.LowIR.GotoArgs(name, args) ->
-                let live = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
-                results.Push(Set.union (atomsUse args) live, emptySafepoints ())
-            | MultiLabel blocks ->
-                // Only the first body is reached at group entry. Join all
-                // blocks without copying any subtree's safepoint entries.
-                let blockResults =
-                    blocks
-                    |> List.rev
-                    |> List.map (fun _ -> popResult ())
-                    |> List.rev
-                let free = match blockResults with (live, _) :: _ -> live | [] -> Set.empty
-                let mutable safepoints = emptySafepoints ()
-                for (_, entries) in blockResults do
-                    safepoints <- appendSafepoints safepoints entries
-                results.Push(free, safepoints)
-            | Loop(loopVars, initValues, condition, _, _) ->
-                let (afterFree, afterSafepoints) = popResult ()
-                let (bodyFree, bodySafepoints) = popResult ()
-                let loopBound = List.fold (fun ids (v: VReg) -> Set.add v.Id ids) Set.empty loopVars
-                let free =
-                    Set.unionMany [
-                        atomsUse initValues
-                        atomUses condition
-                        Set.difference bodyFree loopBound
-                        afterFree
-                ]
-                results.Push(free, appendSafepoints bodySafepoints afterSafepoints)
-            | Call(v, _, args, _)
-            | CallDirect(v, _, args, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                // Offered to the callback for the raw-pointer lint; the stack-map
-                // callbacks do not claim these nodes (their maps come from
-                // currentRootVRegs at the call).
-                let safepoints =
-                    match recordSafepoint node bodyFree with
-                    | Some roots -> prependSafepoint roots safepoints
-                    | None -> safepoints
-                results.Push(Set.union (atomsUse args) (Set.remove v.Id bodyFree), safepoints)
-            | CallIndirect(v, addr, args, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                let safepoints =
-                    match recordSafepoint node bodyFree with
-                    | Some roots -> prependSafepoint roots safepoints
-                    | None -> safepoints
-                results.Push(Set.unionMany [atomUses addr; atomsUse args; Set.remove v.Id bodyFree], safepoints)
-            | JsCall(v, _, thisArg, args, _)
-                ->
-                let (bodyFree, safepoints) = popResult ()
-                let free = Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v.Id bodyFree]
-                let safepoints =
-                    match recordSafepoint node bodyFree with
-                    | Some roots -> prependSafepoint roots safepoints
-                    | None -> safepoints
-                results.Push(free, safepoints)
-            | JsCallIndirect(v, addr, thisArg, args, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                let free = Set.unionMany [atomUses addr; atomUses thisArg; atomsUse args; Set.remove v.Id bodyFree]
-                let safepoints =
-                    match recordSafepoint node bodyFree with
-                    | Some roots -> prependSafepoint roots safepoints
-                    | None -> safepoints
-                results.Push(free, safepoints)
-            | LetAllocPtr(v, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                let free = Set.remove v.Id bodyFree
-                let safepoints =
-                    match recordSafepoint node bodyFree with
-                    | Some roots -> prependSafepoint roots safepoints
-                    | None -> safepoints
-                results.Push(free, safepoints)
-            | SetAllocPtr(a, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.union (atomUses a) bodyFree, safepoints)
-            | LetLoad(v, _, ptr, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.union (atomUses ptr) (Set.remove v.Id bodyFree), safepoints)
-            | Store(_, ptr, value, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.unionMany [atomUses ptr; atomUses value; bodyFree], safepoints)
-            | LetPtrAdd(v, ptr, offset, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.unionMany [atomUses ptr; atomUses offset; Set.remove v.Id bodyFree], safepoints)
-            | LetHeapLoad(v, _, ptr, _, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.union (atomUses ptr) (Set.remove v.Id bodyFree), safepoints)
-            | HeapStore(_, ptr, _, value, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.unionMany [atomUses ptr; atomUses value; bodyFree], safepoints)
-            | LetICGet(v, obj, _, _, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.union (atomUses obj) (Set.remove v.Id bodyFree), safepoints)
-            | LetFuncAddr(v, _, _)
-            | LetArgCount(v, _)
-            | LetArgsBase(v, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.remove v.Id bodyFree, safepoints)
-            | Throw(label, value) ->
-                let live = Map.tryFind label labelLiveIns |> Option.defaultValue Set.empty
-                results.Push(Set.union live (atomUses value), emptySafepoints ())
-            | PushCatchFrame(ctxAddr, _, _, _) ->
-                let (afterFree, afterSafepoints) = popResult ()
-                let (bodyFree, bodySafepoints) = popResult ()
-                // Handler-only stack values live in the catch's own root frame,
-                // not in each body safepoint (where a register may be clobbered).
-                results.Push(
-                    Set.unionMany [atomUses ctxAddr; bodyFree; afterFree],
-                    appendSafepoints bodySafepoints afterSafepoints)
-            | PushCatch(handler, _) ->
-                let (bodyFree, bodySafepoints) = popResult ()
-                let handlerLive =
-                    Map.tryFind handler labelLiveIns |> Option.defaultValue Set.empty
-                results.Push(Set.union bodyFree handlerLive, bodySafepoints)
-            | PopCatch(_) ->
-                let child = popResult ()
-                results.Push child
-            | ThrowWithUnwind(ctxAddr, value) ->
-                results.Push(Set.union (atomUses ctxAddr) (atomUses value), emptySafepoints ())
-            | LetJsNewArray(v, elems, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                let free = Set.union (atomsUse elems) (Set.remove v.Id bodyFree)
-                let safepoints =
-                    match recordSafepoint node bodyFree with
-                    | Some roots -> prependSafepoint roots safepoints
-                    | None -> safepoints
-                results.Push(free, safepoints)
-            | LetHeapRecord(v, _, elems, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                let free = Set.union (atomsUse elems) (Set.remove v.Id bodyFree)
-                let safepoints =
-                    match recordSafepoint node bodyFree with
-                    | Some roots -> prependSafepoint roots safepoints
-                    | None -> safepoints
-                results.Push(free, safepoints)
-
-    let (_, safepoints) = results.Pop()
     let entries = ResizeArray<Expr * VReg array>()
-    let mutable next = safepoints.Head
-    while next.IsSome do
-        let node = next.Value
-        entries.Add node.Entry
-        next <- node.Next
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    while work.Count > 0 do
+        let node = work.Pop()
+        match node with
+        | LetPrim(_, _, _, b)
+        | Call(_, _, _, b)
+        | CallDirect(_, _, _, b)
+        | CallIndirect(_, _, _, b)
+        | JsCall(_, _, _, _, b)
+        | JsCallIndirect(_, _, _, _, b)
+        | LetAllocPtr(_, b)
+        | LetJsNewArray(_, _, b)
+        | LetHeapRecord(_, _, _, b) ->
+            match recordSafepoint node (freeOf b) with
+            | Some roots -> entries.Add((node, roots))
+            | None -> ()
+        | _ -> ()
+        pushCodegenChildren work.Push node
     entries.ToArray()
 
-let private computeAllocSafepointRootsWithLabelLiveIns (labelLiveness: LabelLiveness) (expr: Expr) : SafepointRootTable =
+/// The free registers of every node of a function body, computed once and shared by
+/// the safepoint tables and the code generator (AllocCtx.FreeVRegsCache).
+let private functionFreeVRegs (labelLiveness: LabelLiveness) (body: Expr) =
+    let cache = emptyFreeVRegsCache ()
+    freeVRegsWithLabelsCached cache labelLiveness.LiveIns body |> ignore
+    cache
+
+let private freeOfCache (labelLiveness: LabelLiveness) cache =
+    fun expr -> freeVRegsWithLabelsCached cache labelLiveness.LiveIns expr
+
+let private computeAllocSafepointRootsWithLabelLiveIns (labelLiveness: LabelLiveness) (freeOf: Expr -> LiveRegSet) (expr: Expr) : SafepointRootTable =
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
@@ -3635,12 +3412,13 @@ let private computeAllocSafepointRootsWithLabelLiveIns (labelLiveness: LabelLive
             | LetHeapRecord(v, _, elems, _) ->
                 Some (Set.union (atomsUse elems) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
             | _ -> None)
-        labelLiveness
+        freeOf
         expr
     |> SafepointRootTable.Build
 
 let computeAllocSafepointRoots (expr: Expr) : VReg array array =
-    (computeAllocSafepointRootsWithLabelLiveIns (computeLabelLiveIns expr) expr).Entries
+    let liveness = computeLabelLiveIns expr
+    (computeAllocSafepointRootsWithLabelLiveIns liveness (freeOfCache liveness (emptyFreeVRegsCache ())) expr).Entries
 
 let computeAllocSafepointRootsForTesting (expr: Expr) : VReg array array =
     computeAllocSafepointRoots expr
@@ -3696,7 +3474,7 @@ let private lowBuiltinEmitsCallSafepoint (builtins: BuiltinRegistry) name args =
         | None when lowBuiltinIsInlineOnlyCodegen name args -> false
         | None -> registeredBuiltinMaySafepoint builtins name
 
-let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry) (labelLiveness: LabelLiveness) (expr: Expr) : SafepointRootTable =
+let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry) (labelLiveness: LabelLiveness) (freeOf: Expr -> LiveRegSet) (expr: Expr) : SafepointRootTable =
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
@@ -3708,12 +3486,13 @@ let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry
                      && registeredBuiltinMaySafepoint builtins "arr_alloc" ->
                 Some (Set.union (atomsUse elems) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
             | _ -> None)
-        labelLiveness
+        freeOf
         expr
     |> SafepointRootTable.Build
 
 let computeCallSafepointRoots (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
-    (computeCallSafepointRootsWithLabelLiveIns builtins (computeLabelLiveIns expr) expr).Entries
+    let liveness = computeLabelLiveIns expr
+    (computeCallSafepointRootsWithLabelLiveIns builtins liveness (freeOfCache liveness (emptyFreeVRegsCache ())) expr).Entries
 
 let computeCallSafepointRootsForTesting (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
     computeCallSafepointRoots builtins expr
@@ -3997,7 +3776,7 @@ let private addressesLiveAcrossSafepoints
                     if not live.IsEmpty then found.Add((node, kind, live))
                 | None -> ()
                 None)
-            labelLiveIns
+            (freeOfCache labelLiveIns (emptyFreeVRegsCache ()))
             body
         |> ignore
     found
@@ -8785,7 +8564,7 @@ let private checkReferenceUses (funcName: string) (pars: VReg list) (ctx: AllocC
                 | Call(v, _, _, _) | CallIndirect(v, _, _, _) | CallDirect(v, _, _, _) ->
                     Some (Set.remove v.Id bodyFree |> typedLiveArray ctx.LiveRegisters)
                 | _ -> None)
-            { LiveIns = ctx.LabelLiveIns; Registers = ctx.LiveRegisters }
+            (freeVRegsCached ctx)
             body
     for (_, e) in acrossCalls do for v in e do live.Add v |> ignore
     let reported = System.Collections.Generic.HashSet<int>()
@@ -8812,6 +8591,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let initialStackOffset = Frame.firstInternalSpillSlot
     let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
     let labelLiveIns = labelLiveInsForEdges true func.Body
+    let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
     let struct (bindCounts, nonRefs) = bindingFacts func.Params func.Body
     let ctx = {
         FreeRegs = allocatableRegs
@@ -8835,13 +8615,13 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = labelLiveIns.LiveIns
         LiveRegisters = labelLiveIns.Registers
-        FreeVRegsCache = emptyFreeVRegsCache()
+        FreeVRegsCache = labelLiveInsFreeVRegs
         LabelRefCounts = computeLabelRefCounts func.Body
         FunctionMaySafepoints = Map.empty
         DirectRegCallAbiFunctions = Set.empty
-        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns func.Body
+        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
         NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns func.Body
+        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
         NextJsCallSafepoint = 0
         StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
         InitialStackOffset = initialStackOffset
@@ -9076,6 +8856,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let initialStackOffset = Frame.firstInternalSpillSlot
             let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
             let labelLiveIns = labelLiveInsForEdges true func.Body
+            let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
             let struct (bindCounts, nonRefs) = bindingFacts func.Params func.Body
             let ctx = {
                 FreeRegs = allocatableRegs
@@ -9099,13 +8880,13 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 ReleaseProtected = System.Collections.Generic.HashSet()
                 LabelLiveIns = labelLiveIns.LiveIns
                 LiveRegisters = labelLiveIns.Registers
-                FreeVRegsCache = emptyFreeVRegsCache()
+                FreeVRegsCache = labelLiveInsFreeVRegs
                 LabelRefCounts = computeLabelRefCounts func.Body
                 FunctionMaySafepoints = functionMaySafepoints
                 DirectRegCallAbiFunctions = Set.empty
-                AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns func.Body
+                AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
                 NextAllocSafepoint = 0
-                JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns func.Body
+                JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
                 NextJsCallSafepoint = 0
                 StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
                 InitialStackOffset = initialStackOffset
@@ -9165,6 +8946,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let mainInitialStackOffset2 = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let mainExnChainSlot2 = exnChainSlotFor mainInitialStackOffset2 prog.Main
     let mainLabelLiveIns2 = labelLiveInsForEdges true prog.Main
+    let mainLabelLiveIns2FreeVRegs = functionFreeVRegs mainLabelLiveIns2 prog.Main
     let struct (bindCounts, nonRefs) = bindingFacts [] prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
@@ -9188,13 +8970,13 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = mainLabelLiveIns2.LiveIns
         LiveRegisters = mainLabelLiveIns2.Registers
-        FreeVRegsCache = emptyFreeVRegsCache()
+        FreeVRegsCache = mainLabelLiveIns2FreeVRegs
         LabelRefCounts = computeLabelRefCounts prog.Main
         FunctionMaySafepoints = functionMaySafepoints
         DirectRegCallAbiFunctions = Set.empty
-        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns mainLabelLiveIns2 prog.Main
+        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns mainLabelLiveIns2 (freeOfCache mainLabelLiveIns2 mainLabelLiveIns2FreeVRegs) prog.Main
         NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins mainLabelLiveIns2 prog.Main
+        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins mainLabelLiveIns2 (freeOfCache mainLabelLiveIns2 mainLabelLiveIns2FreeVRegs) prog.Main
         NextJsCallSafepoint = 0
         StackOffset = stackOffsetAfterReservedSlots mainInitialStackOffset2 mainExnChainSlot2
         InitialStackOffset = mainInitialStackOffset2
@@ -10789,14 +10571,15 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
         let tExn = markFunc ()
         let labelLiveIns = labelLiveInsForEdges true func.Body
+        let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
         let tLabelLiveIns = markFunc ()
         let struct (vregBindCounts, nonRefs) = bindingFacts func.Params func.Body
         let tBindCounts = markFunc ()
         let labelRefCounts = computeLabelRefCounts func.Body
         let tLabelRefs = markFunc ()
-        let allocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns func.Body
+        let allocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
         let tAllocRoots = markFunc ()
-        let jsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns func.Body
+        let jsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
         let tCallRoots = markFunc ()
         let ctx = {
             FreeRegs = allocatableRegs
@@ -10820,7 +10603,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             ReleaseProtected = System.Collections.Generic.HashSet()
             LabelLiveIns = labelLiveIns.LiveIns
             LiveRegisters = labelLiveIns.Registers
-            FreeVRegsCache = emptyFreeVRegsCache()
+            FreeVRegsCache = labelLiveInsFreeVRegs
             LabelRefCounts = labelRefCounts
             FunctionMaySafepoints = functionMaySafepoints
             DirectRegCallAbiFunctions = directRegCallAbiFunctions
@@ -10952,6 +10735,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let mainInitialStackOffset = -40
     let mainExnChainSlot = exnChainSlotFor mainInitialStackOffset prog.Main
     let mainLabelLiveIns = labelLiveInsForEdges true prog.Main
+    let mainLabelLiveInsFreeVRegs = functionFreeVRegs mainLabelLiveIns prog.Main
     let struct (bindCounts, nonRefs) = bindingFacts [] prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
@@ -10975,13 +10759,13 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = mainLabelLiveIns.LiveIns
         LiveRegisters = mainLabelLiveIns.Registers
-        FreeVRegsCache = emptyFreeVRegsCache()
+        FreeVRegsCache = mainLabelLiveInsFreeVRegs
         LabelRefCounts = computeLabelRefCounts prog.Main
         FunctionMaySafepoints = functionMaySafepoints
         DirectRegCallAbiFunctions = directRegCallAbiFunctions
-        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns mainLabelLiveIns prog.Main
+        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns mainLabelLiveIns (freeOfCache mainLabelLiveIns mainLabelLiveInsFreeVRegs) prog.Main
         NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins mainLabelLiveIns prog.Main
+        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins mainLabelLiveIns (freeOfCache mainLabelLiveIns mainLabelLiveInsFreeVRegs) prog.Main
         NextJsCallSafepoint = 0
         StackOffset = stackOffsetAfterReservedSlots mainInitialStackOffset mainExnChainSlot
         InitialStackOffset = mainInitialStackOffset
