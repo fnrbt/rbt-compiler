@@ -1781,43 +1781,48 @@ let private makeValidatedUnit (validated: WasmEngine.WasmIR.Module)
         HL.Let([instance], HL.CtxPtr,
                HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset, body)) }
 
+/// The closed units of a checked module, one per module function index
+/// (imports and definitions share the index space). Each unit owns one closed
+/// function; only its native host entry reads CtxPtr. Translating a unit reads
+/// the validated module and the tables built here and nothing else: its fresh
+/// names come from a counter of its own, so the units can be translated in any
+/// order, any number of times and on any thread, and each comes out the same.
+/// Direct Pipeline.compile consumers must call WasmEngine.WasmPack.install()
+/// first (Compile.fs does this on every CPS entry, including cold and tier-up);
+/// translation itself never mutates backend packs.
+[<Sealed>]
+type internal ValidatedUnits(validated: WasmEngine.WasmIR.Module) =
+    let m = WasmEngine.Validation.moduleAst validated
+    let types = moduleTypes true m
+    let layout = validatedLayout validated m
+    let code = Array.ofList m.Code
+    member _.Count = types.Imports + code.Length
+    /// The unit at a module function index.
+    member _.Translate(functionIndex: int) : HL.Module =
+        if functionIndex < 0 || functionIndex >= types.Imports + code.Length then
+            invalidArg (nameof functionIndex) "Invalid Wasm module function index"
+        if functionIndex < types.Imports then
+            makeValidatedUnit validated types
+                (checkedImport layout functionIndex types.Types.[types.Indices.[functionIndex]]) functionIndex
+        else
+            let i = functionIndex - types.Imports
+            makeValidatedUnit validated types
+                (translateFuncWithMemory (Some layout) types m i code.[i]) functionIndex
+    /// A cost estimate known before translation: the number of instructions
+    /// of the function's body, nested ones included (0 for an import).
+    member _.SizeEstimate(functionIndex: int) : int =
+        if functionIndex < types.Imports then 0
+        else
+            let n = ref 0
+            Wasm.iterInstrsWithDepth (fun _ _ -> n.Value <- n.Value + 1) code.[functionIndex - types.Imports].Body
+            n.Value
+
 /// One module function translated as its own closed unit, exactly as
-/// translateValidatedUnits yields it at that module function index. Imports and
-/// definitions share the module index space; only the requested function is
-/// translated here, so a single hot function can be recompiled without
-/// rebuilding every unit of the module.
-/// Call WasmEngine.WasmPack.install() before passing this checked module
-/// directly to Pipeline.compile; translation itself never mutates backend packs.
+/// ValidatedUnits translates it, so a single hot function can be recompiled
+/// without rebuilding every unit of the module.
 let internal translateValidatedUnit (validated: WasmEngine.WasmIR.Module)
                                     (functionIndex: int) : HL.Module =
-    let m = WasmEngine.Validation.moduleAst validated
-    let types = moduleTypes true m
-    let layout = validatedLayout validated m
-    if functionIndex < 0 || functionIndex >= types.Imports + m.Code.Length then
-        invalidArg (nameof functionIndex) "Invalid Wasm module function index"
-    if functionIndex < types.Imports then
-        makeValidatedUnit validated types
-            (checkedImport layout functionIndex types.Types.[types.Indices.[functionIndex]]) functionIndex
-    else
-        let i = functionIndex - types.Imports
-        makeValidatedUnit validated types
-            (translateFuncWithMemory (Some layout) types m i m.Code.[i]) functionIndex
-
-/// Each unit owns one closed function; only its native host entry reads CtxPtr.
-/// Direct Pipeline.compile consumers must call WasmEngine.WasmPack.install()
-/// first. Compile.fs does this on every CPS entry, including cold and tier-up.
-let internal translateValidatedUnits (validated: WasmEngine.WasmIR.Module) : seq<HL.Module> =
-    let m = WasmEngine.Validation.moduleAst validated
-    let types = moduleTypes true m
-    let layout = validatedLayout validated m
-    seq {
-        for index in 0 .. types.Imports - 1 do
-            yield makeValidatedUnit validated types
-                      (checkedImport layout index types.Types.[types.Indices.[index]]) index
-        for i, func in Seq.indexed m.Code do
-            yield makeValidatedUnit validated types
-                      (translateFuncWithMemory (Some layout) types m i func) (types.Imports + i)
-    }
+    ValidatedUnits(validated).Translate functionIndex
 
 // ============================================================================
 // Loop side entry (tier-up transfer)
