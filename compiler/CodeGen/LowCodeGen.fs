@@ -4070,22 +4070,22 @@ let private analyseRawHeapAddresses (pars: VReg list) (paramClasses: AddrClass o
         for (v, prim, args) in defs do
             let computed =
                 match prim, args with
-                | Some (LowBuiltin ("heap_abs_from_ref" | "AllocBytes")), _ -> Some AddrObject
-                | Some (LowBuiltin "AllocPtr"), _ -> Some AddrFresh
+                | Some (LowBuiltin ("heap_abs_from_ref" | "AllocBytes")), _ -> ValueSome AddrObject
+                | Some (LowBuiltin "AllocPtr"), _ -> ValueSome AddrFresh
                 | Some (LowOp (IAdd W64)), [a; b] ->
-                    if isAddr a && not (isAddr b) then Some (derive a)
-                    elif isAddr b && not (isAddr a) then Some (derive b)
-                    elif isBase a && not (isLit b) && not (isBase b) then Some (if isArithmetic b then AddrUnknownBase else AddrObject)
-                    elif isBase b && not (isLit a) && not (isBase a) then Some (if isArithmetic a then AddrUnknownBase else AddrObject)
-                    else None
+                    if isAddr a && not (isAddr b) then ValueSome (derive a)
+                    elif isAddr b && not (isAddr a) then ValueSome (derive b)
+                    elif isBase a && not (isLit b) && not (isBase b) then ValueSome (if isArithmetic b then AddrUnknownBase else AddrObject)
+                    elif isBase b && not (isLit a) && not (isBase a) then ValueSome (if isArithmetic a then AddrUnknownBase else AddrObject)
+                    else ValueNone
                 | Some (LowOp (ISub W64)), [a; b] ->
-                    if isAddr a && not (isAddr b) && not (isBase b) then Some (derive a) else None
-                | Some (LowOp (IAnd W64)), [a; Lit m] when m < 0L -> if isAddr a then Some (derive a) else None
-                | Some (LowOp (IAnd W64)), [Lit m; a] when m < 0L -> if isAddr a then Some (derive a) else None
-                | None, [a] -> (match a with Vreg r when cls.ContainsKey r -> Some cls.[r] | _ -> None)
-                | _ -> None
+                    if isAddr a && not (isAddr b) && not (isBase b) then ValueSome (derive a) else ValueNone
+                | Some (LowOp (IAnd W64)), [a; Lit m] when m < 0L -> if isAddr a then ValueSome (derive a) else ValueNone
+                | Some (LowOp (IAnd W64)), [Lit m; a] when m < 0L -> if isAddr a then ValueSome (derive a) else ValueNone
+                | None, [a] -> (match a with Vreg r when cls.ContainsKey r -> ValueSome cls.[r] | _ -> ValueNone)
+                | _ -> ValueNone
             match computed with
-            | Some c ->
+            | ValueSome c ->
                 // An interior address is never its own base (loop pointers: p = p + 4).
                 let c = match c with AddrInterior b when b = v -> (match cls.TryGetValue v with | true, old -> old | _ -> c) | _ -> c
                 match cls.TryGetValue v with
@@ -4097,7 +4097,7 @@ let private analyseRawHeapAddresses (pars: VReg list) (paramClasses: AddrClass o
                 | false, _ ->
                     cls.[v] <- c
                     changed <- true
-            | None -> ()
+            | ValueNone -> ()
     let callArgs =
         [ for (name, args) in calls do
             for (i, a) in List.indexed args do
@@ -4227,9 +4227,13 @@ let private rematerializeAddressesInBody
     (funcName: string)
     (pars: VReg list)
     (paramClasses: AddrClass option array)
+    (precomputed: AddrAnalysis voption)
     (body: Expr)
     : Expr =
-    let analysis = analyseRawHeapAddresses pars paramClasses body
+    let analysis =
+        match precomputed with
+        | ValueSome analysis -> analysis
+        | ValueNone -> analyseRawHeapAddresses pars paramClasses body
     let classes = analysis.Classes
     // JS_GC_REMAT_DUMP=<substring of a function name>: print the function as the
     // safepoint passes see it, and what they classified (development aid).
@@ -4381,6 +4385,8 @@ let private rematerializeAddressesAcrossSafepoints (builtins: BuiltinRegistry) (
         let mutable rounds = 0
         // Only functions that are passed an address need more than the first round.
         let mutable pending = funcs |> Array.map (fun f -> f.Name) |> Set.ofArray
+        // Each function's last analysis and the parameter classes it was made with.
+        let analysed = System.Collections.Generic.Dictionary<string, struct (Expr * AddrClass option array * AddrAnalysis)>(System.StringComparer.Ordinal)
         while changed && rounds < 8 do
             changed <- false
             rounds <- rounds + 1
@@ -4388,6 +4394,7 @@ let private rematerializeAddressesAcrossSafepoints (builtins: BuiltinRegistry) (
             for f in funcs do
                 if Set.contains f.Name pending then
                     let analysis = analyseRawHeapAddresses f.Params paramClasses.[f.Name] f.Body
+                    analysed.[f.Name] <- struct (f.Body, Array.copy paramClasses.[f.Name], analysis)
                     for (callee, index, c) in analysis.CallArgs do
                         match paramClasses.TryGetValue callee with
                         | true, mask when index < mask.Length ->
@@ -4410,8 +4417,14 @@ let private rematerializeAddressesAcrossSafepoints (builtins: BuiltinRegistry) (
             Functions =
                 prog.Functions
                 |> List.map (fun f ->
-                    { f with Body = rematerializeAddressesInBody builtins functionMaySafepoints f.Name f.Params paramClasses.[f.Name] f.Body })
-            Main = rematerializeAddressesInBody builtins functionMaySafepoints "<main>" [] [||] prog.Main }
+                    // The fixpoint's analysis, unless the parameter classes changed after it.
+                    let precomputed =
+                        match analysed.TryGetValue f.Name with
+                        | true, struct (body, classes, analysis)
+                            when obj.ReferenceEquals(body, f.Body) && classes = paramClasses.[f.Name] -> ValueSome analysis
+                        | _ -> ValueNone
+                    { f with Body = rematerializeAddressesInBody builtins functionMaySafepoints f.Name f.Params paramClasses.[f.Name] precomputed f.Body })
+            Main = rematerializeAddressesInBody builtins functionMaySafepoints "<main>" [] [||] ValueNone prog.Main }
 
 /// JS_CODEGEN_MAY_GC_TRACE, read once per process (a development aid nothing sets in-process).
 let private mayGcTraceSetting = lazy (System.Environment.GetEnvironmentVariable("JS_CODEGEN_MAY_GC_TRACE"))
