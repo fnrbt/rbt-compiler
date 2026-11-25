@@ -702,11 +702,170 @@ type private ContParamInfo = {
     Keep: bool list
 }
 
+/// Which of `pars` the continuation body `expr` uses: for each parameter what
+/// recExprUsesContOrValue reports, from one walk for all of them instead of one
+/// walk per parameter. A bit of `active` is cleared below a binder of that
+/// parameter's name, exactly where that walk stops for it; the walk ends when
+/// every parameter is found. Parameters are compared by name directly: a
+/// continuation has a handful of them, and the walk hashes nothing.
+let private paramsUsedIn (pars: Ident list) (expr: CpsExpr) =
+    let names = List.toArray pars
+    let all = (1UL <<< names.Length) - 1UL
+    let mutable found = 0UL
+    let pending = System.Collections.Generic.Stack<struct (CpsExpr * uint64)>()
+    let inline bitOf (v: Ident) =
+        let mutable bits = 0UL
+        for i = 0 to names.Length - 1 do
+            if names.[i].Ns = v.Ns && System.String.Equals(names.[i].Name, v.Name) then bits <- bits ||| (1UL <<< i)
+        bits
+    let mutable active = 0UL
+    let inline useIdent v = found <- found ||| (bitOf v &&& active)
+    let inline useValue value = match value with CpsVar v -> useIdent v | CpsConst _ -> ()
+    let rec useValues values =
+        match values with
+        | [] -> ()
+        | v :: rest ->
+            useValue v
+            useValues rest
+    let shadowMany (vs: Ident list) mask = vs |> List.fold (fun m v -> m &&& ~~~(bitOf v)) mask
+    let defer tree mask = if mask &&& ~~~found <> 0UL then pending.Push(struct (tree, mask))
+    pending.Push(struct (expr, all))
+    while found <> all && pending.Count <> 0 do
+        let struct (tree, mask) = pending.Pop()
+        let mutable current = tree
+        active <- mask
+        let mutable running = true
+        while running do
+            // Below this point no parameter still searched for is in scope.
+            if active &&& ~~~found = 0UL then running <- false
+            else
+            match current with
+            | CpsLetVal(v, value, body) ->
+                useValue value
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsLetPrim(v, _, args, body) ->
+                useValues args
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsLetLoad(v, _, _, ptr, body) ->
+                useValue ptr
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsStore(_, ptr, value, body) ->
+                useValue ptr
+                useValue value
+                current <- body
+            | CpsLetAllocBox(v, initial, body) ->
+                useValue initial
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsLetLoadBox(v, box, body) ->
+                useValue box
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsStoreBox(box, value, body) ->
+                useValue box
+                useValue value
+                current <- body
+            | CpsLetMakeClosure(v, funcName, captures, body) ->
+                useIdent funcName
+                useValues captures
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsLetEnvGet(v, _, body) ->
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsLetJsPropGet(v, obj, _, body) ->
+                useValue obj
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsJsPropSet(obj, _, value, body) ->
+                useValue obj
+                useValue value
+                current <- body
+            | CpsLetJsPropGetDyn(v, obj, key, body) ->
+                useValue obj
+                useValue key
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsJsPropSetDyn(obj, key, value, body) ->
+                useValue obj
+                useValue key
+                useValue value
+                current <- body
+            | CpsLetJsNewArray(v, elems, body) ->
+                useValues elems
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsLetFuncAddr(v, funcName, body) ->
+                useIdent funcName
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsLetICGet(v, obj, _, _, body) ->
+                useValue obj
+                active <- active &&& ~~~(bitOf v)
+                current <- body
+            | CpsPushCatch(handler, body) ->
+                useIdent handler
+                current <- body
+            | CpsPopCatch body ->
+                current <- body
+            | CpsLetCont(k, contPars, _, contBody, body) ->
+                // k is bound over both, the parameters over the continuation's body.
+                active <- active &&& ~~~(bitOf k)
+                defer contBody (shadowMany contPars active)
+                current <- body
+            | CpsAppCont(k, args) ->
+                useIdent k
+                useValues args
+                running <- false
+            | CpsIfTaggedBool(cond, thn, els)
+            | CpsIfRawBool(cond, thn, els) ->
+                useValue cond
+                defer els active
+                current <- thn
+            | CpsAppFun(func, args, cont)
+            | CpsAppJsFun(func, args, cont) ->
+                useIdent func
+                useIdent cont
+                useValues args
+                running <- false
+            | CpsAppFunIndirect(addr, args, cont)
+            | CpsAppJsFunIndirect(addr, args, cont)
+            | CpsAppJsClosure(addr, args, cont)
+            | CpsAppInternalClosure(addr, args, cont) ->
+                useValue addr
+                useIdent cont
+                useValues args
+                running <- false
+            | CpsTry(body, catches, catchAll) ->
+                catchAll |> Option.iter (fun h -> defer h active)
+                for _, catchPars, h in catches do defer h (shadowMany catchPars active)
+                current <- body
+            | CpsThrow(_, payload) ->
+                useValues payload
+                running <- false
+            | CpsLetRec(funs, body) ->
+                // As recExprUsesContOrValue: a local function's body sees its own
+                // name and parameters bound, the LetRec's body every function's name.
+                for f in funs do defer f.Body (shadowMany (f.Name :: f.Params) active)
+                active <- shadowMany (funs |> List.map _.Name) active
+                current <- body
+            | CpsHalt v ->
+                useValue v
+                running <- false
+    List.init names.Length (fun i -> found &&& (1UL <<< i) <> 0UL)
+
 let private collectContinuationParamInfo (facts: ContinuationFacts) =
     let result = System.Collections.Generic.Dictionary<Ident, ContParamInfo>()
     for KeyValue(name, def) in facts.Defs do
         if safeOneShotContinuation facts name def.Kind then
-            let keep = def.Params |> List.map (fun p -> recExprUsesContOrValue p def.Body)
+            let keep =
+                match def.Params with
+                | [] -> []
+                | pars when List.length pars < 64 -> paramsUsedIn pars def.Body
+                | pars -> pars |> List.map (fun p -> recExprUsesContOrValue p def.Body)
             if List.length keep = List.length def.Params && List.exists not keep then
                 result.[name] <- { Params = def.Params; Keep = keep }
     result
