@@ -1567,7 +1567,15 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                 | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
             |> List.toArray
         let typeIds = unitTypeIds types module'
-        let tier = WasmEngine.Baseline.forcedTier ()
+        // WASM_TIER overrides; otherwise a page starts on the baseline tier,
+        // as engines do (a module compiles in a tenth of the time and runs
+        // within about a fifth of the CPS code; see docs/WASM-ROADMAP.md), and
+        // the bounded policy keeps the CPS default of the engine tests.
+        let tier =
+            match WasmEngine.Baseline.forcedTier (), policy with
+            | ValueSome forced, _ -> ValueSome forced
+            | ValueNone, EntryPolicy.Page when prepared.IsNone -> ValueSome WasmEngine.Baseline.Tier.Baseline
+            | ValueNone, _ -> ValueNone
         let expectedTier = artifactTier tier
         let tierLabel = tierName tier
         match prepared with
