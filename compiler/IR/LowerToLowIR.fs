@@ -539,7 +539,8 @@ let private (|LinearBuiltinName|_|) prim =
     Linearity.lprimBuiltinName prim
 
 let private tryBindLinearPrimCse (ctx: LowerCtx) (cse: LinearPrimCse) (var: Ident) (prim: Low.Primop) (args: Low.Atom list) =
-    if not (linearPrimCseEnabled()) || not (pureLinearCsePrim prim) then
+    // The only caller has checked linearPrimCseEnabled for this lowering.
+    if not (pureLinearCsePrim prim) then
         None
     else
         let key = { Prim = prim; Args = args }
@@ -1267,6 +1268,7 @@ let lowerProgramWithOptimizationContract
     let directCallFuncs =
         if jsCallConvention then computeDirectCallAbiCandidates prog
         else System.Collections.Generic.HashSet<Ident>()
+    let inlineOneShotConts = inlineSingleUseOneShotContsEnabled()
     let explicitFunctionNames = System.Collections.Generic.Dictionary<string, string>()
     let preseedNames = preseedFunctionNames
     if not preseedNames.IsEmpty then
@@ -1327,7 +1329,7 @@ let lowerProgramWithOptimizationContract
             CatchHandlerConts = scanCatchHandlers f.Body
             ForceOneShotLabels = forceOneShotLabels
             OneShotCanInline =
-                if not forceOneShotLabels && inlineSingleUseOneShotContsEnabled() then indexOneShotContinuationUses f.Body
+                if not forceOneShotLabels && inlineOneShotConts then indexOneShotContinuationUses f.Body
                 else System.Collections.Generic.Dictionary<LExpr, bool>(HashIdentity.Reference)
         }
         let callConvention = ctx.JsCallConvention
@@ -1389,7 +1391,7 @@ let lowerProgramWithOptimizationContract
         CatchHandlerConts = scanCatchHandlers prog.Main
         ForceOneShotLabels = forceOneShotLabels
         OneShotCanInline =
-            if not forceOneShotLabels && inlineSingleUseOneShotContsEnabled() then indexOneShotContinuationUses prog.Main
+            if not forceOneShotLabels && inlineOneShotConts then indexOneShotContinuationUses prog.Main
             else System.Collections.Generic.Dictionary<LExpr, bool>(HashIdentity.Reference)
     }
 

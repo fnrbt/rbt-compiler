@@ -199,6 +199,11 @@ type AllocCtx = {
     DirectCompareBranchEnabled: bool
     DirectCompareBranchW32Enabled: bool
     DirectPrimBranchEnabled: bool
+    /// Environment switches consulted per node, read once per function.
+    AsciiPredicateBranchEnabled: bool
+    LiveCallerSavesEnabled: bool
+    CallRootFramesEnabled: bool
+    InlineUnreferencedMultiLabelEntryEnabled: bool
     VRegLoc: System.Collections.Generic.Dictionary<VReg, Location>
     /// Number of active bindings at each location, including copy aliases.
     LocUsers: System.Collections.Generic.Dictionary<Location, int>
@@ -2330,7 +2335,7 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
             | PushCatchFrame(_, _, _, handler) -> pinned.UnionWith(typedLiveRegs ctx.LiveRegisters (freeVRegsCached ctx handler))
             | MultiLabel [] -> hasImplicitFallthrough <- true
             | _ -> ()
-            match fst (exprStep node) with
+            match exprBinder node with
             | ValueSome v ->
                 point <- point + 1
                 Set.iter occupyInput live
@@ -2467,13 +2472,13 @@ let private callRootFramesEnabled () =
     | _ -> true
 
 let private callerSavedRegsForCall (ctx: AllocCtx) (bound: VReg) (body: Expr) =
-    if liveCallerSavesEnabled() then
+    if ctx.LiveCallerSavesEnabled then
         callerSavedRegsAfterBinding ctx bound body
     else
         allocatableRegs
 
 let private callerSavedRegsForAllocation (ctx: AllocCtx) (bound: VReg) (elems: Atom list) (body: Expr) =
-    if liveCallerSavesEnabled() then
+    if ctx.LiveCallerSavesEnabled then
         let live =
             Set.union
                 (atomsUse elems)
@@ -2490,7 +2495,7 @@ let private callerSavedRegsForPrimop (ctx: AllocCtx) (bound: VReg) (primop: Prim
     | _ -> callerSavedRegsAfterBinding ctx bound body
 
 let private callerSavedRegsForAllocSlowPath (ctx: AllocCtx) (bound: VReg) (body: Expr) =
-    if liveCallerSavesEnabled() then
+    if ctx.LiveCallerSavesEnabled then
         callerSavedNonRootRegsForLiveVRegs ctx (Set.remove bound.Id (freeVRegsCached ctx body))
     else
         allocatableRegs
@@ -2509,7 +2514,7 @@ let private jsCallExtraRootAtoms (ctx: AllocCtx) (funcName: string) (thisArg: At
     if isKnownGeneratedFunction ctx funcName then [] else thisArg :: args
 
 let private tryBuildCallRootFrame (ctx: AllocCtx) (maySafepoint: bool) (kind: string) (bound: VReg) (body: Expr) (extraRootAtoms: Atom list) =
-    if callRootFramesEnabled() && maySafepoint then
+    if ctx.CallRootFramesEnabled && maySafepoint then
         let extraRoots =
             extraRootAtoms
             |> List.choose (function
@@ -2988,7 +2993,7 @@ type private LinearTerminal =
 
 let private tryDirectBranchTest (ctx: AllocCtx) primop args =
     match primop, args with
-    | LowBuiltin name, [value] when asciiPredicateBranchEnabled() && Option.isSome (tryAsciiPredicateSpec name) ->
+    | LowBuiltin name, [value] when ctx.AsciiPredicateBranchEnabled && Option.isSome (tryAsciiPredicateSpec name) ->
         Some(BranchAsciiPredicate(name, value))
     | LowBuiltin name, value :: Lit length :: charAtoms
         when ctx.DirectPrimBranchEnabled && Option.isSome (tryStringLitPredicateFlavor name) ->
@@ -4053,6 +4058,9 @@ let private rewriteCodegenBody enter expr =
     let struct (root, _) = results.[0]
     root
 
+/// JS_GC_REMAT_DUMP, read once per process (a development aid nothing sets in-process).
+let private rematDumpSetting = lazy (System.Environment.GetEnvironmentVariable "JS_GC_REMAT_DUMP")
+
 [<Struct>]
 type private RematDumpWork =
     | DumpNode of depth: int * node: Expr
@@ -4072,7 +4080,7 @@ let private rematerializeAddressesInBody
     let classes = analysis.Classes
     // JS_GC_REMAT_DUMP=<substring of a function name>: print the function as the
     // safepoint passes see it, and what they classified (development aid).
-    (match System.Environment.GetEnvironmentVariable "JS_GC_REMAT_DUMP" with
+    (match rematDumpSetting.Value with
      | null | "" -> ()
      | wanted when funcName.Contains wanted ->
         eprintfn "[gc-remat-dump] func=%s ctx=0x%X classes=%s"
@@ -4252,6 +4260,9 @@ let private rematerializeAddressesAcrossSafepoints (builtins: BuiltinRegistry) (
                     { f with Body = rematerializeAddressesInBody builtins functionMaySafepoints f.Name f.Params paramClasses.[f.Name] f.Body })
             Main = rematerializeAddressesInBody builtins functionMaySafepoints "<main>" [] [||] prog.Main }
 
+/// JS_CODEGEN_MAY_GC_TRACE, read once per process (a development aid nothing sets in-process).
+let private mayGcTraceSetting = lazy (System.Environment.GetEnvironmentVariable("JS_CODEGEN_MAY_GC_TRACE"))
+
 let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Program) : Map<string, bool> =
     let functionsByName =
         prog.Functions
@@ -4294,7 +4305,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
         known <- next
         guard <- guard + 1
 
-    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_MAY_GC_TRACE") with
+    match mayGcTraceSetting.Value with
     | null | "" -> ()
     | filter ->
         known
@@ -8810,6 +8821,10 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         DirectPrimBranchEnabled = directPrimBranchEnabled()
+        AsciiPredicateBranchEnabled = asciiPredicateBranchEnabled()
+        LiveCallerSavesEnabled = liveCallerSavesEnabled()
+        CallRootFramesEnabled = callRootFramesEnabled()
+        InlineUnreferencedMultiLabelEntryEnabled = inlineUnreferencedMultiLabelEntryEnabled()
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = bindCounts
@@ -9070,6 +9085,10 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 DirectCompareBranchEnabled = directCompareBranchEnabled()
                 DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
                 DirectPrimBranchEnabled = directPrimBranch
+                AsciiPredicateBranchEnabled = asciiPredicateBranchEnabled()
+                LiveCallerSavesEnabled = liveCallerSavesEnabled()
+                CallRootFramesEnabled = callRootFramesEnabled()
+                InlineUnreferencedMultiLabelEntryEnabled = inlineUnreferencedMultiLabelEntryEnabled()
                 VRegLoc = System.Collections.Generic.Dictionary()
                 LocUsers = System.Collections.Generic.Dictionary()
                 VRegBindCounts = bindCounts
@@ -9155,6 +9174,10 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         DirectPrimBranchEnabled = directPrimBranch
+        AsciiPredicateBranchEnabled = asciiPredicateBranchEnabled()
+        LiveCallerSavesEnabled = liveCallerSavesEnabled()
+        CallRootFramesEnabled = callRootFramesEnabled()
+        InlineUnreferencedMultiLabelEntryEnabled = inlineUnreferencedMultiLabelEntryEnabled()
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = bindCounts
@@ -10492,7 +10515,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                                 allocate ctx vr |> ignore
                         let firstName, _, _ = blocks.[0]
                         let inlineFirst =
-                            inlineUnreferencedMultiLabelEntryEnabled()
+                            ctx.InlineUnreferencedMultiLabelEntryEnabled
                             && cfg.Blocks.[curBlock].Term.IsNone
                             && labelRefCount ctx firstName = 0
                         let labelBlocks =
@@ -10783,6 +10806,10 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             DirectCompareBranchEnabled = directCompareBranchEnabled()
             DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
             DirectPrimBranchEnabled = directPrimBranch
+            AsciiPredicateBranchEnabled = asciiPredicateBranchEnabled()
+            LiveCallerSavesEnabled = liveCallerSavesEnabled()
+            CallRootFramesEnabled = callRootFramesEnabled()
+            InlineUnreferencedMultiLabelEntryEnabled = inlineUnreferencedMultiLabelEntryEnabled()
             VRegLoc = System.Collections.Generic.Dictionary()
             LocUsers = System.Collections.Generic.Dictionary()
             VRegBindCounts = vregBindCounts
@@ -10934,6 +10961,10 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         DirectPrimBranchEnabled = directPrimBranch
+        AsciiPredicateBranchEnabled = asciiPredicateBranchEnabled()
+        LiveCallerSavesEnabled = liveCallerSavesEnabled()
+        CallRootFramesEnabled = callRootFramesEnabled()
+        InlineUnreferencedMultiLabelEntryEnabled = inlineUnreferencedMultiLabelEntryEnabled()
         VRegLoc = System.Collections.Generic.Dictionary()
         LocUsers = System.Collections.Generic.Dictionary()
         VRegBindCounts = bindCounts

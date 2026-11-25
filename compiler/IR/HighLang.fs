@@ -630,9 +630,86 @@ let private validateSemanticsPass (options: SemanticValidationOptions) detailed 
             | children -> for child in List.rev children do push child
     found, List.ofSeq warnings
 
+let private semanticDomainBit = function
+    | SourceNeutralSemantics -> 1
+    | FSharpSemantics -> 2
+    | JavaScriptSemantics -> 4
+    | WasmSemantics -> 8
+    | SharedAbiSemantics -> 16
+    | RuntimeSemantics -> 32
+    | MachineSemantics -> 64
+    | UnknownSemantics -> 128
+
+/// Whether validateSemanticsPass would report anything, without building any
+/// warning, path or child list: a bit mask for the allowed domains, children
+/// pushed straight onto the work stack (in any order: only the answer counts),
+/// and one classification per builtin name.
+let private semanticViolationExists (options: SemanticValidationOptions) (expr: Expr) =
+    let allowed = options.AllowedDomains |> Set.fold (fun mask domain -> mask ||| semanticDomainBit domain) 0
+    let unknownBit = semanticDomainBit UnknownSemantics
+    let mutable classified : System.Collections.Generic.Dictionary<string, int> = null
+    let classifiedBit (name: string) =
+        if isNull classified then classified <- System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+        match classified.TryGetValue name with
+        | true, bit -> bit
+        | false, _ ->
+            let bit = semanticDomainBit (builtinSemanticDomain name)
+            classified.[name] <- bit
+            bit
+    let work = System.Collections.Generic.Stack<Expr>()
+    let rec pushAll (xs: Expr list) =
+        match xs with
+        | [] -> ()
+        | x :: rest ->
+            work.Push x
+            pushAll rest
+    work.Push expr
+    let mutable found = false
+    while not found && work.Count > 0 do
+        let node = work.Pop()
+        let domainBit = semanticDomainBit (exprNodeSemanticDomain node)
+        if allowed &&& domainBit = 0 then found <- true
+        else
+            match node with
+            | SemanticBuiltin(builtin, _) ->
+                if options.WarnOnUnknownBuiltin && domainBit = unknownBit then found <- true
+                elif options.WarnOnBuiltinDomainMismatch then
+                    let classifiedDomain = classifiedBit builtin.Name
+                    if classifiedDomain <> unknownBit && classifiedDomain <> domainBit then found <- true
+            | IfTaggedBool _ when options.WarnOnTaggedBoolIf -> found <- true
+            | RuntimeCall _ when options.WarnOnRuntimeCall -> found <- true
+            | _ -> ()
+        if not found then
+            match node with
+            | Lit _ | Var _ | Continue _ -> ()
+            | Let(_, a, b) | Seq(a, b) | Store(_, a, b)
+            | JsPropGetDyn(a, b) | JsPropSet(a, _, b) ->
+                work.Push b
+                work.Push a
+            | IfTaggedBool(a, b, c) | IfRawBool(a, b, c) | JsPropSetDyn(a, b, c) ->
+                work.Push c
+                work.Push b
+                work.Push a
+            | Set(_, a) | Lambda(_, _, a) | Block a | Loop a | Load(_, _, a)
+            | JsPropGet(a, _) | ICGet(a, _, _) -> work.Push a
+            | Op(_, xs) | JsOp(_, xs) | Intrinsic(_, xs) | SemanticBuiltin(_, xs)
+            | Break(_, xs) | Return xs | Throw(_, xs) | JsNewArray xs -> pushAll xs
+            | RuntimeCall(f, xs) | JsCall(f, xs) | PlainClosureCall(f, xs) | WasmCall(f, xs) ->
+                pushAll xs
+                work.Push f
+            | LetRec(defs, body) ->
+                work.Push body
+                for _, _, _, b in defs do work.Push b
+            | Try(b, catches, fallback) ->
+                match fallback with
+                | Some h -> work.Push h
+                | None -> ()
+                for _, _, h in catches do work.Push h
+                work.Push b
+    found
+
 let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
-    let found, _ = validateSemanticsPass options false expr
-    if found then snd (validateSemanticsPass options true expr) else []
+    if semanticViolationExists options expr then snd (validateSemanticsPass options true expr) else []
 
 let formatSemanticWarning (warning: SemanticWarning) =
     let domain =

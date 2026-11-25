@@ -325,7 +325,10 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
         while not worklist.IsEmpty do
             let b = List.head worklist
             worklist <- List.tail worklist
-            let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
+            let df =
+                match dom.DomFrontier.TryGetValue b with
+                | true, frontier -> frontier
+                | false, _ -> Set.empty
             for d in df do
                 let graph, epoch =
                     match live with
@@ -553,7 +556,10 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             }
 
             pending.Push((bid, Some pushed))
-            let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
+            let children =
+                match dom.DomChildren.TryGetValue bid with
+                | true, kids -> kids
+                | false, _ -> []
             for child in List.rev children do pending.Push((child, None))
 
 
@@ -597,12 +603,15 @@ let private pruneDeadPhis (ssa: SSACFG) : SSACFG =
             let phi = phiByResult.[work.Pop()]
             for KeyValue(_, arg) in phi.Args do iterAtomVars addLive arg
 
-        let blocks' =
-            ssa.Blocks
-            |> Map.map (fun _ block ->
-                { block with Phis = block.Phis |> List.filter (fun phi -> live.Contains phi.Result) })
-
-        { ssa with Blocks = blocks' }
+        if live.Count = phiByResult.Count then
+            ssa
+        else
+            // Rebuild only the blocks that lose a phi.
+            let mutable blocks' = ssa.Blocks
+            for KeyValue(bid, block) in ssa.Blocks do
+                if block.Phis |> List.exists (fun phi -> not (live.Contains phi.Result)) then
+                    blocks' <- Map.add bid { block with Phis = block.Phis |> List.filter (fun phi -> live.Contains phi.Result) } blocks'
+            { ssa with Blocks = blocks' }
 
 // ============================================================================
 // Combined: place phis + rename

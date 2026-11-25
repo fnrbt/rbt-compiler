@@ -150,8 +150,11 @@ let private valueUses name =
     | CpsConst _ -> false
     | CpsVar v -> v = name
 
-let private valuesUse name values =
-    values |> List.exists (valueUses name)
+// A loop rather than List.exists over a partial application: no closure per call.
+let rec private valuesUse (name: Ident) (values: CpsValue list) =
+    match values with
+    | [] -> false
+    | value :: rest -> valueUses name value || valuesUse name rest
 
 let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
     let pending = System.Collections.Generic.Stack<CpsExpr>()
@@ -617,8 +620,16 @@ let private mapProgramBodies transform (program: CpsProgram) =
 
 // Plain operands and names used in non-jump positions. The latter matter
 // to escaping continuations, not to value-binding DCE.
-let private visitOperands value name e =
-    let values xs = List.iter value xs
+let rec private iterValues (value: CpsValue -> unit) (xs: CpsValue list) =
+    match xs with
+    | [] -> ()
+    | x :: rest ->
+        value x
+        iterValues value rest
+
+let private visitOperands (value: CpsValue -> unit) name e =
+    // No local closure over `value`: this runs at every node.
+    let inline values xs = iterValues value xs
     match e with
     | CpsLetVal(_, v, _) | CpsLetLoad(_, _, _, v, _)
     | CpsLetAllocBox(_, v, _) | CpsLetLoadBox(_, v, _)
