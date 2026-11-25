@@ -669,6 +669,7 @@ let clearPerWorldCaches () =
     setAccessorSetterThunk <- None
     createObjectThunk <- None
     setPrototypeThunk <- None
+    setConstructImplementationThunk <- None
 
 let clearCachesForTesting () =
     clearPerWorldCaches()
