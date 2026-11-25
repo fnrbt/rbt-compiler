@@ -170,64 +170,75 @@ let exports (m: WasmIR.Module) : ExportDescriptor[] =
 exception private InvalidWasm of string
 let private reject message = raise (InvalidWasm message)
 
+// Admission limits: the WebAssembly JS-API implementation limits
+// (https://webassembly.github.io/spec/js-api/#limits). A module over one of
+// them is rejected with a CompileError, as engines do. Where this engine cannot
+// meet a limit, its own lower limit follows with the reason.
+
+/// JS-API: module size 1 GiB.
 [<Literal>]
-let private MaxCompilationInputBytes = 65536
+let MaxModuleBytes = 1073741824
 [<Literal>]
-let private MaxFunctions = 64
+let private MaxTypes = 1000000
 [<Literal>]
-let private MaxTypes = 64
+let private MaxFunctions = 1000000
 [<Literal>]
-let private MaxExports = 64
+let private MaxImports = 1000000
 [<Literal>]
-let private MaxNames = 8192
+let private MaxExports = 1000000
 [<Literal>]
-let private MaxLocals = 64
+let private MaxGlobals = 1000000
+[<Literal>]
+let private MaxDataSegments = 100000
+/// JS-API: table size, and the entries of one table initialization.
+[<Literal>]
+let private MaxTableEntries = 10000000
+/// JS-API: a wasm32 memory's minimum and maximum (4 GiB).
+[<Literal>]
+let MaxMemoryPages = 65536
+[<Literal>]
+let private MaxParameters = 1000
+[<Literal>]
+let private MaxResults = 1000
+/// JS-API: function body size, including its local declarations.
+[<Literal>]
+let private MaxBodyBytes = 7654321
+/// JS-API: locals of a function, including its parameters.
+[<Literal>]
+let private MaxLocals = 50000
+
+// Not JS-API limits, so bounded only by this implementation:
+/// Open blocks/loops/ifs in one body. The spec sets none; both tiers compile
+/// structured control recursively on a 256 MiB compile stack, measured at this
+/// depth (wasm/Program.fs, admission limits).
+[<Literal>]
+let private MaxControlNesting = 10000
+/// Operand stack height in one body. The spec sets none; a frame holds one
+/// 8-byte slot per operand, so the native frame limit (Compile.fs) is what
+/// really bounds it.
+[<Literal>]
+let private MaxStack = 65536
+/// The JS boundary of this engine (WebAssembly.js) packs at most 16 arguments
+/// of an exported or imported function into its invocation packet.
 [<Literal>]
 let private MaxHostParameters = 16
-[<Literal>]
-let private MaxInstructions = 4096
-[<Literal>]
-let private MaxBodyInstructions = 128
-[<Literal>]
-let private MaxStack = 128
-[<Literal>]
-let private MaxPrivatePages = 4
-[<Literal>]
-let private MaxExportedPages = 384 // kimono.avif grows to 370 pages
 
-let private pageCap exported = if exported then MaxExportedPages else MaxPrivatePages
-[<Literal>]
-let private MaxGlobals = 64
-[<Literal>]
-let private MaxDataSegments = 512
-[<Literal>]
-let private MaxTableEntries = 1024
-[<Literal>]
-let private MaxElementSegments = 512
-
-/// Limit the complete source snapshot independently of native compilation.
-[<Literal>]
-let MaxModuleBytes = 2097152
-
+/// What is decoded: a module to compile, or only checked (WebAssembly.validate).
+/// Both apply the same limits; only a module to compile is checked against the
+/// JS boundary this engine supports.
 type private DecodeMode =
-    | Native
-    | ColdNative
+    | Compile
     | CheckOnly
     member m.Emits = m <> CheckOnly
-    member m.NonDataBytes = if m = Native then MaxCompilationInputBytes else 1048576
-    member m.Functions = match m with Native -> MaxFunctions | ColdNative -> 1024 | CheckOnly -> 4096
-    member m.Locals = match m with Native -> MaxLocals | ColdNative -> 512 | CheckOnly -> 1024
-    member m.OperandSlots = match m with Native -> MaxStack | ColdNative -> 256 | CheckOnly -> 4096
-    member m.BodyWork = match m with Native -> MaxBodyInstructions | ColdNative -> 131072 | CheckOnly -> 262144
-    member m.TotalWork = match m with Native -> MaxInstructions | ColdNative -> MaxModuleBytes | CheckOnly -> 2 * MaxModuleBytes
 
-/// A wasm32 maximum is a declaration, not a reservation or a promise that grow succeeds.
+/// A wasm32 maximum is a declaration, not a reservation or a promise that grow
+/// succeeds: no declared maximum means the wasm32 limit. Exported memory is a
+/// JS ArrayBuffer whose size the realm's heap budget bounds at instantiation
+/// and growth (app/src/BrowserWasm.fs), not here.
 let internal memoryMaxPages (m: WasmIR.Module) =
     match m.Ast.Memories with
     | [] -> 0
-    | memory :: _ ->
-        let cap = pageCap (m.Ast.Exports |> List.exists (fun e -> e.Desc = ExportMem 0))
-        min cap (defaultArg memory.Max cap)
+    | memory :: _ -> min MaxMemoryPages (defaultArg memory.Max MaxMemoryPages)
 
 /// Bounds are absolute positions in the original input, so no section/body copies occur.
 type private Reader(data: byte[], first: int, last: int) =
@@ -264,6 +275,16 @@ type private Reader(data: byte[], first: int, last: int) =
     member this.Count(limit: int) =
         let count = this.U32()
         if count > uint32 limit then reject "Wasm count exceeds limit"
+        int count
+    /// A count with a JS-API (or implementation) limit: the message names both.
+    member this.Count(limit: int, what: string) =
+        let count = this.U32()
+        if count > uint32 limit then reject (sprintf "Wasm %s (%d) exceeds the limit of %d" what count limit)
+        int count
+    /// A count bounded only by the bytes that remain: each element takes at least one.
+    member this.Elements() =
+        let count = this.U32()
+        if count > uint32 this.Remaining then reject "Truncated Wasm vector"
         int count
     member private this.SignedLeb(width: int) =
         let mutable value = 0UL
@@ -307,8 +328,7 @@ type private Reader(data: byte[], first: int, last: int) =
         pos <- pos + length
         bytes
     member this.Name() =
-        let length = this.Count(MaxNames)
-        if length > this.Remaining then reject "Truncated Wasm name"
+        let length = this.Elements()
         let decoder = UTF8Encoding(false, true)
         let text =
             try decoder.GetString(data, pos, length)
@@ -375,11 +395,14 @@ type private ControlFrame = {
 
 let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType list[]) (functionTypes: int[]) (globals: Global[]) hasMemory memoryExported hasTable (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
-    let locals = vec r mode.Locals (fun () ->
-        let count = r.Count(mode.Locals)
+    // Sum in 64 bits: up to 50,000 groups of up to 50,000 locals each.
+    let mutable declared = int64 signature.Params.Length
+    let locals = vec r MaxLocals (fun () ->
+        let count = r.Count(MaxLocals, "local count")
+        declared <- declared + int64 count
+        if declared > int64 MaxLocals then reject (sprintf "Wasm function has more than %d locals (including parameters)" MaxLocals)
         { Count = count; Type = valueType (r.Byte()) })
     let localCount = Array.sumBy (fun l -> l.Count) locals
-    if localCount + signature.Params.Length > mode.Locals then reject "Too many Wasm locals"
     let localTypes = Array.zeroCreate (localCount + signature.Params.Length)
     let mutable nextLocal = 0
     for t in signature.Params do
@@ -489,7 +512,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         | ValueSome actual when actual <> expected -> reject "Wasm operand type mismatch"
         | _ -> ()
     let pushOperand t =
-        if stack.Count >= mode.OperandSlots then reject "Wasm operand stack exceeds limit"
+        if stack.Count >= MaxStack then reject (sprintf "Wasm operand stack exceeds the implementation limit of %d" MaxStack)
         stack.Add t
         shapePush t
     let push t = pushOperand (ValueSome t)
@@ -553,7 +576,6 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         emit (instr arg)
     while not ended do
         instructions <- instructions + 1
-        if instructions > mode.BodyWork then reject "Too many Wasm instructions in one function"
         let op = r.Byte()
         let immediateStart = r.Position
         let opOffset = immediateStart - 1
@@ -615,7 +637,8 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             reachable <- frame.ParentReachable
             body <- if mode.Emits then instructionSequence () else body
         | 0x02uy | 0x03uy | 0x04uy ->
-            if frames.Count >= 256 then reject "Wasm control nesting exceeds limit"
+            if frames.Count >= MaxControlNesting then
+                reject (sprintf "Wasm control nesting exceeds the implementation limit of %d" MaxControlNesting)
             let blockType = r.Byte()
             let result =
                 match blockType with
@@ -669,7 +692,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             noteBranch depth
             emit (BrIf(int depth))
         | 0x0euy ->
-            let count = r.Count(min mode.BodyWork r.Remaining)
+            let count = r.Elements()
             let targets = Array.init count (fun _ -> r.U32())
             let defaultTarget = r.U32()
             let fallback = labelResult defaultTarget
@@ -775,12 +798,16 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         | 0x59uy -> binary I64 I32 I64GeS
         | 0x5auy -> binary I64 I32 I64GeU
         | 0x5buy -> binary F32 I32 F32Eq
+        | 0x5cuy -> binary F32 I32 F32Ne
         | 0x5duy -> binary F32 I32 F32Lt
         | 0x5euy -> binary F32 I32 F32Gt
+        | 0x5fuy -> binary F32 I32 F32Le
         | 0x60uy -> binary F32 I32 F32Ge
         | 0x61uy -> binary F64 I32 F64Eq
         | 0x62uy -> binary F64 I32 F64Ne
         | 0x63uy -> binary F64 I32 F64Lt
+        | 0x64uy -> binary F64 I32 F64Gt
+        | 0x65uy -> binary F64 I32 F64Le
         | 0x66uy -> binary F64 I32 F64Ge
         | 0x67uy -> unary I32 I32 I32Clz
         | 0x68uy -> unary I32 I32 I32Ctz
@@ -819,17 +846,33 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         | 0x89uy -> binary I64 I64 I64Rotl
         | 0x8auy -> binary I64 I64 I64Rotr
         | 0x8buy -> unary F32 F32 F32Abs
+        | 0x8cuy -> unary F32 F32 F32Neg
+        | 0x8duy -> unary F32 F32 F32Ceil
         | 0x8euy -> unary F32 F32 F32Floor
+        | 0x8fuy -> unary F32 F32 F32Trunc
+        | 0x90uy -> unary F32 F32 F32Nearest
+        | 0x91uy -> unary F32 F32 F32Sqrt
         | 0x92uy -> binary F32 F32 F32Add
         | 0x93uy -> binary F32 F32 F32Sub
         | 0x94uy -> binary F32 F32 F32Mul
         | 0x95uy -> binary F32 F32 F32Div
+        | 0x96uy -> binary F32 F32 F32Min
+        | 0x97uy -> binary F32 F32 F32Max
+        | 0x98uy -> binary F32 F32 F32Copysign
         | 0x99uy -> unary F64 F64 F64Abs
         | 0x9auy -> unary F64 F64 F64Neg
+        | 0x9buy -> unary F64 F64 F64Ceil
+        | 0x9cuy -> unary F64 F64 F64Floor
+        | 0x9duy -> unary F64 F64 F64Trunc
+        | 0x9euy -> unary F64 F64 F64Nearest
+        | 0x9fuy -> unary F64 F64 F64Sqrt
         | 0xa0uy -> binary F64 F64 F64Add
         | 0xa1uy -> binary F64 F64 F64Sub
         | 0xa2uy -> binary F64 F64 F64Mul
         | 0xa3uy -> binary F64 F64 F64Div
+        | 0xa4uy -> binary F64 F64 F64Min
+        | 0xa5uy -> binary F64 F64 F64Max
+        | 0xa6uy -> binary F64 F64 F64Copysign
         | 0xa7uy -> unary I64 I32 I32WrapI64
         | 0xa8uy -> unary F32 I32 I32TruncF32S
         | 0xa9uy -> unary F32 I32 I32TruncF32U
@@ -837,11 +880,20 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         | 0xabuy -> unary F64 I32 I32TruncF64U
         | 0xacuy -> unary I32 I64 I64ExtendI32S
         | 0xaduy -> unary I32 I64 I64ExtendI32U
+        | 0xaeuy -> unary F32 I64 I64TruncF32S
+        | 0xafuy -> unary F32 I64 I64TruncF32U
+        | 0xb0uy -> unary F64 I64 I64TruncF64S
+        | 0xb1uy -> unary F64 I64 I64TruncF64U
         | 0xb2uy -> unary I32 F32 F32ConvertI32S
         | 0xb3uy -> unary I32 F32 F32ConvertI32U
+        | 0xb4uy -> unary I64 F32 F32ConvertI64S
+        | 0xb5uy -> unary I64 F32 F32ConvertI64U
+        | 0xb6uy -> unary F64 F32 F32DemoteF64
         | 0xb7uy -> unary I32 F64 F64ConvertI32S
         | 0xb8uy -> unary I32 F64 F64ConvertI32U
+        | 0xb9uy -> unary I64 F64 F64ConvertI64S
         | 0xbauy -> unary I64 F64 F64ConvertI64U
+        | 0xbbuy -> unary F32 F64 F64PromoteF32
         | 0xbcuy -> unary F32 I32 I32ReinterpretF32
         | 0xbduy -> unary F64 I64 I64ReinterpretF64
         | 0xbeuy -> unary I32 F32 F32ReinterpretI32
@@ -853,7 +905,6 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         | 0xc4uy -> unary I64 I64 I64Extend32S
         | _ -> reject (sprintf "Unsupported Wasm opcode 0x%02x" op)
         instructions <- instructions + r.Position - immediateStart
-        if instructions > mode.BodyWork then reject "Too many Wasm instructions in one function"
     r.Finish()
     let finalBody = finishSequence body
     let sites = loopSites.ToArray()
@@ -927,7 +978,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
     struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow, metadata)
 
 let private checkHostArity (signature: FuncType) =
-    if signature.Params.Length > MaxHostParameters then reject "Too many parameters at the Wasm host boundary"
+    if signature.Params.Length > MaxHostParameters then reject (sprintf "A Wasm function called across the JS boundary may have at most %d parameters in this engine" MaxHostParameters)
 
 let private boundarySignature (signature: FuncType) =
     checkHostArity signature
@@ -936,7 +987,7 @@ let private boundarySignature (signature: FuncType) =
         | [] -> ValueNone
         | [I32] -> ValueSome I32
         | [I64] -> ValueSome I64
-        | _ -> reject "Only integer Wasm results may be exposed to the host"
+        | _ -> reject "Only i32 and i64 results of an exported Wasm function are supported by this engine"
     let mutable i64Mask = 0
     let mutable mask = 0
     signature.Params |> List.iteri (fun i t ->
@@ -944,12 +995,12 @@ let private boundarySignature (signature: FuncType) =
         | I32 -> ()
         | I64 -> i64Mask <- i64Mask ||| (1 <<< i)
         | F64 -> mask <- mask ||| (1 <<< i)
-        | _ -> reject "Only i32, i64 and f64 Wasm parameters may be exposed to the host")
+        | _ -> reject "Only i32, i64 and f64 parameters of an exported Wasm function are supported by this engine")
     { Arity = signature.Params.Length; F64ParameterMask = mask; I64ParameterMask = i64Mask; Result = result }
 
 let private decode (mode: DecodeMode) (data: byte[]) =
     if isNull data then reject "Null Wasm input"
-    if data.Length > MaxModuleBytes then reject "Wasm module exceeds byte limit"
+    if data.Length > MaxModuleBytes then reject (sprintf "Wasm module of %d bytes exceeds the limit of %d" data.Length MaxModuleBytes)
     let r = Reader(data, 0, data.Length)
     for b in [| 0uy; 97uy; 115uy; 109uy; 1uy; 0uy; 0uy; 0uy |] do
         if r.Byte() <> b then reject "Invalid Wasm magic or version"
@@ -974,7 +1025,6 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         let section = int (r.Byte())
         let length = r.Count(MaxModuleBytes)
         compilationInputBytes <- compilationInputBytes + (r.Position - start) + (if section = 11 then 0 else length)
-        if mode.Emits && compilationInputBytes > mode.NonDataBytes then reject "Wasm non-data input exceeds byte limit"
         let s = r.Slice(length)
         if section <> 0 then
             if section > 11 || section <= lastSection then reject "Unsupported, duplicate, or unordered Wasm section"
@@ -982,15 +1032,19 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         match section with
         | 0 -> ignore (s.Name()); s.SkipRemaining() // Custom metadata is inert.
         | 1 ->
-            types <- vec s MaxTypes (fun () ->
+            types <- Array.init (s.Count(MaxTypes, "type count")) (fun _ ->
                 if s.Byte() <> 0x60uy then reject "Invalid Wasm function type"
                 // Native calls pass arguments on the stack. The smaller packet limit
                 // applies only to functions actually exposed to or invoked from JS.
-                let ps = vec s MaxLocals (fun () -> valueType (s.Byte()))
-                let rs = vec s 1 (fun () -> valueType (s.Byte()))
+                let ps = Array.init (s.Count(MaxParameters, "parameter count")) (fun _ -> valueType (s.Byte()))
+                let resultCount = s.Count(MaxResults, "result count")
+                // Implementation limit: neither tier returns more than one value
+                // (no multi-value), so a wider type is a CompileError here.
+                if resultCount > 1 then reject "Wasm multi-value results are not supported"
+                let rs = Array.init resultCount (fun _ -> valueType (s.Byte()))
                 { Params = List.ofArray ps; Results = List.ofArray rs })
         | 2 ->
-            let count = s.Count(mode.Functions)
+            let count = s.Count(MaxImports, "import count")
             functionTypes <- Array.zeroCreate count
             imports <- Array.init count (fun index ->
                 let moduleName = s.Name()
@@ -999,15 +1053,16 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 let ti = typeIndex types s
                 let signature = types.[ti]
                 if mode.Emits then
+                    // Implementation limits of this engine's JS import packet.
                     checkHostArity signature
-                    if List.exists ((<>) I32) signature.Params then reject "Only i32 Wasm import parameters are supported"
+                    if List.exists ((<>) I32) signature.Params then reject "Only i32 Wasm import parameters are supported by this engine"
                     match signature.Results with
                     | [] | [I32] | [F64] -> ()
-                    | _ -> reject "Only i32 and f64 Wasm import results are supported"
+                    | _ -> reject "Only i32 and f64 Wasm import results are supported by this engine"
                 functionTypes.[index] <- ti
                 { Module = moduleName; Name = name; Desc = ImportFunc ti })
         | 3 ->
-            functions <- vec s (mode.Functions - imports.Length) (fun () -> typeIndex types s)
+            functions <- Array.init (s.Count(MaxFunctions, "function count")) (fun _ -> typeIndex types s)
             functionTypes <- if imports.Length = 0 then functions else Array.append functionTypes functions
         | 4 ->
             tables <- vec s 1 (fun () ->
@@ -1016,16 +1071,16 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 table <- Some (Array.create limits.Min -1)
                 { ElemType = 0x70uy; Limits = limits })
         | 5 ->
-            memories <- vec s 1 (fun () -> s.Limits("memory", 65536))
+            memories <- vec s 1 (fun () -> s.Limits("memory", MaxMemoryPages))
         | 6 ->
-            globals <- vec s MaxGlobals (fun () ->
+            globals <- Array.init (s.Count(MaxGlobals, "global count")) (fun _ ->
                 if s.Byte() <> 0x7fuy then reject "Only i32 globals are supported"
                 let mutability = s.Byte()
                 if mutability > 1uy then reject "Invalid Wasm global mutability"
                 { Type = { ValType = I32; Mutable = mutability = 1uy }; Init = s.I32ConstExpr() })
         | 7 ->
             let names = HashSet<string>(StringComparer.Ordinal)
-            exports <- vec s MaxExports (fun () ->
+            exports <- Array.init (s.Count(MaxExports, "export count")) (fun _ ->
                 let name = s.Name()
                 if not (names.Add name) then reject "Duplicate Wasm export name"
                 let kind = s.Byte()
@@ -1046,7 +1101,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     | _ -> reject "Only function, table and memory exports are supported"
                 { Name = name; Desc = desc })
         | 9 ->
-            elements <- List.init (s.Count(MaxElementSegments)) (fun _ ->
+            elements <- List.init (s.Elements()) (fun _ ->
                 if tables.Length = 0 then reject "Active Wasm element segment requires a table"
                 let flags = s.U32()
                 match flags with
@@ -1055,7 +1110,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 | _ -> reject "Only active Wasm function-index element segments are supported"
                 let offset = s.I32ConstValue()
                 if flags = 2u && s.Byte() <> 0uy then reject "Invalid Wasm element kind"
-                let count = s.Count(s.Remaining)
+                let count = s.Count(MaxTableEntries, "element segment entry count")
                 match table with
                 | Some slots when uint32 offset > uint32 slots.Length || count > slots.Length - int offset ->
                     table <- None
@@ -1074,11 +1129,11 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                         []
                 { TableIdx = 0; Offset = [I32Const offset]; FuncIdxs = indices })
         | 10 ->
-            code <- vec s mode.Functions (fun () ->
-                let length = s.Count(MaxModuleBytes)
+            code <- vec s MaxFunctions (fun () ->
+                let length = s.Count(MaxBodyBytes, "function body size")
                 s.Slice(length))
         | 11 ->
-            segments <- List.init (s.Count(MaxDataSegments)) (fun _ ->
+            segments <- List.init (s.Count(MaxDataSegments, "data segment count")) (fun _ ->
                 if memories.Length = 0 then reject "Active Wasm data requires a memory"
                 match s.U32() with
                 | 0u -> ()
@@ -1088,12 +1143,9 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 { MemIdx = 0; Offset = offset; Init = s.ByteVector(mode.Emits) })
             if mode.Emits then
                 compilationInputBytes <- compilationInputBytes + length - List.sumBy (fun s -> s.Init.Length) segments
-                if compilationInputBytes > mode.NonDataBytes then reject "Wasm non-data input exceeds byte limit"
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
-    if mode.Emits && memories.Length <> 0 && memories.[0].Min > pageCap memoryExported then
-        reject "Initial Wasm memory exceeds implementation limit"
     let callable = Array.create functionTypes.Length { Arity = -1; F64ParameterMask = 0; I64ParameterMask = 0; Result = ValueNone }
     let expose index =
         if mode.Emits && callable.[index].Arity < 0 then
@@ -1124,7 +1176,6 @@ let private decode (mode: DecodeMode) (data: byte[]) =
             decodeBody mode types popOrder functionTypes globals (memories.Length <> 0) memoryExported (tables.Length <> 0) index code.[i]
         usesMemoryGrow <- usesMemoryGrow || grows
         total <- total + size
-        if total > mode.TotalWork then reject "Too many total Wasm instructions"
         charges.[index] <- charge
         functionLoops.[index] <- loops
         body)
@@ -1148,14 +1199,12 @@ let private decode (mode: DecodeMode) (data: byte[]) =
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<WasmIR.Module, string> =
-    try Ok (decode Native data)
+    try Ok (decode Compile data)
     with InvalidWasm message -> Error message
 
-/// For a host-selected, resource-limited compilation job. Only shape/work
-/// limits differ: all native instructions and JS boundary signatures are checked.
-let validateCold (data: byte[]) : Result<WasmIR.Module, string> =
-    try Ok (decode ColdNative data)
-    with InvalidWasm message -> Error message
+/// The supervised compiler job (EngineProcessSupervisor.ColdWasm) admits
+/// exactly what a page does.
+let validateCold (data: byte[]) : Result<WasmIR.Module, string> = validate data
 
 /// Validate the supported binary language without applying native host-call
 /// or compilation limits. All instructions, including dead code, are checked.

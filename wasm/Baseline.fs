@@ -82,11 +82,17 @@ type BaselineUnsupported(message: string) =
 
 let private reject reason = raise (BaselineUnsupported ("WASM baseline unsupported: " + reason))
 
-/// The validator rejects a 257th open control frame, so 256 indexed slots cover
-/// every body that can reach this emitter. Active frames are kept in a fixed
-/// array with a top index: push/pop and target lookup are O(1) per branch.
+/// The validator rejects nesting deeper than its implementation limit
+/// (10,000); this bound only fails closed. Active frames are kept in an array
+/// with a top index that doubles when full: push/pop and target lookup are
+/// O(1) per branch.
 [<Literal>]
-let private MaxControlNesting = 256
+let private MaxControlNesting = 10000
+
+let private grownFrames (frames: 'a[]) =
+    let grown = Array.zeroCreate<'a> (frames.Length * 2)
+    Array.blit frames 0 grown 0 frames.Length
+    grown
 
 /// Read once per compilation. An invalid non-empty value is a configuration
 /// error, not a silent fallback to the default tier.
@@ -235,8 +241,8 @@ type private ScanState =
       /// can reach the code just after that construct (fallthrough or a branch
       /// to its own end label).
       Exits: Dictionary<Instr, bool>
-      /// Active construct frames; innermost at Frames.[top-1].
-      Frames: ScanFrame[] }
+      /// Active construct frames; innermost at Frames.[top-1]. Grows with nesting.
+      mutable Frames: ScanFrame[] }
 
 let private bumpDepth (state: ScanState) (depth: int) =
     if depth > state.MaxDepth then state.MaxDepth <- depth
@@ -320,7 +326,8 @@ let private markExit (state: ScanState) (top: int) (depth: int) =
 /// Push one construct frame; constant time and no allocation per node beyond
 /// the single frame record for the construct itself.
 let private pushFrame (state: ScanState) (top: int) (frame: ScanFrame) =
-    if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
+    if top >= MaxControlNesting then reject "control nesting exceeds the baseline frame table"
+    if top >= state.Frames.Length then state.Frames <- grownFrames state.Frames
     state.Frames.[top] <- frame
 
 type private ScanFinish =
@@ -464,7 +471,7 @@ let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (c
           HasMemory = hasMemory
           Loops = loops
           Exits = Dictionary<Instr, bool>(HashIdentity.Reference)
-          Frames = Array.zeroCreate<ScanFrame> MaxControlNesting }
+          Frames = Array.zeroCreate<ScanFrame> 16 }
     let finalDepth, live = scanSeq state paramCount declared true 0 0 body
     let expected = if hasResult.IsSome then 1 else 0
     if live && finalDepth <> expected then
@@ -516,8 +523,8 @@ type private EmitState =
       Loops: Dictionary<Instr, int>
       Sites: LoopSite[]
       Exits: Dictionary<Instr, bool>
-      /// Active construct frames; innermost at Frames.[top-1].
-      Frames: FrameInfo[]
+      /// Active construct frames; innermost at Frames.[top-1]. Grows with nesting.
+      mutable Frames: FrameInfo[]
       mutable NextLabel: int
       /// Set when this body actually enters a `call_indirect`; gating keeps the
       /// three indirect trap stubs out of bodies that cannot reach them.
@@ -1082,7 +1089,8 @@ let private enterBlock (state: EmitState) (top: int) (bt: BlockType) =
     let floor = state.Ctx.Depth
     let endLabel = newLabel state "block_end"
     let frame = { Kind = FBlock; Floor = floor; Result = result; EndLabel = endLabel; StartLabel = "" }
-    if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
+    if top >= MaxControlNesting then reject "control nesting exceeds the baseline frame table"
+    if top >= state.Frames.Length then state.Frames <- grownFrames state.Frames
     state.Frames.[top] <- frame
 
 type private EmitFinish =
@@ -1133,7 +1141,8 @@ let private enterLoop (state: EmitState) (top: int) (instr: Instr) (bt: BlockTyp
           Result = result
           EndLabel = endLabel
           StartLabel = branchLabel }
-    if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
+    if top >= MaxControlNesting then reject "control nesting exceeds the baseline frame table"
+    if top >= state.Frames.Length then state.Frames <- grownFrames state.Frames
     state.Frames.[top] <- frame
     state.Ctx.Chunk.Label startLabel
     emitFuelGuard state.Ctx.Chunk
@@ -1152,7 +1161,8 @@ let private enterIf (state: EmitState) (top: int) (bt: BlockType) =
     state.Ctx.Chunk.Jump(X64.jeRel32 0, elseLabel)
     state.Ctx.Depth <- floor
     let frame = { Kind = FIf; Floor = floor; Result = result; EndLabel = endLabel; StartLabel = "" }
-    if top >= state.Frames.Length then reject "control nesting exceeds the baseline frame table"
+    if top >= MaxControlNesting then reject "control nesting exceeds the baseline frame table"
+    if top >= state.Frames.Length then state.Frames <- grownFrames state.Frames
     state.Frames.[top] <- frame
     elseLabel
 
@@ -1373,11 +1383,15 @@ let private emitImportUnit (charge: int) (index: int) (parameters: ValType[]) (r
         | ValueNone -> labels.["body"]
     struct (bytes, labels.["body"], main, patches)
 
+/// The operand and local slots below the saved RBX, 16-byte aligned.
+let private frameBytesOf (analysis: Analysis) =
+    ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + 15) / 16) * 16
+
 let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (localTypes: ValType[])
                          (resultType: ValType voption) (hostArity: int voption) (calls: CallInfo[])
                          (shape: ModuleShape) (globals: GlobalType[]) (tagged: bool) (maxPages: int)
                          (analysis: Analysis) (hot: HotEmit voption) (body: Instr list) : BaselineUnit =
-    let frameBytes = ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + 15) / 16) * 16
+    let frameBytes = frameBytesOf analysis
     if frameBytes > maxFrameBytes then
         reject (sprintf "native frame of %d bytes exceeds the %d byte limit" frameBytes maxFrameBytes)
     let chunk = Chunk()
@@ -1401,7 +1415,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
           Loops = analysis.Loops
           Sites = analysis.Sites
           Exits = analysis.Exits
-          Frames = Array.zeroCreate<FrameInfo> MaxControlNesting
+          Frames = Array.zeroCreate<FrameInfo> 16
           NextLabel = 0
           IndirectUsed = false
           Hot = hot }
@@ -1481,7 +1495,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
 /// resolved by `relocateUnits` (in process) or by the cold artifact reader.
 let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (validated: WasmIR.Module)
                              (maxFrameBytes: int) (maxEmittedBytes: int)
-                             (sink: int -> BaselineUnit -> unit) : int =
+                             (sink: int -> BaselineUnit -> unit) : struct (int * int) =
     if isNull (box validated) then nullArg (nameof validated)
     let module' = WasmEngine.Validation.moduleAst validated
     let types = List.toArray module'.Types
@@ -1583,6 +1597,7 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
                 reject (sprintf "function %d host signature disagrees with its type" moduleIndex)
             ValueSome signature.Params.Length
     let mutable total = 0
+    let mutable largestFrame = 0
     for importIndex, signature in Array.indexed importSignatures do
         let parameters = List.toArray signature.Params
         let result = resultType signature.Results
@@ -1625,6 +1640,7 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
                       FunctionCount = count
                       LoopOrdinals = loopOrdinals }
             | _ -> ValueNone
+        largestFrame <- max largestFrame (frameBytesOf analysis)
         let unit =
             emitFunction maxFrameBytes charge paramCount localTypes result hostArity calls shape globals
                          tagged maxPages analysis hotFor func.Body
@@ -1634,7 +1650,7 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
             reject (sprintf "native code exceeds the %d byte limit" maxEmittedBytes)
         sink moduleIndex unit
         definedIndex <- definedIndex + 1
-    total
+    struct (total, largestFrame)
 
 /// Compile every function (imports first, then defined bodies) as one checked
 /// unit with symbolic external call sites. `hot` selects the opt-in tiering
@@ -1647,28 +1663,31 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
 let compileUnitsToWithHot (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                           (hot: WasmEngine.TierUp.HotOptions)
                           (sink: int -> BaselineUnit -> unit) : int =
-    compileUnitsCore (ValueSome hot) validated maxFrameBytes maxEmittedBytes sink
+    let struct (total, _) = compileUnitsCore (ValueSome hot) validated maxFrameBytes maxEmittedBytes sink
+    total
 
 /// Ordinary emission: no tiering hooks and no reference to any tiering field.
 let compileUnitsTo (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                    (sink: int -> BaselineUnit -> unit) : int =
-    compileUnitsCore ValueNone validated maxFrameBytes maxEmittedBytes sink
+    let struct (total, _) = compileUnitsCore ValueNone validated maxFrameBytes maxEmittedBytes sink
+    total
 
 /// Materialising convenience: compile every unit into one array in module
 /// function index order (imports first). The cold writer can instead stream
 /// each unit at emission time with `compileUnitsTo`.
 let compileUnitsWithHot (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
-                        (hot: WasmEngine.TierUp.HotOptions) : BaselineUnit[] * int =
+                        (hot: WasmEngine.TierUp.HotOptions) : BaselineUnit[] * int * int =
     let units = Array.zeroCreate<BaselineUnit> validated.CallableSignatures.Length
-    let total =
+    let struct (total, largestFrame) =
         compileUnitsCore (ValueSome hot) validated maxFrameBytes maxEmittedBytes (fun index unit -> units.[index] <- unit)
-    units, total
+    units, total, largestFrame
 
-let compileUnits (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int) : BaselineUnit[] * int =
+/// Also returns the emitted bytes and the largest native frame of any body.
+let compileUnits (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int) : BaselineUnit[] * int * int =
     let units = Array.zeroCreate<BaselineUnit> validated.CallableSignatures.Length
-    let total =
+    let struct (total, largestFrame) =
         compileUnitsCore ValueNone validated maxFrameBytes maxEmittedBytes (fun index unit -> units.[index] <- unit)
-    units, total
+    units, total, largestFrame
 
 /// Resolve one unit's symbolic import call words against this process's checked
 /// import trampoline and return the concrete chunk shape the loader expects.
@@ -1699,10 +1718,10 @@ let relocateUnits (importAddr: int64) (units: BaselineUnit[]) : struct (byte[] *
 /// tier produces.
 let compileValidatedWithHot (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                             (importAddr: int64) (hot: WasmEngine.TierUp.HotOptions) =
-    let units, _ = compileUnitsWithHot validated maxFrameBytes maxEmittedBytes hot
+    let units, _, _ = compileUnitsWithHot validated maxFrameBytes maxEmittedBytes hot
     relocateUnits importAddr units
 
 let compileValidated (validated: WasmIR.Module) (maxFrameBytes: int) (maxEmittedBytes: int)
                      (importAddr: int64) =
-    let units, _ = compileUnits validated maxFrameBytes maxEmittedBytes
+    let units, _, _ = compileUnits validated maxFrameBytes maxEmittedBytes
     relocateUnits importAddr units

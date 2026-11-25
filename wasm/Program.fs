@@ -1832,8 +1832,8 @@ let testStateDifferential () =
     // Private memory reuses the exported module's bodies and exports, only
     // without a memory export: the same movsx/movzx narrow loads and raw
     // 8/16-bit stores must run against private native backing, and its bytes
-    // are observable only through exported functions. It declares no maximum,
-    // so memory.grow must use Validation.memoryMaxPages (4 private pages).
+    // are observable only through exported functions. It declares a maximum
+    // of 4 pages, which memory.grow must honour (Validation.memoryMaxPages).
     // The growth functions share these instances so the realm instance budget
     // is not spent on a second module.
     let growthType = ([ I32; I32 ], [ I32 ])
@@ -1858,16 +1858,12 @@ let testStateDifferential () =
     let growthExportsAll = memoryExports @ growthExports
     // memoryExports already exports "size" as function 11 ([ MemorySize ]).
     let privateMemory =
-        stateModule (memoryTypes @ [ growthType ]) growthBodiesAll [] [ { Min = 1; Max = None } ]
+        stateModule (memoryTypes @ [ growthType ]) growthBodiesAll [] [ { Min = 1; Max = Some 4 } ]
             growthExportsAll
-    // No declared maximum: the executable cap is Validation.memoryMaxPages
-    // (4 private pages), never the wasm32 65536-page maximum or an enormous
-    // reservation. Both forced tiers allocate exactly that capacity.
+    // Both forced tiers reserve exactly the declared maximum.
     let validatedPrivateGrowth = validatedOrFail "private growth policy" privateMemory
-    assertEqual "implicit private max is Validation.memoryMaxPages" 4
+    assertEqual "declared private max is Validation.memoryMaxPages" 4
         (WasmEngine.Validation.memoryMaxPages validatedPrivateGrowth)
-    assertEqual "implicit private capacity is four pages" (4 * 65536)
-        (WasmEngine.Validation.memoryMaxPages validatedPrivateGrowth * 65536)
     bothTiers "private memory" privateMemory (fun tier module' ->
         use first = module'.Instantiate()
         use second = module'.Instantiate()
@@ -1940,7 +1936,7 @@ let testStateDifferential () =
         assertEqual (tier + " private caller suffix store is visible") 99L (first.Invoke(7, [| 0L |]))
         // ---- Private memory.size and memory.grow -----------------------
         // `size` is function 11, `ld32` 7, `st32` 2; growth exports are 12..15.
-        assertEqual (tier + " implicit private capacity is the policy cap") (4 * 65536)
+        assertEqual (tier + " private capacity is the declared max") (4L * 65536L)
             module'.OwnedMemoryBytes
         assertEqual (tier + " memory.size starts at the declared minimum") 1L
             (first.Invoke(11, [||]))
@@ -2045,7 +2041,7 @@ let testStateDifferential () =
     assertEqual "declared max is used as the growth cap" 3
         (WasmEngine.Validation.memoryMaxPages validatedDeclaredGrowth)
     bothTiers "declared private growth limit" declaredGrowth (fun tier module' ->
-        assertEqual (tier + " declared growth allocates the declared max") (3 * 65536)
+        assertEqual (tier + " declared growth allocates the declared max") (3L * 65536L)
             module'.OwnedMemoryBytes
         use instance = module'.Instantiate()
         let marker = int64 (i32u 0x0BADF00Du)
@@ -3180,6 +3176,346 @@ let testTierContract () =
     testColdArtifactTiers()
     printfn "PASS compiler tier contract (baseline|cps)"
 
+/// The JS-API implementation limits (wasm/Validation.fs): each module is
+/// accepted at the limit and rejected one past it; the module shapes that a
+/// page can now compile (large frames, 1000 parameters, 4 GiB memory, deep
+/// recursion, many functions, every MVP numeric opcode) run on both tiers.
+let testAdmissionLimits () =
+    let leb (b: ResizeArray<byte>) (value: int64) =
+        let mutable x = uint64 value
+        let mutable go = true
+        while go do
+            let low = byte (x &&& 0x7FUL)
+            x <- x >>> 7
+            if x = 0UL then b.Add low; go <- false
+            else b.Add(low ||| 0x80uy)
+    let section (m: ResizeArray<byte>) (id: byte) (fill: ResizeArray<byte> -> unit) =
+        let payload = ResizeArray<byte>()
+        fill payload
+        m.Add id
+        leb m (int64 payload.Count)
+        m.AddRange payload
+    let wasm (sections: (byte * (ResizeArray<byte> -> unit)) list) =
+        let m = ResizeArray<byte>()
+        m.AddRange [| 0uy; 97uy; 115uy; 109uy; 1uy; 0uy; 0uy; 0uy |]
+        for id, fill in sections do section m id fill
+        m.ToArray()
+    let vector count (each: ResizeArray<byte> -> int -> unit) (b: ResizeArray<byte>) =
+        leb b (int64 count)
+        for i in 0 .. count - 1 do each b i
+    let voidType = 1uy, vector 1 (fun b _ -> b.AddRange [| 0x60uy; 0uy; 0uy |])
+    let accepted name bytes =
+        match WasmEngine.Validation.validate bytes with
+        | Ok _ -> ()
+        | Error message -> failwithf "%s: expected acceptance, got %s" name message
+    let checkedOnly name bytes =
+        if not (WasmEngine.Validation.isValidBinary bytes) then failwithf "%s: expected a valid binary" name
+    let rejectedWith name (fragment: string) bytes =
+        match WasmEngine.Validation.validate bytes with
+        | Error message when message.Contains fragment -> ()
+        | Error message -> failwithf "%s: rejected for another reason: %s" name message
+        | Ok _ -> failwithf "%s: expected rejection (%s)" name fragment
+        if WasmEngine.Validation.isValidBinary bytes then failwithf "%s: WebAssembly.validate accepts it" name
+    let boundary name (make: int -> byte[]) limit fragment full =
+        if full then accepted (name + " at the limit") (make limit) else checkedOnly (name + " at the limit") (make limit)
+        rejectedWith (name + " past the limit") fragment (make (limit + 1))
+        printfn "PASS admission %s limit %d" name limit
+    // Types: 1,000,000.
+    boundary "types" (fun n -> wasm [ 1uy, vector n (fun b _ -> b.AddRange [| 0x60uy; 0uy; 0uy |]) ])
+        1000000 "type count" true
+    // Functions: 1,000,000 defined functions (their bodies are decoded too).
+    boundary "functions" (fun n ->
+        wasm [ voidType
+               3uy, vector n (fun b _ -> b.Add 0uy)
+               10uy, vector (min n 1000000) (fun b _ -> b.AddRange [| 2uy; 0uy; 0x0buy |]) ])
+        1000000 "function count" false
+    // Imports: 1,000,000.
+    boundary "imports" (fun n ->
+        wasm [ voidType
+               2uy, vector n (fun b _ -> b.AddRange [| 1uy; 0x61uy; 1uy; 0x62uy; 0uy; 0uy |]) ])
+        1000000 "import count" false
+    // Exports: 1,000,000 distinct names of one function.
+    boundary "exports" (fun n ->
+        wasm [ voidType
+               3uy, vector 1 (fun b _ -> b.Add 0uy)
+               7uy, vector n (fun b i ->
+                   let name = Text.Encoding.ASCII.GetBytes(string i)
+                   leb b (int64 name.Length)
+                   b.AddRange name
+                   b.AddRange [| 0uy; 0uy |])
+               10uy, vector 1 (fun b _ -> b.AddRange [| 2uy; 0uy; 0x0buy |]) ])
+        1000000 "export count" false
+    // Globals: 1,000,000 immutable i32 globals.
+    boundary "globals" (fun n -> wasm [ 6uy, vector n (fun b _ -> b.AddRange [| 0x7fuy; 0uy; 0x41uy; 0uy; 0x0buy |]) ])
+        1000000 "global count" true
+    // Data segments: 100,000.
+    boundary "data segments" (fun n ->
+        wasm [ 5uy, vector 1 (fun b _ -> b.AddRange [| 0uy; 1uy |])
+               11uy, vector n (fun b _ -> b.AddRange [| 0uy; 0x41uy; 0uy; 0x0buy; 0uy |]) ])
+        100000 "data segment count" true
+    // Table: 10,000,000 entries.
+    boundary "table size" (fun n ->
+        wasm [ 4uy, vector 1 (fun b _ -> b.AddRange [| 0x70uy; 0uy |]; leb b (int64 n)) ])
+        10000000 "count exceeds limit" true
+    // Memory: 65,536 pages (4 GiB), as minimum and as maximum.
+    boundary "memory maximum" (fun n ->
+        wasm [ 5uy, vector 1 (fun b _ -> b.AddRange [| 1uy; 0uy |]; leb b (int64 n)) ])
+        65536 "count exceeds limit" true
+    boundary "memory minimum" (fun n ->
+        wasm [ 5uy, vector 1 (fun b _ -> b.Add 0uy; leb b (int64 n)) ])
+        65536 "count exceeds limit" true
+    // Parameters and results: 1,000 each; more than one result is this
+    // engine's own limit (no multi-value).
+    boundary "parameters" (fun n ->
+        wasm [ 1uy, vector 1 (fun b _ -> b.Add 0x60uy; vector n (fun b _ -> b.Add 0x7fuy) b; b.Add 0uy) ])
+        1000 "parameter count" true
+    rejectedWith "two results" "multi-value"
+        (wasm [ 1uy, vector 1 (fun b _ -> b.AddRange [| 0x60uy; 0uy; 2uy; 0x7fuy; 0x7fuy |]) ])
+    rejectedWith "1001 results" "result count"
+        (wasm [ 1uy, vector 1 (fun b _ -> b.AddRange [| 0x60uy; 0uy |]; vector 1001 (fun b _ -> b.Add 0x7fuy) b) ])
+    printfn "PASS admission results (one; more is multi-value, unsupported)"
+    // Function body: 7,654,321 bytes including the local declarations.
+    boundary "function body size" (fun size ->
+        wasm [ voidType
+               3uy, vector 1 (fun b _ -> b.Add 0uy)
+               10uy, vector 1 (fun b _ ->
+                   leb b (int64 size)
+                   b.Add 0uy
+                   for _ in 1 .. size - 2 do b.Add 0x01uy
+                   b.Add 0x0buy) ])
+        7654321 "function body size" false
+    // Locals: 50,000 including the parameters; the last one is used.
+    let localsModule n =
+        { emptyModule with
+            Types = [ { Params = [ I32 ]; Results = [ I32 ] } ]
+            Functions = [ 0 ]
+            Code = [ { TypeIdx = 0; Locals = [ { Count = n - 1; Type = I64 } ]
+                       Body = [ LocalGet 0; I64ExtendI32S; LocalSet (n - 1); LocalGet (n - 1); I32WrapI64 ] } ]
+            Exports = [ { Name = "f"; Desc = ExportFunc 0 } ] }
+        |> WasmEngine.Gen.generate
+    boundary "locals" localsModule 50000 "locals" true
+    for tier in [ "baseline"; "cps" ] do
+        withTier tier (fun () ->
+            use compiled = new WasmCompile.CompiledModule(validatedOrFail "50,000 locals" (localsModule 50000))
+            use instance = compiled.Instantiate()
+            assertEqual (tier + " 50,000 locals: the last local holds its value") 1234L (instance.Invoke(0, [| 1234L |])))
+    printfn "PASS admission 50,000 locals run (baseline|cps)"
+
+    // A call with 1,000 arguments, and one with 1,000 parameters in between.
+    let wide =
+        { emptyModule with
+            Types = [ { Params = List.replicate 1000 I32; Results = [ I32 ] }; { Params = []; Results = [ I32 ] } ]
+            Functions = [ 0; 1 ]
+            Code = [ { TypeIdx = 0; Locals = []; Body = [ LocalGet 999; LocalGet 0; I32Sub ] }
+                     { TypeIdx = 1; Locals = []; Body = [ for i in 0 .. 999 -> I32Const (i * 3) ] @ [ Call 0 ] } ]
+            Exports = [ { Name = "run"; Desc = ExportFunc 1 } ] }
+        |> WasmEngine.Gen.generate
+    for tier in [ "baseline"; "cps" ] do
+        withTier tier (fun () ->
+            use compiled = new WasmCompile.CompiledModule(validatedOrFail "1,000 parameters" wide)
+            use instance = compiled.Instantiate()
+            assertEqual (tier + " 1,000 arguments arrive in order") 2997L (instance.Invoke(1, [||])))
+    printfn "PASS admission 1,000-parameter call (baseline|cps)"
+
+    // Control nesting: this engine's limit, 10,000 open constructs.
+    let nested n = wasm [ voidType
+                          3uy, vector 1 (fun b _ -> b.Add 0uy)
+                          10uy, vector 1 (fun b _ ->
+                              let body = ResizeArray<byte>()
+                              body.Add 0uy
+                              for _ in 1 .. n do body.AddRange [| 2uy; 0x40uy |]
+                              for _ in 1 .. n do body.Add 0x0buy
+                              body.Add 0x0buy
+                              leb b (int64 body.Count)
+                              b.AddRange body) ]
+    boundary "control nesting" nested 10000 "control nesting" true
+
+    // Memory up to 4 GiB: a private memory that grows to 65,536 pages and is
+    // read and written in its last bytes; the byte after them traps.
+    let bigMemory =
+        { emptyModule with
+            Types = [ { Params = [ I32 ]; Results = [ I32 ] }; { Params = [ I32; I32 ]; Results = [ I32 ] } ]
+            Functions = [ 0; 1; 0; 0 ]
+            Memories = [ { Min = 1; Max = None } ]
+            Code = [ { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; MemoryGrow ] }
+                     { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; LocalGet 1; I32Store { Align = 2; Offset = 0 }; I32Const 0 ] }
+                     { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; I32Load { Align = 2; Offset = 0 } ] }
+                     { TypeIdx = 0; Locals = []; Body = [ MemorySize ] } ]
+            Exports = [ { Name = "grow"; Desc = ExportFunc 0 }; { Name = "store"; Desc = ExportFunc 1 }
+                        { Name = "load"; Desc = ExportFunc 2 }; { Name = "size"; Desc = ExportFunc 3 } ] }
+        |> WasmEngine.Gen.generate
+    for tier in [ "baseline"; "cps" ] do
+        withTier tier (fun () ->
+            use compiled = new WasmCompile.CompiledModule(validatedOrFail "4 GiB memory" bigMemory)
+            assertEqual (tier + " no maximum reserves 4 GiB") (65536L * 65536L) compiled.OwnedMemoryBytes
+            use instance = compiled.Instantiate()
+            assertEqual (tier + " grow to 65,536 pages") 1L (instance.Invoke(0, [| 65535L |]))
+            assertEqual (tier + " memory.size is 65,536 (reported as i32)") 65536L (instance.Invoke(3, [| 0L |]))
+            assertEqual (tier + " grow past 4 GiB fails") -1L (instance.Invoke(0, [| 1L |]))
+            let last = int64 (int32 0xFFFFFFFCu)
+            instance.Invoke(1, [| last; 0x5A5A1234L |]) |> ignore
+            assertEqual (tier + " last word of 4 GiB") 0x5A5A1234L (instance.Invoke(2, [| last |]))
+            instance.Invoke(1, [| 0x80000000L |> int32 |> int64; 77L |]) |> ignore
+            assertEqual (tier + " word at 2 GiB") 77L (instance.Invoke(2, [| 0x80000000L |> int32 |> int64 |]))
+            assertTrap (tier + " a word over the 4 GiB end traps") WasmCompile.Trap.OutOfBounds (fun () ->
+                instance.Invoke(2, [| int64 (int32 0xFFFFFFFDu) |]) |> ignore))
+    printfn "PASS admission 4 GiB private memory (baseline|cps)"
+
+    // Recursion as deep as the stack allows: f(n) = n = 0 ? 0 : f(n - 1) + 1.
+    let recursive =
+        { emptyModule with
+            Types = [ { Params = [ I32 ]; Results = [ I32 ] } ]
+            Functions = [ 0 ]
+            Code = [ { TypeIdx = 0; Locals = []
+                       Body = [ LocalGet 0; I32Eqz
+                                If(BlockVal I32, [ I32Const 0 ],
+                                   [ LocalGet 0; I32Const 1; I32Sub; Call 0; I32Const 1; I32Add ]) ] } ]
+            Exports = [ { Name = "f"; Desc = ExportFunc 0 } ] }
+        |> WasmEngine.Gen.generate
+    let onThread (stackBytes: int) (work: unit -> unit) =
+        let failure = ref null
+        let thread = Threading.Thread((fun () ->
+            try work () with ex -> failure.Value <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex), stackBytes)
+        thread.Start()
+        thread.Join()
+        if not (isNull failure.Value) then failure.Value.Throw()
+    for tier in [ "baseline"; "cps" ] do
+        withTier tier (fun () ->
+            use page = new WasmCompile.CompiledModule(validatedOrFail "recursion" recursive, WasmCompile.EntryPolicy.Page)
+            use bounded = new WasmCompile.CompiledModule(validatedOrFail "recursion" recursive)
+            for stackBytes in [ 256 * 1024 * 1024; 16 * 1024 * 1024 ] do
+                onThread stackBytes (fun () ->
+                    use instance = page.Instantiate()
+                    if stackBytes > 16 * 1024 * 1024 then
+                        assertEqual (tier + " page entry recurses 100,000 deep") 100000L (instance.Invoke(0, [| 100000L |]))
+                    else
+                        assertEqual (tier + " page entry recurses 10,000 deep on a 16 MiB stack") 10000L (instance.Invoke(0, [| 10000L |]))
+                    // Far deeper than any stack: a clean CallDepth trap, never a fault.
+                    assertTrap (tier + " unbounded recursion traps") WasmCompile.Trap.CallDepth (fun () ->
+                        instance.Invoke(0, [| 100000000L |]) |> ignore)
+                    assertEqual (tier + " instance recovers after the depth trap") 5L (instance.Invoke(0, [| 5L |])))
+            use instance = bounded.Instantiate()
+            assertTrap (tier + " the bounded policy keeps 32 frames") WasmCompile.Trap.CallDepth (fun () ->
+                instance.Invoke(0, [| 32L |]) |> ignore))
+    printfn "PASS admission call depth from the stack (baseline|cps; 256 and 16 MiB stacks)"
+
+    // A page entry has no fuel bound: a loop of 10,000,000 iterations ends.
+    let counting =
+        { emptyModule with
+            Types = [ { Params = [ I32 ]; Results = [ I32 ] } ]
+            Functions = [ 0 ]
+            Code = [ { TypeIdx = 0; Locals = [ { Count = 1; Type = I32 } ]
+                       Body = [ Loop(BlockEmpty, [ LocalGet 1; I32Const 1; I32Add; LocalTee 1; LocalGet 0; I32LtS; BrIf 0 ])
+                                LocalGet 1 ] } ]
+            Exports = [ { Name = "count"; Desc = ExportFunc 0 } ] }
+        |> WasmEngine.Gen.generate
+    for tier in [ "baseline"; "cps" ] do
+        withTier tier (fun () ->
+            use page = new WasmCompile.CompiledModule(validatedOrFail "counting" counting, WasmCompile.EntryPolicy.Page)
+            use instance = page.Instantiate()
+            assertEqual (tier + " 10,000,000 iterations under the page policy") 10000000L (instance.Invoke(0, [| 10000000L |])))
+    printfn "PASS admission page entry without fuel bound (baseline|cps)"
+
+    // A large module: 3,000 functions, each calling the next.
+    let chainLength = 3000
+    let chain =
+        { emptyModule with
+            Types = [ { Params = [ I32 ]; Results = [ I32 ] } ]
+            Functions = List.replicate chainLength 0
+            Code = [ for i in 0 .. chainLength - 1 ->
+                        { TypeIdx = 0; Locals = []
+                          Body = if i = chainLength - 1 then [ LocalGet 0 ]
+                                 else [ LocalGet 0; I32Const (i % 7); I32Add; Call (i + 1) ] } ]
+            Exports = [ { Name = "run"; Desc = ExportFunc 0 } ] }
+        |> WasmEngine.Gen.generate
+    let expectedChain = int64 (Seq.sum (seq { for i in 0 .. chainLength - 2 -> i % 7 }))
+    for tier in [ "baseline"; "cps" ] do
+        withTier tier (fun () ->
+            use page = new WasmCompile.CompiledModule(validatedOrFail "3,000 functions" chain, WasmCompile.EntryPolicy.Page)
+            onThread (256 * 1024 * 1024) (fun () ->
+                use instance = page.Instantiate()
+                assertEqual (tier + " 3,000-function chain") expectedChain (instance.Invoke(0, [| 0L |]))))
+    printfn "PASS admission 3,000-function module (baseline|cps)"
+
+    // The MVP numeric opcodes the page path did not admit before, checked
+    // against .NET on both tiers. Float results leave as their bits.
+    let f64Bits (x: float) = BitConverter.DoubleToInt64Bits x
+    let f32Bits (x: float32) = int64 (BitConverter.SingleToInt32Bits x)
+    let unaryF64 (op: Instr) = [ LocalGet 0; F64ReinterpretI64; op; I64ReinterpretF64 ]
+    let unaryF32 (op: Instr) = [ LocalGet 0; I32WrapI64; F32ReinterpretI32; op; I32ReinterpretF32; I64ExtendI32U ]
+    let binaryF64 (op: Instr) = [ LocalGet 0; F64ReinterpretI64; LocalGet 1; F64ReinterpretI64; op; I64ReinterpretF64 ]
+    let binaryF32 (op: Instr) =
+        [ LocalGet 0; I32WrapI64; F32ReinterpretI32; LocalGet 1; I32WrapI64; F32ReinterpretI32; op
+          I32ReinterpretF32; I64ExtendI32U ]
+    let cases : (string * Instr list * (int64 * int64) * int64) list =
+        let u32 (bits: int64) = bits &&& 0xFFFFFFFFL
+        [ "f64.sqrt", unaryF64 F64Sqrt, (f64Bits 2.0, 0L), f64Bits (sqrt 2.0)
+          "f64.ceil", unaryF64 F64Ceil, (f64Bits -1.5, 0L), f64Bits -1.0
+          "f64.floor", unaryF64 F64Floor, (f64Bits -1.5, 0L), f64Bits -2.0
+          "f64.trunc", unaryF64 F64Trunc, (f64Bits -1.7, 0L), f64Bits -1.0
+          "f64.nearest (ties to even)", unaryF64 F64Nearest, (f64Bits 2.5, 0L), f64Bits 2.0
+          "f64.min (-0, +0)", binaryF64 F64Min, (f64Bits 0.0, f64Bits -0.0), f64Bits -0.0
+          "f64.max", binaryF64 F64Max, (f64Bits 3.0, f64Bits 7.5), f64Bits 7.5
+          "f64.copysign", binaryF64 F64Copysign, (f64Bits 3.0, f64Bits -1.0), f64Bits -3.0
+          "f32.sqrt", unaryF32 F32Sqrt, (f32Bits 9.0f, 0L), u32 (f32Bits 3.0f)
+          "f32.neg", unaryF32 F32Neg, (f32Bits 1.5f, 0L), u32 (f32Bits -1.5f)
+          "f32.ceil", unaryF32 F32Ceil, (f32Bits 1.25f, 0L), u32 (f32Bits 2.0f)
+          "f32.trunc", unaryF32 F32Trunc, (f32Bits -2.75f, 0L), u32 (f32Bits -2.0f)
+          "f32.nearest (ties to even)", unaryF32 F32Nearest, (f32Bits 3.5f, 0L), u32 (f32Bits 4.0f)
+          "f32.min", binaryF32 F32Min, (f32Bits 2.0f, f32Bits -4.0f), u32 (f32Bits -4.0f)
+          "f32.max", binaryF32 F32Max, (f32Bits 2.0f, f32Bits -4.0f), u32 (f32Bits 2.0f)
+          "f32.copysign", binaryF32 F32Copysign, (f32Bits 2.0f, f32Bits -0.0f), u32 (f32Bits -2.0f)
+          "f32.ne", [ LocalGet 0; I32WrapI64; F32ReinterpretI32; LocalGet 1; I32WrapI64; F32ReinterpretI32; F32Ne; I64ExtendI32U ],
+              (f32Bits 1.0f, f32Bits 2.0f), 1L
+          "f32.le", [ LocalGet 0; I32WrapI64; F32ReinterpretI32; LocalGet 1; I32WrapI64; F32ReinterpretI32; F32Le; I64ExtendI32U ],
+              (f32Bits 2.0f, f32Bits 2.0f), 1L
+          "f64.gt", [ LocalGet 0; F64ReinterpretI64; LocalGet 1; F64ReinterpretI64; F64Gt; I64ExtendI32U ],
+              (f64Bits 1.0, f64Bits 2.0), 0L
+          "f64.le", [ LocalGet 0; F64ReinterpretI64; LocalGet 1; F64ReinterpretI64; F64Le; I64ExtendI32U ],
+              (f64Bits 1.0, f64Bits 2.0), 1L
+          "i64.trunc_f64_s", [ LocalGet 0; F64ReinterpretI64; I64TruncF64S ], (f64Bits -12345678901.9, 0L), -12345678901L
+          "i64.trunc_f64_u", [ LocalGet 0; F64ReinterpretI64; I64TruncF64U ], (f64Bits 1.8446744073709550e19, 0L), int64 (uint64 1.8446744073709550e19)
+          "i64.trunc_f32_s", [ LocalGet 0; I32WrapI64; F32ReinterpretI32; I64TruncF32S ], (f32Bits -3.9f, 0L), -3L
+          "i64.trunc_f32_u", [ LocalGet 0; I32WrapI64; F32ReinterpretI32; I64TruncF32U ], (f32Bits 4294967296.0f, 0L), 4294967296L
+          "f64.convert_i64_s", [ LocalGet 0; F64ConvertI64S; I64ReinterpretF64 ], (-9007199254740993L, 0L), f64Bits (float -9007199254740993L)
+          "f32.convert_i64_s", [ LocalGet 0; F32ConvertI64S; I32ReinterpretF32; I64ExtendI32U ], (-3L, 0L), u32 (f32Bits -3.0f)
+          "f32.convert_i64_u", [ LocalGet 0; F32ConvertI64U; I32ReinterpretF32; I64ExtendI32U ], (-1L, 0L), u32 (f32Bits 1.8446744e19f)
+          "f32.demote_f64", [ LocalGet 0; F64ReinterpretI64; F32DemoteF64; I32ReinterpretF32; I64ExtendI32U ],
+              (f64Bits 0.1, 0L), u32 (f32Bits (float32 0.1))
+          "f64.promote_f32", [ LocalGet 0; I32WrapI64; F32ReinterpretI32; F64PromoteF32; I64ReinterpretF64 ],
+              (f32Bits 0.1f, 0L), f64Bits (float 0.1f) ]
+    let opsModule =
+        { emptyModule with
+            Types = [ { Params = [ I64; I64 ]; Results = [ I64 ] } ]
+            Functions = List.replicate cases.Length 0
+            Code = [ for _, body, _, _ in cases -> { TypeIdx = 0; Locals = []; Body = body } ]
+            Exports = [ for i, (name, _, _, _) in List.indexed cases -> { Name = name; Desc = ExportFunc i } ] }
+        |> WasmEngine.Gen.generate
+    for tier in [ "baseline"; "cps" ] do
+        withTier tier (fun () ->
+            use compiled = new WasmCompile.CompiledModule(validatedOrFail "MVP numeric opcodes" opsModule)
+            use instance = compiled.Instantiate()
+            for i, (name, _, (a, b), expected) in List.indexed cases do
+                assertEqual (tier + " " + name) expected (instance.Invoke(i, [| a; b |]))
+            let index name = cases |> List.findIndex (fun (n, _, _, _) -> n = name)
+            let traps name operand expected =
+                assertTrap (sprintf "%s %s traps on %x" tier name operand) expected (fun () ->
+                    instance.Invoke(index name, [| operand; 0L |]) |> ignore)
+            traps "i64.trunc_f64_s" (f64Bits nan) WasmCompile.Trap.InvalidConversion
+            traps "i64.trunc_f64_s" (f64Bits 9223372036854775808.0) WasmCompile.Trap.IntegerOverflow
+            assertEqual (tier + " i64.trunc_f64_s of -2^63") Int64.MinValue
+                (instance.Invoke(index "i64.trunc_f64_s", [| f64Bits -9223372036854775808.0; 0L |]))
+            traps "i64.trunc_f64_u" (f64Bits 18446744073709551616.0) WasmCompile.Trap.IntegerOverflow
+            traps "i64.trunc_f64_u" (f64Bits -1.0) WasmCompile.Trap.IntegerOverflow
+            assertEqual (tier + " i64.trunc_f64_u of -0.9") 0L (instance.Invoke(index "i64.trunc_f64_u", [| f64Bits -0.9; 0L |]))
+            assertEqual (tier + " i64.trunc_f64_u of 2^63") Int64.MinValue
+                (instance.Invoke(index "i64.trunc_f64_u", [| f64Bits 9223372036854775808.0; 0L |]))
+            traps "i64.trunc_f32_s" (f32Bits nanf) WasmCompile.Trap.InvalidConversion
+            traps "i64.trunc_f32_u" (f32Bits -1.0f) WasmCompile.Trap.IntegerOverflow
+            assertEqual (tier + " f32.convert_i64_u of 2^63 + 1") (f32Bits 9.223372e18f &&& 0xFFFFFFFFL)
+                (instance.Invoke(index "f32.convert_i64_u", [| Int64.MinValue + 1L; 0L |])))
+    printfn "PASS admission MVP numeric opcodes (%d cases, baseline|cps)" cases.Length
+
 let testExecution() =
     let i32 = 0x7fuy
     let i64 = 0x7euy
@@ -3225,17 +3561,20 @@ let testExecution() =
     let largePrefix = List.replicate 70000 0x01uy
     let largeValid = validationFixture largePrefix
     assertEqual "decoder-sized body checked" true (checkBinary largeValid)
-    rejected "decoder-sized body not admitted to native compiler" largeValid
+    assertEqual "a 70,000-byte body is admitted to the native compiler" true
+        (Result.isOk (WasmEngine.Validation.validate largeValid))
     assertEqual "large unreachable tail still checks types" false
         (checkBinary (validationFixture (largePrefix @ [0x00uy; 0x42uy; 0uy; 0x45uy; 0x1auy])))
     assertEqual "large unreachable tail still checks opcodes" false
         (checkBinary (validationFixture (largePrefix @ [0x00uy; 0xffuy])))
     let nested n = List.concat (List.replicate n [0x02uy; 0x40uy]) @ List.replicate n 0x0buy
     assertEqual "bounded iterative control validation" true (checkBinary (validationFixture (nested 200)))
-    assertEqual "excessive control nesting rejected" false (checkBinary (validationFixture (nested 4096)))
+    assertEqual "deep control nesting admitted" true (checkBinary (validationFixture (nested 4096)))
+    assertEqual "excessive control nesting rejected" false (checkBinary (validationFixture (nested 10001)))
     let bigMemory = Convert.FromHexString("0061736d01000000050701018002808002")
     assertEqual "large memory declaration checked without allocation" true (checkBinary bigMemory)
-    rejected "large memory not admitted to native compiler" bigMemory
+    assertEqual "a 256-page memory with a 32768-page maximum is admitted" true
+        (Result.isOk (WasmEngine.Validation.validate bigMemory))
     let rejectsArgument name action =
         let rejected =
             try
@@ -3578,7 +3917,8 @@ let testExecution() =
     // Return old minus new. Delaying the first memory.size across the growth
     // or optimizing away the dropped grow would incorrectly produce zero.
     assertEqual "ordered sizes around dropped grow" -3L (growInstance.Invoke(0,[|3|]))
-    assertEqual "implicit max is the page policy cap" 0L (growInstance.Invoke(0,[|1|]))
+    // No declared maximum: the wasm32 limit (65536 pages), not a policy cap.
+    assertEqual "implicit max is the wasm32 limit" -1L (growInstance.Invoke(0,[|1|]))
     rejected "reserved memory index on grow" (conditional [32uy;0uy;64uy;1uy])
     printfn "PASS bounded private Wasm growth"
     assertEqual "validated direct subtraction" 12L (nativeCall.Invoke(1, [|19; 7|]))
@@ -3780,6 +4120,7 @@ let testExecution() =
     finally
         Marshal.FreeHGlobal context
         WasmCompile.freeRuntime runtime
+    testAdmissionLimits()
     // Last: it forces WASM_TIER per compilation and restores the environment.
     testTierContract()
 
@@ -3953,7 +4294,7 @@ let private testCompilerStack depth =
           yield! [0x03uy; 0x40uy; 0x0buy]
           for _ in 1 .. n - 1 do yield 0x0buy
           yield! finish ] |> raw
-    let limit = 256
+    let limit = 10000
     let admitted = cold (nest limit)
     let sites = WasmEngine.Validation.loopSites admitted
     let ids = WasmEngine.Validation.loopSiteIds (WasmEngine.Validation.moduleAst admitted).Code.Head.Body
@@ -3965,7 +4306,7 @@ let private testCompilerStack depth =
         assertEqual "validated order/reachability" (instructionId, i, i = limit - 1)
             (sites.[i].InstructionId, sites.[i].SiteId, sites.[i].Reachable)
     match WasmEngine.Validation.validateCold (nest (limit + 1)) with
-    | Error "Wasm control nesting exceeds limit" -> ()
+    | Error message when message.Contains "control nesting exceeds" -> ()
     | _ -> malformed "validator nesting boundary"
     for tier in ["baseline"; "cps"] do
         withTier tier (fun () ->
@@ -3975,11 +4316,13 @@ let private testCompilerStack depth =
             assertEqual "nested control execution" 42L (instance.Invoke(0, [|0L; 0L|])))
     boundary "validated-nesting-limit/live-dead-baseline-cps"
 
+    // The JS-API body size limit (7,654,321 bytes including the locals) is
+    // checked by the admission-limit tests (--admission-test).
     let quota work = raw (List.replicate (work - 3) 0x01uy @ finish)
-    for validate, limit in [WasmEngine.Validation.validate, 128; WasmEngine.Validation.validateCold, 131072] do
-        match validate (quota limit), validate (quota (limit + 1)) with
-        | Ok _, Error "Too many Wasm instructions in one function" -> ()
-        | _ -> malformed "validator body work boundary"
+    for limit in [128; 131072] do
+        match WasmEngine.Validation.validate (quota limit) with
+        | Ok _ -> ()
+        | Error message -> malformed ("validator body work: " + message)
     boundary "body-work-limits"
 
 [<EntryPoint>]
@@ -3997,6 +4340,13 @@ let main args =
         with ex ->
             eprintfn "FAIL wasm compiler-stack depth=%s: %s" n (ex.ToString())
             1
+    | [| "--admission-test" |] ->
+        try
+            testAdmissionLimits()
+            0
+        with ex ->
+            eprintfn "FAIL %s" (ex.ToString())
+            1
     | [| "--tier-test" |] ->
         try
             testTierContract()
@@ -4012,5 +4362,5 @@ let main args =
             eprintfn "FAIL %s" (ex.ToString())
             1
     | _ ->
-        eprintfn "Usage: Wasm [--encode | --tier-test | --compiler-stack-test N]"
+        eprintfn "Usage: Wasm [--encode | --tier-test | --admission-test | --compiler-stack-test N]"
         2

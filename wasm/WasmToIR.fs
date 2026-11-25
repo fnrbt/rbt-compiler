@@ -337,6 +337,13 @@ let private unsignedI64ToF64 ctx value =
         let twice = withBits ctx (HL.Intrinsic(FloatFromInt, [half])) (fun h -> HL.Intrinsic(FloatAdd, [h; h]))
         HL.IfRawBool(HL.Op(ICmp(W64, Lt), [x; HL.Const 0L]), twice, HL.Intrinsic(FloatFromInt, [x])))
 
+/// unsignedI64ToF64 for f32: the sticky halving keeps the single rounding.
+let private unsignedI64ToF32 ctx value =
+    withBits ctx value (fun x ->
+        let half = HL.Op(IOr W64, [HL.Op(IShrU W64, [x; HL.Const 1L]); HL.Op(IAnd W64, [x; HL.Const 1L])])
+        let twice = withBits ctx (HL.Intrinsic(Float32FromInt, [half])) (fun h -> HL.Intrinsic(Float32Add, [h; h]))
+        HL.IfRawBool(HL.Op(ICmp(W64, Lt), [x; HL.Const 0L]), twice, HL.Intrinsic(Float32FromInt, [x])))
+
 let private checkedTruncI32 ctx memory width signed =
     let operand, rest = pop ctx
     let bits (n: double) =
@@ -365,6 +372,40 @@ let private checkedTruncI32 ctx memory width signed =
     let test = HL.Op(IOr W32, [positive; negative])
     (fun body -> wrapBits (HL.IfRawBool(test, wrap body, invalid))), operands
 
+/// i64.trunc_f32/f64_s/u: trap outside the target range (NaN: invalid
+/// conversion, otherwise integer overflow), as checkedTruncI32 does. The
+/// machine conversion is signed: an unsigned operand at or above 2^63 is
+/// converted after subtracting 2^63 (exact in both widths), then the high bit
+/// is set again.
+let private checkedTruncI64 ctx memory width signed =
+    let operand, rest = pop ctx
+    let bits (n: double) =
+        if width = W32 then int64 (System.BitConverter.SingleToInt32Bits(float32 n))
+        else System.BitConverter.DoubleToInt64Bits(n)
+    let convert = if width = W32 then Float32ToInt else FloatToInt
+    let subtract = if width = W32 then Float32Sub else FloatSub
+    let slot = Ident.genStated (fresh ctx "bits") ValueKind.Int
+    let x = HL.Var slot
+    let positiveLimit = if signed then 9223372036854775808.0 else 18446744073709551616.0
+    let positive = HL.Op(ICmpU(width, Lt), [x; HL.Const (bits positiveLimit)])
+    // Neither width has a value strictly between -2^63 - 1 and -2^63.
+    let negative =
+        if signed then HL.Op(ICmp(width, Le), [x; HL.Const (bits -9223372036854775808.0)])
+        else HL.Op(ICmp(width, Lt), [x; HL.Const (bits -1.0)])
+    let invalid = HL.IfRawBool(floatIsNaN width x, trap memory TrapReason.InvalidConversion,
+                               trap memory TrapReason.IntegerOverflow)
+    let converted =
+        if signed then HL.Intrinsic(convert, [x])
+        else
+            let high = bits 9223372036854775808.0
+            // Signed: a negative operand (above -1, so it truncates to 0) is small.
+            let small = HL.Op(ICmp(width, Lt), [x; HL.Const high])
+            let reduced = HL.Intrinsic(convert, [HL.Intrinsic(subtract, [x; HL.Const high])])
+            HL.IfRawBool(small, HL.Intrinsic(convert, [x]),
+                         HL.Op(IOr W64, [reduced; HL.Const System.Int64.MinValue]))
+    let wrap, operands = pushEvaluated rest converted
+    let test = HL.Op(IOr W32, [positive; negative])
+    (fun body -> HL.Let([slot], operand, HL.IfRawBool(test, wrap body, invalid))), operands
 
 /// Guard machine division before evaluating it, including when Wasm drops its result.
 let private checkedDivision ctx memory width signed remainder =
@@ -1245,9 +1286,12 @@ let private translateLeaf (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Ex
         let a, rest = pop ctx
         id, push rest (HL.Intrinsic(Float32FromInt, [unsignedI32 a]))
 
-    | Wasm.F32ConvertI64S | Wasm.F32ConvertI64U ->
+    | Wasm.F32ConvertI64S ->
         let a, ctx1 = pop ctx
         id, push ctx1 (HL.Intrinsic(Float32FromInt, [a]))
+    | Wasm.F32ConvertI64U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (unsignedI64ToF32 ctx a)
 
     // f64 convert from int
     | Wasm.F64ConvertI32S ->
@@ -1551,6 +1595,10 @@ let private translateCheckedSeq memory hasResult initialLabels initial instrs fi
             | Wasm.I32TruncF32U -> guarded rest (checkedTruncI32 ctx memory W32 false)
             | Wasm.I32TruncF64S -> guarded rest (checkedTruncI32 ctx memory W64 true)
             | Wasm.I32TruncF64U -> guarded rest (checkedTruncI32 ctx memory W64 false)
+            | Wasm.I64TruncF32S -> guarded rest (checkedTruncI64 ctx memory W32 true)
+            | Wasm.I64TruncF32U -> guarded rest (checkedTruncI64 ctx memory W32 false)
+            | Wasm.I64TruncF64S -> guarded rest (checkedTruncI64 ctx memory W64 true)
+            | Wasm.I64TruncF64U -> guarded rest (checkedTruncI64 ctx memory W64 false)
             | _ ->
                 let wrap, operands = translateLeaf ctx instr
                 wraps.Push wrap
