@@ -87,18 +87,92 @@ let private compileProgramBytes builtins (backend: IBackend) (prog: HL.Module) =
 
 let private profileCheckedCompilation = System.Environment.GetEnvironmentVariable("WASM_COMPILE_PROFILE") = "1"
 
-// Charge emitted bytes before acquiring a module mapping, independently of
-// the decoder's byte, instruction, and function quotas.
+// Charge emitted bytes before acquiring a module mapping. Implementation
+// limit (the JS-API sets none): the native code of one module, held in managed
+// arrays before it is mapped, and of the tier-up products published for it.
+// The AVIF decoder (929 functions, 1.2 MB) emits about 15 MB on either tier;
+// a module at the 1 GiB source limit would need more and fails here with a
+// CompileError.
 [<Literal>]
-let private MaxEmittedBytes = 64 * 1024 * 1024
+let private MaxEmittedBytes = 1024 * 1024 * 1024
 
-// The Wasm depth guard runs *after* the native prologue: 32 bodies plus the
-// trapping 33rd can be live. Separately, each linked call pushes at most 64
-// Wasm arguments + target/instance/depth, seven register saves and one pad
-// (600 bytes). These limits bound a direct Wasm chain including its main
-// entry to under 300 KiB; they do not bound the managed stack of host code.
+// The native frame of one function body: its locals, operand slots and spills.
+// Implementation limit (the JS-API bounds locals, not frames): 50,000 i64
+// locals need 400 KB. The call depth a root entry allows is derived from the
+// largest frame of the module and the stack left on the entering thread
+// (stackDepthAllowance), so a large frame means fewer nested calls, never a
+// write past the stack.
 [<Literal>]
-let private MaxNativeFrameBytes = 8 * 1024
+let private MaxNativeFrameBytes = 1024 * 1024
+
+/// The largest frame of a tier-up product (CPS code for a hot baseline
+/// function or loop); a larger one is declined and the baseline code stays.
+[<Literal>]
+let private TierUpFrameBytes = 8 * 1024
+
+/// Stack kept free below the deepest Wasm frame for host code (import
+/// dispatch, traps, the runtime's own calls) and signal delivery.
+[<Literal>]
+let private HostStackReserveBytes = 2L * 1024L * 1024L
+
+/// The deepest root allowance, whatever the stack: about what engines allow
+/// for small frames on a 1 MB stack, times ten.
+[<Literal>]
+let private MaxCallDepth = 200000L
+
+module private StackNative =
+    [<DllImport("libc", EntryPoint = "pthread_self")>]
+    extern unativeint pthreadSelf()
+    [<DllImport("libc", EntryPoint = "pthread_getattr_np")>]
+    extern int pthreadGetattr(unativeint thread, nativeint attr)
+    [<DllImport("libc", EntryPoint = "pthread_attr_getstack")>]
+    extern int pthreadAttrGetstack(nativeint attr, nativeint& address, unativeint& size)
+    [<DllImport("libc", EntryPoint = "pthread_attr_destroy")>]
+    extern int pthreadAttrDestroy(nativeint attr)
+    [<DllImport("kernel32", EntryPoint = "GetCurrentThreadStackLimits")>]
+    extern void getCurrentThreadStackLimits(nativeint& low, nativeint& high)
+
+/// The bounds of the current thread's stack, queried once per thread.
+[<AbstractClass; Sealed>]
+type private ThreadStack =
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private low: nativeint
+    static member private Query() =
+        try
+            if OperatingSystem.IsLinux() then
+                // pthread_attr_t is 56 bytes on x86-64 glibc; allocate more.
+                let attr = Marshal.AllocHGlobal 256
+                try
+                    if StackNative.pthreadGetattr(StackNative.pthreadSelf(), attr) <> 0 then -1n
+                    else
+                        try
+                            let mutable address = 0n
+                            let mutable size = 0un
+                            if StackNative.pthreadAttrGetstack(attr, &address, &size) = 0 then address else -1n
+                        finally StackNative.pthreadAttrDestroy attr |> ignore
+                finally Marshal.FreeHGlobal attr
+            elif OperatingSystem.IsWindows() then
+                let mutable low = 0n
+                let mutable high = 0n
+                StackNative.getCurrentThreadStackLimits(&low, &high)
+                low
+            else -1n
+        with _ -> -1n
+    /// The lowest usable address of this thread's stack, or -1 when unknown.
+    static member Low =
+        if ThreadStack.low = 0n then ThreadStack.low <- ThreadStack.Query()
+        ThreadStack.low
+
+/// How many nested Wasm calls fit below `stackPointer` on this thread when each
+/// costs `perCallBytes`, keeping HostStackReserveBytes free. Unknown stack
+/// bounds allow 1 MiB, the smallest default thread stack of the platforms.
+let private stackDepthAllowance (stackPointer: nativeint) (perCallBytes: int64) =
+    let low = ThreadStack.Low
+    let available =
+        if low <= 0n || stackPointer <= low then 1024L * 1024L
+        else int64 stackPointer - int64 low
+    let usable = available - HostStackReserveBytes
+    if usable <= 0L then 0L else min MaxCallDepth (usable / max 64L perCallBytes)
 
 let inline private timed profile (ticks: int64[]) i ([<InlineIfLambda>] run: unit -> 'a) =
     if profile then
@@ -115,11 +189,12 @@ let private checkAdapterSlot (bytes: byte[]) offset target =
        bytes.[offset + 10] <> 0xFFuy || bytes.[offset + 11] <> 0xD0uy then
         invalidOp "Invalid Wasm adapter call slot"
 
-let private frameObserverFor profile (maxFrameBytes: int ref) =
+// The largest frame is always recorded: the call depth of an entry depends on it.
+let private frameObserverFor (_profile: bool) (maxFrameBytes: int ref) =
     ValueSome (fun bytes ->
         if bytes > MaxNativeFrameBytes then
             invalidOp (sprintf "WebAssembly native frame limit exceeded: %d bytes (limit %d)" bytes MaxNativeFrameBytes)
-        if profile then maxFrameBytes.Value <- max maxFrameBytes.Value bytes)
+        maxFrameBytes.Value <- max maxFrameBytes.Value bytes)
 
 /// The code generator's output for one unit, before the checks that depend on
 /// the units before it.
@@ -257,6 +332,21 @@ let private trimAfterAllocatedBytes =
 // stack on a worker than it does serially.
 [<Literal>]
 let private WorkerStackBytes = 256 * 1024 * 1024
+
+/// Run `work` on a new thread with WorkerStackBytes of stack and return its
+/// result (or rethrow its exception) on this one.
+let private onCompileStack (work: unit -> 'a) : 'a =
+    let result = ref Unchecked.defaultof<'a>
+    let failure = ref (null: Runtime.ExceptionServices.ExceptionDispatchInfo)
+    let thread =
+        Threading.Thread((fun () ->
+            try result.Value <- work ()
+            with ex -> failure.Value <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex), WorkerStackBytes)
+    thread.Name <- "wasm-compile"
+    thread.Start()
+    thread.Join()
+    if not (isNull failure.Value) then failure.Value.Throw()
+    result.Value
 
 /// Process counters the stage profile reports as deltas over the compile.
 let private processCounters () =
@@ -429,7 +519,7 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
             eprintfn "[wasm-compile] trim_ms=%.1f heap_mb=%d committed_mb=%d rss_mb=%d"
                 (Diagnostics.Stopwatch.GetElapsedTime(trimStarted).TotalMilliseconds)
                 (GC.GetTotalMemory false / 1048576L) (info.TotalCommittedBytes / 1048576L) (self.WorkingSet64 / 1048576L)
-    chunks, total
+    chunks, total, maxFrameBytes
 
 let private unitTypeIds types (ast: Wasm.Module) =
     let canonical = canonicalTypeIds types
@@ -526,7 +616,7 @@ let writeColdModule (source: byte[]) (output: Stream) =
                 writeColdUnit w bytes body main patches)
         | _ ->
             let builtins = BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.LinkBuiltin, linkSymbol; InstanceLayout.ImportBuiltin, importSymbol])
-            let _, total = checkedUnits profileCheckedCompilation (Some w) builtins linkSymbol importSymbol types ids validated
+            let _, total, _ = checkedUnits profileCheckedCompilation (Some w) builtins linkSymbol importSymbol types ids validated
             total
     let elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds
     eprintfn "[wasm-cold] tier=%s functions=%d emitted_bytes=%d elapsed_ms=%.1f"
@@ -695,10 +785,12 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
                 found <- true
             | _ -> invalidOp "Wasm tier-up entry is missing its intercepted instance/depth prefix"
     if not found then invalidOp "Wasm tier-up entry was eliminated"
+    // A product larger than TierUpFrameBytes is declined: the module's call
+    // depth allowance was computed for at most that frame.
     let frameObserver =
         ValueSome (fun bytes ->
-            if bytes > MaxNativeFrameBytes then
-                invalidOp (sprintf "WebAssembly native frame limit exceeded: %d bytes (limit %d)" bytes MaxNativeFrameBytes))
+            if bytes > TierUpFrameBytes then
+                invalidOp (sprintf "WebAssembly tier-up frame limit exceeded: %d bytes (limit %d)" bytes TierUpFrameBytes))
     let bytes, patches, labels =
         LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver
     for patch in patches do
@@ -851,6 +943,46 @@ let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) (
         bytes.AsSpan(callAt + 1, 4), int32 (bytes.Length + bodyOffset - (callAt + 5)))
     bytes
 
+/// What a root entry (a call from the host, not from inside an import) may spend.
+[<RequireQualifiedAccess>]
+type EntryPolicy =
+    /// Engine tests and the supervised harness: 100,000 units of fuel and of
+    /// work and 32 nested calls (or the supervised document's budget).
+    | Bounded
+    /// A page, as in other engines: no fuel or work bound (a long-running
+    /// export is a long-running script; the document worker's operation
+    /// deadline still applies), and as many nested calls as the entering
+    /// thread's stack holds at the module's largest frame.
+    | Page
+
+/// Linear memory a module owns (not exported to JS): reserved at its capacity
+/// (the declared maximum, at most 4 GiB) and committed by the system on first
+/// touch, so a large maximum costs address space, not memory. Bounds checks
+/// use the current length; growth only exposes more of the zeroed reservation.
+module private LinearMemory =
+    [<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
+    extern nativeint private mmap(nativeint address, unativeint length, int protection, int flags, int fd, nativeint offset)
+    [<DllImport("libc", EntryPoint = "munmap")>]
+    extern int private munmap(nativeint address, unativeint length)
+
+    let reserve (bytes: int64) : nativeint =
+        if bytes <= 0L then 0n
+        elif OperatingSystem.IsLinux() then
+            // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
+            let address = mmap(0n, unativeint bytes, 3, 0x02 ||| 0x20 ||| 0x4000, -1, 0n)
+            if address = -1n then raise (OutOfMemoryException(sprintf "Cannot reserve %d bytes of WebAssembly memory" bytes))
+            address
+        else
+            let address = NativeMemory.AllocZeroed(unativeint bytes)
+            if NativePtr.isNullPtr (NativePtr.ofVoidPtr<byte> address) then
+                raise (OutOfMemoryException(sprintf "Cannot allocate %d bytes of WebAssembly memory" bytes))
+            NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> address)
+
+    let release (address: nativeint) (bytes: int64) =
+        if address <> 0n then
+            if OperatingSystem.IsLinux() then munmap(address, unativeint bytes) |> ignore
+            else NativeMemory.Free(address.ToPointer())
+
 /// One executable region shared by a module and all of its live instances.
 /// The module owns the initial reference; each instance owns another.
 type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
@@ -859,8 +991,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            exports: ExportDescriptor[],
                            signatures: CallableSignature[],
                            imports: struct (string * string * int * Wasm.ValType voption)[],
-                           initialMemoryBytes: int,
-                           memoryCapacityBytes: int,
+                           initialMemoryBytes: int64,
+                           memoryCapacityBytes: int64,
                            initialGlobals: int64[],
                            initialData: (uint64 * byte[])[],
                            initialTable: int[] option,
@@ -869,7 +1001,9 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            hot: HotOptions voption,
                            validatedForTierUp: WasmIR.Module option,
                            argumentReserve: int,
-                           baselineBytes: int) =
+                           baselineBytes: int,
+                           policy: EntryPolicy,
+                           perCallStackBytes: int64) =
     let sync = obj()
     let mutable references = 1
     let mutable exposedSlots = Array.empty<int>
@@ -935,7 +1069,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
             | ExportDescriptor.Table _ -> exposedSlots <- Option.defaultValue Array.empty initialTable
             | ExportDescriptor.Memory _ -> exportedMemoryBytes <- ValueSome initialMemoryBytes
     let ownedMemoryBytes =
-        if exportedMemoryBytes.IsSome then initialMemoryBytes * sizeof<int32> else memoryCapacityBytes
+        if exportedMemoryBytes.IsSome then initialMemoryBytes * int64 sizeof<int32> else memoryCapacityBytes
     let dataFits =
         initialData
         |> Array.forall (fun (offset, payload) ->
@@ -957,6 +1091,9 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
     member _.InitialMemoryBytes = initialMemoryBytes
     member _.MemoryCapacityBytes = memoryCapacityBytes
     member _.OwnedMemoryBytes = ownedMemoryBytes
+    member _.Policy = policy
+    /// Native stack of one nested Wasm call at the module's largest frame.
+    member _.PerCallStackBytes = perCallStackBytes
     member _.InitialGlobals = initialGlobals
     member _.InitialData = initialData
     member _.DataFits = dataFits
@@ -1214,10 +1351,10 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
     let mutable active = 0
     let mutable disposed = false
     let lengthSlot () = context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset
-    let currentBytes () = int (Marshal.ReadInt64(lengthSlot ()))
+    let currentBytes () = Marshal.ReadInt64(lengthSlot ())
     let checkBorrowedMemory (words: nativeint) length expected =
         if code.ExportedMemoryBytes.IsNone then invalidOp "Only exported memory can use borrowed storage"
-        if length <> expected then invalidArg (nameof length) "Incorrect Wasm memory backing length"
+        if int64 length <> expected then invalidArg (nameof length) "Incorrect Wasm memory backing length"
         if words = 0n && length <> 0 then nullArg (nameof words)
     let memorySlot () = context + nativeint InstanceLayout.MemoryOffset
     let bindBacking () =
@@ -1254,7 +1391,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
 
     let release () =
         bridge <- null
-        if ownedMemory <> 0n then Marshal.FreeHGlobal ownedMemory
+        LinearMemory.release ownedMemory code.OwnedMemoryBytes
         if globals <> 0n then Marshal.FreeHGlobal globals
         Marshal.FreeHGlobal allocation
         code.Release()
@@ -1274,10 +1411,9 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
         try
             allocation <- Marshal.AllocHGlobal(WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize)
             context <- allocation + nativeint WasmEngine.ToIR.InstanceLayout.PrefixSize
-            if not borrowed && code.OwnedMemoryBytes <> 0 then
-                // Zero the reserve once: growth only exposes a previously inaccessible suffix.
-                ownedMemory <- Marshal.AllocHGlobal(code.OwnedMemoryBytes)
-                NativeMemory.Clear(ownedMemory.ToPointer(), unativeint code.OwnedMemoryBytes)
+            if not borrowed && code.OwnedMemoryBytes <> 0L then
+                // A zeroed reservation: growth only exposes a previously inaccessible suffix.
+                ownedMemory <- LinearMemory.reserve code.OwnedMemoryBytes
             if code.InitialGlobals.Length <> 0 then
                 globals <- Marshal.AllocHGlobal(code.InitialGlobals.Length * 8)
             NativeMemory.Clear(allocation.ToPointer(), unativeint (WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize))
@@ -1311,7 +1447,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 Marshal.WriteInt64(context + nativeint TierUp.HotHookOffset, code.TierHookAddress)
         with _ ->
             if globals <> nativeint 0 then Marshal.FreeHGlobal globals
-            if ownedMemory <> nativeint 0 then Marshal.FreeHGlobal ownedMemory
+            LinearMemory.release ownedMemory code.OwnedMemoryBytes
             if allocation <> nativeint 0 then Marshal.FreeHGlobal allocation
             reraise()
 
@@ -1334,8 +1470,8 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
         lock sync (fun () ->
             if disposed || not borrowed then -1
             else
-                let pages = currentBytes () >>> 16
-                if deltaPages < 0 || deltaPages > (code.MemoryCapacityBytes >>> 16) - pages then -1
+                let pages = int (currentBytes () >>> 16)
+                if deltaPages < 0 || int64 deltaPages > (code.MemoryCapacityBytes >>> 16) - int64 pages then -1
                 else pages + deltaPages)
 
     /// Both pointers are freshly borrowed raw payloads, one int32 per byte.
@@ -1343,8 +1479,8 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
     /// different backing; do not replay active data segments over user writes.
     member _.ReplaceBorrowedMemory(oldWords: nativeint, oldLength: int, newWords: nativeint, newLength: int) =
         lock sync (fun () ->
-            if disposed || not borrowed || oldLength <> currentBytes () || newLength < oldLength
-               || newLength > code.MemoryCapacityBytes || (newLength &&& 65535) <> 0
+            if disposed || not borrowed || int64 oldLength <> currentBytes () || newLength < oldLength
+               || int64 newLength > code.MemoryCapacityBytes || (newLength &&& 65535) <> 0
                || oldWords = newWords || (oldLength <> 0 && oldWords = 0n) || (newLength <> 0 && newWords = 0n) then -1
             else
                 if oldLength <> 0 then
@@ -1377,10 +1513,19 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             let previousError = callbackError
             let budget = if parent = 0n then DocumentBudget.Current else null
             if parent = 0n then
-                let struct (fuel, work) = if isNull budget then struct (100000L, 100000L) else budget.Borrow()
+                // Never more nested calls than this thread's stack holds.
+                let stackDepth = stackDepthAllowance trap code.PerCallStackBytes
+                let struct (fuel, work, depth) =
+                    if not (isNull budget) then
+                        let struct (fuel, work) = budget.Borrow()
+                        struct (fuel, work, min 32L stackDepth)
+                    else
+                        match code.Policy with
+                        | EntryPolicy.Page -> struct (Int64.MaxValue, Int64.MaxValue, stackDepth)
+                        | EntryPolicy.Bounded -> struct (100000L, 100000L, min 32L stackDepth)
                 Marshal.WriteInt64(context, InstanceLayout.FuelOffset, fuel)
                 Marshal.WriteInt64(context, InstanceLayout.WorkOffset, work)
-                Marshal.WriteInt64(context, InstanceLayout.DepthOffset, 32L)
+                Marshal.WriteInt64(context, InstanceLayout.DepthOffset, depth)
             elif context <> parent then
                 let inheritSlot offset = Marshal.WriteInt64(context, offset, Marshal.ReadInt64(parent, offset))
                 inheritSlot InstanceLayout.FuelOffset
@@ -1438,14 +1583,14 @@ type private PreparedUnits =
       Chunks: struct (byte[] * int * int)[]
       Size: int }
 
-let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUnits option) =
+let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUnits option) (policy: EntryPolicy) =
         if isNull (box validated) then nullArg (nameof validated)
         let module' = WasmEngine.Validation.moduleAst validated
         let types = List.toArray module'.Types
         let initialMemoryBytes =
             match module'.Memories with
-            | [] -> 0
-            | memory :: _ -> memory.Min * 65536
+            | [] -> 0L
+            | memory :: _ -> int64 memory.Min * 65536L
         let exports = WasmEngine.Validation.exports validated
         let imports =
             module'.Imports
@@ -1459,7 +1604,7 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
             |> List.toArray
         let memoryCapacityBytes =
             if validated.UsesMemoryGrow || Array.exists (function ExportDescriptor.Memory _ -> true | _ -> false) exports
-            then memoryMaxPages validated * 65536
+            then int64 (memoryMaxPages validated) * 65536L
             else initialMemoryBytes
         let initialGlobals =
             module'.Globals
@@ -1476,7 +1621,15 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                 | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
             |> List.toArray
         let typeIds = unitTypeIds types module'
-        let tier = WasmEngine.Baseline.forcedTier ()
+        // WASM_TIER overrides; otherwise a page starts on the baseline tier,
+        // as engines do (a module compiles in a tenth of the time and runs
+        // within about a fifth of the CPS code; see docs/WASM-ROADMAP.md), and
+        // the bounded policy keeps the CPS default of the engine tests.
+        let tier =
+            match WasmEngine.Baseline.forcedTier (), policy with
+            | ValueSome forced, _ -> ValueSome forced
+            | ValueNone, EntryPolicy.Page when prepared.IsNone -> ValueSome WasmEngine.Baseline.Tier.Baseline
+            | ValueNone, _ -> ValueNone
         let expectedTier = artifactTier tier
         let tierLabel = tierName tier
         match prepared with
@@ -1511,11 +1664,15 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                         reserve <- max reserve (2 + locals.Length + site.StackHeight)
                 reserve
             | _ -> 1
-        let chunks, size =
+        // A prepared artifact does not record its frames: assume the limit.
+        // Compiled on a thread with the stack of a JIT execution thread, from
+        // whichever thread asked: both tiers recurse over structured control.
+        let chunks, size, largestFrame =
+          onCompileStack (fun () ->
             match tier with
             | ValueSome WasmEngine.Baseline.Tier.Baseline ->
                 match prepared with
-                | Some units when units.Chunks.Length = typeIds.Length -> units.Chunks, units.Size
+                | Some units when units.Chunks.Length = typeIds.Length -> units.Chunks, units.Size, MaxNativeFrameBytes
                 | Some _ -> invalidOp "Cold Wasm unit count does not match module"
                 | None ->
                     // Import units call the same hand-assembled trampoline as
@@ -1526,13 +1683,14 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                         else
                             let _, _, _, bridge = checkedBuiltins.Value
                             bridge
-                    let units, _ =
+                    let units, _, largestFrame =
                         match hot with
                         | ValueSome options ->
                             WasmEngine.Baseline.compileUnitsWithHot validated MaxNativeFrameBytes MaxEmittedBytes options
                         | ValueNone ->
                             WasmEngine.Baseline.compileUnits validated MaxNativeFrameBytes MaxEmittedBytes
-                    WasmEngine.Baseline.relocateUnits importAddr units
+                    let chunks, size = WasmEngine.Baseline.relocateUnits importAddr units
+                    chunks, size, largestFrame
             | _ ->
                 let builtins, linkAddr, importAddr =
                     if typeIds.Length = 0 then BuiltinRegistry.empty, 0L, 0L
@@ -1540,11 +1698,17 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                         let _, registry, link, bridge = checkedBuiltins.Value
                         registry, link, bridge
                 match prepared with
-                | Some units when units.Chunks.Length = typeIds.Length -> units.Chunks, units.Size
+                | Some units when units.Chunks.Length = typeIds.Length -> units.Chunks, units.Size, MaxNativeFrameBytes
                 | Some _ -> invalidOp "Cold Wasm unit count does not match module"
                 | None ->
                     if profileCheckedCompilation then checkedUnits true None builtins linkAddr importAddr types typeIds validated
-                    else checkedUnits false None builtins linkAddr importAddr types typeIds validated
+                    else checkedUnits false None builtins linkAddr importAddr types typeIds validated)
+        // One nested call: the largest body frame (a tier-up product may use up
+        // to TierUpFrameBytes), its outgoing arguments with target, instance and
+        // depth, and the return address, saved registers and adapter words.
+        let maxParameters = types |> Array.fold (fun n (t: Wasm.FuncType) -> max n t.Params.Length) 0
+        let frameBytes = if hot.IsSome then max largestFrame TierUpFrameBytes else largestFrame
+        let perCallStackBytes = int64 frameBytes + 8L * int64 (maxParameters + 3) + 128L
         let entries = Array.zeroCreate<CompiledFunc> typeIds.Length
         let region = if size = 0 then None else Some(new Js.Asm.Memory.DualMappedRegion(size))
         let mutable descriptors = 0n
@@ -1568,7 +1732,7 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                          initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData,
                          WasmEngine.Validation.initialTable validated, tierLabel,
                          sites, hot, (if hot.IsSome then Some validated else None),
-                         argumentReserve, size)
+                         argumentReserve, size, policy, perCallStackBytes)
         with _ ->
             Marshal.FreeHGlobal descriptors
             match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ()
@@ -1579,7 +1743,8 @@ type CompiledModule internal (code: CompiledCode) =
     let sync = obj()
     let mutable disposed = false
 
-    new(validated: WasmIR.Module) = new CompiledModule(createCompiledCode validated None)
+    new(validated: WasmIR.Module) = new CompiledModule(createCompiledCode validated None EntryPolicy.Bounded)
+    new(validated: WasmIR.Module, policy: EntryPolicy) = new CompiledModule(createCompiledCode validated None policy)
 
     member _.ExportCount = code.Exports.Length
     member _.CompilationTier = code.CompilationTier
@@ -1632,7 +1797,7 @@ let private readColdUnits (path: string) (expectedDigest: string) =
     let tier = artifactTier (WasmEngine.Baseline.forcedTier ())
     let expectedStamp = artifactStamp tier
     use file = File.OpenRead(path)
-    if file.Length > 96L * 1024L * 1024L then invalidOp "Oversized cold Wasm artifact"
+    if file.Length > int64 MaxEmittedBytes + 64L * 1024L * 1024L then invalidOp "Oversized cold Wasm artifact"
     use hash = SHA256.Create()
     use stream = new CryptoStream(file, hash, CryptoStreamMode.Read)
     use r = new BinaryReader(stream)
@@ -1652,7 +1817,7 @@ let private readColdUnits (path: string) (expectedDigest: string) =
         invalidOp "Incompatible cold Wasm compiler version"
     let sourceDigest = r.ReadBytes(32)
     let count = r.ReadInt32()
-    if count < 0 || count > 4096 then invalidOp "Invalid cold Wasm unit count"
+    if count < 0 || count > 2000000 then invalidOp "Invalid cold Wasm unit count"
     let chunks = Array.zeroCreate<struct (byte[] * int * int)> count
     let mutable size = 0
     let _, _, link, bridge = checkedBuiltins.Value
@@ -1728,7 +1893,7 @@ let tryLoadSupervisedModule (source: byte[]) =
                     | Unlinked units ->
                         let started = System.Diagnostics.Stopwatch.GetTimestamp()
                         let validated = validateCold source |> Result.defaultWith invalidOp
-                        let code = createCompiledCode validated (Some units)
+                        let code = createCompiledCode validated (Some units) EntryPolicy.Bounded
                         cell.Value <- Linked code
                         let elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds
                         eprintfn "[engine-vm] consuming prepared Wasm artifact tier=%s units=%d provided_bytes=%d link_ms=%.1f"
