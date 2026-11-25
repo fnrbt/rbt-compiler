@@ -145,6 +145,90 @@ let private shouldContinueIteration minResidualProgress iterationStats =
     && (continuationTopologyChanged iterationStats
         || residualCleanupProgress iterationStats >= minResidualProgress)
 
+/// A CPS term in an array element. CpsExpr is the base class of its cases, so a
+/// store into a CpsExpr[] (Stack<CpsExpr>, ResizeArray<CpsExpr>) checks the
+/// element's type against the array's at every write; a struct element is not checked.
+[<Struct>]
+type private ExprSlot =
+    val Expr: CpsExpr
+    new(e) = { Expr = e }
+
+/// A stack and indexed list of CPS terms for the walks below, kept per thread
+/// between walks (ExprStack.Rent / Return): a walk of a large function needs
+/// a deep work list, and growing a fresh one every walk allocated large-object
+/// arrays several times per optimizer pass.
+[<Sealed; AllowNullLiteral>]
+type private ExprStack() =
+    let mutable items : ExprSlot[] = Array.zeroCreate 64
+    let mutable count = 0
+    let mutable highWater = 0
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private free: ExprStack
+    member _.Count = count
+    member _.Push(e: CpsExpr) =
+        if count = items.Length then
+            let bigger = Array.zeroCreate (items.Length * 2)
+            System.Array.Copy(items, bigger, count)
+            items <- bigger
+        items.[count] <- ExprSlot e
+        count <- count + 1
+        if count > highWater then highWater <- count
+    member _.Pop() =
+        count <- count - 1
+        items.[count].Expr
+    member _.Item with get (i: int) = items.[i].Expr
+    /// Drop the entries from `n` on.
+    member _.Truncate(n: int) = count <- n
+    /// Forget every entry, so the pooled array keeps no term alive.
+    member _.Reset() =
+        System.Array.Clear(items, 0, highWater)
+        count <- 0
+        highWater <- 0
+    static member Rent() =
+        let s = ExprStack.free
+        if isNull s then ExprStack()
+        else
+            ExprStack.free <- null
+            s
+    static member Return(s: ExprStack) =
+        s.Reset()
+        ExprStack.free <- s
+
+/// rewriteTree's frames: a term, where its children's results start (-1: not
+/// entered yet) and the rewrite count at entry. Kept per thread as ExprStack.
+[<Sealed; AllowNullLiteral>]
+type private FrameStack() =
+    let mutable items : struct (CpsExpr * int * int64)[] = Array.zeroCreate 64
+    let mutable count = 0
+    let mutable highWater = 0
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private free: FrameStack
+    member _.Count = count
+    member _.Push(frame: struct (CpsExpr * int * int64)) =
+        if count = items.Length then
+            let bigger = Array.zeroCreate (items.Length * 2)
+            System.Array.Copy(items, bigger, count)
+            items <- bigger
+        items.[count] <- frame
+        count <- count + 1
+        if count > highWater then highWater <- count
+    member _.Pop() =
+        count <- count - 1
+        items.[count]
+    static member Rent() =
+        let s = FrameStack.free
+        if isNull s then FrameStack()
+        else
+            FrameStack.free <- null
+            s
+    member _.Reset() =
+        System.Array.Clear(items, 0, highWater)
+        count <- 0
+        highWater <- 0
+    static member Return(s: FrameStack) =
+        s.Reset()
+        FrameStack.free <- s
+
 let private valueUses name =
     function
     | CpsConst _ -> false
@@ -157,7 +241,7 @@ let rec private valuesUse (name: Ident) (values: CpsValue list) =
     | value :: rest -> valueUses name value || valuesUse name rest
 
 let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
-    let pending = System.Collections.Generic.Stack<CpsExpr>()
+    let pending = ExprStack.Rent()
     let rec go e =
         match e with
         | CpsLetVal(v, value, body) ->
@@ -237,10 +321,11 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
     pending.Push expr
     let mutable found = false
     while not found && pending.Count <> 0 do found <- go (pending.Pop())
+    ExprStack.Return pending
     found
 
 // Push siblings in reverse field order so the next pop visits the first.
-let private pushChildren push expr =
+let inline private pushChildren ([<InlineIfLambda>] push: CpsExpr -> unit) expr =
     match expr with
     | CpsLetCont(_, _, _, contBody, body) ->
         push body
@@ -280,14 +365,14 @@ let private pushChildren push expr =
 // Stop at the first match. Inlining uses this to reject an oversized
 // continuation after its budget, not to recount every nested subtree.
 let private existsNode predicate expr =
-    let work = System.Collections.Generic.Stack<CpsExpr>()
-    let push node = work.Push node
-    push expr
+    let work = ExprStack.Rent()
+    work.Push expr
     let mutable found = false
     while not found && work.Count <> 0 do
         let node = work.Pop()
         found <- predicate node
-        if not found then pushChildren push node
+        if not found then pushChildren work.Push node
+    ExprStack.Return work
     found
 
 let private withinNodeBudget budget expr =
@@ -295,30 +380,30 @@ let private withinNodeBudget budget expr =
     not (existsNode (fun _ -> nodes <- nodes + 1L; nodes > budget) expr)
 
 let private iterProgram visit (program: CpsProgram) =
-    let work = System.Collections.Generic.Stack<CpsExpr>()
-    let push node = work.Push node
+    let work = ExprStack.Rent()
     let walk expr =
-        push expr
+        work.Push expr
         while work.Count > 0 do
             let node = work.Pop()
             visit node
-            pushChildren push node
+            pushChildren work.Push node
     for f in program.Functions do walk f.Body
     walk program.Main
+    ExprStack.Return work
 
 let measureExpr (expr: CpsExpr) : ProgramMetrics =
     let mutable nodes = 0L
     let mutable continuations = 0L
-    let work = System.Collections.Generic.Stack<CpsExpr>()
-    let push e = work.Push e
-    push expr
+    let work = ExprStack.Rent()
+    work.Push expr
     while work.Count > 0 do
         let node = work.Pop()
         nodes <- nodes + 1L
         match node with
         | CpsLetCont _ -> continuations <- continuations + 1L
         | _ -> ()
-        pushChildren push node
+        pushChildren work.Push node
+    ExprStack.Return work
     { Nodes = nodes; Continuations = continuations }
 
 let measureProgram (program: CpsProgram) : ProgramMetrics =
@@ -542,8 +627,8 @@ let private rebuildChildren pop expr =
 // rewrite count at entry: when it hasn't changed the original node already
 // has all the right children, even if it has thousands of local functions.
 let private rewriteTree enter rewrite expr =
-    let work = System.Collections.Generic.Stack<struct (CpsExpr * int * int64)>()
-    let results = ResizeArray<CpsExpr>()
+    let work = FrameStack.Rent()
+    let results = ExprStack.Rent()
     let mutable changes = 0L
     let push e = work.Push(struct (e, -1, 0L))
     let mutable cursor = 0
@@ -554,7 +639,7 @@ let private rewriteTree enter rewrite expr =
     let finish (e: CpsExpr) =
         let result = rewrite e
         if not (obj.ReferenceEquals(e, result)) then changes <- changes + 1L
-        results.Add result
+        results.Push result
     push expr
     while work.Count <> 0 do
         let struct (e, first, before) = work.Pop()
@@ -565,16 +650,19 @@ let private rewriteTree enter rewrite expr =
                 work.Push(struct (node, results.Count, changes))
                 pushChildren push node
             else
-                results.Add node
+                results.Push node
         else
             let node =
                 if changes = before then e
                 else
                     cursor <- first
                     rebuildChildren nextChild e
-            results.RemoveRange(first, results.Count - first)
+            results.Truncate first
             finish node
-    results.[0], changes
+    let result = results.[0]
+    ExprStack.Return results
+    FrameStack.Return work
+    result, changes
 
 let private descendAll (node: CpsExpr) = struct (node, true)
 
