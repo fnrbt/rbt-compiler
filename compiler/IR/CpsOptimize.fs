@@ -926,6 +926,16 @@ let private substituteValue (subst: Map<Ident, CpsValue>) value =
         | Some replacement -> replacement
         | None -> value
 
+/// The list itself when no element changes.
+let private substituteValues (subst: Map<Ident, CpsValue>) (values: CpsValue list) =
+    if Map.isEmpty subst then values
+    else
+        let rec changed (xs: CpsValue list) =
+            match xs with
+            | [] -> false
+            | x :: rest -> not (obj.ReferenceEquals(substituteValue subst x, x)) || changed rest
+        if changed values then values |> List.map (substituteValue subst) else values
+
 let private removeSubst name subst =
     // A missing binding must retain the same persistent map: removing it
     // would create another Map wrapper for every non-alias CPS binder.
@@ -1057,17 +1067,28 @@ let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substi
     // 1 GB stack on a whole-program build (the layout engine). Each step returns the next one
     // instead of calling it, so the stack depth no longer depends on the size of the term.
     let rec go subst e (k: CpsExpr -> CleanupStep) : CleanupStep =
-        let one subst' body (rebuild: CpsExpr -> CpsExpr) =
-            CleanupNext(fun () -> go subst' body (fun b -> CleanupNext(fun () -> k (rebuild b))))
-        let two s1 e1 s2 e2 (rebuild: CpsExpr -> CpsExpr -> CpsExpr) =
+        // A node whose operands and children come back unchanged is returned
+        // itself: unchanged subtrees are shared with the input, not copied.
+        let one same subst' body (rebuild: CpsExpr -> CpsExpr) =
+            CleanupNext(fun () ->
+                go subst' body (fun b ->
+                    CleanupNext(fun () -> k (if same && obj.ReferenceEquals(b, body) then e else rebuild b))))
+        let two same s1 e1 s2 e2 (rebuild: CpsExpr -> CpsExpr -> CpsExpr) =
             CleanupNext(fun () ->
                 go s1 e1 (fun r1 ->
-                    CleanupNext(fun () -> go s2 e2 (fun r2 -> CleanupNext(fun () -> k (rebuild r1 r2))))))
+                    CleanupNext(fun () ->
+                        go s2 e2 (fun r2 ->
+                            CleanupNext(fun () ->
+                                k (if same && obj.ReferenceEquals(r1, e1) && obj.ReferenceEquals(r2, e2) then e
+                                   else rebuild r1 r2))))))
         let leaf (r: CpsExpr) = CleanupNext(fun () -> k r)
+        let inline sv value = substituteValue subst value
+        let inline svs values = substituteValues subst values
+        let inline eq (a: 'T) (b: 'T) = obj.ReferenceEquals(a, b)
         match e with
         | _ when substitutionOnly && Map.isEmpty subst -> leaf e
         | CpsLetVal(v, value, body) ->
-            let value' = substituteValue subst value
+            let value' = sv value
             let substForBody = removeSubst v subst
             if canRemoveLetValue v value' then
                 letsRemoved <- letsRemoved + 1L
@@ -1077,78 +1098,80 @@ let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substi
                 | CpsConst _ ->
                     CleanupNext(fun () -> go substForBody body k)
             else
-                one substForBody body (fun b -> CpsLetVal(v, value', b))
+                one (eq value' value) substForBody body (fun b -> CpsLetVal(v, value', b))
         | CpsLetPrim(v, prim, _, body) when canDropPrimitive v prim ->
             primsRemoved <- primsRemoved + 1L
             CleanupNext(fun () -> go (removeSubst v subst) body k)
         | CpsLetPrim(v, prim, args, body) ->
-            let args' = args |> List.map (substituteValue subst)
-            one (removeSubst v subst) body (fun b -> CpsLetPrim(v, prim, args', b))
+            let args' = svs args
+            one (eq args' args) (removeSubst v subst) body (fun b -> CpsLetPrim(v, prim, args', b))
         | CpsLetLoad(v, width, kind, ptr, body) ->
-            let ptr' = substituteValue subst ptr
-            one (removeSubst v subst) body (fun b -> CpsLetLoad(v, width, kind, ptr', b))
+            let ptr' = sv ptr
+            one (eq ptr' ptr) (removeSubst v subst) body (fun b -> CpsLetLoad(v, width, kind, ptr', b))
         | CpsStore(width, ptr, value, body) ->
-            let ptr', value' = substituteValue subst ptr, substituteValue subst value
-            one subst body (fun b -> CpsStore(width, ptr', value', b))
+            let ptr', value' = sv ptr, sv value
+            one (eq ptr' ptr && eq value' value) subst body (fun b -> CpsStore(width, ptr', value', b))
         | CpsLetAllocBox(v, initial, body) ->
-            let initial' = substituteValue subst initial
-            one (removeSubst v subst) body (fun b -> CpsLetAllocBox(v, initial', b))
+            let initial' = sv initial
+            one (eq initial' initial) (removeSubst v subst) body (fun b -> CpsLetAllocBox(v, initial', b))
         | CpsLetLoadBox(v, box, body) ->
-            let box' = substituteValue subst box
-            one (removeSubst v subst) body (fun b -> CpsLetLoadBox(v, box', b))
+            let box' = sv box
+            one (eq box' box) (removeSubst v subst) body (fun b -> CpsLetLoadBox(v, box', b))
         | CpsStoreBox(box, value, body) ->
-            let box', value' = substituteValue subst box, substituteValue subst value
-            one subst body (fun b -> CpsStoreBox(box', value', b))
+            let box', value' = sv box, sv value
+            one (eq box' box && eq value' value) subst body (fun b -> CpsStoreBox(box', value', b))
         | CpsLetMakeClosure(v, funcName, captures, body) ->
-            let captures' = captures |> List.map (substituteValue subst)
-            one (removeSubst v subst) body (fun b -> CpsLetMakeClosure(v, funcName, captures', b))
+            let captures' = svs captures
+            one (eq captures' captures) (removeSubst v subst) body (fun b -> CpsLetMakeClosure(v, funcName, captures', b))
         | CpsLetEnvGet(v, slot, body) ->
-            one (removeSubst v subst) body (fun b -> CpsLetEnvGet(v, slot, b))
+            one true (removeSubst v subst) body (fun b -> CpsLetEnvGet(v, slot, b))
         | CpsLetJsPropGet(v, obj, prop, body) ->
-            let obj' = substituteValue subst obj
-            one (removeSubst v subst) body (fun b -> CpsLetJsPropGet(v, obj', prop, b))
+            let obj' = sv obj
+            one (eq obj' obj) (removeSubst v subst) body (fun b -> CpsLetJsPropGet(v, obj', prop, b))
         | CpsJsPropSet(obj, prop, value, body) ->
-            let obj', value' = substituteValue subst obj, substituteValue subst value
-            one subst body (fun b -> CpsJsPropSet(obj', prop, value', b))
+            let obj', value' = sv obj, sv value
+            one (eq obj' obj && eq value' value) subst body (fun b -> CpsJsPropSet(obj', prop, value', b))
         | CpsLetJsPropGetDyn(v, obj, key, body) ->
-            let obj', key' = substituteValue subst obj, substituteValue subst key
-            one (removeSubst v subst) body (fun b -> CpsLetJsPropGetDyn(v, obj', key', b))
+            let obj', key' = sv obj, sv key
+            one (eq obj' obj && eq key' key) (removeSubst v subst) body (fun b -> CpsLetJsPropGetDyn(v, obj', key', b))
         | CpsJsPropSetDyn(obj, key, value, body) ->
-            let obj', key', value' = substituteValue subst obj, substituteValue subst key, substituteValue subst value
-            one subst body (fun b -> CpsJsPropSetDyn(obj', key', value', b))
+            let obj', key', value' = sv obj, sv key, sv value
+            one (eq obj' obj && eq key' key && eq value' value) subst body (fun b -> CpsJsPropSetDyn(obj', key', value', b))
         | CpsLetJsNewArray(v, elems, body) ->
-            let elems' = elems |> List.map (substituteValue subst)
-            one (removeSubst v subst) body (fun b -> CpsLetJsNewArray(v, elems', b))
+            let elems' = svs elems
+            one (eq elems' elems) (removeSubst v subst) body (fun b -> CpsLetJsNewArray(v, elems', b))
         | CpsLetFuncAddr(v, funcName, body) ->
-            one (removeSubst v subst) body (fun b -> CpsLetFuncAddr(v, funcName, b))
+            one true (removeSubst v subst) body (fun b -> CpsLetFuncAddr(v, funcName, b))
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) ->
-            let obj' = substituteValue subst obj
-            one (removeSubst v subst) body (fun b -> CpsLetICGet(v, obj', propHash, icDataAddr, b))
+            let obj' = sv obj
+            one (eq obj' obj) (removeSubst v subst) body (fun b -> CpsLetICGet(v, obj', propHash, icDataAddr, b))
         | CpsPushCatch(handler, body) ->
-            one subst body (fun b -> CpsPushCatch(handler, b))
+            one true subst body (fun b -> CpsPushCatch(handler, b))
         | CpsPopCatch body ->
-            one subst body CpsPopCatch
+            one true subst body CpsPopCatch
         | CpsLetCont(name, pars, kind, contBody, body) ->
-            two (removeManySubst pars subst) contBody subst body (fun c b -> CpsLetCont(name, pars, kind, c, b))
+            two true (removeManySubst pars subst) contBody subst body (fun c b -> CpsLetCont(name, pars, kind, c, b))
         | CpsIfTaggedBool(cond, thn, els) ->
-            let cond' = substituteValue subst cond
+            let cond' = sv cond
             match cond' with
             | CpsConst n when foldBranches && (tryTaggedBoolLiteral n).IsSome ->
                 branchesFolded <- branchesFolded + 1L
                 CleanupNext(fun () -> go subst (if (tryTaggedBoolLiteral n).Value then thn else els) k)
-            | _ -> two subst thn subst els (fun t f -> CpsIfTaggedBool(cond', t, f))
+            | _ -> two (eq cond' cond) subst thn subst els (fun t f -> CpsIfTaggedBool(cond', t, f))
         | CpsIfRawBool(cond, thn, els) ->
-            let cond' = substituteValue subst cond
+            let cond' = sv cond
             match cond' with
             | CpsConst n when foldBranches && (tryRawBoolLiteral n).IsSome ->
                 branchesFolded <- branchesFolded + 1L
                 CleanupNext(fun () -> go subst (if (tryRawBoolLiteral n).Value then thn else els) k)
-            | _ -> two subst thn subst els (fun t f -> CpsIfRawBool(cond', t, f))
+            | _ -> two (eq cond' cond) subst thn subst els (fun t f -> CpsIfRawBool(cond', t, f))
         | CpsTry(body, catches, catchAll) ->
             let terms = [ yield subst, body
                           for (_, pars, h) in catches do yield removeManySubst pars subst, h
                           match catchAll with Some c -> yield subst, c | None -> () ]
             goMany terms (fun results ->
+                if List.forall2 (fun (_, t) r -> obj.ReferenceEquals(t, r)) terms results then k e
+                else
                 match results with
                 | body' :: rest ->
                     let catches' = List.map2 (fun (tag, pars, _) h -> tag, pars, h) catches (List.truncate catches.Length rest)
@@ -1159,26 +1182,37 @@ let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substi
             let terms = [ for f in funs do yield removeManySubst f.Params subst, f.Body
                           yield subst, body ]
             goMany terms (fun results ->
+                if List.forall2 (fun (_, t) r -> obj.ReferenceEquals(t, r)) terms results then k e
+                else
                 let bodies, body' = List.truncate funs.Length results, List.last results
                 k (CpsLetRec(List.map2 (fun (f: CpsFunDef) b -> { f with Body = b }) funs bodies, body')))
         | CpsAppFun(func, args, cont) ->
-            leaf (CpsAppFun(func, args |> List.map (substituteValue subst), cont))
+            let args' = svs args
+            leaf (if eq args' args then e else CpsAppFun(func, args', cont))
         | CpsAppFunIndirect(addr, args, cont) ->
-            leaf (CpsAppFunIndirect(substituteValue subst addr, args |> List.map (substituteValue subst), cont))
+            let addr', args' = sv addr, svs args
+            leaf (if eq addr' addr && eq args' args then e else CpsAppFunIndirect(addr', args', cont))
         | CpsAppJsFun(func, args, cont) ->
-            leaf (CpsAppJsFun(func, args |> List.map (substituteValue subst), cont))
+            let args' = svs args
+            leaf (if eq args' args then e else CpsAppJsFun(func, args', cont))
         | CpsAppJsFunIndirect(addr, args, cont) ->
-            leaf (CpsAppJsFunIndirect(substituteValue subst addr, args |> List.map (substituteValue subst), cont))
+            let addr', args' = sv addr, svs args
+            leaf (if eq addr' addr && eq args' args then e else CpsAppJsFunIndirect(addr', args', cont))
         | CpsAppJsClosure(closure, args, cont) ->
-            leaf (CpsAppJsClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont))
+            let closure', args' = sv closure, svs args
+            leaf (if eq closure' closure && eq args' args then e else CpsAppJsClosure(closure', args', cont))
         | CpsAppInternalClosure(closure, args, cont) ->
-            leaf (CpsAppInternalClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont))
+            let closure', args' = sv closure, svs args
+            leaf (if eq closure' closure && eq args' args then e else CpsAppInternalClosure(closure', args', cont))
         | CpsAppCont(cont, args) ->
-            leaf (CpsAppCont(cont, args |> List.map (substituteValue subst)))
+            let args' = svs args
+            leaf (if eq args' args then e else CpsAppCont(cont, args'))
         | CpsThrow(tag, payload) ->
-            leaf (CpsThrow(tag, payload |> List.map (substituteValue subst)))
+            let payload' = svs payload
+            leaf (if eq payload' payload then e else CpsThrow(tag, payload'))
         | CpsHalt value ->
-            leaf (CpsHalt(substituteValue subst value))
+            let value' = sv value
+            leaf (if eq value' value then e else CpsHalt value')
 
     /// Rewrite several terms in order, then continue with their results in the same order.
     and goMany terms (k: CpsExpr list -> CleanupStep) : CleanupStep =
