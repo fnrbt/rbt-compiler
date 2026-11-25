@@ -37,12 +37,16 @@ let private isControlFlowNode (e: HL.Expr) =
 type FreshGen() =
     let mutable counter = 0
     let mutable sourceCounter = 2
-    let mutable knownFunctions = Set.empty<Ident>
-    let mutable declaredVars = Set.empty<Ident>
+    // Scoped sets with an undo log, as the renames: a persistent Set compared
+    // identifiers through the generic comparer, boxing both at every step.
+    let knownFunctions = System.Collections.Generic.HashSet<Ident>()
+    let declaredVars = System.Collections.Generic.HashSet<Ident>()
+    // (in declaredVars rather than knownFunctions, name, whether it was present)
+    let setUndo = System.Collections.Generic.Stack<struct (bool * Ident * bool)>()
     let renames = System.Collections.Generic.Dictionary<Ident, Ident>()
     // Each scope saves a mark; undo writes in reverse, including repeated declarations.
     let renameUndo = System.Collections.Generic.Stack<struct (Ident * Ident voption)>()
-    let scopeStack = System.Collections.Generic.Stack<struct (Set<Ident> * Set<Ident> * int)>()
+    let scopeStack = System.Collections.Generic.Stack<struct (int * int)>()
     // Identity keys: the lowering pre-pass rebuilds nodes but shares their descendants.
     // The same suffix of a Seq/Let chain is queried at every parent; remembering
     // each answer makes that analysis linear rather than quadratic in chain length.
@@ -94,19 +98,26 @@ type FreshGen() =
         match renames.TryGetValue name with
         | true, fresh -> fresh
         | false, _ -> name
-    member _.PushScope() = scopeStack.Push(struct (declaredVars, knownFunctions, renameUndo.Count))
+    member private _.AddTo(declared: bool, name: Ident) =
+        if (if declared then declaredVars else knownFunctions).Add name && scopeStack.Count <> 0 then
+            setUndo.Push(struct (declared, name, false))
+    member private _.RemoveFrom(declared: bool, name: Ident) =
+        if (if declared then declaredVars else knownFunctions).Remove name && scopeStack.Count <> 0 then
+            setUndo.Push(struct (declared, name, true))
+    member _.PushScope() = scopeStack.Push(struct (setUndo.Count, renameUndo.Count))
     member _.PopScope() =
-        let struct (dv, kf, mark) = scopeStack.Pop()
-        declaredVars <- dv
-        knownFunctions <- kf
+        let struct (setMark, mark) = scopeStack.Pop()
+        while setUndo.Count > setMark do
+            let struct (declared, name, present) = setUndo.Pop()
+            let set = if declared then declaredVars else knownFunctions
+            if present then set.Add name |> ignore else set.Remove name |> ignore
         while renameUndo.Count > mark do
             let struct (name, previous) = renameUndo.Pop()
             match previous with
             | ValueSome fresh -> renames.[name] <- fresh
             | ValueNone -> renames.Remove name |> ignore
-    member _.KnownFunctions = knownFunctions
-    member _.AddKnownFunction(name: Ident) =
-        knownFunctions <- Set.add name knownFunctions
+    member _.IsKnownFunction(name: Ident) = knownFunctions.Contains name
+    member this.AddKnownFunction(name: Ident) = this.AddTo(false, name)
     /// Track a variable as declared (via HL.Let or function param).
     /// Removes the name from knownFunctions so params shadow letrec names.
     member this.DeclareVar(name: Ident) =
@@ -123,9 +134,9 @@ type FreshGen() =
                 | false, _ -> ValueNone
             renameUndo.Push(struct (name, previous))
         renames.[name] <- fresh
-        declaredVars <- Set.add fresh declaredVars
-        knownFunctions <- Set.remove name knownFunctions
-        knownFunctions <- Set.remove fresh knownFunctions
+        this.AddTo(true, fresh)
+        this.RemoveFrom(false, name)
+        this.RemoveFrom(false, fresh)
         fresh
     /// Check if a variable is declared (HL.Let, param, or LetRec function name).
     /// HL.Set to an undeclared variable should emit SLet (first definition).
@@ -321,7 +332,7 @@ type private ValueLowerer(gen: FreshGen) =
                 match e with
                 | HL.Lit lit -> publish discard (litToExpr lit)
                 | HL.Var x ->
-                    publish discard (if gen.KnownFunctions.Contains x then C.EFuncAddr x else C.EVar(gen.Lookup x))
+                    publish discard (if gen.IsKnownFunction x then C.EFuncAddr x else C.EVar(gen.Lookup x))
                 | HL.Let(ns, rhs, body) when not (gen.HasControlFlow rhs) && not (gen.HasControlFlow body) ->
                     work.Push(EnterBinding(List.head ns, body, discard))
                     visit false rhs
@@ -335,7 +346,7 @@ type private ValueLowerer(gen: FreshGen) =
                     if discard then failwithf "stmtsOf: unexpected control flow in %A (should be handled by convertTerm)" (e.GetType().Name)
                     else failwithf "Control flow in value position: %A (should be handled by convertTerm)" (e.GetType().Name)
                 | _ ->
-                    let direct = match e with HL.JsCall(HL.Var n, _) -> gen.KnownFunctions.Contains n | _ -> false
+                    let direct = match e with HL.JsCall(HL.Var n, _) -> gen.IsKnownFunction n | _ -> false
                     work.Push(FinishValue(e, discard, direct))
                     HL.pushChildrenReverse (visit false) e
             | EnterBinding(n, body, discard) ->
