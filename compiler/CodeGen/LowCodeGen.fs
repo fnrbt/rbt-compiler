@@ -401,7 +401,7 @@ type AllocCtx = {
     LabelLiveIns: Map<string, LiveRegSet>
     LiveRegisters: LiveIndex
     FreeVRegsCache: System.Collections.Generic.Dictionary<Expr, LiveRegSet>
-    LabelRefCounts: Map<string, int>
+    LabelRefCounts: System.Collections.Generic.Dictionary<string, int>
     FunctionMaySafepoints: Map<string, bool>
     DirectRegCallAbiFunctions: Set<string>
     AllocSafepointRoots: SafepointRootTable
@@ -2040,7 +2040,7 @@ let private argsAreaRootFrameEnabled =
 let private exprReadsArgsArea expr =
     existsCodegenNode (function LetArgsBase _ -> true | _ -> false) expr
 
-let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
+let private computeLabelRefCounts (expr: Expr) : System.Collections.Generic.Dictionary<string, int> =
     let counts = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
     let add name =
         match counts.TryGetValue name with
@@ -2101,11 +2101,11 @@ let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
             ()
 
     counts
-    |> Seq.map (fun kvp -> kvp.Key, kvp.Value)
-    |> Map.ofSeq
 
 let private labelRefCount (ctx: AllocCtx) name =
-    Map.tryFind name ctx.LabelRefCounts |> Option.defaultValue 0
+    match ctx.LabelRefCounts.TryGetValue name with
+    | true, count -> count
+    | _ -> 0
 
 let private inlineUnreferencedMultiLabelEntryEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_INLINE_MULTILABEL_ENTRY") with
@@ -2181,7 +2181,10 @@ let private freeVRegsWithLabelsCached
     | _ ->
         let work = System.Collections.Generic.Stack<struct (Expr * bool)>()
         let visit e = work.Push(struct (e, false))
-        let live e = cache.[e]
+        // The free sets of the visited continuations: a node's finish pops those
+        // of its continuations, first continuation (exprStep order) on top.
+        let results = System.Collections.Generic.Stack<LiveRegSet>()
+        let live (_: Expr) = results.Pop()
         let label name = match Map.tryFind name labelLiveIns with Some l -> l | None -> ix.Empty
         let r = LiveBuilder(ix)
         let useAtom a = r.Add(atomDense ix a)
@@ -2191,7 +2194,7 @@ let private freeVRegsWithLabelsCached
         while work.Count > 0 do
             let struct (e, finish) = work.Pop()
             if finish then
-                cache.[e] <-
+                let free =
                     match e with
                     | LetAtom(v, a, b) | LetLoad(v, _, a, b) | LetHeapLoad(v, _, a, _, b)
                     | LetICGet(v, a, _, _, b) ->
@@ -2235,7 +2238,10 @@ let private freeVRegsWithLabelsCached
                         r.Result()
                     // Only the first block has an entry edge from here. Other
                     // blocks' live-ins arrive through their jumps.
-                    | MultiLabel ((_, _, entry) :: _) -> live entry
+                    | MultiLabel ((_, _, entry) :: rest) ->
+                        let entryFree = live entry
+                        for _ in rest do results.Pop() |> ignore
+                        entryFree
                     | MultiLabel [] -> ix.Empty
                     | Loop(vars, init, c, b, after) ->
                         r.Start(live b)
@@ -2276,12 +2282,17 @@ let private freeVRegsWithLabelsCached
                         r.Start(label name)
                         uses args
                         r.Result()
-            elif not (cache.ContainsKey e) then
-                work.Push(struct (e, true))
-                // Even though a MultiLabel enters through its first body,
-                // codegen also needs cached liveness for its other blocks.
-                for child in snd (exprStep e) do visit child
-        live expr
+                cache.[e] <- free
+                results.Push free
+            else
+                match cache.TryGetValue e with
+                | true, free -> results.Push free
+                | _ ->
+                    work.Push(struct (e, true))
+                    // Even though a MultiLabel enters through its first body,
+                    // codegen also needs cached liveness for its other blocks.
+                    iterExprSteps visit e
+        results.Pop()
 
 let private freeVRegsCached (ctx: AllocCtx) expr =
     freeVRegsWithLabelsCached ctx.LiveRegisters ctx.FreeVRegsCache ctx.LabelLiveIns expr
@@ -2376,7 +2387,7 @@ let private summarizeLabelFree (ix: LiveIndex) (expr: Expr) : LabelFreeSummary =
     let useAtom atom =
         let d = atomDense ix atom
         if d >= 0 && not (ix.Has(bound, d)) then ix.SetBit(uses, d)
-    let useAtoms atoms =
+    let useAtoms (atoms: Atom list) =
         for atom in atoms do useAtom atom
     // Bind before pushing the scope: the scope is visited before anything
     // pushed earlier, and the register is unbound once it has been.
@@ -2666,19 +2677,30 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
             if not (isRootReg v) then ctx.ReleaseProtected.Add v |> ignore
     if ctx.LocalRaEnabled && ctx.VRegBindCounts.Count + pars.Length > 4096 / sizeof<int64> then
         freeVRegsCached ctx expr |> ignore
-        let lifetimes = System.Collections.Generic.Dictionary<VReg, SpillLifetime>()
+        // By dense index; `others` holds parameters no node names.
+        let byIndex: SpillLifetime array = Array.zeroCreate ctx.LiveRegisters.Count
+        let others = System.Collections.Generic.Dictionary<VReg, SpillLifetime>()
         let pinned = System.Collections.Generic.HashSet<VReg>()
         let mutable point = 0
         let mutable peak = 0
+        let lifetimeOf (v: VReg) =
+            let d = ctx.LiveRegisters.Dense v.Id
+            if d >= 0 then
+                let mutable value = byIndex.[d]
+                if isNull (box value) then
+                    value <- { VReg = v; Ranges = ResizeArray(); Points = 0 }
+                    byIndex.[d] <- value
+                value
+            else
+                match others.TryGetValue v with
+                | true, value -> value
+                | _ ->
+                    let value = { VReg = v; Ranges = ResizeArray(); Points = 0 }
+                    others.Add(v, value)
+                    value
         let occupy v =
             if not (isRootReg v) then
-                let lifetime =
-                    match lifetimes.TryGetValue v with
-                    | true, value -> value
-                    | _ ->
-                        let value = { VReg = v; Ranges = ResizeArray(); Points = 0 }
-                        lifetimes.Add(v, value)
-                        value
+                let lifetime = lifetimeOf v
                 let ranges = lifetime.Ranges
                 let last = ranges.Count - 1
                 if last < 0 then
@@ -2718,7 +2740,8 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
         // explicit LowIR edge. Don't overlay slots without a liveness proof.
         if not hasImplicitFallthrough then
             let values =
-                lifetimes.Values |> Seq.filter (fun v -> not (pinned.Contains v.VReg)) |> Seq.toArray
+                Seq.append (byIndex |> Seq.filter (fun v -> not (isNull (box v)))) others.Values
+                |> Seq.filter (fun v -> not (pinned.Contains v.VReg)) |> Seq.toArray
             System.Array.Sort(values, System.Comparison(fun a b ->
                 let byLength = compare b.Points a.Points
                 if byLength <> 0 then byLength else compare a.VReg.Id b.VReg.Id))
@@ -3650,8 +3673,8 @@ let private genBranchTest ctx test thenLabel elseLabel =
                 fail, Goto elseLabel
             ]
 
-let private computeVRegBindCounts (nonRefs: System.Collections.Generic.HashSet<VReg>) (expr: Expr) =
-    let counts = System.Collections.Generic.Dictionary<VReg, int>()
+let private computeVRegBindCountsWithCapacity (capacity: int) (nonRefs: System.Collections.Generic.HashSet<VReg>) (expr: Expr) =
+    let counts = System.Collections.Generic.Dictionary<VReg, int>(capacity)
     let add v =
         match counts.TryGetValue(v) with
         | true, count -> counts.[v] <- count + 1
@@ -3719,9 +3742,12 @@ let private computeVRegBindCounts (nonRefs: System.Collections.Generic.HashSet<V
                 linear <- false
     counts
 
-let private bindingFacts pars body =
+let private computeVRegBindCounts nonRefs expr = computeVRegBindCountsWithCapacity 0 nonRefs expr
+
+/// `registers`: the function's register numbering (sizes the tables).
+let private bindingFacts (registers: LiveIndex) pars body =
     let nonRefs = System.Collections.Generic.HashSet<VReg>()
-    let counts = computeVRegBindCounts nonRefs body
+    let counts = computeVRegBindCountsWithCapacity registers.Count nonRefs body
     // Inputs (including block and loop parameters) need not have the tag of a
     // later assignment. Only trust words whose sole producer proves a set tag bit.
     if nonRefs.Count <> 0 then
@@ -8979,7 +9005,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
     let labelLiveIns = labelLiveInsForEdges true func.Body
     let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
-    let struct (bindCounts, nonRefs) = bindingFacts func.Params func.Body
+    let struct (bindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
     let ctx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -9244,7 +9270,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
             let labelLiveIns = labelLiveInsForEdges true func.Body
             let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
-            let struct (bindCounts, nonRefs) = bindingFacts func.Params func.Body
+            let struct (bindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
             let ctx = {
                 FreeRegs = allocatableRegs
                 FreeStackSlots = []
@@ -9334,7 +9360,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let mainExnChainSlot2 = exnChainSlotFor mainInitialStackOffset2 prog.Main
     let mainLabelLiveIns2 = labelLiveInsForEdges true prog.Main
     let mainLabelLiveIns2FreeVRegs = functionFreeVRegs mainLabelLiveIns2 prog.Main
-    let struct (bindCounts, nonRefs) = bindingFacts [] prog.Main
+    let struct (bindCounts, nonRefs) = bindingFacts mainLabelLiveIns2.Registers [] prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -10960,7 +10986,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let labelLiveIns = labelLiveInsForEdges true func.Body
         let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
         let tLabelLiveIns = markFunc ()
-        let struct (vregBindCounts, nonRefs) = bindingFacts func.Params func.Body
+        let struct (vregBindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
         let tBindCounts = markFunc ()
         let labelRefCounts = computeLabelRefCounts func.Body
         let tLabelRefs = markFunc ()
@@ -11123,7 +11149,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let mainExnChainSlot = exnChainSlotFor mainInitialStackOffset prog.Main
     let mainLabelLiveIns = labelLiveInsForEdges true prog.Main
     let mainLabelLiveInsFreeVRegs = functionFreeVRegs mainLabelLiveIns prog.Main
-    let struct (bindCounts, nonRefs) = bindingFacts [] prog.Main
+    let struct (bindCounts, nonRefs) = bindingFacts mainLabelLiveIns.Registers [] prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
