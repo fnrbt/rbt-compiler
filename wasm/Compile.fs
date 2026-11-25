@@ -241,6 +241,18 @@ let compileWorkerCount serverGc =
 
 let private compileWorkers = compileWorkerCount Runtime.GCSettings.IsServerGC
 
+/// A large compile leaves the managed heap grown by its workers' allocation:
+/// the AVIF decoder allocates about 10 GB, and the process kept about 400 MB
+/// (DATAS) to 1.7 GB (8 fixed heaps) committed after it. Past this much
+/// allocation one aggressive, compacting collection gives it back (about
+/// 100 ms after a 3 to 5 s compile; RSS about 150 MB after it).
+/// WASM_COMPILE_TRIM=0 keeps the heap as it is, =1 trims after every compile.
+let private trimAfterAllocatedBytes =
+    match Environment.GetEnvironmentVariable "WASM_COMPILE_TRIM" with
+    | "0" -> Int64.MaxValue
+    | "1" -> 0L
+    | _ -> 1L <<< 30
+
 // A worker has the stack of a JIT execution thread: no unit may need more
 // stack on a worker than it does serially.
 [<Literal>]
@@ -259,6 +271,11 @@ let private printStageProfile (ticks: int64[]) total maxFrameBytes workers (wall
     eprintfn "[wasm-compile] workers=%d wall_ms=%.3f (stage times are summed over workers)" workers wallMs
     let struct (cpu, pause, contention) = processCounters ()
     eprintfn "[wasm-compile] cpu_ms=%.0f gc_pause_ms=%.0f lock_contentions=%d" (cpu - cpu0) (pause - pause0) (contention - contention0)
+    let info = GC.GetGCMemoryInfo()
+    use self = Diagnostics.Process.GetCurrentProcess()
+    eprintfn "[wasm-compile] memory server_gc=%b heap_count=%O datas=%O gcs=%d heap_mb=%d committed_mb=%d rss_mb=%d"
+        Runtime.GCSettings.IsServerGC (AppContext.GetData "System.GC.HeapCount") (AppContext.GetData "System.GC.DynamicAdaptationMode") (GC.CollectionCount 0)
+        (GC.GetTotalMemory false / 1048576L) (info.TotalCommittedBytes / 1048576L) (self.WorkingSet64 / 1048576L)
     eprintfn "[wasm-compile] emitted_bytes=%d max_native_frame_bytes=%d" total maxFrameBytes
 
 /// Compile units on `workers` threads, largest first: the workers take the
@@ -384,6 +401,7 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
     let ticks = if profile then Array.zeroCreate 5 else Array.empty
     let started = System.Diagnostics.Stopwatch.GetTimestamp()
     let counters = if profile then processCounters () else struct (0.0, 0.0, 0L)
+    let allocated0 = GC.GetTotalAllocatedBytes false
     let units = timed profile ticks 0 (fun () -> ValidatedUnits validated)
     if units.Count <> count then invalidOp "Inconsistent Wasm function units"
     let workers = min compileWorkers (max 1 count)
@@ -402,6 +420,15 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
     if profile then
         let wall = System.Diagnostics.Stopwatch.GetElapsedTime(started, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds
         printStageProfile ticks total maxFrameBytes workers wall counters
+    if GC.GetTotalAllocatedBytes false - allocated0 >= trimAfterAllocatedBytes then
+        let trimStarted = Diagnostics.Stopwatch.GetTimestamp()
+        GC.Collect(2, GCCollectionMode.Aggressive, true, true)
+        if profile then
+            let info = GC.GetGCMemoryInfo()
+            use self = Diagnostics.Process.GetCurrentProcess()
+            eprintfn "[wasm-compile] trim_ms=%.1f heap_mb=%d committed_mb=%d rss_mb=%d"
+                (Diagnostics.Stopwatch.GetElapsedTime(trimStarted).TotalMilliseconds)
+                (GC.GetTotalMemory false / 1048576L) (info.TotalCommittedBytes / 1048576L) (self.WorkingSet64 / 1048576L)
     chunks, total
 
 let private unitTypeIds types (ast: Wasm.Module) =
