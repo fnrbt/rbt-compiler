@@ -130,18 +130,26 @@ type private CompiledUnit =
       Labels: Map<string, int>
       Root: string }
 
-/// One closed unit, translated here, through the checked CPS pipeline to
-/// native code. Everything checked here depends on the unit alone, so units
-/// can be compiled in any order and on any thread: translation reads only the
-/// validated module, and the passes keep their per-compilation state per thread.
-/// Optimized from its first call: unoptimized (tier-0) code reports every local
-/// live until the method returns, which kept the HL unit and the CPS, linear and
-/// LowIR programs of a large unit alive together while the later stages ran.
-[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)>]
-let private compileUnitStages profile (ticks: int64[]) frameObserver backend builtins (types: Wasm.FuncType[]) (typeIds: int[]) (units: ValidatedUnits) i =
+// The stages of one unit, each in a method of its own: a stage's input lives
+// in that method's frame and dies when it returns. A caller's local holding a
+// stage's output would be reported live to the end of the caller under tier-0
+// code (where every local is untracked), which kept the HL unit and the CPS,
+// linear and LowIR programs of a large unit alive together while the later
+// stages ran; compileUnitStages clears each one after its last use. (F# does
+// not emit MethodImplOptions.AggressiveOptimization, so the methods cannot be
+// made to skip tier-0.)
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private translateAndConvert profile (ticks: int64[]) (units: ValidatedUnits) i =
     let unit = timed profile ticks 0 (fun () -> units.Translate i)
-    let cps = timed profile ticks 1 (fun () -> Pipeline.compile unit)
-    let linear = timed profile ticks 2 (fun () -> Linearity.linearizeProgram cps)
+    timed profile ticks 1 (fun () -> Pipeline.compile unit)
+
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private linearizeUnit profile (ticks: int64[]) cps =
+    timed profile ticks 2 (fun () -> Linearity.linearizeProgram cps)
+
+/// The unit's link entry and its LowIR program.
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private lowerUnit profile (ticks: int64[]) (types: Wasm.FuncType[]) (typeIds: int[]) i (linear: Linearity.LProgram) =
     // The binding is closed; any continuations subsequently lifted by
     // LowIR lowering are local helpers, not callable Wasm entries.
     let root =
@@ -163,9 +171,25 @@ let private compileUnitStages profile (ticks: int64[]) frameObserver backend bui
                 found <- true
             | _ -> invalidOp "Wasm link entry parameters do not match its descriptor"
     if not found then invalidOp "Wasm link entry was eliminated"
+    struct (root, low)
+
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private generateUnit profile (ticks: int64[]) frameObserver backend builtins root low =
     let bytes, patches, labels =
         timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver)
     { Bytes = bytes; Patches = patches; Labels = labels; Root = root }
+
+/// One closed unit, translated here, through the checked CPS pipeline to
+/// native code. Everything checked here depends on the unit alone, so units
+/// can be compiled in any order and on any thread: translation reads only the
+/// validated module, and the passes keep their per-compilation state per thread.
+let private compileUnitStages profile (ticks: int64[]) frameObserver backend builtins (types: Wasm.FuncType[]) (typeIds: int[]) (units: ValidatedUnits) i =
+    let mutable cps = translateAndConvert profile ticks units i
+    let mutable linear = linearizeUnit profile ticks cps
+    cps <- Unchecked.defaultof<_>
+    let struct (root, low) = lowerUnit profile ticks types typeIds i linear
+    linear <- Unchecked.defaultof<_>
+    generateUnit profile ticks frameObserver backend builtins root low
 
 let private compileUnitCode profile (ticks: int64[]) frameObserver backend builtins types typeIds units i =
     LowerToLowIR.isolatedProgramTables (fun () ->
@@ -200,16 +224,22 @@ let private emitUnit (output: BinaryWriter option) (chunks: struct (byte[] * int
         for patch in patches do w.Write(patch.Offset)
     total + bytes.Length
 
-/// Threads that compile the units of one module (WASM_COMPILE_WORKERS, 1 = the
-/// serial loop on the calling thread). Units are emitted in unit order, so the
-/// output does not depend on the count. The default stops at 4: the compiler
-/// allocates about 10 GB per AVIF decoder module, and every collection stops
-/// every worker (the bounded compiler job runs with server GC, one heap per
-/// worker: EngineProcessSupervisor).
-let compileWorkerCount =
+/// Threads that compile the units of one module in a process with server GC
+/// or without (WASM_COMPILE_WORKERS, 1 = the serial loop on the calling
+/// thread). Units are emitted in unit order, so the output does not depend on
+/// the count. With server GC (the bounded compiler job: one heap per worker,
+/// EngineProcessSupervisor) the default stops at 8: there the AVIF decoder's
+/// largest unit (348, started first) already sets the end of the compile
+/// (about 4.7 s of 5 s), and each worker adds about 170 MB of peak memory
+/// (1.7 GB at 8 under the job's 4 GB limit). With workstation GC it stops at 4:
+/// the compiler allocates about 10 GB per AVIF decoder module, and its single
+/// GC thread stops every worker for longer the more there are.
+let compileWorkerCount serverGc =
     match Int32.TryParse(Environment.GetEnvironmentVariable "WASM_COMPILE_WORKERS") with
     | true, n when n >= 1 -> min n 64
-    | _ -> max 1 (min Environment.ProcessorCount 4)
+    | _ -> max 1 (min Environment.ProcessorCount (if serverGc then 8 else 4))
+
+let private compileWorkers = compileWorkerCount Runtime.GCSettings.IsServerGC
 
 // A worker has the stack of a JIT execution thread: no unit may need more
 // stack on a worker than it does serially.
@@ -356,7 +386,7 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
     let counters = if profile then processCounters () else struct (0.0, 0.0, 0L)
     let units = timed profile ticks 0 (fun () -> ValidatedUnits validated)
     if units.Count <> count then invalidOp "Inconsistent Wasm function units"
-    let workers = min compileWorkerCount (max 1 count)
+    let workers = min compileWorkers (max 1 count)
     let total, maxFrameBytes =
         if workers = 1 then
             let backend = X64Backend() :> IBackend
