@@ -99,25 +99,209 @@ type private GcStackMap = {
     ArgsArea: bool
 }
 
-/// Persistent liveness keys are register numbers. VReg comparison by number
-/// otherwise boxes the struct at every node of an F# Set<VReg> tree.
-type LiveRegSet = Set<int>
+/// A set of live registers of one function: a bitset over the function's dense
+/// register indices (LiveIndex), split into chunks of LiveIndex.ChunkWords words
+/// (about the square root of the function's word count). A null chunk is all clear.
+/// A set that has been stored (a node's free registers, a label's live-in) is
+/// shared and never written, nor are its chunks: a set derived from it copies the
+/// chunk array and the chunks it changes and shares the others, so one change costs
+/// O(sqrt n) words, not n bits, in a function with n registers.
+type LiveRegSet = uint64 array array
+
+/// Dense numbering of one function's registers: index d <-> register, in ascending
+/// order of the register's number, so a set of indices iterates registers in the
+/// order of their numbers. Built once per function (labelLiveInsForEdges); every
+/// liveness set of that function is a LiveRegSet over these indices.
+[<Sealed>]
+type LiveIndex private (regs: VReg array, table: int array, tableBase: int,
+                        dict: System.Collections.Generic.Dictionary<int, int>) =
+    let words = (regs.Length + 63) >>> 6
+    let shift =
+        if words <= 1 then 0
+        else int (System.Math.Round(System.Math.Log2(System.Math.Sqrt(float words))))
+    let chunkWords = 1 <<< shift
+    let chunks = (words + chunkWords - 1) >>> shift
+    let empty: LiveRegSet = Array.zeroCreate chunks
+    member _.Count = regs.Length
+    member _.Words = words
+    member _.ChunkShift = shift
+    member _.ChunkWords = chunkWords
+    member _.Chunks = chunks
+    /// The all-clear set of this function (shared: never written).
+    member _.Empty = empty
+    member _.Item with get (d: int) = regs.[d]
+    /// The dense index of a register number, -1 if no node of the function names it.
+    member _.Dense(id: int) =
+        if isNull dict then
+            let k = id - tableBase
+            if uint k < uint table.Length then table.[k] else -1
+        else
+            match dict.TryGetValue id with
+            | true, d -> d
+            | _ -> -1
+    member _.Has(s: LiveRegSet, d: int) =
+        if d < 0 then false
+        else
+            let w = d >>> 6
+            let c = s.[w >>> shift]
+            not (isNull c) && (c.[w &&& (chunkWords - 1)] >>> (d &&& 63)) &&& 1UL <> 0UL
+    /// A new, all-clear set the caller owns (and may write until it stores it).
+    member _.NewSet() : LiveRegSet = Array.zeroCreate chunks
+    /// Set bit d of a set the caller owns.
+    member _.SetBit(s: LiveRegSet, d: int) =
+        let w = d >>> 6
+        let ci = w >>> shift
+        let mutable c = s.[ci]
+        if isNull c then
+            c <- Array.zeroCreate chunkWords
+            s.[ci] <- c
+        c.[w &&& (chunkWords - 1)] <- c.[w &&& (chunkWords - 1)] ||| (1UL <<< (d &&& 63))
+    /// Clear bit d of a set the caller owns.
+    member _.ClearBit(s: LiveRegSet, d: int) =
+        let w = d >>> 6
+        let c = s.[w >>> shift]
+        if not (isNull c) then
+            c.[w &&& (chunkWords - 1)] <- c.[w &&& (chunkWords - 1)] &&& ~~~(1UL <<< (d &&& 63))
+    static member Create(registers: System.Collections.Generic.Dictionary<int, VReg>) =
+        let regs = Array.zeroCreate<VReg> registers.Count
+        let mutable i = 0
+        for KeyValue(_, v) in registers do
+            regs.[i] <- v
+            i <- i + 1
+        System.Array.Sort(regs, System.Comparison(fun (a: VReg) (b: VReg) -> compare a.Id b.Id))
+        if regs.Length = 0 then LiveIndex(regs, [||], 0, null)
+        else
+            let lo = regs.[0].Id
+            let span = int64 regs.[regs.Length - 1].Id - int64 lo + 1L
+            if span <= 4L * int64 regs.Length + 1024L then
+                let table = Array.create (int span) -1
+                for d = 0 to regs.Length - 1 do table.[regs.[d].Id - lo] <- d
+                LiveIndex(regs, table, lo, null)
+            else
+                let dict = System.Collections.Generic.Dictionary<int, int>(regs.Length)
+                for d = 0 to regs.Length - 1 do dict.[regs.[d].Id] <- d
+                LiveIndex(regs, [||], 0, dict)
+
+module private LiveBits =
+    let count (s: LiveRegSet) =
+        let mutable n = 0
+        for c in s do
+            if not (isNull c) then
+                for w in c do n <- n + System.Numerics.BitOperations.PopCount w
+        n
+    let isEmpty (s: LiveRegSet) =
+        let mutable empty = true
+        let mutable ci = 0
+        while empty && ci < s.Length do
+            let c = s.[ci]
+            if not (isNull c) then
+                for w in c do if w <> 0UL then empty <- false
+            ci <- ci + 1
+        empty
+    /// Every index of `s` in ascending order.
+    let inline iter ([<InlineIfLambda>] f: int -> unit) (s: LiveRegSet) =
+        for ci = 0 to s.Length - 1 do
+            let c = s.[ci]
+            if not (isNull c) then
+                let first = ci * c.Length
+                for j = 0 to c.Length - 1 do
+                    let mutable bits = c.[j]
+                    while bits <> 0UL do
+                        f (((first + j) <<< 6) + System.Numerics.BitOperations.TrailingZeroCount bits)
+                        bits <- bits &&& (bits - 1UL)
+    /// a ∪ b as a new set (sharing the chunks of a or b where one side is clear).
+    let union (a: LiveRegSet) (b: LiveRegSet) : LiveRegSet =
+        if obj.ReferenceEquals(a, b) then a
+        else
+            let r = Array.copy a
+            for ci = 0 to r.Length - 1 do
+                let bc = b.[ci]
+                let ac = a.[ci]
+                if not (isNull bc) && not (obj.ReferenceEquals(ac, bc)) then
+                    if isNull ac then r.[ci] <- bc
+                    else
+                        let c = Array.zeroCreate<uint64> ac.Length
+                        for j = 0 to c.Length - 1 do c.[j] <- ac.[j] ||| bc.[j]
+                        r.[ci] <- c
+            r
+    /// a without the bits of b, as a new set.
+    let difference (a: LiveRegSet) (b: LiveRegSet) : LiveRegSet =
+        let r = Array.copy a
+        for ci = 0 to r.Length - 1 do
+            let ac = a.[ci]
+            let bc = b.[ci]
+            if not (isNull ac) && not (isNull bc) then
+                let mutable overlap = false
+                for j = 0 to ac.Length - 1 do
+                    if ac.[j] &&& bc.[j] <> 0UL then overlap <- true
+                if overlap then
+                    let c = Array.zeroCreate<uint64> ac.Length
+                    for j = 0 to c.Length - 1 do c.[j] <- ac.[j] &&& ~~~bc.[j]
+                    r.[ci] <- c
+        r
 
 type private LabelLiveness = {
     LiveIns: Map<string, LiveRegSet>
-    Registers: System.Collections.Generic.Dictionary<int, VReg>
+    Registers: LiveIndex
 }
 
-let private typedLiveRegs (registers: System.Collections.Generic.Dictionary<int, VReg>) (live: LiveRegSet) =
-    live |> Seq.map (fun id -> registers.[id])
+let private atomDense (ix: LiveIndex) (atom: Atom) =
+    match atom with
+    | Vreg v -> ix.Dense v.Id
+    | Lit _ -> -1
 
-let private typedLiveArray (registers: System.Collections.Generic.Dictionary<int, VReg>) (live: LiveRegSet) =
-    let result = Array.zeroCreate<VReg> live.Count
+let private liveHasReg (ix: LiveIndex) (live: LiveRegSet) (v: VReg) =
+    ix.Has(live, ix.Dense v.Id)
+
+/// The registers of `live`, ascending by number.
+let private typedLiveRegs (registers: LiveIndex) (live: LiveRegSet) : VReg array =
+    let result = Array.zeroCreate<VReg> (LiveBits.count live)
     let mutable i = 0
-    for id in live do
-        result.[i] <- registers.[id]
-        i <- i + 1
+    for ci = 0 to live.Length - 1 do
+        let c = live.[ci]
+        if not (isNull c) then
+            let first = ci * c.Length
+            for j = 0 to c.Length - 1 do
+                let mutable bits = c.[j]
+                while bits <> 0UL do
+                    result.[i] <- registers.[((first + j) <<< 6) + System.Numerics.BitOperations.TrailingZeroCount bits]
+                    i <- i + 1
+                    bits <- bits &&& (bits - 1UL)
     result
+
+let private typedLiveArray (registers: LiveIndex) (live: LiveRegSet) = typedLiveRegs registers live
+
+/// The registers of (`live` without `removed`) ∪ `uses`, ascending by number.
+let private liveArrayWith (registers: LiveIndex) (live: LiveRegSet) (removed: VReg) (uses: Atom list) =
+    let removedIndex = registers.Dense removed.Id
+    let indices = ResizeArray<int>()
+    for ci = 0 to live.Length - 1 do
+        let c = live.[ci]
+        if not (isNull c) then
+            let first = ci * c.Length
+            for j = 0 to c.Length - 1 do
+                let mutable bits = c.[j]
+                while bits <> 0UL do
+                    let d = ((first + j) <<< 6) + System.Numerics.BitOperations.TrailingZeroCount bits
+                    if d <> removedIndex then indices.Add d
+                    bits <- bits &&& (bits - 1UL)
+    let present = indices.Count
+    for a in uses do
+        match a with
+        | Vreg v ->
+            let d = registers.Dense v.Id
+            if d >= 0 && (d = removedIndex || not (registers.Has(live, d))) &&
+               indices.IndexOf(d, present) < 0 then
+                indices.Add d
+        | Lit _ -> ()
+    if indices.Count > present then indices.Sort()
+    let result = Array.zeroCreate<VReg> indices.Count
+    for i = 0 to result.Length - 1 do result.[i] <- registers.[indices.[i]]
+    result
+
+/// The registers of `live` without `removed`, ascending by number.
+let private liveArrayWithout (registers: LiveIndex) (live: LiveRegSet) (removed: VReg) =
+    liveArrayWith registers live removed []
 
 type private ExprReferenceComparer() =
     interface System.Collections.Generic.IEqualityComparer<Expr> with
@@ -215,7 +399,7 @@ type AllocCtx = {
     GcHomes: System.Collections.Generic.Dictionary<VReg, int>
     ReleaseProtected: System.Collections.Generic.HashSet<VReg>
     LabelLiveIns: Map<string, LiveRegSet>
-    LiveRegisters: System.Collections.Generic.Dictionary<int, VReg>
+    LiveRegisters: LiveIndex
     FreeVRegsCache: System.Collections.Generic.Dictionary<Expr, LiveRegSet>
     LabelRefCounts: Map<string, int>
     FunctionMaySafepoints: Map<string, bool>
@@ -1422,8 +1606,7 @@ let private catchSavedRegsBytes = allocatableRegs.Length * 8
 /// non-roots, so their kinds cannot determine the saved-register bitmap.
 let private catchSavedRegsRootBitmap (ctx: AllocCtx) (liveAtEntry: LiveRegSet) : uint64 =
     let mutable bits = 0UL
-    for id in liveAtEntry do
-        let vr = ctx.LiveRegisters.[id]
+    for vr in typedLiveRegs ctx.LiveRegisters liveAtEntry do
         if isRootReg vr then
             match ctx.VRegLoc.TryGetValue vr with
             | true, InReg reg ->
@@ -1929,15 +2112,67 @@ let private inlineUnreferencedMultiLabelEntryEnabled () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
-let private atomUses (atom: Atom) : LiveRegSet =
-    match atom with
-    | Lit _ -> Set.empty
-    | Vreg vr -> Set.singleton vr.Id
-
-let private atomsUse (atoms: Atom list) : LiveRegSet =
-    atoms |> List.fold (fun acc -> function Vreg v -> Set.add v.Id acc | Lit _ -> acc) Set.empty
+/// Derives a node's free set from a stored one, copying the chunk array and a chunk
+/// only on its first change, so a node that neither kills nor adds a register shares
+/// its body's set, and one that does shares the chunks it leaves alone. One per
+/// computation, reused for every node (Start ... Result).
+[<Sealed>]
+type private LiveBuilder(ix: LiveIndex) =
+    let shift = ix.ChunkShift
+    let mask = ix.ChunkWords - 1
+    // ownedGen.[ci] = gen: chunk ci of `top` is a copy this derivation made.
+    let ownedGen = Array.zeroCreate<int> ix.Chunks
+    let mutable gen = 0
+    let mutable top: LiveRegSet = null
+    let mutable topOwned = false
+    member private _.OwnChunk(ci: int) : uint64 array =
+        if not topOwned then
+            top <- Array.copy top
+            topOwned <- true
+        if ownedGen.[ci] <> gen then
+            let c = top.[ci]
+            top.[ci] <- (if isNull c then Array.zeroCreate ix.ChunkWords else Array.copy c)
+            ownedGen.[ci] <- gen
+        top.[ci]
+    member _.Start(start: LiveRegSet) =
+        top <- start
+        topOwned <- false
+        gen <- gen + 1
+    member b.Add(d: int) =
+        if d >= 0 && not (ix.Has(top, d)) then
+            let w = d >>> 6
+            let c = b.OwnChunk(w >>> shift)
+            c.[w &&& mask] <- c.[w &&& mask] ||| (1UL <<< (d &&& 63))
+    member b.Remove(d: int) =
+        if d >= 0 && ix.Has(top, d) then
+            let w = d >>> 6
+            let c = b.OwnChunk(w >>> shift)
+            c.[w &&& mask] <- c.[w &&& mask] &&& ~~~(1UL <<< (d &&& 63))
+    member b.Union(other: LiveRegSet) =
+        if not (obj.ReferenceEquals(top, other)) then
+            for ci = 0 to other.Length - 1 do
+                let o = other.[ci]
+                let c = top.[ci]
+                if not (isNull o) && not (obj.ReferenceEquals(o, c)) then
+                    if isNull c then
+                        // Share the other set's chunk; a later change copies it.
+                        if not topOwned then
+                            top <- Array.copy top
+                            topOwned <- true
+                        top.[ci] <- o
+                    else
+                        let mutable j = 0
+                        while j < o.Length && (o.[j] &&& ~~~c.[j]) = 0UL do j <- j + 1
+                        if j < o.Length then
+                            let owned = b.OwnChunk ci
+                            for k = j to o.Length - 1 do owned.[k] <- owned.[k] ||| o.[k]
+    member _.Result() =
+        let r = top
+        top <- null
+        r
 
 let private freeVRegsWithLabelsCached
+    (ix: LiveIndex)
     (cache: System.Collections.Generic.Dictionary<Expr, LiveRegSet>)
     (labelLiveIns: Map<string, LiveRegSet>)
     (expr: Expr) =
@@ -1947,10 +2182,11 @@ let private freeVRegsWithLabelsCached
         let work = System.Collections.Generic.Stack<struct (Expr * bool)>()
         let visit e = work.Push(struct (e, false))
         let live e = cache.[e]
-        let label name = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
-        let useAtom set = function Vreg v -> Set.add v.Id set | Lit _ -> set
-        let uses set args = List.fold useAtom set args
-        let bound (v: VReg) b = Set.remove v.Id (live b)
+        let label name = match Map.tryFind name labelLiveIns with Some l -> l | None -> ix.Empty
+        let r = LiveBuilder(ix)
+        let useAtom a = r.Add(atomDense ix a)
+        let uses (args: Atom list) = for a in args do r.Add(atomDense ix a)
+        let unbind (v: VReg) = r.Remove(ix.Dense v.Id)
         visit expr
         while work.Count > 0 do
             let struct (e, finish) = work.Pop()
@@ -1958,32 +2194,88 @@ let private freeVRegsWithLabelsCached
                 cache.[e] <-
                     match e with
                     | LetAtom(v, a, b) | LetLoad(v, _, a, b) | LetHeapLoad(v, _, a, _, b)
-                    | LetICGet(v, a, _, _, b) -> useAtom (bound v b) a
+                    | LetICGet(v, a, _, _, b) ->
+                        r.Start(live b)
+                        unbind v
+                        useAtom a
+                        r.Result()
                     | LetPrim(v, _, args, b) | CallDirect(v, _, args, b) | Call(v, _, args, b)
-                    | LetJsNewArray(v, args, b) | LetHeapRecord(v, _, args, b) -> uses (bound v b) args
+                    | LetJsNewArray(v, args, b) | LetHeapRecord(v, _, args, b) ->
+                        r.Start(live b)
+                        unbind v
+                        uses args
+                        r.Result()
                     | CallIndirect(v, a, args, b) | JsCall(v, _, a, args, b) ->
-                        uses (useAtom (bound v b) a) args
-                    | JsCallIndirect(v, a, t, args, b) -> uses (useAtom (useAtom (bound v b) a) t) args
-                    | LetPtrAdd(v, a, offset, b) -> useAtom (useAtom (bound v b) a) offset
-                    | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) -> bound v b
+                        r.Start(live b)
+                        unbind v
+                        useAtom a
+                        uses args
+                        r.Result()
+                    | JsCallIndirect(v, a, t, args, b) ->
+                        r.Start(live b)
+                        unbind v
+                        useAtom a
+                        useAtom t
+                        uses args
+                        r.Result()
+                    | LetPtrAdd(v, a, offset, b) ->
+                        r.Start(live b)
+                        unbind v
+                        useAtom a
+                        useAtom offset
+                        r.Result()
+                    | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) ->
+                        r.Start(live b)
+                        unbind v
+                        r.Result()
                     | CaseTaggedBool(c, t, f) | CaseRawBool(c, t, f) | PushCatchFrame(c, _, t, f) ->
-                        useAtom (Set.union (live t) (live f)) c
+                        r.Start(live t)
+                        r.Union(live f)
+                        useAtom c
+                        r.Result()
                     // Only the first block has an entry edge from here. Other
                     // blocks' live-ins arrive through their jumps.
                     | MultiLabel ((_, _, entry) :: _) -> live entry
-                    | MultiLabel [] -> Set.empty
+                    | MultiLabel [] -> ix.Empty
                     | Loop(vars, init, c, b, after) ->
-                        let body = List.fold (fun s (v: VReg) -> Set.remove v.Id s) (live b) vars
-                        uses (useAtom (Set.union body (live after)) c) init
+                        r.Start(live b)
+                        for v in vars do unbind v
+                        r.Union(live after)
+                        useAtom c
+                        uses init
+                        r.Result()
                     | Label(_, b) | PopCatch b -> live b
-                    | PushCatch(handler, b) -> Set.union (label handler) (live b)
-                    | Store(_, ptr, v, b) | HeapStore(_, ptr, _, v, b) -> useAtom (useAtom (live b) ptr) v
-                    | SetAllocPtr(a, b) -> useAtom (live b) a
-                    | Js.IR.LowIR.Return a -> atomUses a
-                    | Throw(name, a) -> useAtom (label name) a
-                    | ThrowWithUnwind(c, a) -> useAtom (atomUses c) a
+                    | PushCatch(handler, b) ->
+                        r.Start(live b)
+                        r.Union(label handler)
+                        r.Result()
+                    | Store(_, ptr, v, b) | HeapStore(_, ptr, _, v, b) ->
+                        r.Start(live b)
+                        useAtom ptr
+                        useAtom v
+                        r.Result()
+                    | SetAllocPtr(a, b) ->
+                        r.Start(live b)
+                        useAtom a
+                        r.Result()
+                    | Js.IR.LowIR.Return a ->
+                        r.Start(ix.Empty)
+                        useAtom a
+                        r.Result()
+                    | Throw(name, a) ->
+                        r.Start(label name)
+                        useAtom a
+                        r.Result()
+                    | ThrowWithUnwind(c, a) ->
+                        r.Start(ix.Empty)
+                        useAtom c
+                        useAtom a
+                        r.Result()
                     | Js.IR.LowIR.Goto name -> label name
-                    | Js.IR.LowIR.GotoArgs(name, args) -> uses (label name) args
+                    | Js.IR.LowIR.GotoArgs(name, args) ->
+                        r.Start(label name)
+                        uses args
+                        r.Result()
             elif not (cache.ContainsKey e) then
                 work.Push(struct (e, true))
                 // Even though a MultiLabel enters through its first body,
@@ -1992,7 +2284,7 @@ let private freeVRegsWithLabelsCached
         live expr
 
 let private freeVRegsCached (ctx: AllocCtx) expr =
-    freeVRegsWithLabelsCached ctx.FreeVRegsCache ctx.LabelLiveIns expr
+    freeVRegsWithLabelsCached ctx.LiveRegisters ctx.FreeVRegsCache ctx.LabelLiveIns expr
 
 let private collectLabelDefs (registers: System.Collections.Generic.Dictionary<int, VReg>) (expr: Expr) =
     let record (v: VReg) = registers.TryAdd(v.Id, v) |> ignore
@@ -2047,70 +2339,112 @@ type private LabelEdgeKind =
 
 type private LabelFreeSummary = {
     Uses: LiveRegSet
-    Edges: (string * LiveRegSet * LabelEdgeKind) array
+    /// Target, the registers bound on the path to the edge (null: none), kind.
+    Edges: struct (string * LiveRegSet * LabelEdgeKind) array
 }
 
-let private summarizeLabelFree (expr: Expr) : LabelFreeSummary =
-    let uses = System.Collections.Generic.HashSet<int>()
-    let edges = ResizeArray<string * LiveRegSet * LabelEdgeKind>()
-    let work = System.Collections.Generic.Stack<struct (Expr * LiveRegSet)>()
-    work.Push(struct (expr, Set.empty))
-    let useAtom bound = function
-        | Vreg v when not (Set.contains v.Id bound) -> uses.Add v.Id |> ignore
-        | _ -> ()
-    let useAtoms bound atoms =
-        for atom in atoms do useAtom bound atom
-    while work.Count <> 0 do
-        let struct (node, bound) = work.Pop()
-        let visit body = work.Push(struct (body, bound))
-        let bind (v: VReg) body = work.Push(struct (body, Set.add v.Id bound))
-        let edge kind name = edges.Add(name, bound, kind)
+[<Struct>]
+type private SummaryWork =
+    | SummaryVisit of node: Expr
+    | SummaryUnbind of index: int
+
+let private summarizeLabelFree (ix: LiveIndex) (expr: Expr) : LabelFreeSummary =
+    let uses = ix.NewSet()
+    // The registers bound on the path from the label's entry to the node being
+    // visited: set on entering a binder's scope, cleared after it.
+    let bound = ix.NewSet()
+    let mutable boundCount = 0
+    // A copy of `bound` shared by consecutive edges while it does not change,
+    // and copies of its chunks, shared by snapshots until the chunk changes.
+    let mutable snapshot: LiveRegSet = null
+    let chunkCopies: uint64 array array = Array.zeroCreate ix.Chunks
+    let changed (d: int) =
+        snapshot <- null
+        chunkCopies.[(d >>> 6) >>> ix.ChunkShift] <- null
+    let takeSnapshot () =
+        let r = ix.NewSet()
+        for ci = 0 to r.Length - 1 do
+            let c = bound.[ci]
+            if not (isNull c) then
+                if isNull chunkCopies.[ci] && System.Array.Exists(c, fun w -> w <> 0UL) then
+                    chunkCopies.[ci] <- Array.copy c
+                r.[ci] <- chunkCopies.[ci]
+        r
+    let edges = ResizeArray<struct (string * LiveRegSet * LabelEdgeKind)>()
+    let work = System.Collections.Generic.Stack<SummaryWork>()
+    work.Push(SummaryVisit expr)
+    let useAtom atom =
+        let d = atomDense ix atom
+        if d >= 0 && not (ix.Has(bound, d)) then ix.SetBit(uses, d)
+    let useAtoms atoms =
+        for atom in atoms do useAtom atom
+    // Bind before pushing the scope: the scope is visited before anything
+    // pushed earlier, and the register is unbound once it has been.
+    let bindIn (v: VReg) =
+        let d = ix.Dense v.Id
+        if d >= 0 && not (ix.Has(bound, d)) then
+            ix.SetBit(bound, d)
+            boundCount <- boundCount + 1
+            changed d
+            work.Push(SummaryUnbind d)
+    let edge kind name =
+        let b =
+            if boundCount = 0 then null
+            else
+                if isNull snapshot then snapshot <- takeSnapshot ()
+                snapshot
+        edges.Add(struct (name, b, kind))
+    let visit body = work.Push(SummaryVisit body)
+    let bind (v: VReg) body =
+        bindIn v
+        visit body
+    let visitNode node =
         match node with
         | LetAtom(v, atom, body) | LetLoad(v, _, atom, body)
         | LetHeapLoad(v, _, atom, _, body) | LetICGet(v, atom, _, _, body) ->
-            useAtom bound atom
+            useAtom atom
             bind v body
         | LetPrim(v, _, args, body) | Call(v, _, args, body)
         | CallDirect(v, _, args, body) | LetJsNewArray(v, args, body)
         | LetHeapRecord(v, _, args, body) ->
-            useAtoms bound args
+            useAtoms args
             bind v body
         | CallIndirect(v, addr, args, body) | JsCall(v, _, addr, args, body) ->
-            useAtom bound addr
-            useAtoms bound args
+            useAtom addr
+            useAtoms args
             bind v body
         | JsCallIndirect(v, addr, thisArg, args, body) ->
-            useAtom bound addr
-            useAtom bound thisArg
-            useAtoms bound args
+            useAtom addr
+            useAtom thisArg
+            useAtoms args
             bind v body
         | LetPtrAdd(v, ptr, offset, body) ->
-            useAtom bound ptr
-            useAtom bound offset
+            useAtom ptr
+            useAtom offset
             bind v body
         | LetAllocPtr(v, body) | LetFuncAddr(v, _, body)
         | LetArgCount(v, body) | LetArgsBase(v, body) ->
             bind v body
         | Store(_, ptr, value, body) | HeapStore(_, ptr, _, value, body) ->
-            useAtom bound ptr
-            useAtom bound value
+            useAtom ptr
+            useAtom value
             visit body
         | SetAllocPtr(atom, body) ->
-            useAtom bound atom
+            useAtom atom
             visit body
         | CaseTaggedBool(cond, thn, els) | CaseRawBool(cond, thn, els)
         | PushCatchFrame(cond, _, thn, els) ->
-            useAtom bound cond
+            useAtom cond
             visit els
             visit thn
         | MultiLabel ((name, _, _) :: _) -> edge ImplicitEntry name
         | MultiLabel [] -> ()
         | Loop(vars, init, cond, body, after) ->
-            useAtoms bound init
-            useAtom bound cond
+            useAtoms init
+            useAtom cond
             visit after
-            let bodyBound = List.fold (fun acc (v: VReg) -> Set.add v.Id acc) bound vars
-            work.Push(struct (body, bodyBound))
+            for v in vars do bindIn v
+            visit body
         | Label(name, _) ->
             // The nested label has its own summary and live-in worklist entry.
             edge ImplicitEntry name
@@ -2118,18 +2452,25 @@ let private summarizeLabelFree (expr: Expr) : LabelFreeSummary =
             edge ExplicitJump handler
             visit body
         | PopCatch body -> visit body
-        | Js.IR.LowIR.Return atom -> useAtom bound atom
+        | Js.IR.LowIR.Return atom -> useAtom atom
         | ThrowWithUnwind(ctxAddr, atom) ->
-            useAtom bound ctxAddr
-            useAtom bound atom
+            useAtom ctxAddr
+            useAtom atom
         | Throw(name, atom) ->
-            useAtom bound atom
+            useAtom atom
             edge ExplicitJump name
         | Js.IR.LowIR.Goto name -> edge ExplicitJump name
         | Js.IR.LowIR.GotoArgs(name, args) ->
-            useAtoms bound args
+            useAtoms args
             edge ExplicitJump name
-    { Uses = Set.ofSeq uses; Edges = edges.ToArray() }
+    while work.Count <> 0 do
+        match work.Pop() with
+        | SummaryUnbind d ->
+            ix.ClearBit(bound, d)
+            boundCount <- boundCount - 1
+            changed d
+        | SummaryVisit node -> visitNode node
+    { Uses = uses; Edges = edges.ToArray() }
 
 /// Iterative Kosaraju walk: avoid recursion on generated functions with tens
 /// of thousands of labels. Identity edges inside a component make every
@@ -2174,9 +2515,20 @@ let private identityComponents (forward: ResizeArray<int>[]) (reverse: ResizeArr
 
 let private labelLiveInsForEdges lowered (expr: Expr) : LabelLiveness =
     let registers = System.Collections.Generic.Dictionary<int, VReg>()
+    let labelDefs = collectLabelDefs registers expr
+    let ix = LiveIndex.Create registers
+    // A label's parameters as a set (null: none).
+    let paramSet (pars: VReg list) =
+        if pars.IsEmpty then null
+        else
+            let bits = ix.NewSet()
+            for v in pars do
+                let d = ix.Dense v.Id
+                if d >= 0 then ix.SetBit(bits, d)
+            bits
     let defs =
-        collectLabelDefs registers expr
-        |> List.map (fun (name, pars, body) -> name, List.fold (fun ids (v: VReg) -> Set.add v.Id ids) Set.empty pars, summarizeLabelFree body)
+        labelDefs
+        |> List.map (fun (name, pars, body) -> name, paramSet pars, summarizeLabelFree ix body)
         |> List.rev
         |> List.toArray
 
@@ -2193,11 +2545,11 @@ let private labelLiveInsForEdges lowered (expr: Expr) : LabelLiveness =
     let mutable identityEdgeCount = 0
     for i = 0 to defs.Length - 1 do
         let _, _, summary = defs.[i]
-        for (target, bound, kind) in summary.Edges do
+        for struct (target, bound, kind) in summary.Edges do
             match byName.TryGetValue target with
             | true, targetIdx ->
                 let _, targetParams, _ = defs.[targetIdx]
-                if bound.IsEmpty && (lowered || kind = ImplicitEntry || targetParams.IsEmpty) then
+                if isNull bound && (lowered || kind = ImplicitEntry || isNull targetParams) then
                     if isNull forward.[i] then forward.[i] <- ResizeArray()
                     if isNull reverse.[targetIdx] then reverse.[targetIdx] <- ResizeArray()
                     forward.[i].Add targetIdx
@@ -2210,11 +2562,12 @@ let private labelLiveInsForEdges lowered (expr: Expr) : LabelLiveness =
 
     // Reverse the remaining edges between components. Internal filtered edges
     // cannot add anything to the shared raw set and need not be propagated.
-    let dependents: ResizeArray<struct (int * LiveRegSet * LiveRegSet)>[] =
+    // Each carries the registers it filters out (null: none).
+    let dependents: ResizeArray<struct (int * LiveRegSet)>[] =
         Array.zeroCreate componentCount
     for i = 0 to defs.Length - 1 do
         let _, _, summary = defs.[i]
-        for (target, bound, kind) in summary.Edges do
+        for struct (target, bound, kind) in summary.Edges do
             match byName.TryGetValue target with
             | true, targetIdx ->
                 let source = component.[i]
@@ -2222,54 +2575,74 @@ let private labelLiveInsForEdges lowered (expr: Expr) : LabelLiveness =
                 if source <> targetComponent then
                     let _, targetParams, _ = defs.[targetIdx]
                     let blockedParams =
-                        if lowered || kind = ImplicitEntry then Set.empty else targetParams
+                        if lowered || kind = ImplicitEntry then null else targetParams
+                    let blocked =
+                        if isNull bound then blockedParams
+                        elif isNull blockedParams then bound
+                        else LiveBits.union bound blockedParams
                     if isNull dependents.[targetComponent] then
                         dependents.[targetComponent] <- ResizeArray()
-                    dependents.[targetComponent].Add(struct (source, bound, blockedParams))
+                    dependents.[targetComponent].Add(struct (source, blocked))
             | false, _ -> ()
 
-    // Propagate only newly discovered facts. Queue order, including a reverse
-    // ring, changes scheduling but not the number of facts stored or forwarded.
-    let facts = Array.init componentCount (fun _ -> System.Collections.Generic.HashSet<int>())
-    let pending = Array.init componentCount (fun _ -> ResizeArray<int>())
+    // Propagate only newly discovered facts (the bits of `pending`). Queue
+    // order changes scheduling, not the fixpoint.
+    let facts: LiveRegSet[] = Array.zeroCreate componentCount
+    let pending: LiveRegSet[] = Array.zeroCreate componentCount
     let queued = Array.zeroCreate<bool> componentCount
     let work = System.Collections.Generic.Queue<int>()
-    let addFact i v =
-        if facts.[i].Add v then
-            pending.[i].Add v
-            if not queued.[i] then
-                queued.[i] <- true
-                work.Enqueue i
+    let addFacts i (delta: LiveRegSet) (blocked: LiveRegSet) =
+        let mutable added = false
+        for ci = 0 to delta.Length - 1 do
+            let dc = delta.[ci]
+            if not (isNull dc) then
+                let bc = if isNull blocked then null else blocked.[ci]
+                let fc = if isNull facts.[i] then null else facts.[i].[ci]
+                for j = 0 to dc.Length - 1 do
+                    let mutable nb = dc.[j]
+                    if nb <> 0UL then
+                        if not (isNull bc) then nb <- nb &&& ~~~bc.[j]
+                        if not (isNull fc) then nb <- nb &&& ~~~fc.[j]
+                        if nb <> 0UL then
+                            if isNull facts.[i] then
+                                facts.[i] <- ix.NewSet()
+                                pending.[i] <- ix.NewSet()
+                            if isNull facts.[i].[ci] then
+                                facts.[i].[ci] <- Array.zeroCreate dc.Length
+                            if isNull pending.[i].[ci] then
+                                pending.[i].[ci] <- Array.zeroCreate dc.Length
+                            facts.[i].[ci].[j] <- facts.[i].[ci].[j] ||| nb
+                            pending.[i].[ci].[j] <- pending.[i].[ci].[j] ||| nb
+                            added <- true
+        if added && not queued.[i] then
+            queued.[i] <- true
+            work.Enqueue i
 
     for i = 0 to defs.Length - 1 do
         let _, _, summary = defs.[i]
-        for v in summary.Uses do addFact component.[i] v
+        addFacts component.[i] summary.Uses null
 
     while work.Count <> 0 do
         let i = work.Dequeue()
         let delta = pending.[i]
         let users = dependents.[i]
         if not (isNull users) then
-            let mutable j = 0
-            while j < delta.Count do
-                let v = delta.[j]
-                for struct (user, bound, blockedParams) in users do
-                    if not (Set.contains v bound) && not (Set.contains v blockedParams) then
-                        addFact user v
-                j <- j + 1
-        delta.Clear()
+            for struct (user, blocked) in users do
+                addFacts user delta blocked
+        for c in delta do
+            if not (isNull c) then System.Array.Clear c
         queued.[i] <- false
 
-    let rawByComponent = facts |> Array.map (fun values -> Set.ofSeq values)
     let mutable liveIns = Map.empty
     for i = 0 to defs.Length - 1 do
         let name, pars, _ = defs.[i]
-        let raw = rawByComponent.[component.[i]]
-        let exposed =
-            if lowered || pars.IsEmpty then raw
-            else Set.difference raw pars
-        if not exposed.IsEmpty then liveIns <- Map.add name exposed liveIns
-    { LiveIns = liveIns; Registers = registers }
+        let raw = facts.[component.[i]]
+        if not (isNull raw) then
+            let exposed =
+                if lowered || isNull pars then raw
+                else LiveBits.difference raw pars
+            if not (LiveBits.isEmpty exposed) then liveIns <- Map.add name exposed liveIns
+    { LiveIns = liveIns; Registers = ix }
 
 let private computeLabelLiveIns expr = labelLiveInsForEdges false expr
 
@@ -2320,10 +2693,10 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
         // The prologue loads even unused parameters. It may not clobber a
         // later-used parameter as it does so.
         List.iter occupy pars
-        let occupyInput id = occupy ctx.LiveRegisters.[id]
+        let occupyInput d = occupy ctx.LiveRegisters.[d]
         let mutable hasImplicitFallthrough = false
         for KeyValue(node, live) in ctx.FreeVRegsCache do
-            peak <- max peak live.Count
+            peak <- max peak (LiveBits.count live)
             match node with
             | PushCatch(handler, _) ->
                 // The handler can run from a call in a different block. Keep
@@ -2338,7 +2711,7 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
             match exprBinder node with
             | ValueSome v ->
                 point <- point + 1
-                Set.iter occupyInput live
+                live |> LiveBits.iter occupyInput
                 occupy v
             | ValueNone -> ()
         // Empty groups fall through to the emitter continuation, which has no
@@ -2396,7 +2769,7 @@ let private releaseDeadAtomUsesWithLive (ctx: AllocCtx) (liveAfter: LiveRegSet) 
     if ctx.LocalRaEnabled then
         for atom in atoms do
             match atom with
-            | Vreg vr when not (Set.contains vr.Id liveAfter) ->
+            | Vreg vr when not (liveHasReg ctx.LiveRegisters liveAfter vr) ->
                 // GC roots are never released here: a root's stack home must stay live
                 // for the collector until the frame is torn down.
                 if not (isRootReg vr) then
@@ -2420,10 +2793,10 @@ let private canForwardRaxResult (ctx: AllocCtx) (vr: VReg) (body: Expr) =
         match body with
         | LetPrim(_, LowOp _, Vreg first :: rest, tail) when first = vr ->
             not (List.exists (function Vreg v -> v = vr | _ -> false) rest) &&
-            not (Set.contains vr.Id (freeVRegsCached ctx tail)) &&
+            not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx tail) vr) &&
             (match tail with CaseTaggedBool _ | CaseRawBool _ -> false | _ -> true)
         | LetLoad(_, _, Vreg input, tail) when input = vr ->
-            not (Set.contains vr.Id (freeVRegsCached ctx tail))
+            not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx tail) vr)
         | _ -> false
 
 let private bindForwardedRax (ctx: AllocCtx) (vr: VReg) =
@@ -2434,32 +2807,49 @@ let private bindForwardedRax (ctx: AllocCtx) (vr: VReg) =
     | Some plan -> plan.RegisterBindings.Add vr |> ignore
     | None -> ()
 
-let private callerSavedRegsForLiveVRegs (ctx: AllocCtx) (live: LiveRegSet) : Reg list =
-    let liveRegs = System.Collections.Generic.HashSet<Reg>()
-    for id in live do
-        let vr = ctx.LiveRegisters.[id]
-        match ctx.VRegLoc.TryGetValue vr with
-        | true, InReg reg when callerSavedRegSet.Contains reg ->
-            liveRegs.Add reg |> ignore
-        | _ -> ()
-    allocatableRegs |> List.filter (fun reg -> liveRegs.Contains reg)
+let private callerSavedRegMask =
+    let mutable mask = 0
+    for reg in callerSavedRegSet do mask <- mask ||| (1 <<< int reg)
+    mask
 
-let private callerSavedNonRootRegsForLiveVRegs (ctx: AllocCtx) (live: LiveRegSet) : Reg list =
-    let liveRegs = System.Collections.Generic.HashSet<Reg>()
-    for id in live do
-        let vr = ctx.LiveRegisters.[id]
-        if not (isRootReg vr) then
+/// The caller-saved registers that hold a register of (`live` without the index
+/// `except`) ∪ `extra` (with `nonRootOnly`, only the non-root ones), in the order
+/// of allocatableRegs.
+let private callerSavedRegsOfLive (ctx: AllocCtx) (nonRootOnly: bool) (live: LiveRegSet) (except: int) (extra: Atom list) : Reg list =
+    let mutable mask = 0
+    for ci = 0 to live.Length - 1 do
+        let c = live.[ci]
+        if not (isNull c) then
+            let first = ci * c.Length
+            for j = 0 to c.Length - 1 do
+                let mutable bits = c.[j]
+                while bits <> 0UL do
+                    let d = ((first + j) <<< 6) + System.Numerics.BitOperations.TrailingZeroCount bits
+                    bits <- bits &&& (bits - 1UL)
+                    if d <> except then
+                        let vr = ctx.LiveRegisters.[d]
+                        if not (nonRootOnly && isRootReg vr) then
+                            match ctx.VRegLoc.TryGetValue vr with
+                            | true, InReg reg -> mask <- mask ||| (1 <<< int reg)
+                            | _ -> ()
+    for atom in extra do
+        match atom with
+        | Vreg vr when not (nonRootOnly && isRootReg vr) ->
             match ctx.VRegLoc.TryGetValue vr with
-            | true, InReg reg when callerSavedRegSet.Contains reg ->
-                liveRegs.Add reg |> ignore
+            | true, InReg reg -> mask <- mask ||| (1 <<< int reg)
             | _ -> ()
-    allocatableRegs |> List.filter (fun reg -> liveRegs.Contains reg)
+        | _ -> ()
+    let mask = mask &&& callerSavedRegMask
+    if mask = 0 then [] else allocatableRegs |> List.filter (fun reg -> mask &&& (1 <<< int reg) <> 0)
+
+let private callerSavedRegsForLiveVRegs (ctx: AllocCtx) (live: LiveRegSet) : Reg list =
+    callerSavedRegsOfLive ctx false live -1 []
 
 let private callerSavedRegsForBody (ctx: AllocCtx) (body: Expr) : Reg list =
     callerSavedRegsForLiveVRegs ctx (freeVRegsCached ctx body)
 
 let private callerSavedRegsAfterBinding (ctx: AllocCtx) (bound: VReg) (body: Expr) : Reg list =
-    callerSavedRegsForLiveVRegs ctx (Set.remove bound.Id (freeVRegsCached ctx body))
+    callerSavedRegsOfLive ctx false (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) []
 
 let private liveCallerSavesEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_LIVE_CALLER_SAVES") with
@@ -2479,11 +2869,7 @@ let private callerSavedRegsForCall (ctx: AllocCtx) (bound: VReg) (body: Expr) =
 
 let private callerSavedRegsForAllocation (ctx: AllocCtx) (bound: VReg) (elems: Atom list) (body: Expr) =
     if ctx.LiveCallerSavesEnabled then
-        let live =
-            Set.union
-                (atomsUse elems)
-                (Set.remove bound.Id (freeVRegsCached ctx body))
-        callerSavedNonRootRegsForLiveVRegs ctx live
+        callerSavedRegsOfLive ctx true (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) elems
     else
         allocatableRegs
 
@@ -2496,7 +2882,7 @@ let private callerSavedRegsForPrimop (ctx: AllocCtx) (bound: VReg) (primop: Prim
 
 let private callerSavedRegsForAllocSlowPath (ctx: AllocCtx) (bound: VReg) (body: Expr) =
     if ctx.LiveCallerSavesEnabled then
-        callerSavedNonRootRegsForLiveVRegs ctx (Set.remove bound.Id (freeVRegsCached ctx body))
+        callerSavedRegsOfLive ctx true (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) []
     else
         allocatableRegs
 
@@ -2515,16 +2901,8 @@ let private jsCallExtraRootAtoms (ctx: AllocCtx) (funcName: string) (thisArg: At
 
 let private tryBuildCallRootFrame (ctx: AllocCtx) (maySafepoint: bool) (kind: string) (bound: VReg) (body: Expr) (extraRootAtoms: Atom list) =
     if ctx.CallRootFramesEnabled && maySafepoint then
-        let extraRoots =
-            extraRootAtoms
-            |> List.choose (function
-                | Vreg vr when atomIsRoot (Vreg vr) -> Some vr.Id
-                | _ -> None)
-            |> Set.ofList
-        let liveRoots =
-            Set.remove bound.Id (freeVRegsCached ctx body)
-            |> Set.union extraRoots
-            |> typedLiveArray ctx.LiveRegisters
+        let extraRoots = extraRootAtoms |> List.filter atomIsRoot
+        let liveRoots = liveArrayWith ctx.LiveRegisters (freeVRegsCached ctx body) bound extraRoots
         let map = buildGcStackMap ctx liveRoots
         if shouldTraceGcRoots () then
             eprintfn
@@ -2851,7 +3229,7 @@ let private canSkipDeadPrimResultStore (ctx: AllocCtx) (vr: VReg) (primop: Primo
             match ctx.VRegBindCounts.TryGetValue(vr) with
             | true, count -> count
             | false, _ -> 0
-        bindCount = 1 && not (Set.contains vr.Id (freeVRegsCached ctx body))
+        bindCount = 1 && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) vr)
 
 type private BranchTest =
     | BranchTaggedBool of Atom
@@ -3137,11 +3515,8 @@ let private genAsciiPredicateBranch ctx name value thenLabel elseLabel =
             ]
 
 let private canBranchOnFreshPrimResult ctx (vr: VReg) thn els =
-    let live =
-        Set.union
-            (freeVRegsCached ctx thn)
-            (freeVRegsCached ctx els)
-    not (Set.contains vr.Id live)
+    not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx thn) vr)
+    && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx els) vr)
 
 let private tryBranchFromExpr ctx expr =
     match expr with
@@ -3388,29 +3763,29 @@ let private computeSafepointRoots
 /// the safepoint tables and the code generator (AllocCtx.FreeVRegsCache).
 let private functionFreeVRegs (labelLiveness: LabelLiveness) (body: Expr) =
     let cache = emptyFreeVRegsCache ()
-    freeVRegsWithLabelsCached cache labelLiveness.LiveIns body |> ignore
+    freeVRegsWithLabelsCached labelLiveness.Registers cache labelLiveness.LiveIns body |> ignore
     cache
 
 let private freeOfCache (labelLiveness: LabelLiveness) cache =
-    fun expr -> freeVRegsWithLabelsCached cache labelLiveness.LiveIns expr
+    fun expr -> freeVRegsWithLabelsCached labelLiveness.Registers cache labelLiveness.LiveIns expr
 
 let private computeAllocSafepointRootsWithLabelLiveIns (labelLiveness: LabelLiveness) (freeOf: Expr -> LiveRegSet) (expr: Expr) : SafepointRootTable =
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
             | LetPrim(v, LowBuiltin "AllocPtr", args, _) ->
-                Some (Set.union (atomsUse args) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
+                Some (liveArrayWith labelLiveness.Registers bodyFree v args)
             | LetPrim(v, LowBuiltin "AllocBytes", args, _) ->
-                Some (Set.union (atomsUse args) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
-            | LetAllocPtr(v, _) -> Some (Set.remove v.Id bodyFree |> typedLiveArray labelLiveness.Registers)
+                Some (liveArrayWith labelLiveness.Registers bodyFree v args)
+            | LetAllocPtr(v, _) -> Some (liveArrayWithout labelLiveness.Registers bodyFree v)
             | LetPrim(v, LowBuiltin name, args, _)
                 when isHeapRecordConstructorName name ->
-                Some (Set.union (atomsUse args) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
+                Some (liveArrayWith labelLiveness.Registers bodyFree v args)
             | LetJsNewArray(v, elems, _)
                 when elems.Length < smallArrayLengthSentinel ->
-                Some (Set.union (atomsUse elems) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
+                Some (liveArrayWith labelLiveness.Registers bodyFree v elems)
             | LetHeapRecord(v, _, elems, _) ->
-                Some (Set.union (atomsUse elems) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
+                Some (liveArrayWith labelLiveness.Registers bodyFree v elems)
             | _ -> None)
         freeOf
         expr
@@ -3480,11 +3855,11 @@ let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry
             match node with
             | LetPrim(v, LowBuiltin name, args, _)
                 when lowBuiltinEmitsCallSafepoint builtins name args ->
-                Some (Set.union (atomsUse args) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
+                Some (liveArrayWith labelLiveness.Registers bodyFree v args)
             | LetJsNewArray(v, elems, _)
                 when not (elems.Length < smallArrayLengthSentinel)
                      && registeredBuiltinMaySafepoint builtins "arr_alloc" ->
-                Some (Set.union (atomsUse elems) (Set.remove v.Id bodyFree) |> typedLiveArray labelLiveness.Registers)
+                Some (liveArrayWith labelLiveness.Registers bodyFree v elems)
             | _ -> None)
         freeOf
         expr
@@ -3769,8 +4144,7 @@ let private addressesLiveAcrossSafepoints
                 match safepointOfNode builtins functionMaySafepoints node with
                 | Some (v, kind) ->
                     let live =
-                        Set.remove v.Id bodyFree
-                        |> typedLiveRegs labelLiveIns.Registers
+                        liveArrayWithout labelLiveIns.Registers bodyFree v
                         |> Seq.filter classes.ContainsKey
                         |> Seq.toList
                     if not live.IsEmpty then found.Add((node, kind, live))
@@ -8041,7 +8415,7 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             let exnChainOffset = Context.ExceptionHandlerChain
-            let liveAtEntry = Set.union (freeVRegsCached ctx body) (freeVRegsCached ctx afterBody)
+            let liveAtEntry = LiveBits.union (freeVRegsCached ctx body) (freeVRegsCached ctx afterBody)
             let saveInstrs = pushCatchSavedRegs ctx liveAtEntry
             let restoreInstrs = allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
             // Ensure normal exits from the try body always pop the catch frame before leaving scope.
@@ -8083,8 +8457,8 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
             // The handler stub pops these to restore register state from before the try
             // (as updated by any collection inside it: "try / catch and the collector").
             let liveAtEntry =
-                Set.union (freeVRegsCached ctx body)
-                    (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue Set.empty)
+                LiveBits.union (freeVRegsCached ctx body)
+                    (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue ctx.LiveRegisters.Empty)
             let saveInstrs = pushCatchSavedRegs ctx liveAtEntry
             let restoreInstrs = allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
             let setup = seqList (
@@ -8562,7 +8936,7 @@ let private checkReferenceUses (funcName: string) (pars: VReg list) (ctx: AllocC
                 match node with
                 | Call(_, f, _, _) when Map.tryFind f ctx.FunctionMaySafepoints = Some false -> None
                 | Call(v, _, _, _) | CallIndirect(v, _, _, _) | CallDirect(v, _, _, _) ->
-                    Some (Set.remove v.Id bodyFree |> typedLiveArray ctx.LiveRegisters)
+                    Some (liveArrayWithout ctx.LiveRegisters bodyFree v)
                 | _ -> None)
             (freeVRegsCached ctx)
             body
@@ -10343,7 +10717,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let popBlock = jitNewBlock cfg
                     let handlerBlock = jitLabel cfg handlerLabel
                     let afterBlock = jitNewBlock cfg
-                    let liveAtEntry = Set.union (freeVRegsCached ctx body) (freeVRegsCached ctx afterBody)
+                    let liveAtEntry = LiveBits.union (freeVRegsCached ctx body) (freeVRegsCached ctx afterBody)
                     for s in pushCatchSavedRegs ctx liveAtEntry do jitFlattenS cfg curBlock s |> ignore
                     jitEmit cfg curBlock (CRaw (X64.subImmBest Reg.RSP CatchFrame.size))
                     jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
@@ -10378,8 +10752,8 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let bodyBlock = jitNewBlock cfg
                     let stubBlock = jitNewBlock cfg
                     let liveAtEntry =
-                        Set.union (freeVRegsCached ctx body)
-                            (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue Set.empty)
+                        LiveBits.union (freeVRegsCached ctx body)
+                            (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue ctx.LiveRegisters.Empty)
                     for s in pushCatchSavedRegs ctx liveAtEntry do jitFlattenS cfg curBlock s |> ignore
                     jitEmit cfg curBlock (CRaw (X64.subImmBest Reg.RSP CatchFrame.size))
                     jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
