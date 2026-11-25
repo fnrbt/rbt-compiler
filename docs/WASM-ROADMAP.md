@@ -1,6 +1,70 @@
 # Browser Wasm: from native exports to a real decoder
 
-**The supervised typed-VM browser decodes `kimono.avif` using the unmodified `@jsquash/avif` 2.1.1 Wasm binary and JS glue.** The page returned 722 × 1024 pixels; the server received 2,957,312 RGBA bytes with SHA-256 `5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6`, identical to the reference. Native `<img>` decoding was not involved. The ordinary synchronous page compiler still rejects a module this large.
+**The supervised typed-VM browser decodes `kimono.avif` using the unmodified `@jsquash/avif` 2.1.1 Wasm binary and JS glue.** The page returned 722 × 1024 pixels; the server received 2,957,312 RGBA bytes with SHA-256 `5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6`, identical to the reference. Native `<img>` decoding was not involved. Since 2026-11-25 it does so as an ordinary page (next section); the supervised path is a test harness.
+
+## Page modules (2026-11-25)
+
+**A page's WebAssembly is admitted, compiled and run as in other browsers.** One admission path
+(`wasm/Validation.fs`) serves pages and the supervised harness; its limits are the
+[JS-API implementation limits](https://webassembly.github.io/spec/js-api/#limits):
+
+| Limit | JS-API | Here | Before |
+|---|---:|---:|---:|
+| Module size | 1 GiB | 1 GiB | 2 MiB source, 64 KB non-data, 256 KB per realm |
+| Types / functions / imports / exports / globals | 1,000,000 each | same | 64 / 64 / 64 / 64 / 64 |
+| Data segments | 100,000 | same | 512 |
+| Table size, entries in one initialization | 10,000,000 | same | 1,024 |
+| Memory (wasm32) | 65,536 pages | 65,536 pages, checked at instantiation | 4 private / 384 exported pages, at compile time |
+| Parameters / results | 1,000 / 1,000 | 1,000 / **1** (no multi-value) | 64 / 1 |
+| Function body | 7,654,321 bytes | same | 128 work units (4,096 per module) |
+| Locals including parameters | 50,000 | same | 64 |
+
+Limits of this engine, rejected with a `CompileError` naming them: more than one result (neither
+tier returns several values), control nesting over 10,000 (both tiers compile structured control
+recursively; measured at that depth), an operand stack over 65,536, more than 16 parameters on a
+function crossing the JS boundary (the facade's invocation packet), import parameters other than
+i32 and results other than i32/f64, export parameters other than i32/i64/f64 and results other
+than i32/i64, non-function imports, and `memory.grow` on exported memory. A module that validates
+but does not fit the code generator (a native frame over 1 MiB, more than 1 GiB of native code)
+is a `CompileError` too. Every MVP numeric opcode is admitted.
+
+Runtime: a page entry has no fuel or work bound (a long-running export is a long-running script;
+the document worker's operation deadline still applies). Its call depth is what the entering
+thread's stack holds at the module's largest frame (`Compile.fs` stackDepthAllowance, 2 MiB kept
+for host code, at most 200,000); overflow is a `RangeError`, never a fault. A memory the module
+keeps is an mmap reservation of its maximum (4 GiB without one), committed on first touch; the
+realm charges it against 1 TiB of address space. An exported memory is a JS ArrayBuffer, one Smi
+per byte in the JS heap: the realm's heap budget (192 MiB of backing, about two 384-page memories)
+is the real limit there, and past it instantiation and `grow` are `RangeError`s. Engines reserve
+4 GiB plus guard pages for every memory; that needs an ArrayBuffer backed by raw bytes outside the
+JS heap, which this runtime does not have yet.
+
+`WebAssembly.compile`, `instantiate(bytes)`, `compileStreaming` and `instantiateStreaming` copy the
+bytes on the page's thread, compile on one process-wide compile thread (units in parallel on the
+worker pool) and settle their promise in a later task of the page: a timer task polls the job,
+waiting at most 4 ms each time, so other tasks run meanwhile. `new WebAssembly.Module` compiles
+synchronously, as the spec says; Chrome caps that at 4 KB on its main thread, Firefox and Safari
+do not, and neither does this engine. A page holds at most 1,024 modules and 1,024 instances (the
+realm frees nothing before the page goes away).
+
+A page module starts on the baseline tier (`WASM_TIER` forces either). The AVIF decoder as an
+ordinary page in the typed-VM document process (Release, server GC, medians of 5,
+`tools/wasm-avif-page-gate.mjs --typed-vm --tier=...`):
+
+| Tier | Compile | First decode (fetch, compile, instantiate, decode) | Warm decode |
+|---|---:|---:|---:|
+| baseline (default) | 0.31 s | 1.72 s | 0.81 s |
+| cps | 3.63 s | 4.94 s | 0.67 s |
+| baseline + tier-up (`WASM_HOT_CALL=2000`, `WASM_HOT_BACKEDGE=20000`; 38 promotions, medians of 3) | 0.33 s | 2.00 s | 0.89 s |
+
+Tier-up compiles its CPS products synchronously on the page's thread, inside the hook; in a Debug
+build that exceeded the document worker's 30 s operation deadline and the worker was killed. It
+needs background compilation (as TurboFan does) before it can be a default.
+
+Tests: `wasm/Program.fs --admission-test` (in the default suite) accepts every limit and rejects
+one past it, and runs the new shapes on both tiers; `tests/compat/test_wasm_async.html` (in
+`tools/wasm-tier-page-gate.mjs`, both installers and tiers). `tools/wasm-avif-page-gate.mjs
+--typed-vm` is now the ordinary page; `--typed-vm --harness` is the old prepared-artifact path.
 
 ## What works, and how we know
 
