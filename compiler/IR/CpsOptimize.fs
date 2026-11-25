@@ -214,6 +214,7 @@ type private Pooled<'T>() =
     member _.Pop() =
         count <- count - 1
         items.[count]
+    member _.Item with get (i: int) = items.[i]
     member _.Reset() =
         System.Array.Clear(items, 0, highWater)
         count <- 0
@@ -378,7 +379,7 @@ let private withinNodeBudget budget expr =
     let mutable nodes = 0L
     not (existsNode (fun _ -> nodes <- nodes + 1L; nodes > budget) expr)
 
-let private iterProgram visit (program: CpsProgram) =
+let inline private iterProgram ([<InlineIfLambda>] visit: CpsExpr -> unit) (program: CpsProgram) =
     let work = ExprStack.Rent()
     let walk expr =
         work.Push expr
@@ -707,16 +708,13 @@ let private mapProgramBodies transform (program: CpsProgram) =
 
 // Plain operands and names used in non-jump positions. The latter matter
 // to escaping continuations, not to value-binding DCE.
-let rec private iterValues (value: CpsValue -> unit) (xs: CpsValue list) =
-    match xs with
-    | [] -> ()
-    | x :: rest ->
-        value x
-        iterValues value rest
-
-let private visitOperands (value: CpsValue -> unit) name e =
-    // No local closure over `value`: this runs at every node.
-    let inline values xs = iterValues value xs
+let inline private visitOperands ([<InlineIfLambda>] value: CpsValue -> unit) ([<InlineIfLambda>] name: Ident -> unit) e =
+    // Inlined into each walk: no closure call per operand.
+    let inline values (xs: CpsValue list) =
+        let mutable rest = xs
+        while not rest.IsEmpty do
+            value rest.Head
+            rest <- rest.Tail
     match e with
     | CpsLetVal(_, v, _) | CpsLetLoad(_, _, _, v, _)
     | CpsLetAllocBox(_, v, _) | CpsLetLoadBox(_, v, _)
@@ -759,18 +757,24 @@ let private collectContinuationFacts (program: CpsProgram) =
         | Escaping -> unsafe.Add name |> ignore
 
     let addDirectCall name =
-        match directCalls.TryGetValue name with
-        | true, count -> directCalls.[name] <- count + 1
-        | false, _ -> directCalls.[name] <- 1
+        let mutable exists = false
+        let count = &System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(directCalls, name, &exists)
+        count <- count + 1
 
-    iterProgram (function
+    // One walk: the names in operand positions are kept and checked against the
+    // definitions once all are known (a use may come before its definition).
+    let operandNames = Pooled<Ident>.Rent()
+    iterProgram (fun node ->
+        match node with
         | CpsLetCont(name, pars, kind, contBody, _) -> addDef name kind pars contBody
         | CpsAppCont(name, _) -> addDirectCall name
-        | _ -> ()) program
-    let markName v =
-        if defs.ContainsKey v then unsafe.Add v |> ignore
-    let markValue = function CpsVar v -> markName v | CpsConst _ -> ()
-    if defs.Count <> 0 then iterProgram (visitOperands markValue markName) program
+        | _ -> ()
+        visitOperands (function CpsVar v -> operandNames.Push v | CpsConst _ -> ()) operandNames.Push node) program
+    if defs.Count <> 0 then
+        for i = 0 to operandNames.Count - 1 do
+            let v = operandNames.[i]
+            if defs.ContainsKey v then unsafe.Add v |> ignore
+    Pooled<_>.Return operandNames
 
     { Defs = defs
       Unsafe = unsafe
@@ -1034,14 +1038,16 @@ let private removeManySubst names subst =
 
 let private collectValueUseCounts (program: CpsProgram) =
     let counts = System.Collections.Generic.Dictionary<Ident, int64>()
+    // One hash lookup per use.
     let addIdent name =
-        match counts.TryGetValue name with
-        | true, count -> counts.[name] <- count + 1L
-        | false, _ -> counts.[name] <- 1L
-    let addValue = function
+        let mutable exists = false
+        let count = &System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(counts, name, &exists)
+        count <- count + 1L
+    let inline addValue value =
+        match value with
         | CpsConst _ -> ()
         | CpsVar v -> addIdent v
-    iterProgram (visitOperands addValue ignore) program
+    iterProgram (fun node -> visitOperands addValue ignore node) program
     counts
 
 let private valueUseCount (counts: System.Collections.Generic.Dictionary<Ident, int64>) name =
