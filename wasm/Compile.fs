@@ -658,9 +658,10 @@ type private TierHook = delegate of nativeint * int64 -> int64
 /// The entry must have the checked internal parameter shape: a host/link body
 /// carries [target; instance; depth; args...] and a side entry carries exactly
 /// [target; instance; depth]. Only the same fixed adapters the module loader
-/// accepts may appear as relocations. Returns the emitted bytes and the
-/// entry's byte offset; the caller owns mapping and budget accounting.
-let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideEntry: bool) : struct (byte[] * int) =
+/// accepts may appear as relocations. Returns the emitted bytes, the entry's
+/// byte offset and the number of argument words the entry reads above
+/// [target; instance; depth]; the caller owns mapping and budget accounting.
+let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideEntry: bool) : struct (byte[] * int * int) =
   LowerToLowIR.isolatedProgramTables (fun () ->
     WasmEngine.WasmPack.install ()
     let _, builtins, linkAddr, importAddr = checkedBuiltins.Value
@@ -677,6 +678,7 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
     let contract = { ProgramOptimizationContract.openWorld with IsPinnedFunction = ((=) root) }
     let low = LowerToLowIR.lowerProgramWithOptimizationContract contract linear false false
     let mutable found = false
+    let mutable argumentWords = 0
     for f in low.Functions do
         if f.Name = root then
             if found || f.ThisParam || f.EnvParam || f.DirectCallAbi then invalidOp "Invalid Wasm tier-up entry"
@@ -689,6 +691,7 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
                     invalidOp "Wasm OSR entry must not declare arguments"
                 if not sideEntry && List.exists (fun (v: LowIR.VReg) -> v.Kind <> ValueKind.Int) rest then
                     invalidOp "Wasm tier-up call entry parameters are not raw integers"
+                argumentWords <- List.length rest
                 found <- true
             | _ -> invalidOp "Wasm tier-up entry is missing its intercepted instance/depth prefix"
     if not found then invalidOp "Wasm tier-up entry was eliminated"
@@ -707,11 +710,11 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
         match Map.tryFind root labels with
         | Some offset when uint offset < uint bytes.Length -> offset
         | _ -> invalidOp "Missing native Wasm tier-up entry"
-    struct (bytes, offset))
+    struct (bytes, offset, argumentWords))
 
 /// One speculative hot-call compilation. Bounded before any translation by
 /// the function's validated entry work and the module's code budget.
-let private compileCallUnit (validated: WasmIR.Module) (index: int) : struct (byte[] * int) voption =
+let private compileCallUnit (validated: WasmIR.Module) (index: int) : struct (byte[] * int * int) voption =
     let charges = WasmEngine.Validation.functionCharges validated
     if index < 0 || index >= charges.Length then ValueNone
     elif charges.[index] <= 0 || charges.[index] > TierUp.MaxSpeculativeWork then ValueNone
@@ -723,7 +726,7 @@ let private compileCallUnit (validated: WasmIR.Module) (index: int) : struct (by
 /// side-entry unit is selected by its own label because its `<main>` is a
 /// dummy; the snapshot must fit the invocation packet the loader reserved.
 let private compileOsrUnit (validated: WasmIR.Module) (site: LoopSite) (ordinal: int) (packetWords: int) :
-        struct (byte[] * int) voption =
+        struct (byte[] * int * int) voption =
     let charges = WasmEngine.Validation.functionCharges validated
     if site.FunctionIndex < 0 || site.FunctionIndex >= charges.Length then ValueNone
     elif charges.[site.FunctionIndex] <= 0 || charges.[site.FunctionIndex] > TierUp.MaxSpeculativeWork then ValueNone
@@ -733,13 +736,23 @@ let private compileOsrUnit (validated: WasmIR.Module) (site: LoopSite) (ordinal:
             ValueSome(compileCpsUnit entry.Module (ValueSome entry.EntryLabel) true)
         | _ -> ValueNone
 
-/// The witness prefix prepended to one published CPS entry. The entry is
+/// The entry adapter prepended to one published CPS entry. The entry is
 /// reached by a tail transfer from the baseline body or the OSR trampoline
 /// with the original checked call frame intact ([rsp]=return address,
-/// [rsp+8]=target, [rsp+16]=instance, [rsp+24]=depth, [rsp+32+]=arguments),
-/// and the CPS function loads every parameter from that frame, so no register
-/// carries an argument. The prefix therefore uses only caller-saved registers
-/// and leaves the frame untouched.
+/// [rsp+8]=target, [rsp+16]=instance, [rsp+24]=depth, [rsp+32+]=arguments).
+///
+/// The CPS body is code of the shared code generator: it reads the pinned
+/// registers (heap base, allocation pointer: `Js.IR.JitConvention`) and does
+/// not preserve the managed caller's registers, which only a `<main>` entry
+/// establishes and saves. Baseline code establishes neither: at the transfer
+/// they hold whatever the managed caller of the baseline trampoline left in
+/// them (a write barrier through a stale heap base wrote a card byte at an
+/// arbitrary address). So the adapter is a main entry of its own: it saves the
+/// managed-preserved registers in the main frame layout, loads the pinned
+/// registers from the instance (the instance is the CPS code's runtime
+/// context), sets EntryRBP like a main entry (and puts the previous value
+/// back on return), copies the checked frame and calls the body, then mirrors
+/// the allocation pointer back and restores the managed registers.
 type private TierEnter =
     { /// Tier-table word index of the (function or loop) record.
       RecordWord: int
@@ -749,18 +762,29 @@ type private TierEnter =
       Ordinal: int }
 
 /// Emit the counter (and, with tracing on, the one-shot first-entry witness)
-/// at the actual published entry. The count is a native atomic increment of
-/// the record's `EnterWord`, so several entry threads and several instances
-/// share it without a managed call. Only when the atomic result shows this is
-/// the first entry and `WASM_TIER_TRACE=1` is the managed hook called; with
-/// tracing off the prefix is a load, a test and one `lock xadd`, and no
-/// trace-only call exists. `bodyOffset` is the root label's offset inside the
-/// compiled bytes that follow the prefix, so the last instruction jumps there
-/// when that offset is not zero.
-let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) : byte[] =
+/// and the entry adapter at the actual published entry. The count is a native
+/// atomic increment of the record's `EnterWord`, so several entry threads and
+/// several instances share it without a managed call. Only when the atomic
+/// result shows this is the first entry and `WASM_TIER_TRACE=1` is the managed
+/// hook called. `bodyOffset` is the root label's offset inside the compiled
+/// bytes that follow the prefix; `argumentWords` the argument words the entry
+/// reads above [target; instance; depth] (0 for an OSR side entry).
+let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) (argumentWords: int) : byte[] =
     let chunk = WasmEngine.BaselineCore.Chunk()
     let through = "tier_enter_through"
-    chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 16y)
+    // Frame of a main entry: [rbp+8]=return address, [rbp+16]=target,
+    // [rbp+24]=instance, [rbp+32]=depth, [rbp+40+8i]=argument i; the
+    // managed-preserved registers at Frame.managedSaveSlot, the caller's
+    // EntryRBP in the slot below them.
+    let instanceSlot = 24
+    let depthSlot = 32
+    let targetSlot = 16
+    let argumentSlot index = 40 + 8 * index
+    let savedEntrySlot = Js.IR.JitConvention.Frame.managedSaveSlot Js.IR.JitConvention.managedPreserved.Length
+    chunk.Emit(X64.push Reg.RBP)
+    chunk.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    for reg in Js.IR.JitConvention.managedPreserved do chunk.Emit(X64.push reg)
+    chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBP (int8 instanceSlot))
     chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 WasmEngine.ToIR.InstanceLayout.HotOffset))
     chunk.Emit(testRegReg Reg.RAX Reg.RAX)
     chunk.Jump(X64.jeRel32 0, through)
@@ -771,7 +795,7 @@ let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) :
     chunk.Emit(testRegReg Reg.RCX Reg.RCX)
     chunk.Jump(X64.jneRel32 0, through)
     if trace then
-        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 16y)
+        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBP (int8 instanceSlot))
         chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RAX (int8 WasmEngine.ToIR.InstanceLayout.HotHookOffset))
         chunk.Emit(testRegReg Reg.RAX Reg.RAX)
         chunk.Jump(X64.jeRel32 0, through)
@@ -780,21 +804,51 @@ let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) :
             ||| (int64 (enter.FunctionIndex &&& 0x3FFFFFFF) <<< 2)
             ||| (int64 enter.Ordinal <<< 32)
         if OperatingSystem.IsWindows() then
-            chunk.Emit(movRegMemDisp8 Reg.RCX Reg.RSP 16y)
+            chunk.Emit(movRegMemDisp8 Reg.RCX Reg.RBP (int8 instanceSlot))
             chunk.Emit(X64.movImm64 Reg.RDX (uint64 request))
         else
-            chunk.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 16y)
+            chunk.Emit(movRegMemDisp8 Reg.RDI Reg.RBP (int8 instanceSlot))
             chunk.Emit(X64.movImm64 Reg.RSI (uint64 request))
+        // The hook thunk aligns the stack itself.
         chunk.Emit(X64.callReg Reg.RAX)
     chunk.Label through
-    // The prefix is prepended to the whole unit image; the entry lives at
-    // `prefix.Length + bodyOffset`, which is exactly `bodyOffset` bytes past
-    // the end of this jmp. The displacement is independent of the mapping
-    // base, so the prefix needs no absolute address.
-    chunk.Emit(X64.jmpRel32 0)
+    // Pinned registers from the instance, the CPS code's runtime context
+    // (`Context.loadPinnedRegsFrom`), then EntryRBP as a main entry sets it.
+    let context = Js.IR.JitConvention.Context.loadFieldBytes
+    chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBP (int8 instanceSlot))
+    chunk.Emit(Js.IR.JitConvention.loadFromBaseBytes Js.IR.JitConvention.heapBase Reg.RAX Js.IR.JitConvention.Context.HeapBase)
+    chunk.Emit(Js.IR.JitConvention.loadFromBaseBytes Js.IR.JitConvention.allocPtr Reg.RAX Js.IR.JitConvention.Context.AllocPtr)
+    chunk.Emit(context Reg.RAX Js.IR.JitConvention.Context.EntryRBP)
+    chunk.Emit(X64.push Reg.RAX)
+    chunk.Emit(X64.cmpImmBest Reg.RAX 0)
+    chunk.Emit(X64.cmove Reg.RAX Reg.RBP)
+    chunk.Emit(Js.IR.JitConvention.Context.storeFieldBytes Js.IR.JitConvention.Context.EntryRBP Reg.RAX)
+    // The copied frame: the body is called with rsp 16-byte aligned before
+    // the call, as a main entry calls it.
+    chunk.Emit(andImm32 Reg.RSP -16)
+    if (argumentWords + 3) % 2 = 1 then chunk.Emit(X64.subImmBest Reg.RSP 8)
+    for index in argumentWords - 1 .. -1 .. 0 do
+        chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBP (int32 (argumentSlot index)))
+        chunk.Emit(X64.push Reg.RAX)
+    for slot in [ depthSlot; instanceSlot; targetSlot ] do
+        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBP (int8 slot))
+        chunk.Emit(X64.push Reg.RAX)
+    let callAt = chunk.Position
+    chunk.Emit(X64.callRel32 0)
+    // RAX holds the result from here on.
+    chunk.Emit(Js.IR.JitConvention.Context.storeFieldBytes Js.IR.JitConvention.Context.AllocPtr Js.IR.JitConvention.allocPtr)
+    chunk.Emit(movRegMemDisp8 Reg.RCX Reg.RBP (int8 savedEntrySlot))
+    chunk.Emit(Js.IR.JitConvention.Context.storeFieldBytes Js.IR.JitConvention.Context.EntryRBP Reg.RCX)
+    for bytes in Js.IR.JitConvention.Frame.restoreManagedPreservedFromBytes Js.IR.JitConvention.framePtr do
+        chunk.Emit bytes
+    for bytes in Js.IR.JitConvention.Frame.leaveBytes do chunk.Emit bytes
+    chunk.Emit(X64.ret ())
     let _, bytes = chunk.Finish()
+    // The prefix is prepended to the whole unit image, so the entry lives at
+    // `bytes.Length + bodyOffset`; the displacement is independent of the
+    // mapping base.
     System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
-        bytes.AsSpan(bytes.Length - 4, 4), int32 bodyOffset)
+        bytes.AsSpan(callAt + 1, 4), int32 (bytes.Length + bodyOffset - (callAt + 5)))
     bytes
 
 /// One executable region shared by a module and all of its live instances.
@@ -961,8 +1015,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
     /// actual entry (and, with tracing on, prints the first one) and then
     /// jumps to the compiled body entry. Returns 0 when the aggregate
     /// retained bytes would pass `MaxEmittedBytes`.
-    member private _.PublishTierEntry(word: int, bytes: byte[], offset: int, enter: TierEnter) : int64 =
-        let prefix = tierEnterPrefix traceTier enter offset
+    member private _.PublishTierEntry(word: int, bytes: byte[], offset: int, argumentWords: int, enter: TierEnter) : int64 =
+        let prefix = tierEnterPrefix traceTier enter offset argumentWords
         let total = prefix.Length + bytes.Length
         let remaining = MaxEmittedBytes - baselineBytes - promotedBytes
         if bytes.Length <= 0 || offset < 0 || uint offset >= uint bytes.Length || total > remaining then
@@ -1006,10 +1060,10 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                             try compileCallUnit validated index
                             with _ -> ValueNone
                         match compiled with
-                        | ValueSome(struct (bytes, offset)) ->
+                        | ValueSome(struct (bytes, offset, argumentWords)) ->
                             let enter =
                                 { RecordWord = record; Kind = 2; FunctionIndex = index; Ordinal = 0 }
-                            let entry = this.PublishTierEntry(record, bytes, offset, enter)
+                            let entry = this.PublishTierEntry(record, bytes, offset, argumentWords, enter)
                             if entry <> 0L && traceTier then
                                 eprintfn "[wasm-tier] promote call FuncId=%d" index
                             entry
@@ -1035,11 +1089,11 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                             try compileOsrUnit validated site ordinal argumentReserve
                             with _ -> ValueNone
                         match compiled with
-                        | ValueSome(struct (bytes, offset)) ->
+                        | ValueSome(struct (bytes, offset, argumentWords)) ->
                             let enter =
                                 { RecordWord = record; Kind = 3
                                   FunctionIndex = site.FunctionIndex; Ordinal = ordinal }
-                            let entry = this.PublishTierEntry(record, bytes, offset, enter)
+                            let entry = this.PublishTierEntry(record, bytes, offset, argumentWords, enter)
                             if entry <> 0L && traceTier then
                                 eprintfn "[wasm-tier] promote backedge FuncId=%d site=%d" site.FunctionIndex site.SiteId
                             entry
