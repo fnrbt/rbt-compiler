@@ -144,13 +144,21 @@ let private indexVariables (cfg: FunCFG) =
             blocks.Add bid
             allDefs.Add(v, blocks)
 
+    // Per block: the variables it defined so far and those it already noted.
+    // Emptied by removing what the last block added: Clear costs the largest
+    // capacity a set ever had, once per block, quadratic on large functions.
     let defined = System.Collections.Generic.HashSet<Var>()
     let seen = System.Collections.Generic.HashSet<Var>()
+    let definedList = ResizeArray<Var>()
+    let seenList = ResizeArray<Var>()
     for KeyValue(bid, block) in cfg.Blocks do
-        defined.Clear()
-        seen.Clear()
+        for v in definedList do defined.Remove v |> ignore
+        for v in seenList do seen.Remove v |> ignore
+        definedList.Clear()
+        seenList.Clear()
         let note var =
             if not (defined.Contains var) && seen.Add var then
+                seenList.Add var
                 match uses.TryGetValue var with
                 | true, blocks -> blocks.Add bid
                 | _ ->
@@ -159,7 +167,7 @@ let private indexVariables (cfg: FunCFG) =
                     uses.Add(var, blocks)
         for stmt in block.Stmts do
             iterStmtUseVars note stmt
-            iterStmtDefVars (fun v -> defined.Add v |> ignore) stmt
+            iterStmtDefVars (fun v -> if defined.Add v then definedList.Add v) stmt
         iterTermVars note block.Term
     let noteDef bid v = if uses.ContainsKey v then addDef bid v
     for p in cfg.Params do noteDef cfg.Entry p
