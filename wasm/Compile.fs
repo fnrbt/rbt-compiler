@@ -130,11 +130,16 @@ type private CompiledUnit =
       Labels: Map<string, int>
       Root: string }
 
-/// One closed unit through the checked CPS pipeline to native code. Everything
-/// checked here depends on the unit alone, so units can be compiled in any
-/// order and on any thread: the passes keep their per-compilation state per thread.
-let private compileUnitCode profile (ticks: int64[]) frameObserver backend builtins (types: Wasm.FuncType[]) (typeIds: int[]) i (unit: HL.Module) =
-  LowerToLowIR.isolatedProgramTables (fun () ->
+/// One closed unit, translated here, through the checked CPS pipeline to
+/// native code. Everything checked here depends on the unit alone, so units
+/// can be compiled in any order and on any thread: translation reads only the
+/// validated module, and the passes keep their per-compilation state per thread.
+/// Optimized from its first call: unoptimized (tier-0) code reports every local
+/// live until the method returns, which kept the HL unit and the CPS, linear and
+/// LowIR programs of a large unit alive together while the later stages ran.
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)>]
+let private compileUnitStages profile (ticks: int64[]) frameObserver backend builtins (types: Wasm.FuncType[]) (typeIds: int[]) (units: ValidatedUnits) i =
+    let unit = timed profile ticks 0 (fun () -> units.Translate i)
     let cps = timed profile ticks 1 (fun () -> Pipeline.compile unit)
     let linear = timed profile ticks 2 (fun () -> Linearity.linearizeProgram cps)
     // The binding is closed; any continuations subsequently lifted by
@@ -160,7 +165,11 @@ let private compileUnitCode profile (ticks: int64[]) frameObserver backend built
     if not found then invalidOp "Wasm link entry was eliminated"
     let bytes, patches, labels =
         timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver)
-    { Bytes = bytes; Patches = patches; Labels = labels; Root = root })
+    { Bytes = bytes; Patches = patches; Labels = labels; Root = root }
+
+let private compileUnitCode profile (ticks: int64[]) frameObserver backend builtins types typeIds units i =
+    LowerToLowIR.isolatedProgramTables (fun () ->
+        compileUnitStages profile ticks frameObserver backend builtins types typeIds units i)
 
 /// In unit order: charge the module's native code budget, check the unit's
 /// relocations and entries, and emit it. Returns the new total.
@@ -194,9 +203,10 @@ let private emitUnit (output: BinaryWriter option) (chunks: struct (byte[] * int
 /// Threads that compile the units of one module (WASM_COMPILE_WORKERS, 1 = the
 /// serial loop on the calling thread). Units are emitted in unit order, so the
 /// output does not depend on the count. The default stops at 4: the compiler
-/// allocates about 10 GB per AVIF decoder module and, under workstation GC,
-/// collections (which stop every worker) take most of the gain of more threads.
-let private compileWorkers =
+/// allocates about 10 GB per AVIF decoder module, and every collection stops
+/// every worker (the bounded compiler job runs with server GC, one heap per
+/// worker: EngineProcessSupervisor).
+let compileWorkerCount =
     match Int32.TryParse(Environment.GetEnvironmentVariable "WASM_COMPILE_WORKERS") with
     | true, n when n >= 1 -> min n 64
     | _ -> max 1 (min Environment.ProcessorCount 4)
@@ -213,7 +223,7 @@ let private processCounters () =
             Threading.Monitor.LockContentionCount)
 
 let private printStageProfile (ticks: int64[]) total maxFrameBytes workers (wallMs: float) (struct (cpu0: float, pause0: float, contention0: int64)) =
-    let stages = [| "translateValidatedUnits"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgramWithOptimizationContract"; "LowCodeGen.compileProgramToBytesWithLabels" |]
+    let stages = [| "translateValidatedUnit"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgramWithOptimizationContract"; "LowCodeGen.compileProgramToBytesWithLabels" |]
     for i = 0 to stages.Length - 1 do
         eprintfn "[wasm-compile] stage=%s ms=%.3f" stages.[i] (System.Diagnostics.Stopwatch.GetElapsedTime(0L, ticks.[i]).TotalMilliseconds)
     eprintfn "[wasm-compile] workers=%d wall_ms=%.3f (stage times are summed over workers)" workers wallMs
@@ -221,25 +231,32 @@ let private printStageProfile (ticks: int64[]) total maxFrameBytes workers (wall
     eprintfn "[wasm-compile] cpu_ms=%.0f gc_pause_ms=%.0f lock_contentions=%d" (cpu - cpu0) (pause - pause0) (contention - contention0)
     eprintfn "[wasm-compile] emitted_bytes=%d max_native_frame_bytes=%d" total maxFrameBytes
 
-/// Compile units on `workers` threads. Translation stays serial (the units come
-/// from one enumerator, taken under the lock); compilation runs in parallel at
-/// most `window` units ahead of the writer; this thread emits the results
-/// strictly in unit order. A failure is reported for the lowest unit that fails,
-/// after every unit before it was emitted, exactly as the serial loop would: the
-/// units after it are discarded.
-let private parallelUnits profile (ticks: int64[]) workers (units: Collections.Generic.IEnumerator<HL.Module>) count
+/// Compile units on `workers` threads, largest first: the workers take the
+/// units in decreasing order of their size estimate, each translating and
+/// compiling its unit, so the longest units start at once and the small ones
+/// fill the end. This thread emits the results strictly in unit order (a
+/// compiled unit is small, so every result may wait for its turn). A failure
+/// is reported for the lowest unit that fails, after every unit before it was
+/// emitted, exactly as the serial loop would: the units after it are discarded
+/// (and once a unit has failed, no unit after it is started).
+let private parallelUnits profile (ticks: int64[]) (started: int64) workers (units: ValidatedUnits) count
                           (emit: int -> int -> CompiledUnit -> int) builtins (types: Wasm.FuncType[]) (typeIds: int[]) =
     let gate = obj()
-    let window = max 64 (16 * workers)
+    let sizes = Array.init count units.SizeEstimate
+    let order = Array.init count id |> Array.sortBy (fun i -> struct (-sizes.[i], i))
     let results = Array.zeroCreate<CompiledUnit> count
     let failures = Array.zeroCreate<Runtime.ExceptionServices.ExceptionDispatchInfo> count
     let ready = Array.zeroCreate<bool> count
     let next = ref 0
-    let emitted = ref 0
-    let stop = ref false
+    let lowestFailure = ref count
     let fatal = ref (null: Runtime.ExceptionServices.ExceptionDispatchInfo)
     let workerTicks = Array.init workers (fun _ -> if profile then Array.zeroCreate 5 else Array.empty)
     let maxFrames = Array.zeroCreate<int> workers
+    // Profile only: when each unit ran and on which worker.
+    let unitStart = if profile then Array.zeroCreate<int64> count else Array.empty
+    let unitEnd = if profile then Array.zeroCreate<int64> count else Array.empty
+    let unitWorker = if profile then Array.zeroCreate<int> count else Array.empty
+    let scheduled = Diagnostics.Stopwatch.GetTimestamp()
     let work w () =
         try
             let ticks = workerTicks.[w]
@@ -248,32 +265,24 @@ let private parallelUnits profile (ticks: int64[]) workers (units: Collections.G
             let backend = X64Backend() :> IBackend
             let mutable running = true
             while running do
-                let mutable index = -1
-                let mutable unit = Unchecked.defaultof<HL.Module>
-                let mutable failure = null
-                Threading.Monitor.Enter gate
-                try
-                    while not stop.Value && next.Value < count && next.Value >= emitted.Value + window do
-                        Threading.Monitor.Wait gate |> ignore
-                    if stop.Value || next.Value >= count then running <- false
-                    else
-                        index <- next.Value
-                        next.Value <- index + 1
-                        try
-                            if not (timed profile ticks 0 (fun () -> units.MoveNext())) then invalidOp "Missing Wasm function unit"
-                            unit <- units.Current
-                        with ex ->
-                            failure <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex
-                            next.Value <- count // no unit after one that cannot be translated
-                finally Threading.Monitor.Exit gate
-                if running then
+                let slot = Threading.Interlocked.Increment(&next.contents) - 1
+                if slot >= count then running <- false
+                else
+                    let index = order.[slot]
                     let mutable compiled = Unchecked.defaultof<CompiledUnit>
-                    if isNull failure then
-                        try compiled <- compileUnitCode profile ticks observer backend builtins types typeIds index unit
+                    let mutable failure = null
+                    if index < Threading.Volatile.Read(&lowestFailure.contents) then
+                        if profile then
+                            unitStart.[index] <- Diagnostics.Stopwatch.GetTimestamp()
+                            unitWorker.[index] <- w
+                        try compiled <- compileUnitCode profile ticks observer backend builtins types typeIds units index
                         with ex -> failure <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex
+                        if profile then unitEnd.[index] <- Diagnostics.Stopwatch.GetTimestamp()
                     lock gate (fun () ->
                         results.[index] <- compiled
                         failures.[index] <- failure
+                        if not (isNull failure) && index < lowestFailure.Value then
+                            Threading.Volatile.Write(&lowestFailure.contents, index)
                         ready.[index] <- true
                         Threading.Monitor.PulseAll gate)
             maxFrames.[w] <- maxFrame.Value
@@ -283,6 +292,7 @@ let private parallelUnits profile (ticks: int64[]) workers (units: Collections.G
                 Threading.Monitor.PulseAll gate)
     let threads = ResizeArray<Threading.Thread>(workers)
     let mutable total = 0
+    let mutable emitTicks = 0L
     try
         for w = 0 to workers - 1 do
             let thread = Threading.Thread(work w, WorkerStackBytes)
@@ -302,20 +312,38 @@ let private parallelUnits profile (ticks: int64[]) workers (units: Collections.G
                     failure <- failures.[i]
                     results.[i] <- Unchecked.defaultof<CompiledUnit>
                     failures.[i] <- null
-                    emitted.Value <- i + 1
-                    Threading.Monitor.PulseAll gate
                 else failure <- fatal.Value
             finally Threading.Monitor.Exit gate
             if not (isNull failure) then failure.Throw()
+            let emitStart = if profile then Diagnostics.Stopwatch.GetTimestamp() else 0L
             total <- emit total i compiled
+            if profile then emitTicks <- emitTicks + Diagnostics.Stopwatch.GetTimestamp() - emitStart
     finally
-        lock gate (fun () ->
-            stop.Value <- true
-            Threading.Monitor.PulseAll gate)
+        // Stop the workers: every unit not yet started is past the end.
+        Threading.Interlocked.Exchange(&next.contents, count) |> ignore
         for thread in threads do thread.Join()
     if profile then
         for w in workerTicks do
             for s = 0 to ticks.Length - 1 do ticks.[s] <- ticks.[s] + w.[s]
+        let ms (t: int64) = Diagnostics.Stopwatch.GetElapsedTime(started, t).TotalMilliseconds
+        let dur i = Diagnostics.Stopwatch.GetElapsedTime(unitStart.[i], unitEnd.[i]).TotalMilliseconds
+        let firstStart = Array.min unitStart
+        let lastEnd = Array.max unitEnd
+        let emitted = Diagnostics.Stopwatch.GetTimestamp()
+        eprintfn "[wasm-compile] schedule: setup_ms=%.1f first_unit_start_ms=%.1f last_unit_end_ms=%.1f emit_done_ms=%.1f emit_busy_ms=%.1f"
+            (ms scheduled) (ms firstStart) (ms lastEnd) (ms emitted)
+            (Diagnostics.Stopwatch.GetElapsedTime(0L, emitTicks).TotalMilliseconds)
+        for w = 0 to workers - 1 do
+            let mine = [| for i in 0 .. count - 1 do if unitWorker.[i] = w && unitEnd.[i] <> 0L then yield i |]
+            let busy = mine |> Array.sumBy dur
+            let finish = if mine.Length = 0 then firstStart else mine |> Array.map (fun i -> unitEnd.[i]) |> Array.max
+            eprintfn "[wasm-compile] worker=%d units=%d busy_ms=%.1f finished_ms=%.1f" w mine.Length busy (ms finish)
+        let rank = Array.zeroCreate<int> count
+        order |> Array.iteri (fun r i -> rank.[i] <- r)
+        let slowest = Array.init count id |> Array.sortBy (fun i -> -dur i) |> Array.truncate 12
+        for i in slowest do
+            eprintfn "[wasm-compile] unit=%d size=%d size_rank=%d worker=%d start_ms=%.1f ms=%.1f"
+                i sizes.[i] rank.[i] unitWorker.[i] (ms unitStart.[i]) (dur i)
     total, Array.max maxFrames
 
 let inline private checkedUnits profile (output: BinaryWriter option) builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: WasmIR.Module) =
@@ -326,8 +354,9 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
     let ticks = if profile then Array.zeroCreate 5 else Array.empty
     let started = System.Diagnostics.Stopwatch.GetTimestamp()
     let counters = if profile then processCounters () else struct (0.0, 0.0, 0L)
-    use units = timed profile ticks 0 (fun () -> (translateValidatedUnits validated).GetEnumerator())
-    let workers = min compileWorkers (max 1 count)
+    let units = timed profile ticks 0 (fun () -> ValidatedUnits validated)
+    if units.Count <> count then invalidOp "Inconsistent Wasm function units"
+    let workers = min compileWorkerCount (max 1 count)
     let total, maxFrameBytes =
         if workers = 1 then
             let backend = X64Backend() :> IBackend
@@ -335,13 +364,11 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
             let frameObserver = frameObserverFor profile maxFrame
             let mutable total = 0
             for i = 0 to count - 1 do
-                if not (timed profile ticks 0 (fun () -> units.MoveNext())) then invalidOp "Missing Wasm function unit"
-                let compiled = compileUnitCode profile ticks frameObserver backend builtins types typeIds i units.Current
+                let compiled = compileUnitCode profile ticks frameObserver backend builtins types typeIds units i
                 total <- emitUnit output chunks linkAddr importAddr total i compiled
             total, maxFrame.Value
         else
-            parallelUnits profile ticks workers units count (emitUnit output chunks linkAddr importAddr) builtins types typeIds
-    if timed profile ticks 0 (fun () -> units.MoveNext()) then invalidOp "Extra Wasm function unit"
+            parallelUnits profile ticks started workers units count (emitUnit output chunks linkAddr importAddr) builtins types typeIds
     if profile then
         let wall = System.Diagnostics.Stopwatch.GetElapsedTime(started, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds
         printStageProfile ticks total maxFrameBytes workers wall counters
