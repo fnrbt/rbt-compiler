@@ -125,10 +125,33 @@ let private hardExit (code: int) : unit =
     with _ ->
         System.Diagnostics.Process.GetCurrentProcess().Kill()
 
+/// One running execution budget: its timer, the budget left and when the
+/// current running stretch began (Stopwatch ticks).
+[<ReferenceEquality>]
+type private ExecutionBudget =
+    { Timer: System.Threading.Timer
+      mutable RemainingMs: int64
+      mutable RunningSince: int64 }
+
+/// The budgets of the JIT executions on this thread (nested executions each
+/// own one) and how deep a host-work pause is.
+type private ThreadExecutionBudgets() =
+    member val Active = System.Collections.Generic.List<ExecutionBudget>()
+    member val PauseDepth = 0 with get, set
+
+let private threadExecutionBudgets =
+    new System.Threading.ThreadLocal<ThreadExecutionBudgets>(fun () -> ThreadExecutionBudgets())
+
+/// A budget ended on another thread than the one it began on stays in the list
+/// of its first thread with its timer disposed.
+let private changeBudgetTimer (budget: ExecutionBudget) (dueMs: int64) =
+    try budget.Timer.Change(dueMs, -1L) |> ignore
+    with :? ObjectDisposedException -> ()
+
 /// Each invocation owns its own timer, including when JIT execution is nested.
 /// The native caller already knows it is executing baseline code; managed callers
 /// keep their existing baseline-active gate in withBaselineExecutionTimeout.
-/// The handle contains only a managed Timer; it never refers to the JS heap.
+/// The handle contains only managed state (a Timer); it never refers to the JS heap.
 let beginBaselineExecutionTimeout (label: string) : int64 =
     let timeoutMs = configuredBaselineExecutionTimeoutMs ()
     if timeoutMs <= 0 then 0L
@@ -146,10 +169,18 @@ let beginBaselineExecutionTimeout (label: string) : int64 =
                     // Leave without the runtime's shutdown.
                     hardExit 124),
                 null,
-                timeoutMs,
+                System.Threading.Timeout.Infinite,
                 System.Threading.Timeout.Infinite)
+        let budget =
+            { Timer = timer
+              RemainingMs = int64 timeoutMs
+              RunningSince = System.Diagnostics.Stopwatch.GetTimestamp() }
         try
-            let handle = GCHandle.Alloc(timer)
+            let handle = GCHandle.Alloc(budget)
+            threadExecutionBudgets.Value.Active.Add budget
+            // Inside a host-work pause (a script started by host work), the budget
+            // starts running when the pause ends.
+            if threadExecutionBudgets.Value.PauseDepth = 0 then timer.Change(int64 timeoutMs, -1L) |> ignore
             int64 (GCHandle.ToIntPtr(handle))
         with _ ->
             timer.Dispose()
@@ -159,9 +190,37 @@ let endBaselineExecutionTimeout (token: int64) : unit =
     if token <> 0L then
         let handle = GCHandle.FromIntPtr(nativeint token)
         try
-            (handle.Target :?> System.Threading.Timer).Dispose()
+            let budget = handle.Target :?> ExecutionBudget
+            threadExecutionBudgets.Value.Active.Remove budget |> ignore
+            budget.Timer.Dispose()
         finally
             handle.Free()
+
+/// Run host work that JS called synchronously (compiling a WebAssembly module)
+/// outside the execution budgets of the JIT executions on this thread. The
+/// budget bounds JS that cannot be interrupted; the host work has its own
+/// bounds (input and code budgets), and its time depends on the machine and on
+/// how warm the process is (a fresh document process compiles the compiler's
+/// own methods first). Every budget keeps what it had left when the work began.
+let withoutExecutionBudget (work: unit -> 'T) : 'T =
+    let active = threadExecutionBudgets.Value.Active
+    let depth = threadExecutionBudgets.Value.PauseDepth
+    if depth = 0 then
+        let now = System.Diagnostics.Stopwatch.GetTimestamp()
+        for budget in active do
+            changeBudgetTimer budget -1L
+            let ranMs = (now - budget.RunningSince) * 1000L / System.Diagnostics.Stopwatch.Frequency
+            budget.RemainingMs <- max 1L (budget.RemainingMs - ranMs)
+    threadExecutionBudgets.Value.PauseDepth <- depth + 1
+    try
+        work ()
+    finally
+        threadExecutionBudgets.Value.PauseDepth <- depth
+        if depth = 0 then
+            let now = System.Diagnostics.Stopwatch.GetTimestamp()
+            for budget in active do
+                budget.RunningSince <- now
+                changeBudgetTimer budget budget.RemainingMs
 
 let private withBaselineExecutionTimeout (label: string) (body: unit -> 'T) : 'T =
     let token =
