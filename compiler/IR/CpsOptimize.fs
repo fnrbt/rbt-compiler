@@ -1348,10 +1348,12 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
         let sw =
             if trace then Some(System.Diagnostics.Stopwatch.StartNew())
             else None
+        let allocated = if trace then System.GC.GetAllocatedBytesForCurrentThread() else 0L
         let result = apply()
         match sw with
         | Some timer ->
-            eprintfn "[cps-opt-pass] iter=%d pass=%s ms=%d %s" iteration name timer.ElapsedMilliseconds (describe result)
+            eprintfn "[cps-opt-pass] iter=%d pass=%s ms=%d alloc_kb=%d %s" iteration name timer.ElapsedMilliseconds
+                ((System.GC.GetAllocatedBytesForCurrentThread() - allocated) / 1024L) (describe result)
         | None -> ()
         result
 
