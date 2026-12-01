@@ -1,6 +1,6 @@
 # Browser Wasm: from native exports to a real decoder
 
-**The supervised typed-VM browser decodes `kimono.avif` using the unmodified `@jsquash/avif` 2.1.1 Wasm binary and JS glue.** The page returned 722 × 1024 pixels; the server received 2,957,312 RGBA bytes with SHA-256 `5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6`, identical to the reference. Native `<img>` decoding was not involved. Since 2026-11-25 it does so as an ordinary page (next section); the supervised path is a test harness.
+**An ordinary page in the typed-VM browser decodes `kimono.avif` with the unmodified `@jsquash/avif` 2.1.1 Wasm binary and JS glue.** The page returned 722 × 1024 pixels; the server received all 2,957,312 RGBA bytes with reference SHA-256 `5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6`. No native `<img>` decoder or prepared Wasm artifact is needed. The separate supervised harness still tests the prepared-artifact path.
 
 ## Page modules (2026-11-25)
 
@@ -65,6 +65,8 @@ Tests: `wasm/Program.fs --admission-test` (in the default suite) accepts every l
 one past it, and runs the new shapes on both tiers; `tests/compat/test_wasm_async.html` (in
 `tools/wasm-tier-page-gate.mjs`, both installers and tiers). `tools/wasm-avif-page-gate.mjs
 --typed-vm` is now the ordinary page; `--typed-vm --harness` is the old prepared-artifact path.
+
+Integration check at `94113e93`: the ordinary-page AVIF output matched the reference, and the tier gate passed 27/27 twice with a matching engine snapshot. The first-decode column above includes compilation; do not add the two timings.
 
 ## What works, and how we know
 
