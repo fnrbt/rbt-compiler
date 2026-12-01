@@ -5335,6 +5335,13 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "decode") (JsHeap.nameLiteral "HTMLImageElement.decode") imageDecode
     |> JsObjectDef.value
     |> ignore
+    if vmMode = JsHeap.bool true then
+        let currentSrc = JsHeap.get vmOperations (JsHeap.nameLiteral "imageCurrentSrc")
+        let imageCurrentSrc (thisArg: JsHeap.Value) = JsHeap.call1 currentSrc vmOperations thisArg
+        JsObjectDef.ofValue<ThinHTMLElementBrand> protoImage
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "currentSrc") (JsHeap.functionValue imageCurrentSrc (JsHeap.nameLiteral "HTMLImageElement.currentSrc.get")) true true
+        |> JsObjectDef.value
+        |> ignore
     publishInterface (JsHeap.nameLiteral "HTMLImageElement") htmlImage
     JsHeap.defineOwnData table (JsHeap.nameLiteral "img") protoImage |> ignore
     let ctorUList (thisArg: JsHeap.Value) = thisArg

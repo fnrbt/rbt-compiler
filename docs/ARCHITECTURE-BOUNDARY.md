@@ -203,6 +203,9 @@ read `engine/ResourceStore.fs` only; both builds run the same code.
   and never reads pixels. In the VM the completion crosses on the existing host-query path: query 7 is now a poll
   (12 = loading; 7 = handle, width, height; 10 = a body chain with the content type; 2 = failure), made by
   `settle` only; query 8 (image size) is gone, and the JS image state reads the store.
+  On VM pages, `img.src` reflects the authored fallback resolved against the document base.
+  `img.currentSrc` reads the resolved URL of the image's current request on its shared node
+  (empty when there is no current request). Reading it does not select a candidate or query the host.
 - **Iframes.** .NET: the host fetches the HTML (`IframeLoader.tryLoadText`; in the background, or at once in
   synchronous mode and replay) and the engine parses it (`ResourceStore.deliverDocument`: DOM, `<style>` text,
   no quirks, as IframeLoader did). VM: the document prepares its frames itself (`VmDocument.refreshResources`,
