@@ -65,6 +65,9 @@ let private baselineV4DeferBodiesForSourceLength (sourceLength: int) =
             | true, threshold when threshold >= 0 -> sourceLength >= threshold
             | _ -> sourceLength >= defaultThreshold
 
+let private parseForBaseline (source: string) =
+    parsePage (baselineV4DeferBodiesForSourceLength source.Length) source
+
 /// Page scripts at least this long are parsed on a worker thread while earlier
 /// scripts run.
 let private preparseMinLength = 500_000
@@ -83,7 +86,7 @@ let preparsePageScripts (sources: seq<string>) =
                 fun src ->
                     System.Threading.Tasks.Task.Run(
                         System.Func<Result<Js.Lang.Ast.Program, exn>>(fun () ->
-                            try Ok (parse src)
+                            try Ok (parseForBaseline src)
                             with ex -> Error ex)))
             |> ignore
 
@@ -103,7 +106,7 @@ let private parseWithPreparseCache (profileEnabled: bool) (source: string) =
             | Ok ast -> ast
             | Error ex -> raise ex)
     | false, _ ->
-        measurePreparseTicks profileEnabled (fun () -> parse source)
+        measurePreparseTicks profileEnabled (fun () -> parseForBaseline source)
 
 // ============================================================================
 // Builtin Registry Bridge
@@ -2534,7 +2537,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
     let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     logHlCpsStage "before-parse"
-    let ast = parse source
+    let ast, _ = parseWithPreparseCache false source
     logHlCpsStage "after-parse"
     let directOptimizing = (not useBaselineJIT) && directOptimizingEntryEnabled ()
     let preferBuiltinNamedGet = directOptimizing
@@ -3161,14 +3164,14 @@ let private compileBaselineAstOrHl
 let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let compile () =
         activeLazyJit <- Some jit
-        let profileEnabled = baselineV4ProfileEnabled()
-        let sourceStart =
-            if profileEnabled then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
-        let compileShapes = createCompileShapeRegistry ()
-        let ast, parseTicks = parseWithPreparseCache profileEnabled source
         // JS_JSIR_HL_FRONTEND=1 (test-only, A2 differential harness) forces the
         // hl-cps branch so the JsIR→HL front-end probe can engage under --baseline.
         if useBaselineJIT && baselineCompilerEnabled() && not (jsIrHlFrontendOverride ()) then
+            let profileEnabled = baselineV4ProfileEnabled()
+            let sourceStart =
+                if profileEnabled then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
+            let compileShapes = createCompileShapeRegistry ()
+            let ast, parseTicks = parseWithPreparseCache profileEnabled source
             let result, baselineTicks =
                 measureCompileTicks profileEnabled (fun () ->
                     compileBaselineAstOrHl
@@ -3204,8 +3207,8 @@ let initDynCompile (jit: JitCompiler) =
         Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
         try
             try
-                let parsed, _ = parseWithPreparseCache false source
-                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredReturn (direct <> 0L) (strict <> 0L) parsed
+                let parsed = Js.Lang.Parser.parseEval (strict <> 0L) source
+                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody (direct <> 0L) (strict <> 0L) parsed
                 int64 (compileBaselineV4 jit (createCompileShapeRegistry ())
                             (baselineV4DeferBodiesForSourceLength source.Length) (pageTiering jit) ast)
             with ex ->
@@ -3516,7 +3519,7 @@ let compileWithBuiltinAccess (forceBaseline: bool) (jit: JitCompiler) (source: s
     try
         let compile () =
             let sw0 = System.Diagnostics.Stopwatch.StartNew()
-            let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
+            let ast = parse source |> Js.Lang.Ast.rewriteBuiltins Js.Lang.Parser.parseDeferredBody
             let tParse = sw0.ElapsedMilliseconds
             if useBaselineJIT then
                 let compileShapes = createCompileShapeRegistry ()

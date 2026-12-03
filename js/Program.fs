@@ -744,7 +744,6 @@ let resetEngineForTesting () =
     Js.Object.Shape.registry <- Js.Object.Shape.ShapeRegistry()
     Js.Runtime.FuncTable.reset()
     Js.IR.LowerToLowIR.resetProcessLocalStateForTesting()
-    Js.Compile.JsAstToJsIR.resetProcessLocalStateForTesting()
     Js.Compile.JsIRToHL.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()

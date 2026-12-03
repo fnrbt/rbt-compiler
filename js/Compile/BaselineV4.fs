@@ -35,8 +35,8 @@ type private CompileProfileAccumulator = {
     mutable NestedFunctionWriteTicks: int64
 }
 
-// First-call timings only. The layout was already analyzed when the enclosing
-// script was compiled; preparation here is stack sizing, bindings and emitter setup.
+// First-call timings only. Preparation includes materializing cold syntax and
+// its concrete layout, sizing the stack and setting up the emitter.
 type private LazyBodyProfile = {
     mutable Prepared: int64
     mutable Emitted: int64
@@ -212,12 +212,12 @@ and private BindingRef =
     | Global
 
 and private FunctionLayout = {
-    Id: int
     Function: FuncDef option
     Tiering: TieringOptions option
     Locals: HashSet<string>
     CapturedLocals: HashSet<string>
     EnvSlots: System.Collections.Generic.Dictionary<string, int>
+    ParentEnvs: System.Collections.Generic.Dictionary<string, int> list
     Bindings: System.Collections.Generic.Dictionary<string, BindingRef>
     Children: FunctionLayout array
     ChildByFunction: System.Collections.Generic.Dictionary<FuncDef, FunctionLayout>
@@ -1048,7 +1048,6 @@ let private collectRootDecls (body: Stmt list) =
 
 
 type private RawFunctionLayout = {
-    Id: int
     Fn: FuncDef option
     Locals: HashSet<string>
     DirectRefs: HashSet<string>
@@ -1062,17 +1061,15 @@ type private LayoutWork =
     | FinishLayout of RawFunctionLayout
 
 
-let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (body: Stmt list) =
+let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<string>) (body: Stmt list) =
     // Allocate the child array on entry; publish upward captures only on exit.
     let root = Array.zeroCreate<RawFunctionLayout> 1
     let work = Stack<LayoutWork>()
-    work.Push(VisitLayout(root, 0, None))
+    work.Push(VisitLayout(root, 0, rootFunction))
     while work.Count > 0 do
         match work.Pop() with
         | VisitLayout(target, slot, fnOpt) ->
             let body = match fnOpt with Some fn -> fn.Body | None -> body
-            let id = nextId.Value
-            nextId.Value <- id + 1
             let childFns, refs, bodyDecls = collectLayoutBodyInfo body
             let locals =
                 match fnOpt with
@@ -1088,7 +1085,7 @@ let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (bod
             for name in directRefs do
                 if not (locals.Contains name) then upwardRefs.Add name |> ignore
             let node = {
-                Id = id; Fn = fnOpt; Locals = locals; DirectRefs = directRefs
+                Fn = fnOpt; Locals = locals; DirectRefs = directRefs
                 UpwardRefs = upwardRefs; CapturedLocals = newNameHashSet(); Children = children
             }
             target.[slot] <- node
@@ -1103,10 +1100,10 @@ let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (bod
                     else node.UpwardRefs.Add name |> ignore
     root.[0]
 
-let private buildFunctionLayouts tiering rootRaw =
+let private buildFunctionLayouts tiering parentEnvs rootRaw =
     let root = Array.zeroCreate<FunctionLayout> 1
     let work = Stack<struct (Dictionary<string, int> list * RawFunctionLayout * FunctionLayout array * int * Dictionary<FuncDef,FunctionLayout> option)>()
-    work.Push(struct ([], rootRaw, root, 0, None))
+    work.Push(struct (parentEnvs, rootRaw, root, 0, None))
     while work.Count > 0 do
         let struct (ancestors, raw, target, slot, parentIndex) = work.Pop()
         let envSlots = System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
@@ -1138,12 +1135,12 @@ let private buildFunctionLayouts tiering rootRaw =
         let children = Array.zeroCreate raw.Children.Length
         let childByFunction = Dictionary<FuncDef, FunctionLayout>(HashIdentity.Reference)
         let layout = {
-            Id = raw.Id
             Function = raw.Fn
             Tiering = tiering
             Locals = raw.Locals
             CapturedLocals = raw.CapturedLocals
             EnvSlots = envSlots
+            ParentEnvs = ancestors
             Bindings = bindings
             Children = children
             ChildByFunction = childByFunction
@@ -1158,7 +1155,6 @@ let private buildFunctionLayouts tiering rootRaw =
     root.[0]
 
 let private analyzeProgram tiering (program: Program) =
-    let nextId = ref 0
     let rootDecls, rootVars = collectRootDecls program.Body
     let rootGlobalVars =
         match program.Kind with
@@ -1171,8 +1167,8 @@ let private analyzeProgram tiering (program: Program) =
             globals
         | Module -> emptyNameHashSet()
     let rootLocals = differenceNameHashSet rootDecls rootGlobalVars
-    let raw = analyzeFunctionTree nextId rootLocals program.Body
-    buildFunctionLayouts tiering raw
+    let raw = analyzeFunctionTree None rootLocals program.Body
+    buildFunctionLayouts tiering [] raw
 
 /// Each operand runs above a known number of values already on the eval
 /// stack. Propagate that offset downwards and take a single global maximum.
@@ -8237,7 +8233,7 @@ and private registerDeferredFunctionBody
     (funcIdx: int)
     (fn: FuncDef)
     (layout: FunctionLayout) =
-    let functionName = fn.Name |> Option.defaultValue (sprintf "<b4-lazy-%d>" layout.Id)
+    let functionName = fn.Name |> Option.defaultValue (sprintf "<b4-lazy-%d>" fn.FuncId)
     pendingLazyFunctions.[funcIdx] <- {
         LazyJit = jit
         Fn = fn
@@ -8265,14 +8261,16 @@ and private compileFunctionBodyIntoSlot
     (fn: FuncDef)
     (layout: FunctionLayout)
     (activationLazy: bool) = Emission (seq {
-    // Layout already saw the deferred binding reads. Before sizing this frame
-    // (eagerly or from the first-call stub), replace the sole return with the
-    // ordinary expression. Use that same body for emission and tier-up.
-    let fn =
-        match fn.Body with
-        | [SDeferredReturn deferred] ->
-            { fn with Body = [SReturn(Some(JsAstToJsIR.materializeDeferredReturn deferred))] }
-        | _ -> fn
+    // First use discovers this frame's locals, suspension sites and child
+    // functions. The installed parent chain cannot change: the summary already
+    // reserved every outward capture there.
+    let concrete = materializeFunction fn
+    let layout =
+        if obj.ReferenceEquals(concrete,fn) then layout
+        else
+            analyzeFunctionTree (Some concrete) layout.Locals concrete.Body
+            |> buildFunctionLayouts layout.Tiering layout.ParentEnvs
+    let fn = concrete
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     // A generator is suspendable: one code blob, a normal entry and a resume entry
@@ -9431,7 +9429,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         | Some expr -> yield emitExpr jit emitter expr
         | None -> emitPushUndefinedInline emitter
         emitReturnTopValue jit emitter
-    | SDeferredReturn _ -> invalidOp "baseline return must be materialized before frame sizing"
+    | SDeferredBody _ -> invalidOp "deferred body reached baseline emission"
     | SThrow expr ->
         yield emitExpr jit emitter expr
         emitThreadedCall emitter (getSemanticThrowWord jit)

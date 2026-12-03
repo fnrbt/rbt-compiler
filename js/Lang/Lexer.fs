@@ -49,6 +49,9 @@ type Token =
     | TTemplateNoSub of string * string   // `hello`   -> cooked, raw
     // Regex literal
     | TRegex of string * string  // /pattern/flags
+    // Only the replay lexer produces this token, at a validated function-body
+    // boundary. It has no spelling and is never parsed as a JS expression.
+    | TDeferredBody of usesArguments:bool * canDivide:bool
     // End of file
     | TEof
 
@@ -432,9 +435,7 @@ let private readIdent state =
                 sb.Append(advance state) |> ignore
         identToken (sb.ToString())
 
-/// Get next token
-let nextToken state : TokenInfo =
-    skipWhitespace state
+let private nextAfterTrivia state : TokenInfo =
     let line = state.Line
     let column = state.Column
     let offset = state.Pos
@@ -622,6 +623,10 @@ let nextToken state : TokenInfo =
 
         { Token = token; Line = line; Column = column; Offset = offset; EndOffset = state.Pos }
 
+let nextToken state =
+    skipWhitespace state
+    nextAfterTrivia state
+
 /// Read regex body from current position (called after '/' was consumed as TSlash).
 /// The lexer state Pos is pointing at the character after '/'.
 /// Reads pattern until unescaped '/', then reads flag characters.
@@ -653,17 +658,16 @@ let readRegexBody (state: LexerState) : Token =
     TRegex(pattern, flags.ToString())
 
 /// Check if previous token means '/' should be division (not regex).
-/// After expression-producing tokens, '/' is division. Otherwise, regex.
-let private isDivisionContext (prevToken: Token) =
+let internal isDivisionContext (prevToken: Token) =
     match prevToken with
     | TIdent _ | TNumber _ | TBigInt _ | TString _ | TTrue | TFalse | TNull | TUndefined | TThis
     | TRParen | TRBracket | TPlusPlus | TMinusMinus
     | TRegex _ | TTemplateNoSub _ | TTemplateTail _ -> true
+    | TDeferredBody(_,canDivide) -> canDivide
     | _ -> false
 
-/// Tokenize a source range without copying its text. Token offsets stay absolute.
-let internal tokenizeRangeArray input start finish : TokenInfo array =
-    let state = createRange input start finish
+let private tokenizeRange input start finish line column (children:Ast.DeferredBody list) : TokenInfo array =
+    let state = { createRange input start finish with Line=line; Column=column }
     let mutable prevToken = TEof  // Start with TEof (not after expression)
     // Positions live inline, not in one managed object per token. Keep only the
     // exact-size result; the growable scratch must not retain lexeme strings.
@@ -679,28 +683,43 @@ let internal tokenizeRangeArray input start finish : TokenInfo array =
         buffer.[count] <- item
         count <- count + 1
     let mutable keepGoing = true
+    let consume (tok:TokenInfo) =
+        match tok.Token with
+        | TEof -> add tok; keepGoing <- false
+        | (TSlash | TSlashAssign) as slash when not (isDivisionContext prevToken) ->
+            if slash = TSlashAssign then state.Pos <- state.Pos - 1
+            let regex = readRegexBody state
+            add { tok with Token = regex; EndOffset = state.Pos }
+            prevToken <- regex
+        | other ->
+            prevToken <- other
+            add tok
     try
-        while keepGoing do
-            let tok = nextToken state
-            match tok.Token with
-            | TEof ->
-                add tok
-                keepGoing <- false
-            | (TSlash | TSlashAssign) as slash when not (isDivisionContext prevToken) ->
-                // For /= in regex position, '=' is the first pattern character.
-                if slash = TSlashAssign then state.Pos <- state.Pos - 1
-                let regex = readRegexBody state
-                add { tok with Token = regex; EndOffset = state.Pos }
-                prevToken <- regex
-            | other ->
-                prevToken <- other
-                add tok
+        // A complete child body has balanced delimiters (also inside template
+        // interpolations). Leave the enclosing template stack untouched. The
+        // next token's saved location also skips trailing whitespace/comments.
+        for child in children do
+            skipWhitespace state
+            while state.Pos < child.Start do
+                consume (nextAfterTrivia state)
+                skipWhitespace state
+            if state.Pos <> child.Start then invalidOp "overlapping deferred body intervals"
+            let token = TDeferredBody(child.UsesArguments || child.HasDirectEval, child.EndsDivisionContext)
+            add { Token=token; Offset=child.Start; EndOffset=child.Finish; Line=child.StartLine; Column=child.StartColumn }
+            prevToken <- token
+            state.Pos <- min finish child.ResumeOffset
+            state.Line <- child.ResumeLine
+            state.Column <- child.ResumeColumn
+        while keepGoing do consume (nextToken state)
         Array.sub buffer 0 count
     finally
         pool.Return(buffer, clearArray = true)
 
 let tokenizeArray (input: string) : TokenInfo array =
-    tokenizeRangeArray input 0 input.Length
+    tokenizeRange input 0 input.Length 1 1 []
+
+let internal tokenizeBodyRange (body:Ast.DeferredBody) =
+    tokenizeRange body.Source body.Start body.Finish body.StartLine body.StartColumn body.Children
 
 let tokenize (input: string) : TokenInfo list =
     tokenizeArray input |> Array.toList

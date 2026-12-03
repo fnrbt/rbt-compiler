@@ -10,37 +10,23 @@ exception UnsupportedJsIrLowering of string
 let private unsupported fmt =
     Printf.ksprintf (UnsupportedJsIrLowering >> raise) fmt
 
-let mutable private nextSyntheticId = 0
-
-/// Per-program identity counters. Reset at the start of every `compileProgram`,
-/// so the same AST always yields the same dense FuncIds and site ids. These are
-/// the only identities OSR/tier-up is allowed to use: nothing downstream
-/// re-derives them from walk order, names, or reference tables.
-let mutable private nextFuncId = JIR.ProgramFuncId
-let mutable private nextSiteId = 0
-
-let resetProcessLocalStateForTesting () =
-    nextSyntheticId <- 0
-    nextFuncId <- JIR.ProgramFuncId
-    nextSiteId <- 0
-
-let private freshFuncId () =
-    nextFuncId <- nextFuncId + 1
-    nextFuncId
-
-let private freshSiteId () =
-    nextSiteId <- nextSiteId + 1
-    nextSiteId
-
-let private freshSynthetic prefix =
-    let id = nextSyntheticId
-    nextSyntheticId <- nextSyntheticId + 1
-    sprintf "$bc$%s%d" prefix id
+/// A materialization can happen after any number of unrelated program compiles.
+/// All identities, including temporary binding names, belong to the original
+/// program. Lazy bodies share their result between all consumers.
+type private Identities() =
+    let mutable functionId = JIR.ProgramFuncId
+    let mutable siteId = 0
+    let mutable synthetic = -1
+    member _.Function() = System.Threading.Interlocked.Increment(&functionId)
+    member _.Site() = System.Threading.Interlocked.Increment(&siteId)
+    member _.Synthetic prefix =
+        sprintf "$bc$%s%d" prefix (System.Threading.Interlocked.Increment(&synthetic))
 
 let private hasUseStrict (body: AST.Stmt list) =
-    body
-    |> List.takeWhile (function AST.SExpr(AST.EString _) -> true | _ -> false)
-    |> List.exists (function AST.SExpr(AST.EString "use strict") -> true | _ -> false)
+    body |> List.exists (function
+        | AST.SUseStrict -> true
+        | AST.SDeferredBody span -> span.IsStrict
+        | _ -> false)
 
 let private splitParameters (parameters: string list) =
     let rest =
@@ -67,17 +53,14 @@ type private BoundSource = {
     GlobalScript: bool
 }
 
-type private LoweringMode =
-    | ProgramLowering of ResizeArray<string>
-    | DeferredExpression
-
 type private LowerScope = {
     Bound: BoundSource option
     Lexical: Map<string, string>
     ThisAlias: string option
     InArrow: bool
     IsStrict: bool
-    Mode: LoweringMode
+    Ids: Identities
+    Synthetics: ResizeArray<string>
 }
 
 let private sanitizeSyntheticPart (name: string) =
@@ -85,8 +68,8 @@ let private sanitizeSyntheticPart (name: string) =
     |> Seq.map (fun ch -> if System.Char.IsLetterOrDigit ch || ch = '_' then ch else '_')
     |> System.String.Concat
 
-let private freshLexicalName name =
-    freshSynthetic ("lex_" + sanitizeSyntheticPart name + "_")
+let private freshLexicalName (ids: Identities) name =
+    ids.Synthetic ("lex_" + sanitizeSyntheticPart name + "_")
 
 let private bindName (scope: LowerScope) (name: string) =
     Map.tryFind name scope.Lexical |> Option.defaultValue name
@@ -107,7 +90,7 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
     let mutable lexical = scope.Lexical
     let mutable additional = []
     for name in names do
-        let renamed = freshLexicalName name
+        let renamed = freshLexicalName scope.Ids name
         lexical <- Map.add name renamed lexical
         additional <- name :: additional
     if List.isEmpty additional then scope
@@ -116,15 +99,9 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
             Bound = boundChild scope.Bound [] additional None ValueNone
             Lexical = lexical }
 
-let private requireProgramLowering scope =
-    match scope.Mode with
-    | ProgramLowering vars -> vars
-    | DeferredExpression -> invalidOp "deferred return cannot introduce lowering identities"
-
 let private freshSyntheticVar (scope: LowerScope) prefix =
-    let vars = requireProgramLowering scope
-    let name = freshSynthetic prefix
-    vars.Add name
+    let name = scope.Ids.Synthetic prefix
+    scope.Synthetics.Add name
     name
 
 let private prependSyntheticVarDecls (synthetics: ResizeArray<string>) body =
@@ -210,6 +187,7 @@ let private bodyNeedsArrowThisCapture body =
             | _ -> ()
         | Stmt(d,x) ->
             match x with
+            | AST.SDeferredBody span -> found <- span.UsesThis
             | AST.SVar(_,v) | AST.SLet(_,v) | AST.SReturn v -> Option.iter (expr d) v
             | AST.SConst(_,v) | AST.SSyntheticDecl(_,v) | AST.SExpr v | AST.SThrow v | AST.SExportDefault v -> expr d v
             | AST.SBlock b | AST.SSeq b -> stmts d b
@@ -259,9 +237,13 @@ let private sequenceLeaves stmts = seq {
 }
 
 let private lexicalNamesInStmtList stmts =
-    sequenceLeaves stmts
-    |> Seq.choose (function AST.SLet(n,_) | AST.SConst(n,_) | AST.SSyntheticDecl(n,_) -> Some n | _ -> None)
-    |> Seq.distinct |> Seq.toList
+    let names = ResizeArray<string>()
+    for stmt in sequenceLeaves stmts do
+        match stmt with
+        | AST.SLet(n,_) | AST.SConst(n,_) | AST.SSyntheticDecl(n,_) -> names.Add n
+        | AST.SDeferredBody span -> names.AddRange span.LexicalNames
+        | _ -> ()
+    names |> Seq.distinct |> Seq.toList
 
 let private scriptLexicalDecls stmts =
     sequenceLeaves stmts
@@ -282,6 +264,7 @@ let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string
     List.iter walkStmt stmts
     while pending.Count <> 0 do
         match pending.Pop() with
+        | AST.SDeferredBody span -> names.AddRange span.VarNames
         | AST.SVar(name, _) -> add name
         | AST.SFunction(name, _, _)
         | AST.SAsyncFunction(name, _, _)
@@ -871,9 +854,8 @@ let private lowerComplexValue r scope expr = seq {
         yield Function(scope,kind,true,None,None,p,b)
         r.V <- JIR.EFunction r.Fn
     | AST.EAwait x | AST.EYield x | AST.EYieldStar x ->
-        requireProgramLowering scope |> ignore
         yield Value(scope,x)
-        let site = freshSiteId()
+        let site = scope.Ids.Site()
         r.V <- match expr with AST.EAwait _ -> JIR.EAwait(site,r.V) | AST.EYield _ -> JIR.EYield(site,Some r.V) | _ -> JIR.EYieldStar(site,r.V)
     | AST.ETemplateLiteral(strings,exprs) ->
         let mutable result = None
@@ -892,9 +874,7 @@ let private lowerComplexValue r scope expr = seq {
 }
 
 let private lowerFunction r enclosingScope kind isArrow name (selfBinding: string option) parameters body = seq {
-    requireProgramLowering enclosingScope |> ignore
-    // Pre-order: a function is numbered before the functions nested inside it.
-    let funcId = freshFuncId()
+    let funcId = enclosingScope.Ids.Function()
     let prologueLength = AST.FunctionInfo.parameterPrologueLength body
     let (formalLength, sourceId, sourceStart, sourceEnd, body) = AST.FunctionInfo.extract body
     let positional, rest = splitParameters parameters
@@ -909,7 +889,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
     let directLexicalList = lexicalNamesInStmtList body
     let thisAlias =
         if isArrow then None
-        elif bodyNeedsArrowThisCapture body then Some(freshSynthetic "arrowThis")
+        elif bodyNeedsArrowThisCapture body then Some(enclosingScope.Ids.Synthetic "arrowThis")
         else None
     let selfBinding =
         selfBinding
@@ -938,7 +918,8 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
             ThisAlias = if isArrow then enclosingScope.ThisAlias else thisAlias
             InArrow = isArrow
             IsStrict = enclosingScope.IsStrict || hasUseStrict body
-            Mode = ProgramLowering syntheticVars
+            Ids = enclosingScope.Ids
+            Synthetics = syntheticVars
         }
         |> withLexicalBindings directLexicalList
     // A generator's parameter-binding statements are lowered on their own so that the
@@ -948,19 +929,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
     if splitPrologue then
         yield Statements(bodyScope,List.take prologueLength body)
         loweredPrologue <- r.Body
-    match body with
-    | [AST.SDeferredReturn deferred] when kind = JIR.FuncKind.Ordinary && not isArrow ->
-        let renames =
-            if Map.isEmpty bodyScope.Lexical then Map.empty
-            else
-                (Map.empty, deferred.References)
-                ||> List.fold (fun names name ->
-                    match Map.tryFind name bodyScope.Lexical with
-                    | Some bound -> Map.add name bound names
-                    | None -> names)
-        r.Body <- [JIR.SDeferredReturn { Syntax=deferred; Renames=renames; IsStrict=bodyScope.IsStrict }]
-    | _ ->
-        yield Statements(bodyScope,(if splitPrologue then List.skip prologueLength body else body))
+    yield Statements(bodyScope,(if splitPrologue then List.skip prologueLength body else body))
     let loweredRest = r.Body
     let loweredBody =
         match thisAlias with
@@ -1016,7 +985,7 @@ let private lowerStatement r scope stmt = seq {
         r.S <- JIR.SIf(cond,yes,no)
     | AST.SWhile(c,b) | AST.SDoWhile(b,c) ->
         let kind = match stmt with AST.SWhile _ -> JIR.IterationKind.While | _ -> JIR.IterationKind.DoWhile
-        let site = freshSiteId()
+        let site = scope.Ids.Site()
         yield Value(scope,c)
         let cond = r.V
         yield! lowerMany r scope b
@@ -1024,7 +993,7 @@ let private lowerStatement r scope stmt = seq {
     | AST.SFor(init,cond,step,b) ->
         let names = match init with Some(AST.SLet(n,_)) | Some(AST.SConst(n,_)) -> [n] | Some(AST.SSeq xs) -> lexicalNamesInStmtList xs | _ -> []
         let sc = withLexicalBindings names scope
-        let site = freshSiteId()
+        let site = scope.Ids.Site()
         let mutable init' = None
         let mutable cond' = None
         let mutable step' = None
@@ -1048,7 +1017,7 @@ let private lowerStatement r scope stmt = seq {
     | AST.SForIn(d,obj,b) | AST.SForOf(d,obj,b) ->
         let sc = match d with AST.ForLet n | AST.ForConst n -> withLexicalBindings [n] scope | _ -> scope
         let kind = match stmt with AST.SForIn _ -> JIR.IterationKind.ForIn | _ -> JIR.IterationKind.ForOf
-        let site = freshSiteId()
+        let site = scope.Ids.Site()
         let decl = lowerForDecl sc d
         yield Value(scope,obj)
         let obj = r.V
@@ -1063,7 +1032,7 @@ let private lowerStatement r scope stmt = seq {
         // Lower the handler before the protected body: its fresh bindings,
         // function and suspension ids precede the body's in the reference IR.
         if n <> "" || not (List.isEmpty h) then
-            let name = freshLexicalName n
+            let name = freshLexicalName scope.Ids n
             let hs =
                 { scope with
                     Bound = boundChild scope.Bound [] [n] None ValueNone
@@ -1095,11 +1064,11 @@ let private lowerStatement r scope stmt = seq {
             arms.Add { Test=test; Body=r.Body }
         r.S <- JIR.SSwitch(value,List.ofSeq arms)
     | AST.SWith(x,b) ->
-        let n = freshSynthetic "with"
+        let n = scope.Ids.Synthetic "with"
         let visibleNames =
             Map.fold (fun names original _ -> Set.add original names)
                 (realizeBoundNames false scope.Bound) scope.Lexical
-        let rewritten = AST.desugarWithBody Parser.parseDeferredReturn n visibleNames b
+        let rewritten = AST.desugarWithBody Parser.parseDeferredBody n visibleNames b
         yield Value(scope,x)
         let decl = JIR.SVarDecl [{Name=n;Kind=JIR.BindingKind.Let;Value=Some r.V}]
         let sc =
@@ -1135,7 +1104,7 @@ type private ExprSpine() =
     interface System.IDisposable with
         member _.Dispose() = pool.Return(items,clearArray=true)
 
-let private runLowering initial =
+let rec private runLowering initial : LowerResults =
     let r = { V=JIR.EThis; Values=[]; S=JIR.SBlock []; Body=[]; Fn=Unchecked.defaultof<_>; Key=Unchecked.defaultof<_> }
     let work = Stack<LowerRequest>()
     let push x = work.Push x
@@ -1316,9 +1285,40 @@ let private runLowering initial =
         | Statement(sc,AST.SReturn(Some x)) ->
             push FinishReturn
             values sc spine.Count (ValueSome x)
-        | Statement(sc,AST.SDeferredReturn deferred) ->
-            push FinishReturn
-            values sc spine.Count (ValueSome(Parser.parseDeferredReturn deferred))
+        | Statement(_,AST.SUseStrict) -> r.S <- JIR.SExpr(JIR.ELiteral(JIR.LString "use strict"))
+        | Statement(sc,AST.SDeferredBody span) ->
+            // A dynamic lookup can see enclosing declarations that never occur
+            // as identifier tokens. Save the two exact name sets (script globals
+            // are implicit for eval), not the ASTs used to compute those sets.
+            let bound, references =
+                if span.HasDirectEval then
+                    let visible = realizeBoundNames false sc.Bound
+                    let eval = realizeBoundNames true sc.Bound
+                    let snapshot =
+                        { Parent=None; Parameters=[]; Additional=[]; FunctionBody=None
+                          KnownFunctionNames=ValueNone; Cached=ValueSome visible
+                          EvalCached=ValueSome eval; GlobalScript=false }
+                    let locals = Set.union (Set.ofList span.VarNames) (Set.ofList span.LexicalNames)
+                    let outward = Set.union (Set.ofList span.References) (Set.difference eval locals)
+                    Some snapshot, Set.toList outward
+                else None, span.References
+            let refs =
+                let names = List.map (bindName sc) references
+                match span.UsesThis, sc.ThisAlias with
+                | true, Some alias -> alias :: names
+                | _ -> names
+            let saved = { sc with Bound=bound; Synthetics=ResizeArray() }
+            let body = lazy (
+                let stmts = Parser.parseDeferredBody span
+                // Rebuilding class syntax can introduce hidden home-object
+                // and private slots that have no declaration token in source.
+                let newBindings =
+                    syntheticNamesInStmtList stmts
+                    |> Seq.filter (fun name -> not (List.contains name span.LexicalNames))
+                let concreteScope = withLexicalBindings newBindings saved
+                let lowered = (runLowering (Statements(concreteScope,stmts))).Body
+                prependSyntheticVarDecls saved.Synthetics lowered)
+            r.S <- JIR.SDeferredBody(refs,body)
         | Statement(_,AST.SBreak n) -> r.S <- JIR.SBreak n
         | Statement(_,AST.SContinue n) -> r.S <- JIR.SContinue n
         | Statement(sc,AST.SThrow x) ->
@@ -1356,37 +1356,18 @@ let private runLowering initial =
         | Value(sc,x) -> values sc spine.Count (ValueSome x)
     r
 
-/// Restore the expression through the ordinary parser and lower it through
-/// the same expression driver as an eager return. The certified leaf has no
-/// new scopes or suspension sites, so first use must not consume identities.
-let internal materializeDeferredReturn (deferred: JIR.DeferredReturn) =
-    let scope = {
-        Bound = None
-        Lexical = deferred.Renames
-        ThisAlias = None
-        InArrow = false
-        IsStrict = deferred.IsStrict
-        Mode = DeferredExpression
-    }
-    let expr = Parser.parseDeferredReturn deferred.Syntax
-    (runLowering (Value(scope,expr))).V
-
 let compileProgram (program: AST.Program) : JIR.Program =
-    // Identity is per program and deterministic: recompiling the same AST yields
-    // the same FuncIds and site ids, so independently lowered copies of one
-    // program (baseline vs descriptor/CPS) name the same functions and the same
-    // suspension points.
-    nextFuncId <- JIR.ProgramFuncId
-    nextSiteId <- 0
+    let ids = Identities()
+    let sourceType = AST.classifySource program
     let thisAlias =
-        if bodyNeedsArrowThisCapture program then Some(freshSynthetic "arrowThis")
+        if bodyNeedsArrowThisCapture program then Some(ids.Synthetic "arrowThis")
         else None
     let syntheticVars = ResizeArray<string>()
     let topScope =
         {
             Bound =
                 let root = boundChild None [] [] (Some program) ValueNone
-                if AST.classifySource program = AST.SourceType.Script then
+                if sourceType = AST.SourceType.Script then
                     // Global bindings are already available to eval. Do not
                     // manufacture a getter and setter per page-level name.
                     root |> Option.map (fun n -> {n with GlobalScript=true; EvalCached=ValueSome Set.empty})
@@ -1394,14 +1375,15 @@ let compileProgram (program: AST.Program) : JIR.Program =
             Lexical = Map.empty
             ThisAlias = thisAlias
             InArrow = false
-            IsStrict = AST.classifySource program = AST.SourceType.Module || hasUseStrict program
-            Mode = ProgramLowering syntheticVars
+            IsStrict = sourceType = AST.SourceType.Module || hasUseStrict program
+            Ids = ids
+            Synthetics = syntheticVars
         }
         // Script lexical declarations live in the global declarative
         // environment, so their source names must survive lowering. Module and
         // nested lexical scopes retain their independent renamed bindings.
         |> fun scope ->
-            match AST.classifySource program with
+            match sourceType with
             | AST.SourceType.Script -> withLexicalBindings (syntheticNamesInStmtList program) scope
             | AST.SourceType.Module -> withLexicalBindings (lexicalNamesInStmtList program) scope
     let loweredBody = (runLowering (Statements(topScope,program))).Body
@@ -1413,12 +1395,12 @@ let compileProgram (program: AST.Program) : JIR.Program =
         |> prependSyntheticVarDecls syntheticVars
     {
         Kind =
-            match AST.classifySource program with
+            match sourceType with
             | AST.SourceType.Script -> JIR.ProgramKind.Script
             | AST.SourceType.Module -> JIR.ProgramKind.Module
-        IsStrict = hasUseStrict program
+        IsStrict = topScope.IsStrict
         ScriptLexicalDecls =
-            match AST.classifySource program with
+            match sourceType with
             | AST.SourceType.Script -> scriptLexicalDecls program
             | AST.SourceType.Module -> []
         SyntheticLocals =

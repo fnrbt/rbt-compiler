@@ -41,14 +41,6 @@ type Literal =
     /// An elided array-literal element (`[a, , b]`): the index is absent (a hole).
     | LHole
 
-/// A parser-certified leaf expression. Only renames of names read by this
-/// expression are retained; the enclosing lowering scope can be released.
-type DeferredReturn = {
-    Syntax: Ast.DeferredReturn
-    Renames: Map<string, string>
-    IsStrict: bool
-}
-
 type Expr =
     | ELiteral of Literal
     | EVar of string
@@ -84,9 +76,9 @@ and PropertyKey =
     | Private of int
 
 and FuncDef = {
-    /// Identity stamped by JsAstToJsIR. Dense, deterministic (same AST => same
-    /// ids), and stable across structural rewrites. 0 is the top-level program
-    /// body. Never re-derive function identity from names or reference tables.
+    /// Identity stamped once by JsAstToJsIR, dense within the program. Deferred
+    /// descendants receive ids at materialization, not at source encounter; all
+    /// closures, tiers and structural rewrites share the resulting identities.
     FuncId: int
     /// The name written in the source: a declaration's name, or a *named* function
     /// expression's name. This is also the function's self-binding scope name and
@@ -141,7 +133,9 @@ and Stmt =
     | SVarDecl of VarInit list
     | SFunctionDecl of string * FuncDef
     | SReturn of Expr option
-    | SDeferredReturn of DeferredReturn
+    /// The scope edges are available before code exists. Forcing the body lowers
+    /// its statements once, in the original lexical and identity context.
+    | SDeferredBody of references: string list * statements: Lazy<Stmt list>
     | SThrow of Expr
     | SIf of Expr * Stmt list * Stmt list option
     | SBreak of string option
@@ -170,6 +164,14 @@ type Program = {
     SyntheticLocals: string list
     Body: Stmt list
 }
+
+/// Expand only this function. Children retain their own materialization boundary.
+let materializeFunction (fn: FuncDef) =
+    match fn.Body with
+    | [SDeferredBody(_, body)] -> { fn with Body = body.Value }
+    | body when body |> List.exists (function SDeferredBody _ -> true | _ -> false) ->
+        { fn with Body = body |> List.collect (function SDeferredBody(_, b) -> b.Value | stmt -> [stmt]) }
+    | _ -> fn
 
 /// The runtime-context slot an intrinsic's function lives in
 /// (compiler/QuoteLang/LangIntrinsicsRuntime.fs, CoroutineLayout.ContextSlot).
@@ -263,10 +265,8 @@ module internal Walk =
             match s with
             | SExpr e | SThrow e | SExportDefault e -> expr e
             | SReturn v -> match v with Some value -> expr value | None -> ()
-            | SDeferredReturn deferred ->
-                for name in deferred.Syntax.References do
-                    let bound = Map.tryFind name deferred.Renames |> Option.defaultValue name
-                    push (DeferredVariableRead bound)
+            | SDeferredBody(references, _) ->
+                for name in references do push (DeferredVariableRead name)
             | SBlock ss | SLabel(_, ss) -> body ss
             | SWith(e, ss) -> expr e; body ss
             | SVarDecl ds -> for d in ds do push (Declaration d)
@@ -421,7 +421,7 @@ module Pretty =
             | SVarDecl decls -> sprintf "VarDecl(%d)" decls.Length
             | SFunctionDecl(name, fn) -> sprintf "FunctionDecl(%s,%A)" name fn.Kind
             | SReturn value -> sprintf "Return(%b)" value.IsSome
-            | SDeferredReturn _ -> "DeferredReturn"
+            | SDeferredBody _ -> "DeferredBody"
             | SThrow _ -> "Throw"
             | SIf _ -> "If"
             | SBreak label -> sprintf "Break(%A)" label

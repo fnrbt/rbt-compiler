@@ -63,15 +63,39 @@ type Intrinsic =
 /// parameters, recognises this one function by it (JsIRToHL.lowerFuncDef).
 let [<Literal>] ImplicitConstructorArguments = "%classArgs"
 
-/// A certified return expression, with absolute UTF-16 bounds in its original source.
-/// References are distinct identifier reads in source order; property names are not reads.
-type DeferredReturn = {
+/// A body validated by the statement/expression grammar. Offsets are absolute
+/// UTF-16 indices, including the braces of a braced body. A child is keyed by
+/// its opening token, not by its position in a subsequently rebuilt syntax tree.
+type DeferredBody = {
     Source: string
     Start: int
     Finish: int
+    StartLine: int
+    StartColumn: int
+    /// Lexer cursor at the first token following the completed production.
+    ResumeOffset: int
+    ResumeLine: int
+    ResumeColumn: int
+    EndsDivisionContext: bool
     References: string list
+    VarNames: string list
+    LexicalNames: string list
+    IsExpression: bool
+    IsStrict: bool
+    /// Dynamic lookup is needed by this body or a descendant (direct eval or with).
+    HasDirectEval: bool
+    UsesArguments: bool
+    UsesThis: bool
+    HasAwait: bool
+    SuperHome: (string * bool) option
+    SourceId: int
+    ModuleUrl: string voption
+    PrivateStart: int
+    PrivateFinish: int
+    PrivateNames: Map<string,int>
+    PrivateScopes: Map<string,int> list
+    Children: DeferredBody list
 }
-
 /// Property key for object literals
 type PropKey = PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string
 
@@ -141,6 +165,8 @@ and Stmt =
     | SConst of string * Expr            // const x = expr; (block-scoped, immutable)
     // A parser-generated temporary, never a source-level declaration.
     | SSyntheticDecl of string * Expr
+    /// The actual raw Use Strict Directive in a directive prologue.
+    | SUseStrict
     // Expression statement
     | SExpr of Expr                      // expr;
     // Block
@@ -167,7 +193,7 @@ and Stmt =
     | SGeneratorFunction of string * string list * Stmt list  // function* name(params) { body }
     // Return
     | SReturn of Expr option             // return [expr];
-    | SDeferredReturn of DeferredReturn   // expression in an otherwise empty ordinary body
+    | SDeferredBody of DeferredBody
     // Break/Continue (optional label for labeled loops)
     | SBreak of string option
     | SContinue of string option
@@ -186,7 +212,6 @@ and Stmt =
     | SImport of ImportClause * string           // import { ... } from "path"
     | SExport of ExportClause                    // export ...
     | SExportDefault of Expr                     // export default expr
-
 /// Import clause variants
 and ImportClause =
     | ImportNamed of (string * string) list      // import { foo, bar as baz } from "..."
@@ -344,6 +369,9 @@ let private collectDeclaredNamesInBody includeLexical (stmts: Stmt list) : Set<s
         | SLet(n, _) | SConst(n, _) | SSyntheticDecl(n, _) when includeLexical -> names <- Set.add n names
         | SVar(n, _)
         | SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) -> names <- Set.add n names
+        | SDeferredBody span ->
+            names <- Set.union names (Set.ofList span.VarNames)
+            if includeLexical then names <- Set.union names (Set.ofList span.LexicalNames)
         | SBlock body | SSeq body -> List.iter push body
         | SIf(_, yes, no) -> push yes; Option.iter push no
         | SWhile(_, body) | SDoWhile(body, _) | SLabel(_, body) -> push body
@@ -360,14 +388,13 @@ let private collectDeclaredNamesInBody includeLexical (stmts: Stmt list) : Set<s
         | SSwitch(_, cases) -> for c in cases do List.iter push c.Body
         | _ -> ()
     names
-
 // Both rewrites copy the same syntax, but with different lexical boundaries.
 // Keep children on two typed result stacks; a finish frame records the first
 // child slot on each. No recursive callbacks, including inside list maps.
 type private Rewrite =
-    | Builtins
-    | WithObject of string * Expr * (DeferredReturn -> Expr)
-    | EvalEnvironment of string * (DeferredReturn -> Expr)
+    | Builtins of (DeferredBody -> Stmt list)
+    | WithObject of string * Expr * (DeferredBody -> Stmt list)
+    | EvalEnvironment of string * (DeferredBody -> Stmt list)
 type private RewriteFrame =
     | VisitExpr of Set<string> * Expr
     | VisitStmt of Set<string> * Stmt
@@ -385,6 +412,11 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
     let mutable sp = 0
     let takeExpr (_: Expr) = let v = exprs.[ep] in ep <- ep + 1; v
     let takeStmt (_: Stmt) = let v = stmts.[sp] in sp <- sp + 1; v
+    let takeBody body =
+        body |> List.collect (fun original ->
+            match original, takeStmt original with
+            | SDeferredBody _, SSeq materialized -> materialized
+            | _, stmt -> [stmt])
     let lexicalScope scope body =
         match mode with
         | EvalEnvironment _ ->
@@ -393,13 +425,14 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
             while pending.Count <> 0 do
                 match pending.Pop() with
                 | SLet(n,_) | SConst(n,_) | SSyntheticDecl(n,_) -> names <- Set.add n names
+                | SDeferredBody span -> names <- Set.union names (Set.ofList span.LexicalNames)
                 | SSeq stmts -> List.iter pending.Push stmts
                 | _ -> ()
             names
         | _ -> scope
     let functionScope scope name parms body =
         match mode with
-        | Builtins -> scope
+        | Builtins _ -> scope
         | WithObject _ | EvalEnvironment _ ->
             let locals = parms |> List.fold (fun st (p:string) -> Set.add (if p.StartsWith("...") then p.Substring 3 else p) st) scope
             let includeLexical = match mode with WithObject _ -> true | _ -> false
@@ -410,10 +443,10 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
     match mode with
     | WithObject(n,obj,_) -> withName <- n; withObj <- obj
     | EvalEnvironment(n,_) -> withName <- n; withObj <- EVar n
-    | Builtins -> ()
+    | Builtins _ -> ()
     let free scope name =
         match mode with
-        | Builtins -> false
+        | Builtins _ -> false
         | _ -> name <> withName && not (Set.contains name scope)
     let guard n yes no = ETernary(EBinary(In, EString n, withObj), yes, no)
     let reverseChildren start = if work.Count > start + 1 then work.Reverse(start, work.Count - start)
@@ -491,8 +524,8 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
                         match args with
                         | [fn;receiver;_;actuals] -> ECall(callee,[fn;receiver;withObj;actuals])
                         | _ -> invalidOp "malformed direct eval call"
-                    | Builtins,EVar name when name.Length > 1 && name.[0] = '$' -> EBuiltinCall(name.Substring(1),args)
-                    | Builtins,EVar name when name.StartsWith("__",System.StringComparison.Ordinal) && isCompatibilityBuiltinName name -> EBuiltinCall(name.Substring(2),args)
+                    | Builtins _,EVar name when name.Length > 1 && name.[0] = '$' -> EBuiltinCall(name.Substring(1),args)
+                    | Builtins _,EVar name when name.StartsWith("__",System.StringComparison.Ordinal) && isCompatibilityBuiltinName name -> EBuiltinCall(name.Substring(2),args)
                     | _ -> ECall(callee,args)
                 | ENew(ctor, args) -> ENew(takeExpr ctor, args |> List.map takeExpr)
                 | EBinary(op, a, b) -> EBinary(op, takeExpr a, takeExpr b)
@@ -506,11 +539,11 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
                 | EAssign(lhs, rhs) -> EAssign(takeExpr lhs, takeExpr rhs)
                 | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, takeExpr lhs, takeExpr rhs)
                 | ETernary(c, t, f) -> ETernary(takeExpr c, takeExpr t, takeExpr f)
-                | EFunction(name, parms, body) -> EFunction(name, parms, body |> List.map takeStmt)
-                | EArrowFunction(parms, body) -> EArrowFunction(parms, body |> List.map takeStmt)
-                | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, body |> List.map takeStmt)
-                | EAsyncArrowFunction(parms, body) -> EAsyncArrowFunction(parms, body |> List.map takeStmt)
-                | EGeneratorFunction(name, parms, body) -> EGeneratorFunction(name, parms, body |> List.map takeStmt)
+                | EFunction(name, parms, body) -> EFunction(name, parms, takeBody body)
+                | EArrowFunction(parms, body) -> EArrowFunction(parms, takeBody body)
+                | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, takeBody body)
+                | EAsyncArrowFunction(parms, body) -> EAsyncArrowFunction(parms, takeBody body)
+                | EGeneratorFunction(name, parms, body) -> EGeneratorFunction(name, parms, takeBody body)
                 | EAwait e -> EAwait(takeExpr e)
                 | EYield e -> EYield(takeExpr e)
                 | EYieldStar e -> EYieldStar(takeExpr e)
@@ -525,10 +558,12 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
         | VisitStmt(scope,x) ->
             match x,mode with
             | (SExport _ | SExportDefault _), WithObject _ -> stmts.Add x
-            // Only dynamic rewrites can change this certified syntax (which has no calls).
-            | SDeferredReturn span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize))
-                when List.exists (free scope) span.References ->
-                push (VisitStmt(scope,SReturn(Some(materialize span))))
+            | SDeferredBody span, Builtins materialize -> push (VisitStmt(scope,SSeq(materialize span)))
+            | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize))
+                when span.HasDirectEval || List.exists (free scope) span.References ->
+                let body = materialize span
+                let sc = functionScope scope None [] body
+                push (VisitStmt(sc,SSeq body))
             | _ ->
                 push (FinishStmt(x,exprs.Count,stmts.Count))
                 let start = work.Count
@@ -561,7 +596,7 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
                 | STry(b,n,h,f) ->
                     let bs = lexicalScope scope b
                     for stmt in b do push (VisitStmt(bs,stmt))
-                    let sc = match mode with Builtins -> scope | _ -> Set.add n scope
+                    let sc = match mode with Builtins _ -> scope | _ -> Set.add n scope
                     let hs = lexicalScope sc h
                     for stmt in h do push (VisitStmt(hs,stmt))
                     f |> Option.iter (fun final ->
@@ -576,7 +611,7 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
                     for c in cases do
                         c.Test |> Option.iter (fun e -> push (VisitExpr(sc,e)))
                         for stmt in c.Body do push (VisitStmt(sc,stmt))
-                | SImport _ | SExport _ | SBreak _ | SContinue _ | SEmpty | SDeferredReturn _ -> ()
+                | SImport _ | SExport _ | SBreak _ | SContinue _ | SEmpty | SUseStrict | SDeferredBody _ -> ()
                 reverseChildren start
         | FinishStmt(x,ei,si) ->
             ep <- ei; sp <- si
@@ -596,18 +631,18 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
                     SFor(init |> Option.map takeStmt, cond |> Option.map takeExpr, incr |> Option.map takeExpr, takeStmt body)
                 | SForIn(v, obj, body) -> SForIn(v, takeExpr obj, takeStmt body)
                 | SForOf(v, iter, body) -> SForOf(v, takeExpr iter, takeStmt body)
-                | SFunction(name, parms, body) -> SFunction(name, parms, body |> List.map takeStmt)
-                | SAsyncFunction(name, parms, body) -> SAsyncFunction(name, parms, body |> List.map takeStmt)
-                | SGeneratorFunction(name, parms, body) -> SGeneratorFunction(name, parms, body |> List.map takeStmt)
+                | SFunction(name, parms, body) -> SFunction(name, parms, takeBody body)
+                | SAsyncFunction(name, parms, body) -> SAsyncFunction(name, parms, takeBody body)
+                | SGeneratorFunction(name, parms, body) -> SGeneratorFunction(name, parms, takeBody body)
                 | SReturn(Some e) -> SReturn(Some(takeExpr e))
                 | SThrow e -> SThrow(takeExpr e)
                 | SLabel(lbl, s) -> SLabel(lbl, takeStmt s)
                 | STry(body, exn, catch, fin) ->
-                    STry(body |> List.map takeStmt, exn, catch |> List.map takeStmt, fin |> Option.map (List.map takeStmt))
+                    STry(takeBody body, exn, catch |> List.map takeStmt, fin |> Option.map (List.map takeStmt))
                 | SSwitch(e, cases) ->
                     SSwitch(takeExpr e, cases |> List.map (fun c ->
                         { Test = c.Test |> Option.map takeExpr; Body = c.Body |> List.map takeStmt }))
-                | SWith(e, body) -> SWith(takeExpr e, body |> List.map takeStmt)
+                | SWith(e, body) -> SWith(takeExpr e, takeBody body)
                 | SExport(ExportDecl s) -> SExport(ExportDecl(takeStmt s))
                 | SExportDefault e -> SExportDefault(takeExpr e)
                 | other -> other
@@ -615,10 +650,8 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
             stmts.RemoveRange(si,stmts.Count - si)
             stmts.Add value
     List.ofSeq stmts
-
 /// Rewrite prelude calls to engine builtins.
-let rewriteBuiltins (program: Program) : Program = rewriteSyntax Builtins Set.empty program
-
+let rewriteBuiltins materialize (program: Program) : Program = rewriteSyntax (Builtins materialize) Set.empty program
 /// Desugar free references in a with body, preserving lexical bindings and method receivers.
 let desugarWithBody materialize (withVarName: string) (enclosingScope: Set<string>) (body: Stmt list) : Stmt list =
     rewriteSyntax (WithObject(withVarName,EVar withVarName,materialize)) (Set.union enclosingScope (collectDeclaredNamesInBody true body)) body
@@ -642,8 +675,7 @@ let prepareEvalProgram materialize direct inheritedStrict (program: Program) : P
     let slot = EVar completion
     let clear = SExpr(EAssign(slot,EUndefined))
     let strict =
-        inheritedStrict || (program |> List.takeWhile (function SExpr(EString _) -> true | _ -> false)
-                                    |> List.exists (function SExpr(EString "use strict") -> true | _ -> false))
+        inheritedStrict || List.contains SUseStrict program
     let shareVars = direct && not strict
     let functions = ResizeArray<string>()
     // Label targets and finally completions survive the transformation. Walk
@@ -679,6 +711,7 @@ let prepareEvalProgram materialize direct inheritedStrict (program: Program) : P
                 | SFunction(n,_,_) | SGeneratorFunction(n,_,_) | SAsyncFunction(n,_,_) when shareVars ->
                     functions.Add n
                     s
+                | SUseStrict -> SExpr(EAssign(slot,EString "use strict"))
                 | SExpr e -> SExpr(EAssign(slot,e))
                 | SBlock b -> SBlock(take b)
                 | SSeq b -> SSeq(take b)
@@ -701,14 +734,14 @@ let prepareEvalProgram materialize direct inheritedStrict (program: Program) : P
                     match pop b with
                     | SSeq [reset;target] when obj.ReferenceEquals(reset,clear) -> SSeq [reset;SLabel(n,target)]
                     | body -> SLabel(n,body)
-                | SReturn _ | SDeferredReturn _ -> invalidArg "program" "Return is not valid in eval"
+                | SReturn _ | SDeferredBody _ -> invalidArg "program" "Return is not valid in eval"
                 | _ -> s
             results.Push stmt
     let installFunctions =
         [for name in functions do
             let target = EProperty(EVar env,name)
             yield SIf(EBinary(In,EString name,EVar env),SExpr(EAssign(target,EVar name)),None)]
-    let directive = if strict then [SExpr(EString "use strict")] else []
+    let directive = if strict then [SUseStrict] else []
     let body = take program
     let local = SSyntheticDecl(completion,EUndefined)
     if direct then

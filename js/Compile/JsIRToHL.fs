@@ -448,7 +448,7 @@ let private sameReceiver (facts: System.Collections.Generic.Dictionary<ReceiverP
                         optional expr a.Value b.Value) x y
                 | SFunctionDecl(n,x),SFunctionDecl(m,y) -> equal <- n = m; fn x y
                 | SReturn x,SReturn y -> optional expr x y
-                | SDeferredReturn x,SDeferredReturn y -> equal <- x = y
+                | SDeferredBody(_,x),SDeferredBody(_,y) -> equal <- obj.ReferenceEquals(x,y)
                 | SIf(c,t,f),SIf(d,u,g) -> expr c d; many stmt t u; optional (many stmt) f g
                 | STry(x,c,f),STry(y,d,g) ->
                     many stmt x y
@@ -809,6 +809,7 @@ and private lowerBinaryValues op l r =
     | Js.Lang.Ast.BinOp.InstanceOf -> builtin "js_instanceof" [l; r]
 
 and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
+    let fn = materializeFunction fn
     match fn.Kind with
     | Ordinary -> ()
     | Async -> unsupportedSuspension (sprintf "async function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
@@ -1316,9 +1317,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) = lower {
     | SReturn value ->
         let! valueExpr = optLower (lowerExpr ctx) value
         return lowerExit ctx (ExitReturn valueExpr)
-    | SDeferredReturn deferred ->
-        let! valueExpr = lowerExpr ctx (JsAstToJsIR.materializeDeferredReturn deferred)
-        return lowerExit ctx (ExitReturn valueExpr)
+    | SDeferredBody _ -> return invalidOp "deferred body reached HL statement lowering"
     | SThrow expr ->
         let! value = lowerExpr ctx expr
         return HL.Throw(0,[value])
@@ -1525,6 +1524,7 @@ let private tryTierEntry (fn: FuncDef) makeEntry =
 /// canonical identity, never a source-level binding (which might shadow a free
 /// name, or resolve to a different function in the baseline environment).
 let tryCompileTierFunction (fn: FuncDef) =
+    let fn = materializeFunction fn
     tryTierEntry fn (fun declared ->
         match fn.SelfBinding with
         | Some name when Set.contains name (mentionedNames fn.Body) -> unsupported "callee self binding"
@@ -1538,6 +1538,7 @@ let tryCompileTierFunction (fn: FuncDef) =
 /// still flows through the update; a do-while starts at its already-tested body.
 /// A nested site would also need its enclosing control/handler continuation.
 let tryCompileTierLoop (fn: FuncDef) (loop: Stmt) (locals: string list) =
+    let fn = materializeFunction fn
     tryTierEntry fn (fun declared ->
         let site =
             match loop with
