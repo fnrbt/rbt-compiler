@@ -43,6 +43,9 @@ let private resumeNext (next: 'T -> Parse<'U>) (continuation: 'U -> ParseAction)
         | Completed result -> continuation result
         | Deferred resume | Suspended resume -> resume continuation)
 
+let private deferParse (body: unit -> Parse<'T>) =
+    Deferred(fun continuation -> resumeNext body continuation ())
+
 type private ParseBuilder() =
     member _.Return(value: 'T) : Parse<'T> = Completed value
 
@@ -57,22 +60,20 @@ type private ParseBuilder() =
             Suspended(fun continuation ->
                 ResumeParse(fun () -> resume (resumeNext next continuation)))
 
-    member _.Delay(next: unit -> Parse<'T>) : Parse<'T> =
-        Deferred(fun continuation ->
-            ResumeParse(fun () ->
-                match next() with
-                | Completed value -> continuation value
-                | Deferred resume | Suspended resume -> resume continuation))
+    // Keep a grammar body as a thunk. Only starting a deferred computation
+    // needs a trampoline step; sequencing and loop guards already order it.
+    member _.Delay(body: unit -> Parse<'T>) = body
+    member _.Run(body: unit -> Parse<'T>) = deferParse body
 
     member this.Zero() = this.Return()
-    member this.Combine(first: Parse<unit>, second: Parse<'T>) =
-        this.Bind(first, fun () -> second)
+    member this.Combine(first: Parse<unit>, second: unit -> Parse<'T>) =
+        this.Bind(first, second)
 
-    member _.While(guard: unit -> bool, body: Parse<unit>) : Parse<unit> =
+    member _.While(guard: unit -> bool, body: unit -> Parse<unit>) : Parse<unit> =
         Deferred(fun continuation ->
             let rec step () =
                 if guard() then
-                    match body with
+                    match body() with
                     | Completed () -> ResumeParse step
                     | Deferred resume -> resume continueLoop
                     | Suspended resume -> ResumeParse(fun () -> resume continueLoop)
@@ -129,11 +130,11 @@ type private ProductionDepth =
 
 type private ProductionBuilder() =
     inherit ParseBuilder()
-    member _.Run(task: Parse<'T>) : Parse<'T> =
-        if ProductionDepth.Depth >= maxProductionDepth then task
+    member _.Run(body: unit -> Parse<'T>) : Parse<'T> =
+        if ProductionDepth.Depth >= maxProductionDepth then deferParse body
         else
             ProductionDepth.Depth <- ProductionDepth.Depth + 1
-            try Completed(parseRun task)
+            try Completed(parseRun (body()))
             finally ProductionDepth.Depth <- ProductionDepth.Depth - 1
 
 let private parseProduction = ProductionBuilder()
@@ -1107,7 +1108,7 @@ and private parseCallArgument state =
 and private parseCallArguments state =
     if check state TRParen || atEnd state then Completed []
     elif ProductionDepth.Depth >= maxProductionDepth then
-        parseTask.Delay(fun () -> parseCallArgumentsFlat state)
+        deferParse (fun () -> parseCallArgumentsFlat state)
     else
         ProductionDepth.Depth <- ProductionDepth.Depth + 1
         try parseCallArgumentsFlat state
