@@ -100,8 +100,7 @@ let private tryPackBuiltinFacts (name: string) =
     | true, fact -> Some fact
     | false, _ -> None
 
-/// How a heap record holds its operands (docs/HEAP-LAYOUTS.md). Each form has its own heap tag
-/// (Js.QuoteLang.TypedPtr.Offsets); the collector knows all four.
+/// How a heap constructor holds its operands. Each form describes a layout the collector knows.
 type HeapRecordKind =
     /// A record: 32-bit fields, traced or raw as the root mask says (at most 65,533 fields).
     | RecordSlots
@@ -114,6 +113,8 @@ type HeapRecordKind =
     /// it; after a collection in which the referent died the field holds 0. The first operand is still
     /// a reference while the record is being built. (An identity table drops its dead keys with it.)
     | WeakKeyRecord
+    /// Closure: a literal function-table Smi at +4, then companion, name, call metadata and captures.
+    | ClosureSlots of smiFunctionIndex: int64
 
 /// What a pack says about a constructor that allocates a heap record.
 type PackHeapRecord = {

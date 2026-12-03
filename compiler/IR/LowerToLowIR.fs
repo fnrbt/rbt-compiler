@@ -45,6 +45,9 @@ module ClosureLayout =
     let HeaderMagic = 0x43L
     /// Uniform header at offset 0 (tag=3 Closure, slotCount=4+numCaptures)
     let HeaderOffset = 0L
+    let header slotCount =
+        if slotCount > 0xFFFF then failwithf "closure has too many slots for its header: %d" slotCount
+        3L ||| (HeaderMagic <<< 8) ||| (int64 slotCount <<< 16)
     /// FuncTable Smi index at offset 4
     let FuncIdxOffset = 4L
     /// Companion object pointer at offset 8 (heap-relative, or 3=undefined)
@@ -783,11 +786,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
                     let funcLabel = Ident.toLabel funcName
-                    let closureSize = ClosureLayout.size (List.length captures)
-                    let allocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
-                    let newAllocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                    let captureCount = List.length captures
+                    let closureSize = ClosureLayout.size captureCount
                     let smiIdx = reserveFuncTableSlot funcLabel
-                    let headerVal = 3L ||| (ClosureLayout.HeaderMagic <<< 8) ||| ((4L + int64 captures.Length) <<< 16)
                     let callMetaVal =
                         match LoweringThread.FuncUserParamCounts.TryGetValue(funcName) with
                         | true, pc ->
@@ -807,7 +808,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         captures
                         |> List.mapi (fun idx cap ->
                             try
-                                idx, lowerValue ctx cap
+                                lowerValue ctx cap
                             with ex ->
                                 failwithf
                                     "Closure '%s' capture #%d '%s' could not be lowered in func '%s': %s"
@@ -816,20 +817,27 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                     (prettyValue cap)
                                     ctx.FuncName
                                     ex.Message)
-                    frames.Add(fun b ->
-                        let mutable cont = b
-                        for i = captureAtoms.Length - 1 downto 0 do
-                            let (idx, capAtom) = captureAtoms.[i]
-                            cont <- Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.captureOffset idx, capAtom, cont)
-                        Low.LetAllocPtr(allocPtrReg,
-                            Low.LetPrim(vreg, Low.runtimeLowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
-                                Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit closureSize,
-                                    Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
-                                            Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx,
-                                                Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit 3L,
-                                                    Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.NameOffset, Low.Lit nameVal,
-                                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CallMetaOffset, Low.Lit callMetaVal, cont))))))))))
+                    let slots = Low.Lit 3L :: Low.Lit nameVal :: Low.Lit callMetaVal :: captureAtoms
+                    if closureSize <= int64 Low.nurseryPostCollectionFitBytes then
+                        let record : Low.HeapRecord =
+                            { Ctor = funcLabel; Kind = BuiltinMetadata.ClosureSlots smiIdx; RootMask = None }
+                        frames.Add(fun b -> Low.LetHeapRecord(vreg, record, slots, b))
+                    else
+                        // A fresh allocation need not be young. AllocBytes checks the size and
+                        // can go straight to old space; its slots need ordinary write barriers.
+                        let addr = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                        let header = ClosureLayout.header (4 + captureCount)
+                        frames.Add(fun b ->
+                            let mutable init = b
+                            let mutable offset = ClosureLayout.captureOffset captureCount
+                            for slot in List.rev slots do
+                                offset <- offset - 4L
+                                init <- Low.HeapStore(W32, Low.Vreg vreg, offset, slot, init)
+                            let fields =
+                                Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit header,
+                                    Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx, init))
+                            Low.LetPrim(addr, Low.runtimeLowBuiltin "AllocBytes", [Low.Lit closureSize],
+                                Low.LetPrim(vreg, Low.runtimeLowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg addr], fields)))
                     cur <- body
                 | LLetEnvGet(var, env, slot, body) ->
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)

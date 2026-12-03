@@ -25,6 +25,7 @@ type S =
     | LabelBlock of (string * S) list
     | CallSym of string
     | CallLabel of string  // Call internal function by label
+    | CallLeaf of byte[]   // Shared, position-independent leaf body (without its ret)
     | CallAddr of int64    // Direct call to absolute address
     | MovAddrSlot of Reg * int64  // Fixed-size movabs slot, optionally rewritten to RIP-relative LEA
     | LeaLabel of Reg * string  // Load address of label into register (LEA with RIP-relative)
@@ -126,6 +127,23 @@ let compactBlockInstructions (block: CBlock) =
         insns.RemoveRange(written, insns.Count - written)
     insns.TrimExcess()
 
+/// Intern leaf bodies by identity within this compilation, not by a global
+/// name or executable address. The call and its target move together even
+/// when a snapshot's code segments are relocated independently.
+type LeafBlocks() =
+    let calls = Dictionary<byte[], CInstr>(HashIdentity.Reference)
+
+    member _.Call(blocks: ResizeArray<CBlock>, body: byte[]) =
+        match calls.TryGetValue body with
+        | true, call -> call
+        | false, _ ->
+            let call = CCallLabel blocks.Count
+            let insns = ResizeArray<CInstr>(1)
+            insns.Add(CRaw body)
+            blocks.Add({ Insns = insns; BlockRefs = []; Term = Some CRet })
+            calls.Add(body, call)
+            call
+
 // ============================================================================
 // Lowering - AST → CFG
 // ============================================================================
@@ -134,6 +152,7 @@ type private LowerCtx = {
     FuncName: string
     ModuleFuncs: Map<string, CFunc>  // Module-level functions for CallSym resolution
     Blocks: ResizeArray<CBlock>
+    Leaves: LeafBlocks
     LabelScopes: Stack<Dictionary<string, int>>
     TopLevelLabels: Dictionary<string, int>  // Top-level labels for function calls
     PendingForwardJoinLabels: HashSet<string>
@@ -226,6 +245,7 @@ let private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
                     failwithf "Undefined CallSym '%s' in %s" name ctx.FuncName
                 appendInstr ctx c (CCallSym name)
             | CallLabel label -> appendInstr ctx c (CCallLabel (resolveLabel ctx label))
+            | CallLeaf body -> appendInstr ctx c (ctx.Leaves.Call(ctx.Blocks, body))
             | CallAddr addr -> appendInstr ctx c (CCallAddr addr)
             | MovAddrSlot(reg, addr) -> appendInstr ctx c (CMovAddrSlot(reg, addr))
             | LeaLabel(reg, label) -> appendInstr ctx c (CLeaLabel(reg, resolveLabel ctx label))
@@ -280,7 +300,7 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
     while countStack.Count > 0 do
         sNodeCount <- sNodeCount + 1
         match countStack.Pop() with
-        | Nil | Instr _ | SpillLoad _ | SpillStore _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallAddr _ | MovAddrSlot _ | LeaLabel _ -> ()
+        | Nil | Instr _ | SpillLoad _ | SpillStore _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallLeaf _ | CallAddr _ | MovAddrSlot _ | LeaLabel _ -> ()
         | Br _ -> ()
         | Seq(a, b) -> countStack.Push(a); countStack.Push(b)
         | LabelBlock items ->
@@ -296,6 +316,7 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
         FuncName = funcName
         ModuleFuncs = moduleFuncs
         Blocks = ResizeArray<CBlock>(estimatedBlocks)
+        Leaves = LeafBlocks()
         LabelScopes = Stack<Dictionary<string, int>>()
         TopLevelLabels = Dictionary<string, int>(sLabelItemCount)
         PendingForwardJoinLabels = HashSet<string>()

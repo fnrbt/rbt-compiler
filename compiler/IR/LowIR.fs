@@ -100,9 +100,13 @@ let private primopSemanticDomainMismatches path prim =
         (function LowSemanticBuiltin builtin -> Some builtin | _ -> None)
         prim
 
-/// An object on the heap built from its operands: a record (the header, the root mask, one slot per operand), a slots
-/// block or a bytes block (BuiltinMetadata.HeapRecordKind). Layout boxes, style records and any front-end's aggregates
-/// share these forms. The constructor name stays for diagnostics and for pack rules.
+/// Bytes guaranteed to fit in a freshly collected nursery. Larger inline allocations must
+/// recheck the actual end or use AllocBytes, which can place the object in old space.
+let nurseryPostCollectionFitBytes = 4096
+
+/// A constant-layout object initialized entirely from atoms in the nursery. The allocation
+/// check can collect *before* construction; no field store can call, publish the object, or
+/// reach a safepoint. This nursery proof ends at the result, not at its last use.
 type HeapRecord = {
     Ctor: string
     Kind: BuiltinMetadata.HeapRecordKind

@@ -760,7 +760,7 @@ let private canRemoveDeadHeapRecord (record: HeapRecord) =
     | BuiltinMetadata.BytesBlock _ -> true
     | BuiltinMetadata.SlotsBlock -> false
     | BuiltinMetadata.RecordSlots -> record.RootMask = Some 0L
-    | BuiltinMetadata.WeakKeyRecord -> false
+    | BuiltinMetadata.WeakKeyRecord | BuiltinMetadata.ClosureSlots _ -> false
 
 let private substAtom (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) atom =
     let rec go seen current =
@@ -1347,7 +1347,7 @@ let private cseExpr forwardFSharpAggregateFields foldSignClean expr =
                 let elems' = substList elems
                 clearEffectFacts()
                 bind v
-                if forwardFSharpAggregateFields then
+                if forwardFSharpAggregateFields && (match record.Kind with BuiltinMetadata.ClosureSlots _ -> false | _ -> true) then
                     addAggregate v (elems' |> List.toArray)
                 frames.Add(fun b -> LetHeapRecord(v, record, elems', b))
                 current <- body

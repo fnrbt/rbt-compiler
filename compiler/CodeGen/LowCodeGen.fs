@@ -885,11 +885,17 @@ let private heapRecordRootMask (record: HeapRecord) (fieldCount: int) =
 /// header word, the word at +4 (a record's root mask, a block's length) and the width of an
 /// element (4 for slots). A block's elements start at the same offset as a record's fields.
 let private heapRecordLayout (record: HeapRecord) (operandCount: int) =
+    // Every operand slot starts at +8, including the companion of a closure.
     match record.Kind with
     | BuiltinMetadata.RecordSlots ->
         align8 (heapRecordDataOffset + operandCount * 4),
         heapRecordHeader operandCount,
         heapRecordRootMask record operandCount,
+        4
+    | BuiltinMetadata.ClosureSlots smiFunctionIndex ->
+        align8 (heapRecordDataOffset + operandCount * 4),
+        Js.IR.LowerToLowIR.ClosureLayout.header (operandCount + 1),
+        smiFunctionIndex,
         4
     | BuiltinMetadata.WeakKeyRecord ->
         if operandCount < 2 then failwithf "weak-key record of %d fields: it needs the key and the link" operandCount
@@ -923,7 +929,7 @@ let private heapRecordLayout (record: HeapRecord) (operandCount: int) =
 let private heapRecordOperandRoots (record: HeapRecord) (operandCount: int) : bool array =
     match record.Kind with
     | BuiltinMetadata.BytesBlock _ -> Array.create operandCount false
-    | BuiltinMetadata.SlotsBlock -> Array.create operandCount true
+    | BuiltinMetadata.SlotsBlock | BuiltinMetadata.ClosureSlots _ -> Array.create operandCount true
     | BuiltinMetadata.RecordSlots ->
         let mask = heapRecordRootMask record operandCount
         Array.init operandCount (fun i -> mask = heapRecordAllRootMask || i >= 32 || ((mask >>> i) &&& 1L) <> 0L)
@@ -931,12 +937,6 @@ let private heapRecordOperandRoots (record: HeapRecord) (operandCount: int) : bo
         // The weak key is a reference until it is stored (the allocation can collect); the link is raw.
         let mask = heapRecordRootMask record operandCount
         Array.init operandCount (fun i -> i = 0 || (i < operandCount - 1 && ((mask >>> i) &&& 1L) <> 0L))
-
-/// A constant heap record larger than this is checked against the real end of the nursery
-/// after the collection its allocation check runs: past the nursery reserve, the record
-/// might not fit even in an empty nursery (the small heap's is 256 KB). It then ends the
-/// process (FATAL) rather than being written past the nursery.
-let private heapRecordRecheckBytes = 4096
 
 let private directCompareBranchEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_COMPARE_BRANCH") with
@@ -1703,10 +1703,10 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
             ]))
 
 /// After the collection of an inline allocation of constant size: a block larger than
-/// heapRecordRecheckBytes is checked against the real end of the nursery (the limit checked
+/// nurseryPostCollectionFitBytes is checked against the real end of the nursery (the limit checked
 /// before is lower: the reserve, or the stress limit), RCX and RDX clobbered.
 let private allocationRecheckNeeded (allocationBytes: int) =
-    allocationBytes > heapRecordRecheckBytes && heapExhaustedAddr <> 0L
+    allocationBytes > nurseryPostCollectionFitBytes && heapExhaustedAddr <> 0L
 
 let private allocationRecheckAfterCollection (allocationBytes: int) (lblOk: string) (lblFull: string) : S =
     if allocationRecheckNeeded allocationBytes then
@@ -4613,8 +4613,14 @@ let storeBarrierWideBytes (slot: Reg) (tmp: Reg) : byte[] =
 let private noStoreBarrierBuiltins = System.Collections.Generic.HashSet<string>()
 let declareNoStoreBarrier (name: string) = noStoreBarrierBuiltins.Add name |> ignore
 
+// A local rel32 call adds only its return PC to the stack. These leaves
+// make no calls or allocations and touch neither the root chain nor any
+// live register except RCX (scratch), exactly as in the inline barrier.
+let private narrowStoreBarrierCall = CallLeaf(storeBarrierBytes Reg.RAX Reg.RCX Reg.RCX)
+let private wideStoreBarrierCall = CallLeaf(storeBarrierWideBytes Reg.RAX Reg.RCX)
+
 /// The barrier of a store just emitted: RAX = the slot, RCX = the value (clobbered).
-let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value: Atom) : byte[] =
+let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value: Atom) : S =
     let provablyNoReference =
         (match width with W8 | W16 -> true | _ -> false)
         || (match value with Lit _ -> true | _ -> false)
@@ -4623,12 +4629,9 @@ let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value:
         // Only the low word is proven. A wide write can cover a second traced
         // slot, regardless of the tag in its low word.
         || (width = W32 && (match value with Vreg v -> ctx.NonReferenceWords.Contains v | _ -> false))
-    if provablyNoReference then [||]
-    elif noStoreBarrierBuiltins.Contains (builtinNameOfFunction CodegenThread.CurrentCompileFuncName) then [||]
-    else
-        match width with
-        | W64 -> storeBarrierWideBytes Reg.RAX Reg.RCX
-        | _ -> storeBarrierBytes Reg.RAX Reg.RCX Reg.RCX
+    if provablyNoReference || noStoreBarrierBuiltins.Contains (builtinNameOfFunction CodegenThread.CurrentCompileFuncName) then Nil
+    elif width = W64 then wideStoreBarrierCall
+    else narrowStoreBarrierCall
 
 /// Compatibility of the F# pack's field and array stores: RAX = slot, RCX = value.
 let genHeapWriteBarrierFromRaxRcx (_prefix: string) writeResult =
@@ -7748,7 +7751,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     | W16 -> Instr(movMemReg16 Reg.RAX Reg.RCX)
                     | W32 -> Instr(movMemReg32 Reg.RAX Reg.RCX)
                     | W64 -> Instr(movMemReg Reg.RAX Reg.RCX))
-            acc.Add(Instr(storeBarrierAfter ctx width ptr value))
+            acc.Add(storeBarrierAfter ctx width ptr value)
             advance body [ptr; value]
         | LetPtrAdd(vr, ptr, offset, body) ->
             let forward = canForwardRaxResult ctx vr body
@@ -7899,7 +7902,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     ])
                     (lblDone, Nil)
                 ])
-            acc.Add(Instr(storeBarrierAfter ctx width ptr value))
+            acc.Add(storeBarrierAfter ctx width ptr value)
             advance body [ptr; value]
         | LetAllocPtr(vr, body) ->
             setKnownAllocPtr ctx vr true
@@ -9506,6 +9509,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
 
 type JitCfg = {
     Blocks: ResizeArray<CBlock>
+    Leaves: LeafBlocks
     Labels: System.Collections.Generic.Dictionary<string, int>  // name → block index
     RootLabels: System.Collections.Generic.HashSet<string>
     mutable LastSpillBlock: int
@@ -9689,6 +9693,7 @@ let private jitLowerS (cfg: JitCfg) (block: int) (s: S) : int =
             | CallAddr addr -> jitEmit cfg cur (CCallAddr addr)
             | MovAddrSlot(reg, addr) -> jitEmit cfg cur (CMovAddrSlot(reg, addr))
             | CallLabel label -> jitEmit cfg cur (CCallLabel (jitResolveLabelScoped cfg scopes label))
+            | CallLeaf body -> jitEmit cfg cur (cfg.Leaves.Call(cfg.Blocks, body))
             | LeaLabel(reg, label) -> jitEmit cfg cur (CLeaLabel(reg, jitResolveLabelScoped cfg scopes label))
             | Ret ->
                 jitTerm cfg cur CRet
@@ -9730,6 +9735,7 @@ let private jitFlattenLeaf (cfg: JitCfg) block s =
     | CallAddr addr -> jitEmit cfg block (CCallAddr addr); block
     | MovAddrSlot(reg, addr) -> jitEmit cfg block (CMovAddrSlot(reg, addr)); block
     | CallLabel label -> jitEmit cfg block (CCallLabel (jitLabel cfg label)); block
+    | CallLeaf body -> jitEmit cfg block (cfg.Leaves.Call(cfg.Blocks, body)); block
     | LeaLabel(reg, label) -> jitEmit cfg block (CLeaLabel(reg, jitLabel cfg label)); block
     | other ->
         CodegenThread.DiagFlattenSFallback <- CodegenThread.DiagFlattenSFallback + 1
@@ -10085,7 +10091,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitLoadAtomTo ctx cfg block value Reg.RCX
             let widthInstr = match width with | W8 -> movMemReg8 Reg.RAX Reg.RCX | W16 -> movMemReg16 Reg.RAX Reg.RCX | W32 -> movMemReg32 Reg.RAX Reg.RCX | W64 -> movMemReg Reg.RAX Reg.RCX
             jitEmit cfg block (CRaw widthInstr)
-            jitEmit cfg block (CRaw (storeBarrierAfter ctx width ptr value))
+            jitFlattenLeaf cfg block (storeBarrierAfter ctx width ptr value) |> ignore
             advance body [ptr; value]
         | LetPtrAdd(vr, ptr, offset, body) ->
             let forward = canForwardRaxResult ctx vr body
@@ -10218,7 +10224,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw guardBytes)
             // Every path leaves RAX = the slot and RCX = the value, or skipped the store with
             // a tagged value in RAX, which is no address of old space.
-            jitEmit cfg block (CRaw (storeBarrierAfter ctx width ptr value))
+            jitFlattenLeaf cfg block (storeBarrierAfter ctx width ptr value) |> ignore
             advance body [ptr; value]
         | LetAllocPtr(vr, body) ->
             CodegenThread.DiagLetAllocPtr <- CodegenThread.DiagLetAllocPtr + 1
@@ -10934,6 +10940,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let directRegCallAbiFunctions = directRegCallAbiFunctionsForProgram prog
     let cfg =
         { Blocks = ResizeArray<CBlock>()
+          Leaves = LeafBlocks()
           Labels = System.Collections.Generic.Dictionary<string, int>()
           RootLabels = System.Collections.Generic.HashSet<string>()
           LastSpillBlock = -1
