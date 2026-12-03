@@ -35,6 +35,16 @@ type private CompileProfileAccumulator = {
     mutable NestedFunctionWriteTicks: int64
 }
 
+// First-call timings only. The layout was already analyzed when the enclosing
+// script was compiled; preparation here is stack sizing, bindings and emitter setup.
+type private LazyBodyProfile = {
+    mutable Prepared: int64
+    mutable Emitted: int64
+    mutable CodeBytes: int
+}
+
+let private profileLazyBodies = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_LAZY_PROFILE") = "1"
+
 let private emptyCompileProfile = {
     AnalyzeUs = 0L
     StackSlotsUs = 0L
@@ -7226,6 +7236,9 @@ let private declarationOrderedLocalNames (layout: FunctionLayout) (selfBinding: 
     for name in layout.Locals do add name
     List.ofSeq ordered
 
+// The register choices and context displacements are fixed at these sites.
+let private storeBarrierBytesForBinding = Js.IR.LowCodeGen.storeBarrierBytes Reg.RDX Reg.R15 Reg.R15
+
 let private emitStoreRaxToBinding emitter name =
     match bindingRef emitter name with
     | StackLocal ->
@@ -7237,14 +7250,14 @@ let private emitStoreRaxToBinding emitter name =
         emitter.Buffer.Emit(X64.addRegReg Reg.RDX Reg.R14)
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX (8 + slot * 4) Reg.R15)
         emitter.Buffer.Emit(X64.addImm32 Reg.RDX (8 + slot * 4))
-        emitter.Buffer.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RDX Reg.R15 Reg.R15)
+        emitter.Buffer.Emit(storeBarrierBytesForBinding)
     | ParentEnv(depth, slot) ->
         emitter.Buffer.Emit(X64.movRegReg Reg.R15 Reg.RAX)
         emitLoadEnvToRDX emitter depth
         emitter.Buffer.Emit(X64.addRegReg Reg.RDX Reg.R14)
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX (8 + slot * 4) Reg.R15)
         emitter.Buffer.Emit(X64.addImm32 Reg.RDX (8 + slot * 4))
-        emitter.Buffer.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RDX Reg.R15 Reg.R15)
+        emitter.Buffer.Emit(storeBarrierBytesForBinding)
     | Global -> ()
 
 let private emitInitializeStackLocalsInline emitter =
@@ -8243,6 +8256,7 @@ and private registerDeferredFunctionBody
 and private compileFunctionBodyIntoSlot
     (jit: JitCompiler)
     (profile: CompileProfileAccumulator option)
+    (lazyProfile: LazyBodyProfile option)
     (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
     (syncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option)
     (lazyStubBatch: ResizeArray<string * int> option)
@@ -8315,6 +8329,7 @@ and private compileFunctionBodyIntoSlot
         StackCacheDepth = 0
         StackCacheSuppression = 0
     }
+    match lazyProfile with Some p -> p.Prepared <- Stopwatch.GetTimestamp() | None -> ()
     emitFramePrologue emitter funcIdx
 
     if not fn.IsStrict then
@@ -8417,6 +8432,7 @@ and private compileFunctionBodyIntoSlot
         suspend |> Option.map (fun state -> emitSuspendTail jit emitter state funcIdx)
     emitRestFrameCopyStub emitter
     patchStackFrameSize emitter
+    match lazyProfile with Some p -> p.Emitted <- Stopwatch.GetTimestamp(); p.CodeBytes <- emitter.Buffer.Position | None -> ()
     let code = emitter.Buffer.ToArray()
     let patches = List.ofSeq emitter.Patches @ addrPatchesOfBuffer emitter.Buffer
     let addr, writeTicks =
@@ -8454,7 +8470,7 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
     if emitter.DeferFunctionBodies && activationLazy then
         registerDeferredFunctionBody jit emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout
     else
-        yield compileFunctionBodyIntoSlot jit emitter.Profile emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout activationLazy
+        yield compileFunctionBodyIntoSlot jit emitter.Profile None emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout activationLazy
     // `fn.name`: the source name, or the NamedEvaluation name the front-end inferred
     // from the binding context. Both ride on the FuncDef node — the label the
     // function is compiled under (canonicalFunctionName) is a separate question and
@@ -9804,9 +9820,12 @@ let private baselineV4LazyCompile (ftIdx: int32) =
 
             let childLazyStubs = ResizeArray<string * int>()
             let sw = Stopwatch.StartNew()
+            let detail = if profileLazyBodies then Some { Prepared = 0L; Emitted = 0L; CodeBytes = 0 } else None
+            let started = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
             compileFunctionBodyIntoSlot
                 pending.LazyJit
                 None
+                detail
                 pending.LazyShapeRegistry
                 pending.LazySyncShapeTable
                 (Some childLazyStubs)
@@ -9816,6 +9835,7 @@ let private baselineV4LazyCompile (ftIdx: int32) =
                 pending.LazyLayout
                 false
             |> runEmission
+            let published = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
 
             match pending.LazyShapeRegistry, pending.LazySyncShapeTable, startShapeCounter with
             | Some registry, Some sync, Some start when registry.NextCounter <> start -> sync registry
@@ -9824,6 +9844,7 @@ let private baselineV4LazyCompile (ftIdx: int32) =
                 Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
             let shapeTransitionAfter =
                 Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
+            let stubs = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
             installLazyStubsImpl pending.LazyJit childLazyStubs
             pendingLazyFunctions.Remove idx |> ignore
             let activationCounterAddr = Js.Runtime.FuncTable.activationCountAddress()
@@ -9835,6 +9856,13 @@ let private baselineV4LazyCompile (ftIdx: int32) =
             System.Threading.Interlocked.Add(&baselineV4LazyCompileTicks, sw.ElapsedTicks) |> ignore
             System.Threading.Interlocked.Add(&baselineV4LazyShapeCountDelta, shapeCountAfter - shapeCountBefore) |> ignore
             System.Threading.Interlocked.Add(&baselineV4LazyShapeTransitionDelta, shapeTransitionAfter - shapeTransitionBefore) |> ignore
+            match detail with
+            | Some p ->
+                let finished = Stopwatch.GetTimestamp()
+                eprintfn "[lazy-body] at=%d ft=%d span=%d bytes=%d children=%d prepare=%d emit=%d publish=%d sync=%d installAndFinish=%d"
+                    started idx (pending.Fn.SourceEnd - pending.Fn.SourceStart) p.CodeBytes childLazyStubs.Count
+                    (p.Prepared - started) (p.Emitted - p.Prepared) (published - p.Emitted) (stubs - published) (finished - stubs)
+            | None -> ()
     with ex ->
         eprintfn "[baseline-v4-lazy] fatal ftIdx=%d: %s" idx (ex.ToString())
         System.Environment.FailFast(sprintf "BaselineV4 lazy compile failed for ftIdx=%d" idx, ex)
