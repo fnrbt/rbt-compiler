@@ -14,6 +14,9 @@ type Builder = private Builder of int64
 let none () : Chain = failwith "QuoteLang marker"
 let ofInt (_id: int64) : Chain = failwith "QuoteLang marker"
 let id (_chain: Chain) : int64 = failwith "QuoteLang marker"
+/// Encode a VM string in one synchronous transfer. Returns an owned UTF-8 chain,
+/// zero for an empty string, negative on failure. Replaces unpaired surrogates with U+FFFD.
+let fromString (_text: JsHeap.Value) : Chain = failwith "QuoteLang marker"
 let length (_chain: Chain) : int64 = failwith "QuoteLang marker"
 let byteAt (_chain: Chain) (_offset: int64) : int64 = failwith "QuoteLang marker"
 let retain (_chain: Chain) : int64 = failwith "QuoteLang marker"

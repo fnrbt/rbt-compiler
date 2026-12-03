@@ -40,8 +40,8 @@ let private extractExports (stmts: Stmt list) : Map<string, string> * Expr optio
                 exports <- Map.add name name exports
             | SConst(name, _) ->
                 exports <- Map.add name name exports
-            | SBlock stmts ->
-                // Multi-decl: export let a = 1, b = 2
+            | SBlock stmts | SSeq stmts ->
+                // A declaration may expand into multiple statements (e.g. a class).
                 for inner in stmts do
                     match inner with
                     | SVar(name, _) | SLet(name, _) | SConst(name, _) ->

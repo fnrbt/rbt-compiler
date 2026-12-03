@@ -243,6 +243,40 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                         (JsHeap.runtimeContextGet Slot.referenceErrorPrototype)
                         (JsHeap.stringLiteral "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
 
+        and realm () = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+
+        and invalidEval (_thisArg: JsHeap.Value) =
+            let prototype = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.errorSyntaxPrototype
+            JsHeap.throwValue (errorWithPrototype prototype (JsHeap.stringLiteral "Invalid eval source"))
+
+        and indirectEval (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
+            if JsHeap.kind source <> JsHeap.ValueKind.string then source
+            else
+                let fail = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.evalSyntaxThrower
+                JsHeap.compileEval source (JsHeap.int 0L) (JsHeap.int 0L) fail
+
+        and directEval (_thisArg: JsHeap.Value) (args: JsHeap.Value) (environment: JsHeap.Value) (strict: JsHeap.Value) (receiver: JsHeap.Value) =
+            let source = if JsHeap.arrayLength args > 0L then JsHeap.arrayGet args 0L else JsHeap.undefined()
+            if JsHeap.kind source <> JsHeap.ValueKind.string then source
+            else
+                let fail = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.evalSyntaxThrower
+                let inherited = if strict = JsHeap.bool true then 1L else 0L
+                if JsHeap.kind environment = JsHeap.ValueKind.null_ then
+                    JsHeap.compileEval source (JsHeap.int 0L) (JsHeap.int inherited) fail
+                else
+                    let compiled = JsHeap.compileEval source (JsHeap.int 1L) (JsHeap.int inherited) fail
+                    JsHeap.call1 compiled receiver environment
+
+        let intrinsics = realm()
+        let publicEval = JsHeap.functionValue indirectEval (JsHeap.nameLiteral "eval")
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.originalEval publicEval |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.directEval
+            (JsHeap.functionValue directEval (JsHeap.nameLiteral "directEval")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.evalSyntaxThrower
+            (JsHeap.functionValue invalidEval (JsHeap.nameLiteral "invalidEval")) |> ignore
+        JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "eval") publicEval |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "eval") publicEval |> ignore
+
         // %ReferenceError.prototype%: read from the global object here, while the
         // runtime is being installed and no page code has run.
         let referenceErrorCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "ReferenceError")

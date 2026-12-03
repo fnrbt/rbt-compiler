@@ -108,7 +108,7 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                     JsHeap.regexGetLastIndex thisArg
                 else
                     JsHeap.int 0L
-            let result = JsHeap.regexExecFrom thisArg str start
+            let result = (%JsHeap.regexExecResultQuotation) thisArg str start
             if result = JsHeap.null_() && truthy isGlobal then
                 JsHeap.regexSetLastIndex thisArg (JsHeap.int 0L) |> ignore
             result
@@ -197,19 +197,11 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                     iteratorResult (JsHeap.undefined()) true
                 elif not (truthy (JsHeap.regexIsGlobal regex)) then
                     JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.regExpIteratorDone (JsHeap.bool true) |> ignore
-                    // The match array of the exec primitive carries no position; a
-                    // non-global regexp matches from 0, where `search` finds it.
-                    JsHeap.set result (JsHeap.nameLiteral "index") (JsHeap.strSearchRegex str regex) |> ignore
-                    JsHeap.set result (JsHeap.nameLiteral "input") str |> ignore
                     iteratorResult result false
                 else
-                    // A global match ends at lastIndex, so it starts its own length
-                    // before that.
                     let matched = JsHeap.toString (JsHeap.getByValue result (JsHeap.int 0L))
                     let lastIndex = JsHeap.intValue (JsHeap.regexGetLastIndex regex)
                     let matchedLength = JsHeap.stringLength matched
-                    JsHeap.set result (JsHeap.nameLiteral "index") (JsHeap.int (lastIndex - matchedLength)) |> ignore
-                    JsHeap.set result (JsHeap.nameLiteral "input") str |> ignore
                     if matchedLength = 0L then
                         JsHeap.regexSetLastIndex regex (JsHeap.int (lastIndex + 1L)) |> ignore
                     iteratorResult result false

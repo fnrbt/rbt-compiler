@@ -186,14 +186,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
 
     // Coerce to string and copy into a fresh shared-buffer chain (consumed managed-side).
     let textChainId (value: JsHeap.Value) =
-        let s = JsHeap.toString value
-        let builder = HostBuffer.beginBuilder()
-        let len = JsHeap.stringLength s
-        let mutable i = 0L
-        while i < len do
-            HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt s i) |> ignore
-            i <- i + 1L
-        HostBuffer.id (HostBuffer.commitBuilder builder)
+        HostBuffer.id (HostBuffer.fromString (JsHeap.toString value))
 
     // Decode a UTF-8 shared-buffer chain into a JS string and release the chain
     // (the standard chain->string idiom; 0/negative chain = "").
@@ -1335,6 +1328,19 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         else DomRing.push3 Layout.OP_SET_TEXT (idOf thisArg) (textChainId value) |> ignore
         JsHeap.undefined ()
 
+    let nodeValueGetter (thisArg: JsHeap.Value) =
+        let kind = nodeKindValue thisArg
+        if kind = 3L || kind = 8L then textContentGetter thisArg else JsHeap.null_()
+
+    let nodeValueSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        let kind = nodeKindValue thisArg
+        if kind = 3L || kind = 8L then
+            textContentSetter thisArg (if usable value then JsHeap.toString value else JsHeap.stringLiteral "")
+        else JsHeap.undefined ()
+
+    let characterDataSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        textContentSetter thisArg (if value = JsHeap.null_() then JsHeap.stringLiteral "" else JsHeap.toString value)
+
     let parentNodeGetter (thisArg: JsHeap.Value) =
         if isShadowRootWrapper thisArg then JsHeap.null_()
         elif (vmMode = JsHeap.bool true) then vmNode (vmCall1 (JsHeap.nameLiteral "parent") thisArg)
@@ -1354,25 +1360,25 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         if (vmMode = JsHeap.bool true) then vmNode (vmCall2 (JsHeap.nameLiteral "childAt") node (JsHeap.int index))
         else wrapPacked (DomRing.childAt (idOf node) index)
 
-    let childNodesGetter (thisArg: JsHeap.Value) =
-        let n = childCountValue thisArg
-        let arr = JsHeap.newArray n
-        let mutable i = 0L
-        while i < n do
-            JsHeap.arraySet arr i (childAtValue thisArg i) |> ignore
-            i <- i + 1L
-        arr
+    let childSnapshot (node: JsHeap.Value) (elementsOnly: bool) =
+        if vmMode = JsHeap.bool true then
+            vmCall2 (JsHeap.nameLiteral "childSnapshot") node (JsHeap.bool elementsOnly)
+        else
+            let parentId = idOf node
+            let arr = JsHeap.newArray (if elementsOnly then 0L else DomRing.childCount parentId)
+            let mutable packed = DomRing.childAt parentId 0L
+            let mutable index = 0L
+            while packed > 0L do
+                if not elementsOnly then
+                    JsHeap.arraySet arr index (wrapPacked packed) |> ignore
+                    index <- index + 1L
+                elif (packed >>> 32) = 1L then
+                    JsHeap.arrayPush arr (wrapPacked packed) |> ignore
+                packed <- DomRing.nextSibling (packed &&& 0xFFFFFFFFL)
+            arr
 
-    let childrenGetter (thisArg: JsHeap.Value) =
-        let n = childCountValue thisArg
-        let arr = JsHeap.newArray 0L
-        let mutable i = 0L
-        while i < n do
-            let child = childAtValue thisArg i
-            if isObjectLike child && nodeKindValue child = 1L then
-                JsHeap.arrayPush arr child |> ignore
-            i <- i + 1L
-        arr
+    let childNodesGetter (thisArg: JsHeap.Value) = childSnapshot thisArg false
+    let childrenGetter (thisArg: JsHeap.Value) = childSnapshot thisArg true
 
     let childElementCountGetter (thisArg: JsHeap.Value) =
         JsHeap.int (JsHeap.arrayLength (childrenGetter thisArg))
@@ -2141,8 +2147,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             let value = JsHeap.toString cls
             let mutable found = false
             let mutable i = 0L
-            while i < JsHeap.arrayLength tokens do
-                if JsHeap.arrayGetIndex tokens i = value then found <- true
+            while not found && i < JsHeap.arrayLength tokens do
+                found <- JsHeap.strictEquals (JsHeap.arrayGetIndex tokens i) value = JsHeap.bool true
                 i <- i + 1L
             JsHeap.bool found
         else JsHeap.bool (DomRing.hasClass (idOf thisArg) (textChainId cls) <> 0L)
@@ -2161,11 +2167,12 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     let classListRemove (thisArg: JsHeap.Value) (cls: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) then
             let tokens = classListTokens thisArg
+            let removed = JsHeap.toString cls
             let mutable value = JsHeap.stringLiteral ""
             let mutable i = 0L
             while i < JsHeap.arrayLength tokens do
                 let token = JsHeap.arrayGetIndex tokens i
-                if token <> JsHeap.toString cls then
+                if JsHeap.strictEquals token removed <> JsHeap.bool true then
                     if JsHeap.stringLength value > 0L then value <- JsHeap.concat value (JsHeap.stringLiteral " ")
                     value <- JsHeap.concat value token
                 i <- i + 1L
@@ -2428,22 +2435,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
 
     let siblingOf (node: JsHeap.Value) (step: int64) (elementsOnly: bool) =
         if (vmMode = JsHeap.bool true) then
-            let parent = parentNodeGetter node
-            if not (isObjectLike parent) then JsHeap.null_()
-            else
-                let n = childCountValue parent
-                let mutable i = 0L
-                let mutable position = -1L
-                while i < n && position < 0L do
-                    if childAtValue parent i = node then position <- i
-                    i <- i + 1L
-                let mutable next = position + step
-                let mutable result = JsHeap.null_()
-                while position >= 0L && next >= 0L && next < n && not (isObjectLike result) do
-                    let candidate = childAtValue parent next
-                    if not elementsOnly || nodeKindValue candidate = 1L then result <- candidate
-                    next <- next + step
-                result
+            vmNode (vmCall3 (JsHeap.nameLiteral "sibling") node (JsHeap.int step) (JsHeap.bool elementsOnly))
         else
             let mutable nodeId = idOf node
             let mutable result = JsHeap.null_()
@@ -2537,6 +2529,45 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     let shadowRootGetSelection (_thisArg: JsHeap.Value) =
         JsHeap.null_()
 
+    let rec equalNodeTrees (left: JsHeap.Value) (right: JsHeap.Value) =
+        if left = right then true
+        else
+            let kind = nodeKindValue left
+            let mutable equal = kind = nodeKindValue right
+            if equal && (kind = 3L || kind = 8L) then
+                equal <- stringValueEquals (textContentGetter left) (textContentGetter right)
+            elif equal && kind = 1L then
+                let leftNs = namespaceUriGetter left
+                let rightNs = namespaceUriGetter right
+                equal <- stringValueEquals (tagNameGetter left) (tagNameGetter right)
+                         && (leftNs = rightNs || (usable leftNs && usable rightNs && stringValueEquals leftNs rightNs))
+                if equal then
+                    let names = attributeNamesArray left
+                    let count = JsHeap.arrayLength names
+                    equal <- count = JsHeap.arrayLength (attributeNamesArray right)
+                    let mutable i = 0L
+                    while equal && i < count do
+                        let name = JsHeap.arrayGetIndex names i
+                        let value = attributeValueOrNullNode right name
+                        equal <- usable value && stringValueEquals (attributeValueOrNullNode left name) value
+                        i <- i + 1L
+            if equal then
+                let count = childCountValue left
+                equal <- count = childCountValue right
+                let mutable i = 0L
+                while equal && i < count do
+                    equal <- equalNodeTrees (childAtValue left i) (childAtValue right i)
+                    i <- i + 1L
+            equal
+
+    let nodeIsEqualNode (thisArg: JsHeap.Value) (other: JsHeap.Value) =
+        if isUndefinedOrNull other then JsHeap.bool false
+        elif not (isObjectLike other)
+             || (if vmMode = JsHeap.bool true then JsHeap.hiddenGet other JsHeap.HiddenSlot.domInitialized <> JsHeap.bool true
+                 else idOf other = 0L) then
+            JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Expected a Node"))
+        else JsHeap.bool (equalNodeTrees thisArg other)
+
     let nodeContains (thisArg: JsHeap.Value) (other: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) then vmCall2 (JsHeap.nameLiteral "contains") thisArg other
         else JsHeap.bool (DomRing.containsNode (idOf thisArg) (idOf other) <> 0L)
@@ -2600,6 +2631,10 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         (JsHeap.functionValue textContentGetter (JsHeap.nameLiteral "Node.textContent.get"))
         (JsHeap.functionValue textContentSetter (JsHeap.nameLiteral "Node.textContent.set"))
         true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "nodeValue")
+        (JsHeap.functionValue nodeValueGetter (JsHeap.nameLiteral "Node.nodeValue.get"))
+        (JsHeap.functionValue nodeValueSetter (JsHeap.nameLiteral "Node.nodeValue.set"))
+        true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentNode") (JsHeap.functionValue parentNodeGetter (JsHeap.nameLiteral "Node.parentNode.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "childNodes") (JsHeap.functionValue childNodesGetter (JsHeap.nameLiteral "Node.childNodes.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeType") (JsHeap.functionValue nodeTypeGetter (JsHeap.nameLiteral "Node.nodeType.get")) true true
@@ -2610,7 +2645,16 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "previousSibling") (JsHeap.functionValue previousSiblingGetter (JsHeap.nameLiteral "Node.previousSibling.get")) true true
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "cloneNode") (JsHeap.nameLiteral "Node.cloneNode") nodeCloneNode
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "Node.contains") nodeContains
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "isEqualNode") (JsHeap.nameLiteral "Node.isEqualNode") nodeIsEqualNode
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "isConnected") (JsHeap.functionValue isConnectedGetter (JsHeap.nameLiteral "Node.isConnected.get")) true true
+    |> JsObjectDef.value
+    |> ignore
+
+    JsObjectDef.ofValue<ThinTextBrand> textProtoValue
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "data")
+        (JsHeap.functionValue textContentGetter (JsHeap.nameLiteral "CharacterData.data.get"))
+        (JsHeap.functionValue characterDataSetter (JsHeap.nameLiteral "CharacterData.data.set"))
+        true true
     |> JsObjectDef.value
     |> ignore
 
@@ -3886,33 +3930,123 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         if vmMode = JsHeap.bool true then
             JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.domState (JsHeap.undefined()) |> ignore
         JsHeap.undefined()
-    let intersectionObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) (options: JsHeap.Value) =
-        let self = constructorTarget thisArg (JsHeap.nameLiteral "IntersectionObserver")
-        JsObjectDef.ofValue<ThinIntersectionObserverBrand> self
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "root") (if isObjectLike options then JsHeap.get options (JsHeap.nameLiteral "root") else JsHeap.null_())
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "rootMargin") (JsHeap.stringLiteral "0px")
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "thresholds") (JsHeap.newArray 0L)
-        |> JsObjectDef.value
-        |> ignore
-        JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverCallback callback |> ignore
-        JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverTargets (JsHeap.newArray 0L) |> ignore
-        self
-
-    let intersectionObserverObserve (thisArg: JsHeap.Value) (target: JsHeap.Value) =
-        if (vmMode = JsHeap.bool true) then
-            JsHeap.throwValue (notSupportedErrorValue (JsHeap.stringLiteral "IntersectionObserver is not supported in this VM."))
+    let intrinsicObject = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")
+    let freeze = JsHeap.get intrinsicObject (JsHeap.nameLiteral "freeze")
+    let intrinsicArray = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Array")
+    let arrayFrom = JsHeap.get intrinsicArray (JsHeap.nameLiteral "from")
+    let intersectionObserverCtor (self: JsHeap.Value) (callback: JsHeap.Value) (options: JsHeap.Value) =
+        if not (isFunction callback) then
+            JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "IntersectionObserver callback must be callable"))
+        elif usable options && not (isObjectLike options) then
+            JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Expected IntersectionObserver options"))
         else
-            let targets = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.intersectionObserverTargets
-            if JsHeap.kind targets = JsHeap.ValueKind.array then JsHeap.arrayPush targets target |> ignore
-            JsHeap.undefined()
+            let threshold = if usable options then JsHeap.get options (JsHeap.nameLiteral "threshold") else JsHeap.undefined()
+            let values =
+                if JsHeap.kind threshold = JsHeap.ValueKind.array then threshold
+                elif isObjectLike threshold && isFunction (JsHeap.getByValue threshold (JsHeap.wellKnownSymbol 1L)) then
+                    JsHeap.call1 arrayFrom intrinsicArray threshold
+                else
+                    let list = JsHeap.newArray 0L
+                    if threshold <> JsHeap.undefined() then JsHeap.arrayPush list threshold |> ignore
+                    list
+            let config = vmCall3 (JsHeap.nameLiteral "newIntersectionObserver") self options values
+            if config = JsHeap.null_() then
+                JsHeap.throwValue (domExceptionValue (JsHeap.stringLiteral "SyntaxError") 12L (JsHeap.stringLiteral "Invalid IntersectionObserver rootMargin"))
+            elif config = JsHeap.undefined() then
+                let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+                JsHeap.throwValue (JsHeap.call1 ctor (JsHeap.undefined()) (JsHeap.stringLiteral "IntersectionObserver thresholds must be between 0 and 1"))
+            else
+                let thresholds = JsHeap.get config (JsHeap.nameLiteral "thresholds")
+                JsHeap.call1 freeze intrinsicObject thresholds |> ignore
+                JsObjectDef.ofValue<ThinIntersectionObserverBrand> self
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "root") (JsHeap.get config (JsHeap.nameLiteral "root")) false true true
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "rootMargin") (JsHeap.get config (JsHeap.nameLiteral "rootMargin")) false true true
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "thresholds") thresholds false true true
+                |> JsObjectDef.value |> ignore
+                JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverCallback callback |> ignore
+                JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverState (JsHeap.get config (JsHeap.nameLiteral "state")) |> ignore
+                self
 
-    let intersectionObserverUnobserve (_thisArg: JsHeap.Value) (_target: JsHeap.Value) = JsHeap.undefined()
-    let intersectionObserverDisconnect (thisArg: JsHeap.Value) =
-        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.intersectionObserverTargets (JsHeap.newArray 0L) |> ignore
+    let intersectionObserverCall (_self: JsHeap.Value) (_callback: JsHeap.Value) =
+        JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "IntersectionObserver must be constructed with new"))
+    let intersectionState (self: JsHeap.Value) = JsHeap.hiddenGet self JsHeap.HiddenSlot.intersectionObserverState
+    let intersectionObserverObserve (self: JsHeap.Value) (target: JsHeap.Value) =
+        vmCall2 (JsHeap.nameLiteral "observeIntersection") (intersectionState self) target
+    let intersectionObserverUnobserve (self: JsHeap.Value) (target: JsHeap.Value) =
+        vmCall2 (JsHeap.nameLiteral "unobserveIntersection") (intersectionState self) target
+    let intersectionObserverDisconnect (self: JsHeap.Value) =
+        vmCall1 (JsHeap.nameLiteral "disconnectIntersection") (intersectionState self)
+
+    let entryField (self: JsHeap.Value) (name: JsHeap.Name) =
+        let data = JsHeap.hiddenGet self JsHeap.HiddenSlot.intersectionEntryData
+        if isObjectLike data then JsHeap.get data name
+        else JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Invalid IntersectionObserverEntry receiver"))
+    let entryTime self = entryField self (JsHeap.nameLiteral "time")
+    let entryTarget self = entryField self (JsHeap.nameLiteral "target")
+    let entryBounds self = entryField self (JsHeap.nameLiteral "boundingClientRect")
+    let entryRoot self = entryField self (JsHeap.nameLiteral "rootBounds")
+    let entryRect self = entryField self (JsHeap.nameLiteral "intersectionRect")
+    let entryRatio self = entryField self (JsHeap.nameLiteral "intersectionRatio")
+    let entryIntersecting self = entryField self (JsHeap.nameLiteral "isIntersecting")
+    let initIntersectionEntry (self: JsHeap.Value) (data: JsHeap.Value) =
+        let freezeRect (name: JsHeap.Name) =
+            let rect = JsHeap.get data name
+            if usable rect then JsHeap.call1 freeze intrinsicObject rect |> ignore
+        freezeRect (JsHeap.nameLiteral "rootBounds")
+        freezeRect (JsHeap.nameLiteral "boundingClientRect")
+        freezeRect (JsHeap.nameLiteral "intersectionRect")
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionEntryData data |> ignore
+        self
+    let intersectionObserverEntryCtor (self: JsHeap.Value) (init: JsHeap.Value) =
+        if not (isObjectLike init) then JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Expected IntersectionObserverEntryInit"))
+        else initIntersectionEntry self (vmCall1 (JsHeap.nameLiteral "newIntersectionEntry") init)
+    let intersectionObserverEntryCall (_self: JsHeap.Value) (_init: JsHeap.Value) =
+        JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "IntersectionObserverEntry must be constructed with new"))
+    let intersectionObserverEntryClass =
+        JsClass.defineClass<ThinIntersectionObserverEntryBrand, _> (JsHeap.nameLiteral "IntersectionObserverEntry") intersectionObserverEntryCall objectPrototype
+    JsHeap.hiddenSet (JsClass.classConstructor intersectionObserverEntryClass) JsHeap.HiddenSlot.constructImplementation
+        (JsHeap.functionValue intersectionObserverEntryCtor (JsHeap.nameLiteral "IntersectionObserverEntry.construct")) |> ignore
+    let intersectionEntryProto = intersectionObserverEntryClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinIntersectionObserverEntryBrand> intersectionEntryProto
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "time") (JsHeap.functionValue entryTime (JsHeap.nameLiteral "get time")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "target") (JsHeap.functionValue entryTarget (JsHeap.nameLiteral "get target")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "boundingClientRect") (JsHeap.functionValue entryBounds (JsHeap.nameLiteral "get boundingClientRect")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "rootBounds") (JsHeap.functionValue entryRoot (JsHeap.nameLiteral "get rootBounds")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "intersectionRect") (JsHeap.functionValue entryRect (JsHeap.nameLiteral "get intersectionRect")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "intersectionRatio") (JsHeap.functionValue entryRatio (JsHeap.nameLiteral "get intersectionRatio")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "isIntersecting") (JsHeap.functionValue entryIntersecting (JsHeap.nameLiteral "get isIntersecting")) true true
+    |> JsObjectDef.value |> ignore
+
+    let intersectionObserverTakeRecords (self: JsHeap.Value) =
+        let entries = vmCall1 (JsHeap.nameLiteral "takeIntersectionRecords") (intersectionState self)
+        let mutable i = 0L
+        while i < JsHeap.arrayLength entries do
+            let entry = JsHeap.newObjectWithPrototype intersectionEntryProto
+            initIntersectionEntry entry (JsHeap.arrayGetIndex entries i) |> ignore
+            JsHeap.arraySet entries i entry |> ignore
+            i <- i + 1L
+        entries
+    let deliverIntersections (_self: JsHeap.Value) =
+        let observers = vmCall0 (JsHeap.nameLiteral "takeIntersectionObservers")
+        let mutable i = 0L
+        while i < JsHeap.arrayLength observers do
+            let observer = JsHeap.arrayGetIndex observers i
+            let entries = intersectionObserverTakeRecords observer
+            if JsHeap.arrayLength entries > 0L then
+                let callback = JsHeap.hiddenGet observer JsHeap.HiddenSlot.intersectionObserverCallback
+                JsHeap.call2Protected callback observer entries observer |> ignore
+                if JsHeap.hasException() then reportDomError (JsHeap.takeException()) |> ignore
+            i <- i + 1L
         JsHeap.undefined()
-    let intersectionObserverTakeRecords (_thisArg: JsHeap.Value) = JsHeap.newArray 0L
-    let intersectionObserverEntryCtor (thisArg: JsHeap.Value) (_init: JsHeap.Value) =
-        constructorTarget thisArg (JsHeap.nameLiteral "IntersectionObserverEntry")
+    let deliverIntersectionTask = JsHeap.functionValue deliverIntersections (JsHeap.nameLiteral "BrowserDom.deliverIntersections")
+    let scheduleIntersection = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "setTimeout")
+    let performanceClock = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "performance")
+    let intersectionClock = JsHeap.get performanceClock (JsHeap.nameLiteral "now")
+    let sampleIntersections (_self: JsHeap.Value) =
+        let time = JsHeap.call0 intersectionClock performanceClock
+        if vmCall1 (JsHeap.nameLiteral "sampleIntersectionRecords") time = JsHeap.bool true then
+            markBrowserTask (JsHeap.call2 scheduleIntersection (JsHeap.globalThis()) deliverIntersectionTask (JsHeap.int 0L))
+        JsHeap.undefined()
 
     let mutationObserverClass =
         JsClass.defineClass<ThinMutationObserverBrand, _> (JsHeap.nameLiteral "MutationObserver") mutationObserverCtor objectPrototype
@@ -3925,7 +4059,9 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     |> ignore
 
     let intersectionObserverClass =
-        JsClass.defineClass<ThinIntersectionObserverBrand, _> (JsHeap.nameLiteral "IntersectionObserver") intersectionObserverCtor objectPrototype
+        JsClass.defineClass<ThinIntersectionObserverBrand, _> (JsHeap.nameLiteral "IntersectionObserver") intersectionObserverCall objectPrototype
+    JsHeap.hiddenSet (JsClass.classConstructor intersectionObserverClass) JsHeap.HiddenSlot.constructImplementation
+        (JsHeap.functionValue intersectionObserverCtor (JsHeap.nameLiteral "IntersectionObserver.construct")) |> ignore
     let intersectionObserverPrototypeValue = intersectionObserverClass |> JsClass.classPrototype |> JsClass.prototypeValue
     JsObjectDef.ofValue<ThinIntersectionObserverBrand> intersectionObserverPrototypeValue
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "observe") (JsHeap.nameLiteral "IntersectionObserver.observe") intersectionObserverObserve
@@ -3934,8 +4070,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "takeRecords") (JsHeap.nameLiteral "IntersectionObserver.takeRecords") intersectionObserverTakeRecords
     |> JsObjectDef.value
     |> ignore
-    let intersectionObserverEntryClass =
-        JsClass.defineClass<ThinIntersectionObserverEntryBrand, _> (JsHeap.nameLiteral "IntersectionObserverEntry") intersectionObserverEntryCtor objectPrototype
 
     let computedStyleGetPropertyValue (thisArg: JsHeap.Value) (name: JsHeap.Value) =
         let owner = JsHeap.hiddenGet (styleTarget thisArg) JsHeap.HiddenSlot.styleOwner
@@ -4853,15 +4987,30 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             reportDomError (JsHeap.takeException()) |> ignore
             JsHeap.bool false
         else JsHeap.bool true
+    // The private VM operations table receives either inline text or the document's borrowed
+    // body handle. The compiler consumes its own reference even when compilation fails.
+    let scriptChain (source: JsHeap.Value) =
+        if JsHeap.kind source = JsHeap.ValueKind.number then
+            let id = JsHeap.intValue source
+            if id > 0L && HostBuffer.retain (HostBuffer.ofInt id) = 0L then -1L else id
+        else textChainId source
     let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
-        JsHeap.executePageScript (textChainId source) classicSyntaxErrorFactory |> ignore
+        JsHeap.executePageScript (scriptChain source) classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
             reportDomError (JsHeap.takeException()) |> ignore
             JsHeap.bool false
         else JsHeap.bool true
     let executeModuleScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
-        let payload = JsHeap.concat (JsHeap.concat (JsHeap.toString url) (JsHeap.stringLiteral "\n")) (JsHeap.toString source)
-        JsHeap.executeModuleScript (textChainId payload) classicSyntaxErrorFactory |> ignore
+        let prefix = JsHeap.concat (JsHeap.toString url) (JsHeap.stringLiteral "\n")
+        let tailId = scriptChain source
+        let header = HostBuffer.fromString prefix
+        // Append makes a new view retaining its components, not a VM string the size of the module.
+        let payload =
+            if HostBuffer.id header <= 0L || tailId < 0L then -1L
+            else HostBuffer.id (HostBuffer.append header (HostBuffer.ofInt tailId))
+        if HostBuffer.id header > 0L then HostBuffer.release header |> ignore
+        if tailId > 0L then HostBuffer.release (HostBuffer.ofInt tailId) |> ignore
+        JsHeap.executeModuleScript payload classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
             reportDomError (JsHeap.takeException()) |> ignore
             JsHeap.bool false
@@ -4881,6 +5030,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             (JsHeap.functionValue mutationRecord (JsHeap.nameLiteral "BrowserDom.recordMutation")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "checkpoint")
             (JsHeap.functionValue mutationCheckpoint (JsHeap.nameLiteral "BrowserDom.mutationCheckpoint")) |> ignore
+        JsHeap.set vmOperations (JsHeap.nameLiteral "sampleIntersections")
+            (JsHeap.functionValue sampleIntersections (JsHeap.nameLiteral "BrowserDom.sampleIntersections")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "teardown")
             (JsHeap.functionValue mutationTeardown (JsHeap.nameLiteral "BrowserDom.mutationTeardown")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "dispatchInput")
@@ -5142,8 +5293,9 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     publishCtor (JsHeap.nameLiteral "URLSearchParams") (JsClass.classConstructor urlSearchParamsClass)
     publishCtor (JsHeap.nameLiteral "CustomElementRegistry") (JsClass.classConstructor customElementRegistryClass)
     publishCtor (JsHeap.nameLiteral "MutationObserver") (JsClass.classConstructor mutationObserverClass)
-    publishCtor (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass)
-    publishCtor (JsHeap.nameLiteral "IntersectionObserverEntry") (JsClass.classConstructor intersectionObserverEntryClass)
+    if vmMode = JsHeap.bool true then
+        publishCtor (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass)
+        publishCtor (JsHeap.nameLiteral "IntersectionObserverEntry") (JsClass.classConstructor intersectionObserverEntryClass)
     JsHeap.setGlobal (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
     JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
     JsHeap.setGlobal (JsHeap.nameLiteral "NodeFilter") nodeFilterObj |> ignore
@@ -5167,14 +5319,7 @@ let thinDomProbeQuotation : Expr<JsHeap.Value> = <@
     // Coerce a JS value to a string and copy it into a fresh shared-buffer chain;
     // returns the chain id the applier reads at flush.
     let textChainId (value: JsHeap.Value) =
-        let s = JsHeap.toString value
-        let builder = HostBuffer.beginBuilder()
-        let len = JsHeap.stringLength s
-        let mutable i = 0L
-        while i < len do
-            HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt s i) |> ignore
-            i <- i + 1L
-        HostBuffer.id (HostBuffer.commitBuilder builder)
+        HostBuffer.id (HostBuffer.fromString (JsHeap.toString value))
 
     let createEl (_this: JsHeap.Value) (tag: JsHeap.Value) =
         JsHeap.int (DomRing.create Layout.OP_CREATE_ELEMENT (textChainId tag))
@@ -5377,6 +5522,21 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let ctorScript (thisArg: JsHeap.Value) = thisArg
     let htmlScript = JsHeap.functionValue ctorScript (JsHeap.nameLiteral "HTMLScriptElement")
     let protoScript = linkInterface htmlScript
+    let hasAttr = JsHeap.get htmlElementProto (JsHeap.nameLiteral "hasAttribute")
+    let setAttr = JsHeap.get htmlElementProto (JsHeap.nameLiteral "setAttribute")
+    let removeAttr = JsHeap.get htmlElementProto (JsHeap.nameLiteral "removeAttribute")
+    let booleanCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Boolean")
+    let noModuleGet (thisArg: JsHeap.Value) =
+        JsHeap.call1 hasAttr thisArg (JsHeap.stringLiteral "nomodule")
+    let noModuleSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if JsHeap.call1 booleanCtor (JsHeap.undefined()) value = JsHeap.bool true then
+            JsHeap.call2 setAttr thisArg (JsHeap.stringLiteral "nomodule") (JsHeap.stringLiteral "")
+        else JsHeap.call1 removeAttr thisArg (JsHeap.stringLiteral "nomodule")
+    JsObjectDef.ofValue<ThinHTMLElementBrand> protoScript
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "noModule")
+        (JsHeap.functionValue noModuleGet (JsHeap.nameLiteral "HTMLScriptElement.noModule.get"))
+        (JsHeap.functionValue noModuleSet (JsHeap.nameLiteral "HTMLScriptElement.noModule.set")) true true
+    |> JsObjectDef.value |> ignore
     publishInterface (JsHeap.nameLiteral "HTMLScriptElement") htmlScript
     JsHeap.defineOwnData table (JsHeap.nameLiteral "script") protoScript |> ignore
     let ctorLink (thisArg: JsHeap.Value) = thisArg

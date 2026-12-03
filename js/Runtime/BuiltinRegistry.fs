@@ -2803,7 +2803,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     0L
             if from' < 0L then from' <- 0L
             let searchLen = Str.length sr
-            if searchLen = 0L then mkSmi (int32 from')
+            if searchLen = 0L then
+                let len = Str.length s
+                mkSmi (int32 (if from' > len then len else from'))
             else mkSmi (int32 (Str.find s sr from'))
         @>
 
@@ -6374,12 +6376,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if flags &&& 1L <> 0L then
                             let endPos = load32int (capsBase + 4L)
                             store32i (re + 4L) endPos |> ignore
+                        // The backtracking stack is dead. Publish the start for the caller
+                        // alongside the captures, without running the regexp a second time.
+                        store32i scratchBase (int32 tryPos) |> ignore
                         resultVal <- toOffset resultArr
                         searching <- 0L
                     else
                         tryPos <- tryPos + 1L
 
                 if neededScratch > scratchSize then Val 2 else resultVal
+        @>
+
+        // Read immediately after a successful regex_exec_from, before any other regexp.
+        define "regex_exec_index" <@ fun () ->
+            let scratchBase = (ptr<RuntimeContext> (contextBase()) .*-> fun ctx -> ctx.RegexScratchBase) |> deref
+            int64 ((ptr<RegexCapture> scratchBase .*-> fun capture -> capture.Start) |> deref)
         @>
 
         // __regex_test: RegExp offset -> string offset -> tagged bool (5=true, 4=false)
@@ -6486,36 +6497,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             if isGlobal = 0L then
-                let mutable resultVal = Val 2  // null
-                let mutable tryPos = 0L
-                let mutable searching = 1L
-                while searching = 1L && tryPos <= sLen && neededScratch <= scratchSize do
-                    let scratch = scratchBase
-                    let stackBase = scratch
-                    let capsBase = stackBase + maxDepth * entrySize
-                    let mutable ci = 0L
-                    while ci < numSlots do
-                        store32i (capsBase + ci * 4L) (-1) |> ignore
-                        ci <- ci + 1L
-                    store32i capsBase (int32 tryPos) |> ignore
-                    let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
-                    if matched = 1L then
-                        let resultArr = Arr.create (numGroups + 1L)
-                        let arrSlots = numGroups + 1L
-                        allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
-                        let mutable gi = 0L
-                        while gi <= numGroups do
-                            let gs = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.Start) |> deref)
-                            let ge = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.End) |> deref)
-                            if gs >= 0L && ge >= 0L && ge >= gs then
-                                Arr.set resultArr gi (Str.sub s gs (ge - gs))
-                            else Arr.set resultArr gi (Val 3)
-                            gi <- gi + 1L
-                        resultVal <- toOffset resultArr
-                        searching <- 0L
-                    else
-                        tryPos <- tryPos + 1L
-                resultVal
+                regex_exec_from reOff strOff 0
             else
                 // Global: collect all group-0 match strings into result array
                 let mutable matchCount = 0L
@@ -6781,19 +6763,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
         // Suspension (docs/SUSPENSION-DESIGN.md): save the frame of a baseline
         // activation. Called from BaselineV4 through the 3-argument builtin-call
-        // word, which pushes the three arguments on the eval stack and then the
-        // GC root frame, so the top root frame of the context holds
-        //   [eval slots..., act, site, operand, env, local roots...]
-        // with the eval count (including the three arguments) at base-16 and the
-        // local-root count at base-8. The save set is therefore exactly the GC
-        // root set of the frame. The saved array is
+        // word, which pushes act, site and operand above the live eval slots,
+        // then publishes a B4 descriptor. The caller remains on the stack
+        // throughout the save; the save set is precisely its stack roots minus
+        // those three arguments. The detached saved array is
         //   [evalCount, eval slots..., env, local roots...]
         // and is stored into the activation together with the suspension site.
         // Returns the operand (the value the activation suspends with).
         //
         // The array is allocated first: an allocation may collect, and the
-        // collector rewrites the root frame in place, so every value is read from
-        // the root frame afterwards rather than from the argument registers.
+        // collector rewrites the original frame slots. Read their values only
+        // after allocating, never from stale argument registers.
         // =========================================================================
         let coroFrameSlot = Js.QuoteLang.CoroutineLayout.frame
         let coroStateSlot = Js.QuoteLang.CoroutineLayout.state
@@ -6802,20 +6782,23 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let coroKindYield = int32 Js.QuoteLang.CoroutineLayout.kindYield
         define "coro_save_frame" <@ fun (_act: Val) (_site: Val) (_operand: Val) ->
             let rootBase = load64i (contextBase() + ContextOffsets.GcRootSpillBase)
-            let evalCount = load64i (rootBase - 16L) - 3L
-            let rootCount = load64i (rootBase - 8L)
+            let fp = load64i (rootBase + BaselineFrame.FramePointerOffset)
+            let slots = load64i (fp + int64 BaselineFrame.EvalBaseDisp)
+            let evalCount = (load64i (rootBase + BaselineFrame.EvalEndOffset) - slots) / 8L - 3L
+            let rootCount = load64i (fp + int64 BaselineFrame.LocalCountDisp)
             let total = evalCount + 1L + rootCount
             let a = Arr.create (total + 1L)
-            let slots = rootBase + 16L
             Arr.set a 0L (mkSmi (int32 evalCount))
             let mutable i = 0L
             while i < evalCount do
                 Arr.set a (1L + i) (load32i (slots + i * 8L))
                 i <- i + 1L
-            // env, then the local roots, sit after the three arguments.
+            Arr.set a (1L + evalCount) (load32i (fp + int64 BaselineFrame.EnvDisp))
+            let table = load64i (fp + int64 BaselineFrame.LocalTableDisp)
             let mutable j = 0L
-            while j <= rootCount do
-                Arr.set a (1L + evalCount + j) (load32i (slots + (evalCount + 3L + j) * 8L))
+            while j < rootCount do
+                let disp = signExtend32 (int64 (load32int (table + 4L * j)))
+                Arr.set a (2L + evalCount + j) (load32i (fp + disp))
                 j <- j + 1L
             let frame = Arr.finish a
             let act = Arr.open_ (load32i (slots + evalCount * 8L))

@@ -166,6 +166,7 @@ type Program = {
 /// (compiler/QuoteLang/LangIntrinsicsRuntime.fs, CoroutineLayout.ContextSlot).
 let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     match intrinsic with
+    | Ast.DirectEval -> Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics
     | Ast.ClassInherit -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classInherit
     | Ast.ClassDefineMembers -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classDefineMembers
     | Ast.ClassCallCheck -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classCallCheck

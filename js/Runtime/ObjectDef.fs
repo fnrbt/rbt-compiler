@@ -1667,7 +1667,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let functionCtor, _ = realizeClassDef jit functionClass
     linkConstructorAndPrototype functionCtor functionProto
     publishGlobal "Function" functionCtor
-    publishGlobal "eval" (defineBuiltinFunctionValue1 jit "dyn_compile")
     if dbg then eprintfn "[objectdef-bootstrap] after-function-ctor"
 
     let stringClass =

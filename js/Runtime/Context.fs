@@ -304,6 +304,25 @@ let nurseryReserveBytes (spaceSize: int64) : int64 =
 let nurseryAllocLimit (spaceBase: nativeint) (spaceSize: int64) : nativeint =
     nativeint (int64 spaceBase + spaceSize - nurseryReserveBytes spaceSize)
 
+/// Fixed native descriptor, pushed below an active B4 frame only at a safepoint:
+/// [previous link; Kind; frame pointer; exclusive eval end (including consumed operands)].
+/// The frame pointer names the owning activation, not the current collector frame.
+module BaselineFrame =
+    [<Literal>]
+    let Kind = -3L
+    [<Literal>]
+    let FramePointerOffset = 16L
+    [<Literal>]
+    let EvalEndOffset = 24L
+    [<Literal>]
+    let EnvDisp = -40
+    [<Literal>]
+    let EvalBaseDisp = -48
+    [<Literal>]
+    let LocalTableDisp = -56
+    [<Literal>]
+    let LocalCountDisp = -64
+
 module ContextOffsets =
     let AllocPtr = 0L
     let AllocEnd = 8L
@@ -483,6 +502,14 @@ let NativeShapeTransitionBucketSize = 8
 [<Literal>]
 let NativeShapeTransitionEntrySize = 32
 
+// A bounded direct-mapped cache of (shape index + 1, absent descriptor hash).
+// It follows the transition buckets in the same native allocation: both are
+// scoped to the currently installed shape table. The cache is not a root or
+// part of a serialized transition table; restoring a world starts it cold.
+let DescriptorMissCacheOffset = int64 NativeShapeTransitionBucketCapacity * int64 NativeShapeTransitionBucketSize
+let DescriptorMissCacheCapacity = 256L
+let DescriptorMissCacheEntrySize = 16L
+
 [<Literal>]
 let NativeHiddenShapeTransitionBucketCapacity = HiddenShapeLayout.TransitionBucketCapacity
 
@@ -644,14 +671,11 @@ let initNativeHiddenShapeTable () =
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenSlotICEntryCapacity), int64 NativeHiddenSlotICEntryCapacity)
 
 let initNativeShapeTransitionTable () =
+    let bucketRegionBytes = DescriptorMissCacheOffset + DescriptorMissCacheCapacity * DescriptorMissCacheEntrySize
     if nativeShapeTransitionBuckets = 0n then
-        nativeShapeTransitionBuckets <-
-            NativeVirtualMemory.allocateZeroed
-                (int64 NativeShapeTransitionBucketCapacity * int64 NativeShapeTransitionBucketSize)
+        nativeShapeTransitionBuckets <- NativeVirtualMemory.allocateZeroed bucketRegionBytes
     else
-        NativeVirtualMemory.clear
-            nativeShapeTransitionBuckets
-            (int64 NativeShapeTransitionBucketCapacity * int64 NativeShapeTransitionBucketSize)
+        NativeVirtualMemory.clear nativeShapeTransitionBuckets bucketRegionBytes
 
     if nativeShapeTransitionEntries = 0n then
         nativeShapeTransitionEntries <-

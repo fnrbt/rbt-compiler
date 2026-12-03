@@ -39,9 +39,9 @@ This supersedes `docs/OSR-CANONICAL-CONTRACT.md` once stage S5 lands.
 - Handlers: a 64-byte record on the native stack below the value-stack base, linked
   through `ctx.ExceptionHandlerChain` (9910-9930). Depth tracked statically in
   `ActiveExceptionHandlers`; jumps pop to the target's depth.
-- GC: no stack maps. Every call-out pushes a root frame holding the live eval slots,
-  env and each local-root slot, linked via `ctx.GcRootSpillBase`, and copies them back
-  afterwards (1131-1269). All values are 32-bit.
+- GC: a collecting call publishes the frame pointer and exclusive eval-stack end.
+  Through `ctx.GcRootSpillBase` the collector updates each live eval slot, env and
+  the table-listed local slots in place. All values are 32-bit.
 - Code addresses: functions are addressed by FuncTable index; lazy bodies are stubs
   that compile on first call and patch the slot. A resume point can be a FuncTable
   index plus a per-function site index - no raw address on the heap.
@@ -71,9 +71,9 @@ slot indices in one layout module shared by BaselineV4 and the runtime):
 | driver slots | promise, delegate iterator, async-generator queue |
 
 Suspend at site k: flush the stack cache, pop the operand; call the generic
-`b4_save_frame` word, which copies exactly what `emitPushValueStackRootFrame` copies
-(the save set IS the GC root set, so no per-site metadata); pop active handlers; return
-the operand through the normal epilogue.
+`coro_save_frame` builtin, which allocates a snapshot and then reads the collector's
+updated slots (the save set IS the GC root set, so no per-site metadata); pop active
+handlers; return the operand through the normal epilogue.
 
 Resume stub k: reset R13; re-push one handler record per enclosing `try`, outermost
 first; call `b4_restore_frame`; deliver - Next pushes `resumeValue`; Throw pushes it

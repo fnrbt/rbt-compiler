@@ -2846,6 +2846,12 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "takeException" ->
         return (jsBuiltin "js_take_exception" [], TInt64, env)
+    | Call(None, mi, [source; direct; strict; thrower]) when isModuleCall "JsHeap" mi && mi.Name = "compileEval" ->
+        let! (s, _, e1) = child env source
+        let! (d, _, e2) = child e1 direct
+        let! (flags, _, e3) = child e2 strict
+        let! (fail, _, e4) = child e3 thrower
+        return (jsBuiltin "eval_compile" [s;d;flags;fail], TInt64, e4)
     | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executeClassicScript" ->
         let! (chainImp, _, env') = child env chainExpr
         let! (factoryImp, _, env'') = child env' factoryExpr
@@ -3188,6 +3194,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
 
     | Call(None, mi, [chainExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "id" ->
         return! child env chainExpr
+
+    | Call(None, mi, [textExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "fromString" ->
+        let! (textImp, _, env') = child env textExpr
+        return (hostBuiltin "browser_buffer_from_string" [textImp] |> decodeSmiExpr, TInt64, env')
 
     | Call(None, mi, [chainExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "length" ->
         let! (chainImp, _, env') = child env chainExpr
@@ -5237,57 +5247,44 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (sImp, _, e1) = child env sExpr
         let! (searchImp, _, e2) = child e1 searchExpr
         let! (fromImp, _, e3) = child e2 fromExpr
-        // Emit: let found = -1; let i = from; while i <= sLen - searchLen do
-        //   let matches = 1; let k = 0; while k < searchLen do
-        //     if s[i+k] != search[k] then matches = 0; k = searchLen
-        //     k++
-        //   if matches && found == -1 then found = i; i = sLen
-        //   i++
-        // found
-        let foundVar = "__find_found"
-        let iVar = "__find_i"
-        let kVar = "__find_k"
-        let matchVar = "__find_match"
-        let sLenVar = "__find_slen"
-        let srLenVar = "__find_srlen"
+        // Compare the first UTF-16 code unit before entering the suffix loop.
+        // In particular, a one-unit needle never needs that loop.
         let lit n = HL.Lit (HL.LInt n)
-        let sGet idx = HL.Load(W16, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [lit 4L; HL.Op(IShl W64, [idx; lit 1L])])]))
-        let srGet idx = HL.Load(W16, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [searchImp; HL.Op(IAdd W64, [lit 4L; HL.Op(IShl W64, [idx; lit 1L])])]))
-        // Inner loop: compare bytes
-        let innerBody =
-            HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen kVar); HL.Var (Ident.gen srLenVar)]),
-                HL.Seq(
-                    HL.IfRawBool(HL.Op(ICmp(W64, Ne), [sGet (HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Var (Ident.gen kVar)])); srGet (HL.Var (Ident.gen kVar))]),
-                        HL.Seq(HL.Set(Ident.gen matchVar, lit 0L), HL.Set(Ident.gen kVar, HL.Var (Ident.gen srLenVar))),
-                        lit 0L),
-                    HL.Seq(HL.Set(Ident.gen kVar, HL.Op(IAdd W64, [HL.Var (Ident.gen kVar); lit 1L])),
-                        HL.Continue 0)),
-                HL.Break(0, []))
-        // Outer loop
-        let outerBody =
-            HL.IfRawBool(HL.Op(ICmp(W64, Le), [HL.Var (Ident.gen iVar); HL.Op(ISub W64, [HL.Var (Ident.gen sLenVar); HL.Var (Ident.gen srLenVar)])]),
-                HL.Seq(HL.Set(Ident.gen matchVar, lit 1L),
-                    HL.Seq(HL.Set(Ident.gen kVar, lit 0L),
-                        HL.Seq(HL.Loop(innerBody),
-                            HL.Seq(
-                                HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var (Ident.gen matchVar); lit 1L]),
-                                    HL.Seq(
-                                        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var (Ident.gen foundVar); lit -1L]),
-                                            HL.Set(Ident.gen foundVar, HL.Var (Ident.gen iVar)), lit 0L),
-                                        HL.Set(Ident.gen iVar, HL.Var (Ident.gen sLenVar))),
-                                    lit 0L),
-                                HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); lit 1L])),
-                                    HL.Continue 0))))),
-                HL.Break(0, []))
-        let sLen = HL.Op(IShrU W64, [headerWordLoad sImp; lit 8L])
-        let srLen = HL.Op(IShrU W64, [headerWordLoad searchImp; lit 8L])
-        return (HL.Let([Ident.gen foundVar], lit -1L,
-                   HL.Let([Ident.gen iVar], fromImp,
-                       HL.Let([Ident.gen kVar], lit 0L,
-                           HL.Let([Ident.gen matchVar], lit 1L,
-                               HL.Let([Ident.gen sLenVar], sLen,
-                                   HL.Let([Ident.gen srLenVar], srLen,
-                                       HL.Seq(HL.Loop(outerBody), HL.Var (Ident.gen foundVar)))))))), TInt64, e3)
+        let var name = HL.Var (Ident.gen name)
+        let bind name value body = HL.Let([Ident.gen name], value, body)
+        let set name value = HL.Set(Ident.gen name, value)
+        let add a b = HL.Op(IAdd W64, [a; b])
+        let cmp op a b = HL.Op(ICmp(W64, op), [a; b])
+        let unitAt baseAddr idx =
+            HL.Load(W16, LoadKind.stated ValueKind.Int,
+                    add baseAddr (add (lit 4L) (HL.Op(IShl W64, [idx; lit 1L]))))
+        let len addr = HL.Op(IShrU W64, [headerWordLoad addr; lit 8L])
+        let i, k, n = var "__find_i", var "__find_k", var "__find_n"
+        let found = HL.Seq(set "__find_result" i, HL.Break(0, []))
+        let advance = HL.Seq(set "__find_i" (add i (lit 1L)), HL.Continue 0)
+        let suffix =
+            HL.IfRawBool(cmp Lt k n,
+                HL.IfRawBool(cmp Eq (unitAt sImp (add i k)) (unitAt searchImp k),
+                    HL.Seq(set "__find_k" (add k (lit 1L)), HL.Continue 0),
+                    HL.Break(0, [])), HL.Break(0, []))
+        let scan =
+            HL.IfRawBool(cmp Le i (var "__find_last"),
+                HL.IfRawBool(cmp Eq (unitAt sImp i) (var "__find_first"),
+                    HL.IfRawBool(cmp Eq n (lit 1L), found,
+                        HL.Seq(set "__find_k" (lit 1L),
+                            HL.Seq(HL.Loop suffix, HL.IfRawBool(cmp Eq k n, found, advance)))),
+                    advance), HL.Break(0, []))
+        let nonempty =
+            bind "__find_first" (unitAt searchImp (lit 0L))
+                (bind "__find_k" (lit 0L) (HL.Loop scan))
+        let body =
+            bind "__find_last" (HL.Op(ISub W64, [len sImp; n]))
+                (HL.IfRawBool(cmp Eq n (lit 0L),
+                    HL.IfRawBool(cmp Le i (var "__find_last"), set "__find_result" i, lit 0L),
+                    nonempty))
+        return (bind "__find_i" fromImp
+                    (bind "__find_n" (len searchImp)
+                        (bind "__find_result" (lit -1L) (HL.Seq(body, var "__find_result")))), TInt64, e3)
 
     // Str.char: int64 → int64 (create 1-code-unit string, return JsVal offset)
     | Call(None, mi, [codeExpr]) when mi.Name = "char" && mi.DeclaringType.Name = "Str" ->

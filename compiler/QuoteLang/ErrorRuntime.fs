@@ -168,6 +168,11 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 syntaxErrorConstructor
                 errorPrototype
         publish (JsHeap.nameLiteral "SyntaxError") (JsClass.classConstructor syntaxErrorClass) |> ignore
+        // Engine-thrown syntax errors inherit their name, just like objects
+        // created by the public constructor. Do not put it in enumerable keys.
+        let syntaxPrototype = syntaxErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue
+        JsHeap.defineOwnData syntaxPrototype (JsHeap.nameLiteral "name") (JsHeap.stringLiteral "SyntaxError") |> ignore
+        JsHeap.setOwnPropertyFlagsByValue syntaxPrototype (JsHeap.stringLiteral "name") 5L |> ignore
 
         let referenceErrorClass =
             JsClass.defineNamedClass<ReferenceErrorBrand, _>

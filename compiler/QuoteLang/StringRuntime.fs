@@ -101,7 +101,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.strSearchRegex str regex
 
         and regexMatch (str: JsHeap.Value) (regex: JsHeap.Value) =
-            JsHeap.strMatchRegex str regex
+            if regexIsGlobal regex then JsHeap.strMatchRegex str regex
+            else (%JsHeap.regexExecResultQuotation) regex str (JsHeap.int 0L)
 
         and equalAt (haystack: JsHeap.Value) (needle: JsHeap.Value) (start: int64) =
             let needleLen = JsHeap.stringLength needle

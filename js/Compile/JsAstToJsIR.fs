@@ -53,7 +53,7 @@ let private splitParameters (parameters: string list) =
 let private stripRestPrefix (p: string) =
     if p.StartsWith("...") then p.Substring(3) else p
 
-// Only `with` needs the complete set of inherited bindings. Retain each
+// `with` and direct eval need the complete set of inherited source bindings. Retain each
 // contribution and materialize the chain on demand, caching each prefix.
 type private BoundSource = {
     Parent: BoundSource option
@@ -62,6 +62,8 @@ type private BoundSource = {
     FunctionBody: AST.Stmt list option
     KnownFunctionNames: Set<string> voption
     mutable Cached: Set<string> voption
+    mutable EvalCached: Set<string> voption
+    GlobalScript: bool
 }
 
 type private LowerScope = {
@@ -92,6 +94,8 @@ let private boundChild parent parameters additional body known =
         FunctionBody = body
         KnownFunctionNames = known
         Cached = ValueNone
+        EvalCached = ValueNone
+        GlobalScript = false
     }
 
 let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
@@ -100,7 +104,7 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
     for name in names do
         let renamed = freshLexicalName name
         lexical <- Map.add name renamed lexical
-        additional <- renamed :: additional
+        additional <- name :: additional
     if List.isEmpty additional then scope
     else
         { scope with
@@ -294,7 +298,7 @@ let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string
         | _ -> ()
     Set.ofSeq names
 
-let private realizeBoundNames source =
+let private realizeBoundNames forEval source =
     let pending = Stack<BoundSource>()
     let mutable current = source
     let mutable bound = Set.empty
@@ -303,7 +307,7 @@ let private realizeBoundNames source =
         match current with
         | None -> searching <- false
         | Some node ->
-            match node.Cached with
+            match (if forEval then node.EvalCached else node.Cached) with
             | ValueSome names -> bound <- names; searching <- false
             | ValueNone -> pending.Push node; current <- node.Parent
     while pending.Count <> 0 do
@@ -318,7 +322,7 @@ let private realizeBoundNames source =
                 | ValueNone -> collectFunctionScopedNamesInBody body
             bound <- Set.union bound functionNames
         | None -> ()
-        node.Cached <- ValueSome bound
+        if forEval then node.EvalCached <- ValueSome bound else node.Cached <- ValueSome bound
     bound
 
 let private hasSpreadArgs (args: AST.Expr list) =
@@ -665,6 +669,42 @@ let private lowerPostUpdate r (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.
 
 let private lowerCall r scope callee args = seq {
     match callee,args with
+    | AST.EIntrinsic AST.DirectEval,[callee;receiver;outer;actuals] ->
+        // Evaluate the Reference and ArgumentList once, in source order,
+        // before the intrinsic identity test. Only genuine direct eval needs
+        // the live lexical environment (not a snapshot of the current values).
+        let temp label = JIR.EVar(freshSyntheticVar scope label)
+        let fn,argv = temp "evalFn",temp "evalArgs"
+        yield Value(scope,callee)
+        let resolve = JIR.EAssign(fn,r.V)
+        yield Value(scope,actuals)
+        let evaluateArgs = JIR.EAssign(argv,r.V)
+        yield Value(scope,receiver)
+        let receiver = r.V
+        yield Value(scope,outer)
+        let environment = temp "evalEnv"
+        let bindings = ResizeArray<JIR.Expr>()
+        bindings.Add(JIR.EAssign(environment,JIR.EBuiltinCall("obj_create",[r.V])))
+        for name in realizeBoundNames true scope.Bound do
+            yield Value(scope,AST.EArrowFunction([],[AST.SReturn(Some(AST.EVar name))]))
+            let getter = r.V
+            let value = "%evalValue"
+            yield Value(scope,AST.EArrowFunction([value],[AST.SExpr(AST.EAssign(AST.EVar name,AST.EVar value))]))
+            bindings.Add(intrinsicCall AST.DefineAccessor [environment;JIR.ELiteral(JIR.LString name);getter;r.V])
+        let env =
+            match scope.Bound with
+            | Some root when root.GlobalScript -> JIR.ELiteral JIR.LNull
+            | _ ->
+                bindings.Add environment
+                JIR.ESequence(List.ofSeq bindings)
+        let realm (index: int64) =
+            JIR.ERead(JIR.EIntrinsic AST.DirectEval,JIR.Computed(JIR.ELiteral(JIR.LNumber(float index))),false)
+        let direct = realm Js.QuoteLang.JsHeap.IteratorIntrinsic.directEval
+        let original = realm Js.QuoteLang.JsHeap.IteratorIntrinsic.originalEval
+        let evaluate =
+            JIR.ECall(direct,None,[argv;env;JIR.ELiteral(JIR.LBool scope.IsStrict);receiver],JIR.CallKind.Plain,false)
+        r.V <- JIR.ESequence [resolve;evaluateArgs;JIR.EConditional(JIR.EBinary(AST.StrictEq,fn,original),evaluate,applyCall fn (JIR.ELiteral JIR.LUndefined) argv)]
+    | AST.EIntrinsic AST.DirectEval,_ -> invalidOp "malformed direct eval"
     | AST.EIntrinsic AST.CallWithThis,fn::receiver::args ->
         yield Value(scope,fn)
         let fn = r.V
@@ -879,8 +919,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
         {
             Bound =
                 boundChild enclosingScope.Bound parameters
-                    [ match selfBinding with Some name -> yield name | None -> ()
-                      match thisAlias with Some name -> yield name | None -> () ]
+                    (Option.toList selfBinding)
                     (Some body) functionScopedNames
             Lexical = lexical
             ThisAlias = if isArrow then enclosingScope.ThisAlias else thisAlias
@@ -1002,7 +1041,7 @@ let private lowerStatement r scope stmt = seq {
             let name = freshLexicalName n
             let hs =
                 { scope with
-                    Bound = boundChild scope.Bound [] [name] None ValueNone
+                    Bound = boundChild scope.Bound [] [n] None ValueNone
                     Lexical = Map.add n name scope.Lexical }
                 |> withLexicalBindings (lexicalNamesInStmtList h)
             yield Statements(hs,h)
@@ -1034,12 +1073,12 @@ let private lowerStatement r scope stmt = seq {
         let n = freshSynthetic "with"
         let visibleNames =
             Map.fold (fun names original _ -> Set.add original names)
-                (realizeBoundNames scope.Bound) scope.Lexical
+                (realizeBoundNames false scope.Bound) scope.Lexical
         let rewritten = AST.desugarWithBody n visibleNames b
         yield Value(scope,x)
         let decl = JIR.SVarDecl [{Name=n;Kind=JIR.BindingKind.Let;Value=Some r.V}]
         let sc =
-            {scope with Bound=boundChild scope.Bound [] [n] None ValueNone}
+            scope
             |> withLexicalBindings (lexicalNamesInStmtList rewritten)
         yield Statements(sc,rewritten)
         r.S <- JIR.SBlock [decl;JIR.SBlock r.Body]
@@ -1303,9 +1342,12 @@ let compileProgram (program: AST.Program) : JIR.Program =
     let topScope =
         {
             Bound =
-                boundChild None []
-                    [ match thisAlias with Some name -> yield name | None -> () ]
-                    (Some program) ValueNone
+                let root = boundChild None [] [] (Some program) ValueNone
+                if AST.classifySource program = AST.SourceType.Script then
+                    // Global bindings are already available to eval. Do not
+                    // manufacture a getter and setter per page-level name.
+                    root |> Option.map (fun n -> {n with GlobalScript=true; EvalCached=ValueSome Set.empty})
+                else root
             Lexical = Map.empty
             ThisAlias = thisAlias
             InArrow = false

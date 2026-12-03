@@ -33,6 +33,10 @@ let pack : Backend.LanguagePack =
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1; 2 ]
                   Result = BuiltinMetadata.ResultIsRoot }
+              "eval_compile",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 0; 3 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
               "browser_execute_page_script",
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
@@ -45,6 +49,10 @@ let pack : Backend.LanguagePack =
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
                   Result = BuiltinMetadata.ResultIsRoot }
+              "regex_exec_index",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt []
+                  Result = BuiltinMetadata.ResultIsNonRoot }
               "coerce_toPrimitive", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "bi_from_i64", bigIntBuiltin [] BuiltinMetadata.ResultIsRoot
               "bi_from_float", bigIntBuiltin [] BuiltinMetadata.ResultIsRoot

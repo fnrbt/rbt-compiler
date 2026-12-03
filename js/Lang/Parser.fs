@@ -162,15 +162,14 @@ let private matchingParen state opening =
         state.MatchingParens <- matches
     state.MatchingParens.[opening]
 
-/// A negative token witness avoids traversing a function AST. Include string
-/// keys because the parser also turns shorthand string keys into EVar nodes.
-/// The index is shared by overlapping nested functions and defaults.
+/// A negative token witness avoids traversing a function AST. The index is
+/// shared by overlapping nested functions and defaults.
 let private mayUseArguments state start =
     if isNull state.ArgumentsTokens then
         let positions = ResizeArray<int>()
         for i = 0 to state.Tokens.Length - 1 do
             match state.Tokens.[i].Token with
-            | TIdent "arguments" | TString "arguments" -> positions.Add i
+            | TIdent "arguments" | TIdent "eval" -> positions.Add i
             | _ -> ()
         state.ArgumentsTokens <- positions.ToArray()
     let positions = state.ArgumentsTokens
@@ -306,74 +305,58 @@ let private expect state tok =
     if not (matchTok state tok) then
         failAt state (sprintf "Expected %A but got %A" tok (peek state))
 
-/// Try to consume a token as an identifier name (including contextual keywords).
-/// Returns Some name if the current token can be an identifier, None otherwise.
-let private tryConsumeIdent state =
-    match peek state with
-    | TIdent n -> advance state |> ignore; Some n
-    | TFrom -> advance state |> ignore; Some "from"
-    | TAs -> advance state |> ignore; Some "as"
-    | TOf -> advance state |> ignore; Some "of"
-    | TStatic -> advance state |> ignore; Some "static"
-    // undefined/NaN/Infinity are not reserved words in JS, allow as identifiers
-    | TUndefined -> advance state |> ignore; Some "undefined"
-    // Contextual keywords usable as identifiers
-    | TAsync -> advance state |> ignore; Some "async"
-    | TAwait -> advance state |> ignore; Some "await"
-    // NOTE: "get" and "set" are not keywords, they lex as TIdent "get"/"set", covered above
-    | TLet -> advance state |> ignore; Some "let"
-    | TYield -> advance state |> ignore; Some "yield"
-    | _ -> None
+// IdentifierReference/BindingIdentifier and IdentifierName are different
+// productions: `break` names a property, not a variable in a shorthand.
+let private tryIdent = function
+    | TIdent n -> ValueSome n
+    | TFrom -> ValueSome "from" | TAs -> ValueSome "as" | TOf -> ValueSome "of"
+    | TStatic -> ValueSome "static" | TUndefined -> ValueSome "undefined"
+    | TAsync -> ValueSome "async" | TAwait -> ValueSome "await"
+    | TLet -> ValueSome "let" | TYield -> ValueSome "yield"
+    | _ -> ValueNone
 
-/// Consume any token as an identifier name for import/export specifiers.
-/// In ES modules, any keyword can appear as a binding name in specifiers
-/// (e.g., `export { as as patchProp }`, `import { delete as del } from "..."`).
-let private consumeSpecifierName state =
+let private tryConsumeIdent state =
+    match tryIdent (peek state) with
+    | ValueSome name -> advance state |> ignore; Some name
+    | ValueNone -> None
+
+let private tryIdentifierName = function
+    | TVar -> ValueSome "var" | TConst -> ValueSome "const" | TFunction -> ValueSome "function"
+    | TReturn -> ValueSome "return" | TIf -> ValueSome "if" | TElse -> ValueSome "else"
+    | TWhile -> ValueSome "while" | TFor -> ValueSome "for" | TDo -> ValueSome "do"
+    | TIn -> ValueSome "in" | TTrue -> ValueSome "true" | TFalse -> ValueSome "false"
+    | TNull -> ValueSome "null" | TNew -> ValueSome "new" | TThis -> ValueSome "this"
+    | TTypeOf -> ValueSome "typeof" | TVoid -> ValueSome "void" | TBreak -> ValueSome "break"
+    | TContinue -> ValueSome "continue" | TThrow -> ValueSome "throw" | TTry -> ValueSome "try"
+    | TCatch -> ValueSome "catch" | TSwitch -> ValueSome "switch" | TCase -> ValueSome "case"
+    | TDefault -> ValueSome "default" | TFinally -> ValueSome "finally" | TClass -> ValueSome "class"
+    | TExtends -> ValueSome "extends" | TSuper -> ValueSome "super" | TInstanceOf -> ValueSome "instanceof"
+    | TDelete -> ValueSome "delete" | TImport -> ValueSome "import" | TExport -> ValueSome "export"
+    | tok -> tryIdent tok
+
+let private consumeIdentifierName state =
+    match tryIdentifierName (peek state) with
+    | ValueSome name -> advance state |> ignore; name
+    | ValueNone -> failAt state "Expected identifier name"
+
+let private isLiteralPropertyName = function
+    | TString _ | TNumber _ -> true
+    | tok -> (tryIdentifierName tok).IsSome
+
+let private consumeLiteralPropertyName state =
     match peek state with
-    | TIdent n -> advance state |> ignore; n
-    | TDefault -> advance state |> ignore; "default"
-    | TFrom -> advance state |> ignore; "from"
-    | TAs -> advance state |> ignore; "as"
-    | TOf -> advance state |> ignore; "of"
-    | TVar -> advance state |> ignore; "var"
-    | TLet -> advance state |> ignore; "let"
-    | TConst -> advance state |> ignore; "const"
-    | TFunction -> advance state |> ignore; "function"
-    | TReturn -> advance state |> ignore; "return"
-    | TIf -> advance state |> ignore; "if"
-    | TElse -> advance state |> ignore; "else"
-    | TWhile -> advance state |> ignore; "while"
-    | TFor -> advance state |> ignore; "for"
-    | TDo -> advance state |> ignore; "do"
-    | TIn -> advance state |> ignore; "in"
-    | TSwitch -> advance state |> ignore; "switch"
-    | TCase -> advance state |> ignore; "case"
-    | TFinally -> advance state |> ignore; "finally"
-    | TTrue -> advance state |> ignore; "true"
-    | TFalse -> advance state |> ignore; "false"
-    | TNull -> advance state |> ignore; "null"
-    | TUndefined -> advance state |> ignore; "undefined"
-    | TNew -> advance state |> ignore; "new"
-    | TThis -> advance state |> ignore; "this"
-    | TTypeOf -> advance state |> ignore; "typeof"
-    | TVoid -> advance state |> ignore; "void"
-    | TBreak -> advance state |> ignore; "break"
-    | TContinue -> advance state |> ignore; "continue"
-    | TThrow -> advance state |> ignore; "throw"
-    | TTry -> advance state |> ignore; "try"
-    | TCatch -> advance state |> ignore; "catch"
-    | TAsync -> advance state |> ignore; "async"
-    | TAwait -> advance state |> ignore; "await"
-    | TYield -> advance state |> ignore; "yield"
-    | TClass -> advance state |> ignore; "class"
-    | TExtends -> advance state |> ignore; "extends"
-    | TSuper -> advance state |> ignore; "super"
-    | TStatic -> advance state |> ignore; "static"
-    | TInstanceOf -> advance state |> ignore; "instanceof"
-    | TDelete -> advance state |> ignore; "delete"
-    | TImport -> advance state |> ignore; "import"
-    | TExport -> advance state |> ignore; "export"
-    | tok -> failwithf "Expected identifier in specifier, got %A" tok
+    | TString name -> advance state |> ignore; name
+    | TNumber n -> advance state |> ignore; Js.Runtime.NumberFormat.toJsString n
+    | _ -> consumeIdentifierName state
+
+// Escapes are decoded in identifier tokens. They can spell a property name,
+// but not the grammar terminals `get`, `set`, `static`, or `async`.
+let private isUnescapedWord length (info: TokenInfo) = info.EndOffset - info.Offset = length
+
+let private isAccessorPrefix info =
+    match info.Token with
+    | TIdent "get" | TIdent "set" -> isUnescapedWord 3 info
+    | _ -> false
 
 // ============================================================================
 // Combinators
@@ -467,6 +450,14 @@ let private iterTakeExpr (source: Expr) (count: int) : Expr =
 let private intrinsicCall (intrinsic: Intrinsic) (args: Expr list) : Expr =
     ECall(EIntrinsic intrinsic, args)
 
+/// Only an ordinary call whose reference is the identifier `eval` is a
+/// candidate. Member, comma and optional calls retain the normal call form.
+/// The runtime checks the callee's identity after evaluating the arguments.
+let private sourceCall callee args =
+    match callee with
+    | EVar "eval" -> intrinsicCall DirectEval [callee; EThis; ENull; EArray args]
+    | _ -> ECall(callee, args)
+
 // Parser-generated initializers must not hide "use strict" or other directives.
 let private afterDirectives initializers body =
     let mutable rest = body
@@ -554,6 +545,7 @@ let private astContains query (root: AstQueryFrame) =
         | QueryExpr expr ->
             match expr with
             | EVar "arguments" when query = ArgumentsQuery -> found <- true
+            | ECall(EIntrinsic DirectEval, _) when query = ArgumentsQuery -> found <- true
             | EAwait _ when query = AwaitQuery -> found <- true
             | EBinary(_, a, b) | EIndex(a, b) | EAssign(a, b) | ECompoundAssign(_, a, b) ->
                 pushExpr b; pushExpr a
@@ -575,7 +567,8 @@ let private astContains query (root: AstQueryFrame) =
             | _ -> ()
         | QueryStmt stmt ->
             match stmt with
-            | SVar(name, value) | SLet(name, value) ->
+            | SVar(_, value) -> Option.iter pushExpr value
+            | SLet(name, value) ->
                 if query = AwaitQuery || name <> "arguments" then Option.iter pushExpr value
             | SConst(name, value) | SSyntheticDecl(name, value) ->
                 if query = AwaitQuery || name <> "arguments" then pushExpr value
@@ -590,7 +583,7 @@ let private astContains query (root: AstQueryFrame) =
                 pushStmt body; Option.iter pushExpr step; Option.iter pushExpr cond; Option.iter pushStmt init
             | SForIn(decl, source, body) | SForOf(decl, source, body) ->
                 if query = AwaitQuery
-                    || (match decl with ForVar n | ForLet n | ForConst n | ForExisting n -> n <> "arguments") then
+                    || (match decl with ForLet n | ForConst n -> n <> "arguments" | _ -> true) then
                     pushStmt body
                 pushExpr source
             | SLabel(_, inner) -> pushStmt inner
@@ -918,68 +911,18 @@ and private parseObjectLiteral state = parseProduction {
                 return PropExpr keyExpr, value
         elif peek state = TStar then
             advance state |> ignore
-            let name =
-                match advance state with
-                | TIdent n | TString n -> n
-                | TNumber n -> Js.Runtime.NumberFormat.toJsString n
-                | tok ->
-                    let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
-                    failwithf "Expected generator method name, got %A at line %d" tok pos
+            let name = consumeLiteralPropertyName state
             let! (parameters, defaultStmts) = parseParametersWithDefaults state
             let! body = parseBlock state
             let body = withFunctionSpan state propStart body
-            return PropName name, EGeneratorFunction(None, parameters, defaultStmts @ body)
+            let parameters, body = injectArguments state propStart parameters (defaultStmts @ body)
+            return PropName name, EGeneratorFunction(None, parameters, body)
         else
-                let name =
-                    match peek state with
-                    | TIdent n | TString n -> advance state |> ignore; n
-                    | TNumber n -> advance state |> ignore; Js.Runtime.NumberFormat.toJsString n
-                    // ES5+: reserved words are valid property names
-                    | TFrom -> advance state |> ignore; "from"
-                    | TAs -> advance state |> ignore; "as"
-                    | TImport -> advance state |> ignore; "import"
-                    | TExport -> advance state |> ignore; "export"
-                    | TOf -> advance state |> ignore; "of"
-                    | TCatch -> advance state |> ignore; "catch"
-                    | TDelete -> advance state |> ignore; "delete"
-                    | TNew -> advance state |> ignore; "new"
-                    | TReturn -> advance state |> ignore; "return"
-                    | TThrow -> advance state |> ignore; "throw"
-                    | TBreak -> advance state |> ignore; "break"
-                    | TContinue -> advance state |> ignore; "continue"
-                    | TClass -> advance state |> ignore; "class"
-                    | TIf -> advance state |> ignore; "if"
-                    | TElse -> advance state |> ignore; "else"
-                    | TFor -> advance state |> ignore; "for"
-                    | TWhile -> advance state |> ignore; "while"
-                    | TDo -> advance state |> ignore; "do"
-                    | TSwitch -> advance state |> ignore; "switch"
-                    | TCase -> advance state |> ignore; "case"
-                    | TDefault -> advance state |> ignore; "default"
-                    | TTry -> advance state |> ignore; "try"
-                    | TFinally -> advance state |> ignore; "finally"
-                    | TTypeOf -> advance state |> ignore; "typeof"
-                    | TInstanceOf -> advance state |> ignore; "instanceof"
-                    | TVoid -> advance state |> ignore; "void"
-                    | TIn -> advance state |> ignore; "in"
-                    | TVar -> advance state |> ignore; "var"
-                    | TConst -> advance state |> ignore; "const"
-                    | TLet -> advance state |> ignore; "let"
-                    | TFunction -> advance state |> ignore; "function"
-                    | TThis -> advance state |> ignore; "this"
-                    | TAsync -> advance state |> ignore; "async"
-                    | TAwait -> advance state |> ignore; "await"
-                    | TYield -> advance state |> ignore; "yield"
-                    | TSuper -> advance state |> ignore; "super"
-                    | TStatic -> advance state |> ignore; "static"
-                    | TExtends -> advance state |> ignore; "extends"
-                    | tok ->
-                        let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
-                        let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
-                        failwithf "Expected property name, got %A at line %d col %d" tok pos col
-                // `async` followed by anything but `:` `,` `(` `}` starts an async method; its
-                // name may be any property name, reserved words included ({ async delete() {} }).
-                if name = "async" && (match peek state with TColon | TComma | TLParen | TRBrace | TAssign -> false | _ -> true) then
+                let nameToken = peek state
+                let name = consumeLiteralPropertyName state
+                if nameToken = TAsync && isUnescapedWord 5 state.Tokens.[propStart] &&
+                   state.Tokens.[propStart].Line = (currentTokenInfo state).Line &&
+                   (check state TLBracket || isLiteralPropertyName (peek state)) then
                     // Async method shorthand: { async m() { ... } } or { async [expr]() { ... } }.
                     // Anonymous like the ordinary method shorthand; the property key names it.
                     let! key =
@@ -991,18 +934,14 @@ and private parseObjectLiteral state = parseProduction {
                             return PropExpr keyExpr
                           }
                         | _ ->
-                            parseTask.Return(
-                                match peek state with
-                                | TIdent n | TString n -> advance state |> ignore; PropName n
-                                | TNumber n -> advance state |> ignore; PropName (Js.Runtime.NumberFormat.toJsString n)
-                                | _ -> PropName (consumeSpecifierName state))
+                            parseTask.Return(PropName (consumeLiteralPropertyName state))
                     let! (parameters, defaultStmts) = parseParametersWithDefaults state
                     let! body = parseBlock state
                     let body = withFunctionSpan state propStart body
                     let parameters', body' = injectArguments state propStart parameters (defaultStmts @ body)
                     return key, EAsyncFunction(None, parameters', body')
-                elif (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
-                    let propName = match advance state with TIdent n -> n | _ -> ""
+                elif isAccessorPrefix state.Tokens.[propStart] && isLiteralPropertyName (peek state) then
+                    let propName = consumeLiteralPropertyName state
                     let propKey = if name = "get" then PropGetter propName else PropSetter propName
                     let! (parameters, defaultStmts) = parseParametersWithDefaults state
                     let! body = parseBlock state
@@ -1019,8 +958,10 @@ and private parseObjectLiteral state = parseProduction {
                     let body = withFunctionSpan state propStart body
                     let parameters', body' = injectArguments state propStart parameters (defaultStmts @ body)
                     return PropName name, EFunction(None, parameters', body')
-                else
+                elif (tryIdent nameToken).IsSome then
                     return PropName name, EVar name
+                else
+                    return failAt state "Expected ':' or '(' after property name"
     })
     expect state TRBrace
     return EObject props
@@ -1049,7 +990,8 @@ and private parseFunctionExpr state = parseProduction {
         let name = tryConsumeIdent state
         let! (parameters, defaults) = parseParametersWithDefaults state
         let! body = parseBlock state
-        return EGeneratorFunction(name, parameters, defaults @ withFunctionSpan state fnStart body)
+        let parameters, body = injectArguments state fnStart parameters (defaults @ withFunctionSpan state fnStart body)
+        return EGeneratorFunction(name, parameters, body)
     else
         let name = tryConsumeIdent state
         let! (parameters, defaults) = parseParametersWithDefaults state
@@ -1136,26 +1078,7 @@ and private parseNewAfterCtor state initialCtor = parseTask {
     let mutable keepGoing = true
     while keepGoing do
         match peek state with
-        | TDot ->
-            advance state |> ignore
-            match advance state with
-            | TPrivateIdent name ->
-                ctor <- EIndex(ctor, resolvePrivateIdent name)
-            | tok ->
-                let propName =
-                    match tok with
-                    | TIdent p -> p
-                    | TFrom -> "from" | TAs -> "as" | TImport -> "import" | TExport -> "export"
-                    | TOf -> "of" | TCatch -> "catch" | TDelete -> "delete" | TNew -> "new"
-                    | TReturn -> "return" | TThrow -> "throw" | TClass -> "class"
-                    | TIf -> "if" | TElse -> "else" | TFor -> "for" | TWhile -> "while"
-                    | TDo -> "do" | TSwitch -> "switch" | TCase -> "case" | TDefault -> "default"
-                    | TTry -> "try" | TFinally -> "finally" | TTypeOf -> "typeof"
-                    | TInstanceOf -> "instanceof" | TVoid -> "void" | TIn -> "in"
-                    | TVar -> "var" | TConst -> "const" | TLet -> "let" | TFunction -> "function"
-                    | TThis -> "this"
-                    | _ -> failwithf "Expected property name after '.', got %A" tok
-                ctor <- EProperty(ctor, propName)
+        | TDot -> ctor <- parseDotSuffix state ctor
         | TLBracket ->
             advance state |> ignore
             let! idx = parseExpr state
@@ -1223,60 +1146,9 @@ and private parseCallArgumentsContinue state (items: ResizeArray<Expr>) =
 
 and private parseDotSuffix state expr =
     advance state |> ignore
-    let tok = advance state
-    match tok with
-    | TPrivateIdent name -> EIndex(expr, resolvePrivateIdent name)
-    | _ ->
-        let propOpt =
-            match tok with
-            | TIdent p -> Some p
-            | TReturn -> Some "return"
-            | TDelete -> Some "delete"
-            | TNew -> Some "new"
-            | TThis -> Some "this"
-            | TTypeOf -> Some "typeof"
-            | TVoid -> Some "void"
-            | TVar -> Some "var"
-            | TLet -> Some "let"
-            | TConst -> Some "const"
-            | TFunction -> Some "function"
-            | TIf -> Some "if"
-            | TElse -> Some "else"
-            | TWhile -> Some "while"
-            | TFor -> Some "for"
-            | TDo -> Some "do"
-            | TIn -> Some "in"
-            | TOf -> Some "of"
-            | TTrue -> Some "true"
-            | TFalse -> Some "false"
-            | TNull -> Some "null"
-            | TUndefined -> Some "undefined"
-            | TThrow -> Some "throw"
-            | TTry -> Some "try"
-            | TCatch -> Some "catch"
-            | TFinally -> Some "finally"
-            | TBreak -> Some "break"
-            | TContinue -> Some "continue"
-            | TSwitch -> Some "switch"
-            | TCase -> Some "case"
-            | TDefault -> Some "default"
-            | TClass -> Some "class"
-            | TExtends -> Some "extends"
-            | TSuper -> Some "super"
-            | TStatic -> Some "static"
-            | TInstanceOf -> Some "instanceof"
-            | TYield -> Some "yield"
-            | TAsync -> Some "async"
-            | TAwait -> Some "await"
-            | TFrom -> Some "from"
-            | TAs -> Some "as"
-            | TImport -> Some "import"
-            | TExport -> Some "export"
-            // NOTE: "get" and "set" lex as TIdent, handled above by TIdent n
-            | _ -> None
-        match propOpt with
-        | Some prop -> EProperty(expr, prop)
-        | None -> failwith "Expected property name after '.'"
+    match peek state with
+    | TPrivateIdent name -> advance state |> ignore; EIndex(expr, resolvePrivateIdent name)
+    | _ -> EProperty(expr, consumeIdentifierName state)
 
 and private hasCallSuffix = function
     | TLParen | TDot | TQuestionDot | TLBracket | TTemplateHead _ | TTemplateNoSub _ -> true
@@ -1294,13 +1166,13 @@ and private finishCall state baseExpr =
             match parseCallArguments state with
             | Completed args ->
                 expect state TRParen
-                expr <- ECall(expr, args)
+                expr <- sourceCall expr args
             | _ as arguments ->
                 let receiver = expr
                 pending <- ValueSome(
                     parseTask.Bind(arguments, fun args ->
                         expect state TRParen
-                        finishCall state (ECall(receiver, args))))
+                        finishCall state (sourceCall receiver args)))
                 scanning <- false
         | _ -> scanning <- false
     match pending with
@@ -1324,7 +1196,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
             advance state |> ignore
             let! args = parseCallArguments state
             expect state TRParen
-            expr <- ECall(expr, args)
+            expr <- sourceCall expr args
         | TDot -> expr <- parseDotSuffix state expr
         | TQuestionDot ->
             advance state |> ignore
@@ -1356,63 +1228,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
                     | TLParen ->
                         let! args = parseCallArgs()
                         current <- ECall(current, args)
-                    | TDot ->
-                        advance state |> ignore
-                        let tok = advance state
-                        let next =
-                            match tok with
-                            | TPrivateIdent name -> EIndex(current, resolvePrivateIdent name)
-                            | _ ->
-                                let prop =
-                                    match tok with
-                                    | TIdent p -> Some p
-                                    | TReturn -> Some "return"
-                                    | TDelete -> Some "delete"
-                                    | TNew -> Some "new"
-                                    | TThis -> Some "this"
-                                    | TTypeOf -> Some "typeof"
-                                    | TVoid -> Some "void"
-                                    | TVar -> Some "var"
-                                    | TLet -> Some "let"
-                                    | TConst -> Some "const"
-                                    | TFunction -> Some "function"
-                                    | TIf -> Some "if"
-                                    | TElse -> Some "else"
-                                    | TWhile -> Some "while"
-                                    | TFor -> Some "for"
-                                    | TDo -> Some "do"
-                                    | TIn -> Some "in"
-                                    | TOf -> Some "of"
-                                    | TTrue -> Some "true"
-                                    | TFalse -> Some "false"
-                                    | TNull -> Some "null"
-                                    | TUndefined -> Some "undefined"
-                                    | TThrow -> Some "throw"
-                                    | TTry -> Some "try"
-                                    | TCatch -> Some "catch"
-                                    | TFinally -> Some "finally"
-                                    | TBreak -> Some "break"
-                                    | TContinue -> Some "continue"
-                                    | TSwitch -> Some "switch"
-                                    | TCase -> Some "case"
-                                    | TDefault -> Some "default"
-                                    | TClass -> Some "class"
-                                    | TExtends -> Some "extends"
-                                    | TSuper -> Some "super"
-                                    | TStatic -> Some "static"
-                                    | TInstanceOf -> Some "instanceof"
-                                    | TYield -> Some "yield"
-                                    | TAsync -> Some "async"
-                                    | TAwait -> Some "await"
-                                    | TFrom -> Some "from"
-                                    | TAs -> Some "as"
-                                    | TImport -> Some "import"
-                                    | TExport -> Some "export"
-                                    | _ -> None
-                                match prop with
-                                | Some name -> EProperty(current, name)
-                                | None -> failwithf "Expected property name after '.', got %A" tok
-                        current <- next
+                    | TDot -> current <- parseDotSuffix state current
                     | TLBracket ->
                         advance state |> ignore
                         let! index = parseExpr state
@@ -1428,7 +1244,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
                     let directBody = replaceExprVar tmpName expr body
                     return ETernary(EBinary(Eq, expr, ENull), EUndefined, directBody)
                 else
-                    return ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, body)))]), [expr])
+                    return ECall(EArrowFunction([tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, body)))]), [expr])
             }
             let optionalMemberCallResult obj memberExpr args = parseTask {
                 ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
@@ -1437,51 +1253,11 @@ and private parseCallSuffix state baseExpr = parseProduction {
                 let fnNullish = EBinary(Eq, fnVar, ENull)
                 let! tail = consumePlainPostfixTail (callWithThis fnVar tmpVar args)
                 return ECall(
-                    EFunction(None, [tmpName], [
+                    EArrowFunction([tmpName], [
                         SVar(fnName, Some memberExpr)
                         SReturn(Some(ETernary(fnNullish, EUndefined, tail)))
                     ]), [obj])
             }
-            let keywordPropertyName () =
-                match peek state with
-                | TIdent _ -> let p = match advance state with TIdent p -> p | _ -> "" in Some p
-                | TDelete -> advance state |> ignore; Some "delete"
-                | TNew -> advance state |> ignore; Some "new"
-                | TReturn -> advance state |> ignore; Some "return"
-                | TThrow -> advance state |> ignore; Some "throw"
-                | TClass -> advance state |> ignore; Some "class"
-                | TIf -> advance state |> ignore; Some "if"
-                | TElse -> advance state |> ignore; Some "else"
-                | TFor -> advance state |> ignore; Some "for"
-                | TWhile -> advance state |> ignore; Some "while"
-                | TDo -> advance state |> ignore; Some "do"
-                | TSwitch -> advance state |> ignore; Some "switch"
-                | TCase -> advance state |> ignore; Some "case"
-                | TDefault -> advance state |> ignore; Some "default"
-                | TTry -> advance state |> ignore; Some "try"
-                | TFinally -> advance state |> ignore; Some "finally"
-                | TTypeOf -> advance state |> ignore; Some "typeof"
-                | TInstanceOf -> advance state |> ignore; Some "instanceof"
-                | TVoid -> advance state |> ignore; Some "void"
-                | TIn -> advance state |> ignore; Some "in"
-                | TVar -> advance state |> ignore; Some "var"
-                | TConst -> advance state |> ignore; Some "const"
-                | TLet -> advance state |> ignore; Some "let"
-                | TFunction -> advance state |> ignore; Some "function"
-                | TThis -> advance state |> ignore; Some "this"
-                | TCatch -> advance state |> ignore; Some "catch"
-                | TExtends -> advance state |> ignore; Some "extends"
-                | TSuper -> advance state |> ignore; Some "super"
-                | TStatic -> advance state |> ignore; Some "static"
-                | TYield -> advance state |> ignore; Some "yield"
-                | TAsync -> advance state |> ignore; Some "async"
-                | TAwait -> advance state |> ignore; Some "await"
-                | TFrom -> advance state |> ignore; Some "from"
-                | TAs -> advance state |> ignore; Some "as"
-                | TImport -> advance state |> ignore; Some "import"
-                | TExport -> advance state |> ignore; Some "export"
-                | TOf -> advance state |> ignore; Some "of"
-                | _ -> None
             match peek state with
             | TPrivateIdent _ ->
                 let pn = match advance state with TPrivateIdent n -> n | _ -> ""
@@ -1514,7 +1290,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
                     let! tail = consumePlainPostfixTail (callWithThis fnVar tmpVar args)
                     expr <-
                         ECall(
-                            EFunction(None, [tmpName; keyName], [
+                            EArrowFunction([tmpName; keyName], [
                                 SVar(fnName, Some(EIndex(tmpVar, keyVar)))
                                 SReturn(Some(ETernary(fnNullish, EUndefined, tail)))
                             ]), [obj; key])
@@ -1536,17 +1312,14 @@ and private parseCallSuffix state baseExpr = parseProduction {
                 let! result = optionalChainResult body
                 expr <- result
             | _ ->
-                match keywordPropertyName () with
-                | Some prop ->
-                    let access = EProperty(tmpVar, prop)
-                    let! body =
-                        if check state TLParen then parseTask {
-                            let! args = parseCallArgs()
-                            return ECall(access, args)
-                        } else parseTask.Return access
-                    let! result = optionalChainResult body
-                    expr <- result
-                | None -> failwith "Expected property name, '(' or '[' after '?.'"
+                let access = EProperty(tmpVar, consumeIdentifierName state)
+                let! body =
+                    if check state TLParen then parseTask {
+                        let! args = parseCallArgs()
+                        return ECall(access, args)
+                    } else parseTask.Return access
+                let! result = optionalChainResult body
+                expr <- result
         | TLBracket ->
             advance state |> ignore
             let! index = parseExpr state
@@ -2003,9 +1776,9 @@ and private parseImport state : Parse<Stmt> =
         advance state |> ignore
         let specs = ResizeArray<string * string>()
         while not (check state TRBrace) && not (atEnd state) do
-            let imported = consumeSpecifierName state
+            let imported = consumeIdentifierName state
             let local =
-                if matchTok state TAs then consumeSpecifierName state
+                if matchTok state TAs then consumeIdentifierName state
                 else imported
             specs.Add((imported, local))
             if not (check state TRBrace) then expect state TComma
@@ -2025,9 +1798,9 @@ and private parseImport state : Parse<Stmt> =
                 let specs = ResizeArray<string * string>()
                 specs.Add(("default", name))
                 while not (check state TRBrace) && not (atEnd state) do
-                    let imported = consumeSpecifierName state
+                    let imported = consumeIdentifierName state
                     let local =
-                        if matchTok state TAs then consumeSpecifierName state
+                        if matchTok state TAs then consumeIdentifierName state
                         else imported
                     specs.Add((imported, local))
                     if not (check state TRBrace) then expect state TComma
@@ -2063,13 +1836,7 @@ and private parseExport state = parseTask {
         let! expr =
             match peek state with
             | TFunction -> parseFunctionExprOrDecl state
-            | TClass -> parseTask {
-                let! classStmt = parseClassDecl state
-                match classStmt with
-                | SFunction(name, ps, body) -> return EFunction(Some name, ps, body)
-                | SBlock(SFunction(name, ps, body) :: _) -> return EFunction(Some name, ps, body)
-                | _ -> return failwith "Expected class to desugar to function"
-              }
+            | TClass -> parseClassExpr state
             | _ -> parseTask {
                 let! expr = parseAssignment state
                 matchTok state TSemi |> ignore
@@ -2084,8 +1851,8 @@ and private parseExport state = parseTask {
         advance state |> ignore
         let specs = ResizeArray<string * string>()
         while not (check state TRBrace) && not (atEnd state) do
-            let local = consumeSpecifierName state
-            let exported = if matchTok state TAs then consumeSpecifierName state else local
+            let local = consumeIdentifierName state
+            let exported = if matchTok state TAs then consumeIdentifierName state else local
             specs.Add((local, exported))
             if not (check state TRBrace) then expect state TComma
         expect state TRBrace
@@ -2124,12 +1891,14 @@ and private parseFunctionExprOrDecl state = parseTask {
         let name = tryConsumeIdent state
         let! (parameters, defaults) = parseParametersWithDefaults state
         let! body = parseBlock state
-        return EGeneratorFunction(name, parameters, defaults @ withFunctionSpan state fnStart body)
+        let parameters, body = injectArguments state fnStart parameters (defaults @ withFunctionSpan state fnStart body)
+        return EGeneratorFunction(name, parameters, body)
     else
         let name = tryConsumeIdent state
         let! (parameters, defaults) = parseParametersWithDefaults state
         let! body = parseBlock state
-        return EFunction(name, parameters, defaults @ withFunctionSpan state fnStart body)
+        let parameters, body = injectArguments state fnStart parameters (defaults @ withFunctionSpan state fnStart body)
+        return EFunction(name, parameters, body)
 }
 
 // ============================================================================
@@ -2328,53 +2097,9 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 | _ -> failwith "Expected identifier after '...' in destructuring"
                 if not (check state TRBrace) then failwith "Rest element must be last"
             else
-                // Try to get a property name (identifiers + all keywords valid as property names)
-                // NOTE: "get" and "set" lex as TIdent, not separate token types, so TIdent n handles them
-                let nameOpt =
-                    match peek state with
-                    | TIdent n | TString n -> advance state |> ignore; Some n
-                    | TNumber n -> advance state |> ignore; Some (Js.Runtime.NumberFormat.toJsString n)
-                    | TFrom -> advance state |> ignore; Some "from"
-                    | TAs -> advance state |> ignore; Some "as"
-                    | TImport -> advance state |> ignore; Some "import"
-                    | TExport -> advance state |> ignore; Some "export"
-                    | TOf -> advance state |> ignore; Some "of"
-                    | TCatch -> advance state |> ignore; Some "catch"
-                    | TDelete -> advance state |> ignore; Some "delete"
-                    | TNew -> advance state |> ignore; Some "new"
-                    | TReturn -> advance state |> ignore; Some "return"
-                    | TThrow -> advance state |> ignore; Some "throw"
-                    | TBreak -> advance state |> ignore; Some "break"
-                    | TContinue -> advance state |> ignore; Some "continue"
-                    | TClass -> advance state |> ignore; Some "class"
-                    | TIf -> advance state |> ignore; Some "if"
-                    | TElse -> advance state |> ignore; Some "else"
-                    | TFor -> advance state |> ignore; Some "for"
-                    | TWhile -> advance state |> ignore; Some "while"
-                    | TDo -> advance state |> ignore; Some "do"
-                    | TSwitch -> advance state |> ignore; Some "switch"
-                    | TCase -> advance state |> ignore; Some "case"
-                    | TDefault -> advance state |> ignore; Some "default"
-                    | TTry -> advance state |> ignore; Some "try"
-                    | TFinally -> advance state |> ignore; Some "finally"
-                    | TTypeOf -> advance state |> ignore; Some "typeof"
-                    | TInstanceOf -> advance state |> ignore; Some "instanceof"
-                    | TVoid -> advance state |> ignore; Some "void"
-                    | TIn -> advance state |> ignore; Some "in"
-                    | TVar -> advance state |> ignore; Some "var"
-                    | TConst -> advance state |> ignore; Some "const"
-                    | TLet -> advance state |> ignore; Some "let"
-                    | TFunction -> advance state |> ignore; Some "function"
-                    | TThis -> advance state |> ignore; Some "this"
-                    | TAsync -> advance state |> ignore; Some "async"
-                    | TAwait -> advance state |> ignore; Some "await"
-                    | TYield -> advance state |> ignore; Some "yield"
-                    | TSuper -> advance state |> ignore; Some "super"
-                    | TStatic -> advance state |> ignore; Some "static"
-                    | TExtends -> advance state |> ignore; Some "extends"
-                    | _ -> None
-                match nameOpt with
-                | Some name ->
+                match peek state with
+                | tok when isLiteralPropertyName tok ->
+                    let name = consumeLiteralPropertyName state
                     extractedKeys.Add(name)
                     if matchTok state TColon then
                         // { prop: target } where target may be nested pattern or identifier
@@ -2396,6 +2121,8 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                                 else
                                     stmts.Add(makeDecl varName accessExpr)
                             | None -> failwithf "Expected identifier after ':' in destructuring, got %A" (peek state)
+                    elif (tryIdent tok).IsNone then
+                        failAt state "Expected ':' after destructuring property name"
                     elif check state TAssign then
                         // { prop = defaultExpr } shorthand with default
                         advance state |> ignore
@@ -2406,7 +2133,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                     else
                         // { prop } shorthand
                         stmts.Add(makeDecl name (EProperty(tmpExpr, name)))
-                | None when peek state = TLBracket ->
+                | TLBracket ->
                     // Computed key: { [expr]: varName }
                     advance state |> ignore  // consume [
                     let! keyExpr = parseAssignment state
@@ -2423,7 +2150,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                         else
                             stmts.Add(makeDecl varName accessExpr)
                     | _ -> failwith "Expected identifier after ':' in computed destructuring"
-                | None -> failwithf "Expected property name in destructuring pattern, got %A" (peek state)
+                | _ -> failAt state "Expected property name in destructuring pattern"
             if frame.Nested.IsNone && not (check state TRBrace) then expect state TComma
     return result
 }
@@ -2557,16 +2284,27 @@ and private parseConstDecl state = parseProduction {
 /// Rewrite function when `arguments` is used: replace named params with rest param,
 /// alias named params from the rest array. Returns (newParams, newBody).
 and private injectArguments state start (parameters: string list) (body: Stmt list) : string list * Stmt list =
+    let rec shadows = function
+        | SLet("arguments",_) | SConst("arguments",_)
+        | SFunction("arguments",_,_) | SAsyncFunction("arguments",_,_)
+        | SGeneratorFunction("arguments",_,_) -> true
+        | SSeq stmts -> List.exists shadows stmts
+        | _ -> false
     let usesArguments =
         not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters)
         && mayUseArguments state start
         && astContains ArgumentsQuery (QueryStmts body)
+        // A direct body declaration owns the binding; replacing the formals
+        // with ...arguments here could make their initializers read the
+        // shadowing declaration instead of the caller's argument area.
+        && not (List.exists shadows body)
     if usesArguments then
-        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-        // Alias named params: var a = arguments[0]; var b = arguments[1]; ...
         let aliases =
-            cleanParams |> List.mapi (fun i p ->
-                SVar(p, Some (EIndex(EVar "arguments", ENumber(float i)))))
+            parameters |> List.mapi (fun i p ->
+                let index = ENumber(float i)
+                if p.StartsWith("...") then
+                    SVar(p.Substring 3, Some(intrinsicCall ArrayRest [EVar "arguments"; index]))
+                else SVar(p, Some(EIndex(EVar "arguments", index))))
         (["...arguments"], afterDirectives aliases body)
     else (parameters, body)
 
@@ -2580,7 +2318,8 @@ and private parseFunctionDecl state = parseProduction {
             let! (parameters, defaultStmts) = parseParametersWithDefaults state
             let! body = parseBlock state
             let body = withFunctionSpan state fnStart body
-            return SGeneratorFunction(name, parameters, defaultStmts @ body)
+            let parameters, body = injectArguments state fnStart parameters (defaultStmts @ body)
+            return SGeneratorFunction(name, parameters, body)
         | None -> return failwith "Expected generator function name"
     else
         match tryConsumeIdent state with
@@ -2783,10 +2522,8 @@ and private parseFor state = parseProduction {
             ParserThreadState.ForOfTmpCounter <- ParserThreadState.ForOfTmpCounter + 1
             let n = ParserThreadState.ForOfTmpCounter
             let valueTmp = syntheticName "forOfValueTmp" n
-            // Always use SVar for loop-internal destructuring temps (re-declared each iteration)
-            let makeDecl nm expr = SVar(nm, Some expr)
             let stmts = ResizeArray<Stmt>()
-            let! arity = desugarDestructRecursive state makeDecl (EVar valueTmp) stmts
+            let! arity = desugarDestructRecursive state makeDestructDecl (EVar valueTmp) stmts
             // An array pattern takes its elements through the iteration protocol.
             arity |> Option.iter (fun count -> stmts.Insert(0, SVar(valueTmp, Some (iterTakeExpr (EVar valueTmp) count))))
             expect state TOf
@@ -2930,12 +2667,8 @@ and private parseTryCatch state = parseTask {
     return STry(tryBody, exnVar, catchBody, finallyBody)
 }
 
-/// Parse class declaration and desugar to constructor function + method assignments
-/// class Foo { constructor(x) { this.x = x; } getX() { return this.x; } }
-/// becomes:
-/// function Foo(x) { this.x = x; this.getX = function() { return this.x; }; }
 and private parseClassExpr state = parseTask {
-    // class expression: class [Name] { ... } → (function() { class [Name] { ... }; return [Name]; })()
+    // A class expression needs a private name scope, not a new receiver or arguments binding.
     expect state TClass
     let className =
         match peek state with
@@ -2943,14 +2676,8 @@ and private parseClassExpr state = parseTask {
         | _ ->
             ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
             "classExprTmp" + string ParserThreadState.DestructTmpCounter
-    let! body = parseClassBody state className
-    // Wrap in IIFE that declares the class and returns the constructor
-    let stmts =
-        match body with
-        | SBlock ss
-        | SSeq ss -> ss
-        | s -> [s]
-    return ECall(EFunction(None, [], stmts @ [SReturn(Some (EVar className))]), [])
+    let! stmts = parseClassBody state className
+    return ECall(EArrowFunction([], stmts @ [SReturn(Some (EVar className))]), [])
 }
 
 and private parseClassDecl state = parseTask {
@@ -2959,7 +2686,8 @@ and private parseClassDecl state = parseTask {
         match advance state with
         | TIdent name -> name
         | _ -> failwith "Expected class name"
-    return! parseClassBody state className
+    let! stmts = parseClassBody state className
+    return SSeq stmts
 }
 
 and private parseClassBody state className = parseTask {
@@ -2974,11 +2702,6 @@ and private parseClassBody state className = parseTask {
     if matchTok state TExtends then
         let! parent = parseAssignment state
         parentClass <- Some parent
-    let parentClassName =
-        match parentClass with
-        | Some (EVar name) -> Some name
-        | _ -> None
-
     // Push private scope for this class
     ParserThreadState.PrivateSymbolStack <- ParserThreadState.PrivateSymbolMap :: ParserThreadState.PrivateSymbolStack
     ParserThreadState.PrivateSymbolMap <- Map.empty
@@ -3039,10 +2762,19 @@ and private parseClassBody state className = parseTask {
     while not (check state TRBrace) && not (atEnd state) do
         // Skip semicolons (empty statements in class body)
         if matchTok state TSemi then () else
-        let isStatic = matchTok state TStatic
+        let startsModifiedMember () =
+            state.Pos + 1 < state.Tokens.Length &&
+            (match state.Tokens.[state.Pos + 1].Token with
+             | TPrivateIdent _ | TLBracket | TStar -> true
+             | tok -> isLiteralPropertyName tok)
+        let isStatic =
+            check state TStatic && isUnescapedWord 6 (currentTokenInfo state) &&
+            startsModifiedMember () && matchTok state TStatic
         // A member's own text does not include `static`.
         let memberStart = state.Pos
-        let isAsync = matchTok state TAsync
+        let isAsync =
+            check state TAsync && isUnescapedWord 5 (currentTokenInfo state) && startsModifiedMember () &&
+            state.Tokens.[state.Pos].Line = state.Tokens.[state.Pos + 1].Line && matchTok state TAsync
         let isGenerator = matchTok state TStar
         // Async generator methods are stage S6; private generator methods are not
         // wired up. Reject both rather than silently compiling something else.
@@ -3059,44 +2791,27 @@ and private parseClassBody state className = parseTask {
             let body = parsedBody |> withFunctionSpan state memberStart
             if isGenerator then generatorComputedMethods <- Set.add computedMethods.Length generatorComputedMethods
             if isStatic then staticComputedMethods <- Set.add computedMethods.Length staticComputedMethods
-            computedMethods <- computedMethods @ [(keyExpr, parameters, defaultStmts @ body)]
+            let parameters, body = injectArguments state memberStart parameters (defaultStmts @ body)
+            computedMethods <- computedMethods @ [(keyExpr, parameters, body)]
         else
         // Check for private field/method
+        let nameInfo = currentTokenInfo state
         let isPrivate = match peek state with TPrivateIdent _ -> true | _ -> false
         let privateSymId: int option = if isPrivate then match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None else None
         let methodName =
             if isPrivate then "privateDummy"  // dummy, not used
-            else
-            match advance state with
-            | TIdent name -> name
-            | TString name -> name
-            // Keywords that can be used as method names in class bodies
-            | TAsync -> "async" | TOf -> "of" | TIn -> "in"
-            | TNew -> "new" | TDelete -> "delete" | TTypeOf -> "typeof"
-            | TReturn -> "return" | TThis -> "this" | TInstanceOf -> "instanceof"
-            | TLet -> "let" | TConst -> "const"
-            | TFrom -> "from" | TAs -> "as" | TImport -> "import" | TExport -> "export"
-            | TSuper -> "super" | TExtends -> "extends" | TStatic -> "static"
-            | TFunction -> "function" | TVar -> "var"
-            | TFor -> "for" | TWhile -> "while" | TDo -> "do"
-            | TIf -> "if" | TElse -> "else" | TSwitch -> "switch"
-            | TCase -> "case" | TDefault -> "default"
-            | TTry -> "try" | TCatch -> "catch" | TFinally -> "finally"
-            | TBreak -> "break" | TContinue -> "continue"
-            | TThrow -> "throw" | TVoid -> "void"
-            | TYield -> "yield" | TAwait -> "await"
-            | _ -> failwith "Expected method name in class body"
+            else consumeLiteralPropertyName state
         // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
         let (actualName, isGetter, isSetter) =
-            if not isPrivate && (methodName = "get" || methodName = "set") && (match peek state with TIdent _ | TLParen -> false | _ -> false) then
-                (methodName, false, false)
-            elif not isPrivate && (methodName = "get" || methodName = "set") && (match peek state with TIdent _ -> true | _ -> false) then
-                let propName = match advance state with TIdent n -> n | _ -> ""
+            if not isAsync && not isGenerator && isAccessorPrefix nameInfo && isLiteralPropertyName (peek state) then
+                let propName = consumeLiteralPropertyName state
                 (propName, methodName = "get", methodName = "set")
             else
                 (methodName, false, false)
         // Check for class field (= expr or ; or } after name, not method with parentheses)
-        if check state TAssign || check state TSemi || check state TRBrace then
+        if not (isGetter || isSetter || isAsync || isGenerator) &&
+           (check state TAssign || check state TSemi || check state TRBrace ||
+            (not (check state TLParen) && state.Tokens.[state.Pos - 1].Line < (currentTokenInfo state).Line)) then
             // Class field declaration
             let mutable value = EUndefined
             if matchTok state TAssign then
@@ -3151,14 +2866,18 @@ and private parseClassBody state className = parseTask {
     //   super.x            a read from the parent
     // The calls are calls with an explicit `this` (Intrinsic.CallWithThis), not
     // `.call` / `.apply` lookups on a function the page handed us.
-    let superConstructor = prototypeOfExpr (EVar className)
+    // Generated references to the class are not uses of its source identifier:
+    // a constructor parameter or method local can legally shadow that name.
+    let homeName = syntheticName "classHome" classStart
+    let classHome = EVar homeName
+    let superConstructor = prototypeOfExpr classHome
     let superCalledFlag = "%superCalled"
     let rewriteSuperInBodyWith (inStatic: bool) body =
         match parentClass with
         | Some _ ->
             let superHome =
                 if inStatic then superConstructor
-                else prototypeOfExpr (EProperty(EVar className, "prototype"))
+                else prototypeOfExpr (EProperty(classHome, "prototype"))
             let rewrite original rebuilt =
                 match original, rebuilt with
                 | ExprNode(ECall(EVar "super", _)), ExprNode(ECall(_, args)) ->
@@ -3216,7 +2935,7 @@ and private parseClassBody state className = parseTask {
         | None ->
             // A class constructor cannot be called without `new`. A derived class
             // gets the same check from the base class its `super(...)` reaches.
-            SExpr(intrinsicCall ClassCallCheck [EThis; EVar className])
+            SExpr(intrinsicCall ClassCallCheck [EThis; classHome])
             :: (fieldInits @ constructorBody)
 
     // Constructor bodies, including field initializers and generated guards,
@@ -3287,20 +3006,20 @@ and private parseClassBody state className = parseTask {
         @ accessorGroups true staticMethods
     let memberStmts =
         if memberGroups.IsEmpty then []
-        else [ SExpr(intrinsicCall ClassDefineMembers [EVar className; EArray memberGroups]) ]
+        else [ SExpr(intrinsicCall ClassDefineMembers [classHome; EArray memberGroups]) ]
 
     // The heritage: evaluated here, once. `classInherit` links the prototype objects
     // (so `new B() instanceof A`) and the constructors (static members are inherited,
     // and `super` finds the parent).
     let inheritStmts =
         match parentClass with
-        | Some parent -> [ SExpr(intrinsicCall ClassInherit [EVar className; parent]) ]
+        | Some parent -> [ SExpr(intrinsicCall ClassInherit [classHome; parent]) ]
         | None -> []
 
     // Static field initializers: ClassName.field = value
     let staticFieldStmts =
         staticFields |> List.map (fun (name, value) ->
-            SExpr(EAssign(EProperty(EVar className, name), value)))
+            SExpr(EAssign(EProperty(classHome, name), value)))
 
     // Private names are represented directly by their ids in expressions; the
     // corresponding parser-generated declarations are local temporaries.
@@ -3318,14 +3037,12 @@ and private parseClassBody state className = parseTask {
 
     let allStmts =
         privateSymbolDecls
-        @ [SFunction(className, constructorParams, fullBody)]
+        @ [SFunction(className, constructorParams, fullBody); SSyntheticDecl(homeName, EVar className)]
         @ inheritStmts
         @ memberStmts
         @ staticFieldStmts
 
-    match allStmts with
-    | [single] -> return single
-    | _ -> return SSeq(allStmts)
+    return allStmts
 }
 
 let private parseSource moduleUrl (input: string) : Program =

@@ -870,11 +870,11 @@ let ensureJitInitialized() =
             Js.Compile.Compile.initTypeErrorThrow jit
             // Initialize IC slow path (needed for dynamic property access)
             Js.Compile.Compile.initializeIC jit
+        // The eval compiler import must bind to this process even with a snapshot.
+        Js.Compile.Compile.initDynCompile jit
         if not useLoadedRuntimeExtension then
             // Initialize lazy compilation (stubs + compiledCountNative builtin)
             Js.Compile.Compile.initLazyCompilation jit
-            // Initialize dynamic compilation (new Function("...") support)
-            Js.Compile.Compile.initDynCompile jit
             // Initialize dynamic import (import() expression support)
             Js.Compile.Compile.initDynImport jit
         else
@@ -1447,8 +1447,8 @@ let private runBits (code: string) : int64 =
         let shapeCountAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
         eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objGetPropFlags=%d objSetProp=%d objSetPropComputed=%d shapeDelta=%d"
             c.IcSlowGet c.ObjGetByName c.ObjGetPropFlags c.ObjSetProp c.ObjSetPropComputed (shapeCountAfter - shapeCountBefore)
-        eprintfn "[lookup-breakdown] icOwnShape=%d icOwnDyn=%d icProtoShape=%d icProtoDyn=%d icAccessor=%d icMissing=%d icNonOrd=%d dynGet=%d dynGetWithMap=%d dynGetNoMap=%d dynGetHit=%d dynGetProbes=%d dynSet=%d dynSetCreated=%d dynSetUpdate=%d dynSetInsert=%d dynSetGrow=%d dynSetProbes=%d"
-            c.IcSlowOwnShapeHit c.IcSlowOwnDynHit c.IcSlowProtoShapeHit c.IcSlowProtoDynHit c.IcSlowAccessorHit c.IcSlowMissing c.IcSlowNonOrdinary
+        eprintfn "[lookup-breakdown] icOwnShape=%d icOwnDyn=%d icProtoShape=%d icProtoDyn=%d icAccessor=%d icMissing=%d icOrdinaryDescriptorSteps=%d icNonOrd=%d dynGet=%d dynGetWithMap=%d dynGetNoMap=%d dynGetHit=%d dynGetProbes=%d dynSet=%d dynSetCreated=%d dynSetUpdate=%d dynSetInsert=%d dynSetGrow=%d dynSetProbes=%d"
+            c.IcSlowOwnShapeHit c.IcSlowOwnDynHit c.IcSlowProtoShapeHit c.IcSlowProtoDynHit c.IcSlowAccessorHit c.IcSlowMissing c.IcSlowOrdinaryDescriptorSteps c.IcSlowNonOrdinary
             c.DynMapGet c.DynMapGetWithMap c.DynMapGetNoMap c.DynMapGetHit c.DynMapGetProbes
             c.DynMapSet c.DynMapSetCreated c.DynMapSetUpdate c.DynMapSetInsert c.DynMapSetGrow c.DynMapSetProbes
         eprintfn "[dynmap-details] computedGet=%d computedCacheHit=%d computedOwnShape=%d computedOwnDynFallback=%d computedGenericFallback=%d getFlags=%d flagsProtoSetter=%d flagsSetFront=%d flagsObjGetPropFlags=%d flagsDescriptorRaw=%d setFlags=%d liveCount=%d entryAt=%d hashName=%d hashString=%d stringEq=%d"

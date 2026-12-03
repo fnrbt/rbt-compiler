@@ -400,6 +400,16 @@ type ShapeRegistry() =
                 staticProtoShapes.[key] <- shape
                 shape, List.ofSeq slotIndices
 
+    /// Enumerate managed IDs allocated since the native table's high-water mark.
+    member _.ShapesFromCounter(first: int64) =
+        let finish = nextCounter
+        seq {
+            for index in first .. finish - 1L do
+                match shapes.TryGetValue((index <<< 8) ||| heapTagObject) with
+                | true, shape -> yield shape
+                | _ -> ()
+        }
+
     /// Get all registered shapes
     member _.AllShapes() : Shape list =
         shapes.Values |> Seq.toList

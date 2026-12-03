@@ -88,6 +88,9 @@ let regexSetLastIndex (_value: Value) (_index: Value) : Value = failwith "QuoteL
 let regexGetSource (_value: Value) : Value = failwith "QuoteLang marker"
 let regexGetFlagsBits (_value: Value) : Value = failwith "QuoteLang marker"
 let regexExecFrom (_regex: Value) (_str: Value) (_start: Value) : Value = failwith "QuoteLang marker"
+/// Code-unit index from the most recent successful regexExecFrom, before any JS callback.
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let regex_exec_index () : int64 = failwith "QuoteLang marker"
 let regexTest (_regex: Value) (_str: Value) : Value = failwith "QuoteLang marker"
 let strSearchRegex (_str: Value) (_regex: Value) : Value = failwith "QuoteLang marker"
 let strMatchRegex (_str: Value) (_regex: Value) : Value = failwith "QuoteLang marker"
@@ -224,7 +227,10 @@ module IteratorIntrinsic =
     let errorReferencePrototype = 21L
     let errorTypePrototype = 22L
     let errorSyntaxPrototype = 23L
-    let count = 24L
+    let originalEval = 24L
+    let directEval = 25L
+    let evalSyntaxThrower = 26L
+    let count = 27L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -330,6 +336,9 @@ let call4Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) 
 let call5Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) (_arg4: Value) : Value = failwith "QuoteLang marker"
 let hasException () : bool = failwith "QuoteLang marker"
 let takeException () : Value = failwith "QuoteLang marker"
+/// Execute parsed eval code on the current JS stack. A direct call returns
+/// an executable closure; indirect eval returns the script completion.
+let compileEval (_source: Value) (_direct: Value) (_strict: Value) (_syntaxThrower: Value) : Value = failwith "QuoteLang marker"
 /// Execute a classic script in the current JS world. The source is a consumed
 /// UTF-8 HostBuffer chain id, not a JS reference crossing the host boundary.
 /// Compilation failure calls errorFactory only on failure, storing its SyntaxError
@@ -427,7 +436,8 @@ module HiddenSlot =
     let mutationObserverRecords = 44L
     let mutationObserverTargets = 45L
     let intersectionObserverCallback = 46L
-    let intersectionObserverTargets = 47L
+    let intersectionObserverState = 47L
+    let intersectionEntryData = 214L
     let mediaSource = 48L
     let mediaSourceOwner = 50L
     let urlSearchParamsEntries = 51L
@@ -593,6 +603,16 @@ let arraySet (_array: Value) (_index: int64) (_value: Value) : Value = failwith 
 let ownEnumerableStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+
+/// Only JS-visible capture arrays need an expando for these properties.
+let regexExecResultQuotation = <@ fun regex str start ->
+    let captures = regexExecFrom regex str start
+    if captures <> null_() then
+        let index = int (regex_exec_index())
+        set captures (nameLiteral "index") index |> ignore
+        set captures (nameLiteral "input") str |> ignore
+        set captures (nameLiteral "groups") (undefined()) |> ignore
+    captures @>
 
 // Byte consumers must use the view's original extent, not shadowable public
 // properties. Non-view values retain the existing array-like body fallback.

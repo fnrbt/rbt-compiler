@@ -173,6 +173,7 @@ type BuiltinPerfSnapshot = {
     IcSlowProtoDynHit: int64
     IcSlowAccessorHit: int64
     IcSlowMissing: int64
+    IcSlowOrdinaryDescriptorSteps: int64
     IcSlowNonOrdinary: int64
     DynMapGet: int64
     DynMapGetWithMap: int64
@@ -359,6 +360,7 @@ let private jsInOtherKeySlot = 148
 let private dynMapEnumCursorBucketsSlot = 149
 let private dynMapEnumCursorLastNSlot = 150
 let private dynMapEnumCursorLastIdxSlot = 151
+let private icSlowOrdinaryDescriptorStepsSlot = 152
 // Slots 161-162 are NOT free: the named-write IC word publishes diagnostics there
 // (icWriteDiagImmAddr / icWriteDiagReloadAddr below).
 // Slot 169: property-order scratch. objDynMapSet stores the receiver's current shape
@@ -882,6 +884,7 @@ let readBuiltinPerfCounters () : BuiltinPerfSnapshot =
         IcSlowProtoDynHit = Marshal.ReadInt64(nativeint icSlowProtoDynHitAddr)
         IcSlowAccessorHit = Marshal.ReadInt64(nativeint icSlowAccessorHitAddr)
         IcSlowMissing = Marshal.ReadInt64(nativeint icSlowMissingAddr)
+        IcSlowOrdinaryDescriptorSteps = Marshal.ReadInt64(nativeint (builtinPerfAddr icSlowOrdinaryDescriptorStepsSlot))
         IcSlowNonOrdinary = Marshal.ReadInt64(nativeint icSlowNonOrdinaryAddr)
         DynMapGet = Marshal.ReadInt64(nativeint dynMapGetAddr)
         DynMapGetWithMap = Marshal.ReadInt64(nativeint dynMapGetWithMapAddr)
@@ -1105,6 +1108,11 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let icSlowProtoDynHitCounterAddr = icSlowProtoDynHitAddr
     let icSlowAccessorHitCounterAddr = icSlowAccessorHitAddr
     let icSlowMissingCounterAddr = icSlowMissingAddr
+    let descriptorStepsAddr = builtinPerfAddr icSlowOrdinaryDescriptorStepsSlot
+    let transitionBucketsOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTransitionBucketsBase"))
+    let missCacheOffset = DescriptorMissCacheOffset
+    let missCacheMask = DescriptorMissCacheCapacity - 1L
+    let missEntrySize = DescriptorMissCacheEntrySize
     let icSlowNonOrdinaryCounterAddr = icSlowNonOrdinaryAddr
     let icReadOwnDataInsertCounterAddr = icReadOwnDataInsertAddr
     let icReadOwnDataEvictCounterAddr = icReadOwnDataEvictAddr
@@ -1599,30 +1607,48 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     3L  // undefined (simplified — full Reflect.get not implemented)
             else
 
-            // Scan own property descriptors (iterative)
-            let ownPropCount = int64 (Shape.propCountPtr (Shape.header shapeDescAddr) |> deref)
+            // Memoize only absence from one immutable descriptor list, not JS
+            // property absence. Every holder still checks its own dynamic map,
+            // follows its current prototype, and reads a present slot live.
+            let findDescriptor (idx: int64) (descAddr: int64) =
+                let count = int64 (load32int(descAddr + propCountOffset))
+                if count = 0L then 0L else
+                let buckets = load64i(ctxAddr + transitionBucketsOffset)
+                let key = idx + 1L // the zeroed table contains no shape
+                let entry =
+                    if buckets = 0L then 0L else
+                    let bucket = (idx ^^^ (idx >>> 8) ^^^ propHash) &&& missCacheMask
+                    buckets + missCacheOffset + bucket * missEntrySize
+                if entry <> 0L && load64i entry = key && load64i(entry + 8L) = propHash then 0L else
+                let mutable block = descAddr
+                let mutable j = 0L
+                let mutable i = 0L
+                let mutable found = 0L
+                while i < count && found = 0L do
+                    if j >= maxPB then
+                        block <- load64i(block + shapeHeaderSize + maxPB * propDescSize)
+                        j <- 0L
+                    let d = block + shapeHeaderSize + j * propDescSize
+                    if load64i(d + descNameHashOffset) = propHash then found <- d
+                    j <- j + 1L
+                    i <- i + 1L
+                if load64i perfEnabledAddr <> 0L then
+                    store64i descriptorStepsAddr (load64i descriptorStepsAddr + i) |> ignore
+                if found = 0L && entry <> 0L then
+                    store64i (entry + 8L) propHash |> ignore
+                    store64i entry key |> ignore
+                found
+
+            let ownDesc = findDescriptor tableIndex shapeDescAddr
             let mutable ownFound = -1L
             let mutable ownByteOff = 0L
             let mutable ownIsGetter = 0L
-            let mutable oblk = shapeDescAddr
-            let mutable oIdx = 0L
-            let mutable oJ = 0L
-            while oIdx < ownPropCount && ownFound < 0L do
-                if oJ >= maxPB then
-                    oblk <- load64i(oblk + shapeHeaderSize + maxPB * propDescSize)
-                    oJ <- 0L
-                let da = oblk + shapeHeaderSize + oJ * propDescSize
-                if load64i(da + descNameHashOffset) = propHash then
-                    let rawSI = int64 (load32int(da + descSlotIndexOffset))
-                    let si = rawSI &&& 0xFFFFL
-                    let propFlags = (rawSI >>> 16) &&& 0xFFL
-                    ownByteOff <- 8L + si * 4L
-                    ownFound <- int64 (load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
-                    if (propFlags &&& 8L) <> 0L then  // bit 3 = GETTER flag
-                        ownIsGetter <- 1L
-                else
-                    oJ <- oJ + 1L
-                    oIdx <- oIdx + 1L
+            if ownDesc <> 0L then
+                let rawSI = int64 (load32int(ownDesc + descSlotIndexOffset))
+                let si = rawSI &&& 0xFFFFL
+                ownByteOff <- 8L + si * 4L
+                ownFound <- int64 (load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                ownIsGetter <- (rawSI >>> 16) &&& 8L
 
             // Check for deleted property sentinel (tag 7 = Reserved2, used by delete operator)
             // The receiver keeps its shape after a delete, and writing the property again
@@ -1686,28 +1712,14 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             let nextSID = int64 (load32i(nextAbs + 4L))
                             let nextTI = nextSID >>> 8
                             let nextDescA = shapeTableBase + nextTI * shapeDescSize
-                            let nextPC = int64 (load32int(nextDescA + propCountOffset))
-                            // Scan this proto's properties (inner iterative loop)
+                            let protoDesc = findDescriptor nextTI nextDescA
                             let mutable pf = -1L
                             let mutable pfIsGetter = 0L
-                            let mutable pb = nextDescA
-                            let mutable pj = 0L
-                            let mutable pi = 0L
-                            while pi < nextPC && pf < 0L do
-                                if pj >= maxPB then
-                                    pb <- load64i(pb + shapeHeaderSize + maxPB * propDescSize)
-                                    pj <- 0L
-                                let pd = pb + shapeHeaderSize + pj * propDescSize
-                                if load64i(pd + descNameHashOffset) = propHash then
-                                    let rawSI2 = int64 (load32int(pd + descSlotIndexOffset))
-                                    let si = rawSI2 &&& 0xFFFFL
-                                    let pFlags = (rawSI2 >>> 16) &&& 0xFFL
-                                    pf <- int64 (load32i(int64 (load32i(nextAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
-                                    if (pFlags &&& 8L) <> 0L then  // bit 3 = GETTER flag
-                                        pfIsGetter <- 1L
-                                else
-                                    pj <- pj + 1L
-                                    pi <- pi + 1L
+                            if protoDesc <> 0L then
+                                let rawSI = int64 (load32int(protoDesc + descSlotIndexOffset))
+                                let si = rawSI &&& 0xFFFFL
+                                pf <- int64 (load32i(int64 (load32i(nextAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                                pfIsGetter <- (rawSI >>> 16) &&& 8L
                             // Check for deleted property on prototype
                             if pf = 7L && pfIsGetter = 0L then
                                 pf <- -1L  // treat as not found on this proto
@@ -2912,11 +2924,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     store64i gcVerifyValueAddr value |> ignore
                     gc_heap_exhausted 10L |> ignore
 
-            let rec gcRewriteRoot64 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
-                let oldVal = load64i slotAddr
+            let rec gcVerifyNativeRoot (heapBase: int64) (slotAddr: int64) (oldVal: int64) =
                 // JS_GC_VERIFY: a root that points into the nursery evacuated by the previous
                 // collection was not updated by it (reason 9: the root's address is reported).
-                if load64i gcVerifyAddr <> 0L && oldVal <> 0L && (oldVal &&& 7L) = 0L then
+                if oldVal <> 0L && (oldVal &&& 7L) = 0L then
                     let staleLo = load64i (ctxAddr + youngFromBaseOffset)
                     // (Only a value that points at an evacuated object - its forwarding marker is
                     // still there without poisoning - is a reference: raw data can look like one.)
@@ -2926,8 +2937,18 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         store64i gcVerifySlotAddr slotAddr |> ignore
                         store64i gcVerifyValueAddr oldVal |> ignore
                         gc_heap_exhausted 9L |> ignore
+
+            let rec gcRewriteRoot64 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
+                let oldVal = load64i slotAddr
+                if load64i gcVerifyAddr <> 0L then gcVerifyNativeRoot heapBase slotAddr oldVal
                 let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
                 if newVal <> oldVal then store64i slotAddr newVal |> ignore
+
+            // B4 roots are compressed values in the low 32 bits of native slots;
+            // reads/writes of a local or eval operand need not define its high word.
+            let rec gcRewriteBaselineSlot (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
+                if load64i gcVerifyAddr <> 0L then gcVerifyNativeRoot heapBase slotAddr (int64 (load32i slotAddr))
+                gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
 
             // Mode 0 updates a slot; mode 1 is the verifier: nothing may still point
             // into a condemned space, or into the nursery the mutator is about to fill.
@@ -3316,6 +3337,22 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     while ai < argCount do
                         gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + 32L + ai * 8L)
                         ai <- ai + 1L
+                elif rootCount = BaselineFrame.Kind then
+                    let fp = load64i (rootFrame + BaselineFrame.FramePointerOffset)
+                    let evalEnd = load64i (rootFrame + BaselineFrame.EvalEndOffset)
+                    let mutable p = load64i (fp + int64 BaselineFrame.EvalBaseDisp)
+                    while p < evalEnd do
+                        gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd p
+                        p <- p + 8L
+                    gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (fp + int64 BaselineFrame.EnvDisp)
+                    let table = load64i (fp + int64 BaselineFrame.LocalTableDisp)
+                    let count = load64i (fp + int64 BaselineFrame.LocalCountDisp)
+                    let mutable i = 0L
+                    while i < count do
+                        let disp = signExtend32 (int64 (load32int (table + 4L * i)))
+                        gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (fp + disp)
+                        i <- i + 1L
+                    newerFrameRbp <- fp
                 else
                     let mutable gri = 0L
                     while gri < rootCount do
@@ -11789,9 +11826,71 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                     gap2 <- gap2 / 2L
                 heapRef out
 
+        // Private set of strings, not an ordinary property store: no shape
+        // transitions, property attributes, insertion order or prototype lookup.
+        // The two state slots hold the traced bucket array and a Smi count.
+        let ownkeys_seenSlot (buckets: Val) (key: Val) =
+            let text = Str.open_ key
+            let length = Str.length text
+            let mutable hash = ~~~0x340d631b7bdddcdaL
+            let mutable i = 0L
+            while i < length do
+                hash <- (hash ^^^ Str.get text i) * 0x100000001b3L
+                i <- i + 1L
+            let slots = Arr.open_ buckets
+            let mask = Arr.length slots - 1L
+            let mutable index = hash &&& mask
+            let mutable looking = true
+            while looking do
+                let other = Arr.get slots index
+                if int32 other = 0 || other = key then looking <- false
+                else
+                    let candidate = Str.open_ other
+                    let mutable equal = Str.length candidate = length
+                    let mutable j = 0L
+                    while equal && j < length do
+                        equal <- Str.get text j = Str.get candidate j
+                        j <- j + 1L
+                    if equal then looking <- false
+                    else index <- (index + 1L) &&& mask
+            index
+
+        let ownkeys_markVisited (visited: Val) (key: Val) =
+            let mutable buckets = Arr.get (Arr.open_ visited) 0L
+            if int32 buckets = 0 then
+                buckets <- Arr.finish (Arr.create 8L)
+                Arr.set (Arr.open_ visited) 0L buckets
+            let mutable index = ownkeys_seenSlot buckets key
+            if int32 (Arr.get (Arr.open_ buckets) index) <> 0 then 0L
+            else
+                let count = int64 (Arr.get (Arr.open_ visited) 1L) >>> 3
+                let capacity = Arr.length (Arr.open_ buckets)
+                if count * 2L >= capacity then
+                    let larger = Arr.finish (Arr.create (capacity * 2L))
+                    let mutable i = 0L
+                    while i < capacity do
+                        let old = Arr.get (Arr.open_ buckets) i
+                        if int32 old <> 0 then Arr.set (Arr.open_ larger) (ownkeys_seenSlot larger old) old
+                        i <- i + 1L
+                    buckets <- larger
+                    Arr.set (Arr.open_ visited) 0L buckets
+                    index <- ownkeys_seenSlot buckets key
+                Arr.set (Arr.open_ buckets) index key
+                Arr.set (Arr.open_ visited) 1L (mkSmi (int32 (count + 1L)))
+                1L
+
+        // A for-in snapshot collects hidden names at the other end of the work
+        // array. Record them after the descriptor walk: growing the private
+        // name dictionary can collect, so must not interrupt the raw bucket walk.
+        let ownkeys_maskTail (visited: Val) (keys: Val) (start: int64) (limit: int64) =
+            let mutable i = start
+            while i < limit do
+                ownkeys_markVisited visited (Arr.get (Arr.open_ keys) i) |> ignore
+                i <- i + 1L
+
         /// Own keys of an ordinary object, a function companion, or the dyn map of a
         /// large array, in the order described above.
-        let ownkeys_holderKeys (holder: Val) (fromFunction: int64) (mode: int64) =
+        let ownkeys_holderKeys (holder: Val) (fromFunction: int64) (mode: int64) (visited: Val) =
             let allKeys = mode &&& 1L
             let wantSymbols = (mode >>> 1) &&& 1L
             let hAbs0 = (ownkeys_liveBits (int64 holder) + QMarkers.heapBase())
@@ -11812,6 +11911,7 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                 let mutable blk2 = descHdr
                 let mutable bj2 = 0L
                 let mutable i2 = 0L
+                let mutable hidden = propCount
                 let mutable mi = 0L
                 let mutable hasIndex = 0L
                 while i2 < propCount do
@@ -11829,9 +11929,15 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                         if allKeys <> 0L || not explicitFlags || (rawFlags &&& 0x2L) <> 0L then
                             let ns = load32i(pd + descNameStrOffset)
                             if ownkeys_keyWanted ns fromFunction wantSymbols then
-                                Arr.set merged mi ns
-                                mi <- mi + 1L
-                                if hasIndex = 0L && wantSymbols = 0L then
+                                let masked = int32 visited <> 0 && ((explicitFlags && (rawFlags &&& 2L) = 0L) ||
+                                                                     (fromFunction <> 0L && ownkeys_isFunctionPrototypeName ns))
+                                if masked then
+                                    hidden <- hidden - 1L
+                                    Arr.set merged hidden ns
+                                else
+                                    Arr.set merged mi ns
+                                    mi <- mi + 1L
+                                if not masked && hasIndex = 0L && wantSymbols = 0L then
                                     // Cheap pre-check (first code unit is a digit) before the
                                     // full canonical-index test.
                                     let nameAbs = Str.open_ ns
@@ -11841,6 +11947,7 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                                             hasIndex <- 1L
                     bj2 <- bj2 + 1L
                     i2 <- i2 + 1L
+                if hidden < propCount then ownkeys_maskTail visited (Val (int32 (heapRef merged))) hidden propCount
                 Arr.setLength merged mi
                 if hasIndex = 0L then heapRef merged
                 else ownkeys_indexKeysFirst (heapRef merged)
@@ -11954,6 +12061,7 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                 // Merge: a dyn key inserted when the shape had c properties goes before
                 // shape descriptor c.
                 let mutable mi = 0L
+                let mutable hidden = total
                 let mutable dp = 0L
                 let mutable blk3 = descHdr
                 let mutable bj3 = 0L
@@ -11972,8 +12080,15 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                                 draining <- 0L
                             else
                                 if mi < total then
-                                    Arr.set merged mi (Arr.get bucketsAbs (bIdx * 2L))
-                                    mi <- mi + 1L
+                                    let ns = Arr.get bucketsAbs (bIdx * 2L)
+                                    let masked = int32 visited <> 0 && (((encoded &&& 7L) = 1L && ((encoded >>> 3) &&& 2L) = 0L) ||
+                                                                         (fromFunction <> 0L && ownkeys_isFunctionPrototypeName ns))
+                                    if masked then
+                                        hidden <- hidden - 1L
+                                        Arr.set merged hidden ns
+                                    else
+                                        Arr.set merged mi ns
+                                        mi <- mi + 1L
                                 dp <- dp + 1L
                     if i3 < propCount then
                         if bj3 >= maxPB then
@@ -11990,10 +12105,17 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                             if allKeys <> 0L || not explicitFlags || (rawFlags &&& 0x2L) <> 0L then
                                 let ns = load32i(pd + descNameStrOffset)
                                 if mi < total && ownkeys_keyWanted ns fromFunction wantSymbols then
-                                    Arr.set merged mi ns
-                                    mi <- mi + 1L
+                                    let masked = int32 visited <> 0 && ((explicitFlags && (rawFlags &&& 2L) = 0L) ||
+                                                                         (fromFunction <> 0L && ownkeys_isFunctionPrototypeName ns))
+                                    if masked then
+                                        hidden <- hidden - 1L
+                                        Arr.set merged hidden ns
+                                    else
+                                        Arr.set merged mi ns
+                                        mi <- mi + 1L
                         bj3 <- bj3 + 1L
                     i3 <- i3 + 1L
+                if hidden < total then ownkeys_maskTail visited (Val (int32 (heapRef merged))) hidden total
                 Arr.setLength merged mi
                 if wantSymbols <> 0L then heapRef merged
                 else ownkeys_indexKeysFirst (heapRef merged)
@@ -12071,7 +12193,7 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
         /// The own string keys of a function, given the keys of its companion: every
         /// function has `length` and `name` (listed first unless the companion holds a
         /// redefinition, which keeps its place).
-        let ownkeys_withFunctionMeta (keysVal: Val) =
+        let ownkeys_withFunctionMeta (keysVal: Val) (visited: Val) =
             let keys0 = Arr.open_ (keysVal)
             let n = Arr.length keys0
             let mutable hasLength = 0L
@@ -12084,7 +12206,13 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                     if kind = 2L then hasLength <- 1L
                     elif kind = 1L then hasName <- 1L
                 i <- i + 1L
-            if hasLength <> 0L && hasName <> 0L then (int64 keysVal)
+            if int32 visited <> 0 then
+                // An enumerable redefinition stays in the stream. Unredefined
+                // virtual names mask farther names just like hidden slots.
+                if hasLength = 0L then ownkeys_markVisited visited (Str.literal "length") |> ignore
+                if hasName = 0L then ownkeys_markVisited visited (Str.literal "name") |> ignore
+                int64 keysVal
+            elif hasLength <> 0L && hasName <> 0L then (int64 keysVal)
             else
                 let extra = (1L - hasLength) + (1L - hasName)
                 // GC: `res` is the raw address Arr.create returned (see ownkeys_concatKeys).
@@ -12106,7 +12234,7 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                 heapRef res
 
         /// Own keys of any value: dispatch on what kind of heap object `target` is.
-        let ownkeys_core (target: Val) (mode: int64) =
+        let ownkeys_core (target: Val) (mode: int64) (visited: Val) =
             let mutable target = target
             let mutable unwrapping = true
             while unwrapping && (int64 target) <> 0L && ((int64 target) &&& 7L) = 0L do
@@ -12131,13 +12259,14 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                         let isLarge = ((packed >>> 16) &&& 0xFFFFL) = 0xFFFFL
                         let companionRaw = int64 (load32i(absPtr + (if isLarge then largeArrayMapRefOff else 4L)))
                         if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i ((ownkeys_liveBits companionRaw + QMarkers.heapBase())) = 2L then
-                            ownkeys_holderKeys (Val (int32 companionRaw)) 0L mode
-                        elif isLarge then ownkeys_holderKeys target 0L mode
+                            ownkeys_holderKeys (Val (int32 companionRaw)) 0L mode visited
+                        elif isLarge then ownkeys_holderKeys target 0L mode visited
                         else ownkeys_emptyArray()
                     else
                         // GC: the index keys are held as a raw address across the expando
                         // enumeration; the array itself is re-read from `target` afterwards.
-                        let idx = Arr.open_ (Val (int32 (ownkeys_indexKeys (target) 1L allKeys)))
+                        if int32 visited <> 0 then ownkeys_markVisited visited (Str.literal "length") |> ignore
+                        let idx = Arr.open_ (Val (int32 (ownkeys_indexKeys target 1L (if int32 visited <> 0 then 0L else allKeys))))
                         let absNow = ownkeys_liveBits (int64 target) + QMarkers.heapBase()
                         let packedNow = int64 (load32i absNow)
                         let mutable expandoLen = 0L
@@ -12145,21 +12274,23 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                         let isLarge = ((packedNow >>> 16) &&& 0xFFFFL) = 0xFFFFL
                         let companionRaw = int64 (load32i(absNow + (if isLarge then largeArrayMapRefOff else 4L)))
                         if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i ((ownkeys_liveBits companionRaw + QMarkers.heapBase())) = 2L then
-                            expandoVal <- ownkeys_holderKeys (Val (int32 companionRaw)) 0L mode
+                            expandoVal <- ownkeys_holderKeys (Val (int32 companionRaw)) 0L mode visited
                             expandoLen <- Arr.length (Arr.open_ (Val (int32 expandoVal)))
                         elif isLarge then
-                            expandoVal <- ownkeys_holderKeys target 0L mode
+                            expandoVal <- ownkeys_holderKeys target 0L mode visited
                             expandoLen <- Arr.length (Arr.open_ (Val (int32 expandoVal)))
                         if expandoLen = 0L then heapRef idx
                         else ownkeys_concatKeys (heapRef idx) expandoVal
                 elif heapTag = 1L then
                     if wantSymbols <> 0L then ownkeys_emptyArray()
-                    else ownkeys_indexKeys (target) 0L allKeys
+                    else
+                        if int32 visited <> 0 then ownkeys_markVisited visited (Str.literal "length") |> ignore
+                        ownkeys_indexKeys target 0L (if int32 visited <> 0 then 0L else allKeys)
                 elif heapTag = 3L then
                     // Function: own properties live on the companion object.
                     let companionRaw = int64 (load32i(absPtr + 8L))
                     if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i ((ownkeys_liveBits companionRaw + QMarkers.heapBase())) = 2L then
-                        let keysVal = ownkeys_holderKeys (Val (int32 companionRaw)) (if allKeys <> 0L then 1L else 2L) mode
+                        let keysVal = ownkeys_holderKeys (Val (int32 companionRaw)) (if allKeys <> 0L then 1L else 2L) mode visited
                         // `prototype` is listed first (kept from the previous enumerators).
                         let keys = Arr.open_ (Val (int32 keysVal))
                         let n = Arr.length keys
@@ -12175,10 +12306,10 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                                 Arr.set keys j (Arr.get keys (j - 1L))
                                 j <- j - 1L
                             Arr.set keys 0L protoKey
-                        if allKeys <> 0L && wantSymbols = 0L then ownkeys_withFunctionMeta (Val (int32 keysVal))
+                        if allKeys <> 0L && wantSymbols = 0L then ownkeys_withFunctionMeta (Val (int32 keysVal)) visited
                         else keysVal
                     elif allKeys <> 0L && wantSymbols = 0L then
-                        ownkeys_withFunctionMeta (Val (int32 (ownkeys_emptyArray())))
+                        ownkeys_withFunctionMeta (Val (int32 (ownkeys_emptyArray()))) visited
                     else
                         ownkeys_emptyArray()
                 elif heapTag = 2L then
@@ -12187,7 +12318,7 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                         // Property descriptor objects are built on a fixed shape whose slots
                         // are [enumerable, configurable, value|get, writable|set]; they list
                         // their fields in spec order: value/writable (get/set) first.
-                        let keysVal = ownkeys_holderKeys (target) 0L mode
+                        let keysVal = ownkeys_holderKeys target 0L mode visited
                         let keys = Arr.open_ (Val (int32 keysVal))
                         if Arr.length keys = 4L then
                             let k0 = Arr.get keys 0L
@@ -12198,30 +12329,9 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                             Arr.set keys 3L k1
                         keysVal
                     else
-                        ownkeys_holderKeys (target) 0L mode
+                        ownkeys_holderKeys target 0L mode visited
                 else
                     ownkeys_emptyArray()
-
-        let ownkeys_sameKey (a: int64) (b: int64) =
-            if a = b then true
-            elif a = 0L || b = 0L || (a &&& 7L) <> 0L || (b &&& 7L) <> 0L then false
-            else
-                let aLive = ownkeys_liveBits a
-                let bLive = ownkeys_liveBits b
-                if aLive = bLive then true
-                elif load8i (aLive + QMarkers.heapBase()) <> 1L || load8i (bLive + QMarkers.heapBase()) <> 1L then false
-                else
-                    let sa = Str.open_ (Val (int32 aLive))
-                    let sb = Str.open_ (Val (int32 bLive))
-                    let n = Str.length sa
-                    if n <> Str.length sb then false
-                    else
-                        let mutable same = true
-                        let mutable i = 0L
-                        while i < n && same do
-                            if Str.get sa i <> Str.get sb i then same <- false
-                            i <- i + 1L
-                        same
 
         /// [[Prototype]] of an object-like value, as for...in walks the chain.
         let ownkeys_protoOf (o: Val) : Val =
@@ -12233,93 +12343,24 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                 else source <- target
             obj_get_by_name source (Str.literal "__proto__")
 
-        let ownkeys_isObjectLike (v: int64) =
-            v <> 0L && v <> int64 jsUndefined && v <> int64 jsNull && (v &&& 7L) = 0L
-
-        /// for...in key list: the object's enumerable string keys, then each prototype's,
-        /// in OrdinaryOwnPropertyKeys order per object. A key is listed once, and a key
-        /// that an object closer to the receiver owns (enumerable or not) hides the same
-        /// key further up the chain.
-        /// GC: arrays are held as raw addresses (see ownkeys_concatKeys); objects of the
-        /// chain are values returned by a builtin call.
-        let obj_keys_enum_proto (obj: Val) =
-            if ((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L then
-                let first = Arr.open_ (Val (int32 (ownkeys_core obj 0L)))
-                // Most receivers have no enumerable inherited keys: find out before
-                // building anything.
-                let mutable current = ownkeys_protoOf obj
-                let mutable inherited = 0L
-                let mutable guard = 0L
-                while guard < 1024L && ownkeys_isObjectLike (int64 current) do
-                    inherited <- inherited + Arr.length (Arr.open_ (Val (int32 (ownkeys_core current 0L))))
-                    current <- ownkeys_protoOf current
-                    guard <- guard + 1L
-                if inherited = 0L then
-                    heapRef first
-                else
-                    let firstLen = Arr.length first
-                    let res = Arr.create (firstLen + inherited)
-                    Arr.finish res |> ignore
-                    let mutable outIdx = 0L
-                    while outIdx < firstLen do
-                        Arr.set res outIdx (Arr.get first outIdx)
-                        outIdx <- outIdx + 1L
-                    // `hidden`: every own string key of the objects visited so far.
-                    let mutable hidden = Arr.open_ (Val (int32 (ownkeys_core obj 1L)))
-                    current <- ownkeys_protoOf obj
-                    guard <- 0L
-                    while guard < 1024L && ownkeys_isObjectLike (int64 current) do
-                        let keys = Arr.open_ (Val (int32 (ownkeys_core current 0L)))
-                        let len = Arr.length keys
-                        let hiddenLen = Arr.length hidden
-                        let mutable i = 0L
-                        while i < len do
-                            let key = Arr.get keys i
-                            let mutable shadowed = false
-                            let mutable hi = 0L
-                            while hi < hiddenLen && not shadowed do
-                                if ownkeys_sameKey (int64 (Arr.get hidden hi)) (int64 key) then shadowed <- true
-                                hi <- hi + 1L
-                            if not shadowed then
-                                Arr.set res outIdx key
-                                outIdx <- outIdx + 1L
-                            i <- i + 1L
-                        if len > 0L then
-                            // Later prototypes are hidden by this object's keys too.
-                            let ownAll = Arr.open_ (Val (int32 (ownkeys_core current 1L)))
-                            let oLen = Arr.length ownAll
-                            let joined = Arr.create (hiddenLen + oLen)
-                            Arr.finish joined |> ignore
-                            let mutable ji = 0L
-                            while ji < hiddenLen do
-                                Arr.set joined ji (Arr.get hidden ji)
-                                ji <- ji + 1L
-                            let mutable oi = 0L
-                            while oi < oLen do
-                                Arr.set joined (hiddenLen + oi) (Arr.get ownAll oi)
-                                oi <- oi + 1L
-                            Arr.setLength joined (hiddenLen + oLen)
-                            hidden <- joined
-                        current <- ownkeys_protoOf current
-                        guard <- guard + 1L
-                    Arr.setLength res outIdx
-                    heapRef res
-            else
-                ownkeys_emptyArray()
-
         /// Object.getOwnPropertyNames: every own string key.
         let obj_keys (obj: Val) =
-            ownkeys_core obj 1L
+            ownkeys_core obj 1L (Val 0)
 
         /// Object.keys and every other enumeration: own enumerable string keys.
         let obj_keys_enum (obj: Val) =
-            ownkeys_core obj 0L
+            ownkeys_core obj 0L (Val 0)
 
         /// Own symbol keys (as the key strings symbols are stored under).
         let obj_symbol_keys (obj: Val) =
-            ownkeys_core obj 3L
+            ownkeys_core obj 3L (Val 0)
 
-        obj_keys_enum_proto
+        // A single own-key snapshot for for-in: return the ordered enumerable
+        // names, and record every present, non-enumerable string name in visited.
+        let ownkeys_forInObject (obj: Val) (visited: Val) =
+            ownkeys_core obj 1L visited
+
+        ownkeys_forInObject
     @>
 
 /// The ordinary key enumerator unwraps Proxy defaults. These entry points also
@@ -12330,6 +12371,9 @@ let createProxyOwnKeysBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (o
     let keysAddr = origAddr "obj_keys"
     let enumAddr = origAddr "obj_keys_enum"
     let symbolsAddr = origAddr "obj_symbol_keys"
+    let forInOwnAddr = origAddr "ownkeys_forInObject"
+    let visitAddr = origAddr "ownkeys_markVisited"
+    let protoAddr = origAddr "ownkeys_protoOf"
     let symbolValuesAddr = origAddr "js_object_get_own_property_symbols"
     let toNumberAddr = origAddr "to_number"
     let isExtensibleAddr = origAddr "js_object_is_extensible"
@@ -12463,7 +12507,7 @@ let createProxyOwnKeysBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (o
                     ri <- ri + 1L
             result
 
-        let proxy_own_keys_list (obj: Val) (mode: int64) =
+        let proxy_own_keys_list (obj: Val) (mode: int64) (visited: Val) =
             let mutable source = obj
             let mutable target = Val 3
             let mutable handler = Val 3
@@ -12484,6 +12528,7 @@ let createProxyOwnKeysBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (o
             if int64 trap = 3L then
                 if mode = 0L then callIndirect1 enumAddr (int64 source)
                 elif mode = 1L then callIndirect1 keysAddr (int64 source)
+                elif mode = 3L then callIndirect2 forInOwnAddr (int64 source) (int64 visited)
                 else callIndirect1 symbolsAddr (int64 source)
             else
                     let args = Arr.create 1L
@@ -12504,10 +12549,14 @@ let createProxyOwnKeysBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (o
                                 while load8i abs = 7L do abs <- int64 (load32i(abs + 4L)) + QMarkers.heapBase()
                                 load8i abs = 5L
                         let enumerable =
-                            if mode <> 0L then true
+                            if mode = 3L && isSymbol then false
+                            elif mode <> 0L && mode <> 3L then true
                             else
                                 let flags = obj_get_prop_flags target key
-                                flags <> int64 (mkSmi (-1)) && (flags &&& 7L) = 1L && ((flags >>> 3) &&& 2L) <> 0L
+                                let present = flags <> int64 (mkSmi (-1)) && (flags &&& 7L) = 1L
+                                let visible = present && ((flags >>> 3) &&& 2L) <> 0L
+                                if mode = 3L && present && not visible then callIndirect2 visitAddr (int64 visited) (int64 key) |> ignore
+                                visible
                         if enumerable && ((mode = 2L) = isSymbol) then
                             Arr.set (Arr.open_ result) written key
                             written <- written + 1L
@@ -12515,9 +12564,65 @@ let createProxyOwnKeysBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (o
                     Arr.setLength (Arr.open_ result) written
                     int64 result
 
-        let obj_keys (obj: Val) = proxy_own_keys_list obj 1L
-        let obj_keys_enum (obj: Val) = proxy_own_keys_list obj 0L
-        let obj_symbol_keys (obj: Val) = proxy_own_keys_list obj 2L
+        let obj_keys (obj: Val) = proxy_own_keys_list obj 1L (Val 0)
+        let obj_keys_enum (obj: Val) = proxy_own_keys_list obj 0L (Val 0)
+        let obj_symbol_keys (obj: Val) = proxy_own_keys_list obj 2L (Val 0)
+
+        // Walk once, never count by enumerating ahead. The visited-name
+        // dictionary compares strings by contents, without consulting prototypes.
+        // Keep arrays, keys and chain nodes as tagged roots across all calls.
+        let obj_keys_enum_proto (obj: Val) =
+            let mutable current = obj
+            let mutable visited = Val 0
+            let mutable result = Val 0
+            let mutable written = 0L
+            let mutable capacity = 0L
+            let mutable depth = 0L
+            while int32 current <> 0 && (int32 current &&& 7) = 0 && depth <= 1024L do
+                // An ordinary terminal object need not record masks: there is
+                // nothing behind it. For a proxy, ownKeys may change the target's
+                // prototype or throw; do not get ahead of that operation.
+                let direct = int32 (proxy_get_target current) = 3
+                let mutable next = Val 0
+                if direct then next <- Val (int32 (callIndirect1 protoAddr (int64 current)))
+                let terminal = direct && (int32 next = 0 || (int32 next &&& 7) <> 0)
+                if not terminal && int32 visited = 0 then visited <- Arr.finish (Arr.create 2L)
+                let keys =
+                    if terminal then Val (int32 (callIndirect1 enumAddr (int64 current)))
+                    elif direct then Val (int32 (callIndirect2 forInOwnAddr (int64 current) (int64 visited)))
+                    else Val (int32 (proxy_own_keys_list current 3L visited))
+                let count = Arr.length (Arr.open_ keys)
+                if capacity = 0L then
+                    // Compact the first nonempty snapshot in place.
+                    result <- keys
+                    capacity <- count
+                let mutable i = 0L
+                if int32 visited = 0 then
+                    // Receiver itself has no prototype. Return its own snapshot.
+                    written <- count
+                    i <- count
+                while i < count do
+                    let key = Arr.get (Arr.open_ keys) i
+                    if callIndirect2 visitAddr (int64 visited) (int64 key) <> 0L then
+                        if written = capacity then
+                            let needed = written + count - i
+                            let size = if capacity * 2L < needed then needed else capacity * 2L
+                            let larger = Arr.finish (Arr.create size)
+                            let mutable j = 0L
+                            while j < written do
+                                Arr.set (Arr.open_ larger) j (Arr.get (Arr.open_ result) j)
+                                j <- j + 1L
+                            result <- larger
+                            capacity <- size
+                        if result <> keys || written <> i then Arr.set (Arr.open_ result) written key
+                        written <- written + 1L
+                    i <- i + 1L
+                current <- if direct then next else Val (int32 (callIndirect1 protoAddr (int64 current)))
+                depth <- depth + 1L
+            if int32 result = 0 then int64 (Arr.finish (Arr.create 0L))
+            else
+                Arr.setLength (Arr.open_ result) written
+                int64 result
 
         let proxy_own_keys_default (source: Val) =
             let strings = Val (int32 (callIndirect1 keysAddr (int64 source)))

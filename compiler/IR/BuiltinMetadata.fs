@@ -143,6 +143,7 @@ let private knownSharedAbiBuiltinNames =
         "browser_buffer_builder_code_unit"
         "browser_buffer_copy_bytes"
         "browser_buffer_builder_commit"
+        "browser_buffer_from_string"
         "browser_buffer_length"
         "browser_buffer_release"
         "browser_buffer_retain"
