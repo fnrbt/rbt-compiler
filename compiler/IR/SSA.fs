@@ -578,7 +578,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
       Blocks = resultBlocks |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq }
 
 // ============================================================================
-// Dead phi pruning
+// Dead phi and closure-slot load pruning
 // ============================================================================
 
 /// Remove SSA phis whose results are only used by other dead phis.
@@ -587,20 +587,29 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
 /// even when those variables are block-local temporaries. CPS read-off turns every
 /// block phi into a continuation parameter, so dead phi cycles become large
 /// self-sustaining continuation argument lists unless they are removed here.
-let private pruneDeadPhis (ssa: SSACFG) : SSACFG =
+/// A closure-slot read is pure. After lambda lifting, even transitive sibling
+/// captures appear as operands, so the same walk can discard unused reads.
+let private pruneDeadBindings (ssa: SSACFG) : SSACFG =
     let phiByResult = System.Collections.Generic.Dictionary<Ident, Phi>()
+    let unread = System.Collections.Generic.HashSet<Ident>()
 
     for KeyValue(_, block) in ssa.Blocks do
         for phi in block.Phis do
             phiByResult.[phi.Result] <- phi
+        if ssa.Conv.HasEnv then
+            for stmt in block.Stmts do
+                match stmt with
+                | SLet([v], EEnvGet _) -> unread.Add v |> ignore
+                | _ -> ()
 
-    if phiByResult.Count = 0 then
+    if phiByResult.Count = 0 && unread.Count = 0 then
         ssa
     else
         let work = System.Collections.Generic.Stack<Ident>()
         let live = System.Collections.Generic.HashSet<Ident>()
 
         let addLive v =
+            if unread.Count <> 0 then unread.Remove v |> ignore
             if phiByResult.ContainsKey v && live.Add v then work.Push v
 
         for KeyValue(_, block) in ssa.Blocks do
@@ -611,14 +620,24 @@ let private pruneDeadPhis (ssa: SSACFG) : SSACFG =
             let phi = phiByResult.[work.Pop()]
             for KeyValue(_, arg) in phi.Args do iterAtomVars addLive arg
 
-        if live.Count = phiByResult.Count then
+        if live.Count = phiByResult.Count && unread.Count = 0 then
             ssa
         else
-            // Rebuild only the blocks that lose a phi.
+            let deadLoad = function
+                | SLet([v], EEnvGet _) -> unread.Contains v
+                | _ -> false
             let mutable blocks' = ssa.Blocks
             for KeyValue(bid, block) in ssa.Blocks do
-                if block.Phis |> List.exists (fun phi -> not (live.Contains phi.Result)) then
-                    blocks' <- Map.add bid { block with Phis = block.Phis |> List.filter (fun phi -> live.Contains phi.Result) } blocks'
+                let phis =
+                    if block.Phis |> List.exists (fun phi -> not (live.Contains phi.Result)) then
+                        block.Phis |> List.filter (fun phi -> live.Contains phi.Result)
+                    else block.Phis
+                let stmts =
+                    if unread.Count <> 0 && List.exists deadLoad block.Stmts then
+                        block.Stmts |> List.filter (deadLoad >> not)
+                    else block.Stmts
+                if not (obj.ReferenceEquals(phis, block.Phis) && obj.ReferenceEquals(stmts, block.Stmts)) then
+                    blocks' <- Map.add bid { block with Phis = phis; Stmts = stmts } blocks'
             { ssa with Blocks = blocks' }
 
 // ============================================================================
@@ -628,7 +647,7 @@ let private pruneDeadPhis (ssa: SSACFG) : SSACFG =
 /// Run full SSA construction: phi placement followed by rename
 let constructSSA (cfg: FunCFG) (dom: DomInfo) : SSACFG =
     let phiMap = placePhis cfg dom
-    rename cfg dom phiMap |> pruneDeadPhis
+    rename cfg dom phiMap |> pruneDeadBindings
 
 // ============================================================================
 // Pretty printing
