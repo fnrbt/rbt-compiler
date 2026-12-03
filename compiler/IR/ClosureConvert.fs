@@ -472,15 +472,18 @@ let private mutatedVarsTerm t =
 // Escape analysis: which TLetRec functions are used as values?
 // ============================================================================
 
-/// Collect EFuncAddr names that appear in "escaping" positions.
-/// A name escapes if EFuncAddr(name) appears anywhere except as the callee in
-/// a known direct call form.
+let private functionValue = function
+    | C.EFuncAddr v -> ValueSome v
+    | C.EVar v when (cc().ModuleFunNames).Contains v -> ValueSome v
+    | _ -> ValueNone
+
+/// Collect function names used as values, rather than as direct call targets.
 let private escapingAddrsExpr e =
     let children = function
         | C.ECall(C.EFuncAddr _,xs) | C.EJsCall(C.EFuncAddr _,xs)
         | C.ERuntimeCall(C.EFuncAddr _,xs) | C.EPlainClosureCall(C.EFuncAddr _,xs,_) -> xs
         | x -> Walk.operands x
-    collectExprNames children (function C.EFuncAddr v -> ValueSome v | _ -> ValueNone) e
+    collectExprNames children functionValue e
 
 let private escapingAddrsStmt (s: C.Stmt) : Set<Ident> =
     match s with
@@ -601,9 +604,9 @@ let private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> = nonTailCallAddrsTerm
 // Nested function body EFuncAddr collection
 // ============================================================================
 
-/// Collect ALL EFuncAddr names from an expression (including call position).
+/// Collect all function references, including direct call targets.
 let private allFuncAddrsExpr e =
-    collectExprNames Walk.operands (function C.EFuncAddr v | C.EMakeClosure(v,_) -> ValueSome v | _ -> ValueNone) e
+    collectExprNames Walk.operands (function C.EMakeClosure(v,_) -> ValueSome v | e -> functionValue e) e
 
 let private allFuncAddrsStmt (s: C.Stmt) : Set<Ident> =
     match s with
@@ -695,9 +698,6 @@ type private RewriteCtx = {
     CurrentFunc: Ident option
     /// Whether the current function is escaping (has env param)
     IsEscaping: bool
-    /// Escaping siblings in the current TLetRec group: name → sorted capture list
-    /// Used for within-group calls to escaping siblings
-    EscapingSiblingCaptures: Map<Ident, C.Var list>
     /// Mutable accumulator for boxing decisions that propagate across TSeqTerm siblings.
     /// When convertLetRec boxes a variable, it adds to this dictionary so that later
     /// siblings in the same TSeqTerm chain can see the boxing.
@@ -707,12 +707,9 @@ type private RewriteCtx = {
     /// Used so that when two sibling TLetRec groups capture the same variable
     /// and one mutates it, both groups see it as needing boxing.
     ScopeMutations: Set<C.Var>
-    /// Maps escaping sibling function names to env slot indices that hold boxes
-    /// containing the canonical closure object. Used by escaping siblings.
-    SiblingClosureBoxSlots: Map<Ident, int>
-    /// Maps escaping sibling function names to box variable names.
-    /// Used by non-escaping siblings to get the canonical closure via ELoadBox(EVar(box)).
-    SiblingClosureBoxVars: Map<Ident, C.Var>
+    /// Canonical closure boxes for the siblings referenced by a function body.
+    /// A box symbol resolves through the caller's own env, or through a lifted local.
+    SiblingClosureBoxes: Map<Ident, C.Var>
     /// The definition of every function in scope, by name: its declared (pre-conversion) calling
     /// convention, and its name, which states what calls of it return.
     Functions: Map<Ident, C.FunDef>
@@ -742,6 +739,17 @@ let private resolveForCapture (ctx: RewriteCtx) (v: C.Var) : C.Expr =
         | None -> C.EVar v
 
 let private envIdent : C.Var = Ident.closureEnv
+
+let private siblingClosure (ctx: RewriteCtx) name =
+    Map.tryFind name ctx.SiblingClosureBoxes
+    |> Option.map (fun box -> C.ELoadBox(resolveForCapture ctx box))
+
+let private functionClosure (ctx: RewriteCtx) name =
+    if ctx.CurrentFunc = Some name && ctx.IsEscaping then Some(C.EVar envIdent)
+    else
+        match Map.tryFind name ctx.ClosureVars with
+        | Some closVar -> Some(C.EVar closVar)
+        | None -> siblingClosure ctx name
 
 /// Closure conversion is where a function acquires its env parameter. The
 /// function's declared convention says where it goes (after the receiver, if
@@ -774,9 +782,6 @@ let private callResult (ctx: RewriteCtx) (stated: ValueKind voption) (callee: C.
         | Some f -> Ident.kind f.Name
         | None -> ValueNone
     | ValueNone, _ -> ValueNone
-
-let private insertEnvArg (ctx: RewriteCtx) (name: Ident) (args: C.Expr list) =
-    insertEnvArgForConv (declaredConv ctx name) args
 
 let private insertEnvArgExpr (ctx: RewriteCtx) (name: Ident) (envExpr: C.Expr) (args: C.Expr list) =
     FunConv.addEnvArg envExpr (declaredConv ctx name) args
@@ -883,54 +888,9 @@ let private rewriteExpr (ctx: RewriteCtx) e =
                     match Map.tryFind boxName ctx.EnvVars with
                     | Some slot -> wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
                     | None -> wrapBoxLoad v (C.ELoadBox(C.EVar boxName))
-                | None ->
-                // EVar for a sibling LetRec function name (e.g., `new Constructor()` compiles
-                // via compileExpr producing EVar, not EFuncAddr). Resolve the same way as
-                // EFuncAddr in non-call position — return the closure object.
-                if ctx.CurrentFunc = Some v && ctx.IsEscaping then
-                    C.EVar envIdent
-                else
-                match Map.tryFind v ctx.ClosureVars with
-                | Some closVar -> C.EVar closVar
-                | None ->
-                match Map.tryFind v ctx.SiblingClosureBoxSlots with
-                | Some slot when ctx.IsEscaping -> C.ELoadBox(C.EEnvGet slot)
-                | _ ->
-                match Map.tryFind v ctx.SiblingClosureBoxVars with
-                | Some boxVar -> C.ELoadBox(C.EVar boxVar)
-                | None ->
-                match Map.tryFind v ctx.EscapingSiblingCaptures with
-                | Some captures ->
-                    let captureExprs = captures |> List.map (resolveForCapture ctx)
-                    C.EMakeClosure(v, captureExprs)
-                | None -> e
+                | None -> functionClosure ctx v |> Option.defaultValue e
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
-        // EFuncAddr in non-call position — rewrite to closure variable when escaping
-        | C.EFuncAddr name ->
-            // Self-reference in value position: env IS the closure for the current function.
-            // Without this, EFuncAddr returns a raw code address that segfaults when called
-            // via EInternalClosureCall (e.g., passing `next` to a callback: `fn(next)`).
-            if ctx.CurrentFunc = Some name && ctx.IsEscaping then
-                C.EVar envIdent
-            else
-            match Map.tryFind name ctx.ClosureVars with
-            | Some closVar -> C.EVar closVar
-            | None ->
-                // Check if sibling closure is available via boxed env slot (escaping context)
-                // or via box variable (non-escaping context). This ensures we get the SAME
-                // closure object (not a fresh copy) so property mutations are shared.
-                match Map.tryFind name ctx.SiblingClosureBoxSlots with
-                | Some slot when ctx.IsEscaping -> C.ELoadBox(C.EEnvGet slot)
-                | _ ->
-                match Map.tryFind name ctx.SiblingClosureBoxVars with
-                | Some boxVar -> C.ELoadBox(C.EVar boxVar)
-                | None ->
-                // Check if target is an escaping sibling — create inline closure
-                match Map.tryFind name ctx.EscapingSiblingCaptures with
-                | Some captures ->
-                    let captureExprs = captures |> List.map (resolveForCapture ctx)
-                    C.EMakeClosure(name, captureExprs)
-                | None -> e
+        | C.EFuncAddr name -> functionClosure ctx name |> Option.defaultValue e
         | C.EEnvGet _ -> e
         | C.EPrim(op, args) -> C.EPrim(op, args |> List.map re)
         | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map re)
@@ -944,28 +904,15 @@ let private rewriteExpr (ctx: RewriteCtx) e =
             let result = callResult ctx ValueNone f
             match f with
             | C.EFuncAddr name ->
-                // Self-recursive calls — pass env through
-                if ctx.CurrentFunc = Some name && ctx.IsEscaping then
-                    C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
-                else
-                    // Check if target has a closure variable (body continuation scope)
-                    match Map.tryFind name ctx.ClosureVars with
-                    | Some closVar ->
-                        C.EInternalClosureCall(C.EVar closVar, args', result)
-                    | None ->
-                        // Check if target is an escaping sibling in the same TLetRec group
-                        match Map.tryFind name ctx.EscapingSiblingCaptures with
-                        | Some _ when ctx.IsEscaping ->
-                            // Escaping sibling call from an escaping function body:
-                            // siblings in the group share env layout, so reuse current env
-                            // and call target directly instead of synthesizing inline closures.
-                            C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
-                        | Some captures ->
-                            // Non-escaping context: materialize inline closure for sibling target.
-                            let captureExprs = captures |> List.map (resolveForCapture ctx)
-                            C.EInternalClosureCall(C.EMakeClosure(name, captureExprs), args', result)
-                        | None ->
-                            C.ECall(C.EFuncAddr name, args')
+                match Map.tryFind name ctx.ClosureVars with
+                | Some closVar when ctx.CurrentFunc <> Some name ->
+                    C.EInternalClosureCall(C.EVar closVar, args', result)
+                | _ ->
+                    let args =
+                        match functionClosure ctx name with
+                        | Some closure -> insertEnvArgExpr ctx name closure args'
+                        | None -> args'
+                    C.ECall(f, args)
             | C.EVar _ ->
                 // Opaque compiler-internal callee values use the internal closure-object ABI.
                 C.EInternalClosureCall(re f, args', result)
@@ -982,21 +929,15 @@ let private rewriteExpr (ctx: RewriteCtx) e =
             let args' = args |> List.map re
             match f with
             | C.EFuncAddr name ->
-                if ctx.CurrentFunc = Some name && ctx.IsEscaping then
-                    C.EJsCall(C.EFuncAddr name, insertEnvArg ctx name args')
-                else
-                    match Map.tryFind name ctx.ClosureVars with
-                    | Some closVar ->
-                        C.EJsClosureCall(C.EVar closVar, args')
-                    | None ->
-                        match Map.tryFind name ctx.EscapingSiblingCaptures with
-                        | Some _ when ctx.IsEscaping ->
-                            C.EJsCall(C.EFuncAddr name, insertEnvArg ctx name args')
-                        | Some captures ->
-                            let captureExprs = captures |> List.map (resolveForCapture ctx)
-                            C.EJsClosureCall(C.EMakeClosure(name, captureExprs), args')
-                        | None ->
-                            C.EJsCall(C.EFuncAddr name, args')
+                match Map.tryFind name ctx.ClosureVars with
+                | Some closVar when ctx.CurrentFunc <> Some name ->
+                    C.EJsClosureCall(C.EVar closVar, args')
+                | _ ->
+                    let args =
+                        match functionClosure ctx name with
+                        | Some closure -> insertEnvArgExpr ctx name closure args'
+                        | None -> args'
+                    C.EJsCall(f, args)
             | _ ->
                 C.EJsClosureCall(re f, args')
         | C.EJsClosureCall(clo, args) ->
@@ -1007,21 +948,11 @@ let private rewriteExpr (ctx: RewriteCtx) e =
             let args' = args |> List.map re
             match clo with
             | C.EFuncAddr name ->
-                if ctx.CurrentFunc = Some name && ctx.IsEscaping then
-                    C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
-                else
-                    match Map.tryFind name ctx.ClosureVars with
-                    | Some closVar ->
-                        C.ECall(C.EFuncAddr name, insertEnvArgExpr ctx name (C.EVar closVar) args')
-                    | None ->
-                        match Map.tryFind name ctx.EscapingSiblingCaptures with
-                        | Some _ when ctx.IsEscaping ->
-                            C.ECall(C.EFuncAddr name, insertEnvArg ctx name args')
-                        | Some captures ->
-                            let captureExprs = captures |> List.map (resolveForCapture ctx)
-                            namedClosureCall ctx name (C.EMakeClosure(name, captureExprs)) args'
-                        | None ->
-                            C.ECall(C.EFuncAddr name, args')
+                let args =
+                    match functionClosure ctx name with
+                    | Some closure -> insertEnvArgExpr ctx name closure args'
+                    | None -> args'
+                C.ECall(clo, args)
             | _ ->
                 C.EPlainClosureCall(re clo, args', callResult ctx result clo)
         | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
@@ -1074,13 +1005,8 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
 // Pre-replacement of EFuncAddr → EVar for outer sibling closures
 // ============================================================================
 
-/// Replace EFuncAddr(name) → EVar(closVar) for names in the map.
-/// Also converts direct call nodes with EFuncAddr(name) to the matching explicit
-/// closure-call form. Runtime calls are raw ABI calls and keep their call form.
-/// Reconstructing a
-/// sibling closure from the callee's capture list is only valid in scopes where
-/// every capture is directly available; nested callers generally only have the
-/// closure value itself.
+/// Replace references to an enclosing closure with its local alias, including calls
+/// from separately compiled nested bodies. Runtime calls retain their raw call form.
 let private preSibExpr (ctx: RewriteCtx) (m: Map<Ident, C.Var>) e =
     let children = function
         | C.EBuiltin _ -> []
@@ -1088,7 +1014,7 @@ let private preSibExpr (ctx: RewriteCtx) (m: Map<Ident, C.Var>) e =
         | x -> Walk.operands x
     let rebuild r e =
         match e with
-        | C.EFuncAddr name ->
+        | C.EFuncAddr name | C.EVar name ->
             match Map.tryFind name m with
             | Some v -> C.EVar v
             | None -> e
@@ -1167,12 +1093,11 @@ let private sibExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
 let private sibStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
     if Map.isEmpty ctx.PendingSib then s else preSibStmt ctx ctx.PendingSib s
 
-/// The replacement turns every EFuncAddr of a replaced name into a variable (closure
-/// conversion's input has no EMakeClosure), so a set of function names loses those names.
-/// Every caller intersects with a small set (a TLetRec group, its escaping siblings), and
-/// the term's own set covers everything after it: filter the small set.
+/// Ignore names already replaced with local closure aliases. Iterate the smaller
+/// set: a large matcher group can have very few sibling references per function.
 let private sibWithin (ctx: RewriteCtx) (names: Set<Ident>) (within: Set<Ident>) : Set<Ident> =
-    within |> Set.filter (fun n -> names.Contains n && not (Map.containsKey n ctx.PendingSib))
+    let small, large = if names.Count < within.Count then names, within else within, names
+    small |> Set.filter (fun n -> large.Contains n && not (Map.containsKey n ctx.PendingSib))
 
 let private sibAllFuncAddrsWithin (ctx: RewriteCtx) (t: C.Term) within = sibWithin ctx (allFuncAddrsTerm t) within
 let private sibEscapingAddrsWithin (ctx: RewriteCtx) (t: C.Term) within = sibWithin ctx (escapingAddrsTerm t) within
@@ -1190,14 +1115,16 @@ let private sibMutatedVars (ctx: RewriteCtx) (t: C.Term) : Set<C.Var> =
     if sibRenamesSets ctx t then mutatedVarsTerm (preSibTerm ctx ctx.PendingSib t)
     else mutatedVarsTerm t
 
-/// Each replaced EFuncAddr becomes a use of the closure variable.
+/// Each replaced function reference becomes a use of the closure variable.
 let private sibFreeVars (ctx: RewriteCtx) (t: C.Term) : Set<C.Var> =
     if Map.isEmpty ctx.PendingSib then freeVarsTerm t
     elif sibRenamesSets ctx t then freeVarsTerm (preSibTerm ctx ctx.PendingSib t)
     else
-        let added =
-            allFuncAddrsTerm t |> Seq.choose (fun n -> Map.tryFind n ctx.PendingSib) |> Set.ofSeq
-        if added.IsEmpty then freeVarsTerm t else Set.union (freeVarsTerm t) added
+        (freeVarsTerm t, allFuncAddrsTerm t)
+        ||> Set.fold (fun free name ->
+            match Map.tryFind name ctx.PendingSib with
+            | Some alias -> Set.add alias (Set.remove name free)
+            | None -> free)
 
 let private sibComputeFunFreeVars (ctx: RewriteCtx) (funs: C.FunDef list) : Map<Ident, Set<C.Var>> =
     if Map.isEmpty ctx.PendingSib then computeFunFreeVars funs
@@ -1209,6 +1136,43 @@ let private sibComputeFunFreeVars (ctx: RewriteCtx) (funs: C.FunDef list) : Map<
             let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
             (f.Name, setMinus (sibFreeVars ctx f.Body) localBound))
         |> Map.ofList
+
+let private indexCallers follows (refs: Map<Ident, Set<Ident>>) =
+    let callers = System.Collections.Generic.Dictionary<Ident, ResizeArray<Ident>>()
+    for KeyValue(caller, targets) in refs do
+        for callee in targets do
+            if caller <> callee && follows callee then
+                match callers.TryGetValue callee with
+                | true, users -> users.Add caller
+                | _ -> callers.Add(callee, ResizeArray([caller]))
+    callers
+
+/// A plain sibling takes its lexical captures as trailing arguments. Propagate
+/// those requirements through its callers, including chains and cycles, but do
+/// not cross a closure call: its canonical object supplies its own environment.
+let private propagateCaptures follows refs (initial: Map<Ident, Set<C.Var>>) =
+    let callers = indexCallers follows refs
+    if callers.Count = 0 then initial
+    else
+        let pending = System.Collections.Generic.Queue<Ident>()
+        let queued = System.Collections.Generic.HashSet<Ident>()
+        let enqueue name = if queued.Add name then pending.Enqueue name
+        for callee in callers.Keys do
+            if not initial.[callee].IsEmpty then enqueue callee
+        let mutable captures = initial
+        while pending.Count > 0 do
+            let callee = pending.Dequeue()
+            queued.Remove callee |> ignore
+            match callers.TryGetValue callee with
+            | true, users ->
+                for caller in users do
+                    let before = captures.[caller]
+                    let needed = captures.[callee]
+                    if not (Set.isSubset needed before) then
+                        captures <- Map.add caller (Set.union before needed) captures
+                        enqueue caller
+            | _ -> ()
+        captures
 
 // Each sequence frame is one suspended rewrite phase: its yielded child is
 // run by the driver, never by invoking a nested enumerator on the CLR stack.
@@ -1484,85 +1448,32 @@ let private rewriteNonSeqTerm (last: C.Term ref) ctx t : seq<RewriteStep> = seq 
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             last.Value <- C.TSeq(boxStmts, C.TTry(body2, exnVar, handler'))
     | C.TLetRec(funs, body) ->
-        let selfRefBindings, preReplaceMap =
-            let m = ctx.ClosureVars
-            match ctx.CurrentFunc, ctx.IsEscaping with
-            | Some name, true ->
-                let selfRef = ctx.Gen.FreshRef(Ident.name name + "_self")
-                // Use the closure box to get the canonical self closure, not envIdent.
-                // When called from a sibling, envIdent is the CALLER's closure (shared layout)
-                // not the callee's own closure object. The box holds the correct identity.
-                let selfExpr =
-                    match Map.tryFind name ctx.SiblingClosureBoxSlots with
-                    | Some slot -> C.ELoadBox(C.EEnvGet slot)
-                    | None ->
-                        match Map.tryFind name ctx.SiblingClosureBoxVars with
-                        | Some boxVar -> C.ELoadBox(C.EVar boxVar)
-                        | None -> C.EVar envIdent
-                [C.SLet(selfRef, selfExpr)], Map.add name selfRef m
-            | _ -> [], m
-        let ctx =
-            if Map.isEmpty preReplaceMap then ctx
-            else { ctx with PendingSib = composeSib ctx.PendingSib preReplaceMap }
-        let wrapSelfRef result =
-            if List.isEmpty selfRefBindings then result
-            else C.TSeq(selfRefBindings, result)
-        if Map.isEmpty ctx.EscapingSiblingCaptures then
-            yield Group(Set.empty,ctx,funs,body)
-            last.Value <- wrapSelfRef last.Value
-        else
-            // Outer escaping siblings exist. Nested closures may reference them via
-            // EFuncAddr, but those functions are closure-converted and need env.
-            // Materialize outer sibling closures as local bindings and pre-replace
-            // EFuncAddr references so free-var analysis can track them properly.
-            let referencedSiblingNames =
-                let siblingNames = ctx.EscapingSiblingCaptures |> Map.toSeq |> Seq.map fst |> Set.ofSeq
-                let bodyRefs = sibAllFuncAddrsWithin ctx body siblingNames
-                let funRefs = funs |> List.fold (fun acc f -> Set.union acc (sibAllFuncAddrsWithin ctx f.Body siblingNames)) Set.empty
-                Set.union bodyRefs funRefs
-            let neededSiblingCaptures =
-                ctx.EscapingSiblingCaptures
-                |> Map.toList
-                |> List.filter (fun (name, _) -> Set.contains name referencedSiblingNames)
-
-            if List.isEmpty neededSiblingCaptures then
-                yield Group(Set.empty,ctx,funs,body)
-                last.Value <- wrapSelfRef last.Value
+        // Bind the enclosing closure values once where their environments are
+        // available. Nested functions capture the aliases, not another function's
+        // slot indices, and neither self nor sibling references allocate copies.
+        let outerRefs =
+            let names = ctx.SiblingClosureBoxes |> Map.keys |> Set.ofSeq
+            let names =
+                match ctx.CurrentFunc, ctx.IsEscaping with
+                | Some name, true -> Set.add name names
+                | _ -> names
+            if names.IsEmpty then Set.empty
             else
-            let siblingInfo =
-                neededSiblingCaptures |> List.map (fun (name, captures) ->
-                    let closVar = ctx.Gen.FreshCapturableRef(Ident.name name + "_sib")
-                    // Prefer loading from sibling closure box (preserves identity) over
-                    // creating a fresh EMakeClosure (which produces a different object
-                    // whose .prototype lacks methods set on the original).
-                    let expr =
-                        match Map.tryFind name ctx.SiblingClosureBoxSlots with
-                        | Some slot when ctx.IsEscaping ->
-                            C.ELoadBox(C.EEnvGet slot)
-                        | _ ->
-                        match Map.tryFind name ctx.SiblingClosureBoxVars with
-                        | Some boxVar ->
-                            C.ELoadBox(C.EVar boxVar)
-                        | None ->
-                            let captureExprs = captures |> List.map (resolveForCapture ctx)
-                            C.EMakeClosure(name, captureExprs)
-                    (name, closVar, C.SLet(closVar, expr)))
-            let nameToVar =
-                siblingInfo |> List.fold (fun acc (name, closVar, _) ->
-                    Map.add name closVar acc) Map.empty
-            let stmts = siblingInfo |> List.map (fun (_, _, stmt) -> stmt)
-            // Pre-replace EFuncAddr(sibling) → EVar(closVar) in nested function bodies
-            let newClosureVars =
-                siblingInfo |> List.fold (fun acc (name, closVar, _) ->
-                    Map.add name closVar acc) ctx.ClosureVars
-            let newCtx = {
-                ctx with
-                    ClosureVars = newClosureVars
-                    EscapingSiblingCaptures = Map.empty
-                    PendingSib = composeSib ctx.PendingSib nameToVar
-            }
-            yield Group(Set.empty,newCtx,funs,body)
-            last.Value <- wrapSelfRef (C.TSeq(stmts,last.Value))
+                funs |> List.fold (fun refs f -> Set.union refs (sibAllFuncAddrsWithin ctx f.Body names))
+                    (sibAllFuncAddrsWithin ctx body names)
+        let bindings, aliases =
+            (([], ctx.ClosureVars), outerRefs)
+            ||> Set.fold (fun (bindings, aliases) name ->
+                let alias = ctx.Gen.FreshCapturableRef(Ident.name name + "_outer")
+                let closure = functionClosure ctx name |> Option.get
+                C.SLet(alias, closure) :: bindings, Map.add name alias aliases)
+        let innerCtx =
+            { ctx with
+                ClosureVars = aliases
+                SiblingClosureBoxes = Map.empty
+                PendingSib = composeSib ctx.PendingSib aliases }
+        yield Group(Set.empty,innerCtx,funs,body)
+        if not bindings.IsEmpty then last.Value <- C.TSeq(bindings,last.Value)
 }
 
 /// Handle a TLetRec node.
@@ -1606,6 +1517,8 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
     let mutable timeValidate = 0L
     let gen = ctx.Gen
     let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
+    let intraGroupRefs =
+        lazy (funs |> List.map (fun f -> f.Name, sibAllFuncAddrsWithin ctx f.Body funcNames) |> Map.ofList)
     markCc "start" ""
     let freeVarsMap =
         let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
@@ -1793,29 +1706,30 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
         let bodyRefs = sibNestedFunAddrsWithin ctx body funcNames
         let funBodyRefs = funs |> List.fold (fun acc f -> Set.union acc (sibNestedFunAddrsWithin ctx f.Body funcNames)) Set.empty
         match sw with | Some s -> timeNested <- timeNested + s.ElapsedMilliseconds | None -> ()
-        Set.intersect funcNames (Set.union bodyRefs funBodyRefs)
+        setMinus (Set.union bodyRefs funBodyRefs) allEscaping
     let allEscaping =
         if Set.isEmpty nestedRefs then allEscaping
         else
-            // Start with directly referenced capturable functions
-            let mutable promoted = Set.empty
-            for f in funs do
-                if not (Set.contains f.Name allEscaping)
-                   && not (Set.isEmpty (Map.find f.Name freeVarsMap))
-                   && Set.contains f.Name nestedRefs then
-                    promoted <- Set.add f.Name promoted
-            // Transitive closure: if a newly-promoted function's body references another
-            // non-escaping capturable in the group via EFuncAddr, promote it too — its
-            // body will be compiled separately and needs the callee to be module-level.
+            // Discover capturable targets through plain helpers without forming
+            // a transitive union of the actual capture sets.
+            let callers = indexCallers (fun _ -> true) intraGroupRefs.Value
+            let capturable = System.Collections.Generic.HashSet<Ident>()
+            let queue = System.Collections.Generic.Queue<Ident>()
+            let mark name = if capturable.Add name then queue.Enqueue name
+            for KeyValue(name, free) in freeVarsMap do
+                if not free.IsEmpty then mark name
+            while queue.Count > 0 do
+                match callers.TryGetValue(queue.Dequeue()) with
+                | true, users -> for name in users do mark name
+                | _ -> ()
+            let mutable promoted = Set.filter capturable.Contains nestedRefs
             if not (Set.isEmpty promoted) then
-                let intraGroupRefs =
-                    funs |> List.map (fun f ->
-                        (f.Name, sibAllFuncAddrsWithin ctx f.Body funcNames)) |> Map.ofList
+                let intraGroupRefs = intraGroupRefs.Value
                 let queue = System.Collections.Generic.Queue<Ident>(Set.union allEscaping promoted)
                 while queue.Count > 0 do
                     for callee in Map.find (queue.Dequeue()) intraGroupRefs do
                         if not (allEscaping.Contains callee || promoted.Contains callee)
-                           && not (Map.find callee freeVarsMap).IsEmpty then
+                           && capturable.Contains callee then
                             promoted <- promoted.Add callee
                             queue.Enqueue callee
             if Set.isEmpty promoted then allEscaping
@@ -1890,25 +1804,28 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
             yield Rewrite(ctx,body)
             last.Value <- C.TLetRec(funs',last.Value)
     else
-        // Split functions into three categories:
-        // 1. closureFuns: escaping + has free vars → full closure conversion
-        // 2. escapingNoCapture: escaping + no free vars → leave as-is in TLetRec
-        // 3. nonEscapingFuns: not escaping → leave as-is in TLetRec
+        // Even a closure with no captures needs its own object and env parameter.
         let closureFuns = funs |> List.filter (fun f -> Set.contains f.Name needsClosureConversion)
         let otherFuns = funs |> List.filter (fun f -> not (Set.contains f.Name needsClosureConversion))
         markCc "closure-classified" (sprintf "escaping=%d closure=%d other=%d" needsClosureConversion.Count closureFuns.Length otherFuns.Length)
-        // Recompute free vars for closure-needing functions
+        let refs = intraGroupRefs.Value
+        let siblingRefs =
+            refs |> Map.map (fun name targets ->
+                targets |> Set.filter (fun target -> target <> name && needsClosureConversion.Contains target))
+        let closureBoxMap =
+            siblingRefs
+            |> Map.fold (fun acc _ targets -> Set.union acc targets) Set.empty
+            |> Set.fold (fun acc name -> Map.add name (gen.FreshRef(Ident.name name + "_closbox")) acc) Map.empty
+        let needed =
+            freeVarsMap |> Map.map (fun name free ->
+                (free, siblingRefs.[name])
+                ||> Set.fold (fun captures target -> Set.add closureBoxMap.[target] captures))
+            |> propagateCaptures (fun name -> not (needsClosureConversion.Contains name)) refs
+        // This union is for boxing decisions only. Each closure stores its own subset.
         let closureFreeVars =
-            needsClosureConversion |> Set.fold (fun acc name ->
-                Set.union acc (Map.find name freeVarsMap)) Set.empty
-
-        // Also collect free vars of non-escaping functions that may need env-captured vars
-        // (e.g., for creating inline closures when calling escaping siblings)
-        let otherFreeVars =
-            funs |> List.fold (fun acc f ->
-                if Set.contains f.Name needsClosureConversion then acc
-                else Set.union acc (Map.find f.Name freeVarsMap)) Set.empty
-        let allNeededFreeVars = Set.union closureFreeVars otherFreeVars
+            needsClosureConversion |> Set.fold (fun acc name -> Set.union acc needed.[name]) Set.empty
+        let allNeededFreeVars =
+            needed |> Map.fold (fun acc _ free -> Set.union acc free) Set.empty
 
         // Extract env-captured variables into locals before the LetRec. This makes
         // them available as EVar to non-escaping functions (which don't have an env
@@ -1961,43 +1878,6 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
             closureFuns |> List.map (fun f ->
                 (f.Name, gen.FreshCapturableRef(Ident.name f.Name + "_clos"))) |> Map.ofList
 
-        // Allocate boxes for each escaping function's closure so siblings (both escaping
-        // and non-escaping) can share the SAME closure object identity (not fresh copies).
-        // This is critical: Foo.prototype.bar = 42 must be visible from new Foo() inside make().
-        let closureBoxMap =
-            let escapingNames = closureFuns |> List.map (fun f -> f.Name) |> Set.ofList
-            // Check if any function references an escaping sibling
-            let hasEscapingSiblingRef =
-                funs |> List.exists (fun f ->
-                    let otherEscaping = Set.remove f.Name escapingNames
-                    let refs = sibAllFuncAddrsWithin ctx f.Body otherEscaping
-                    not (Set.isEmpty refs))
-            if hasEscapingSiblingRef then
-                closureFuns |> List.map (fun f ->
-                    (f.Name, gen.FreshRef(Ident.name f.Name + "_closbox"))) |> Map.ofList
-            else Map.empty
-
-        // All escaping functions in the group share the same env layout (union of free vars).
-        // This is critical: when function A calls sibling B, A needs B's captures in scope.
-        let sharedCaptureList0 =
-            let baseCaps = Set.toList closureFreeVars |> List.sort
-            // Append closure boxes to the shared capture list so siblings can access them
-            let boxCaps = closureBoxMap |> Map.toList |> List.map snd |> List.sort
-            baseCaps @ boxCaps
-
-        // Build mapping from sibling function names to their box's env slot index
-        let siblingClosureBoxSlots =
-            if closureBoxMap.IsEmpty then Map.empty
-            else
-                let slots = System.Collections.Generic.Dictionary<Ident, int>()
-                sharedCaptureList0 |> List.iteri (fun i v -> slots.TryAdd(v, i) |> ignore)
-                closureBoxMap |> Map.map (fun _ boxName -> slots.[boxName])
-
-        // Build escaping sibling captures map — all siblings share same capture list
-        let escapingSiblingCaptures =
-            closureFuns |> List.map (fun f ->
-                (f.Name, sharedCaptureList0)) |> Map.ofList
-
         // The declared convention of every function of this group, for every
         // scope that can name one: the function bodies and the body continuation.
         let functions =
@@ -2009,29 +1889,28 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                 Functions = functions
                 BoxedVars = allBoxedVars
                 ClosureVars = Map.foldBack Map.add closureVarMap ctx.ClosureVars
-                EscapingSiblingCaptures = Map.empty
-                SiblingClosureBoxSlots = Map.empty
+                SiblingClosureBoxes = Map.empty
         }
 
         // Context for function bodies
         let bodyCtx = {
             ctx with
                 BoxedVars = allBoxedVars
-                ClosureVars = ctx.ClosureVars
-                EscapingSiblingCaptures = escapingSiblingCaptures
-                SiblingClosureBoxSlots = siblingClosureBoxSlots
-                SiblingClosureBoxVars = closureBoxMap
                 Functions = functions
         }
 
-        // Rewrite "other" function bodies (non-escaping + escaping-no-capture)
-        // Use allBoxedVars (not filtered by fv) because non-escaping functions may create
-        // inline closures for escaping siblings that need boxed var pointers as captures.
+        let withSiblingBoxes name inner =
+            let boxes =
+                siblingRefs.[name] |> Set.fold (fun acc target -> Map.add target closureBoxMap.[target] acc) Map.empty
+            { inner with SiblingClosureBoxes = boxes }
+
+        // Plain siblings use the same boxes through lambda-lifted parameters.
         let otherSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
         let rewrittenOther = ResizeArray<C.FunDef>()
         for f in otherFuns do
             let funCtx =
-                { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+                { bodyCtx with EnvVars = Map.empty; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+                |> withSiblingBoxes f.Name
             yield Rewrite(funCtx,f.Body)
             rewrittenOther.Add({ f with Body = last.Value })
         let rwOther = List.ofSeq rewrittenOther
@@ -2048,23 +1927,18 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
             yield Group(Set.union forcedEscaping residualEnvPromoted,ctx,funs,body)
         else
 
-            // Shared env layout for all escaping functions in the group.
-            // Add aliases for generated box symbols so both `x` and `x_box_N`
-            // resolve to the same env slot when x is boxed.
-            let mkSharedEnvVars (captureList: C.Var list) =
-                captureList
-                |> List.mapi (fun i v ->
-                    let aliases =
-                        match Map.tryFind v allBoxedVars with
-                        | Some boxName -> [v; boxName]
-                        | None -> [v]
-                    (i, aliases))
-                |> List.fold (fun acc (i, aliases) ->
-                    aliases |> List.fold (fun m name -> Map.add name i m) acc
-                ) Map.empty
+            // Both the original variable and its generated box symbol designate the
+            // same slot. Lifted siblings pass the box itself, not its current contents.
+            let mkEnvVars captureList =
+                (Map.empty, List.indexed captureList)
+                ||> List.fold (fun env (slot, v) ->
+                    let env = Map.add v slot env
+                    match Map.tryFind v allBoxedVars with
+                    | Some box -> Map.add box slot env
+                    | None -> env)
 
-            let rewriteClosureWithCaptures (captureList: C.Var list) (output: ResizeArray<C.FunDef>) : seq<RewriteStep> = seq {
-                let sharedEnvVars = mkSharedEnvVars captureList
+            let rewriteClosures (layouts: Map<Ident, C.Var list>) (selected: C.FunDef list)
+                                (output: System.Collections.Generic.Dictionary<Ident, C.FunDef>) : seq<RewriteStep> = seq {
                 // Nested groups can introduce boxing after an earlier assignment.
                 // The expression-only fast path cannot propagate those decisions.
                 let simpleSelfOnly =
@@ -2079,10 +1953,10 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                     && Map.isEmpty ctx.EnvVars
                     && Map.isEmpty allBoxedVars
                     && Map.isEmpty ctx.ClosureVars
-                    && Map.isEmpty ctx.EscapingSiblingCaptures
-                    && Map.isEmpty ctx.SiblingClosureBoxSlots
-                    && Map.isEmpty ctx.SiblingClosureBoxVars
-                for f in closureFuns do
+                    && Map.isEmpty ctx.SiblingClosureBoxes
+                for f in selected do
+                    let captureList = layouts.[f.Name]
+                    let envVars = mkEnvVars captureList
                     let funRewriteSw =
                         if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
                     let finishRewrite mode (bodyBefore: C.Term) (result: C.FunDef) =
@@ -2094,19 +1968,20 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                                 mode
                                 sw.ElapsedMilliseconds
                                 (termNodeCount bodyBefore)
-                                sharedEnvVars.Count
+                                envVars.Count
                                 captureList.Length
                                 allBoxedVars.Count
                         | _ -> ()
                         result
                     let newConv, newParams = withEnvParam f
                     let funCtx =
-                        { bodyCtx with EnvVars = sharedEnvVars; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = Map.empty; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+                        { bodyCtx with EnvVars = envVars; CurrentFunc = Some f.Name; IsEscaping = true; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+                        |> withSiblingBoxes f.Name
                     let rewriteFastExpr e =
                         let rebuild re e =
                             match e with
                             | C.EVar v ->
-                                match Map.tryFind v sharedEnvVars with
+                                match Map.tryFind v envVars with
                                 | Some slot -> C.EEnvGet slot
                                 | None when v = f.Name -> C.EVar envIdent
                                 | None -> e
@@ -2178,23 +2053,15 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                     if simpleCacheable then
                         let cacheKey = struct (f.Name, captureList)
                         match (cc().SimpleEscapingSingletonCache).TryGetValue(cacheKey) with
-                        | true, cached -> output.Add cached
+                        | true, cached -> output.[f.Name] <- cached
                         | _ ->
                             let rewrittenBody = rewriteFastTerm f.Body
                             let cached = { f with Params = newParams; Conv = newConv; Body = rewrittenBody }
                             (cc().SimpleEscapingSingletonCache).[cacheKey] <- cached
-                            output.Add(finishRewrite "simple-cacheable" f.Body cached)
+                            output.[f.Name] <- finishRewrite "simple-cacheable" f.Body cached
                     elif simpleSelfOnly then
-                        output.Add(finishRewrite "simple-self" f.Body { f with Params = newParams; Conv = newConv; Body = rewriteFastTerm f.Body })
+                        output.[f.Name] <- finishRewrite "simple-self" f.Body { f with Params = newParams; Conv = newConv; Body = rewriteFastTerm f.Body }
                     else
-                        // Keep all boxed vars visible in closure bodies because nested rewrites can
-                        // reference sibling-box symbols even when not directly in this function's FV set.
-                        let relevantBoxedVars = allBoxedVars
-                        let envVars = sharedEnvVars
-                        let newConv, newParams = withEnvParam f
-                        let selfRemoved = Map.remove f.Name bodyCtx.EscapingSiblingCaptures
-                        let funCtx =
-                            { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
                         yield Rewrite(funCtx,f.Body)
                         let rewrittenBody = last.Value
                         // Extract env-captured variables into locals. Non-escaping lambda-lifted
@@ -2208,52 +2075,40 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                         let bodyWithExtracts =
                             if boxExtractStmts.IsEmpty then rewrittenBody
                             else C.TSeq(boxExtractStmts, rewrittenBody)
-                        output.Add(finishRewrite "full" f.Body
-                            { f with
-                                Params = newParams
-                                Conv = newConv
-                                Body = bodyWithExtracts })
+                        output.[f.Name] <- finishRewrite "full" f.Body
+                            { f with Params = newParams; Conv = newConv; Body = bodyWithExtracts }
             }
 
-            // First rewrite pass
             let firstSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-            let rewrittenClosures = ResizeArray<C.FunDef>()
-            yield! rewriteClosureWithCaptures sharedCaptureList0 rewrittenClosures
-            let rwClosure0 = List.ofSeq rewrittenClosures
+            let rewrittenClosures = System.Collections.Generic.Dictionary<Ident, C.FunDef>()
+            let layouts0 = closureFuns |> List.map (fun f -> f.Name, Set.toList needed.[f.Name]) |> Map.ofList
+            yield! rewriteClosures layouts0 closureFuns rewrittenClosures
             match firstSw with
             | Some s ->
                 timeRwClosureFirst <- timeRwClosureFirst + s.ElapsedMilliseconds
                 timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds
             | None -> ()
-            // Nested conversion can introduce direct references to generated box symbols.
-            // If so, expand the shared capture list and rewrite once more with the final env.
-            let emergentBoxCaptures =
+            // A nested rewrite can expose a previously implicit box symbol. Append
+            // it only to the environment that needs it, preserving existing slots.
+            let layouts =
                 let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-                let boxSymbolSet = allBoxedVars |> Map.toList |> List.map snd |> Set.ofList
-                let res =
-                    if boxSymbolSet.IsEmpty then Set.empty else
-                    rwClosure0
-                    |> List.fold (fun acc f ->
-                        let paramBound = Set.ofList f.Params
-                        let fv = setMinus (shallowFreeVarsTerm f.Body) paramBound
-                        Set.union acc (Set.intersect fv boxSymbolSet)
-                    ) Set.empty
-                    |> Set.filter (fun v -> not (List.contains v sharedCaptureList0))
+                let boxSymbols = allBoxedVars |> Map.values |> Set.ofSeq
+                let mutable layouts = layouts0
+                for f in closureFuns do
+                    if not boxSymbols.IsEmpty then
+                        let rewritten = rewrittenClosures.[f.Name]
+                        let free = setMinus (shallowFreeVarsTerm rewritten.Body) (Set.ofList rewritten.Params)
+                        let extras = Set.intersect free boxSymbols
+                        if not extras.IsEmpty then
+                            rwClosureEmergentCaptures <- rwClosureEmergentCaptures + extras.Count
+                            layouts <- Map.add f.Name (layouts0.[f.Name] @ Set.toList extras) layouts
                 match sw with | Some s -> timeRwClosureScan <- timeRwClosureScan + s.ElapsedMilliseconds | None -> ()
-                rwClosureEmergentCaptures <- rwClosureEmergentCaptures + Set.count res
-                res
-            let sharedCaptureList =
-                if Set.isEmpty emergentBoxCaptures then sharedCaptureList0
-                else
-                    let extras = emergentBoxCaptures |> Set.toList |> List.sort
-                    sharedCaptureList0 @ extras
-            let mutable rwClosure = rwClosure0
-            if not emergentBoxCaptures.IsEmpty then
+                layouts
+            if rwClosureEmergentCaptures > 0 then
                 rwClosureSecondPasses <- rwClosureSecondPasses + 1
                 let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-                rewrittenClosures.Clear()
-                yield! rewriteClosureWithCaptures sharedCaptureList rewrittenClosures
-                rwClosure <- List.ofSeq rewrittenClosures
+                let affected = closureFuns |> List.filter (fun f -> layouts0.[f.Name] <> layouts.[f.Name])
+                yield! rewriteClosures layouts affected rewrittenClosures
                 match sw with
                 | Some s ->
                     timeRwClosureSecond <- timeRwClosureSecond + s.ElapsedMilliseconds
@@ -2281,12 +2136,11 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                 closureBoxMap |> Map.toList |> List.map (fun (_, boxName) ->
                     C.SLet(boxName, C.EAllocBox(C.EUndefined)))
 
-            // Create closures — all use shared capture list (union of group free vars)
-            let sharedCaptureExprs = sharedCaptureList |> List.map (resolveForCapture contCtx)
             let closureAllocStmts =
                 closureFuns |> List.map (fun f ->
                     let closVar = Map.find f.Name closureVarMap
-                    C.SLet(closVar, C.EMakeClosure(f.Name, sharedCaptureExprs)))
+                    let captures = layouts.[f.Name] |> List.map (resolveForCapture contCtx)
+                    C.SLet(closVar, C.EMakeClosure(f.Name, captures)))
 
             // Store closures into their boxes so siblings can access the canonical closure
             let closureBoxStoreStmts =
@@ -2294,7 +2148,7 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                     let closVar = Map.find funcName closureVarMap
                     C.SStoreBox(C.EVar boxName, C.EVar closVar))
 
-            let allFuns = rwOther @ rwClosure
+            let allFuns = rwOther @ (closureFuns |> List.map (fun f -> rewrittenClosures.[f.Name]))
 
             let innerBody =
                 let allAllocStmts = closureAllocStmts @ closureBoxStoreStmts
@@ -2329,7 +2183,7 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                     |> String.concat ", "
                 eprintfn "[cc-timing] total=%dms funs=%d escaping=%d closure=%d other=%d caps=%d boxed=%d env=%d clos=%d sib=%d sample=[%s] free=%dms escape=%dms cross=%dms fix=%dms nested=%dms residual=%dms rwOther=%dms rwClosure=%dms rwClosureFirst=%dms rwClosureScan=%dms rwClosureSecond=%dms rwClosureSecondPasses=%d rwClosureEmergentCaps=%d body=%dms validate=%dms"
                     sw.ElapsedMilliseconds funs.Length allEscaping.Count closureFuns.Length otherFuns.Length
-                    sharedCaptureList.Length newBoxedVars.Count ctx.EnvVars.Count ctx.ClosureVars.Count ctx.EscapingSiblingCaptures.Count sampleNames
+                    (layouts |> Map.fold (fun total _ captures -> total + captures.Length) 0) newBoxedVars.Count ctx.EnvVars.Count ctx.ClosureVars.Count ctx.SiblingClosureBoxes.Count sampleNames
                     timeFree timeEscape timeCross timeFixpoint timeNested timeResidualProbe timeRwOther timeRwClosure timeRwClosureFirst timeRwClosureScan timeRwClosureSecond rwClosureSecondPasses rwClosureEmergentCaptures timeBody timeValidate
             | _ -> ()
             last.Value <- finalResult
@@ -2520,11 +2374,9 @@ let private convertSlow (m: C.Module) : C.Module =
         Gen = gen
         CurrentFunc = None
         IsEscaping = false
-        EscapingSiblingCaptures = Map.empty
         BoxAccum = System.Collections.Generic.Dictionary<C.Var, C.Var>()
         ScopeMutations = scopeMutations
-        SiblingClosureBoxSlots = Map.empty
-        SiblingClosureBoxVars = Map.empty
+        SiblingClosureBoxes = Map.empty
         Functions = Map.empty
         PendingSib = Map.empty
     }

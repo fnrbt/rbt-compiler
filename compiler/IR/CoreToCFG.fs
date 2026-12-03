@@ -315,7 +315,6 @@ let private foldTermInputs full expr stmt root initial =
     acc
 
 let private collectFuncAddrsTerm t acc = foldTermInputs true collectFuncAddrsExpr collectFuncAddrsStmt t acc
-let private collectShallowFuncAddrsTerm t acc = foldTermInputs false collectFuncAddrsExpr collectFuncAddrsStmt t acc
 
 /// Compute direct captures once, then propagate them only along affected call edges.
 /// A full sweep for each newly discovered capture makes a reverse-ordered call chain
@@ -339,7 +338,11 @@ let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, 
         for i = 0 to count - 1 do
             for callee in collectFuncAddrsTerm functions.[i].Body Set.empty do
                 match indices.TryGetValue callee with
-                | true, calleeIndex -> callers.[calleeIndex].Add i
+                // A direct call to a closure entry already passes its own
+                // closure. Its free variables are not arguments of the caller.
+                | true, calleeIndex when not functions.[calleeIndex].Conv.HasEnv ->
+                    callers.[calleeIndex].Add i
+                | true, _ -> ()
                 | _ ->
                     match Map.tryFind callee outerLambdaLifted with
                     | Some info ->
@@ -456,40 +459,21 @@ let private maxEnvGetStmt (s: C.Stmt) : int =
 let private maxEnvGetTerm t =
     foldTermInputs true (fun e n -> max n (maxEnvGetExpr e)) (fun s n -> max n (maxEnvGetStmt s)) t -1
 
-/// Find the max EMakeClosure capture count for any function in the given names set.
-/// This gives the shared env size from ClosureConvert.
-let private maxMakeClosureCapsExpr (names: Set<Ident>) root =
-    let mutable maximum = 0
-    let children = function
-        | C.EMakeClosure(name, caps) when names.Contains name -> maximum <- max maximum caps.Length; []
-        | C.EJsPropGet _ | C.EJsPropGetDyn _ | C.EICGet _ -> []
-        | e -> Walk.operands e
-    Walk.existsExpr children (fun _ -> false) root |> ignore
-    maximum
-let private maxMakeClosureCapsStmt (names: Set<Ident>) (s: C.Stmt) : int =
-    match s with
-    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> maxMakeClosureCapsExpr names e
-    | C.SStore(_, p, v) -> max (maxMakeClosureCapsExpr names p) (maxMakeClosureCapsExpr names v)
-    | C.SJsPropSet(o, _, v) -> max (maxMakeClosureCapsExpr names o) (maxMakeClosureCapsExpr names v)
-    | C.SJsPropSetDyn(o, k, v) -> max (maxMakeClosureCapsExpr names o) (max (maxMakeClosureCapsExpr names k) (maxMakeClosureCapsExpr names v))
-    | C.SStoreBox(b, v) -> max (maxMakeClosureCapsExpr names b) (maxMakeClosureCapsExpr names v)
-let private maxMakeClosureCapsTerm names root =
-    let work = System.Collections.Generic.Stack<C.Term>()
-    let mutable maximum = 0
-    work.Push root
-    while work.Count > 0 do
-        match work.Pop() with
-        | C.THalt e -> maximum <- max maximum (maxMakeClosureCapsExpr names e)
-        | C.TSeq(ss,b) ->
-            for s in ss do maximum <- max maximum (maxMakeClosureCapsStmt names s)
-            work.Push b
-        | C.TSeqTerm(a,b) -> work.Push b; work.Push a
-        | C.TIfRawBool(c,a,b) | C.TIfTaggedBool(c,a,b) ->
-            maximum <- max maximum (maxMakeClosureCapsExpr names c)
-            work.Push b; work.Push a
-        | C.TLetRec _ as t -> Walk.pushTerms work.Push true t
-        | _ -> ()
-    maximum
+/// Record each constructor's base layout before CFG adds its late captures.
+let private closureBaseSizes (names: Set<Ident>) body =
+    let sizes = System.Collections.Generic.Dictionary<Ident, int>()
+    let expr e () =
+        foldExpr (fun () -> function
+            | C.EMakeClosure(name, caps) when names.Contains name -> sizes.[name] <- caps.Length
+            | _ -> ()) () e
+    let stmt s () =
+        match s with
+        | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> expr e ()
+        | C.SStore(_, ptr, v) | C.SStoreBox(ptr, v) | C.SJsPropSet(ptr, _, v) ->
+            expr ptr (); expr v ()
+        | C.SJsPropSetDyn(o, k, v) -> expr o (); expr k (); expr v ()
+    foldTermInputs true expr stmt body ()
+    sizes
 
 let private blocksContainEnvGet (blocks: CoreBlock list) : bool =
     blocks
@@ -554,21 +538,6 @@ let private dumpCoreTermEnvGetStmts (prefix: string) (t: C.Term) =
                     eprintfn "%s %s" prefix (formatCoreStmt s)
                 | _ -> ()
         | _ -> ()) t
-
-/// Collect all EMakeClosure target names in a Core.Expr
-let private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
-    foldExpr (fun names -> function C.EMakeClosure(name, _) -> Set.add name names | _ -> names) acc e
-
-/// Collect all EMakeClosure target names in a Core.Stmt
-let private collectClosureTargetsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
-    match s with
-    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectClosureTargetsExpr e acc
-    | C.SStore(_, p, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr p acc)
-    | C.SJsPropSet(o, _, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr o acc)
-    | C.SJsPropSetDyn(o, k, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr k (collectClosureTargetsExpr o acc))
-    | C.SStoreBox(b, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr b acc)
-
-let private collectShallowClosureTargetsTerm t acc = foldTermInputs false collectClosureTargetsExpr collectClosureTargetsStmt t acc
 
 /// Collect direct label calls that use an explicit function address.
 let private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
@@ -881,8 +850,7 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
         bb.Emit(SIntrinsic(r, intr, argAtoms))
     | C.EMakeClosure(f, caps) ->
         let capAtoms = caps |> List.map (exprToAtom ctx)
-        // Closure-only functions that call lambda-lifted siblings need extra captures
-        // appended to the closure env (alongside ClosureConvert captures).
+        // Late lexical requirements follow this target's explicit Core captures.
         let extraCapAtoms =
             match Map.tryFind f ctx.ClosureExtraCaptures with
             | Some extraCaps -> extraCaps |> List.map (fun c -> AVar c)
@@ -1219,7 +1187,7 @@ and private convertGroup (ctx: ConvertCtx) (funs: C.FunDef list) body (lastResul
                 let unique = uniqueFuncLabel ctx f.Name
                 if unique = f.Name then acc
                 else Map.add f.Name unique acc) Map.empty
-        let lambdaLiftedMap0 =
+        let lambdaLiftedMap =
             lambdaLifted |> List.map (fun f ->
                 let captures = Map.find f.Name freeVarsMap |> Set.toList
                 (f.Name,
@@ -1227,66 +1195,16 @@ and private convertGroup (ctx: ConvertCtx) (funs: C.FunDef list) body (lastResul
                    OriginalParamCount = f.Params.Length
                    HasThisParam = f.Conv.HasThis })) |> Map.ofList
 
-        // ClosureConvert permits a direct call between escaping siblings to reuse the caller's
-        // environment. Their base captures already share a layout; extra captures needed by
-        // lambda-lifted callees must therefore also have one shared layout, even on siblings
-        // that do not themselves read any extra capture.
-        let sharedClosureEntries =
-            capturableExtractable @ (extractable |> List.filter (fun f -> f.Conv.HasEnv))
-        let computeCapExtExtraCaps merged =
-            let needed =
-                capturableExtractable
-                |> List.fold (fun acc (f: C.FunDef) ->
-                    let paramSet = Set.ofList f.Params
-                    collectShallowFuncAddrsTerm f.Body Set.empty
-                    |> Set.fold (fun vars callee ->
-                        match Map.tryFind callee merged with
-                        | Some info ->
-                            info.Captures |> List.fold (fun s c ->
-                                if Set.contains c paramSet then s else Set.add c s) vars
-                        | None -> vars) acc) Set.empty
-            if Set.isEmpty needed then Map.empty
-            else
-                let captures = Set.toList needed
-                sharedClosureEntries |> List.map (fun f -> f.Name, captures) |> Map.ofList
-
-        let appendDistinct (existing: Ident list) (extras: Ident list) : Ident list =
-            let seen = System.Collections.Generic.HashSet<Ident>(existing)
-            let result = ResizeArray<Ident>(existing)
-            for v in extras do
-                if seen.Add v then result.Add v
-            Seq.toList result
-
-        let augmentLambdaLiftedCaptures capExtExtraCaps (map: Map<Ident, LambdaLiftedInfo>) =
-            lambdaLifted
-            |> List.fold (fun acc f ->
-                let requiredByAllocatedClosures =
-                    collectShallowClosureTargetsTerm f.Body Set.empty
-                    |> Set.toList
-                    |> List.collect (fun target -> Map.tryFind target capExtExtraCaps |> Option.defaultValue [])
-                match Map.tryFind f.Name acc with
-                | Some info when not requiredByAllocatedClosures.IsEmpty ->
-                    let paramSet = Set.ofList f.Params
-                    let extras =
-                        requiredByAllocatedClosures
-                        |> List.filter (fun v -> not (Set.contains v paramSet))
-                    Map.add f.Name { info with Captures = appendDistinct info.Captures extras } acc
-                | _ -> acc) map
-
-        let mutable lambdaLiftedMapFixed = lambdaLiftedMap0
-        let mutable capExtExtraCapsFixed = Map.empty
-        let mutable changed = true
-        while changed do
-            let merged = Map.foldBack Map.add lambdaLiftedMapFixed ctx.LambdaLifted
-            let capExt = computeCapExtExtraCaps merged
-            let augmented = augmentLambdaLiftedCaptures capExt lambdaLiftedMapFixed
-            changed <- augmented <> lambdaLiftedMapFixed || capExt <> capExtExtraCapsFixed
-            lambdaLiftedMapFixed <- augmented
-            capExtExtraCapsFixed <- capExt
-
-        let lambdaLiftedMap = lambdaLiftedMapFixed
+        // A lifted helper's implicit arguments were propagated with its free
+        // variables, including through nested calls. Existing env extracts or
+        // other local bindings can supply them without another closure field.
+        let capExtExtraCaps =
+            (Map.empty, capturableExtractable)
+            ||> List.fold (fun acc f ->
+                let defs = collectSLetVarsTerm f.Body
+                let extras = freeVarsMap.[f.Name] |> Set.filter (fun v -> not (defs.Contains v))
+                if extras.IsEmpty then acc else Map.add f.Name (Set.toList extras) acc)
         let mergedLambdaLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
-        let capExtExtraCaps = computeCapExtExtraCaps mergedLambdaLifted
         let mergedClosureExtraCaps = Map.foldBack Map.add capExtExtraCaps ctx.ClosureExtraCaptures
 
         // Merge all renames so far
@@ -1382,13 +1300,7 @@ and private convertGroup (ctx: ConvertCtx) (funs: C.FunDef list) body (lastResul
                 if unique = f.Name then acc
                 else Map.add f.Name unique acc) Map.empty
         let allRenames = Map.foldBack Map.add capExtRenames allRenames
-        // Compute the shared env size from ClosureConvert.
-        // ClosureConvert gives all escaping siblings the same env layout (shared capture list).
-        // We find the number of captures by scanning the body for EMakeClosure
-        // targeting any function in this group and counting the captures.
-        // This is the base env size; extra captures go after it.
-        let allFunNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-        let sharedEnvSize = lazy (maxMakeClosureCapsTerm allFunNames body)
+        let baseSizes = lazy (closureBaseSizes (capExtExtraCaps |> Map.keys |> Set.ofSeq) body)
 
         for f in capturableExtractable do
             let uniqueName = match Map.tryFind f.Name capExtRenames with Some n -> n | None -> f.Name
@@ -1400,8 +1312,12 @@ and private convertGroup (ctx: ConvertCtx) (funs: C.FunDef list) body (lastResul
                 if List.isEmpty extraCaps && maxEnvGetTerm f.Body < 0 then f.Conv, f.Params
                 else ensureEnvParam f.Conv f.Params
             if not extraCaps.IsEmpty then
+                let baseSize =
+                    match baseSizes.Value.TryGetValue f.Name with
+                    | true, size -> size
+                    | _ -> 0
                 for i, c in List.indexed extraCaps do
-                    innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize.Value + i)))
+                    innerBb.Emit(SLet([c], EEnvGet (baseSize + i)))
             let innerCtx = {
                 Gen = ctx.Gen
                 Builder = innerBb

@@ -1070,6 +1070,8 @@ let movImmBest (dst: Reg) (value: int64) =
     else
         X64.movImm64 dst (uint64 value)
 
+let private loadUndefinedRax = movImmBest Reg.RAX 3L
+
 let private movImmBestU64 (dst: Reg) (value: uint64) =
     if value <= uint64 System.UInt32.MaxValue then
         X64.movImm32 dst (uint32 value)
@@ -1687,20 +1689,35 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
         storeImm32ToMemOffsetBest Reg.RDX 0 (int32 header)
         storeImm32ToMemOffsetBest Reg.RDX 4 (int32 word4)
     ]
-    :: (elems |> List.mapi (fun i elem ->
-        if width = 1 then
-            seqList [
-                loadAtomTo ctx elem Reg.RCX
-                Instr(andImmBest Reg.RCX 0xFF)
-                Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                Instr(X64.addImmBest Reg.RAX (heapRecordDataOffset + i))
-                Instr(movMemReg8 Reg.RAX Reg.RCX)
-            ]
+    :: (if width = 1 then
+            [ let mutable offset = heapRecordDataOffset
+              let mutable rest = elems
+              while not rest.IsEmpty do
+                  match rest with
+                  | Lit a :: Lit b :: Lit c :: Lit d :: tail ->
+                      // x64 is little-endian. Only combine bytes belonging to this payload.
+                      let word = int (byte a) ||| (int (byte b) <<< 8) ||| (int (byte c) <<< 16) ||| (int (byte d) <<< 24)
+                      yield storeImm32ToMemOffsetBest Reg.RDX offset word
+                      offset <- offset + 4
+                      rest <- tail
+                  | elem :: tail ->
+                      yield loadAtomTo ctx elem Reg.RCX
+                      yield Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                      yield Instr(X64.addImmBest Reg.RAX offset)
+                      yield Instr(movMemReg8 Reg.RAX Reg.RCX)
+                      offset <- offset + 1
+                      rest <- tail
+                  | [] -> () ]
         else
-            seqList [
-                loadAtomTo ctx elem Reg.RCX
-                Instr(movMemDisp32Reg32 Reg.RDX (heapRecordDataOffset + i * 4) Reg.RCX)
-            ]))
+            elems |> List.mapi (fun i elem ->
+                let offset = heapRecordDataOffset + i * 4
+                match elem with
+                | Lit n -> storeImm32ToMemOffsetBest Reg.RDX offset (int32 n)
+                | _ ->
+                    let store =
+                        if offset <= 127 then movMemDisp8Reg32 Reg.RDX (int8 offset) Reg.RCX
+                        else movMemDisp32Reg32 Reg.RDX offset Reg.RCX
+                    seqList [ loadAtomTo ctx elem Reg.RCX; Instr store ]))
 
 /// After the collection of an inline allocation of constant size: a block larger than
 /// nurseryPostCollectionFitBytes is checked against the real end of the nursery (the limit checked
@@ -7780,7 +7797,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         Br(Cond.CNotZero(Reg.RDX), lblBad, lblOk)
                     ])
                     (lblBad, seqList [
-                        Instr(X64.movImm64 Reg.RAX 3UL) // undefined
+                        Instr loadUndefinedRax
                         storeTo ctx loc
                         Goto lblDone
                     ])
@@ -7815,7 +7832,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         Br(Cond.CNotZero(Reg.RDX), lblBad, lblOk)
                     ])
                     (lblBad, seqList [
-                        Instr(X64.movImm64 Reg.RAX 3UL) // undefined
+                        Instr loadUndefinedRax
                         storeTo ctx loc
                         Goto lblDone
                     ])
@@ -10110,7 +10127,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // Build the inline guard bytes:
             //   mov rdx, rax; and rdx, 7; jnz .bad; <heap load>; jmp .done; .bad: mov rax, 3; .done:
             let tagCheck = Array.append (X64.movRegReg Reg.RDX Reg.RAX) (andImmBest Reg.RDX 7)
-            let badPath = X64.movImm64 Reg.RAX 3UL  // undefined
+            let badPath = loadUndefinedRax
             let guardBytes =
                 if isBoxValueAccess width offset then
                     let absAndHeader = Array.concat [|

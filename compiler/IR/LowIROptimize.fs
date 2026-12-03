@@ -2136,10 +2136,11 @@ let private simpleDirectInlinePrim = function
 // All pure-inlineable primitives are LowOps accepted by simpleDirectInlinePrim.
 // Check the one resulting body predicate and its size budget in the same walk.
 // At node 25 do not inspect that node or enqueue its children.
-let private smallDirectInlineable expr =
+let private smallDirectInlineShape expr =
     let work = System.Collections.Generic.Stack<Expr>()
     let mutable remaining = 24
     let mutable allowed = true
+    let mutable branching = false
     work.Push expr
     while allowed && remaining <> 0 && work.Count <> 0 do
         remaining <- remaining - 1
@@ -2147,11 +2148,12 @@ let private smallDirectInlineable expr =
         | LetAtom(_, _, body) -> work.Push body
         | LetPrim(_, prim, _, body) when simpleDirectInlinePrim prim -> work.Push body
         | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) ->
+            branching <- true
             work.Push els
             work.Push thn
         | Return _ -> ()
         | _ -> allowed <- false
-    allowed && work.Count = 0
+    if allowed && work.Count = 0 then ValueSome branching else ValueNone
 
 [<Struct>]
 type private InlineWork =
@@ -2173,9 +2175,10 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                && f.Params.Length <= 4
                && not (contract.IsPinnedFunction f.Name)
                && not (contract.IsPinnedRuntimeContract f.Name)
-               && (contract.WholeProgram || allowSimpleOpenWorld)
-               && smallDirectInlineable f.Body then
-                Some(f.Name, f)
+               && (contract.WholeProgram || allowSimpleOpenWorld) then
+                match smallDirectInlineShape f.Body with
+                | ValueSome branching -> Some(f.Name, (f, branching))
+                | ValueNone -> None
             else
                 None)
         |> Map.ofList
@@ -2183,38 +2186,73 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
         program, emptyStats
     else
         let mutable inlined = 0L
-        let inlineBody (next: unit -> int) (callee: FunDef) (args: Atom list) (result: VReg) (cont: Expr) =
-            let subst = System.Collections.Generic.Dictionary<VReg, Atom>()
-            for p in callee.Params do
-                subst.[p] <- args.[p.Id]
-            let substAtom atom =
+        let walkProgram visit program =
+            let work = System.Collections.Generic.Stack<Expr>()
+            work.Push program.Main
+            for f in program.Functions do work.Push f.Body
+            while work.Count <> 0 do
+                let node = work.Pop()
+                visit node
+                iterExprSteps work.Push node
+        // Assembly label lookup includes function symbols and catch targets. Reserve
+        // their names too, but only scan for names if a call actually needs a join.
+        let reservedLabels = lazy (
+            let used = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+            for f in program.Functions do used.Add f.Name |> ignore
+            walkProgram (function
+                | Label(name, _) | Goto name | GotoArgs(name, _) | Throw(name, _)
+                | PushCatch(name, _) | PushCatchFrame(_, name, _, _)
+                | Call(_, name, _, _) | JsCall(_, name, _, _, _) | LetFuncAddr(_, name, _) ->
+                    used.Add name |> ignore
+                | MultiLabel blocks -> for name, _, _ in blocks do used.Add name |> ignore
+                | _ -> ()) program
+            used)
+        let mutable labelId = 0
+        let rec freshLabel () =
+            let name = "$inline" + string labelId
+            labelId <- labelId + 1
+            if reservedLabels.Value.Contains name then freshLabel () else name
+
+        let inlineBody next (callee: FunDef) branching args result cont =
+            let parameters = List.fold2 (fun env p a -> Map.add p a env) Map.empty callee.Params args
+            let substAtom env atom =
                 match atom with
+                | Vreg v -> Map.tryFind v env |> Option.defaultValue atom
                 | Lit _ -> atom
-                | Vreg v ->
-                    match subst.TryGetValue v with
-                    | true, replacement -> replacement
-                    | false, _ -> atom
-            let bind (v: VReg) =
-                let v' = VReg.like (next()) v
-                subst.[v] <- Vreg v'
-                v'
-            let rec clone e =
+            let join =
+                match cont with
+                | Return _ -> ValueNone // already a single terminal instruction
+                | _ when branching -> ValueSome(freshLabel())
+                | _ -> ValueNone
+            // The candidate walk bounds recursion. Extend the substitution only
+            // inside the binder's body, never in its RHS or a sibling arm.
+            let rec clone env e =
                 match e with
                 | LetAtom(v, atom, body) ->
-                    let v' = bind v
-                    LetAtom(v', substAtom atom, clone body)
+                    let v' = VReg.like (next()) v
+                    LetAtom(v', substAtom env atom, clone (Map.add v (Vreg v') env) body)
                 | LetPrim(v, prim, args, body) ->
-                    let v' = bind v
-                    LetPrim(v', prim, args |> List.map substAtom, clone body)
+                    let v' = VReg.like (next()) v
+                    LetPrim(v', prim, List.map (substAtom env) args, clone (Map.add v (Vreg v') env) body)
                 | CaseTaggedBool(cond, thn, els) ->
-                    CaseTaggedBool(substAtom cond, clone thn, clone els)
+                    CaseTaggedBool(substAtom env cond, clone env thn, clone env els)
                 | CaseRawBool(cond, thn, els) ->
-                    CaseRawBool(substAtom cond, clone thn, clone els)
+                    CaseRawBool(substAtom env cond, clone env thn, clone env els)
                 | Return atom ->
-                    LetAtom(result, substAtom atom, cont)
+                    let value = substAtom env atom
+                    match join with
+                    | ValueSome label -> GotoArgs(label, [value])
+                    | ValueNone -> LetAtom(result, value, cont)
                 | _ ->
                     failwithf "non-inlineable body reached in LowIR direct-call inliner: %A" (e.GetType().Name)
-            clone callee.Body
+            let entry = clone parameters callee.Body
+            match join with
+            | ValueNone -> entry
+            | ValueSome label ->
+                // Keep the call's assignment in caller scope. In particular a
+                // destination can itself be an enclosing block's parameter.
+                let phi = VReg.like (next()) result
+                MultiLabel [freshLabel(), [], entry; label, [phi], LetAtom(result, Vreg phi, cont)]
         let rewriteExpr (next: unit -> int) expr =
             // rewriteBottomUp visits siblings right-to-left. Register numbers
             // depend on the original left-to-right, continuation-first order.
@@ -2252,9 +2290,9 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                         match node with
                         | Call(v, func, args, _) ->
                             match inlineables.TryFind func with
-                            | Some callee when args.Length = callee.Params.Length ->
+                            | Some(callee, branching) when args.Length = callee.Params.Length ->
                                 inlined <- inlined + 1L
-                                inlineBody next callee args v results.[start]
+                                inlineBody next callee branching args v results.[start]
                             | _ when before <> inlined -> Call(v, func, args, results.[start])
                             | _ -> node
                         | _ when before <> inlined -> mapChildren child node
@@ -2263,7 +2301,7 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                     results.Add result
             results.[0]
         let rewriteFunction f =
-            let mutable nextVReg = exprMaxVReg f.Body + 1
+            let mutable nextVReg = (f.Params |> List.fold (fun n p -> max n p.Id) (exprMaxVReg f.Body)) + 1
             let next () =
                 let v = nextVReg
                 nextVReg <- nextVReg + 1
@@ -2279,33 +2317,10 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
               Main = rewriteExpr mainFresh program.Main }
 
         let refs = System.Collections.Generic.HashSet<string>()
-        // A cloned conditional returns through the same continuation in both
-        // arms. Scan shared tails only once, even for a chain of such calls.
-        let seen = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference)
-        let refWork = System.Collections.Generic.Stack<ScanWork>()
-        let collectRefs expr =
-            refWork.Push(Scan expr)
-            while refWork.Count <> 0 do
-                match refWork.Pop() with
-                | ScanBlocks [] -> ()
-                | ScanBlocks ((_, _, body) :: rest) ->
-                    if not rest.IsEmpty then refWork.Push(ScanBlocks rest)
-                    refWork.Push(Scan body)
-                | Scan node when seen.Add node ->
-                    match node with
-                    | Call(_, func, _, _) | JsCall(_, func, _, _, _) | LetFuncAddr(_, func, _) ->
-                        refs.Add func |> ignore
-                    | _ -> ()
-                    match successors node with
-                    | OneBody(_, body) -> refWork.Push(Scan body)
-                    | TwoBodies(first, second) ->
-                        refWork.Push(Scan second)
-                        refWork.Push(Scan first)
-                    | BlockBodies blocks -> refWork.Push(ScanBlocks blocks)
-                    | NoBodies -> ()
-                | Scan _ -> ()
-        rewritten.Functions |> List.iter (fun f -> collectRefs f.Body)
-        collectRefs rewritten.Main
+        walkProgram (function
+            | Call(_, func, _, _) | JsCall(_, func, _, _, _) | LetFuncAddr(_, func, _) ->
+                refs.Add func |> ignore
+            | _ -> ()) rewritten
         let functions' =
             rewritten.Functions
             |> List.filter (fun f -> refs.Contains f.Name || not f.DirectCallAbi || contract.IsPinnedFunction f.Name || contract.IsPinnedRuntimeContract f.Name)

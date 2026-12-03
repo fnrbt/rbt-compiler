@@ -395,10 +395,21 @@ let exprMaxVReg expr =
     iterRegisters (fun v -> if v.Id > m then m <- v.Id) expr
     m
 
-let lowerGotoArgsToAssignments (expr: Expr) : Expr =
-    let mutable nextVReg = exprMaxVReg expr + 1
+type private JumpMove = {
+    Destination: VReg
+    Source: Atom
+    mutable IsRead: bool
+    mutable Emitted: bool
+    // A location still holding Destination's value from before the edge.
+    mutable OldLocation: VReg
+}
+
+let private lowerJumpArgs (functionParams: VReg list) (expr: Expr) : Expr =
+    let mutable nextVReg = -1
     /// A temporary holding what `src` holds.
     let freshLike (src: VReg) =
+        if nextVReg < 0 then
+            nextVReg <- 1 + List.fold (fun m (p: VReg) -> max m p.Id) (exprMaxVReg expr) functionParams
         let v = VReg.like nextVReg src
         nextVReg <- nextVReg + 1
         v
@@ -412,24 +423,61 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         | _ when List.isEmpty args ->
             Goto label
         | Some pars ->
-            let destinationSet = pars |> Set.ofList
-            let staged =
-                args
-                |> List.map (function
-                    | Vreg src when destinationSet.Contains src ->
-                        let temp = freshLike src
-                        Some(temp, Vreg src), Vreg temp
-                    | atom ->
-                        None, atom)
-            let mutable res = Goto label
-            for i = pars.Length - 1 downto 0 do
-                let (_, atom) = staged.[i]
-                res <- LetAtom(pars.[i], atom, res)
-            for i = staged.Length - 1 downto 0 do
-                match fst staged.[i] with
-                | Some(temp, atom) -> res <- LetAtom(temp, atom, res)
-                | None -> ()
-            res
+            let rec buildMoves dests sources =
+                match dests, sources with
+                | dst :: ds, Vreg src :: ss when dst = src -> buildMoves ds ss
+                | [], [] -> Goto label
+                | [dst], [src] -> LetAtom(dst, src, Goto label)
+                | _ ->
+                    let pending = System.Collections.Generic.Dictionary<VReg, JumpMove>()
+                    List.iter2 (fun dst src ->
+                        match src with
+                        | Vreg v when dst = v -> ()
+                        | _ ->
+                            pending.Add(dst, { Destination = dst; Source = src; IsRead = false
+                                               Emitted = false; OldLocation = dst })) dests sources
+                    for move in pending.Values do
+                        match move.Source with
+                        | Vreg v ->
+                            match pending.TryGetValue v with
+                            | true, source -> source.IsRead <- true
+                            | _ -> ()
+                        | _ -> ()
+
+                    let copies = ResizeArray<struct (VReg * Atom)>(pending.Count)
+                    // Overwrite a free destination and follow its source. The destination
+                    // now preserves that source for every other reader, including a cycle.
+                    let emitChain first =
+                        let mutable move = first
+                        let mutable source = Unchecked.defaultof<JumpMove>
+                        let mutable more = true
+                        while more && not move.Emitted do
+                            move.Emitted <- true
+                            match move.Source with
+                            | Vreg v when pending.TryGetValue(v, &source) ->
+                                let atom = if source.OldLocation = v then move.Source else Vreg source.OldLocation
+                                copies.Add(struct (move.Destination, atom))
+                                source.OldLocation <- move.Destination
+                                move <- source
+                            | atom ->
+                                copies.Add(struct (move.Destination, atom))
+                                more <- false
+                    for move in pending.Values do
+                        if not move.IsRead then emitChain move
+                    // What remains consists solely of disjoint cycles without an outside
+                    // reader. Break each with exactly one save of its original value.
+                    for move in pending.Values do
+                        if not move.Emitted then
+                            let tmp = freshLike move.Destination
+                            copies.Add(struct (tmp, Vreg move.Destination))
+                            move.OldLocation <- tmp
+                            emitChain move
+                    let mutable result = Goto label
+                    for i = copies.Count - 1 downto 0 do
+                        let struct (dst, src) = copies.[i]
+                        result <- LetAtom(dst, src, result)
+                    result
+            buildMoves pars args
         | None ->
             failwithf "GotoArgs target '%s' has no parameterized label in scope" label
 
@@ -465,7 +513,7 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
                         | MultiLabel blocks -> List.fold (fun m (name, pars, _) -> Map.add name pars m) scope blocks
                         | _ -> scope
                     work.Push(struct (e, Map.empty, results.Count, lowered))
-                    // Visit source order so staged jump temporaries retain their numbering.
+                    // Visit source order for deterministic temporary numbering.
                     match e with
                     | CaseTaggedBool(_, first, second) | CaseRawBool(_, first, second)
                     | PushCatchFrame(_, _, first, second) | Loop(_, _, _, first, second) ->
@@ -479,10 +527,12 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
                         | ValueNone -> ()
     results.[0]
 
+let lowerGotoArgsToAssignments expr = lowerJumpArgs [] expr
+
 let lowerProgramGotoArgsToAssignments (program: Program) : Program =
     let lowerFunction f =
         try
-            { f with Body = lowerGotoArgsToAssignments f.Body }
+            { f with Body = lowerJumpArgs f.Params f.Body }
         with ex ->
             failwithf "while lowering GotoArgs in function '%s': %s" f.Name ex.Message
     let main =
