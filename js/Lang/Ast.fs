@@ -63,6 +63,15 @@ type Intrinsic =
 /// parameters, recognises this one function by it (JsIRToHL.lowerFuncDef).
 let [<Literal>] ImplicitConstructorArguments = "%classArgs"
 
+/// A certified return expression, with absolute UTF-16 bounds in its original source.
+/// References are distinct identifier reads in source order; property names are not reads.
+type DeferredReturn = {
+    Source: string
+    Start: int
+    Finish: int
+    References: string list
+}
+
 /// Property key for object literals
 type PropKey = PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string
 
@@ -158,6 +167,7 @@ and Stmt =
     | SGeneratorFunction of string * string list * Stmt list  // function* name(params) { body }
     // Return
     | SReturn of Expr option             // return [expr];
+    | SDeferredReturn of DeferredReturn   // expression in an otherwise empty ordinary body
     // Break/Continue (optional label for labeled loops)
     | SBreak of string option
     | SContinue of string option
@@ -354,7 +364,10 @@ let private collectDeclaredNamesInBody includeLexical (stmts: Stmt list) : Set<s
 // Both rewrites copy the same syntax, but with different lexical boundaries.
 // Keep children on two typed result stacks; a finish frame records the first
 // child slot on each. No recursive callbacks, including inside list maps.
-type private Rewrite = Builtins | WithObject of string * Expr | EvalEnvironment of string
+type private Rewrite =
+    | Builtins
+    | WithObject of string * Expr * (DeferredReturn -> Expr)
+    | EvalEnvironment of string * (DeferredReturn -> Expr)
 type private RewriteFrame =
     | VisitExpr of Set<string> * Expr
     | VisitStmt of Set<string> * Stmt
@@ -395,8 +408,8 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
     let mutable withName = ""
     let mutable withObj = EUndefined
     match mode with
-    | WithObject(n,obj) -> withName <- n; withObj <- obj
-    | EvalEnvironment n -> withName <- n; withObj <- EVar n
+    | WithObject(n,obj,_) -> withName <- n; withObj <- obj
+    | EvalEnvironment(n,_) -> withName <- n; withObj <- EVar n
     | Builtins -> ()
     let free scope name =
         match mode with
@@ -512,6 +525,10 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
         | VisitStmt(scope,x) ->
             match x,mode with
             | (SExport _ | SExportDefault _), WithObject _ -> stmts.Add x
+            // Only dynamic rewrites can change this certified syntax (which has no calls).
+            | SDeferredReturn span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize))
+                when List.exists (free scope) span.References ->
+                push (VisitStmt(scope,SReturn(Some(materialize span))))
             | _ ->
                 push (FinishStmt(x,exprs.Count,stmts.Count))
                 let start = work.Count
@@ -559,7 +576,7 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
                     for c in cases do
                         c.Test |> Option.iter (fun e -> push (VisitExpr(sc,e)))
                         for stmt in c.Body do push (VisitStmt(sc,stmt))
-                | SImport _ | SExport _ | SBreak _ | SContinue _ | SEmpty -> ()
+                | SImport _ | SExport _ | SBreak _ | SContinue _ | SEmpty | SDeferredReturn _ -> ()
                 reverseChildren start
         | FinishStmt(x,ei,si) ->
             ep <- ei; sp <- si
@@ -603,8 +620,8 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
 let rewriteBuiltins (program: Program) : Program = rewriteSyntax Builtins Set.empty program
 
 /// Desugar free references in a with body, preserving lexical bindings and method receivers.
-let desugarWithBody (withVarName: string) (enclosingScope: Set<string>) (body: Stmt list) : Stmt list =
-    rewriteSyntax (WithObject(withVarName,EVar withVarName)) (Set.union enclosingScope (collectDeclaredNamesInBody true body)) body
+let desugarWithBody materialize (withVarName: string) (enclosingScope: Set<string>) (body: Stmt list) : Stmt list =
+    rewriteSyntax (WithObject(withVarName,EVar withVarName,materialize)) (Set.union enclosingScope (collectDeclaredNamesInBody true body)) body
 
 /// Classify a program as Script or Module based on presence of import/export
 let classifySource (program: Program) : SourceType =
@@ -618,7 +635,7 @@ let classifySource (program: Program) : SourceType =
 /// A direct eval runs in a function accepting a private environment of
 /// accessors for the caller's live bindings. Indirect eval uses script scope;
 /// its lexical declarations live only for the duration of this evaluation.
-let prepareEvalProgram direct inheritedStrict (program: Program) : Program =
+let prepareEvalProgram materialize direct inheritedStrict (program: Program) : Program =
     if classifySource program = Module then invalidArg "program" "Module syntax is not valid in eval"
     let env = "%evalEnvironment"
     let completion = "%evalCompletion"
@@ -684,7 +701,7 @@ let prepareEvalProgram direct inheritedStrict (program: Program) : Program =
                     match pop b with
                     | SSeq [reset;target] when obj.ReferenceEquals(reset,clear) -> SSeq [reset;SLabel(n,target)]
                     | body -> SLabel(n,body)
-                | SReturn _ -> invalidArg "program" "Return is not valid in eval"
+                | SReturn _ | SDeferredReturn _ -> invalidArg "program" "Return is not valid in eval"
                 | _ -> s
             results.Push stmt
     let installFunctions =
@@ -696,7 +713,7 @@ let prepareEvalProgram direct inheritedStrict (program: Program) : Program =
     let local = SSyntheticDecl(completion,EUndefined)
     if direct then
         let own = if shareVars then Set.empty else collectDeclaredNamesInBody false program
-        let rewritten = rewriteSyntax (EvalEnvironment env) (Set.add completion own) body
+        let rewritten = rewriteSyntax (EvalEnvironment(env,materialize)) (Set.add completion own) body
         [SExpr(EFunction(None,[env],directive @ [local] @ installFunctions @ rewritten @ [SReturn(Some slot)]))]
     elif strict then
         // Strict eval owns its var environment too.

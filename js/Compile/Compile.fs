@@ -3205,7 +3205,7 @@ let initDynCompile (jit: JitCompiler) =
         try
             try
                 let parsed, _ = parseWithPreparseCache false source
-                let ast = Js.Lang.Ast.prepareEvalProgram (direct <> 0L) (strict <> 0L) parsed
+                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredReturn (direct <> 0L) (strict <> 0L) parsed
                 int64 (compileBaselineV4 jit (createCompileShapeRegistry ())
                             (baselineV4DeferBodiesForSourceLength source.Length) (pageTiering jit) ast)
             with ex ->

@@ -67,6 +67,7 @@ type TokenInfo = {
 /// Lexer state
 type LexerState = {
     Input: string
+    Limit: int
     mutable Pos: int
     mutable Line: int
     mutable Column: int
@@ -75,14 +76,16 @@ type LexerState = {
     TemplateBraceDepth: System.Collections.Generic.Stack<int>
 }
 
-/// Create lexer state
-let create (input: string) =
-    { Input = input; Pos = 0; Line = 1; Column = 1
+let private createRange input start finish =
+    { Input = input; Limit = finish; Pos = start; Line = 1; Column = 1
       TemplateBraceDepth = System.Collections.Generic.Stack<int>() }
+
+/// Create lexer state
+let create (input: string) = createRange input 0 input.Length
 
 /// Check if at end
 let private atEnd state =
-    state.Pos >= state.Input.Length
+    state.Pos >= state.Limit
 
 /// Peek current character
 let private peek state =
@@ -91,7 +94,7 @@ let private peek state =
 
 /// Peek next character
 let private peekNext state =
-    if state.Pos + 1 >= state.Input.Length then '\000'
+    if state.Pos + 1 >= state.Limit then '\000'
     else state.Input.[state.Pos + 1]
 
 /// Advance and return current character
@@ -658,9 +661,9 @@ let private isDivisionContext (prevToken: Token) =
     | TRegex _ | TTemplateNoSub _ | TTemplateTail _ -> true
     | _ -> false
 
-/// Tokenize entire input
-let tokenizeArray (input: string) : TokenInfo array =
-    let state = create input
+/// Tokenize a source range without copying its text. Token offsets stay absolute.
+let internal tokenizeRangeArray input start finish : TokenInfo array =
+    let state = createRange input start finish
     let mutable prevToken = TEof  // Start with TEof (not after expression)
     // Positions live inline, not in one managed object per token. Keep only the
     // exact-size result; the growable scratch must not retain lexeme strings.
@@ -695,6 +698,9 @@ let tokenizeArray (input: string) : TokenInfo array =
         Array.sub buffer 0 count
     finally
         pool.Return(buffer, clearArray = true)
+
+let tokenizeArray (input: string) : TokenInfo array =
+    tokenizeRangeArray input 0 input.Length
 
 let tokenize (input: string) : TokenInfo list =
     tokenizeArray input |> Array.toList

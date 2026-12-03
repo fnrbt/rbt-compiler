@@ -2,6 +2,7 @@ module Js.Compile.JsAstToJsIR
 
 module AST = Js.Lang.Ast
 module JIR = Js.Compile.JsIR
+module Parser = Js.Lang.Parser
 open System.Collections.Generic
 
 exception UnsupportedJsIrLowering of string
@@ -66,13 +67,17 @@ type private BoundSource = {
     GlobalScript: bool
 }
 
+type private LoweringMode =
+    | ProgramLowering of ResizeArray<string>
+    | DeferredExpression
+
 type private LowerScope = {
     Bound: BoundSource option
     Lexical: Map<string, string>
     ThisAlias: string option
     InArrow: bool
     IsStrict: bool
-    SyntheticVars: ResizeArray<string>
+    Mode: LoweringMode
 }
 
 let private sanitizeSyntheticPart (name: string) =
@@ -111,9 +116,15 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
             Bound = boundChild scope.Bound [] additional None ValueNone
             Lexical = lexical }
 
+let private requireProgramLowering scope =
+    match scope.Mode with
+    | ProgramLowering vars -> vars
+    | DeferredExpression -> invalidOp "deferred return cannot introduce lowering identities"
+
 let private freshSyntheticVar (scope: LowerScope) prefix =
+    let vars = requireProgramLowering scope
     let name = freshSynthetic prefix
-    scope.SyntheticVars.Add name
+    vars.Add name
     name
 
 let private prependSyntheticVarDecls (synthetics: ResizeArray<string>) body =
@@ -860,6 +871,7 @@ let private lowerComplexValue r scope expr = seq {
         yield Function(scope,kind,true,None,None,p,b)
         r.V <- JIR.EFunction r.Fn
     | AST.EAwait x | AST.EYield x | AST.EYieldStar x ->
+        requireProgramLowering scope |> ignore
         yield Value(scope,x)
         let site = freshSiteId()
         r.V <- match expr with AST.EAwait _ -> JIR.EAwait(site,r.V) | AST.EYield _ -> JIR.EYield(site,Some r.V) | _ -> JIR.EYieldStar(site,r.V)
@@ -880,6 +892,7 @@ let private lowerComplexValue r scope expr = seq {
 }
 
 let private lowerFunction r enclosingScope kind isArrow name (selfBinding: string option) parameters body = seq {
+    requireProgramLowering enclosingScope |> ignore
     // Pre-order: a function is numbered before the functions nested inside it.
     let funcId = freshFuncId()
     let prologueLength = AST.FunctionInfo.parameterPrologueLength body
@@ -925,7 +938,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
             ThisAlias = if isArrow then enclosingScope.ThisAlias else thisAlias
             InArrow = isArrow
             IsStrict = enclosingScope.IsStrict || hasUseStrict body
-            SyntheticVars = syntheticVars
+            Mode = ProgramLowering syntheticVars
         }
         |> withLexicalBindings directLexicalList
     // A generator's parameter-binding statements are lowered on their own so that the
@@ -935,7 +948,19 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
     if splitPrologue then
         yield Statements(bodyScope,List.take prologueLength body)
         loweredPrologue <- r.Body
-    yield Statements(bodyScope,(if splitPrologue then List.skip prologueLength body else body))
+    match body with
+    | [AST.SDeferredReturn deferred] when kind = JIR.FuncKind.Ordinary && not isArrow ->
+        let renames =
+            if Map.isEmpty bodyScope.Lexical then Map.empty
+            else
+                (Map.empty, deferred.References)
+                ||> List.fold (fun names name ->
+                    match Map.tryFind name bodyScope.Lexical with
+                    | Some bound -> Map.add name bound names
+                    | None -> names)
+        r.Body <- [JIR.SDeferredReturn { Syntax=deferred; Renames=renames; IsStrict=bodyScope.IsStrict }]
+    | _ ->
+        yield Statements(bodyScope,(if splitPrologue then List.skip prologueLength body else body))
     let loweredRest = r.Body
     let loweredBody =
         match thisAlias with
@@ -1074,7 +1099,7 @@ let private lowerStatement r scope stmt = seq {
         let visibleNames =
             Map.fold (fun names original _ -> Set.add original names)
                 (realizeBoundNames false scope.Bound) scope.Lexical
-        let rewritten = AST.desugarWithBody n visibleNames b
+        let rewritten = AST.desugarWithBody Parser.parseDeferredReturn n visibleNames b
         yield Value(scope,x)
         let decl = JIR.SVarDecl [{Name=n;Kind=JIR.BindingKind.Let;Value=Some r.V}]
         let sc =
@@ -1110,7 +1135,7 @@ type private ExprSpine() =
     interface System.IDisposable with
         member _.Dispose() = pool.Return(items,clearArray=true)
 
-let private lowerProgramBody scope program =
+let private runLowering initial =
     let r = { V=JIR.EThis; Values=[]; S=JIR.SBlock []; Body=[]; Fn=Unchecked.defaultof<_>; Key=Unchecked.defaultof<_> }
     let work = Stack<LowerRequest>()
     let push x = work.Push x
@@ -1229,7 +1254,7 @@ let private lowerProgramBody scope program =
                 | AST.EProperty(_,n) -> r.V <- JIR.ERead(r.V,JIR.Named n,false)
                 | AST.EIndex(_,AST.EPrivateSymbol i) -> r.V <- JIR.ERead(r.V,JIR.Private i,false)
                 | _ -> invalidOp "expected operand parent"
-    push (Statements(scope,program))
+    push initial
     while work.Count <> 0 do
         match work.Pop() with
         | Resume f as frame ->
@@ -1291,6 +1316,9 @@ let private lowerProgramBody scope program =
         | Statement(sc,AST.SReturn(Some x)) ->
             push FinishReturn
             values sc spine.Count (ValueSome x)
+        | Statement(sc,AST.SDeferredReturn deferred) ->
+            push FinishReturn
+            values sc spine.Count (ValueSome(Parser.parseDeferredReturn deferred))
         | Statement(_,AST.SBreak n) -> r.S <- JIR.SBreak n
         | Statement(_,AST.SContinue n) -> r.S <- JIR.SContinue n
         | Statement(sc,AST.SThrow x) ->
@@ -1326,7 +1354,22 @@ let private lowerProgramBody scope program =
             values sc spine.Count (ValueSome x)
         | Statement(sc,s) -> suspend (lowerStatement r sc s)
         | Value(sc,x) -> values sc spine.Count (ValueSome x)
-    r.Body
+    r
+
+/// Restore the expression through the ordinary parser and lower it through
+/// the same expression driver as an eager return. The certified leaf has no
+/// new scopes or suspension sites, so first use must not consume identities.
+let internal materializeDeferredReturn (deferred: JIR.DeferredReturn) =
+    let scope = {
+        Bound = None
+        Lexical = deferred.Renames
+        ThisAlias = None
+        InArrow = false
+        IsStrict = deferred.IsStrict
+        Mode = DeferredExpression
+    }
+    let expr = Parser.parseDeferredReturn deferred.Syntax
+    (runLowering (Value(scope,expr))).V
 
 let compileProgram (program: AST.Program) : JIR.Program =
     // Identity is per program and deterministic: recompiling the same AST yields
@@ -1352,7 +1395,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
             ThisAlias = thisAlias
             InArrow = false
             IsStrict = AST.classifySource program = AST.SourceType.Module || hasUseStrict program
-            SyntheticVars = syntheticVars
+            Mode = ProgramLowering syntheticVars
         }
         // Script lexical declarations live in the global declarative
         // environment, so their source names must survive lowering. Module and
@@ -1361,7 +1404,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
             match AST.classifySource program with
             | AST.SourceType.Script -> withLexicalBindings (syntheticNamesInStmtList program) scope
             | AST.SourceType.Module -> withLexicalBindings (lexicalNamesInStmtList program) scope
-    let loweredBody = lowerProgramBody topScope program
+    let loweredBody = (runLowering (Statements(topScope,program))).Body
     let loweredBody =
         match thisAlias with
         | Some alias ->

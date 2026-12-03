@@ -41,6 +41,14 @@ type Literal =
     /// An elided array-literal element (`[a, , b]`): the index is absent (a hole).
     | LHole
 
+/// A parser-certified leaf expression. Only renames of names read by this
+/// expression are retained; the enclosing lowering scope can be released.
+type DeferredReturn = {
+    Syntax: Ast.DeferredReturn
+    Renames: Map<string, string>
+    IsStrict: bool
+}
+
 type Expr =
     | ELiteral of Literal
     | EVar of string
@@ -133,6 +141,7 @@ and Stmt =
     | SVarDecl of VarInit list
     | SFunctionDecl of string * FuncDef
     | SReturn of Expr option
+    | SDeferredReturn of DeferredReturn
     | SThrow of Expr
     | SIf of Expr * Stmt list * Stmt list option
     | SBreak of string option
@@ -209,6 +218,12 @@ module internal Walk =
         | Key of property: PropertyKey
         | Catch of clause: CatchClause
         | Declaration of declaration: VarInit
+        | DeferredVariableRead of name: string
+
+    [<return: Struct>]
+    let (|VariableRead|_|) = function
+        | Expression(EVar name) | DeferredVariableRead name -> ValueSome name
+        | _ -> ValueNone
 
     let children push node =
         let inline expr e = push (Expression e)
@@ -221,6 +236,7 @@ module internal Walk =
         | Key _ -> ()
         | Catch c -> body c.Body
         | Declaration d -> match d.Value with Some v -> expr v | None -> ()
+        | DeferredVariableRead _ -> ()
         | Expression e ->
             match e with
             | EVar _ | ELiteral _ | EThis | EGlobalThis | EIntrinsic _ -> ()
@@ -247,6 +263,10 @@ module internal Walk =
             match s with
             | SExpr e | SThrow e | SExportDefault e -> expr e
             | SReturn v -> match v with Some value -> expr value | None -> ()
+            | SDeferredReturn deferred ->
+                for name in deferred.Syntax.References do
+                    let bound = Map.tryFind name deferred.Renames |> Option.defaultValue name
+                    push (DeferredVariableRead bound)
             | SBlock ss | SLabel(_, ss) -> body ss
             | SWith(e, ss) -> expr e; body ss
             | SVarDecl ds -> for d in ds do push (Declaration d)
@@ -401,6 +421,7 @@ module Pretty =
             | SVarDecl decls -> sprintf "VarDecl(%d)" decls.Length
             | SFunctionDecl(name, fn) -> sprintf "FunctionDecl(%s,%A)" name fn.Kind
             | SReturn value -> sprintf "Return(%b)" value.IsSome
+            | SDeferredReturn _ -> "DeferredReturn"
             | SThrow _ -> "Throw"
             | SIf _ -> "If"
             | SBreak label -> sprintf "Break(%A)" label

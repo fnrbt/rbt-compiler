@@ -274,7 +274,7 @@ let private collectMentions stmts visitFunction =
                 Walk.body fn.Body push
         | _ ->
             match node with
-            | Walk.Expression(EVar name) | Walk.Statement(SFunctionDecl(name, _)) -> add name
+            | Walk.VariableRead name | Walk.Statement(SFunctionDecl(name, _)) -> add name
             | Walk.Declaration d -> add d.Name
             | Walk.Catch c -> Option.iter add c.Binding
             | _ -> ()
@@ -448,6 +448,7 @@ let private sameReceiver (facts: System.Collections.Generic.Dictionary<ReceiverP
                         optional expr a.Value b.Value) x y
                 | SFunctionDecl(n,x),SFunctionDecl(m,y) -> equal <- n = m; fn x y
                 | SReturn x,SReturn y -> optional expr x y
+                | SDeferredReturn x,SDeferredReturn y -> equal <- x = y
                 | SIf(c,t,f),SIf(d,u,g) -> expr c d; many stmt t u; optional (many stmt) f g
                 | STry(x,c,f),STry(y,d,g) ->
                     many stmt x y
@@ -1315,6 +1316,9 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) = lower {
     | SReturn value ->
         let! valueExpr = optLower (lowerExpr ctx) value
         return lowerExit ctx (ExitReturn valueExpr)
+    | SDeferredReturn deferred ->
+        let! valueExpr = lowerExpr ctx (JsAstToJsIR.materializeDeferredReturn deferred)
+        return lowerExit ctx (ExitReturn valueExpr)
     | SThrow expr ->
         let! value = lowerExpr ctx expr
         return HL.Throw(0,[value])
@@ -1466,7 +1470,7 @@ let private checkTierBody scope body =
         match node with
         | Walk.Key(Private _) -> unsupported "private property"
         | Walk.Expression EThis -> readsReceiver <- true
-        | Walk.Expression(EVar name) when not (Set.contains name scope) -> unsupported "non-local binding: %s" name
+        | Walk.VariableRead name when not (Set.contains name scope) -> unsupported "non-local binding: %s" name
         | Walk.Expression(ERead(_, _, true) | ECall(_, _, _, _, true)) -> unsupported "optional access"
         | Walk.Expression(EAssign(EVar _, _)) -> ()
         | Walk.Expression(EAssign _) -> unsupported "non-binding assignment"

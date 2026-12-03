@@ -907,7 +907,7 @@ let private computeRestFrameReadNames (fn: FuncDef) =
         let mentionsCandidate target =
             not (Walk.run (Walk.single (Walk.Expression target)) (fun push node ->
                 match node with
-                | Walk.Expression(EVar name) -> not (Set.contains name candidates)
+                | Walk.VariableRead name -> not (Set.contains name candidates)
                 | Walk.Function _ -> true
                 | _ -> Walk.children push node; true))
 
@@ -915,7 +915,7 @@ let private computeRestFrameReadNames (fn: FuncDef) =
             Walk.run (Walk.body fn.Body) (fun push node ->
                 match node with
                 | Walk.Expression e when isAllowedRestRead e -> true
-                | Walk.Expression(EVar name) | Walk.Statement(SFunctionDecl(name, _)) ->
+                | Walk.VariableRead name | Walk.Statement(SFunctionDecl(name, _)) ->
                     not (Set.contains name candidates)
                 | Walk.Expression(EAssign(target, value)) ->
                     push (Walk.Expression value)
@@ -960,7 +960,7 @@ let private childFunctionReferencesAny names body =
         let fn = pending.Pop()
         found <- not (Walk.run (Walk.body fn.Body) (fun push node ->
             match node with
-            | Walk.Expression(EVar name) -> not (Set.contains name names)
+            | Walk.VariableRead name -> not (Set.contains name names)
             | Walk.Function _ -> true
             | _ -> Walk.children push node; true))
         if not found then addChildren fn.Body
@@ -970,7 +970,7 @@ let private collectEscapingFunctionRefs body =
     let mutable names = Set.empty
     Walk.run (Walk.body body) (fun push node ->
         match node with
-        | Walk.Expression(EVar name) -> names <- Set.add name names
+        | Walk.VariableRead name -> names <- Set.add name names
         | Walk.Function _ -> ()
         | Walk.Expression(ECall(EVar _, receiver, args, _, _)) ->
             receiver |> Option.iter (Walk.Expression >> push)
@@ -1007,7 +1007,7 @@ let private collectLayoutBodyInfo (body: Stmt list) =
     let collect node =
         match node with
         | Walk.Function fn -> childFns.Add fn
-        | Walk.Expression(EVar name) -> refs.Add name |> ignore
+        | Walk.VariableRead name -> refs.Add name |> ignore
         | Walk.Declaration d -> decls.Add d.Name |> ignore
         | Walk.Statement(SFunctionDecl(name, _)) -> decls.Add name |> ignore
         | Walk.Catch c -> Option.iter (fun name -> decls.Add name |> ignore) c.Binding
@@ -8265,6 +8265,14 @@ and private compileFunctionBodyIntoSlot
     (fn: FuncDef)
     (layout: FunctionLayout)
     (activationLazy: bool) = Emission (seq {
+    // Layout already saw the deferred binding reads. Before sizing this frame
+    // (eagerly or from the first-call stub), replace the sole return with the
+    // ordinary expression. Use that same body for emission and tier-up.
+    let fn =
+        match fn.Body with
+        | [SDeferredReturn deferred] ->
+            { fn with Body = [SReturn(Some(JsAstToJsIR.materializeDeferredReturn deferred))] }
+        | _ -> fn
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     // A generator is suspendable: one code blob, a normal entry and a resume entry
@@ -9423,6 +9431,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         | Some expr -> yield emitExpr jit emitter expr
         | None -> emitPushUndefinedInline emitter
         emitReturnTopValue jit emitter
+    | SDeferredReturn _ -> invalidOp "baseline return must be materialized before frame sizing"
     | SThrow expr ->
         yield emitExpr jit emitter expr
         emitThreadedCall emitter (getSemanticThrowWord jit)

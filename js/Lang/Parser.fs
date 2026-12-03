@@ -3,6 +3,8 @@ module Js.Lang.Parser
 
 open Js.Lang.Ast
 open Js.Lang.Lexer
+open System
+open System.Collections.Generic
 open System.Diagnostics
 
 type ParserState = {
@@ -19,6 +21,9 @@ type ParserState = {
     mutable MatchingParens: int array
     /// Token positions that may synthesize an `arguments` reference, built on demand.
     mutable ArgumentsTokens: int array
+    LazyPreparse: bool
+    mutable DeferredReturns: int
+    mutable DeferredReturnUnits: int
 }
 
 /// A typed parser computation whose continuation is resumed by the iterative
@@ -139,13 +144,15 @@ type private ProductionBuilder() =
 
 let private parseProduction = ProductionBuilder()
 
-let create (tokens: TokenInfo list) =
-    { Tokens = Array.ofList tokens; Pos = 0; OriginalInput = ""; SourceId = -1
-      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null }
+let private createState tokens input lazyPreparse =
+    { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1
+      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null
+      LazyPreparse = lazyPreparse; DeferredReturns = 0; DeferredReturnUnits = 0 }
+
+let create (tokens: TokenInfo list) = createState (Array.ofList tokens) "" false
 
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
-    { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1
-      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null }
+    createState tokens input false
 
 /// The arrow probe only needs the close of its opening parenthesis. Cache all
 /// pairs on first use so a run of nested groups never rescans the same prefix.
@@ -359,6 +366,25 @@ let private isAccessorPrefix info =
     | TIdent "get" | TIdent "set" -> isUnescapedWord 3 info
     | _ -> false
 
+[<Struct>]
+type private PrimaryAtom =
+    | NumberAtom of number: float
+    | StringAtom of text: string
+    | BoolAtom of boolean: bool
+    | NullAtom
+    | UndefinedAtom
+    | IdentifierAtom of name: string
+
+let private tryPrimaryAtom = function
+    | TNumber n -> ValueSome(NumberAtom n)
+    | TString s -> ValueSome(StringAtom s)
+    | TTrue -> ValueSome(BoolAtom true)
+    | TFalse -> ValueSome(BoolAtom false)
+    | TNull -> ValueSome NullAtom
+    | TUndefined -> ValueSome UndefinedAtom
+    | TIdent name -> ValueSome(IdentifierAtom name)
+    | _ -> ValueNone
+
 // ============================================================================
 // Combinators
 // ============================================================================
@@ -366,31 +392,143 @@ let private isAccessorPrefix info =
 /// Precedence is explicit so a single iterative pass handles all binary
 /// operators. Higher numbers bind more tightly; each tier associates left.
 let private tryBinaryOp = function
-    | TStar -> Some(Mul, 10)
-    | TSlash -> Some(Div, 10)
-    | TPercent -> Some(Mod, 10)
-    | TPlus -> Some(Add, 9)
-    | TMinus -> Some(Sub, 9)
-    | TLeftShift -> Some(Shl, 8)
-    | TRightShift -> Some(Shr, 8)
-    | TUnsignedRightShift -> Some(UShr, 8)
-    | TLt -> Some(Lt, 7)
-    | TGt -> Some(Gt, 7)
-    | TLe -> Some(Le, 7)
-    | TGe -> Some(Ge, 7)
-    | TIn -> Some(In, 7)
-    | TInstanceOf -> Some(InstanceOf, 7)
-    | TEq -> Some(Eq, 6)
-    | TNe -> Some(Ne, 6)
-    | TStrictEq -> Some(StrictEq, 6)
-    | TStrictNe -> Some(StrictNe, 6)
-    | TBitAnd -> Some(BitAnd, 5)
-    | TBitXor -> Some(BitXor, 4)
-    | TBitOr -> Some(BitOr, 3)
-    | TAnd -> Some(And, 2)
-    | TOr -> Some(Or, 1)
-    | TQuestionQuestion -> Some(NullCoalesce, 0)
-    | _ -> None
+    | TStar -> ValueSome(struct(Mul, 10))
+    | TSlash -> ValueSome(struct(Div, 10))
+    | TPercent -> ValueSome(struct(Mod, 10))
+    | TPlus -> ValueSome(struct(Add, 9))
+    | TMinus -> ValueSome(struct(Sub, 9))
+    | TLeftShift -> ValueSome(struct(Shl, 8))
+    | TRightShift -> ValueSome(struct(Shr, 8))
+    | TUnsignedRightShift -> ValueSome(struct(UShr, 8))
+    | TLt -> ValueSome(struct(Lt, 7))
+    | TGt -> ValueSome(struct(Gt, 7))
+    | TLe -> ValueSome(struct(Le, 7))
+    | TGe -> ValueSome(struct(Ge, 7))
+    | TIn -> ValueSome(struct(In, 7))
+    | TInstanceOf -> ValueSome(struct(InstanceOf, 7))
+    | TEq -> ValueSome(struct(Eq, 6))
+    | TNe -> ValueSome(struct(Ne, 6))
+    | TStrictEq -> ValueSome(struct(StrictEq, 6))
+    | TStrictNe -> ValueSome(struct(StrictNe, 6))
+    | TBitAnd -> ValueSome(struct(BitAnd, 5))
+    | TBitXor -> ValueSome(struct(BitXor, 4))
+    | TBitOr -> ValueSome(struct(BitOr, 3))
+    | TAnd -> ValueSome(struct(And, 2))
+    | TOr -> ValueSome(struct(Or, 1))
+    | TQuestionQuestion -> ValueSome(struct(NullCoalesce, 0))
+    | _ -> ValueNone
+
+let private isRawIdentifier (info: TokenInfo) (name: string) =
+    isUnescapedWord name.Length info
+    && (match name with "\\" | "#" | "@" -> false | _ -> true)
+
+let private isDeferredIdentifier info name =
+    isRawIdentifier info name
+    && (match name with
+        | "arguments" | "eval" | "get" | "set" | "with" | "debugger" | "enum"
+        | "implements" | "interface" | "package" | "private" | "protected" | "public" -> false
+        | _ -> true)
+
+/// The ordinary parameter parser has already checked the signature. Reject
+/// anything other than raw names, commas and the binding-list delimiters.
+let private hasDeferredHeader state fnStart =
+    let tokens = state.Tokens
+    let mutable index = fnStart + 1
+    let mutable simple = true
+    if tokens.[index].Token <> TLParen then
+        let fnName = tokens.[index]
+        simple <- match fnName.Token with TIdent name -> isDeferredIdentifier fnName name | _ -> false
+        index <- index + 1
+    index <- index + 1
+    let mutable firstFormal: string = null
+    let mutable others: HashSet<string> = null
+    while simple && index < state.Pos - 1 do
+        let info = tokens.[index]
+        match info.Token with
+        | TComma -> ()
+        | TIdent name when isDeferredIdentifier info name ->
+            if isNull firstFormal then firstFormal <- name
+            elif name = firstFormal then simple <- false
+            else
+                if isNull others then others <- HashSet<string>(StringComparer.Ordinal)
+                simple <- others.Add name
+        | _ -> simple <- false
+        index <- index + 1
+    simple
+
+let private traceDeferredReturns = Environment.GetEnvironmentVariable("JS_LAZY_PREPARSE_TRACE") = "1"
+
+let private traceDeferredReturn event (span: DeferredReturn) =
+    eprintfn "[lazy-preparse-trace] event=%s sourceUtf16=%d start=%d finish=%d"
+        event span.Source.Length span.Start span.Finish
+
+/// Recognize operands and their separators, not precedence. The admitted
+/// syntax cannot produce a call, a new scope, a binding, or a parser temporary.
+/// Failed probes leave the input and all ordinary parser state untouched.
+let private tryDeferredReturn state =
+    let tokens = state.Tokens
+    let returned = tokens.[state.Pos + 1]
+    let firstIndex = state.Pos + 2
+    let first = tokens.[firstIndex]
+    let source = state.OriginalInput
+    if returned.Line <> first.Line
+       || source.AsSpan(returned.EndOffset, first.Offset - returned.EndOffset).IndexOfAny('\r', '\u2028', '\u2029') >= 0 then
+        ValueNone
+    else
+        let mutable index = firstIndex
+        let mutable depth = 0
+        let mutable operand = true
+        let mutable scanning = true
+        let mutable firstReference: string = null
+        let mutable otherReferences = []
+        let mutable seen: HashSet<string> = null
+        while scanning do
+            let info = tokens.[index]
+            if operand then
+                match info.Token with
+                | TLParen -> depth <- depth + 1; index <- index + 1
+                | tok ->
+                    match tryPrimaryAtom tok with
+                    | ValueNone -> scanning <- false
+                    | ValueSome(IdentifierAtom name) when not (isDeferredIdentifier info name) -> scanning <- false
+                    | ValueSome atom ->
+                        match atom with
+                        | IdentifierAtom name ->
+                            if isNull firstReference then firstReference <- name
+                            elif name <> firstReference then
+                                if isNull seen then seen <- HashSet<string>(StringComparer.Ordinal)
+                                if seen.Add name then otherReferences <- name :: otherReferences
+                        | _ -> ()
+                        operand <- false
+                        index <- index + 1
+            else
+                match info.Token with
+                | TDot ->
+                    let property = tokens.[index + 1]
+                    match tryIdentifierName property.Token with
+                    | ValueSome name when isRawIdentifier property name -> index <- index + 2
+                    | _ -> scanning <- false
+                | TRParen when depth > 0 -> depth <- depth - 1; index <- index + 1
+                | tok ->
+                    match tryBinaryOp tok with
+                    // Leave short-circuit forms (and exponentiation's separate
+                    // production) on the eager path.
+                    | ValueNone | ValueSome(struct((And | Or | NullCoalesce), _)) -> scanning <- false
+                    | ValueSome _ -> operand <- true; index <- index + 1
+        if operand || depth <> 0 then ValueNone
+        else
+            let close = if tokens.[index].Token = TSemi then index + 1 else index
+            if tokens.[close].Token <> TRBrace then ValueNone
+            else
+                let span =
+                    { Source = source; Start = first.Offset; Finish = tokens.[index - 1].EndOffset
+                      References = if isNull firstReference then [] else firstReference :: List.rev otherReferences }
+                state.Pos <- close + 1
+                if traceDeferredReturns then
+                    state.DeferredReturns <- state.DeferredReturns + 1
+                    state.DeferredReturnUnits <- state.DeferredReturnUnits + span.Finish - span.Start
+                    traceDeferredReturn "admitted" span
+                ValueSome span
 
 let private tryCompoundOp = function
     | TPlusAssign -> Some AddAssign
@@ -575,6 +713,7 @@ let private astContains query (root: AstQueryFrame) =
                 if query = AwaitQuery || name <> "arguments" then pushExpr value
             | SExpr e | SThrow e | SExportDefault e -> pushExpr e
             | SReturn value -> Option.iter pushExpr value
+            | SDeferredReturn _ -> () // certified: no arguments binding, direct eval, or await
             | SBlock stmts | SSeq stmts -> pushStmts stmts
             | SWith(e, stmts) -> pushStmts stmts; pushExpr e
             | SIf(cond, yes, no) -> Option.iter pushStmt no; pushStmt yes; pushExpr cond
@@ -631,6 +770,7 @@ let private rewriteAst (rewrite: AstNode -> AstNode -> AstNode) includeAsyncArro
         | StmtNode stmt ->
             match stmt with
             | SVar(_, x) | SLet(_, x) | SReturn x -> oe x
+            | SDeferredReturn _ -> [] // ordinary functions have no replaceable parser temporaries here
             | SConst(_, x) | SSyntheticDecl(_, x) | SExpr x | SThrow x | SExportDefault x -> [e x]
             | SBlock body | SSeq body -> ss body
             | SWith(x, body) -> e x :: ss body
@@ -750,28 +890,33 @@ let private rewriteStmts rewrite includeAsyncArrow body =
     | _ -> failwith "Expected statement body"
 
 let rec private parsePrimary state =
-    match peek state with
-    | TNumber n -> advance state |> ignore; Completed(ENumber n)
-    | TBigInt digits ->
+    let tok = peek state
+    match tryPrimaryAtom tok with
+    | ValueSome(IdentifierAtom _) when checkAt state 1 TArrow -> parsePrimaryNested state
+    | ValueSome atom ->
         advance state |> ignore
-        Completed(EBuiltinCall("js_bigint_from_string", [EString digits]))
-    | TString s -> advance state |> ignore; Completed(EString s)
-    | TTrue -> advance state |> ignore; Completed(EBool true)
-    | TFalse -> advance state |> ignore; Completed(EBool false)
-    | TNull -> advance state |> ignore; Completed ENull
-    | TUndefined -> advance state |> ignore; Completed EUndefined
-    | TThis -> advance state |> ignore; Completed EThis
-    | TSuper -> advance state |> ignore; Completed(EVar "super")
-    | TIdent name when not (checkAt state 1 TArrow) ->
-        advance state |> ignore
-        Completed(EVar name)
-    | TFrom -> advance state |> ignore; Completed(EVar "from")
-    | TAs -> advance state |> ignore; Completed(EVar "as")
-    | TOf -> advance state |> ignore; Completed(EVar "of")
-    | TStatic -> advance state |> ignore; Completed(EVar "static")
-    | TTemplateNoSub(s, _) -> advance state |> ignore; Completed(EString s)
-    | TRegex(pattern, flags) -> advance state |> ignore; Completed(ERegex(pattern, flags))
-    | _ -> parsePrimaryNested state
+        Completed(
+            match atom with
+            | NumberAtom n -> ENumber n
+            | StringAtom s -> EString s
+            | BoolAtom b -> EBool b
+            | NullAtom -> ENull
+            | UndefinedAtom -> EUndefined
+            | IdentifierAtom name -> EVar name)
+    | ValueNone ->
+        match tok with
+        | TBigInt digits ->
+            advance state |> ignore
+            Completed(EBuiltinCall("js_bigint_from_string", [EString digits]))
+        | TThis -> advance state |> ignore; Completed EThis
+        | TSuper -> advance state |> ignore; Completed(EVar "super")
+        | TFrom -> advance state |> ignore; Completed(EVar "from")
+        | TAs -> advance state |> ignore; Completed(EVar "as")
+        | TOf -> advance state |> ignore; Completed(EVar "of")
+        | TStatic -> advance state |> ignore; Completed(EVar "static")
+        | TTemplateNoSub(s, _) -> advance state |> ignore; Completed(EString s)
+        | TRegex(pattern, flags) -> advance state |> ignore; Completed(ERegex(pattern, flags))
+        | _ -> parsePrimaryNested state
 and private parsePrimaryNested state = parseProduction {
     match! tryParseArrowFunction state with
     | Some arrowFn -> return arrowFn
@@ -838,8 +983,10 @@ and private parseRegexLiteral state =
     // So for TSlashAssign, the '=' is part of the pattern
     let startPos = if tokInfo.Token = TSlashAssign then pos - 1 else pos
     // Create a lexer state starting at startPos (after the '/')
-    let lexerState = { Input = input; Pos = startPos; Line = tokInfo.Line; Column = tokInfo.Column + 1
-                       TemplateBraceDepth = System.Collections.Generic.Stack<int>() }
+    let lexerState = Lexer.create input
+    lexerState.Pos <- startPos
+    lexerState.Line <- tokInfo.Line
+    lexerState.Column <- tokInfo.Column + 1
     let regexToken = Lexer.readRegexBody lexerState
     match regexToken with
     | TRegex(pattern, flags) ->
@@ -996,7 +1143,7 @@ and private parseFunctionExpr state = parseProduction {
     else
         let name = tryConsumeIdent state
         let! (parameters, defaults) = parseParametersWithDefaults state
-        let! body = parseBlock state
+        let! body = parseOrdinaryBody state fnStart
         let body = withFunctionSpan state fnStart body
         let parameters', body' = injectArguments state fnStart parameters (defaults @ body)
         return EFunction(name, parameters', body')
@@ -1375,7 +1522,7 @@ and private parseUnaryPrefixed state = parseProduction {
         | TMinus -> unary Neg
         | TNot -> unary Not
         | TTypeOf -> unary TypeOf
-        | TVoid -> unary Void
+        | TVoid -> unary UnaryOp.Void
         | TBitNot -> unary BitNot
         | TPlusPlus -> unary PreInc
         | TMinusMinus -> unary PreDec
@@ -1443,19 +1590,19 @@ and private parseBinary state =
     match parseExp state with
     | Completed first ->
         match tryBinaryOp (peek state) with
-        | None -> Completed first
-        | Some _ -> parseBinaryTail state first
+        | ValueNone -> Completed first
+        | ValueSome _ -> parseBinaryTail state first
     | _ as pending ->
         parseTask.Bind(pending, fun first ->
             match tryBinaryOp (peek state) with
-            | None -> Completed first
-            | Some _ -> parseBinaryTail state first)
+            | ValueNone -> Completed first
+            | ValueSome _ -> parseBinaryTail state first)
 
 and private parseBinaryTail state first =
-    let firstOp, firstPrecedence =
+    let struct(firstOp, firstPrecedence) =
         match tryBinaryOp (peek state) with
-        | Some item -> item
-        | None -> failwith "Expected binary operator"
+        | ValueSome item -> item
+        | ValueNone -> failwith "Expected binary operator"
     advance state |> ignore
     match parseExp state with
     | Completed second ->
@@ -1485,7 +1632,7 @@ and private parseBinaryRest state first firstOp firstPrecedence second = parsePr
             let leftIndex = operands.Count - 1
             operands.[leftIndex] <- EBinary(op, operands.[leftIndex], right)
         while next.IsSome do
-            let op, precedence = next.Value
+            let struct(op, precedence) = next.Value
             advance state |> ignore
             while operators.Count > 0 && snd operators.[operators.Count - 1] >= precedence do reduce()
             operators.Add(op, precedence)
@@ -1897,7 +2044,7 @@ and private parseFunctionExprOrDecl state = parseTask {
     else
         let name = tryConsumeIdent state
         let! (parameters, defaults) = parseParametersWithDefaults state
-        let! body = parseBlock state
+        let! body = parseOrdinaryBody state fnStart
         let parameters, body = injectArguments state fnStart parameters (defaults @ withFunctionSpan state fnStart body)
         return EFunction(name, parameters, body)
 }
@@ -1905,6 +2052,13 @@ and private parseFunctionExprOrDecl state = parseTask {
 // ============================================================================
 // Statement parsing
 // ============================================================================
+
+and private parseOrdinaryBody state fnStart =
+    if state.LazyPreparse && check state TLBrace && checkAt state 1 TReturn && hasDeferredHeader state fnStart then
+        match tryDeferredReturn state with
+        | ValueSome span -> Completed [SDeferredReturn span]
+        | ValueNone -> parseBlock state
+    else parseBlock state
 
 and private parseBlock state =
     expect state TLBrace
@@ -2326,7 +2480,7 @@ and private parseFunctionDecl state = parseProduction {
         match tryConsumeIdent state with
         | Some name ->
             let! (parameters, defaultStmts) = parseParametersWithDefaults state
-            let! body = parseBlock state
+            let! body = parseOrdinaryBody state fnStart
             let body = withFunctionSpan state fnStart body
             let (parameters', body') = injectArguments state fnStart parameters (defaultStmts @ body)
             return SFunction(name, parameters', body')
@@ -3046,13 +3200,23 @@ and private parseClassBody state className = parseTask {
     return allStmts
 }
 
+/// Materialize a certified slice using the very same expression grammar as eager parsing.
+let parseDeferredReturn (span: DeferredReturn) : Expr =
+    let tokens = Lexer.tokenizeRangeArray span.Source span.Start span.Finish
+    let state = createWithInputArray tokens span.Source
+    let expr = parseRun (parseExpr state)
+    expect state TEof
+    if traceDeferredReturns then traceDeferredReturn "materialized" span
+    expr
+
 let private parseSource moduleUrl (input: string) : Program =
     resetParserState ()
     let profile = System.Environment.GetEnvironmentVariable("JS_PARSER_PROFILE") = "1"
     let start = if profile then Stopwatch.GetTimestamp() else 0L
     let tokens = Lexer.tokenizeArray input
     let tokenizeDone = if profile then Stopwatch.GetTimestamp() else 0L
-    let state = createWithInputArray tokens input
+    let lazyPreparse = Environment.GetEnvironmentVariable("JS_LAZY_PREPARSE") = "1"
+    let state = createState tokens input lazyPreparse
     state.ModuleUrl <- moduleUrl
     let program = parseRun (manyUntilParse state TEof parseStmt)
     if profile then
@@ -3066,6 +3230,9 @@ let private parseSource moduleUrl (input: string) : Program =
             (toUs (parseDone - tokenizeDone))
             (toUs (parseDone - start))
             program.Length
+    if lazyPreparse && traceDeferredReturns then
+        eprintfn "[lazy-preparse] sourceUtf16=%d deferred=%d deferredUtf16=%d"
+            input.Length state.DeferredReturns state.DeferredReturnUnits
     if not state.UsesImportMeta then program
     else
         let metadata = intrinsicCall DefineData [EBuiltinCall("obj_create", [ENull]); EString "url"; EString moduleUrl.Value]
