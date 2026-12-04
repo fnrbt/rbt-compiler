@@ -9507,6 +9507,110 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "hidden_slot_set" quot.Raw
 
+// ---------------------------------------------------------------------------
+// THE FIXED LAYOUT OF A SHARED RECORD (an F# record the typed front-end builds as a JS object,
+// experiments/fcs-renderer/FSharpLayoutCompiler/TypedLower.fs "SHARED RECORDS"). Its N fields
+// are the first N hidden slots of the object, in declaration order, and its type mark is slot N:
+// hidden slot ids set in that order on an empty hidden storage give the dense indices 0..N, so the
+// front-end reads a field at a constant offset of the storage's property array, and a hidden
+// slot set or read by id (the QuoteLang runtime's own slots, appended after N) still resolves
+// through the hidden shape. The storage object never moves except in a collection, and its
+// property array grows by copying the dense prefix in order (hidden_slot_set), so the offsets
+// hold for the object's life.
+//
+// The hidden shape of "these N + 1 ids in this order" is known only once one record of the type
+// has been built: the first construction in a world sets the ids one by one (hidden_slot_set) and
+// records the resulting shape in a hidden-slot cache entry of the type
+// (`shared_record_layout_remember`); every later one gets an object whose storage already has
+// that shape and room for the N + 1 slots (`shared_record_alloc`), and the front-end stores the
+// values directly. A cache entry is the type's when its slot id is the type's mark slot id and the
+// cached shape's last slot is that id at index N; only that type's construction makes such a
+// shape. The world reset (Context.initNativeHiddenShapeTable) empties the cache with the shapes.
+// ---------------------------------------------------------------------------
+
+/// A fresh object (Object.prototype) for a shared record of `slotCount` hidden slots, the last
+/// one with the id `markSlotId`. With the type's hidden shape cached at `cacheIndex`, its hidden
+/// storage exists, has that shape and room for every slot (zero-filled); otherwise it has none.
+let createSharedRecordAllocBuiltin (ctxAddr: int64) : Builtin =
+    let _ = ctxAddr
+    let quot = <@
+        fun (cacheIndex: int64) (slotCount: int64) (markSlotId: int64) ->
+            let cachedShape =
+                if cacheIndex < 0L || cacheIndex >= hiddenSlotICEntryCapacity() || slotCount <= 0L || slotCount > 0xFF00L then
+                    0L
+                else
+                    let cacheEntry = hiddenSlotICEntry cacheIndex
+                    let shapeId = (cacheEntry .*-> fun e -> e.CachedShapeId) |> deref
+                    let cachedSlot = (cacheEntry .*-> fun e -> e.SlotId) |> deref
+                    if cachedSlot <> markSlotId || shapeId = 0L || shapeId = HiddenShapeLayout.EmptyShapeId
+                       || (shapeId >>> 8) >= (hiddenShapeCountPtr() |> deref) then
+                        0L
+                    else
+                        let entry = hiddenShapeEntry shapeId
+                        if (entry .*-> fun e -> e.SlotId) |> deref = markSlotId
+                           && (entry .*-> fun e -> e.SlotCount) |> deref = slotCount then
+                            shapeId
+                        else
+                            0L
+            let obj = obj_create_default 0L
+            if cachedShape = 0L then
+                obj
+            else
+                let storage = obj_create (Val 2)
+                // Room for the record's slots and a few of the runtime's own.
+                let capacity = slotCount + 8L
+                let propsBytes = (4L + capacity * 4L + 7L) &&& ~~~7L
+                let propsAbs = allocBytes propsBytes
+                store32i propsAbs (int32 (8L ||| (0x42L <<< 8) ||| (capacity <<< 16))) |> ignore
+                let storageHdr = heapPtr<JsObjectHeader> (int64 storage)
+                JsObject.propsRefPtr storageHdr *<- int32 (heapRef propsAbs)
+                (storageHdr .*-> fun h -> h.ShapeId) *<- int32 cachedShape
+                let objHdr = heapPtr<JsObjectHeader> (int64 obj)
+                (JsObject.hiddenStorageSlot objHdr .*-> fun s -> s.Value) *<- int32 storage
+                obj
+    @>
+    defineBuiltin "shared_record_alloc" quot.Raw
+
+/// After the first construction of a shared record type set its hidden slots one by one: 1 when
+/// `obj`'s hidden storage ends with the slot `markSlotId` and has room for it (the record's fixed
+/// layout), and its shape is then cached at `cacheIndex` for `shared_record_alloc`; 0 when not.
+let createSharedRecordLayoutRememberBuiltin (ctxAddr: int64) : Builtin =
+    let _ = ctxAddr
+    let quot = <@
+        fun (obj: int64) (cacheIndex: int64) (markSlotId: int64) ->
+            if obj = 0L || (obj &&& 7L) <> 0L then
+                0L
+            else
+                let objHdr = heapPtr<JsObjectHeader> obj
+                if int64 (JsObject.packed objHdr &&& 0xFF) <> 2L then
+                    0L
+                else
+                    let storage = int64 ((JsObject.hiddenStorageSlot objHdr .*-> fun s -> s.Value) |> deref)
+                    if storage = 0L || (storage &&& 7L) <> 0L then
+                        0L
+                    else
+                        let storageHdr = heapPtr<JsObjectHeader> storage
+                        let shapeId = int64 (JsObject.shapeId storageHdr)
+                        if int64 (JsObject.packed storageHdr &&& 0xFF) <> 2L
+                           || shapeId = 0L || shapeId = HiddenShapeLayout.EmptyShapeId
+                           || (shapeId >>> 8) >= (hiddenShapeCountPtr() |> deref) then
+                            0L
+                        else
+                            let entry = hiddenShapeEntry shapeId
+                            let denseIndex = (entry .*-> fun e -> e.DenseIndex) |> deref
+                            if (entry .*-> fun e -> e.SlotId) |> deref <> markSlotId
+                               || denseIndex >= JsObject.publicSlotCapacity storageHdr then
+                                0L
+                            else
+                                if cacheIndex >= 0L && cacheIndex < hiddenSlotICEntryCapacity() then
+                                    let cacheEntry = hiddenSlotICEntry cacheIndex
+                                    (cacheEntry .*-> fun e -> e.SlotId) *<- markSlotId
+                                    (cacheEntry .*-> fun e -> e.DenseIndex) *<- denseIndex
+                                    (cacheEntry .*-> fun e -> e.CachedShapeId) *<- shapeId
+                                1L
+    @>
+    defineLowLevelBuiltin "shared_record_layout_remember" quot.Raw
+
 let createPromiseGetStateAnyBuiltin () : Builtin =
     let promiseStateSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseState
     let quot = <@

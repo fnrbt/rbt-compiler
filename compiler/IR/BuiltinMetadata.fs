@@ -351,6 +351,8 @@ let private knownSharedAbiBuiltinNames =
         "hidden_slot_get"
         "hidden_slot_get_ic"
         "hidden_slot_set"
+        "shared_record_alloc"
+        "shared_record_layout_remember"
         "json_buffer_byte"
         "json_buffer_retain_slice"
         "program_result_begin"
@@ -771,6 +773,8 @@ let builtinRootArgMask (name: string) (argCount: int) =
             Some(only [0])
         | "hidden_slot_get" | "hidden_slot_get_ic" -> Some(only [0])
         | "hidden_slot_set" -> Some(only [0; 2])
+        | "shared_record_layout_remember" -> Some(only [0])
+        | "shared_record_alloc" -> Some(none())
         | "allocNumber"
         | "allocString"
         | "json_buffer_byte"
@@ -811,7 +815,7 @@ let resultRootKind (name: string) =
     // The checked allocators of the storage primitives: the new block.
     | "heap_slots_alloc" | "heap_bytes_alloc" -> ResultIsRoot
     // A JS tagged result may be either an immediate or a moving heap reference.
-    | "hidden_slot_get" | "hidden_slot_get_ic"
+    | "hidden_slot_get" | "hidden_slot_get_ic" | "shared_record_alloc"
     | "obj_create" | "obj_create_default" | "obj_get_prototype"
     | "obj_get_by_val" | "baseline_named_get" | "fn_apply"
     | "to_number" | "to_string" | "num_from_f64_bits" -> ResultIsRoot
@@ -837,6 +841,8 @@ let resultRootKind (name: string) =
     // The new slot index: an integer held across the collecting property-array growth.
     // As a root, a multiple of 8 reads as a heap offset and the collector rewrites it.
     | "objSetNamedObjectPropFillNewShape"
+    // 1 or 0: whether a shared record's hidden storage has its fixed layout.
+    | "shared_record_layout_remember"
     | "heap_abs_from_ref" -> ResultIsNonRoot
     | _ when Set.contains name knownNonRootDomResultBuiltinNames -> ResultIsNonRoot
     | _ when isStringScalarAccessBuiltinName name -> ResultIsNonRoot
