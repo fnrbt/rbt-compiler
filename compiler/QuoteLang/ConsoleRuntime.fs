@@ -18,6 +18,19 @@ let consoleGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.setGlobal name value |> ignore
             value
 
+        /// An error (an object with a string `message`) is written as `name: message`,
+        /// not `[object]`; other values are written as they are.
+        and formatted (value: JsHeap.Value) =
+            if JsHeap.kind value <> JsHeap.ValueKind.object then value
+            else
+                let message = JsHeap.getByStringInvokingAccessors value (JsHeap.stringLiteral "message")
+                if JsHeap.kind message <> JsHeap.ValueKind.string then value
+                else
+                    let name = JsHeap.getByStringInvokingAccessors value (JsHeap.stringLiteral "name")
+                    let label = if JsHeap.kind name = JsHeap.ValueKind.string then name else JsHeap.stringLiteral "Error"
+                    if JsHeap.stringLength message = 0L then label
+                    else JsHeap.concat (JsHeap.concat label (JsHeap.stringLiteral ": ")) message
+
         and writeArgs (_thisArg: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
@@ -25,7 +38,7 @@ let consoleGlobalsQuotation : Expr<JsHeap.Value> =
             while i < argc do
                 if i > 0L then
                     JsHeap.consoleLogSpace() |> ignore
-                JsHeap.consoleLogValue (JsArgs.at args i) |> ignore
+                JsHeap.consoleLogValue (formatted (JsArgs.at args i)) |> ignore
                 i <- i + 1L
             JsHeap.consoleLogNewline() |> ignore
             JsHeap.undefined()

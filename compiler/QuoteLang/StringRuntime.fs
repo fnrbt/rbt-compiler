@@ -400,6 +400,37 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let str = stringOf thisArg
             let searchArg = if argc > 0L then JsArgs.at args 0L else JsHeap.undefined()
             let replacementArg = if argc > 1L then JsArgs.at args 1L else JsHeap.undefined()
+            replaceIn str searchArg replacementArg
+
+        /// String.prototype.replaceAll: a RegExp search must be global (then it is
+        /// `replace`); a string search replaces every occurrence, left to right without
+        /// overlap (an empty one matches before every code unit and at the end).
+        and stringReplaceAll (thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let argc = JsArgs.count args
+            let str = stringOf thisArg
+            let searchArg = if argc > 0L then JsArgs.at args 0L else JsHeap.undefined()
+            let replacementArg = if argc > 1L then JsArgs.at args 1L else JsHeap.undefined()
+            if isRegex searchArg then
+                if regexIsGlobal searchArg then replaceIn str searchArg replacementArg
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "replaceAll must be called with a global RegExp"))
+            else
+                let searchText = stringOf searchArg
+                let searchLen = JsHeap.stringLength searchText
+                let strLen = JsHeap.stringLength str
+                let advance = if searchLen = 0L then 1L else searchLen
+                let parts = JsHeap.newArray 0L
+                let mutable appendStart = 0L
+                let mutable pos = findFrom str searchText 0L
+                while pos >= 0L do
+                    JsHeap.arrayPush parts (sliceByLength str appendStart (pos - appendStart)) |> ignore
+                    JsHeap.arrayPush parts (replacementText replacementArg (singleMatchArray searchText) str pos) |> ignore
+                    appendStart <- pos + searchLen
+                    pos <- if pos + advance > strLen then -1L else findFrom str searchText (pos + advance)
+                JsHeap.arrayPush parts (sliceByLength str appendStart (strLen - appendStart)) |> ignore
+                joinParts parts
+
+        and replaceIn (str: JsHeap.Value) (searchArg: JsHeap.Value) (replacementArg: JsHeap.Value) =
             if isRegex searchArg then
                 let isGlobalRegex = regexIsGlobal searchArg
                 if isGlobalRegex then
@@ -859,6 +890,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "replace")
                     (JsHeap.nameLiteral "String.prototype.replace")
                     stringReplace
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "replaceAll")
+                    (JsHeap.nameLiteral "String.prototype.replaceAll")
+                    stringReplaceAll
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "match")
                     (JsHeap.nameLiteral "String.prototype.match")
