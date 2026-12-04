@@ -72,6 +72,17 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             define target (JsHeap.nameLiteral "stack") (errorStackText nameText message) |> ignore
             target
 
+        // The prebuilt ReferenceError the baseline tier throws for a missing global: it stores
+        // the name in missingGlobalName before each throw, and message / stack read it, so the
+        // error says which binding ("x is not defined") instead of "Unresolved binding".
+        and referenceErrorMessage (thisArg: JsHeap.Value) =
+            let missing = JsHeap.get thisArg (JsHeap.nameLiteral "missingGlobalName")
+            if usable missing then JsHeap.concat (JsHeap.toString missing) (JsHeap.stringLiteral " is not defined")
+            else JsHeap.stringLiteral "Unresolved binding"
+
+        and referenceErrorStack (thisArg: JsHeap.Value) =
+            JsHeap.concat (JsHeap.stringLiteral "ReferenceError: ") (referenceErrorMessage thisArg)
+
         and constructError (thisArg: JsHeap.Value) (ctorName: JsHeap.Name) (nameText: JsHeap.Value) (fallbackProto: JsHeap.Value) (message: JsHeap.Value) =
             let target =
                 if isObjectLike thisArg then
@@ -81,8 +92,9 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             initError target nameText message
 
         and errorToString (thisArg: JsHeap.Value) =
-            let rawName = JsHeap.get thisArg (JsHeap.nameLiteral "name")
-            let rawMessage = JsHeap.get thisArg (JsHeap.nameLiteral "message")
+            // Get, not a raw slot read: name / message may be accessors (the prebuilt ReferenceError).
+            let rawName = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "name")
+            let rawMessage = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "message")
             let nameText =
                 if rawName = JsHeap.undefined() then
                     JsHeap.stringLiteral "Error"
@@ -232,6 +244,15 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                     obj
                     (JsHeap.stringLiteral "ReferenceError")
                     (JsHeap.stringLiteral "Unresolved binding")
+                |> fun obj ->
+                    JsHeap.deleteOwn obj (JsHeap.nameLiteral "message") |> ignore
+                    JsHeap.deleteOwn obj (JsHeap.nameLiteral "stack") |> ignore
+                    JsObjectDef.ofValue<ErrorBrand> obj
+                    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "message")
+                        (JsHeap.functionValue referenceErrorMessage (JsHeap.nameLiteral "ReferenceError.message.get")) false true
+                    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "stack")
+                        (JsHeap.functionValue referenceErrorStack (JsHeap.nameLiteral "ReferenceError.stack.get")) false true
+                    |> JsObjectDef.value
         // The pre-built RangeErrors of the no-argument throwers, in the order of
         // TypedPtr.PrebuiltRangeError (InvalidArrayLength, DataViewBounds,
         // InvalidStringLength, OutOfMemory). The three added ones carry `name` (one shared
