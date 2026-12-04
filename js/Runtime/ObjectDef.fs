@@ -1798,7 +1798,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             SlotCapacity = Some 16
             Properties = []
         }
-    ignore (defineBuiltinFunctionProperty2 jit reflectObj "get" PropertyFlags.method_ "obj_get_by_val")
+    ignore (defineBuiltinFunctionProperty3 jit reflectObj "get" PropertyFlags.method_ "reflect_get")
     ignore (defineBuiltinFunctionProperty3 jit reflectObj "set" PropertyFlags.method_ "reflect_set")
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "has" PropertyFlags.method_ "reflect_has")
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "deleteProperty" PropertyFlags.method_ "reflect_delete_property")

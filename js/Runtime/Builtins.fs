@@ -17524,6 +17524,24 @@ let createReflectHasBuiltin () : Builtin =
         Mode = None
     }
 
+/// Reflect.get(target, key, receiver): the value-key read, and for an accessor the getter
+/// called with the receiver as `this` (the target when no receiver is given). It used to
+/// be the bare read, which returns the accessor marker to a caller that must call the
+/// getter: Reflect.get of an accessor gave the marker, and every read through a Vue
+/// reactive proxy (a get trap forwarding to Reflect.get) of a getter gave undefined.
+let createReflectGetBuiltin (ctxAddr: int64) (invokeAccessorGetterAddr: int64) (getByValAddr: int64) : Builtin =
+    let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
+    let quot = <@
+        fun (target: Val) (key: Val) (receiver: Val) ->
+            let r = callIndirect2 getByValAddr (int64 target) (int64 key)
+            if r = 7L then
+                if (int64 receiver) <> 3L then
+                    store64i(ctxAddr + accessorThisObjOffset) (int64 receiver) |> ignore
+                callIndirect1 invokeAccessorGetterAddr 7L
+            else r
+    @>
+    defineBuiltin "reflect_get" quot.Raw
+
 let createReflectSetBuiltin () : Builtin =
     let target = Js.IR.Ident.genStated "target" ValueKind.Value
     let prop = Js.IR.Ident.genStated "prop" ValueKind.Value

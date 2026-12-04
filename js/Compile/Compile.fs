@@ -644,11 +644,11 @@ let private fnApplyBadTraceImpl (fnValue: int64) (thisArg: int64) (argsArray: in
             with ex ->
                 sprintf "read-error(0x%X,%s)" (uint64 bits) ex.Message
         eprintfn
-            "[fn-apply-bad] fn=%s this=%s args=%s env=%d"
+            "[fn-apply-bad] fn=%s this=%s args=%s caller=0x%X"
             (describe fnValue)
             (describe thisArg)
             (describe argsArray)
-            envArgCount
+            (uint64 envArgCount)
     | _ -> ()
     0L
 
@@ -5038,7 +5038,7 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
-    buf.Emit(X64.movRegReg Reg.RCX Reg.R15)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 8y)      // the caller's return address (names the call site)
     buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot fnApplyBadTraceSnapshotKey fnApplyBadTraceAddr)
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
@@ -6062,7 +6062,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
-    buf.Emit(X64.movRegReg Reg.RCX Reg.R15)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 8y)      // the caller's return address (names the call site)
     buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot fnApplyBadTraceSnapshotKey fnApplyBadTraceAddr)
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
@@ -6521,10 +6521,16 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     let thisDisp = getterThisOff - ctxSize
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)   // RCX = thisArg
 
-    // Validate getter fn looks like a heap-relative closure offset
-    buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
-    buf.Emit(andImm32 Reg.RAX 7)
-    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    // An accessor without a getter (defined with only a setter: the slot holds 0) or a
+    // getter that is not a heap reference reads as undefined. Vue's reactivity proxies
+    // read setter-only properties; fn_apply threw a TypeError for the 0.
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.testRegReg Reg.RBX Reg.RBX)
+    let jzNoGetterPos = buf.Position
+    buf.Emit(X64.jeRel32 0)                             // JE .getter_return (patch later)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RBX)
+    buf.Emit(andImm32 Reg.R10 7)
+    buf.Emit(X64.testRegReg Reg.R10 Reg.R10)
     let jnzBadGetterPos = buf.Position
     buf.Emit(X64.jneRel32 0)                            // JNE .getter_return (patch later)
     // Dispatch through fn_apply with no user arguments. This keeps accessor
@@ -6542,6 +6548,7 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.PatchInt32(jnzBadProxyGetterPos + 2, getterReturnPos - (jnzBadProxyGetterPos + 6))
     buf.PatchInt32(jzBadProxyGetterCodePos + 2, getterReturnPos - (jzBadProxyGetterCodePos + 6))
     buf.PatchInt32(jnzBadGetterPos + 2, getterReturnPos - (jnzBadGetterPos + 6))
+    buf.PatchInt32(jzNoGetterPos + 2, getterReturnPos - (jzNoGetterPos + 6))
     buf.PatchInt32(jmpToReturnPos + 1, getterReturnPos - (jmpToReturnPos + 5))
 
     // Accessor/proxy dispatch context is scratch for a single property
@@ -7455,6 +7462,7 @@ let initializeIC (jit: JitCompiler) =
             yield (b, List.length b.Parameters)
     ]
     compileSingleBuiltin jit (createReflectHasBuiltin()) 2 |> ignore
+    compileSingleBuiltin jit (createReflectGetBuiltin ctxAddr invokeAccessorGetterAddr (Js.Runtime.BuiltinRegistry.getAddress "obj_get_by_val")) 3 |> ignore
     // String(x) is ToString(x): compiled after the group so it reaches the coercing to_string.
     let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"
     compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr fnApplyAddr) 2 |> ignore
@@ -7679,6 +7687,17 @@ let createDocumentEntryThread (body: unit -> unit) =
     documentEntryThread <- thread
     thread
 
+/// Debugging aid (JS_RUN_TRACE_TYPEERROR_DIAG=1): pages that catch an error and log it (Vue,
+/// React) hide where it came from; the generated code records the property of the last
+/// failed read, printed with the console line that mentions a TypeError.
+let traceTypeErrorDiag (console: string) =
+    if console.Contains("TypeError") && System.Environment.GetEnvironmentVariable("JS_RUN_TRACE_TYPEERROR_DIAG") = "1" then
+        let hash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+        let name = if hash = 0L then "<none>" else Js.Runtime.StructuredClone.tryGetPropertyName hash |> Option.defaultValue (sprintf "hash=0x%X" (uint64 hash))
+        eprintfn "[typeerror-diag] prop=%s reason=%d retaddr=0x%X callsite=0x%X console=%s"
+            name (Js.IR.LowCodeGen.getTypeErrorReason()) (uint64 (Js.IR.LowCodeGen.getTypeErrorRetAddr()))
+            (uint64 (Js.IR.LowCodeGen.getTypeErrorCallSite())) (console.Trim())
+
 let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context allocation state with the heap before running JIT code.
     // R14 is loaded from the fixed compressed-pointer base. YoungFromBase and
@@ -7796,6 +7815,7 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
         Marshal.Copy(Js.Runtime.Context.consoleOutputPtr, consBytes, 0, consLen)
         let consStr = System.Text.Encoding.UTF8.GetString(consBytes, 0, consLen)
         Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos), 0L)
+        traceTypeErrorDiag consStr
         Js.Runtime.Context.consoleOutputSink consStr
     // Return raw JIT result (32-bit tagged value, zero-extended to int64)
     // Callers either truncate raw tagged bits or convert heap offsets to absolute pointers.
