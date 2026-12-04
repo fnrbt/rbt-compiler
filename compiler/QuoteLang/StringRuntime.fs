@@ -597,6 +597,20 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
             error
 
+        /// thisStringValue: a string, or a String wrapper's [[StringData]]. The native
+        /// toString read any receiver as a string's bytes.
+        and thisStringValue (thisArg: JsHeap.Value) =
+            if JsHeap.kind thisArg = JsHeap.ValueKind.string then thisArg
+            else
+                let stored =
+                    if JsHeap.kind thisArg = JsHeap.ValueKind.object then
+                        JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.primitiveValue
+                    else JsHeap.undefined()
+                if JsHeap.kind stored = JsHeap.ValueKind.string then stored
+                else
+                    JsHeap.throwValue
+                        (typeError (JsHeap.stringLiteral "String.prototype.toString requires that 'this' be a String"))
+
         and iteratorIdentity (thisArg: JsHeap.Value) =
             thisArg
 
@@ -720,7 +734,51 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         let stringProto = JsHeap.intrinsicStringPrototype()
         if usable stringProto then
+            // String(x) converts as the native constructor does (symbols included);
+            // `new String(x)` makes the receiver `new` created with String.prototype a
+            // wrapper: [[StringData]] and its own length.
+            let nativeStringCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "String")
+            let stringConstructor (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                let text =
+                    if JsArgs.count (JsArgs.current()) = 0L then JsHeap.stringLiteral ""
+                    else JsHeap.call1 nativeStringCtor (JsHeap.undefined()) value
+                if JsHeap.kind thisArg = JsHeap.ValueKind.object
+                   && JsHeap.prototypeOf thisArg = JsHeap.intrinsicStringPrototype()
+                   && JsHeap.kind (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.primitiveValue) = JsHeap.ValueKind.undefined then
+                    let text = if JsHeap.kind text = JsHeap.ValueKind.string then text else JsHeap.toString text
+                    JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.primitiveValue text |> ignore
+                    JsObjectDef.ofValue<StringPrototypeBrand> thisArg
+                    |> JsObjectDef.defineProperty (JsHeap.nameLiteral "length") (JsHeap.int (JsHeap.stringLength text)) false false false
+                    |> ignore
+                    thisArg
+                else text
+            let stringCtor = JsHeap.functionValue stringConstructor (JsHeap.nameLiteral "String")
+            JsObjectDef.ofValue<StringConstructorBrand> stringCtor
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "prototype") stringProto false false false
+            |> ignore
+            // The constructor's own static methods (String.raw, fromCodePoint, ...) carry over.
+            let statics = JsHeap.ownStringKeys nativeStringCtor
+            let mutable si = 0L
+            while si < JsHeap.arrayLength statics do
+                let key = JsHeap.arrayGet statics si
+                let keyText = JsHeap.toString key
+                if JsHeap.strictEquals keyText (JsHeap.stringLiteral "prototype") = JsHeap.bool false
+                   && JsHeap.strictEquals keyText (JsHeap.stringLiteral "length") = JsHeap.bool false
+                   && JsHeap.strictEquals keyText (JsHeap.stringLiteral "name") = JsHeap.bool false then
+                    JsHeap.setByValue stringCtor key (JsHeap.getByValue nativeStringCtor key) |> ignore
+                si <- si + 1L
+            JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "String") stringCtor |> ignore
+            JsHeap.setGlobal (JsHeap.nameLiteral "String") stringCtor |> ignore
             JsObjectDef.ofValue<StringPrototypeBrand> stringProto
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "constructor") stringCtor true false true
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toString")
+                    (JsHeap.nameLiteral "String.prototype.toString")
+                    thisStringValue
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "valueOf")
+                    (JsHeap.nameLiteral "String.prototype.valueOf")
+                    thisStringValue
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "at")
                     (JsHeap.nameLiteral "String.prototype.at")

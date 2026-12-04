@@ -504,6 +504,13 @@ let objectQuotation : Expr<JsHeap.Value> =
             let replacer = stateReplacer state
             if isCallable replacer then
                 value <- JsHeap.call2 replacer holder key value
+            // A Number / String / Boolean wrapper serialises as its primitive.
+            if JsHeap.kind value = JsHeap.ValueKind.object then
+                let stored = JsHeap.hiddenGet value JsHeap.HiddenSlot.primitiveValue
+                let storedKind = JsHeap.kind stored
+                if storedKind = JsHeap.ValueKind.number then value <- JsHeap.coerce_toPrimitive value 1L
+                elif storedKind = JsHeap.ValueKind.string then value <- JsHeap.toString value
+                elif storedKind = JsHeap.ValueKind.true_ || storedKind = JsHeap.ValueKind.false_ then value <- stored
             let kind = JsHeap.kind value
             if kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.function_ then
                 JsHeap.undefined()

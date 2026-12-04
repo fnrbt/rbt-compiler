@@ -3251,24 +3251,64 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             textContentSetter title value |> ignore
         JsHeap.undefined()
 
+    // An inert document on the DOM ring: a detached <html> with <head> and <body>, whose
+    // creates enqueue normally but whose nodes stay detached, which is exactly inert
+    // semantics (ShadyDOM parses template content through one of these; jQuery's start-up
+    // test writes body.innerHTML; DOMParser documents are read through body / querySelector).
+    let inertRoot (thisArg: JsHeap.Value) = JsHeap.get thisArg (JsHeap.nameLiteral "documentElement")
+    let inertQuerySelector (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
+        elementQuerySelector (inertRoot thisArg) selector
+    let inertQuerySelectorAll (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
+        queryAllToArray (inertRoot thisArg) 0L selector
+    let inertGetElementsByTagName (thisArg: JsHeap.Value) (tag: JsHeap.Value) =
+        queryAllToArray (inertRoot thisArg) 1L tag
+    let inertGetElementsByClassName (thisArg: JsHeap.Value) (cls: JsHeap.Value) =
+        queryAllToArray (inertRoot thisArg) 2L cls
+    let inertGetElementById (thisArg: JsHeap.Value) (idStr: JsHeap.Value) =
+        let selector =
+            JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "[id=\"") (JsHeap.toString idStr)) (JsHeap.stringLiteral "\"]")
+        elementQuerySelector (inertRoot thisArg) selector
+
+    let ringInertDocument () =
+        let document = JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "document")
+        let html = documentCreateElement document (JsHeap.stringLiteral "html")
+        let head = documentCreateElement document (JsHeap.stringLiteral "head")
+        let body = documentCreateElement document (JsHeap.stringLiteral "body")
+        elementAppendChild html head |> ignore
+        elementAppendChild html body |> ignore
+        JsObjectDef.ofValue<ThinDocumentBrand> (JsHeap.newObject ())
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElement") (JsHeap.nameLiteral "InertDocument.createElement") documentCreateElement
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElementNS") (JsHeap.nameLiteral "InertDocument.createElementNS") documentCreateElementNS
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTextNode") (JsHeap.nameLiteral "InertDocument.createTextNode") documentCreateTextNode
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createComment") (JsHeap.nameLiteral "InertDocument.createComment") documentCreateComment
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createDocumentFragment") (JsHeap.nameLiteral "InertDocument.createDocumentFragment") documentCreateDocumentFragment
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelector") (JsHeap.nameLiteral "InertDocument.querySelector") inertQuerySelector
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelectorAll") (JsHeap.nameLiteral "InertDocument.querySelectorAll") inertQuerySelectorAll
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByTagName") (JsHeap.nameLiteral "InertDocument.getElementsByTagName") inertGetElementsByTagName
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByClassName") (JsHeap.nameLiteral "InertDocument.getElementsByClassName") inertGetElementsByClassName
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementById") (JsHeap.nameLiteral "InertDocument.getElementById") inertGetElementById
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "documentElement") html
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "head") head
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "body") body
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "nodeType") (JsHeap.int 9L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "nodeName") (JsHeap.stringLiteral "#document")
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "namespaceURI") (JsHeap.stringLiteral "http://www.w3.org/1999/xhtml")
+        |> JsObjectDef.value
+
+    // On the ring a parsed document is an inert one with the markup parsed into its body
+    // (head content included: the fragment parser keeps title / meta / style elements).
     let domParserParseFromString (_thisArg: JsHeap.Value) (html: JsHeap.Value) (_mimeType: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) then vmCall2 (JsHeap.nameLiteral "parseHtml") (JsHeap.get vmOperations (JsHeap.nameLiteral "document")) (JsHeap.toString html)
-        else wrapNodeId (DomRing.handleToId (HostDom.id (HostDom.parseHtml (textChain html))))
+        else
+            let document = ringInertDocument ()
+            innerHtmlSetter (JsHeap.get document (JsHeap.nameLiteral "body")) html |> ignore
+            document
 
-    // document.implementation: createHTMLDocument returns an "inert document" —
-    // its creates enqueue normally but the nodes stay detached, which is exactly
-    // inert semantics (ShadyDOM parses template content through one of these).
     let implementationCreateHTMLDocument (_thisArg: JsHeap.Value) (_title: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) then
             vmCall2 (JsHeap.nameLiteral "parseHtml") (JsHeap.get vmOperations (JsHeap.nameLiteral "document"))
                 (JsHeap.stringLiteral "<!doctype html><html><head></head><body></body></html>")
-        else
-            JsObjectDef.ofValue<ThinDocumentBrand> (JsHeap.newObject ())
-            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElement") (JsHeap.nameLiteral "InertDocument.createElement") documentCreateElement
-            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElementNS") (JsHeap.nameLiteral "InertDocument.createElementNS") documentCreateElementNS
-            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTextNode") (JsHeap.nameLiteral "InertDocument.createTextNode") documentCreateTextNode
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "namespaceURI") (JsHeap.stringLiteral "http://www.w3.org/1999/xhtml")
-            |> JsObjectDef.value
+        else ringInertDocument ()
 
     let implementationObj =
         JsObjectDef.ofValue<ThinDocumentBrand> (JsHeap.newObject ())

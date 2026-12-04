@@ -85,7 +85,6 @@
     <Compile Include="QuoteLang\SymbolRuntime.fs" />
     <Compile Include="QuoteLang\UriRuntime.fs" />
     <Compile Include="QuoteLang\Compile.fs" />
-    <Compile Include="QuoteLang\BrowserCoreRuntime.fs" />
     <Compile Include="QuoteLang\ThinDomRuntime.fs" />
     <Compile Include="QuoteLang\BrowserNetworkRuntime.fs" />
     <Compile Include="QuoteLang\BrowserWebRtcRuntime.fs" />

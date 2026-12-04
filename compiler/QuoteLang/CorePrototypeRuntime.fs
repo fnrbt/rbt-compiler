@@ -98,14 +98,43 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
             let toStringFn = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "toString")
             JsHeap.call toStringFn thisArg (JsHeap.newArray 0L)
 
+        /// thisBooleanValue: a boolean, or a Boolean wrapper's [[BooleanData]].
+        and thisBoolean (thisArg: JsHeap.Value) =
+            let kind = JsHeap.kind thisArg
+            if kind = JsHeap.ValueKind.true_ || kind = JsHeap.ValueKind.false_ then thisArg
+            else
+                let stored =
+                    if kind = JsHeap.ValueKind.object then JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.primitiveValue
+                    else JsHeap.undefined()
+                let storedKind = JsHeap.kind stored
+                if storedKind = JsHeap.ValueKind.true_ || storedKind = JsHeap.ValueKind.false_ then stored
+                else
+                    let typeError = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "TypeError")
+                    JsHeap.throwValue
+                        (JsHeap.call1 typeError (JsHeap.undefined())
+                            (JsHeap.stringLiteral "Boolean.prototype method requires that 'this' be a Boolean"))
+
         and booleanToString (thisArg: JsHeap.Value) =
-            if truthy thisArg then
+            if thisBoolean thisArg = JsHeap.bool true then
                 JsHeap.stringLiteral "true"
             else
                 JsHeap.stringLiteral "false"
 
         and booleanValueOf (thisArg: JsHeap.Value) =
-            JsHeap.bool (truthy thisArg)
+            thisBoolean thisArg
+
+        /// Boolean(x) is ToBoolean(x); `new Boolean(x)` makes the receiver `new` created with
+        /// Boolean.prototype a wrapper holding it.
+        and booleanConstructor (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let result =
+                if JsHeap.kind value = JsHeap.ValueKind.bigint then JsHeap.bool (JsHeap.bi_float_bits value <> 0L)
+                else JsHeap.bool (truthy value)
+            if JsHeap.kind thisArg = JsHeap.ValueKind.object
+               && JsHeap.prototypeOf thisArg = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Boolean")) (JsHeap.nameLiteral "prototype")
+               && JsHeap.kind (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.primitiveValue) = JsHeap.ValueKind.undefined then
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.primitiveValue result |> ignore
+                thisArg
+            else result
 
         and objectKeys (_thisArg: JsHeap.Value) (obj: JsHeap.Value) =
             JsHeap.ownEnumerableStringKeys obj
@@ -180,10 +209,18 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
             |> ignore
 
-        let booleanCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Boolean")
-        let booleanProto = JsHeap.get booleanCtor (JsHeap.nameLiteral "prototype")
+        let nativeBooleanCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Boolean")
+        let booleanProto = JsHeap.get nativeBooleanCtor (JsHeap.nameLiteral "prototype")
         if not (isUndefinedOrNull booleanProto) then
+            let booleanCtor = JsHeap.functionValue booleanConstructor (JsHeap.nameLiteral "Boolean")
+            JsObjectDef.ofValue<CorePrototypeBrand> booleanCtor
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "prototype") booleanProto false false false
+            |> JsObjectDef.value
+            |> ignore
+            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "Boolean") booleanCtor |> ignore
+            JsHeap.setGlobal (JsHeap.nameLiteral "Boolean") booleanCtor |> ignore
             JsObjectDef.ofValue<CorePrototypeBrand> booleanProto
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "constructor") booleanCtor true false true
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "toString")
                 (JsHeap.nameLiteral "Boolean.prototype.toString")

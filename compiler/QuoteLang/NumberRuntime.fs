@@ -53,15 +53,24 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 let absInt = if asInt < 0L then -asInt else asInt
                 absInt <= 9007199254740991L
 
-        and numberConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+        and numberConstructor (thisArg: JsHeap.Value) (_value: JsHeap.Value) =
             let args = JsArgs.current()
-            if JsArgs.count args = 0L then
-                JsHeap.int 0L
-            else
-                let value = JsHeap.coerce_toPrimitive (JsArgs.at args 0L) 1L
-                if JsHeap.kind value = JsHeap.ValueKind.bigint then
-                    JsHeap.numberFromFloat64Bits (JsHeap.bi_float_bits value)
-                else JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
+            let number =
+                if JsArgs.count args = 0L then
+                    JsHeap.int 0L
+                else
+                    let value = JsHeap.coerce_toPrimitive (JsArgs.at args 0L) 1L
+                    if JsHeap.kind value = JsHeap.ValueKind.bigint then
+                        JsHeap.numberFromFloat64Bits (JsHeap.bi_float_bits value)
+                    else JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
+            // `new Number(x)`: the receiver is the fresh object `new` made with
+            // Number.prototype; it becomes the wrapper (as Date's constructor does).
+            if JsHeap.kind thisArg = JsHeap.ValueKind.object
+               && JsHeap.prototypeOf thisArg = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Number")) (JsHeap.nameLiteral "prototype")
+               && JsHeap.kind (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.primitiveValue) = JsHeap.ValueKind.undefined then
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.primitiveValue number |> ignore
+                thisArg
+            else number
 
         and numberIsNaN (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             if JsHeap.kind value = JsHeap.ValueKind.number then
@@ -101,27 +110,37 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 elif not (isFiniteBits bits) then -1000000L
                 else Float.toInt bits
 
-        /// thisNumberValue: a Number wrapper object formats as its number.
+        /// thisNumberValue: a number, or a Number wrapper's [[NumberData]]; anything else
+        /// is a TypeError (converting it would call valueOf, which comes back here).
         and thisNumber (thisArg: JsHeap.Value) =
             if JsHeap.kind thisArg = JsHeap.ValueKind.number then
                 thisArg
             else
-                JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
+                let stored =
+                    if JsHeap.kind thisArg = JsHeap.ValueKind.object then
+                        JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.primitiveValue
+                    else JsHeap.undefined()
+                if JsHeap.kind stored = JsHeap.ValueKind.number then stored
+                else
+                    let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "TypeError")
+                    JsHeap.throwValue
+                        (JsHeap.call1 ctor (JsHeap.undefined())
+                            (JsHeap.stringLiteral "Number.prototype method requires that 'this' be a Number"))
 
         and numberToString (thisArg: JsHeap.Value) (radix: JsHeap.Value) =
             if isUndefined radix then
-                JsHeap.toString thisArg
+                JsHeap.toString (thisNumber thisArg)
             else
                 let r = integerArgument radix
                 if r < 2L || r > 36L then
                     JsHeap.throwValue (rangeError (JsHeap.stringLiteral "toString() radix must be between 2 and 36"))
                 elif r = 10L then
-                    JsHeap.toString thisArg
+                    JsHeap.toString (thisNumber thisArg)
                 else
                     JsHeap.numberToStringRadix (thisNumber thisArg) (JsHeap.int r)
 
         and numberToLocaleString (thisArg: JsHeap.Value) =
-            JsHeap.toString thisArg
+            JsHeap.toString (thisNumber thisArg)
 
         and numberToFixed (thisArg: JsHeap.Value) (digits: JsHeap.Value) =
             let fractionDigits = integerArgument digits
@@ -156,10 +175,7 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.numberFormat number JsHeap.NumFormatMode.exponential f
 
         and numberValueOf (thisArg: JsHeap.Value) =
-            if JsHeap.kind thisArg = JsHeap.ValueKind.number then
-                thisArg
-            else
-                JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
+            thisNumber thisArg
 
         and bigIntError (prototypeSlot: int64) (message: JsHeap.Value) =
             let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics

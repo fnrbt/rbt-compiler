@@ -438,6 +438,9 @@ module HiddenSlot =
     let intersectionObserverCallback = 46L
     let intersectionObserverState = 47L
     let intersectionEntryData = 214L
+    /// [[NumberData]] / [[StringData]] / [[BooleanData]] of a primitive wrapper object
+    /// (`new Number(5)`, `new String('a')`, `new Boolean(false)`).
+    let primitiveValue = 215L
     let mediaSource = 48L
     let mediaSourceOwner = 50L
     let urlSearchParamsEntries = 51L
