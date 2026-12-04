@@ -5335,7 +5335,7 @@ let compileJsArrayOfAdapter (jit: JitCompiler) : int64 =
 /// Install an export builtin which turns a curried internal closure
 /// (receiver -> argument-array -> result) into an ordinary JS function.
 /// The name of the builtin is supplied by the language pack.
-let private compileCurriedCallbackExportCore (jit: JitCompiler) (builtinName: string) : unit =
+let private compileCurriedCallbackExportCore (jit: JitCompiler) (builtinName: string) (fixedArgs: int option) : unit =
     let arrAlloc = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
     let arrPush = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
     let create = Js.Runtime.BuiltinRegistry.getAddress "closure_create1_val"
@@ -5361,57 +5361,102 @@ let private compileCurriedCallbackExportCore (jit: JitCompiler) (builtinName: st
     body.Emit([| 0xEBuy; 0xF3uy |])
     body.Emit(movReg32MemDisp8 Reg.RAX Reg.RAX 20y)
     body.Emit(movMemDisp8Reg Reg.RBP closureDisp Reg.RAX)
-    body.Emit(X64.movImm64 Reg.RAX 1UL)
-    emitAdapterSaveR13BeforeRawArgs body 1
-    body.Emit(X64.push Reg.RAX)
-    emitAdapterRawCallAfterArgs body arrAlloc 1
-    body.Emit(movMemDisp8Reg Reg.RBP argsDisp Reg.RAX)
-    // Index 0 of the JS argument area is the exported function's environment.
-    body.Emit(X64.movImm64 Reg.RAX 1UL)
-    body.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.RAX)
-    let loop = body.Position
-    body.Emit(movRegMemDisp8 Reg.R10 Reg.RBP indexDisp)
-    body.Emit(movRegMemDisp8 Reg.R11 Reg.RBP 24y)
-    body.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
-    let doneJump = body.Position
-    body.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])
-    body.Emit(leaRegSib Reg.RDI Reg.RBP Reg.R10 8)
-    body.Emit(X64.addImm32 Reg.RDI 32)
-    body.Emit(movRegMem Reg.RDX Reg.RDI)
-    body.Emit(movRegMemDisp8 Reg.R13 Reg.RBP argsDisp)
-    emitAdapterSaveR13BeforeRawArgs body 2
-    body.Emit(X64.push Reg.RDX)
-    body.Emit(X64.push Reg.R13)
-    emitAdapterRawCallAfterArgs body arrPush 2
-    body.Emit(movRegMemDisp8 Reg.R10 Reg.RBP indexDisp)
-    body.Emit(X64.addImm32 Reg.R10 1)
-    body.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.R10)
-    body.Emit(X64.jmpRel32 (loop - (body.Position + 5)))
-    body.PatchInt32(doneJump + 2, body.Position - (doneJump + 6))
-    // The F# front-end flattens the curried arrow chain into one call.
-    body.Emit(movRegMemDisp8 Reg.RAX Reg.RBP closureDisp)
-    body.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-    body.Emit(X64.addRegReg Reg.RSI Reg.R14)
-    body.Emit(movReg32MemDisp8 Reg.RSI Reg.RSI 4y)
-    body.Emit(andImm32 Reg.RSI -8)
-    body.Emit(X64.movImm64 Reg.RDX table)
-    body.Emit(X64.addRegReg Reg.RSI Reg.RDX)
-    body.Emit(movRegMem Reg.RSI Reg.RSI)
-    body.Emit(movRegMemDisp8 Reg.RDX Reg.RBP argsDisp)
-    body.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 16y)
-    emitAdapterSaveR13BeforeRawArgs body 3
-    body.Emit(X64.push Reg.RDX)
-    body.Emit(X64.push Reg.RCX)
-    body.Emit(X64.push Reg.RAX)
-    emitReloadAllocPtrForAdapter body
-    body.Emit(X64.callReg Reg.RSI)
-    body.Emit(X64.movsxd Reg.RAX)
-    body.Emit(X64.addImm32 Reg.RSP 24)
-    body.Emit(X64.pop Reg.R13)
-    body.Emit(X64.addImm32 Reg.RSP 8)
-    emitPublishAllocPtrFromAdapter body
-    emitAdapterPopRootFramesAndReturn body
-    let code = writeExternalPerfMappedBuffer jit "compile_curried_callback_invoker" body
+    match fixedArgs with
+    | Some count ->
+        // Fixed arity: the JS arguments go straight into the call, `undefined` for the missing
+        // ones and extras dropped; nothing is allocated, so nothing is held across a collection.
+        // [rbp+24] counts the argument area including index 0, the environment; user argument
+        // i is at [rbp+40+8i]. The callee's parameters, in order: closure, receiver, the number
+        // of arguments given (a Smi: WebIDL's "too few arguments" check), a0 ... aN-1.
+        let pushed = count + 3
+        body.Emit(movRegMemDisp8 Reg.RAX Reg.RBP closureDisp)
+        body.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        body.Emit(X64.addRegReg Reg.RSI Reg.R14)
+        body.Emit(movReg32MemDisp8 Reg.RSI Reg.RSI 4y)
+        body.Emit(andImm32 Reg.RSI -8)
+        body.Emit(X64.movImm64 Reg.RDX table)
+        body.Emit(X64.addRegReg Reg.RSI Reg.RDX)
+        body.Emit(movRegMem Reg.RSI Reg.RSI)
+        emitAdapterSaveR13BeforeRawArgs body pushed
+        for index in count - 1 .. -1 .. 0 do
+            body.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+            body.Emit(movRegMemDisp8 Reg.R10 Reg.RBP 24y)
+            body.Emit(X64.movImm64 Reg.R11 (uint64 (index + 1)))
+            body.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
+            let missing = body.Position
+            body.Emit([| 0x0Fuy; 0x8Euy; 0uy; 0uy; 0uy; 0uy |])        // jle: argument absent
+            body.Emit(movRegMemDisp8 Reg.RDX Reg.RBP (sbyte (40 + 8 * index)))
+            body.PatchInt32(missing + 2, body.Position - (missing + 6))
+            body.Emit(X64.push Reg.RDX)
+        body.Emit(movRegMemDisp8 Reg.RDX Reg.RBP 24y)
+        body.Emit(X64.subImm32 Reg.RDX 1)
+        body.Emit(X64.shlImm Reg.RDX 3)
+        body.Emit(X64.orImm32 Reg.RDX (int32 Js.IR.Types.Tag.Smi))
+        body.Emit(X64.push Reg.RDX)
+        body.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 16y)
+        body.Emit(X64.push Reg.RCX)
+        body.Emit(movRegMemDisp8 Reg.RAX Reg.RBP closureDisp)
+        body.Emit(X64.push Reg.RAX)
+        emitReloadAllocPtrForAdapter body
+        body.Emit(X64.callReg Reg.RSI)
+        body.Emit(X64.movsxd Reg.RAX)
+        body.Emit(X64.addImm32 Reg.RSP (pushed * 8))
+        body.Emit(X64.pop Reg.R13)
+        if (pushed &&& 1) = 1 then body.Emit(X64.addImm32 Reg.RSP 8)
+        emitPublishAllocPtrFromAdapter body
+        emitAdapterPopRootFramesAndReturn body
+    | None ->
+        body.Emit(X64.movImm64 Reg.RAX 1UL)
+        emitAdapterSaveR13BeforeRawArgs body 1
+        body.Emit(X64.push Reg.RAX)
+        emitAdapterRawCallAfterArgs body arrAlloc 1
+        body.Emit(movMemDisp8Reg Reg.RBP argsDisp Reg.RAX)
+        // Index 0 of the JS argument area is the exported function's environment.
+        body.Emit(X64.movImm64 Reg.RAX 1UL)
+        body.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.RAX)
+        let loop = body.Position
+        body.Emit(movRegMemDisp8 Reg.R10 Reg.RBP indexDisp)
+        body.Emit(movRegMemDisp8 Reg.R11 Reg.RBP 24y)
+        body.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
+        let doneJump = body.Position
+        body.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])
+        body.Emit(leaRegSib Reg.RDI Reg.RBP Reg.R10 8)
+        body.Emit(X64.addImm32 Reg.RDI 32)
+        body.Emit(movRegMem Reg.RDX Reg.RDI)
+        body.Emit(movRegMemDisp8 Reg.R13 Reg.RBP argsDisp)
+        emitAdapterSaveR13BeforeRawArgs body 2
+        body.Emit(X64.push Reg.RDX)
+        body.Emit(X64.push Reg.R13)
+        emitAdapterRawCallAfterArgs body arrPush 2
+        body.Emit(movRegMemDisp8 Reg.R10 Reg.RBP indexDisp)
+        body.Emit(X64.addImm32 Reg.R10 1)
+        body.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.R10)
+        body.Emit(X64.jmpRel32 (loop - (body.Position + 5)))
+        body.PatchInt32(doneJump + 2, body.Position - (doneJump + 6))
+        // The F# front-end flattens the curried arrow chain into one call.
+        body.Emit(movRegMemDisp8 Reg.RAX Reg.RBP closureDisp)
+        body.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        body.Emit(X64.addRegReg Reg.RSI Reg.R14)
+        body.Emit(movReg32MemDisp8 Reg.RSI Reg.RSI 4y)
+        body.Emit(andImm32 Reg.RSI -8)
+        body.Emit(X64.movImm64 Reg.RDX table)
+        body.Emit(X64.addRegReg Reg.RSI Reg.RDX)
+        body.Emit(movRegMem Reg.RSI Reg.RSI)
+        body.Emit(movRegMemDisp8 Reg.RDX Reg.RBP argsDisp)
+        body.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 16y)
+        emitAdapterSaveR13BeforeRawArgs body 3
+        body.Emit(X64.push Reg.RDX)
+        body.Emit(X64.push Reg.RCX)
+        body.Emit(X64.push Reg.RAX)
+        emitReloadAllocPtrForAdapter body
+        body.Emit(X64.callReg Reg.RSI)
+        body.Emit(X64.movsxd Reg.RAX)
+        body.Emit(X64.addImm32 Reg.RSP 24)
+        body.Emit(X64.pop Reg.R13)
+        body.Emit(X64.addImm32 Reg.RSP 8)
+        emitPublishAllocPtrFromAdapter body
+        emitAdapterPopRootFramesAndReturn body
+    let code = writeExternalPerfMappedBuffer jit (match fixedArgs with Some n -> sprintf "compile_fixed%d_callback_invoker" n | None -> "compile_curried_callback_invoker") body
     let index = Js.Runtime.FuncTable.register code
 
     // This entry is a normal builtin, not a JS call. Publish name and callback
@@ -5473,14 +5518,24 @@ let private compileCurriedCallbackExportCore (jit: JitCompiler) (builtinName: st
 /// A snapshot restores both this builtin and its invoker's FuncTable slot.
 /// Reuse the restored pair: compiled callers and existing function objects
 /// retain the original slot index even when the JIT segments were relocated.
-let compileCurriedCallbackExport (jit: JitCompiler) (builtinName: string) : unit =
+let private compileCallbackExport (jit: JitCompiler) (builtinName: string) (fixedArgs: int option) : unit =
     let alreadyInJit =
         match Js.Runtime.BuiltinRegistry.tryGet builtinName with
         | Some builtin ->
             jit.ContainsExecAddress builtin.Address
         | None -> false
     if not alreadyInJit then
-        compileCurriedCallbackExportCore jit builtinName
+        compileCurriedCallbackExportCore jit builtinName fixedArgs
+
+/// The callback receives the receiver and an array of the arguments.
+let compileCurriedCallbackExport (jit: JitCompiler) (builtinName: string) : unit =
+    compileCallbackExport jit builtinName None
+
+/// The callback receives the receiver, the number of arguments given (a Smi) and exactly
+/// `count` arguments (undefined when absent).
+let compileFixedArityCallbackExport (jit: JitCompiler) (builtinName: string) (count: int) : unit =
+    if count < 0 || count > 6 then invalidArg "count" "fixed-arity exports take 0 to 6 arguments"
+    compileCallbackExport jit builtinName (Some count)
 
 let mutable private boundCallInvokerCode: int64 option = None
 let mutable private boundCallInvokerFuncIdxSmi: int32 option = None
