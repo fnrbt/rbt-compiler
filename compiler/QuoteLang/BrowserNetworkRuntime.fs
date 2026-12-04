@@ -3052,7 +3052,9 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
             JsHeap.set ev (JsHeap.nameLiteral "scrollY") (JsHeap.int (HostEvent.f32i 16L)) |> ignore
             dispatch target ev |> ignore
         elif typ = 24L then
-            let target = wrapHandle (HostEvent.i32 4L)
+            // Handle 0 is the window (popstate / hashchange of a fragment navigation).
+            let h = HostEvent.i32 4L
+            let target = if h = 0L then JsHeap.globalThis() else wrapHandle h
             let flags = HostEvent.u16 12L
             let eventType = payloadUtf8 14L
             let nameLen = HostEvent.u16 14L
