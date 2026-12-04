@@ -1066,6 +1066,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let icByteOffsetOffset = 16L  // PolyICData.Entry0.ByteOffset
     let icProtoValidityOffset = 20L  // PolyICData.Entry0.ProtoValidity
     let icReceiverProtoOffset = 24L  // MonoIC inherited-hit receiver [[Prototype]] guard
+    let icAccessorFlagOffset = 28L  // MonoIC inherited-hit kind: 0 = cached data value, 1 = cached getter function
+    let objDynMapRefOffsetIC = Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
+    let validityCellLimitOffset = Js.Runtime.Context.ContextOffsets.ValidityCellLimit
     let icEntryCountOffset = 0L
     let icStateOffset = 4L
     let icEntry0Offset = 8L
@@ -1262,7 +1265,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         else 3L
                     store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
 
-            let cacheEntry0 (shapeId: int64) (byteOrValue: int64) (protoValidity: int64) (receiverProto: int64) =
+            let cacheEntry0 (shapeId: int64) (byteOrValue: int64) (protoValidity: int64) (receiverProto: int64) (accessorFlag: int64) =
                 if icAddrOk <> 0L then
                     store32i(icDataAddr + icEntryCountOffset) 1 |> ignore
                     store32i(icDataAddr + icStateOffset) 1 |> ignore
@@ -1270,6 +1273,85 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     store32i(icDataAddr + icByteOffsetOffset) (int32 byteOrValue) |> ignore
                     store32i(icDataAddr + icProtoValidityOffset) (int32 protoValidity) |> ignore
                     store32i(icDataAddr + icReceiverProtoOffset) (int32 receiverProto) |> ignore
+                    store32i(icDataAddr + icAccessorFlagOffset) (int32 accessorFlag) |> ignore
+
+            // The validity cell of an inherited hit. Every prototype from the first one
+            // (firstAbs: the receiver's [[Prototype]], or the primitive's prototype) up to
+            // and including the holder (holderAbs) gets the same cell in its shape, so a
+            // transition, a write, a dynamic-map insertion or a [[Prototype]] change on ANY
+            // of them (each zeroes its shape's cell) invalidates the entry; a cell only on
+            // the holder missed a shadowing property added to an intermediate prototype.
+            // An existing live cell is reused; another live cell met on the way is zeroed
+            // (the entries that used it miss once and re-cache on the merged cell). Returns
+            // the cell's byte offset, or 0: not cacheable (a prototype that is not an
+            // ordinary object, a proxy, a broken chain, or no cell left).
+            let chainValidityCell (firstAbs: int64) (holderAbs: int64) =
+                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                let stBase = load64i(ctxAddr + shapeTableOffset)
+                let hbC = load64i(ctxAddr + heapBaseOffset)
+                let mutable cell = 0L
+                let mutable ok = 1L
+                let mutable cur = firstAbs
+                let mutable walking = 1L
+                let mutable depth = 0L
+                while walking > 0L do
+                    let mutable h = int64 (load32int cur) &&& 0xFFL
+                    while h = 7L do
+                        cur <- int64 (load32i(cur + 4L)) + hbC
+                        h <- int64 (load32int cur) &&& 0xFFL
+                    if h <> 2L || depth > 64L then
+                        ok <- 0L
+                        walking <- 0L
+                    else
+                        let desc = stBase + (int64 (load32i(cur + 4L)) >>> 8) * shapeDescSize
+                        let flags = int64 (load32int(desc + flagsOffset))
+                        let idx = int64 (load32int(desc + validityCellIdxFieldOffset))
+                        if (flags &&& 2L) <> 0L then
+                            ok <- 0L
+                            walking <- 0L
+                        else
+                            if cell = 0L && idx > 0L && int64 (load32int(vcBase + idx)) > 0L then
+                                cell <- idx
+                            if cur = holderAbs then
+                                walking <- 0L
+                            elif (flags &&& 1L) <> 1L then
+                                ok <- 0L
+                                walking <- 0L
+                            else
+                                let nextRaw = int64 (load32i(int64 (load32i(cur + 8L)) + hbC + 4L))
+                                if (nextRaw &&& 7L) <> 0L || nextRaw <= 0L || nextRaw >= 0x80000000L then
+                                    ok <- 0L
+                                    walking <- 0L
+                                else
+                                    cur <- nextRaw + hbC
+                    depth <- depth + 1L
+                if ok = 0L then 0L
+                else
+                    if cell = 0L then
+                        let nextCell = load64i(ctxAddr + nextValidityCellOffset)
+                        if nextCell + 4L <= load64i(ctxAddr + validityCellLimitOffset) then
+                            store64i(ctxAddr + nextValidityCellOffset) (nextCell + 4L) |> ignore
+                            store32i(vcBase + nextCell) 1 |> ignore
+                            cell <- nextCell
+                    if cell <> 0L then
+                        cur <- firstAbs
+                        walking <- 1L
+                        while walking > 0L do
+                            let mutable h2 = int64 (load32int cur) &&& 0xFFL
+                            while h2 = 7L do
+                                cur <- int64 (load32i(cur + 4L)) + hbC
+                                h2 <- int64 (load32int cur) &&& 0xFFL
+                            let desc = stBase + (int64 (load32i(cur + 4L)) >>> 8) * shapeDescSize
+                            let idx = int64 (load32int(desc + validityCellIdxFieldOffset))
+                            if idx <> cell then
+                                if idx > 0L then
+                                    store32i(vcBase + idx) 0 |> ignore
+                                store32i(desc + validityCellIdxFieldOffset) (int32 cell) |> ignore
+                            if cur = holderAbs then
+                                walking <- 0L
+                            else
+                                cur <- int64 (load32i(int64 (load32i(cur + 8L)) + hbC + 4L)) + hbC
+                    cell
 
             // Phase 1: Determine prototype offset or early result
             // protoOff >= 0 means scan the prototype at that context offset
@@ -1403,7 +1485,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                             compBj <- compBj + 1L
                                             compI <- compI + 1L
                                         if cacheByteOff >= 0L then
-                                            cacheEntry0 compShapeId cacheByteOff 0L 0L
+                                            cacheEntry0 compShapeId cacheByteOff 0L 0L 0L
                                 if hasHeapCompanion = 0L
                                    && propHash <> prototypeHash
                                    && propHash <> protoNameHash
@@ -1437,7 +1519,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                                     store32i(vcBase + cellIdx) 1 |> ignore
                                                     store32i(fnProtoDescAddr + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
                                                 bumpCounter icSlowProtoShapeHitCounterAddr
-                                                cacheEntry0 functionPrototypeICGuardId (int64 protoOwn) cellIdx 0L
+                                                cacheEntry0 functionPrototypeICGuardId (int64 protoOwn) cellIdx 0L 0L
                             protoOff <- -1L
                     else
                         protoOff <- functionProtoOffset
@@ -1525,17 +1607,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 chainResult <- pFound
                                 chainFound <- 1L
                                 if icAddrOk <> 0L && protoCacheGuardId <> 0L then
-                                    let mutable cellIdx = int64 (load32int(curDescAddr + validityCellIdxFieldOffset))
-                                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                                    let cellVal =
-                                        if cellIdx > 0L then int64 (load32i(vcBase + cellIdx))
-                                        else 0L
-                                    if cellVal <= 0L then
-                                        cellIdx <- load64i(ctxAddr + nextValidityCellOffset)
-                                        store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
-                                        store32i(vcBase + cellIdx) 1 |> ignore
-                                        store32i(curDescAddr + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
-                                    cacheEntry0 protoCacheGuardId pFound cellIdx 0L
+                                    let cellIdx = chainValidityCell (protoRaw + heapBaseP) curProtoAbs
+                                    if cellIdx > 0L then
+                                        cacheEntry0 protoCacheGuardId pFound cellIdx 0L 0L
                             chainWalking <- 0L
                         else
                             // Check if this proto has __proto__ (HAS_PROTO flag)
@@ -1725,8 +1799,26 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 pf <- -1L  // treat as not found on this proto
 
                             if pf >= 0L then
+                                // An inherited hit is cached under the receiver's shape, its
+                                // [[Prototype]] and the chain's validity cell. Not when the
+                                // receiver deleted the property (the slot can be refilled
+                                // without a shape change) or has a dynamic map (an own entry
+                                // can appear without one; the fast paths check the map too).
+                                let rpGuard = int64 receiverProtoGuard
+                                let cacheable =
+                                    icAddrOk <> 0L
+                                    && ownDeleted = 0L
+                                    && rpGuard > 0L
+                                    && (rpGuard &&& 7L) = 0L
+                                    && int64 (load32i(ptr + objDynMapRefOffsetIC)) = 0L
                                 if pfIsGetter <> 0L then
-                                    // Getter on prototype: fn=pf, this=original obj
+                                    // Getter on prototype: fn=pf, this=original obj. Cached
+                                    // as the getter function with the accessor flag; a hit
+                                    // calls it with the receiver as this.
+                                    if cacheable && pf > 0L && (pf &&& 7L) = 0L then
+                                        let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
+                                        if cellIdx > 0L then
+                                            cacheEntry0 shapeIdRaw pf cellIdx rpGuard 1L
                                     store64i(ctxAddr + accessorGetterFnOffset) pf |> ignore
                                     store64i(ctxAddr + accessorThisObjOffset) (int64 obj) |> ignore
                                     protoResult <- Val 7  // accessor sentinel (tag 7, Reserved2)
@@ -1734,17 +1826,11 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     bumpCounter icSlowAccessorHitCounterAddr
                                     walking <- 0L
                                 else
-                                    // Found on this proto — cache with validity cell
-                                    let mutable cellIdx = int64 (load32int(nextDescA + validityCellIdxFieldOffset))
-                                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                                    let cellVal = int64 (load32i(vcBase + cellIdx))
-                                    if cellVal <= 0L then
-                                        cellIdx <- load64i(ctxAddr + nextValidityCellOffset)
-                                        store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
-                                        store32i(vcBase + cellIdx) 1 |> ignore
-                                        store32i(nextDescA + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
-                                    if ownDeleted = 0L then
-                                        cacheEntry0 shapeIdRaw pf cellIdx (int64 receiverProtoGuard)
+                                    // Found on this proto — cache the value with the chain's validity cell
+                                    if cacheable then
+                                        let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
+                                        if cellIdx > 0L then
+                                            cacheEntry0 shapeIdRaw pf cellIdx rpGuard 0L
                                     protoResult <- Val (int32 pf)
                                     protoFound <- 1L
                                     bumpCounter icSlowProtoShapeHitCounterAddr
@@ -2687,6 +2773,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let cardShift = Js.IR.RuntimeContextLayout.CardShift
     let summaryShift = Js.IR.RuntimeContextLayout.CardSummaryShift
     let icPayloadOff = int64 (Marshal.OffsetOf<NamedICData>("Payload"))
+    let validityCellBaseOffsetGc = Js.Runtime.Context.ContextOffsets.ValidityCellBase
+    let nextValidityCellOffsetGc = Js.Runtime.Context.ContextOffsets.NextValidityCell
+    let validityCellLimitOffsetGc = Js.Runtime.Context.ContextOffsets.ValidityCellLimit
+    let validityCellIdxFieldOffsetGc = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
     let gcPauseRingBase = gcPauseRingAddr
     let gcPauseRecordBytes = int64 (GcPauseRecordWords * 8)
     let gcPauseCapacity = int64 GcPauseRecordCapacity
@@ -3576,6 +3666,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     if guard = ownDynMapICGuardId then int64 (load32i (entryAddr + 4L))
                     else int64 (load32i (entryAddr + 8L))
                 guard <> 0L && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
+            // An inherited Entry0 also keeps the receiver's [[Prototype]] at payload+24 as
+            // its guard: a young prototype moves, and another object could later be
+            // allocated at its old address and pass the guard.
+            let rec gcReceiverProtoYoung (payloadAddr: int64) (youngLimit: int64) : bool =
+                let guard = int64 (load32i (payloadAddr + 20L))
+                let proto = int64 (load32i (payloadAddr + 24L))
+                guard <> 0L && guard <> ownDynMapICGuardId && proto > 0L && (proto &&& 7L) = 0L && proto < youngLimit
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
             let mutable ici = 0L
@@ -3590,6 +3687,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                    || int64 (load32i (payloadAddr + 20L)) = ownDynMapICGuardId then
                     if isFull
                        || gcHoldsYoung (payloadAddr + 8L) youngLimit
+                       || gcReceiverProtoYoung payloadAddr youngLimit
                        || gcHoldsYoung (payloadAddr + 24L) youngLimit
                        || gcHoldsYoung (payloadAddr + 40L) youngLimit
                        || gcHoldsYoung (payloadAddr + 56L) youngLimit then
@@ -3604,6 +3702,25 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         clearEntry (payload .*-> fun p -> p.Entry2)
                         clearEntry (payload .*-> fun p -> p.Entry3)
                 ici <- ici + 1L
+            // A full collection has emptied every inline cache, so no entry names a
+            // validity cell any more. Invalidation zeroes a cell and caching allocates a
+            // new one, so the cells run out on a page that keeps invalidating; when half
+            // are used, start over: no shape carries a cell, all are free.
+            if isFull
+               && load64i (ctxAddr + nextValidityCellOffsetGc) * 2L > load64i (ctxAddr + validityCellLimitOffsetGc) then
+                let vcBaseGc = load64i (ctxAddr + validityCellBaseOffsetGc)
+                let vcEnd = load64i (ctxAddr + nextValidityCellOffsetGc)
+                let mutable vci = 0L
+                while vci < vcEnd do
+                    store32i (vcBaseGc + vci) 0 |> ignore
+                    vci <- vci + 4L
+                store64i (ctxAddr + nextValidityCellOffsetGc) 4L |> ignore
+                let stBaseGc = load64i (ctxAddr + shapeTableBaseOffset)
+                let shapeCountGc = load64i (ctxAddr + shapeCountOffset)
+                let mutable shi = 0L
+                while shi < shapeCountGc do
+                    store32i (stBaseGc + shi * shapeDescSize + validityCellIdxFieldOffsetGc) 0 |> ignore
+                    shi <- shi + 1L
 
             if pauseRecord <> 0L then
                 gcPauseStamp (pauseRecord + 32L)

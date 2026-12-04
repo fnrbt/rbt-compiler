@@ -235,7 +235,7 @@ type RuntimeContext =
     val mutable NameMapBase: int64               // [536:8] Native name interning map base
     val mutable NameMapCapacity: int64           // [544:8] Native name interning map capacity
     val mutable CurrentNameSymbol: int64         // [552:8] Last named-property symbol operand
-    val mutable Unused560: int64                  // [560:8] unused
+    val mutable ValidityCellLimit: int64          // [560:8] Byte size of the validity cell array (allocation limit)
     val mutable Unused568: int64                  // [568:8] unused
     val mutable Unused576: int64                  // [576:8] unused
     val mutable Unused584: int64                  // [584:8] unused
@@ -414,6 +414,7 @@ module ContextOffsets =
     let NameMapBase = 536L
     let NameMapCapacity = 544L
     let CurrentNameSymbol = 552L
+    let ValidityCellLimit = 560L
     let JsonParseNext = 600L
     let JsonParseSourceSlot = 608L
     let FetchResponseFactory = 616L
@@ -784,6 +785,7 @@ let ensureValidityCellCapacity (neededBytes: int) =
         Marshal.FreeHGlobal(oldPtr)
         // Update context pointer (ValidityCellBase offset = 144)
         Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ValidityCellBase), int64 validityCellPtr)
+        Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ValidityCellLimit), int64 validityCellSize)
 
 // Console output buffer (1MB native buffer for JIT to write into)
 let private consoleOutputSize = 1024 * 1024

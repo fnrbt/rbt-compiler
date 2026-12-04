@@ -9650,6 +9650,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let propsHdr = JsObject.propsArray objHdr
                             let protoSlot = JsObject.slotPtr objHdr 0L
                             (protoSlot .*-> fun s -> s.Value) *<- int32 proto
+                        // Same shape, new [[Prototype]]: inline caches of reads that went
+                        // through this object to a prototype must miss (as for __proto__ =).
+                        let cellIdx = int64 (Shape.validityCellIdxPtr curDescHdr |> deref)
+                        if cellIdx > 0L then
+                            store32i(load64i(contextBase() + validityCellBaseOffset2) + cellIdx) 0 |> ignore
                     else
                         let curPropCount = int64 (Shape.propCountPtr curDescHdr |> deref)
                         let oldPropsRef = int64 (JsObject.propsRef objHdr)

@@ -459,6 +459,9 @@ let private gcRootSpillCountDisp = int32 (Js.Runtime.Context.ContextOffsets.GcRo
 let private nameTableBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.NameTableBase - int64 contextSize)
 let private currentNameSymbolDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentNameSymbol - int64 contextSize)
 let private validityCellBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ValidityCellBase - int64 contextSize)
+let private accessorGetterFnDisp = int32 (Js.Runtime.Context.ContextOffsets.AccessorGetterFn - int64 contextSize)
+let private accessorThisObjDisp = int32 (Js.Runtime.Context.ContextOffsets.AccessorThisObj - int64 contextSize)
+let private shapeTableBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ShapeTableBase - int64 contextSize)
 let private objectProtoDisp = int32 (Js.Runtime.Context.ContextOffsets.ObjectProtoAddr - int64 contextSize)
 let private currentBaselineFtIdxDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx - int64 contextSize)
 let private runtimeScratchRoot3Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3 - int64 contextSize)
@@ -473,13 +476,16 @@ let private nameEntryStringBitsOffset = Js.Runtime.NameSymbols.StringBitsOffset
 ///               OwnDynMapEntry = own dyn-map bucket)
 ///   [icSlot+24] entry1 shape ID
 /// Inherited-property caches remain conservative and use only entry0; the
-/// receiver prototype guard is stored at +24 while entry count is 1.
+/// receiver prototype guard is stored at +24 while entry count is 1, and +28
+/// (the high word of entry1's shape ID, unused then) says what +16 caches:
+/// 0 the property's value, 1 its getter function (an accessor on a prototype).
 let private icSlotEntryCountOffset = 0y
 let private icSlotStateOffset = 4y
 let private icSlotShapeIdOffset = 8y
 let private icSlotByteOffsetOffset = 16y
 let private icSlotProtoValidityOffset = 20y
 let private icSlotReceiverProtoOffset = 24y
+let private icSlotInheritedAccessorOffset = 28y
 let private icSlotEntrySize = 16
 let private stringPrimitiveProtoICGuardId = Js.Runtime.Context.ICGuardSentinel.StringPrimitivePrototype
 let private ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
@@ -2538,6 +2544,50 @@ let private emitDynMapReadAccessorGuard
     accessorSlowPatches.Add(buf.Position - 4)
     patchRel32 buf noFlagsPatch buf.Position
 
+/// The end of an inherited entry-0 hit, after its receiver-prototype and validity
+/// guards: the receiver (R8 abs, RDI value) must have no dynamic map (an own entry can
+/// appear there without a shape change), then the cached value is loaded into EAX. A
+/// data entry continues inline; a getter entry publishes the getter and the receiver as
+/// the slow path does and leaves EAX = 7 (the accessor sentinel) for the caller's
+/// accessor call. Returns (dynamic-map miss patch, accessor jump patch).
+let private emitInheritedEntryLoad (buf: CodeBuffer) =
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 (int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef))
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jneRel32 0)
+    let jneDynMapPatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R9 (int32 icSlotByteOffsetOffset))
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotInheritedAccessorOffset))
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeDataPatch = buf.Position - 4
+    buf.Emit(movMemDisp32Reg Reg.R14 accessorGetterFnDisp Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 accessorThisObjDisp Reg.RDI)
+    buf.Emit(X64.movImm32 Reg.RAX 7u)
+    buf.Emit(X64.jmpRel32 0)
+    let jmpAccessorPatch = buf.Position - 4
+    patchRel32 buf jeDataPatch buf.Position
+    jneDynMapPatch, jmpAccessorPatch
+
+/// After a named write stored into an own shape slot (R8 = object abs, RCX = its
+/// shape ID): if the shape carries a validity cell, zero it. Inherited read caches
+/// keep a prototype's VALUE, guarded by the cell, so a write that bypasses the
+/// setter builtin must invalidate as that builtin does. Clobbers R10 and R11.
+let private emitInvalidateShapeValidityCell (buf: CodeBuffer) =
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
+    buf.Emit(X64.shrImm Reg.R11 8)
+    buf.Emit(X64.shlImm Reg.R11 (int (System.Math.Log2(float Js.Runtime.Context.ShapeDescriptorSize))))
+    buf.Emit(movRegMemDisp32 Reg.R10 Reg.R14 shapeTableBaseDisp)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R11 (int32 (Marshal.OffsetOf<Js.Runtime.Context.ShapeHeader>("ValidityCellIdx"))))
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeNoCellPatch = buf.Position - 4
+    buf.Emit(movRegMemDisp32 Reg.R10 Reg.R14 validityCellBaseDisp)
+    buf.Emit(X64.addRegReg Reg.R10 Reg.R11)
+    buf.Emit(X64.movImm32 Reg.R11 0u)
+    buf.Emit(movMemReg32 Reg.R10 Reg.R11)  // gc-store: native
+    patchRel32 buf jeNoCellPatch buf.Position
+
 /// IC-aware named-read word.  Call-stream layout after the call site:
 ///   <symbol_idx: 4 bytes>
 ///   <ic_slot_addr: 8 bytes>
@@ -2983,7 +3033,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeInvalidCellPatch = buf.Position - 4
-    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R9 16)         // EAX = cached value (zero-extended)
+    let jneInheritedDynMapPatch, jmpInheritedAccessorPatch = emitInheritedEntryLoad buf
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -3062,6 +3112,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jeMissingProtoGuardPatch ownDynProbePos
     patchRel32 buf jneProtoGuardPatch ownDynProbePos
     patchRel32 buf jeInvalidCellPatch ownDynProbePos
+    patchRel32 buf jneInheritedDynMapPatch ownDynProbePos
 
     let ownDynProbeMissPatches = ResizeArray<int>()
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 objDynMapRefDisp)
@@ -3155,6 +3206,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
 
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
+    patchRel32 buf jmpInheritedAccessorPatch afterSlowLookupPos
     patchRel32 buf (functionSlowDoneJump + 1) afterSlowLookupPos
     patchRel32 buf (proxySlowDoneJump + 1) afterSlowLookupPos
 
@@ -3570,7 +3622,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeInvalidCellPatch = buf.Position - 4
-    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R9 16)
+    let jneInheritedDynMapPatch, jmpInheritedAccessorPatch = emitInheritedEntryLoad buf
     emitResultWithReceiver ()
 
     // --- Non-object slow path: primitives/arrays use the canonical name-aware
@@ -3648,6 +3700,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jeMissingProtoGuardPatch ownDynProbePos
     patchRel32 buf jneProtoGuardPatch ownDynProbePos
     patchRel32 buf jeInvalidCellPatch ownDynProbePos
+    patchRel32 buf jneInheritedDynMapPatch ownDynProbePos
 
     let ownDynProbeMissPatches = ResizeArray<int>()
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 objDynMapRefDisp)
@@ -3734,6 +3787,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
 
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
+    patchRel32 buf jmpInheritedAccessorPatch afterSlowLookupPos
     patchRel32 buf (functionSlowDoneJump + 1) afterSlowLookupPos
     patchRel32 buf (proxySlowDoneJump + 1) afterSlowLookupPos
 
@@ -4228,6 +4282,7 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
     buf.Emit(X64.jneRel32 0)
     let jneNotOwnPatch = buf.Position - 4
+    emitInvalidateShapeValidityCell buf
     // Hit: store value at props+(byteOffset-4).
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 16)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
@@ -4466,6 +4521,7 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     // --- Hit: store value to props + (byteOffset - 4). ---
     let ownShapeHitPos = buf.Position
     patchRel32 buf jeOwnShapePatch ownShapeHitPos
+    emitInvalidateShapeValidityCell buf
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 16)         // old object byteOffset = 8 + slot*4
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)          // Props ref
     buf.Emit(X64.addRegReg Reg.RAX Reg.R14)               // props abs

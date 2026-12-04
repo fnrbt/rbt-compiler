@@ -8695,10 +8695,49 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
                         storeTo ctx loc
                         Goto "ic_done"
                     ]))
+                // Entry 0 with a non-zero ProtoValidity: an own dynamic-map entry (the
+                // OwnDynMapEntry guard 0x444D5901, js/Runtime/Context.fs ICGuardSentinel: not
+                // cached here) or an inherited hit, cached under the receiver's shape, its
+                // [[Prototype]] (+24), no dynamic map on the receiver (an own entry could
+                // appear there without a shape change) and the chain's validity cell. +28
+                // says whether +16 holds the value (0) or the getter of an accessor (1).
+                // RAX = receiver abs, R8 = cached value, R11 = validity cell offset.
                 ("ic_check_cell", seqList [
+                        Instr(X64.movImm64 Reg.RDX 0x444D5901UL)
+                        Br(Cond.CEqual(Reg.R11, Reg.RDX), "ic_miss", "ic_check_proto")
+                    ])
+                ("ic_check_proto", seqList [
+                        Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 24L)))
+                        Instr(icLoadDwordRdx())
+                        Br(Cond.CZero Reg.RDX, "ic_miss", "ic_check_proto_eq")
+                    ])
+                ("ic_check_proto_eq", seqList [
+                        Instr(movReg32MemDisp8 Reg.R9 Reg.RAX 8y)
+                        Heap.addBase Reg.R9
+                        Instr(movReg32MemDisp8 Reg.R9 Reg.R9 4y)
+                        Br(Cond.CNotEqual(Reg.R9, Reg.RDX), "ic_miss", "ic_check_dynmap")
+                    ])
+                ("ic_check_dynmap", seqList [
+                        Instr(movReg32MemDisp8 Reg.R9 Reg.RAX 12y)
+                        Br(Cond.CNotZero Reg.R9, "ic_miss", "ic_check_cell_live")
+                    ])
+                ("ic_check_cell_live", seqList [
                         loadContextField Reg.R9 validityCellBaseOff
                         Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.R11)
-                        Br(Cond.CZero Reg.R9, "ic_miss", "ic_hit_cached")
+                        Br(Cond.CZero Reg.R9, "ic_miss", "ic_check_kind")
+                    ])
+                ("ic_check_kind", seqList [
+                        Instr(X64.movImm64 Reg.R9 (uint64 (icDataAddr + 28L)))
+                        Instr(movReg32Mem Reg.R9 Reg.R9)
+                        Br(Cond.CNotZero Reg.R9, "ic_hit_accessor", "ic_hit_cached")
+                    ])
+                // A cached getter: publish it and the receiver as the slow path does
+                // and call it like a getter the slow path found.
+                ("ic_hit_accessor", seqList [
+                        Instr(X64.pop Reg.RAX)
+                        storeContextField Context.AccessorThisObj Reg.RAX
+                        storeContextField Context.AccessorGetterFn Reg.R8
+                        Goto "ic_accessor_normal"
                     ])
                 ("ic_hit_cached", seqList (
                     [

@@ -7628,6 +7628,7 @@ let initHeapState () =
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.IcSlots.getICSlotCount())
     // Initialize validity cells for proto IC caching
     writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
+    writeCtx64 (int ContextOffsets.ValidityCellLimit) (int64 (getValidityCellSize()))
     writeCtx64 (int ContextOffsets.NextValidityCell) 4L  // start at byte offset 4 (offset 0 is sentinel)
     // Initialize GC semispace fields
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
@@ -7666,6 +7667,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.IcSlots.getICSlotCount())
     writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
+    writeCtx64 (int ContextOffsets.ValidityCellLimit) (int64 (getValidityCellSize()))
     writeCtx64 (int ContextOffsets.NextValidityCell) 4L
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
     Js.Runtime.Context.initConsoleOutput()

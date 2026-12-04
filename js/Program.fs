@@ -533,6 +533,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase) (Js.Compile.Compile.getShapeTableBase())
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ValidityCellBase) (int64 Js.Runtime.Context.validityCellPtr)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ValidityCellLimit) (int64 (Js.Runtime.Context.getValidityCellSize()))
     // A new world starts with clean cards and only the image in the object maps.
     Js.Runtime.Gc.initTables (int64 (heap.OldGenEnd() - heap.HeapBase)) (int64 heap.OldGenSize)
     Js.Runtime.Gc.publishTables ()
