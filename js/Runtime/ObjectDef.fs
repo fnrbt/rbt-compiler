@@ -1837,6 +1837,11 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     // runtime. Do not publish managed callback wrappers here.
 
     let globalThisBits = Context.readCtx64 (int ContextOffsets.GlobalThis)
+    // The global object is allocated (RuntimeWorld.initGlobalThis) before Object.prototype
+    // exists, without a prototype slot: getPrototypeOf reported Object.prototype but reads,
+    // `in` and Object.create(globalThis) stopped at the global object
+    // (`globalThis.hasOwnProperty` was undefined).
+    setPrototypeBits globalThisBits objectProto
     publishGlobal "globalThis" globalThisBits
     publishGlobal "self" globalThisBits
     publishGlobal "global" globalThisBits

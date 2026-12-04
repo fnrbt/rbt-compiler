@@ -51,6 +51,9 @@ let queryAllCount (_nodeId: int64) (_mode: int64) (_argChain: int64) : int64 = f
 let queryAllNth (_index: int64) : int64 = failwith "QuoteLang marker"
 /// innerHTML get: returns a serialized-HTML chain id (0 = empty).
 let innerHtmlGet (_nodeId: int64) : int64 = failwith "QuoteLang marker"
+/// Form control value: a chain, or -1 when the control has none (use the attribute).
+let formValueGet (_nodeId: int64) : int64 = failwith "QuoteLang marker"
+let formValueSet (_nodeId: int64) (_valueChain: int64) : int64 = failwith "QuoteLang marker"
 /// innerHTML set: consumes the html chain; replaces the node's children.
 let innerHtmlSet (_nodeId: int64) (_htmlChain: int64) : int64 = failwith "QuoteLang marker"
 /// classList.contains; consumes the class chain. Returns 1/0.

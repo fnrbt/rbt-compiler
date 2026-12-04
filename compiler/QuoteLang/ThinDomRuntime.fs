@@ -1443,6 +1443,175 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             customElementsUpgradeRoot thisArg |> ignore
         JsHeap.undefined ()
 
+    // outerHTML on top of operations both DOM providers have: serialize a deep clone through a
+    // detached container's innerHTML; replace by inserting the markup before the element and
+    // removing it.
+    let callMethod (target: JsHeap.Value) (name: JsHeap.Name) (args: JsHeap.Value) =
+        JsHeap.call (JsHeap.get target name) target args
+
+    let outerHtmlGetter (thisArg: JsHeap.Value) =
+        let document = JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "document")
+        let tagArgs = JsHeap.newArray 0L
+        JsHeap.arrayPush tagArgs (JsHeap.stringLiteral "div") |> ignore
+        let container = callMethod document (JsHeap.nameLiteral "createElement") tagArgs
+        let deepArgs = JsHeap.newArray 0L
+        JsHeap.arrayPush deepArgs (JsHeap.bool true) |> ignore
+        let clone = callMethod thisArg (JsHeap.nameLiteral "cloneNode") deepArgs
+        let appendArgs = JsHeap.newArray 0L
+        JsHeap.arrayPush appendArgs clone |> ignore
+        callMethod container (JsHeap.nameLiteral "appendChild") appendArgs |> ignore
+        JsHeap.getInvokingAccessors container (JsHeap.nameLiteral "innerHTML")
+
+    let outerHtmlSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        let parent = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "parentNode")
+        let kind = JsHeap.kind parent
+        if kind <> JsHeap.ValueKind.undefined && kind <> JsHeap.ValueKind.null_ then
+            let insertArgs = JsHeap.newArray 0L
+            JsHeap.arrayPush insertArgs (JsHeap.stringLiteral "beforebegin") |> ignore
+            JsHeap.arrayPush insertArgs (JsHeap.toString value) |> ignore
+            callMethod thisArg (JsHeap.nameLiteral "insertAdjacentHTML") insertArgs |> ignore
+            let removeArgs = JsHeap.newArray 0L
+            JsHeap.arrayPush removeArgs thisArg |> ignore
+            callMethod parent (JsHeap.nameLiteral "removeChild") removeArgs |> ignore
+        JsHeap.undefined ()
+
+    // Form controls. What the user typed and a checkbox's state live with the tab (managed
+    // FormValues), so paint and form submission see what scripts set and scripts see what the user
+    // typed. Without a stored value the content attribute is the default. The VM DOM has no form
+    // state yet: there the attribute is the value.
+    let isTag (tag: JsHeap.Value) (name: JsHeap.Value) = stringValueEquals tag name
+    let isFormControlTag (tag: JsHeap.Value) =
+        isTag tag (JsHeap.stringLiteral "input") || isTag tag (JsHeap.stringLiteral "textarea") || isTag tag (JsHeap.stringLiteral "select")
+    let storedFormValue (thisArg: JsHeap.Value) =
+        if (vmMode = JsHeap.bool true) then -1L else DomRing.formValueGet (idOf thisArg)
+    let inputTypeIsCheckable (thisArg: JsHeap.Value) =
+        let typ = attributeValueOrNullNode thisArg (JsHeap.stringLiteral "type")
+        usable typ && (stringValueEquals (lowerText typ) (JsHeap.stringLiteral "checkbox")
+                       || stringValueEquals (lowerText typ) (JsHeap.stringLiteral "radio"))
+    let attributeOr (thisArg: JsHeap.Value) (name: JsHeap.Value) (fallback: JsHeap.Value) =
+        let value = attributeValueOrNullNode thisArg name
+        if usable value then value else fallback
+
+    let formValueGetter (thisArg: JsHeap.Value) =
+        let tag = nodeTagLowerValue thisArg
+        if isTag tag (JsHeap.stringLiteral "input") && inputTypeIsCheckable thisArg then
+            attributeOr thisArg (JsHeap.stringLiteral "value") (JsHeap.stringLiteral "on")
+        elif isFormControlTag tag then
+            let stored = storedFormValue thisArg
+            if stored >= 0L then textFromChain stored
+            elif isTag tag (JsHeap.stringLiteral "textarea") then JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "textContent")
+            else attributeOr thisArg (JsHeap.stringLiteral "value") (JsHeap.stringLiteral "")
+        elif isTag tag (JsHeap.stringLiteral "option") then
+            attributeOr thisArg (JsHeap.stringLiteral "value") (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "textContent"))
+        elif isTag tag (JsHeap.stringLiteral "button") || isTag tag (JsHeap.stringLiteral "data") || isTag tag (JsHeap.stringLiteral "param") then
+            attributeOr thisArg (JsHeap.stringLiteral "value") (JsHeap.stringLiteral "")
+        else
+            JsHeap.undefined ()
+
+    let formValueSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        let tag = nodeTagLowerValue thisArg
+        if isFormControlTag tag && not (isTag tag (JsHeap.stringLiteral "input") && inputTypeIsCheckable thisArg)
+           && not (vmMode = JsHeap.bool true) then
+            DomRing.formValueSet (idOf thisArg) (textChainId value) |> ignore
+            JsHeap.undefined ()
+        else
+            elementSetAttribute thisArg (JsHeap.stringLiteral "value") (JsHeap.toString value)
+
+    let checkedGetter (thisArg: JsHeap.Value) =
+        let stored = storedFormValue thisArg
+        if stored >= 0L then
+            JsHeap.bool (stringValueEquals (textFromChain stored) (JsHeap.stringLiteral "true"))
+        else
+            JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "checked")))
+
+    let checkedSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        let kind = JsHeap.kind value
+        let on =
+            kind = JsHeap.ValueKind.true_
+            || (kind = JsHeap.ValueKind.string && JsHeap.stringLength value > 0L)
+            || (kind = JsHeap.ValueKind.number
+                && (JsHeap.float64Bits value &&& 9223372036854775807L) <> 0L
+                && (JsHeap.float64Bits value &&& 9223372036854775807L) <= 9218868437227405312L)
+            || kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array
+            || kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.other
+        if (vmMode = JsHeap.bool true) then
+            if on then
+                elementSetAttribute thisArg (JsHeap.stringLiteral "checked") (JsHeap.stringLiteral "") |> ignore
+            else
+                elementRemoveAttribute thisArg (JsHeap.stringLiteral "checked") |> ignore
+        else
+            DomRing.formValueSet (idOf thisArg) (textChainId (if on then JsHeap.stringLiteral "true" else JsHeap.stringLiteral "false")) |> ignore
+        JsHeap.undefined ()
+
+    // Focus is the browser's (it follows clicks); scripts asking for it must not fail.
+    // Reflected attributes scripts set as properties (React sets `type`, `name`, `defaultValue`,
+    // `defaultChecked` that way); a plain expando would leave the element a text input.
+    let typeGetter (thisArg: JsHeap.Value) =
+        let tag = nodeTagLowerValue thisArg
+        let value = attributeValueOrNullNode thisArg (JsHeap.stringLiteral "type")
+        if usable value then lowerText value
+        elif isTag tag (JsHeap.stringLiteral "input") then JsHeap.stringLiteral "text"
+        elif isTag tag (JsHeap.stringLiteral "button") then JsHeap.stringLiteral "submit"
+        else JsHeap.stringLiteral ""
+    let typeSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        elementSetAttribute thisArg (JsHeap.stringLiteral "type") (JsHeap.toString value)
+    let nameGetter (thisArg: JsHeap.Value) =
+        attributeOr thisArg (JsHeap.stringLiteral "name") (JsHeap.stringLiteral "")
+    let nameSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        elementSetAttribute thisArg (JsHeap.stringLiteral "name") (JsHeap.toString value)
+    // Reflected content attributes (HTML "reflect"): the property reads and writes the attribute.
+    let reflect_placeholderGet (thisArg: JsHeap.Value) = attributeOr thisArg (JsHeap.stringLiteral "placeholder") (JsHeap.stringLiteral "")
+    let reflect_placeholderSet (thisArg: JsHeap.Value) (value: JsHeap.Value) = elementSetAttribute thisArg (JsHeap.stringLiteral "placeholder") (JsHeap.toString value)
+    let reflect_altGet (thisArg: JsHeap.Value) = attributeOr thisArg (JsHeap.stringLiteral "alt") (JsHeap.stringLiteral "")
+    let reflect_altSet (thisArg: JsHeap.Value) (value: JsHeap.Value) = elementSetAttribute thisArg (JsHeap.stringLiteral "alt") (JsHeap.toString value)
+    let reflect_relGet (thisArg: JsHeap.Value) = attributeOr thisArg (JsHeap.stringLiteral "rel") (JsHeap.stringLiteral "")
+    let reflect_relSet (thisArg: JsHeap.Value) (value: JsHeap.Value) = elementSetAttribute thisArg (JsHeap.stringLiteral "rel") (JsHeap.toString value)
+    let reflect_langGet (thisArg: JsHeap.Value) = attributeOr thisArg (JsHeap.stringLiteral "lang") (JsHeap.stringLiteral "")
+    let reflect_langSet (thisArg: JsHeap.Value) (value: JsHeap.Value) = elementSetAttribute thisArg (JsHeap.stringLiteral "lang") (JsHeap.toString value)
+    let reflect_dirGet (thisArg: JsHeap.Value) = attributeOr thisArg (JsHeap.stringLiteral "dir") (JsHeap.stringLiteral "")
+    let reflect_dirSet (thisArg: JsHeap.Value) (value: JsHeap.Value) = elementSetAttribute thisArg (JsHeap.stringLiteral "dir") (JsHeap.toString value)
+    let reflect_htmlForGet (thisArg: JsHeap.Value) = attributeOr thisArg (JsHeap.stringLiteral "for") (JsHeap.stringLiteral "")
+    let reflect_htmlForSet (thisArg: JsHeap.Value) (value: JsHeap.Value) = elementSetAttribute thisArg (JsHeap.stringLiteral "for") (JsHeap.toString value)
+    let reflect_disabledGet (thisArg: JsHeap.Value) = JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "disabled")))
+    let reflect_disabledSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if truthyValue value then elementSetAttribute thisArg (JsHeap.stringLiteral "disabled") (JsHeap.stringLiteral "")
+        else elementRemoveAttribute thisArg (JsHeap.stringLiteral "disabled")
+    let reflect_readOnlyGet (thisArg: JsHeap.Value) = JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "readonly")))
+    let reflect_readOnlySet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if truthyValue value then elementSetAttribute thisArg (JsHeap.stringLiteral "readonly") (JsHeap.stringLiteral "")
+        else elementRemoveAttribute thisArg (JsHeap.stringLiteral "readonly")
+    let reflect_requiredGet (thisArg: JsHeap.Value) = JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "required")))
+    let reflect_requiredSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if truthyValue value then elementSetAttribute thisArg (JsHeap.stringLiteral "required") (JsHeap.stringLiteral "")
+        else elementRemoveAttribute thisArg (JsHeap.stringLiteral "required")
+    let reflect_autofocusGet (thisArg: JsHeap.Value) = JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "autofocus")))
+    let reflect_autofocusSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if truthyValue value then elementSetAttribute thisArg (JsHeap.stringLiteral "autofocus") (JsHeap.stringLiteral "")
+        else elementRemoveAttribute thisArg (JsHeap.stringLiteral "autofocus")
+    let reflect_multipleGet (thisArg: JsHeap.Value) = JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "multiple")))
+    let reflect_multipleSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if truthyValue value then elementSetAttribute thisArg (JsHeap.stringLiteral "multiple") (JsHeap.stringLiteral "")
+        else elementRemoveAttribute thisArg (JsHeap.stringLiteral "multiple")
+    let defaultValueGetter (thisArg: JsHeap.Value) =
+        if isTag (nodeTagLowerValue thisArg) (JsHeap.stringLiteral "textarea") then
+            JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "textContent")
+        else attributeOr thisArg (JsHeap.stringLiteral "value") (JsHeap.stringLiteral "")
+    let defaultValueSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if isTag (nodeTagLowerValue thisArg) (JsHeap.stringLiteral "textarea") then
+            textContentSetter thisArg (JsHeap.toString value) |> ignore
+            JsHeap.undefined ()
+        else elementSetAttribute thisArg (JsHeap.stringLiteral "value") (JsHeap.toString value)
+    let defaultCheckedGetter (thisArg: JsHeap.Value) =
+        JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "checked")))
+    let defaultCheckedSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if value = JsHeap.bool true then
+            elementSetAttribute thisArg (JsHeap.stringLiteral "checked") (JsHeap.stringLiteral "") |> ignore
+        else
+            elementRemoveAttribute thisArg (JsHeap.stringLiteral "checked") |> ignore
+        JsHeap.undefined ()
+
+    let elementFocusNoop (_thisArg: JsHeap.Value) = JsHeap.undefined ()
+
     let elementInsertAdjacentHtml (thisArg: JsHeap.Value) (position: JsHeap.Value) (html: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) then
             vmCall3 (JsHeap.nameLiteral "insertAdjacentHTML") thisArg (JsHeap.toString position) (JsHeap.toString html) |> ignore
@@ -2715,6 +2884,80 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "innerHTML")
         (JsHeap.functionValue innerHtmlGetter (JsHeap.nameLiteral "Element.innerHTML.get"))
         (JsHeap.functionValue innerHtmlSetter (JsHeap.nameLiteral "Element.innerHTML.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "value")
+        (JsHeap.functionValue formValueGetter (JsHeap.nameLiteral "HTMLElement.value.get"))
+        (JsHeap.functionValue formValueSetter (JsHeap.nameLiteral "HTMLElement.value.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "checked")
+        (JsHeap.functionValue checkedGetter (JsHeap.nameLiteral "HTMLInputElement.checked.get"))
+        (JsHeap.functionValue checkedSetter (JsHeap.nameLiteral "HTMLInputElement.checked.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "type")
+        (JsHeap.functionValue typeGetter (JsHeap.nameLiteral "HTMLElement.type.get"))
+        (JsHeap.functionValue typeSetter (JsHeap.nameLiteral "HTMLElement.type.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "placeholder")
+        (JsHeap.functionValue reflect_placeholderGet (JsHeap.nameLiteral "HTMLElement.placeholder.get"))
+        (JsHeap.functionValue reflect_placeholderSet (JsHeap.nameLiteral "HTMLElement.placeholder.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "alt")
+        (JsHeap.functionValue reflect_altGet (JsHeap.nameLiteral "HTMLElement.alt.get"))
+        (JsHeap.functionValue reflect_altSet (JsHeap.nameLiteral "HTMLElement.alt.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "rel")
+        (JsHeap.functionValue reflect_relGet (JsHeap.nameLiteral "HTMLElement.rel.get"))
+        (JsHeap.functionValue reflect_relSet (JsHeap.nameLiteral "HTMLElement.rel.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "lang")
+        (JsHeap.functionValue reflect_langGet (JsHeap.nameLiteral "HTMLElement.lang.get"))
+        (JsHeap.functionValue reflect_langSet (JsHeap.nameLiteral "HTMLElement.lang.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "dir")
+        (JsHeap.functionValue reflect_dirGet (JsHeap.nameLiteral "HTMLElement.dir.get"))
+        (JsHeap.functionValue reflect_dirSet (JsHeap.nameLiteral "HTMLElement.dir.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "htmlFor")
+        (JsHeap.functionValue reflect_htmlForGet (JsHeap.nameLiteral "HTMLElement.htmlFor.get"))
+        (JsHeap.functionValue reflect_htmlForSet (JsHeap.nameLiteral "HTMLElement.htmlFor.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "disabled")
+        (JsHeap.functionValue reflect_disabledGet (JsHeap.nameLiteral "HTMLElement.disabled.get"))
+        (JsHeap.functionValue reflect_disabledSet (JsHeap.nameLiteral "HTMLElement.disabled.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "readOnly")
+        (JsHeap.functionValue reflect_readOnlyGet (JsHeap.nameLiteral "HTMLElement.readOnly.get"))
+        (JsHeap.functionValue reflect_readOnlySet (JsHeap.nameLiteral "HTMLElement.readOnly.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "required")
+        (JsHeap.functionValue reflect_requiredGet (JsHeap.nameLiteral "HTMLElement.required.get"))
+        (JsHeap.functionValue reflect_requiredSet (JsHeap.nameLiteral "HTMLElement.required.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "autofocus")
+        (JsHeap.functionValue reflect_autofocusGet (JsHeap.nameLiteral "HTMLElement.autofocus.get"))
+        (JsHeap.functionValue reflect_autofocusSet (JsHeap.nameLiteral "HTMLElement.autofocus.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "multiple")
+        (JsHeap.functionValue reflect_multipleGet (JsHeap.nameLiteral "HTMLElement.multiple.get"))
+        (JsHeap.functionValue reflect_multipleSet (JsHeap.nameLiteral "HTMLElement.multiple.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "name")
+        (JsHeap.functionValue nameGetter (JsHeap.nameLiteral "HTMLElement.name.get"))
+        (JsHeap.functionValue nameSetter (JsHeap.nameLiteral "HTMLElement.name.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "defaultValue")
+        (JsHeap.functionValue defaultValueGetter (JsHeap.nameLiteral "HTMLElement.defaultValue.get"))
+        (JsHeap.functionValue defaultValueSetter (JsHeap.nameLiteral "HTMLElement.defaultValue.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "defaultChecked")
+        (JsHeap.functionValue defaultCheckedGetter (JsHeap.nameLiteral "HTMLInputElement.defaultChecked.get"))
+        (JsHeap.functionValue defaultCheckedSetter (JsHeap.nameLiteral "HTMLInputElement.defaultChecked.set"))
+        true true
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "focus") (JsHeap.nameLiteral "HTMLElement.focus") elementFocusNoop
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "blur") (JsHeap.nameLiteral "HTMLElement.blur") elementFocusNoop
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "outerHTML")
+        (JsHeap.functionValue outerHtmlGetter (JsHeap.nameLiteral "Element.outerHTML.get"))
+        (JsHeap.functionValue outerHtmlSetter (JsHeap.nameLiteral "Element.outerHTML.set"))
         true true
     |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "id")
         (JsHeap.functionValue idGetter (JsHeap.nameLiteral "Element.id.get"))

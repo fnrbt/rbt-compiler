@@ -1176,12 +1176,15 @@ and private parseFunctionExpr state = parseProduction {
 and private parseAsyncFunctionExpr state = parseProduction {
     let start = state.Pos
     expect state TAsync
-    if matchTok state TFunction then
+    // `async` is contextual: without `function` on the same line or an arrow after it,
+    // it is an ordinary identifier (`if (async)`, `async(x)`, `cond ? async : y`).
+    let sameLine = state.Pos < state.Tokens.Length && state.Tokens.[state.Pos].Line = state.Tokens.[start].Line
+    if sameLine && matchTok state TFunction then
         return! parseFunctionValue state start (tryConsumeIdent state) false EAsyncFunction
     else
         match! tryParseArrowFunction state true start with
         | Some expr -> return expr
-        | None -> return failwith "Expected function or arrow after async"
+        | None -> return refExpr state "async"
 }
 
 and private tryParseArrowFunction state isAsync start = parseTask {
@@ -2196,7 +2199,8 @@ and private parseStmt state : Parse<Stmt option> =
     | TLet -> parseLetDecl state
     | TConst -> parseConstDecl state
     | TFunction -> parseFunctionDecl state
-    | TAsync -> parseAsyncFunctionDecl state
+    | TAsync when checkAt state 1 TFunction
+                   && state.Tokens.[state.Pos + 1].Line = state.Tokens.[state.Pos].Line -> parseAsyncFunctionDecl state
     | TImport when not (checkAt state 1 TLParen || checkAt state 1 TDot) -> parseImport state
     | TExport -> parseExport state
     | TIf -> parseIf state

@@ -76,6 +76,28 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
                         steps <- steps + 1L
                 JsHeap.bool found
 
+        /// Object.prototype.valueOf: ToObject(this).
+        and objectValueOf (thisArg: JsHeap.Value) =
+            let globalObj = JsHeap.globalThis()
+            let args = JsHeap.newArray 0L
+            if isUndefinedOrNull thisArg then
+                JsHeap.arrayPush args (JsHeap.stringLiteral "Object.prototype.valueOf called on null or undefined") |> ignore
+                let typeError = JsHeap.get globalObj (JsHeap.nameLiteral "TypeError")
+                JsHeap.throwValue (JsHeap.call typeError (JsHeap.undefined()) args)
+            else
+                let kind = JsHeap.kind thisArg
+                if kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array
+                   || kind = JsHeap.ValueKind.function_ then
+                    thisArg
+                else
+                    JsHeap.arrayPush args thisArg |> ignore
+                    JsHeap.call (JsHeap.get globalObj (JsHeap.nameLiteral "Object")) (JsHeap.undefined()) args
+
+        /// Object.prototype.toLocaleString: this.toString().
+        and objectToLocaleString (thisArg: JsHeap.Value) =
+            let toStringFn = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "toString")
+            JsHeap.call toStringFn thisArg (JsHeap.newArray 0L)
+
         and booleanToString (thisArg: JsHeap.Value) =
             if truthy thisArg then
                 JsHeap.stringLiteral "true"
@@ -147,6 +169,14 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "isPrototypeOf")
                 (JsHeap.nameLiteral "Object.prototype.isPrototypeOf")
                 objectIsPrototypeOf
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "valueOf")
+                (JsHeap.nameLiteral "Object.prototype.valueOf")
+                objectValueOf
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "toLocaleString")
+                (JsHeap.nameLiteral "Object.prototype.toLocaleString")
+                objectToLocaleString
             |> JsObjectDef.value
             |> ignore
 

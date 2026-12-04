@@ -2,6 +2,7 @@ module Js.QuoteLang.FunctionRuntime
 
 open Microsoft.FSharp.Quotations
 module JsHeap = Js.QuoteLang.JsHeap
+module JsArgs = Js.QuoteLang.JsArgs
 
 let functionGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -20,11 +21,29 @@ let functionGlobalsQuotation : Expr<JsHeap.Value> =
             define globalObj name value |> ignore
             value
 
-        and generatedFunction (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
-            JsHeap.undefined()
-
-        and functionConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
-            JsHeap.functionValue generatedFunction (JsHeap.nameLiteral "Function.generated")
+        /// Function(p1, ..., pn, body): CreateDynamicFunction. The source is evaluated in the
+        /// global scope (indirect eval), so the function closes over globals only.
+        and functionConstructor (_thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let argc = JsArgs.count args
+            let mutable parameters = JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < argc - 1L do
+                if i > 0L then parameters <- JsHeap.concat parameters (JsHeap.stringLiteral ",")
+                parameters <- JsHeap.concat parameters (JsHeap.toString (JsArgs.at args i))
+                i <- i + 1L
+            let body =
+                if argc > 0L then JsHeap.toString (JsArgs.at args (argc - 1L))
+                else JsHeap.stringLiteral ""
+            let source =
+                JsHeap.concat
+                    (JsHeap.concat
+                        (JsHeap.concat (JsHeap.stringLiteral "(function anonymous(") parameters)
+                        (JsHeap.concat (JsHeap.stringLiteral "\n) {\n") body))
+                    (JsHeap.stringLiteral "\n})")
+            let realm = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            let fail = JsHeap.arrayGet realm JsHeap.IteratorIntrinsic.evalSyntaxThrower
+            JsHeap.compileEval source (JsHeap.int 0L) (JsHeap.int 0L) fail
 
         let globalObj = JsHeap.globalThis()
         let oldFunctionCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Function")

@@ -3597,6 +3597,15 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (indexImp, _, env') = child env indexExpr
         return (hostBuiltin "dom_thin_query_all_nth" [indexImp], TInt64, env')
 
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "formValueGet" ->
+        let! (nodeImp, _, env') = child env nodeExpr
+        return (hostBuiltin "dom_thin_form_value_get" [nodeImp], TInt64, env')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "formValueSet" ->
+        let! (nodeImp, _, env') = child env nodeExpr
+        let! (chainImp, _, env'') = child env' chainExpr
+        return (hostBuiltin "dom_thin_form_value_set" [nodeImp; chainImp], TInt64, env'')
+
     | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "innerHtmlGet" ->
         let! (nodeImp, _, env') = child env nodeExpr
         return (hostBuiltin "dom_thin_inner_html_get" [nodeImp], TInt64, env')

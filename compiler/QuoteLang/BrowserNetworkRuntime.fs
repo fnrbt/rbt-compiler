@@ -3000,7 +3000,11 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
             JsHeap.set init (JsHeap.nameLiteral "cancelable") (JsHeap.bool true) |> ignore
             JsHeap.set init (JsHeap.nameLiteral "key") key |> ignore
             JsHeap.set init (JsHeap.nameLiteral "code") key |> ignore
-            dispatch (globalGet (JsHeap.nameLiteral "document")) (makeEvent (JsHeap.nameLiteral "KeyboardEvent") eventType init) |> ignore
+            // The focused element is the target (handle at 6); 0 or a released handle means the document.
+            let h = HostEvent.i32 6L
+            let focused = if h = 0L then JsHeap.null_() else wrapHandle h
+            let target = if usable focused then focused else globalGet (JsHeap.nameLiteral "document")
+            dispatch target (makeEvent (JsHeap.nameLiteral "KeyboardEvent") eventType init) |> ignore
         elif typ = 18L then
             let fs = HostEvent.u16 0L
             let h = HostEvent.i32 6L
