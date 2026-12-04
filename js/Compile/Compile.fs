@@ -7297,6 +7297,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createHiddenSlotGetBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createHiddenSlotGetIcBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createHiddenSlotSetBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createSharedRecordAllocBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createSharedRecordLayoutRememberBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createPromiseGetStateAnyBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createPromiseGetValueAnyBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjGetAccessorSetterBuiltin ctxAddr) 2 |> ignore
