@@ -40,13 +40,26 @@ type JsTabContext(heapSize: int) =
     let mutable checkpointSaved = false
     let mutable initialized = false
 
+    /// The tab whose shapes and heap the inline caches were last filled from.
+    static let mutable lastActive : obj = null
+
+    /// Empty every inline cache: the IC slots are process-wide and shared by all tabs,
+    /// but what they cache (shape ids, slot offsets, values, validity cells) belongs to
+    /// one tab's shape table and heap.
+    static member ClearInlineCaches() =
+        Js.Compile.BaselineV4.invalidateAllICSlots ()
+        Js.Compile.HlIcSeed.clearPerWorldCaches ()
+
     member _.Heap = heap
     member _.IsInitialized = initialized
     member _.CheckpointSaved = checkpointSaved
 
     /// Set all per-tab globals from this context's saved state.
     /// Call before running any JS in this tab.
-    member _.Activate() =
+    member this.Activate() =
+        if not (obj.ReferenceEquals(lastActive, this)) then
+            if not (isNull lastActive) then JsTabContext.ClearInlineCaches()
+            lastActive <- this
         Js.Runtime.Heap.globalHeap <- Some heap
         Js.Runtime.Context.contextPtr <- heap.ContextBase
         Js.Value.Tagged.initHeapBase heap.HeapBase
@@ -115,7 +128,21 @@ type JsTabContext(heapSize: int) =
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) checkpointShapeCount
             shapeRegistry.ResetCounter(checkpointShapeCount)
             Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
+            // Shape ids, heap addresses and validity cells allocated after the checkpoint
+            // are reused from here on, so nothing cached since may survive: empty every
+            // inline cache (their entries hold shape ids, slot offsets, cached values and
+            // cell indexes), then free every validity cell and drop it from every shape
+            // (no entry names one any more), as a full collection does.
+            JsTabContext.ClearInlineCaches()
+            let cellEnd = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell)
+            let cellBase = Js.Runtime.Context.validityCellPtr
+            for off in 0L .. 4L .. min (cellEnd - 4L) (int64 (Js.Runtime.Context.getValidityCellSize ()) - 4L) do
+                Marshal.WriteInt32(cellBase + nativeint off, 0)
+            let stBase = Js.Compile.Compile.getShapeTableBase ()
+            let cellIdxField = int64 (Marshal.OffsetOf<Js.Runtime.Context.ShapeHeader>("ValidityCellIdx"))
+            for i in 0L .. checkpointShapeCount - 1L do
+                Marshal.WriteInt32(nativeint (stBase + i * int64 Js.Runtime.Context.ShapeDescriptorSize + cellIdxField), 0)
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) 4L
             Js.Runtime.Context.initNativeHiddenShapeTable()
             Js.Runtime.Context.initNativeShapeTransitionTable()
             let heapObj = Js.Runtime.Heap.get()

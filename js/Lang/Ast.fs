@@ -87,7 +87,12 @@ type DeferredBody = {
     UsesArguments: bool
     UsesThis: bool
     HasAwait: bool
-    SuperHome: (string * bool) option
+    /// The class home of a body inside a class member that uses `super` or (in a derived
+    /// constructor) `this`: (home name, static member, derived constructor). The last is
+    /// 0 outside a derived constructor, 1 for an arrow function in one (`this` is the
+    /// constructor's rebindable `%this`) and 2 for the derived constructor's own body
+    /// (its `return` statements are rewritten too).
+    SuperHome: (string * bool * int) option
     SourceId: int
     ModuleUrl: string voption
     PrivateStart: int
