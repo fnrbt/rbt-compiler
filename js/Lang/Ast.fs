@@ -394,7 +394,12 @@ let private isCompatibilityBuiltinName (name: string) =
             i <- i + 1
         ok
 
-let private collectDeclaredNamesInBody includeLexical (stmts: Stmt list) : Set<string> =
+let rec private collectDeclaredNamesInBody includeLexical (stmts: Stmt list) : Set<string> =
+    collectDeclaredNames true includeLexical stmts
+
+/// The names a body declares: `var` ones (and function declarations) when `includeVar`,
+/// lexical ones when `includeLexical`.
+and private collectDeclaredNames includeVar includeLexical (stmts: Stmt list) : Set<string> =
     let mutable names = Set.empty
     let pending = System.Collections.Generic.Stack<Stmt>()
     let push s = pending.Push s
@@ -402,10 +407,10 @@ let private collectDeclaredNamesInBody includeLexical (stmts: Stmt list) : Set<s
     while pending.Count <> 0 do
         match pending.Pop() with
         | SLet(n, _) | SConst(n, _) | SSyntheticDecl(n, _) when includeLexical -> names <- Set.add n names
-        | SVar(n, _)
+        | SVar(n, _) when includeVar -> names <- Set.add n names
         | SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) -> names <- Set.add n names
         | SDeferredBody span ->
-            names <- Set.union names (Set.ofList span.VarNames)
+            if includeVar then names <- Set.union names (Set.ofList span.VarNames)
             if includeLexical then names <- Set.union names (Set.ofList span.LexicalNames)
         | SBlock body | SSeq body -> List.iter push body
         | SIf(_, yes, no) -> push yes; Option.iter push no
@@ -413,7 +418,7 @@ let private collectDeclaredNamesInBody includeLexical (stmts: Stmt list) : Set<s
         | SFor(init, _, _, body) -> Option.iter push init; push body
         | SForIn(v, _, body) | SForOf(v, _, body) ->
             match v with
-            | ForVar n -> names <- Set.add n names
+            | ForVar n when includeVar -> names <- Set.add n names
             | ForLet n | ForConst n when includeLexical -> names <- Set.add n names
             | _ -> ()
             push body
@@ -441,6 +446,10 @@ type private RewriteFrame =
 /// A name the compiler made (a lowering temporary, a `with` object, a private-name binding):
 /// never looked up on a `with` object.
 let isSyntheticName (name: string) = name.StartsWith "$bc$" || name.Contains "%"
+
+/// The names a `with` body binds itself, ahead of the object: its lexical declarations and
+/// function declarations. A `var` binds in the enclosing function: the object comes first.
+let private withBodyNames (body: Stmt list) = collectDeclaredNames false true body
 
 let rec private rewriteSyntax mode initialScope (program: Stmt list) =
     let work = ResizeArray<RewriteFrame>()
@@ -608,8 +617,18 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 let inner = withName + "%with" + string nestedWiths
                 let innerBody =
                     rewriteSyntax (WithObject(inner,EVar inner,materialize))
-                        (Set.union (Set.filter isSyntheticName scope) (collectDeclaredNamesInBody true b)) b
+                        (Set.union (Set.filter isSyntheticName scope) (withBodyNames b)) b
                 push (VisitStmt(Set.add inner scope, SBlock [SLet(inner, Some e); SBlock innerBody]))
+            // `var n = e` in a with body: the declaration hoists to the function, the
+            // initialization is an assignment that resolves through the object. An anonymous
+            // function keeps the binding's name (NamedEvaluation).
+            | SVar(n, Some e), WithObject _ when free scope n ->
+                let named =
+                    match e with
+                    | EFunction(None,_,_) | EAsyncFunction(None,_,_) | EGeneratorFunction(None,_,_)
+                    | EArrowFunction _ | EAsyncArrowFunction _ -> EProperty(EObject [ PropName n, e ], n)
+                    | _ -> e
+                push (VisitStmt(scope, SSeq [ SVar(n, None); SExpr(EAssign(EVar n, named)) ]))
             | SDeferredBody span, Builtins materialize -> push (VisitStmt(scope,SSeq(materialize span)))
             | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize))
                 when span.HasDirectEval || List.exists (free scope) span.References ->
@@ -706,7 +725,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
 let rewriteBuiltins materialize (program: Program) : Program = rewriteSyntax (Builtins materialize) Set.empty program
 /// Desugar free references in a with body, preserving lexical bindings and method receivers.
 let desugarWithBody materialize (withVarName: string) (enclosingScope: Set<string>) (body: Stmt list) : Stmt list =
-    rewriteSyntax (WithObject(withVarName,EVar withVarName,materialize)) (Set.union enclosingScope (collectDeclaredNamesInBody true body)) body
+    rewriteSyntax (WithObject(withVarName,EVar withVarName,materialize)) (Set.union enclosingScope (withBodyNames body)) body
 
 /// Classify a program as Script or Module based on presence of import/export
 let classifySource (program: Program) : SourceType =
