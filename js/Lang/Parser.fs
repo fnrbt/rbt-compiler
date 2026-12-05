@@ -692,10 +692,11 @@ let private isObjectExpr (x: Expr) =
 /// BindThisValue, then the derived class's field initializers. The parent is called with
 /// the object `new` made for the derived class (its [[Prototype]] is newTarget.prototype),
 /// so an ordinary parent initializes that object; an object the parent returns becomes
-/// `this` instead. A parent that ignores its receiver and returns a new object made from
-/// its own prototype (a built-in constructor called as a function: Error, Array, an
-/// HTMLElement) gets the [[Prototype]] newTarget would have given it. A second `super(...)`
-/// throws a ReferenceError after the parent ran, as BindThisValue does.
+/// `this` instead. A built-in parent (not a page function: Error, Array, an HTMLElement)
+/// ignores its receiver and returns a new object made from its own prototype; that object
+/// gets the [[Prototype]] newTarget would have given it. An object a page function returns
+/// is kept as it is (it may be an existing instance). A second `super(...)` throws a
+/// ReferenceError after the parent ran, as BindThisValue does.
 let private derivedSuperCall (parent: Expr) (call: Expr) =
     let r = EVar DerivedSuperResult
     let t = EVar DerivedThis
@@ -703,8 +704,10 @@ let private derivedSuperCall (parent: Expr) (call: Expr) =
     let adopted =
         ETernary(
             EBinary(And,
-                EBinary(StrictEq, EBuiltinCall("js_object_get_prototype_static", [r]), parentPrototype),
-                EBinary(StrictNe, EBuiltinCall("js_object_get_prototype_static", [t]), parentPrototype)),
+                EUnary(Not, EBuiltinCall("fn_is_page_function", [parent])),
+                EBinary(And,
+                    EBinary(StrictEq, EBuiltinCall("js_object_get_prototype_static", [r]), parentPrototype),
+                    EBinary(StrictNe, EBuiltinCall("js_object_get_prototype_static", [t]), parentPrototype))),
             EComma [ EBuiltinCall("js_object_set_prototype_static", [r; EBuiltinCall("js_object_get_prototype_static", [t])]); r ],
             r)
     EComma [
