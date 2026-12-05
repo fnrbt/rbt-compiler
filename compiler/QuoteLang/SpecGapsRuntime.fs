@@ -508,6 +508,40 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 JsHeap.setByValue target (JsHeap.int next) item |> ignore
                 next + 1L
 
+        /// ArraySpeciesCreate(original, length) for an array `original` (ArrayRuntime asks
+        /// only when it cannot tell that the result is a plain array): the array the
+        /// species constructor made, or undefined when it is %Array% or absent.
+        and arraySpeciesCreate (_thisArg: JsHeap.Value) (original: JsHeap.Value) (lengthArg: JsHeap.Value) =
+            let ctor0 = JsHeap.getInvokingAccessors original (JsHeap.nameLiteral "constructor")
+            let ctor =
+                if isObjectLike ctor0 then
+                    let species = getWithAccessors ctor0 speciesSymbol
+                    if JsHeap.kind species = JsHeap.ValueKind.null_ then JsHeap.undefined() else species
+                else ctor0
+            if isUndefined ctor || ctor = arrayCtor then JsHeap.undefined()
+            elif JsHeap.kind ctor <> JsHeap.ValueKind.function_ then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "object.constructor[Symbol.species] is not a constructor"))
+            else constructWithLength ctor (JsHeap.intValue lengthArg)
+
+        /// Array.from with a `this` that is a constructor other than Array (a subclass):
+        /// the elements as Array.from collects them, stored into `new C()`.
+        and arrayFrom (thisArg: JsHeap.Value) (items: JsHeap.Value) =
+            let args = JsArgs.current()
+            let mapper = JsArgs.at args 1L
+            let mapThis = JsArgs.at args 2L
+            let plain = JsHeap.call3 originalArrayFrom arrayCtor items mapper mapThis
+            if JsHeap.kind thisArg = JsHeap.ValueKind.function_ && thisArg <> arrayCtor then
+                let result = JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) thisArg (JsHeap.newArray 0L)
+                let len = JsHeap.arrayLength plain
+                let mutable i = 0L
+                while i < len do
+                    JsHeap.setByValue result (JsHeap.int i) (JsHeap.arrayGetIndex plain i) |> ignore
+                    i <- i + 1L
+                JsHeap.set result (JsHeap.nameLiteral "length") (JsHeap.int len) |> ignore
+                result
+            else
+                plain
+
         /// The generic Array.prototype.concat (IsConcatSpreadable, ArraySpeciesCreate):
         /// what the native in ArrayRuntime calls when its fast test declines.
         and arrayConcat (thisArg: JsHeap.Value) (_first: JsHeap.Value) =
@@ -749,6 +783,9 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         if JsHeap.kind originalReflectConstruct = JsHeap.ValueKind.function_ then
             defineMethodByValue arrayCtor (JsHeap.nameLiteral "of") (JsHeap.stringLiteral "of")
                 (JsHeap.functionValue arrayOf (JsHeap.nameLiteral "of"))
+            if JsHeap.kind originalArrayFrom = JsHeap.ValueKind.function_ then
+                defineMethodByValue arrayCtor (JsHeap.nameLiteral "from") (JsHeap.stringLiteral "from")
+                    (JsHeap.functionValue arrayFrom (JsHeap.nameLiteral "from"))
             if isObjectLike mapProto then
                 defineMethodByValue mapCtor (JsHeap.nameLiteral "groupBy") (JsHeap.stringLiteral "groupBy")
                     (JsHeap.functionValue mapGroupBy (JsHeap.nameLiteral "groupBy"))
@@ -762,6 +799,8 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.arrayConstructor arrayCtor |> ignore
                 JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.concatGeneric
                     (JsHeap.functionValue arrayConcat (JsHeap.nameLiteral "concat")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.arraySpeciesCreate
+                    (JsHeap.functionValue arraySpeciesCreate (JsHeap.nameLiteral "arraySpeciesCreate")) |> ignore
         if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
             defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
                 (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))

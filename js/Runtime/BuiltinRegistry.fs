@@ -159,10 +159,11 @@ let resetArrayIterPristineCache () =
 
 do resetArrayIterPristineCache()
 
-/// Process-local cells holding the code addresses of `fn_meta`, `fn_meta_set` and
-/// `symbol_to_key` (JsHeap.fnMetaCellAddress, + 8, + 16).
+/// Process-local cells holding the code addresses of `fn_meta`, `fn_meta_set`,
+/// `symbol_to_key`, `arr_get_proto` and `hidden_slot_set` (JsHeap.fnMetaCellAddress,
+/// + 8, + 16, + 24, + 32).
 let private fnMetaCellBuf =
-    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.fnMetaCellAddress 24
+    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.fnMetaCellAddress 40
 
 let private regexCompileTraceCapacity = 4096
 let private regexCompileTraceCapacityL = int64 regexCompileTraceCapacity
@@ -7720,11 +7721,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             elif tag = 5 then Str.literal "[object Boolean]"    // true
             elif tag = 6 then Str.literal "[object Symbol]"     // Symbol immediate
             elif tag = 0 && int32 value <> 0 then
-                let heapTag = load8i (toAbsolute value)
+                // A relocated object (an array that grew) leaves a forwarding header.
+                let mutable abs = toAbsolute value
+                while load8i abs = 7L do
+                    abs <- toAbsolute (load32i (abs + 4L))
+                let heapTag = load8i abs
                 if heapTag = 0L then Str.literal "[object Number]"    // HeapNumber
                 elif heapTag = 1L then Str.literal "[object String]"  // String
                 elif heapTag = 2L then
-                    let abs = toAbsolute value
                     let typedTag = typedArrayTag abs
                     if int32 typedTag <> 0 then
                         typedTag
@@ -9202,8 +9206,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     pi <- pi + 1L
                     if storedProto <> 0 then storedProto else int32 (load64i(contextBase() + functionProtoOffset2))
                 elif heapTag = 4L then
-                    // Arrays store length/companion inline, not slot 0.
-                    int32 (load64i(contextBase() + arrayProtoOffset2))
+                    // Arrays store length/companion inline, not slot 0: arr_get_proto.
+                    let arrProtoFn = load64i Js.QuoteLang.JsHeap.arrayPrototypeCellAddress
+                    if arrProtoFn = 0L then int32 (load64i(contextBase() + arrayProtoOffset2))
+                    else int32 (callIndirect1 arrProtoFn (heapRef absObj))
                 elif heapTag = 1L then
                     int32 (load64i(contextBase() + stringProtoOffset2))
                 elif heapTag = 0L then
@@ -9312,6 +9318,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             copyDescI <- copyDescI + 1L
                         store32i(absObj + 4L) (int32 newShapeId) |> ignore
                     obj
+                elif heapTag = 4L then
+                    // An array's [[Prototype]] lives in its companion's hidden storage
+                    // (arr_get_proto); Array.prototype is recorded as "none".
+                    if int64 proto = 2L || ((int64 proto &&& 7L) = 0L && int64 proto <> 0L) then
+                        let setFn = load64i Js.QuoteLang.JsHeap.hiddenSlotSetCellAddress
+                        if setFn <> 0L then
+                            let stored = if int64 proto = load64i(contextBase() + arrayProtoOffset2) then 3L else int64 proto
+                            callIndirect3 setFn (int64 obj) Js.QuoteLang.JsHeap.HiddenSlot.arrayPrototype stored |> ignore
+                    obj
                 else
                     obj
             else
@@ -9380,7 +9395,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     pi <- pi + 1L
                     if storedProto <> 0 then storedProto else int32 (load64i(contextBase() + functionProtoOffset2))
                 elif heapTag = 4L then
-                    int32 (load64i(contextBase() + arrayProtoOffset2))
+                    let arrProtoFn = load64i Js.QuoteLang.JsHeap.arrayPrototypeCellAddress
+                    if arrProtoFn = 0L then int32 (load64i(contextBase() + arrayProtoOffset2))
+                    else int32 (callIndirect1 arrProtoFn (heapRef absObj))
                 elif heapTag = 1L then
                     int32 (load64i(contextBase() + stringProtoOffset2))
                 elif heapTag = 0L then
@@ -9489,6 +9506,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             dstJ <- dstJ + 1L
                             copyDescI <- copyDescI + 1L
                         store32i(absObj + 4L) (int32 newShapeId) |> ignore
+                    obj
+                elif heapTag = 4L then
+                    // An array's [[Prototype]] lives in its companion's hidden storage
+                    // (arr_get_proto); Array.prototype is recorded as "none".
+                    if int64 proto = 2L || ((int64 proto &&& 7L) = 0L && int64 proto <> 0L) then
+                        let setFn = load64i Js.QuoteLang.JsHeap.hiddenSlotSetCellAddress
+                        if setFn <> 0L then
+                            let stored = if int64 proto = load64i(contextBase() + arrayProtoOffset2) then 3L else int64 proto
+                            callIndirect3 setFn (int64 obj) Js.QuoteLang.JsHeap.HiddenSlot.arrayPrototype stored |> ignore
                     obj
                 elif heapTag = 3L then
                     let mutable companionRaw = load32i(absObj + 8L)
@@ -9635,7 +9661,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     pi <- pi + 1L
                     if storedProto <> 0 then storedProto else int32 (load64i(contextBase() + functionProtoOffset2))
                 elif heapTag = 4L then
-                    int32 (load64i(contextBase() + arrayProtoOffset2))
+                    let arrProtoFn = load64i Js.QuoteLang.JsHeap.arrayPrototypeCellAddress
+                    if arrProtoFn = 0L then int32 (load64i(contextBase() + arrayProtoOffset2))
+                    else int32 (callIndirect1 arrProtoFn (heapRef absObj))
                 elif heapTag = 1L then
                     int32 (load64i(contextBase() + stringProtoOffset2))
                 elif heapTag = 0L then
@@ -9749,6 +9777,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             dstJ <- dstJ + 1L
                             ci <- ci + 1L
                         (objHdr .*-> fun h -> h.ShapeId) *<- int32 newShapeId
+                    obj
+                elif heapTag = 4L then
+                    // An array's [[Prototype]] lives in its companion's hidden storage
+                    // (arr_get_proto); Array.prototype is recorded as "none".
+                    if int64 proto = 2L || ((int64 proto &&& 7L) = 0L && int64 proto <> 0L) then
+                        let setFn = load64i Js.QuoteLang.JsHeap.hiddenSlotSetCellAddress
+                        if setFn <> 0L then
+                            let stored = if int64 proto = load64i(contextBase() + arrayProtoOffset2) then 3L else int64 proto
+                            callIndirect3 setFn (int64 obj) Js.QuoteLang.JsHeap.HiddenSlot.arrayPrototype stored |> ignore
                     obj
                 elif heapTag = 3L then
                     let mutable companionRaw = load32i(absObj + 8L)
@@ -10810,6 +10847,8 @@ let publishArrayIterPristine () =
     Marshal.WriteInt64(fnMetaCellBuf, getAddress "fn_meta")
     Marshal.WriteInt64(fnMetaCellBuf + 8n, getAddress "fn_meta_set")
     Marshal.WriteInt64(fnMetaCellBuf + 16n, getAddress "symbol_to_key")
+    Marshal.WriteInt64(fnMetaCellBuf + 24n, getAddress "arr_get_proto")
+    Marshal.WriteInt64(fnMetaCellBuf + 32n, getAddress "hidden_slot_set")
     // Number formatting: the managed core's JIT entry and `num_format`.
     Marshal.WriteInt64(Js.Runtime.NumberFormat.cellAddress, getAddress "num_format_host")
     Marshal.WriteInt64(Js.Runtime.NumberFormat.cellAddress + 8n, getAddress "num_format")

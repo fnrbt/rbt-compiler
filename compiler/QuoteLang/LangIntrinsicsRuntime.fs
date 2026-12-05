@@ -250,6 +250,16 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                         (JsHeap.runtimeContextGet Slot.referenceErrorPrototype)
                         (JsHeap.stringLiteral "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
 
+        /// `return value` in a derived constructor, for a value that is not an object
+        /// (the caller returns an object itself): undefined returns `this` (a
+        /// ReferenceError unless super(...) ran), anything else is a TypeError.
+        and derivedConstructorReturn (_thisArg: JsHeap.Value) (value: JsHeap.Value) (thisValue: JsHeap.Value) (superCalled: JsHeap.Value) =
+            if isUndefined value then
+                derivedConstructorCheck (JsHeap.undefined()) superCalled |> ignore
+                thisValue
+            else
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Derived constructors may only return object or undefined"))
+
         and realm () = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
 
         // Private names (`#x`, Intrinsic.PrivateGet ...). A private member of an object is
@@ -382,6 +392,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue privateHas (JsHeap.nameLiteral "privateHas")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateNameAlloc
             (JsHeap.functionValue privateNameAlloc (JsHeap.nameLiteral "privateNameAlloc")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.derivedConstructorReturn
+            (JsHeap.functionValue derivedConstructorReturn (JsHeap.nameLiteral "derivedConstructorReturn")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateUndefined
             (JsHeap.newObjectWithPrototype (JsHeap.null_())) |> ignore
         JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "eval") publicEval |> ignore
