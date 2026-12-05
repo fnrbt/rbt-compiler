@@ -3902,6 +3902,9 @@ let private emitThrowValueInRaxForWord (buf: CodeBuffer) =
     // and a bookmark (JitConvention.CatchFrame), with a root frame where this one has R14.
     buf.Emit(movRegMemDisp8 Reg.R13 Reg.RDX 32y)
     buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDX 48y)
+    // The thrown value also in the context: a LowCodeGen handler reads it from there (a
+    // baseline one takes RAX, and its restore stub clears the slot).
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)
     buf.Emit(jmpReg Reg.R8)
     let uncaughtPos = buf.Position
@@ -5616,6 +5619,9 @@ let private compileThrowWord (jit: JitCompiler) =
     // and a bookmark (JitConvention.CatchFrame), with a root frame where this one has R14.
     buf.Emit(movRegMemDisp8 Reg.R13 Reg.RDX 32y)
     buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDX 48y)
+    // The thrown value also in the context: a LowCodeGen handler reads it from there (a
+    // baseline one takes RAX, and its restore stub clears the slot).
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)
     buf.Emit(jmpReg Reg.R8)
     let uncaughtPos = buf.Position
