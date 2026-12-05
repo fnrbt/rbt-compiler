@@ -351,6 +351,7 @@ let private knownSharedAbiBuiltinNames =
         "hidden_slot_get"
         "hidden_slot_get_ic"
         "hidden_slot_set"
+        "arr_get_proto"
         "shared_record_alloc"
         "shared_record_layout_remember"
         "json_buffer_byte"
@@ -772,7 +773,7 @@ let builtinRootArgMask (name: string) (argCount: int) =
         | "heap_abs_from_ref"
         | "gc_ref_to_addr" ->
             Some(only [0])
-        | "hidden_slot_get" | "hidden_slot_get_ic" -> Some(only [0])
+        | "hidden_slot_get" | "hidden_slot_get_ic" | "arr_get_proto" -> Some(only [0])
         | "hidden_slot_set" -> Some(only [0; 2])
         | "shared_record_layout_remember" -> Some(only [0])
         | "shared_record_alloc" -> Some(none())
@@ -816,7 +817,7 @@ let resultRootKind (name: string) =
     // The checked allocators of the storage primitives: the new block.
     | "heap_slots_alloc" | "heap_bytes_alloc" -> ResultIsRoot
     // A JS tagged result may be either an immediate or a moving heap reference.
-    | "hidden_slot_get" | "hidden_slot_get_ic" | "shared_record_alloc"
+    | "hidden_slot_get" | "hidden_slot_get_ic" | "arr_get_proto" | "shared_record_alloc"
     | "obj_create" | "obj_create_default" | "obj_get_prototype"
     | "obj_get_by_val" | "baseline_named_get" | "fn_apply"
     | "to_number" | "to_string" | "num_from_f64_bits" -> ResultIsRoot

@@ -293,10 +293,31 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             JsHeap.undefined()
 
+        /// ArraySpeciesCreate(original, length) when `original` is an array whose
+        /// constructor might not be Array (a subclass instance, a changed prototype or
+        /// `constructor`): the array the species constructor made, else undefined (the
+        /// caller makes a plain array). A plain array answers after a few loads.
+        and speciesTarget (original: JsHeap.Value) (length: int64) =
+            if not (isArray original) || JsHeap.arrayConcatPristineFast original then
+                JsHeap.undefined()
+            else
+                let create = intrinsic JsHeap.IteratorIntrinsic.arraySpeciesCreate
+                if JsHeap.kind create = JsHeap.ValueKind.function_ then
+                    let created = JsHeap.call2 create (JsHeap.undefined()) original (JsHeap.int length)
+                    if isArray created then created else JsHeap.undefined()
+                else
+                    JsHeap.undefined()
+
+        /// The species array with no elements yet, or a new plain one.
+        and speciesEmpty (original: JsHeap.Value) =
+            let created = speciesTarget original 0L
+            if isArray created then created else JsHeap.newArray 0L
+
         and arrayMap (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
-            let result = newArrayWithLength len
+            let created = speciesTarget thisArg len
+            let result = if isArray created then created else newArrayWithLength len
             let mutable i = 0L
             while i < len do
                 if hasItem thisArg i then
@@ -307,7 +328,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and arrayFilter (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
-            let result = JsHeap.newArray 0L
+            let result = speciesEmpty thisArg
             let mutable i = 0L
             while i < len do
                 if hasItem thisArg i then
@@ -320,7 +341,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and arrayFlatMap (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
-            let result = JsHeap.newArray 0L
+            let result = speciesEmpty thisArg
             let mutable i = 0L
             while i < len do
                 if hasItem thisArg i then
@@ -347,8 +368,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     1L
                 else
                     intOrZero depthArg
-            let result = JsHeap.newArray 0L
             let len = lengthOf thisArg
+            let result = speciesEmpty thisArg
             let mutable i = 0L
             while i < len do
                 if hasItem thisArg i then
@@ -569,6 +590,19 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let len = lengthOf thisArg
             let startIndex = clampIndex len 0L startArg
             let endIndex = clampIndex len len endArg
+            let created = speciesTarget thisArg (if endIndex > startIndex then endIndex - startIndex else 0L)
+            if isArray created then
+                // A species array: elements by index (holes stay absent), then the length.
+                let mutable n = 0L
+                let mutable i = startIndex
+                while i < endIndex do
+                    if hasItem thisArg i then
+                        setItem created n (itemAt thisArg i)
+                    i <- i + 1L
+                    n <- n + 1L
+                setLength created n
+                created
+            else
             let result = JsHeap.newArray 0L
             let mutable i = startIndex
             while i < endIndex do
@@ -633,14 +667,21 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let insertCount =
                 if argc > 2L then argc - 2L
                 else 0L
-            let removed = JsHeap.newArray 0L
+            let created = speciesTarget thisArg deleteCount
+            let speciesResult = isArray created
+            let removed = if speciesResult then created else JsHeap.newArray 0L
             let mutable ri = 0L
             while ri < deleteCount do
                 if hasItem thisArg (start + ri) then
-                    JsHeap.arrayPush removed (itemAt thisArg (start + ri)) |> ignore
-                else
+                    if speciesResult then
+                        setItem removed ri (itemAt thisArg (start + ri))
+                    else
+                        JsHeap.arrayPush removed (itemAt thisArg (start + ri)) |> ignore
+                elif not speciesResult then
                     appendHole removed
                 ri <- ri + 1L
+            if speciesResult then
+                setLength removed deleteCount
             if insertCount < deleteCount then
                 let mutable i = start + deleteCount
                 while i < len do

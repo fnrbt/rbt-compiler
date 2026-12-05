@@ -44,6 +44,10 @@ type Intrinsic =
     | ClassCallCheck
     /// derivedConstructorCheck(superCalled)
     | DerivedConstructorCheck
+    /// derivedConstructorReturn(value, thisValue, superCalled) -> what `return value`
+    /// in a derived constructor returns: value when it is an object; thisValue when it
+    /// is undefined (ReferenceError unless super(...) ran); a TypeError otherwise
+    | DerivedConstructorReturn
     /// defineAccessor(obj, key, getter, setter) -> obj
     | DefineAccessor
     /// defineData(obj, key, value) -> obj

@@ -248,7 +248,12 @@ module IteratorIntrinsic =
     /// the capture are never reissued).
     let privateNameAlloc = 34L
     let privateNameCounter = 35L
-    let count = 36L
+    /// derivedConstructorReturn (LangIntrinsicsRuntime; Ast.Intrinsic.DerivedConstructorReturn)
+    let derivedConstructorReturn = 36L
+    /// ArraySpeciesCreate(original, length) (SpecGapsRuntime): the array a species
+    /// constructor made, or undefined when the result is a plain array.
+    let arraySpeciesCreate = 37L
+    let count = 38L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -274,6 +279,12 @@ let fnMetaCellAddress = 0x50010F000000L
 
 /// The cell after those two (+ 16) holds the code address of `symbol_to_key`.
 let symbolToKeyCellAddress = fnMetaCellAddress + 16L
+
+/// + 24 holds the code address of `arr_get_proto` (an array's [[Prototype]]), + 32 that
+/// of `hidden_slot_set`: the prototype builtins compiled before them reach them here
+/// (0 until published).
+let arrayPrototypeCellAddress = fnMetaCellAddress + 24L
+let hiddenSlotSetCellAddress = fnMetaCellAddress + 32L
 
 /// Fixed native address of the process-local number-formatting block (not heap, not part
 /// of a snapshot; allocated by Js.Runtime.NumberFormat, published by BuiltinRegistry):
@@ -415,6 +426,10 @@ module HiddenSlot =
     /// Realm-owned classic-script lexical bindings. Lives on globalThis's
     /// traced hidden storage, never in its observable property namespace.
     let globalLexicalEnvironment = 207L
+    /// The [[Prototype]] of a JS array whose prototype is not Array.prototype (a
+    /// subclass instance, Object.setPrototypeOf): in the hidden storage of the array's
+    /// expando companion. Empty (undefined) means Array.prototype; null is stored as null.
+    let arrayPrototype = 217L
     /// Private constructor implementation; not an observable function property.
     let constructImplementation = 208L
     /// Private [realm, instance] brand on an exported Wasm ArrayBuffer. The
