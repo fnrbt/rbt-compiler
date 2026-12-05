@@ -673,6 +673,96 @@ let private afterDirectives initializers body =
 let private callWithThis (fn: Expr) (thisArg: Expr) (args: Expr list) : Expr =
     ECall(EIntrinsic CallWithThis, fn :: thisArg :: args)
 
+/// A derived class constructor's `this`: a variable, because `super(...)` binds it to the
+/// object the parent constructor returned. `%` cannot start an identifier.
+let [<Literal>] private DerivedThis = "%this"
+let [<Literal>] private DerivedSuperResult = "%superResult"
+/// The derived class's instance field initializers as an arrow function (or undefined),
+/// run by `super(...)` on the bound `this`.
+let [<Literal>] private DerivedFieldInit = "%fieldInit"
+
+/// `typeof x === 'object' && x !== null || typeof x === 'function'` (x is evaluated more than once)
+let private isObjectExpr (x: Expr) =
+    EBinary(Or,
+        EBinary(And, EBinary(StrictEq, EUnary(TypeOf, x), EString "object"), EBinary(StrictNe, x, ENull)),
+        EBinary(StrictEq, EUnary(TypeOf, x), EString "function"))
+
+/// `super(...)` in a derived constructor, given the parent constructor expression and the
+/// call of it with `%this` as receiver: Construct(parent, args, newTarget), then
+/// BindThisValue, then the derived class's field initializers. The parent is called with
+/// the object `new` made for the derived class (its [[Prototype]] is newTarget.prototype),
+/// so an ordinary parent initializes that object; an object the parent returns becomes
+/// `this` instead. A built-in parent (not a page function: Error, Array, an HTMLElement)
+/// ignores its receiver and returns a new object made from its own prototype; that object
+/// gets the [[Prototype]] newTarget would have given it. An object a page function returns
+/// is kept as it is (it may be an existing instance). A second `super(...)` throws a
+/// ReferenceError after the parent ran, as BindThisValue does.
+let private derivedSuperCall (parent: Expr) (call: Expr) =
+    let r = EVar DerivedSuperResult
+    let t = EVar DerivedThis
+    let parentPrototype = EProperty(parent, "prototype")
+    let adopted =
+        ETernary(
+            EBinary(And,
+                EUnary(Not, EBuiltinCall("fn_is_page_function", [parent])),
+                EBinary(And,
+                    EBinary(StrictEq, EBuiltinCall("js_object_get_prototype_static", [r]), parentPrototype),
+                    EBinary(StrictNe, EBuiltinCall("js_object_get_prototype_static", [t]), parentPrototype))),
+            EComma [ EBuiltinCall("js_object_set_prototype_static", [r; EBuiltinCall("js_object_get_prototype_static", [t])]); r ],
+            r)
+    EComma [
+        EAssign(r, call)
+        ECall(EIntrinsic DerivedConstructorCheck, [EUnary(Not, EVar "%superCalled")])
+        EAssign(EVar "%superCalled", EBool true)
+        // An array a built-in parent returns is not bound: an array's [[Prototype]] cannot
+        // be set yet (Object.setPrototypeOf leaves it Array.prototype), so a subclass of
+        // Array keeps the object `new` made.
+        ETernary(
+            EBinary(And,
+                EBinary(And, isObjectExpr r, EBinary(StrictNe, r, t)),
+                EUnary(Not, EBinary(And,
+                                EUnary(Not, EBuiltinCall("fn_is_page_function", [parent])),
+                                EBuiltinCall("js_array_is_array_static", [r])))),
+            EAssign(t, adopted),
+            EUndefined)
+        EBinary(And, EVar DerivedFieldInit, ECall(EVar DerivedFieldInit, []))
+        t ]
+
+/// The declarations a derived constructor starts with. `fieldInits` are already rewritten
+/// for `%this`.
+let private derivedConstructorPrologue (fieldInits: Stmt list) =
+    [ SVar("%superCalled", Some(EBool false))
+      SVar(DerivedThis, Some EThis)
+      SVar(DerivedSuperResult, None)
+      SVar(DerivedFieldInit, Some(if List.isEmpty fieldInits then EUndefined else EArrowFunction([], fieldInits))) ]
+
+/// `return` in a derived constructor: `return;` returns `this` (and needs `super(...)` to
+/// have run); `return v` returns v when it is an object, else `this`. Only the
+/// constructor's own statements: functions and arrows live in expressions.
+let private derivedConstructorReturns (body: Stmt list) : Stmt list =
+    let check = ECall(EIntrinsic DerivedConstructorCheck, [EVar "%superCalled"])
+    let rec stmt s =
+        match s with
+        | SReturn None -> SReturn(Some(EComma [check; EVar DerivedThis]))
+        | SReturn(Some value) ->
+            let r = EVar DerivedSuperResult
+            SReturn(Some(EComma [EAssign(r, value); ETernary(isObjectExpr r, r, EComma [check; EVar DerivedThis])]))
+        | SBlock b -> SBlock(List.map stmt b)
+        | SSeq b -> SSeq(List.map stmt b)
+        | SIf(c, y, n) -> SIf(c, stmt y, Option.map stmt n)
+        | SWhile(c, b) -> SWhile(c, stmt b)
+        | SDoWhile(b, c) -> SDoWhile(stmt b, c)
+        | SFor(i, c, u, b) -> SFor(i, c, u, stmt b)
+        | SForIn(d, e, b) -> SForIn(d, e, stmt b)
+        | SForOf(d, e, b) -> SForOf(d, e, stmt b)
+        | SLabel(l, b) -> SLabel(l, stmt b)
+        | SWith(e, b) -> SWith(e, List.map stmt b)
+        | STry(b, binding, h, f) -> STry(List.map stmt b, binding, List.map stmt h, Option.map (List.map stmt) f)
+        | SSwitch(e, cases) -> SSwitch(e, [ for c in cases -> { c with Body = List.map stmt c.Body } ])
+        | other -> other
+    List.map stmt body
+
+
 /// [[GetPrototypeOf]] of an object, by builtin address (the code behind
 /// `Object.getPrototypeOf`).
 let private prototypeOfExpr (obj: Expr) : Expr =
@@ -2938,7 +3028,7 @@ and private parseClassBody state className = parseTask {
         let superConstructor = prototypeOfExpr classHome
         let superCalledFlag = "%superCalled"
         let rewriteSuperInBodyWith inStatic body =
-            if parentClass.IsSome then rewriteClassSuper homeName inStatic body else body
+            if parentClass.IsSome then rewriteClassSuper homeName inStatic 0 body else body
         let rewriteSuperInBody body = rewriteSuperInBodyWith false body
 
         // Prepend instance field initializers to constructor body: this.field = value
@@ -2963,17 +3053,23 @@ and private parseClassBody state className = parseTask {
                 let restName = ImplicitConstructorArguments
                 constructorParams <- ["..." + restName]
                 // (`constructorBody` holds nothing but the class's source span here.)
-                constructorBody @ fieldInits @ [ SExpr(EBuiltinCall("fn_apply", [superConstructor; EThis; EVar restName])) ]
+                constructorBody
+                @ derivedConstructorPrologue (rewriteClassSuper homeName false 1 fieldInits)
+                @ [ SExpr(derivedSuperCall superConstructor
+                            (EBuiltinCall("fn_apply", [superConstructor; EVar DerivedThis; EVar restName])))
+                    SReturn(Some(EVar DerivedThis)) ]
             | Some _ ->
                 // A derived constructor must have called `super(...)` by the time it
-                // finishes. (Reading `this` before the call is not detected.)
-                [ SVar(superCalledFlag, Some(EBool false)) ]
-                @ fieldInits
-                @ rewriteSuperInBody constructorBody
+                // finishes. (Reading `this` before the call is not detected.) Its `this`
+                // is what the parent constructor returned (`%this`), which is also what
+                // it returns, unless it returns another object itself.
+                derivedConstructorPrologue (rewriteClassSuper homeName false 1 fieldInits)
+                @ derivedConstructorBody homeName constructorBody
                 @ [ SIf(
                         EUnary(Not, EVar superCalledFlag),
                         SExpr(intrinsicCall DerivedConstructorCheck [EVar superCalledFlag]),
-                        None) ]
+                        None)
+                    SReturn(Some(EVar DerivedThis)) ]
             | None ->
                 // A class constructor cannot be called without `new`. A derived class
                 // gets the same check from the base class its `super(...)` reaches.
@@ -3078,26 +3174,44 @@ and private parseClassBody state className = parseTask {
 
         return allStmts
 }
-and private rewriteClassSuper homeName inStatic body =
+and private rewriteClassSuper homeName inStatic (derived: int) body =
+    let derivedCtor = derived > 0
     let classHome = EVar homeName
     let ctor = prototypeOfExpr classHome
     let home = if inStatic then ctor else prototypeOfExpr (EProperty(classHome,"prototype"))
+    // In a derived constructor `this` is the variable `%this`: `super(...)` binds it to
+    // what the parent constructor returned (see derivedSuperCall). Arrow functions see
+    // the same variable; other functions have their own `this` and are not visited.
+    let thisExpr = if derivedCtor then EVar DerivedThis else EThis
     let rewrite original rebuilt =
         match original, rebuilt with
-        | StmtNode(SDeferredBody span), _ when List.contains "super" span.References ->
+        | StmtNode(SDeferredBody span), _ when List.contains "super" span.References || (derivedCtor && span.UsesThis) ->
             let refs = span.References |> List.filter ((<>) "super")
-            StmtNode(SDeferredBody { span with SuperHome = Some(homeName,inStatic); UsesThis = true
-                                               References = homeName :: "%superCalled" :: refs })
+            let extra = if derivedCtor then [ DerivedThis; DerivedSuperResult; DerivedFieldInit ] else []
+            StmtNode(SDeferredBody { span with SuperHome = Some(homeName,inStatic,(if derivedCtor then 1 else 0)); UsesThis = true
+                                               References = homeName :: "%superCalled" :: extra @ refs })
+        | ExprNode EThis, _ when derivedCtor -> ExprNode thisExpr
         | ExprNode(ECall(EVar "super", _)), ExprNode(ECall(_,args)) ->
-            ExprNode(EComma [callWithThis ctor EThis args; EAssign(EVar "%superCalled",EBool true); EThis])
+            if derivedCtor then ExprNode(derivedSuperCall ctor (callWithThis ctor thisExpr args))
+            else ExprNode(EComma [callWithThis ctor EThis args; EAssign(EVar "%superCalled",EBool true); EThis])
         | ExprNode(ECall(EProperty(EVar "super",m),_)), ExprNode(ECall(_,args)) ->
-            ExprNode(callWithThis (EProperty(home,m)) EThis args)
+            ExprNode(callWithThis (EProperty(home,m)) thisExpr args)
         | ExprNode(ECall(EIndex(EVar "super",_),_)), ExprNode(ECall(EIndex(_,key),args)) ->
-            ExprNode(callWithThis (EIndex(home,key)) EThis args)
+            ExprNode(callWithThis (EIndex(home,key)) thisExpr args)
         | ExprNode(EProperty(EVar "super",p)), _ -> ExprNode(EProperty(home,p))
         | ExprNode(EIndex(EVar "super",_)), ExprNode(EIndex(_,key)) -> ExprNode(EIndex(home,key))
         | _ -> rebuilt
     rewriteStmts rewrite true body
+/// A derived constructor's own statements: `super` and `this` rewritten, and its
+/// `return` statements. A body the lazy parser saved is marked to get the same when it is
+/// parsed.
+and private derivedConstructorBody homeName body =
+    rewriteClassSuper homeName false 1 body
+    |> List.map (function
+        | SDeferredBody span -> SDeferredBody { span with SuperHome = Some(homeName,false,2); UsesThis = true
+                                                          References = homeName :: "%superCalled" :: DerivedThis :: DerivedSuperResult :: DerivedFieldInit :: span.References }
+        | stmt -> stmt)
+    |> derivedConstructorReturns
 /// Re-enter at the grammar production that certified this body, in its original
 /// lexical context. Child headers are parsed normally; their body intervals are
 /// consumed by parseFunctionBody without producing their syntax a second time.
@@ -3121,7 +3235,10 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
                 stmts
         expect state TEof
         if traceDeferredBodies then traceDeferredBody "materialized" span
-        match span.SuperHome with Some(home,stat) -> rewriteClassSuper home stat body | None -> body
+        match span.SuperHome with
+        | Some(home,_,2) -> rewriteClassSuper home false 1 body |> derivedConstructorReturns
+        | Some(home,stat,derived) -> rewriteClassSuper home stat derived body
+        | None -> body
     finally
         ParserThreadState.PrivateScopeCounter <- saved
         ParserThreadState.PrivateSymbolMap <- names

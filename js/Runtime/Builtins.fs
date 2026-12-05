@@ -1124,6 +1124,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let stringPrimitiveProtoGuardId = ICGuardSentinel.StringPrimitivePrototype
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let functionPrototypeICGuardId = ICGuardSentinel.FunctionPrototype
+    let ownAccessorICGuardId = ICGuardSentinel.OwnAccessor
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
 
@@ -1158,7 +1159,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
             let icAddrOk = if icDataAddr >= icDataBase && (icDataAddr + icDataSlotSize) <= icDataEnd then 1L else 0L
 
-            let cacheOwnData (shapeId: int64) (byteOffset: int64) =
+            // An own shape slot: data (guard 0) or an accessor whose getter the slot holds
+            // (guard OwnAccessor).
+            let cacheOwnSlot (shapeId: int64) (byteOffset: int64) (guard: int64) =
                 if icAddrOk <> 0L then
                     let mutable entryCount = int64 (load32int(icDataAddr + icEntryCountOffset))
                     if entryCount < 0L || entryCount > 4L then entryCount <- 0L
@@ -1193,7 +1196,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     let entry0 = icDataAddr + icEntry0Offset
                     store64i entry0 shapeId |> ignore
                     store32i(entry0 + 8L) (int32 byteOffset) |> ignore
-                    store32i(entry0 + 12L) 0 |> ignore
+                    store32i(entry0 + 12L) (int32 guard) |> ignore
                     let state =
                         if entryCount <= 0L then 0L
                         elif entryCount = 1L then 1L
@@ -1655,7 +1658,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 if (shapeFlags &&& 1L) = 1L then load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L) else Val 0
             if propHash = protoNameHash && (shapeFlags &&& 1L) = 1L && (shapeFlags &&& 2L) = 0L then
                 let protoVal = int64 (load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L))
-                cacheOwnData shapeIdRaw 8L
+                cacheOwnSlot shapeIdRaw 8L 0L
                 bumpCounter icSlowOwnShapeHitCounterAddr
                 protoVal
             elif (shapeFlags &&& 2L) <> 0L then
@@ -1739,12 +1742,14 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     // Getter property: store fn+this in context, return sentinel
                     store64i(ctxAddr + accessorGetterFnOffset) ownFound |> ignore
                     store64i(ctxAddr + accessorThisObjOffset) (int64 obj) |> ignore
-                    // DON'T cache IC for getter properties
+                    // Cached as an own accessor: a hit reads the getter from the slot.
+                    if ownFound > 0L && (ownFound &&& 7L) = 0L then
+                        cacheOwnSlot shapeIdRaw ownByteOff ownAccessorICGuardId
                     bumpCounter icSlowAccessorHitCounterAddr
                     0x7L  // accessor sentinel (tag 7, Reserved2)
                 else
                     // Cache as own-property IC hit
-                    cacheOwnData shapeIdRaw ownByteOff
+                    cacheOwnSlot shapeIdRaw ownByteOff 0L
                     bumpCounter icSlowOwnShapeHitCounterAddr
                     ownFound
             else
@@ -1839,8 +1844,29 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 // Not found in this proto's shape — check its dynamic map.
                                 let dynP = objDynMapRead (toOffset nextAbs) icPropNameStr obj
                                 if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
-                                    // Dynamic metadata and values can change independently of
-                                    // the receiver's shape; do not cache a prototype value.
+                                    // Cached like a shape hit on a prototype, under the chain's
+                                    // validity cell: every change to a dynamic map zeroes the
+                                    // owner's shape cell (objDynMapSet: insert, update, delete;
+                                    // objDynMapSetFlags; the write ICs' ic_try_set_own_dynmap*),
+                                    // so a cached value or getter is current while the cell lives.
+                                    let rpGuard = int64 receiverProtoGuard
+                                    let cacheable =
+                                        icAddrOk <> 0L
+                                        && ownDeleted = 0L
+                                        && rpGuard > 0L
+                                        && (rpGuard &&& 7L) = 0L
+                                        && int64 (load32i(ptr + objDynMapRefOffsetIC)) = 0L
+                                    if cacheable then
+                                        if int64 dynP = 7L then
+                                            let getterFn = load64i(ctxAddr + accessorGetterFnOffset)
+                                            if getterFn > 0L && (getterFn &&& 7L) = 0L && getterFn < 0x80000000L then
+                                                let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
+                                                if cellIdx > 0L then
+                                                    cacheEntry0 shapeIdRaw getterFn cellIdx rpGuard 1L
+                                        else
+                                            let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
+                                            if cellIdx > 0L then
+                                                cacheEntry0 shapeIdRaw (int64 dynP) cellIdx rpGuard 0L
                                     protoResult <- dynP
                                     protoFound <- 1L
                                     bumpCounter icSlowProtoDynHitCounterAddr
@@ -2257,6 +2283,10 @@ let createICTrySetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                                     if flagsOk = 0L then
                                                         0L
                                                     else
+                                                        // A prototype read may cache this value under the owner's validity cell.
+                                                        let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
+                                                        if cellIdx > 0L then
+                                                            ptr<int32> (((ctx .*-> fun c -> c.ValidityCellBase) |> deref) + cellIdx) *<- 0
                                                         ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
                                                         1L
     @>
@@ -2565,6 +2595,10 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                             if flagsOk = 0L then
                                                                 0L
                                                             else
+                                                                // A prototype read may cache this value under the owner's validity cell.
+                                                                let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
+                                                                if cellIdx > 0L then
+                                                                    ptr<int32> (((ctx .*-> fun c -> c.ValidityCellBase) |> deref) + cellIdx) *<- 0
                                                                 ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
                                                                 1L
     @>
@@ -2777,6 +2811,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let nextValidityCellOffsetGc = Js.Runtime.Context.ContextOffsets.NextValidityCell
     let validityCellLimitOffsetGc = Js.Runtime.Context.ContextOffsets.ValidityCellLimit
     let validityCellIdxFieldOffsetGc = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    // An own-accessor entry holds a slot offset, not a reference (the getter is read live).
+    let ownAccessorICGuardIdGc = ICGuardSentinel.OwnAccessor
     let gcPauseRingBase = gcPauseRingAddr
     let gcPauseRecordBytes = int64 (GcPauseRecordWords * 8)
     let gcPauseCapacity = int64 GcPauseRecordCapacity
@@ -3665,14 +3701,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let cached =
                     if guard = ownDynMapICGuardId then int64 (load32i (entryAddr + 4L))
                     else int64 (load32i (entryAddr + 8L))
-                guard <> 0L && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
+                guard <> 0L && guard <> ownAccessorICGuardIdGc && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
             // An inherited Entry0 also keeps the receiver's [[Prototype]] at payload+24 as
             // its guard: a young prototype moves, and another object could later be
             // allocated at its old address and pass the guard.
             let rec gcReceiverProtoYoung (payloadAddr: int64) (youngLimit: int64) : bool =
                 let guard = int64 (load32i (payloadAddr + 20L))
                 let proto = int64 (load32i (payloadAddr + 24L))
-                guard <> 0L && guard <> ownDynMapICGuardId && proto > 0L && (proto &&& 7L) = 0L && proto < youngLimit
+                guard <> 0L && guard <> ownDynMapICGuardId && guard <> ownAccessorICGuardIdGc && proto > 0L && (proto &&& 7L) = 0L && proto < youngLimit
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
             let mutable ici = 0L

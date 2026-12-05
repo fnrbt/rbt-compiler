@@ -8369,6 +8369,65 @@ let private structuredSequence (acc: ResizeArray<S>) =
             | s -> result <- Seq(s, result)
         result
 
+/// A named read (LetICGet): always through the slow path ic_slow_get(obj, propHash,
+/// icDataAddr), which looks the property up and fills the IC slot; an accessor (sentinel
+/// 7) calls the getter or the proxy trap (icAccessorCall). The result is stored to `loc`
+/// and control continues at the block `done` holds. There is no inline hit on this tier:
+/// the inline own-data hit the structured path had read the object at obj + ByteOffset,
+/// but ByteOffset (8 + slot*4) is relative to the props array (the baseline reads
+/// props + ByteOffset - 4), so every hit read the wrong word. JS functions on the HL tier
+/// compile through jitCompile, which never had the inline hit; only the structured path
+/// (compileProgramToBytes, no front-end of which emits LetICGet) carried it.
+let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) (lbl: string -> string) (doneS: S) : S =
+    let regsToSave = allocatableRegs
+    let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
+    let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+    let safeICGet =
+        seqList (
+            saveInstrs @
+            [ loadAtom ctx obj
+              Instr(X64.push Reg.RAX)
+              loadContextField Reg.RCX Context.AllocPtr
+              Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+              Instr(X64.jleRel32 3)
+              Instr(X64.movRegReg allocPtrReg Reg.RCX)
+              Context.syncAllocPtr
+              Instr(X64.pop Reg.RCX)
+              Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
+              Instr(X64.push Reg.RAX)
+              Instr(X64.movImm64 Reg.RAX (uint64 propHash))
+              Instr(X64.push Reg.RAX)
+              Instr(X64.push Reg.RCX)
+              if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+              else Instr(X64.movImm64 Reg.RAX 3UL)
+              Instr(X64.addImmBest Reg.RSP 24)
+              Context.reloadAllocPtr ])
+    seqList [
+        safeICGet
+        LabelBlock [
+            (lbl "chk", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(andImmBest Reg.RDX 7)
+                Instr(X64.subImmBest Reg.RDX 7)
+                Br(Cond.CZero Reg.RDX, lbl "accessor", lbl "plain")
+            ])
+            (lbl "accessor", seqList [
+                loadContextField Reg.RDX Context.ProxyTarget
+                Instr(X64.testRegReg Reg.RDX Reg.RDX)
+                Br(Cond.CNotZero(Reg.RDX), lbl "proxy", lbl "getter")
+            ])
+            (lbl "proxy", seqList [ icAccessorCall builtins allocatableRegs.Length true; Goto (lbl "tail") ])
+            (lbl "getter", seqList [ icAccessorCall builtins allocatableRegs.Length false; Goto (lbl "tail") ])
+            (lbl "plain", seqList [ Instr(X64.movRegReg Reg.RCX Reg.RAX); Goto (lbl "tail") ])
+            (lbl "tail", seqList (
+                restoreInstrs @
+                [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                  storeTo ctx loc
+                  Goto (lbl "done") ]))
+            (lbl "done", doneS)
+        ]
+    ]
+
 let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
     (push: Expr -> (S -> unit) -> unit) (pushProtected: Expr -> (S -> unit) -> unit)
     (finishWith: ResizeArray<S> -> unit) (expr: Expr) =
@@ -8611,210 +8670,10 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
             // map at any later safepoint.)
             let icRootFrame = icGetRootFrame ctx vr obj body
             acc.Add(enterICGetRootFrame icRootFrame)
-            // Save ALL allocatable regs unconditionally. In loops, regs allocated
-            // after the IC block (later in the loop body) are live on re-entry.
-            // Only saving currently-allocated regs would miss those later allocations.
-            let regsToSave = allocatableRegs
-            let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
-            let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-
-            // Monomorphic IC (but uses PolyICData format for compatibility)
-            // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)][20:ProtoValidity(4B)]
-            let validityCellBaseOff = 144  // RuntimeContext.ValidityCellBase offset
-            let blocks = [
-                // Guard: if obj is not a heap pointer (tag != 0), return undefined
-                ("ic_start", seqList (
-                    saveInstrs @ [
-                    loadAtom ctx obj
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                ]))
-                ("ic_guard", Br(Cond.CNotZero(Reg.RDX), "ic_undef", "ic_fast"))
-                ("ic_undef", seqList [
-                    // RDX = tag (obj & 7), RAX = original value
-                    // Check null/undefined: (tag & ~1) == 2 → tag is 2 (null) or 3 (undefined)
-                    Instr(X64.movRegReg Reg.RCX Reg.RDX)
-                    Instr(andImmBest Reg.RCX -2)
-                    Instr(X64.subImmBest Reg.RCX 2)
-                ])
-                ("ic_null_chk", Br(Cond.CZero Reg.RCX, "ic_throw_te", "ic_ret_undef"))
-                ("ic_throw_te", seqList [
-                    // null or undefined → call trampoline which creates TypeError and throws.
-                    // Save property hash to diagBuf, then call trampoline.
-                    // CallAddr is a TERMINAL in S-tree — trampoline either unwinds or returns here.
-                    Instr(X64.movImm64 Reg.RCX (uint64 propHash))
-                    Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
-                    Instr(movMemReg Reg.RDX Reg.RCX)
-                    Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
-                    Instr(X64.movImm64 Reg.RCX 1UL)
-                    Instr(movMemReg Reg.RDX Reg.RCX)
-                    Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
-                    Instr(movMemReg Reg.RDX Reg.RAX)
-                    Instr(X64.push Reg.RAX)  // push original value as arg
-                    if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
-                    else Instr(X64.movImm32 Reg.RAX 3u)
-                ])
-                // Trampoline returned → abort case (no catch handler).
-                // Return undefined as the property value (graceful degradation).
-                ("ic_abort_fallback", seqList (
-                    [Instr(X64.addImmBest Reg.RSP 8)   // pop arg
-                     Instr(X64.movImm64 Reg.RCX 3UL)  // undefined
-                    ] @ restoreInstrs @ [
-                     Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                     storeTo ctx loc
-                     Goto "ic_done"
-                    ]))
-                ("ic_ret_undef", seqList [
-                    // Non-null/undefined primitive (Smi, boolean, symbol)
-                    // Redirect to slow path for prototype lookup
-                    Instr(X64.push Reg.RAX)
-                    Goto "ic_miss"
-                ])
-                ("ic_fast", seqList [
-                    Instr(X64.push Reg.RAX)
-                    Heap.absFromOffset Reg.RAX Reg.RAX
-                    Instr(icLoadShapeRax())
-                    Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))
-                    Instr(icLoadDwordRdx())
-                    Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), "ic_miss", "ic_hit")
-                ])
-                ("ic_hit", seqList [
-                        Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))
-                        Instr(icLoadR11FromR8Disp8 4y)
-                        Instr(icLoadDwordR8())
-                        Br(Cond.CNotZero Reg.R11, "ic_check_cell", "ic_hit_own")
-                    ])
-                ("ic_hit_own", seqList (
-                    [
-                        Instr(X64.pop Reg.RAX)
-                        Heap.absFromOffset Reg.RAX Reg.RAX
-                        Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R8)
-                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                    ] @ restoreInstrs @ [
-                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                        storeTo ctx loc
-                        Goto "ic_done"
-                    ]))
-                // Entry 0 with a non-zero ProtoValidity: an own dynamic-map entry (the
-                // OwnDynMapEntry guard 0x444D5901, js/Runtime/Context.fs ICGuardSentinel: not
-                // cached here) or an inherited hit, cached under the receiver's shape, its
-                // [[Prototype]] (+24), no dynamic map on the receiver (an own entry could
-                // appear there without a shape change) and the chain's validity cell. +28
-                // says whether +16 holds the value (0) or the getter of an accessor (1).
-                // RAX = receiver abs, R8 = cached value, R11 = validity cell offset.
-                ("ic_check_cell", seqList [
-                        Instr(X64.movImm64 Reg.RDX 0x444D5901UL)
-                        Br(Cond.CEqual(Reg.R11, Reg.RDX), "ic_miss", "ic_check_proto")
-                    ])
-                ("ic_check_proto", seqList [
-                        Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 24L)))
-                        Instr(icLoadDwordRdx())
-                        Br(Cond.CZero Reg.RDX, "ic_miss", "ic_check_proto_eq")
-                    ])
-                ("ic_check_proto_eq", seqList [
-                        Instr(movReg32MemDisp8 Reg.R9 Reg.RAX 8y)
-                        Heap.addBase Reg.R9
-                        Instr(movReg32MemDisp8 Reg.R9 Reg.R9 4y)
-                        Br(Cond.CNotEqual(Reg.R9, Reg.RDX), "ic_miss", "ic_check_dynmap")
-                    ])
-                ("ic_check_dynmap", seqList [
-                        Instr(movReg32MemDisp8 Reg.R9 Reg.RAX 12y)
-                        Br(Cond.CNotZero Reg.R9, "ic_miss", "ic_check_cell_live")
-                    ])
-                ("ic_check_cell_live", seqList [
-                        loadContextField Reg.R9 validityCellBaseOff
-                        Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.R11)
-                        Br(Cond.CZero Reg.R9, "ic_miss", "ic_check_kind")
-                    ])
-                ("ic_check_kind", seqList [
-                        Instr(X64.movImm64 Reg.R9 (uint64 (icDataAddr + 28L)))
-                        Instr(movReg32Mem Reg.R9 Reg.R9)
-                        Br(Cond.CNotZero Reg.R9, "ic_hit_accessor", "ic_hit_cached")
-                    ])
-                // A cached getter: publish it and the receiver as the slow path does
-                // and call it like a getter the slow path found.
-                ("ic_hit_accessor", seqList [
-                        Instr(X64.pop Reg.RAX)
-                        storeContextField Context.AccessorThisObj Reg.RAX
-                        storeContextField Context.AccessorGetterFn Reg.R8
-                        Goto "ic_accessor_normal"
-                    ])
-                ("ic_hit_cached", seqList (
-                    [
-                        Instr(X64.pop Reg.RAX)
-                        Instr(X64.movRegReg Reg.RAX Reg.R8)
-                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                    ] @ restoreInstrs @ [
-                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                        storeTo ctx loc
-                        Goto "ic_done"
-                    ]))
-                ("ic_miss", seqList [
-                        Instr(X64.pop Reg.RCX)
-                        // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
-                        Instr(X64.push Reg.RCX)
-                        loadContextField Reg.RCX Context.AllocPtr
-                        Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-                        Instr(X64.jleRel32 3)
-                        Instr(X64.movRegReg allocPtrReg Reg.RCX)
-                        Context.syncAllocPtr
-                        Instr(X64.pop Reg.RCX)
-                        Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
-                        Instr(X64.push Reg.RAX)
-                        Instr(X64.movImm64 Reg.RAX (uint64 propHash))
-                        Instr(X64.push Reg.RAX)
-                        Instr(X64.push Reg.RCX)
-                        if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-                        else Instr(X64.movImm64 Reg.RAX 0UL)
-                        Instr(X64.addImmBest Reg.RSP 24)
-                        // Reload R12 from context[0] — the IC slow path is a CPS-compiled
-                        // function that may advance context[0] via store64i (e.g. function
-                        // prototype auto-creation) without updating R12.
-                        Context.reloadAllocPtr
-                        // Check for accessor sentinel (value == 0x7, tag 7 Reserved2)
-                        Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                        Instr(andImmBest Reg.RDX 7)
-                        Instr(X64.subImmBest Reg.RDX 7)
-                    ])
-                ("ic_sentinel_chk", Br(Cond.CZero Reg.RDX, "ic_accessor", "ic_miss_normal"))
-                ("ic_accessor", seqList [
-                        // Check ProxyTarget — if non-zero, this is a proxy get dispatch
-                        loadContextField Reg.RDX Context.ProxyTarget   // ProxyTarget offset
-                        Instr(X64.testRegReg Reg.RDX Reg.RDX)
-                    ])
-                ("ic_proxy_chk", Br(Cond.CNotZero(Reg.RDX), "ic_proxy_get", "ic_accessor_normal"))
-                ("ic_proxy_get", seqList (
-                    [
-                        icAccessorCall builtins allocatableRegs.Length true
-                    ] @ restoreInstrs @ [
-                        Context.reloadAllocPtr
-                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                        storeTo ctx loc
-                        Goto "ic_done"
-                    ]))
-                ("ic_accessor_normal", seqList (
-                    [
-                        icAccessorCall builtins allocatableRegs.Length false
-                    ] @ restoreInstrs @ [
-                        Context.reloadAllocPtr
-                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                        storeTo ctx loc
-                        Goto "ic_done"
-                    ]))
-                ("ic_miss_normal", seqList (
-                    [
-                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                    ] @ restoreInstrs @ [
-                        // Reload R12 from context — slow path may have bumped AllocPtr
-                        Context.reloadAllocPtr
-                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                        storeTo ctx loc
-                        Goto "ic_done"
-                    ]))
-            ]
+            let il = freshGuardLabel "ic_get"
             let leave = leaveICGetRootFrame icRootFrame loc
             push body (fun code ->
-                acc.Add(LabelBlock (blocks @ ["ic_done", seqList [leave; code]])))
+                acc.Add(icGetViaSlowPathS ctx builtins loc obj propHash icDataAddr (fun name -> il + "_" + name) (seqList [leave; code])))
 
         | other ->
             failwithf "compileLinear returned unexpected node: %A" other
@@ -10594,58 +10453,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
 
 /// JIT compile LetICGet — builds IC S tree and lowers it, returns the done block index.
 and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (curBlock: int) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) : int =
-    let regsToSave = allocatableRegs
-    let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
-    let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-    let safeICGet =
-        seqList (
-            saveInstrs @
-            [ loadAtom ctx obj
-              Instr(X64.push Reg.RAX)
-              loadContextField Reg.RCX Context.AllocPtr
-              Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-              Instr(X64.jleRel32 3)
-              Instr(X64.movRegReg allocPtrReg Reg.RCX)
-              Context.syncAllocPtr
-              Instr(X64.pop Reg.RCX)
-              Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
-              Instr(X64.push Reg.RAX)
-              Instr(X64.movImm64 Reg.RAX (uint64 propHash))
-              Instr(X64.push Reg.RAX)
-              Instr(X64.push Reg.RCX)
-              if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-              else Instr(X64.movImm64 Reg.RAX 3UL)
-              Instr(X64.addImmBest Reg.RSP 24)
-              Context.reloadAllocPtr ])
-    // An accessor (sentinel 7): call the getter or the proxy trap (icAccessorCall).
     let il = freshGuardLabel "jit_ic_get"
     let lbl name = il + "_" + name
-    let icS =
-        seqList [
-            safeICGet
-            LabelBlock [
-                (lbl "chk", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Instr(X64.subImmBest Reg.RDX 7)
-                    Br(Cond.CZero Reg.RDX, lbl "accessor", lbl "plain")
-                ])
-                (lbl "accessor", seqList [
-                    loadContextField Reg.RDX Context.ProxyTarget
-                    Instr(X64.testRegReg Reg.RDX Reg.RDX)
-                    Br(Cond.CNotZero(Reg.RDX), lbl "proxy", lbl "getter")
-                ])
-                (lbl "proxy", seqList [ icAccessorCall builtins allocatableRegs.Length true; Goto (lbl "tail") ])
-                (lbl "getter", seqList [ icAccessorCall builtins allocatableRegs.Length false; Goto (lbl "tail") ])
-                (lbl "plain", seqList [ Instr(X64.movRegReg Reg.RCX Reg.RAX); Goto (lbl "tail") ])
-                (lbl "tail", seqList (
-                    restoreInstrs @
-                    [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                      storeTo ctx loc
-                      Goto (lbl "done") ]))
-                (lbl "done", Instr([| 0x90uy |]))
-            ]
-        ]
+    let icS = icGetViaSlowPathS ctx builtins loc obj propHash icDataAddr lbl (Instr([| 0x90uy |]))
     let _ = jitLowerS cfg curBlock icS
     cfg.Labels.[jitScopedLabelKey (lbl "done")]
 

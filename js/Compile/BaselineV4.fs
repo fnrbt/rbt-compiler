@@ -489,6 +489,7 @@ let private icSlotInheritedAccessorOffset = 28y
 let private icSlotEntrySize = 16
 let private stringPrimitiveProtoICGuardId = Js.Runtime.Context.ICGuardSentinel.StringPrimitivePrototype
 let private ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
+let private ownAccessorICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnAccessor
 let private functionPrototypeICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.FunctionPrototype
 let mutable private wordPushI64Addr = 0L
 let mutable private wordPushI32Addr = 0L
@@ -2568,6 +2569,32 @@ let private emitInheritedEntryLoad (buf: CodeBuffer) =
     patchRel32 buf jeDataPatch buf.Position
     jneDynMapPatch, jmpAccessorPatch
 
+/// An own-accessor entry hit (ProtoValidity = OwnAccessor): the receiver (R8 abs, RDI
+/// value) matched the entry's shape, whose slot at ByteOffset holds the getter. It is
+/// read live from the slot, so a getter redefined in place is seen; anything but a
+/// function reference there (undefined: a setter-only accessor) is a miss. A hit
+/// publishes getter and receiver as ic_slow_get does and leaves EAX = 7 for the
+/// caller's accessor call. RAX and RDI are kept for the slow path until the hit; clobbers
+/// RDX, R10, R11. Returns the accessor jump patch.
+let private emitOwnAccessorEntryLoad (buf: CodeBuffer) (byteOffsetDisp: int32) (missPatches: ResizeArray<int>) =
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 byteOffsetDisp)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 8)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
+    buf.Emit(X64.subImm32 Reg.RDX 4)
+    buf.Emit(movReg32MemSib Reg.R11 Reg.R11 Reg.RDX)
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    missPatches.Add(buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.R11)
+    buf.Emit(andImm32 Reg.R10 7)
+    buf.Emit(X64.jneRel32 0)
+    missPatches.Add(buf.Position - 4)
+    buf.Emit(movMemDisp32Reg Reg.R14 accessorGetterFnDisp Reg.R11)
+    buf.Emit(movMemDisp32Reg Reg.R14 accessorThisObjDisp Reg.RDI)
+    buf.Emit(X64.movImm32 Reg.RAX 7u)
+    buf.Emit(X64.jmpRel32 0)
+    buf.Position - 4
+
 /// After a named write stored into an own shape slot (R8 = object abs, RCX = its
 /// shape ID): if the shape carries a validity cell, zero it. Inherited read caches
 /// keep a prototype's VALUE, guarded by the cell, so a write that bypasses the
@@ -2752,6 +2779,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     // inherited-property cache; entries 1-3 are own-data only.
     let icMissPatches = ResizeArray<int>()
     let icAccessorSlowPatches = ResizeArray<int>()
+    let ownAccessorJumpPatches = ResizeArray<int>()
     let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
     let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
     let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
@@ -2972,6 +3000,12 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.cmpImm32 Reg.RDX ownDynMapICGuardId)
         buf.Emit(X64.jeRel32 0)
         let jeDynMapPatch = buf.Position - 4
+        // An own accessor: call the getter the shape slot holds.
+        buf.Emit(X64.cmpImm32 Reg.RDX ownAccessorICGuardId)
+        buf.Emit(X64.jneRel32 0)
+        let jneNotOwnAccessorPatch = buf.Position - 4
+        ownAccessorJumpPatches.Add(emitOwnAccessorEntryLoad buf (entryByteOffset entry) icMissPatches)
+        patchRel32 buf jneNotOwnAccessorPatch buf.Position
         if inheritedForEntry0 then
             buf.Emit(X64.jmpRel32 0)
             let inheritedPatch = buf.Position - 4
@@ -3207,6 +3241,8 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
     patchRel32 buf jmpInheritedAccessorPatch afterSlowLookupPos
+    for patch in ownAccessorJumpPatches do
+        patchRel32 buf patch afterSlowLookupPos
     patchRel32 buf (functionSlowDoneJump + 1) afterSlowLookupPos
     patchRel32 buf (proxySlowDoneJump + 1) afterSlowLookupPos
 
@@ -3352,6 +3388,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     // inherited-property cache; entries 1-3 are own-data only.
     let icMissPatches = ResizeArray<int>()
     let icAccessorSlowPatches = ResizeArray<int>()
+    let ownAccessorJumpPatches = ResizeArray<int>()
     let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
     let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
     let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
@@ -3562,6 +3599,12 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.cmpImm32 Reg.RDX ownDynMapICGuardId)
         buf.Emit(X64.jeRel32 0)
         let jeDynMapPatch = buf.Position - 4
+        // An own accessor: call the getter the shape slot holds.
+        buf.Emit(X64.cmpImm32 Reg.RDX ownAccessorICGuardId)
+        buf.Emit(X64.jneRel32 0)
+        let jneNotOwnAccessorPatch = buf.Position - 4
+        ownAccessorJumpPatches.Add(emitOwnAccessorEntryLoad buf (entryByteOffset entry) icMissPatches)
+        patchRel32 buf jneNotOwnAccessorPatch buf.Position
         if inheritedForEntry0 then
             buf.Emit(X64.jmpRel32 0)
             let inheritedPatch = buf.Position - 4
@@ -3788,6 +3831,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
     patchRel32 buf jmpInheritedAccessorPatch afterSlowLookupPos
+    for patch in ownAccessorJumpPatches do
+        patchRel32 buf patch afterSlowLookupPos
     patchRel32 buf (functionSlowDoneJump + 1) afterSlowLookupPos
     patchRel32 buf (proxySlowDoneJump + 1) afterSlowLookupPos
 

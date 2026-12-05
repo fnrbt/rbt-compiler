@@ -882,6 +882,11 @@ module ICGuardSentinel =
     let OwnDynMapEntry = 0x444D5901L
     [<Literal>]
     let FunctionPrototype = 0x46504E01L
+    /// ProtoValidity of a named-read entry for an own accessor in a shape slot: the entry's
+    /// ByteOffset names the slot, which holds the getter (read live at each hit). Own-data
+    /// readers (ProtoValidity 0) and write ICs never take it for data.
+    [<Literal>]
+    let OwnAccessor = 0x4F574101L
 
 /// IC state constants
 module ICState =
