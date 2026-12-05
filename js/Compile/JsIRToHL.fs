@@ -571,12 +571,13 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
     | EDelete(baseExpr, key) ->
         let! obj = lowerExpr ctx baseExpr
         match key with
-        | Named name -> return builtin "obj_delete_by_name" [obj;HL.Lit(HL.LString name)]
+        // [[Delete]] as the baseline tier does it (configurability, global var records).
+        | Named name -> return builtin "reflect_delete_property" [obj;HL.Lit(HL.LString name)]
         | Private pid -> return builtin "obj_delete_by_key" [obj;HL.Lit(HL.LFloat(float pid))]
         | Computed k ->
             let obj, wrap = saveOperand ctx obj
             let! k = lowerExpr ctx k
-            return wrap (builtin "obj_delete_by_key" [obj;k])
+            return wrap (builtin "reflect_delete_property" [obj;k])
     | ECall(target, receiver, args, kind, _) -> return! lowerCall ctx target receiver args kind
     | EBuiltinCall(name,args) ->
         let! args = mapLower (lowerExpr ctx) args
@@ -932,25 +933,22 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     // Every JS function takes a receiver; that is stated here, as data.
     let paramIds = HL.Params.withThis (id "this") (fn.Parameters |> List.map id)
     let restId : Ident option = None
+    // The JS-visible name (the declared one, else the inferred one) is stated on the
+    // binder as data: a pass that renames the binder keeps it.
+    let visibleName = Js.Compile.JsIR.jsVisibleName fn |> Option.defaultValue ""
     match fn.Name with
     | Some name ->
-        return HL.LetRec([id name, paramIds, restId, bodyExpr], HL.Var(id name))
+        return HL.LetRec([withFunctionName visibleName (id name), paramIds, restId, bodyExpr], HL.Var(id name))
     | None ->
         // The anonymous-function label is the canonical JsIR name (FuncId based),
         // so the CPS tier names the same function the baseline does.
         //
-        // `fn.InferredName` is deliberately NOT consulted here. On this tier a
-        // function's JS-visible name IS its Ident — LowerToLowIR.funcJsNames reads
-        // the *source* namespace of the ident and nothing else — so honouring the
-        // inferred name would mean handing the function a source ident, which (this
-        // being a LetRec) would also bind that name recursively over its body.
-        // SetFunctionName does no such binding, so that would shadow a real variable
-        // to buy a name. It would buy nothing anyway: this pipeline currently drops
-        // every function name, `function decl() {}` included (measured: `fn.name` is
-        // undefined for declarations too under JS_JSIR_HL_FRONTEND=1). Giving the
-        // CPS tier working names is a separate fix, below HL, and when it lands the
-        // inferred name is already on the FuncDef node waiting for it.
-        let anonName = genStated (Js.Compile.JsIR.canonicalFunctionName fn) Js.IR.Types.ValueKind.Value
+        // The inferred name is stated on the generated binder (Ident.FunctionName), not
+        // made its identifier: a source identifier would also bind that name over the
+        // body (this being a LetRec) and shadow a real variable.
+        let anonName =
+            genStated (Js.Compile.JsIR.canonicalFunctionName fn) Js.IR.Types.ValueKind.Value
+            |> withFunctionName visibleName
         return HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
 }
 

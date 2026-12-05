@@ -1306,13 +1306,16 @@ let lowerProgramWithOptimizationContract
             match CoreToCFG.CaptureParamCounts.Current.TryGetValue(fLabel) with true, c -> c | _ -> 0
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0) - captureCount
         LoweringThread.FuncUserParamCounts.[f.Name] <- userParams
-        // Extract JS-visible name: source names keep their name, generated names
-        // (compiler-minted idents) have no JS-visible name.
+        // Extract JS-visible name: the one the front-end stated on the function's
+        // identifier (it survives renaming); otherwise source names keep their name and
+        // generated names (compiler-minted idents) have no JS-visible name.
         let jsName =
             match explicitFunctionNames.TryGetValue(fLabel) with
             | true, n -> n
             | false, _ ->
-                if Ident.isSource f.Name then Ident.name f.Name else ""
+                match Ident.functionName f.Name with
+                | ValueSome n -> n
+                | ValueNone -> if Ident.isSource f.Name then Ident.name f.Name else ""
         LoweringThread.FuncJsNames.[f.Name] <- jsName
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
