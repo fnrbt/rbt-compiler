@@ -253,7 +253,12 @@ module IteratorIntrinsic =
     /// ArraySpeciesCreate(original, length) (SpecGapsRuntime): the array a species
     /// constructor made, or undefined when the result is a plain array.
     let arraySpeciesCreate = 37L
-    let count = 38L
+    /// CreateDynamicFunction(name, parameters, body, scopes) (LangIntrinsicsRuntime): the
+    /// Function constructor and the DOM's event handler content attributes use it.
+    let createDynamicFunction = 38L
+    /// Throws the SyntaxError of the last failed dynamic function compilation.
+    let dynamicFunctionSyntaxThrower = 39L
+    let count = 40L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -368,6 +373,15 @@ let takeException () : Value = failwith "QuoteLang marker"
 /// Execute parsed eval code on the current JS stack. A direct call returns
 /// an executable closure; indirect eval returns the script completion.
 let compileEval (_source: Value) (_direct: Value) (_strict: Value) (_syntaxThrower: Value) : Value = failwith "QuoteLang marker"
+/// CreateDynamicFunction, staged: each part of a request is copied by the compiler as it
+/// arrives (kind 0 starts a request, 1 the name, 2 a parameter name, 3 parameter text parsed
+/// as FormalParameters, 4 the body parsed as FunctionBody); nothing is concatenated.
+let dynamicFunctionPart (_kind: int64) (_text: Value) : int64 = failwith "QuoteLang marker"
+/// Compiles the staged request: the function, or with `scopeCount` > 0 a function of that
+/// many scope objects (innermost first) returning it. A syntax error calls `syntaxThrower`.
+let compileDynamicFunction (_scopeCount: Value) (_syntaxThrower: Value) : Value = failwith "QuoteLang marker"
+/// The message of the last failed dynamic function compilation.
+let dynamicFunctionError () : Value = failwith "QuoteLang marker"
 /// Execute a classic script in the current JS world. The source is a consumed
 /// UTF-8 HostBuffer chain id, not a JS reference crossing the host boundary.
 /// Compilation failure calls errorFactory only on failure, storing its SyntaxError

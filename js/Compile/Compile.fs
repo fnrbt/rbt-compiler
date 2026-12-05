@@ -3196,28 +3196,12 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
             compileWithFunctionsCoreHlCps allowGlobalConstFold jit source
     compile ()
 
-let initDynCompile (jit: JitCompiler) =
-    // Copy UTF-16 (including lone surrogates) before compilation can move the
-    // source. Only the generated script's executable address crosses back.
-    let compile = DomTernaryDelegate(fun sourceAddress direct strict ->
-        let address = nativeint sourceAddress
-        let length = int (uint32 (Marshal.ReadInt32 address) >>> 8)
-        let source = Marshal.PtrToStringUni(address + 4n, length)
-        let heap = Js.Runtime.Heap.get()
-        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-        try
-            try
-                let parsed = Js.Lang.Parser.parseEval (strict <> 0L) source
-                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody (direct <> 0L) (strict <> 0L) parsed
-                int64 (compileBaselineV4 jit (createCompileShapeRegistry ())
-                            (baselineV4DeferBodiesForSourceLength source.Length) (pageTiering jit) ast)
-            with ex ->
-                eprintfn "[eval] compilation failed: %s" ex.Message
-                0L
-        finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr()))
-    let compileAddr =
-        registerManagedHostBuiltinAddr jit "compile_eval_source" [HostArg.Ref; HostArg.Smi; HostArg.Smi] HostResult.Raw compile
-    match Js.Runtime.BuiltinRegistry.tryGet "eval_compile" with
+/// The stub of a compiling builtin (`eval_compile`, `dynamic_function_compile`): its first three
+/// arguments go to the managed compiler `compileAddr`, which returns the executable address of
+/// a script or 0; the script is run and its completion value returned, or on 0 the fourth
+/// argument (rooted across compilation) is called to throw.
+let private registerCompileAndRunStub (jit: JitCompiler) (name: string) (compileAddr: int64) =
+    match Js.Runtime.BuiltinRegistry.tryGet name with
     | Some builtin when jit.ContainsExecAddress builtin.Address -> ()
     | _ ->
         let buf = CodeBuffer()
@@ -3267,7 +3251,115 @@ let initDynCompile (jit: JitCompiler) =
         buf.Emit(X64.pop Reg.RBP)
         buf.Emit(X64.ret ())
         let addr, _ = writeCodeBuffer jit buf
-        Js.Runtime.BuiltinRegistry.registerByAddress "eval_compile" (int64 addr) 4
+        Js.Runtime.BuiltinRegistry.registerByAddress name (int64 addr) 4
+
+
+/// A UTF-16 string of the JS heap (flat: header, then the code units), "" for no reference.
+let private readHeapString (address: nativeint) =
+    if address = 0n then ""
+    else
+        let length = int (uint32 (Marshal.ReadInt32 address) >>> 8)
+        Marshal.PtrToStringUni(address + 4n, length)
+
+/// CreateDynamicFunction (`new Function(...)`, event handler content attributes): the request
+/// the runtime (LangIntrinsicsRuntime.createDynamicFunction) stages part by part - the name, the
+/// parameter names or parameter text, the body - each copied here as it arrives; then
+/// `dynamic_function_compile` parses the parameters and the body EACH ALONE
+/// (Parser.parseDynamicFunction) and builds the script as syntax, never as source text:
+///   no scope objects:  ({ [name]: function (params) { body } })[name]
+///   n scope objects:   (function (%scope0, ..., %scope<n-1>) {
+///                         with (%scope<n-1>) ... with (%scope0) { return <the above> } })
+/// so the function's scope chain is %scope0 (innermost) ... %scope<n-1>, then the global scope.
+/// The name comes from the property definition (NamedEvaluation): it is not a binding.
+type private DynamicFunctionRequest = {
+    mutable Name: string
+    Names: ResizeArray<string>
+    mutable ParameterText: string option
+    mutable Body: string
+    mutable Error: string }
+
+let private dynamicFunction =
+    { Name = "anonymous"; Names = ResizeArray(); ParameterText = None; Body = ""; Error = "" }
+
+let private dynamicFunctionProgram (scopeCount: int) : Js.Lang.Ast.Program =
+    let request = dynamicFunction
+    let parameters =
+        match request.ParameterText with
+        | Some text -> Js.Lang.Parser.ParameterText text
+        | None -> Js.Lang.Parser.ParameterNames (List.ofSeq request.Names)
+    let fn = Js.Lang.Parser.parseDynamicFunction request.Name parameters request.Body
+    let named =
+        Js.Lang.Ast.EProperty(Js.Lang.Ast.EObject [ Js.Lang.Ast.PropName request.Name, fn ], request.Name)
+    if scopeCount = 0 then [ Js.Lang.Ast.SExpr named ]
+    else
+        let scopes = [ for i in 0 .. scopeCount - 1 -> "%scope" + string i ]
+        let body =
+            List.fold (fun body scope -> [ Js.Lang.Ast.SWith(Js.Lang.Ast.EVar scope, body) ])
+                [ Js.Lang.Ast.SReturn(Some named) ] scopes
+        [ Js.Lang.Ast.SExpr(Js.Lang.Ast.EFunction(None, scopes, body)) ]
+
+let private initDynamicFunction (jit: JitCompiler) =
+    // (kind, text): 0 starts a request, 1 the name, 2 a parameter name, 3 parameter text, 4 the body.
+    registerManagedHostBuiltin jit "dynamic_function_part" [ HostArg.Smi; HostArg.Ref ] HostResult.Smi
+        (DomBinaryDelegate(fun kind address ->
+            let text = readHeapString (nativeint address)
+            let request = dynamicFunction
+            match kind with
+            | 0L ->
+                request.Name <- "anonymous"; request.Names.Clear(); request.ParameterText <- None
+                request.Body <- ""; request.Error <- ""
+            | 1L -> request.Name <- text
+            | 2L -> request.Names.Add text
+            | 3L -> request.ParameterText <- Some text
+            | _ -> request.Body <- text
+            0L))
+    // The message of the last failed compilation, as a new string.
+    registerManagedHostBuiltin jit "dynamic_function_error" [] HostResult.Raw
+        (DomNullaryDelegate(fun () ->
+            let heap = Js.Runtime.Heap.get()
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            try int64 (Js.Runtime.Heap.allocStringValue dynamicFunction.Error).Bits
+            finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())))
+    let compile = DomTernaryDelegate(fun scopeCount _ _ ->
+        let heap = Js.Runtime.Heap.get()
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        try
+            try
+                let program = dynamicFunctionProgram (int scopeCount)
+                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody false false program
+                int64 (compileBaselineV4 jit (createCompileShapeRegistry ())
+                            false (pageTiering jit) ast)
+            with ex ->
+                dynamicFunction.Error <- ex.Message
+                0L
+        finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr()))
+    let compileAddr =
+        registerManagedHostBuiltinAddr jit "compile_dynamic_function" [HostArg.Smi; HostArg.Smi; HostArg.Smi] HostResult.Raw compile
+    registerCompileAndRunStub jit "dynamic_function_compile" compileAddr
+
+let initDynCompile (jit: JitCompiler) =
+    // Copy UTF-16 (including lone surrogates) before compilation can move the
+    // source. Only the generated script's executable address crosses back.
+    let compile = DomTernaryDelegate(fun sourceAddress direct strict ->
+        let address = nativeint sourceAddress
+        let length = int (uint32 (Marshal.ReadInt32 address) >>> 8)
+        let source = Marshal.PtrToStringUni(address + 4n, length)
+        let heap = Js.Runtime.Heap.get()
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        try
+            try
+                let parsed = Js.Lang.Parser.parseEval (strict <> 0L) source
+                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody (direct <> 0L) (strict <> 0L) parsed
+                int64 (compileBaselineV4 jit (createCompileShapeRegistry ())
+                            (baselineV4DeferBodiesForSourceLength source.Length) (pageTiering jit) ast)
+            with ex ->
+                eprintfn "[eval] compilation failed: %s" ex.Message
+                0L
+        finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr()))
+    let compileAddr =
+        registerManagedHostBuiltinAddr jit "compile_eval_source" [HostArg.Ref; HostArg.Smi; HostArg.Smi] HostResult.Raw compile
+    registerCompileAndRunStub jit "eval_compile" compileAddr
+    initDynamicFunction jit
 
 // ============================================================================
 // Dynamic Import (import() expression support)

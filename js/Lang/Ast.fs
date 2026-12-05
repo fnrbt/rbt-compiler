@@ -438,7 +438,11 @@ type private RewriteFrame =
     | FinishFreeAssign of Expr * string
     | FinishFreeCall of string * int
 
-let private rewriteSyntax mode initialScope (program: Stmt list) =
+/// A name the compiler made (a lowering temporary, a `with` object, a private-name binding):
+/// never looked up on a `with` object.
+let isSyntheticName (name: string) = name.StartsWith "$bc$" || name.Contains "%"
+
+let rec private rewriteSyntax mode initialScope (program: Stmt list) =
     let work = ResizeArray<RewriteFrame>()
     let exprs = ResizeArray<Expr>()
     let stmts = ResizeArray<Stmt>()
@@ -484,6 +488,7 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
         | Builtins _ -> false
         | _ -> name <> withName && not (Set.contains name scope)
     let guard n yes no = ETernary(EBinary(In, EString n, withObj), yes, no)
+    let mutable nestedWiths = 0
     let reverseChildren start = if work.Count > start + 1 then work.Reverse(start, work.Count - start)
     let initialScope = lexicalScope initialScope program
     for stmt in program do push (VisitStmt(initialScope, stmt))
@@ -593,6 +598,18 @@ let private rewriteSyntax mode initialScope (program: Stmt list) =
         | VisitStmt(scope,x) ->
             match x,mode with
             | (SExport _ | SExportDefault _), WithObject _ -> stmts.Add x
+            // A `with` nested in the body this rewrite covers: its object comes first on the
+            // scope chain. Its body is rewritten for its own object (bound to a fresh name)
+            // FIRST, then this rewrite continues over the result, so each guard of this
+            // object sits in the fall-through of the inner one: `"x" in inner ? inner.x :
+            // ("x" in outer ? outer.x : x)`.
+            | SWith(e,b), (WithObject(_,_,materialize) | EvalEnvironment(_,materialize)) ->
+                nestedWiths <- nestedWiths + 1
+                let inner = withName + "%with" + string nestedWiths
+                let innerBody =
+                    rewriteSyntax (WithObject(inner,EVar inner,materialize))
+                        (Set.union (Set.filter isSyntheticName scope) (collectDeclaredNamesInBody true b)) b
+                push (VisitStmt(Set.add inner scope, SBlock [SLet(inner, Some e); SBlock innerBody]))
             | SDeferredBody span, Builtins materialize -> push (VisitStmt(scope,SSeq(materialize span)))
             | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize))
                 when span.HasDirectEval || List.exists (free scope) span.References ->

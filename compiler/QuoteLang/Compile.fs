@@ -2852,6 +2852,16 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (flags, _, e3) = child e2 strict
         let! (fail, _, e4) = child e3 thrower
         return (jsBuiltin "eval_compile" [s;d;flags;fail], TInt64, e4)
+    | Call(None, mi, [kindExpr; textExpr]) when isModuleCall "JsHeap" mi && mi.Name = "dynamicFunctionPart" ->
+        let! (kindImp, _, e1) = child env kindExpr
+        let! (textImp, _, e2) = child e1 textExpr
+        return (hostBuiltin "dynamic_function_part" [mkSmiExpr kindImp; textImp] |> decodeSmiExpr, TInt64, e2)
+    | Call(None, mi, [countExpr; throwerExpr]) when isModuleCall "JsHeap" mi && mi.Name = "compileDynamicFunction" ->
+        let! (count, _, e1) = child env countExpr
+        let! (fail, _, e2) = child e1 throwerExpr
+        return (jsBuiltin "dynamic_function_compile" [count; count; count; fail], TInt64, e2)
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "dynamicFunctionError" ->
+        return (hostBuiltin "dynamic_function_error" [], TInt64, env)
     | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executeClassicScript" ->
         let! (chainImp, _, env') = child env chainExpr
         let! (factoryImp, _, env'') = child env' factoryExpr
