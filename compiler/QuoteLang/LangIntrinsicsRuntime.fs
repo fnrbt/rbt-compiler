@@ -54,6 +54,8 @@ module Slot =
 module PrivateSlot =
     let value = 0x2000000000000L
     let accessor = 0x3000000000000L
+    /// true when the member at `value + id` is a private method (not writable).
+    let methodMark = 0x4000000000000L
 
 /// `kind` of a class member group: bit 0 = static, bit 1 = accessor.
 /// A method group is (kind, key, function, undefined); an accessor group is
@@ -326,9 +328,12 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
         and privateSet (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) (value: JsHeap.Value) =
             let stored = JsHeap.hiddenGet obj (privateValueSlot id)
             if not (isUndefined stored) then
-                JsHeap.hiddenSet obj (privateValueSlot id)
-                    (if isUndefined value then privateUndefinedMarker () else value) |> ignore
-                value
+                if JsHeap.hiddenGet obj (PrivateSlot.methodMark + JsHeap.intValue id) = JsHeap.bool true then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Private method is not writable"))
+                else
+                    JsHeap.hiddenSet obj (privateValueSlot id)
+                        (if isUndefined value then privateUndefinedMarker () else value) |> ignore
+                    value
             else
                 let accessor = JsHeap.hiddenGet obj (privateAccessorSlot id)
                 if isUndefined accessor then
@@ -347,12 +352,15 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             if privateHasMember obj id then JsHeap.undefined()
             else JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot define a private member on this object"))
 
-        and privateDefine (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) (value: JsHeap.Value) =
+        /// `isMethod` true: a private method, which `obj.#m = v` may not replace.
+        and privateDefine (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) (value: JsHeap.Value) (isMethod: JsHeap.Value) =
             if privateHasMember obj id then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot initialize private member twice on the same object"))
             else
                 JsHeap.hiddenSet obj (privateValueSlot id)
                     (if isUndefined value then privateUndefinedMarker () else value) |> ignore
+                if isMethod = JsHeap.bool true then
+                    JsHeap.hiddenSet obj (PrivateSlot.methodMark + JsHeap.intValue id) (JsHeap.bool true) |> ignore
                 privateCheckStored obj id
 
         and privateDefineAccessor (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) (getter: JsHeap.Value) (setter: JsHeap.Value) =
@@ -377,6 +385,58 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot use 'in' operator to search for a private member in a non-object"))
             else
                 JsHeap.bool (privateHasMember obj id)
+
+        /// ToBoolean of a descriptor field (a boolean, normally).
+        and descriptorFlag (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            if kind = JsHeap.ValueKind.true_ then true
+            elif kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_ || kind = JsHeap.ValueKind.false_ then false
+            elif kind = JsHeap.ValueKind.number then not (JsHeap.sameValue value (JsHeap.int 0L) = JsHeap.bool true)
+            elif kind = JsHeap.ValueKind.string then JsHeap.stringLength value > 0L
+            else true
+
+        /// The checks ValidateAndApplyPropertyDescriptor makes when `obj` already has `key`
+        /// as a non-configurable own property: none of them passes, `desc` may not change
+        /// it, and an ordinary object that is not `extensible` takes no new property. (A
+        /// configurable property is the definition's own business; a proxy has its own
+        /// defineProperty trap.) Returns true when the definition may go ahead; otherwise
+        /// throws a TypeError when `throwOnReject` is true, or returns false.
+        and definePropertyValidate (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (key: JsHeap.Value) (desc: JsHeap.Value) (throwOnReject: JsHeap.Value) (extensible: JsHeap.Value) =
+            let allowed =
+                if isPrimitive obj || isPrimitive desc || not (isUndefined (JsHeap.proxyTarget obj)) then true
+                else
+                    let current = JsHeap.getOwnPropertyDescriptor obj key
+                    if isUndefined current then
+                        JsHeap.kind obj <> JsHeap.ValueKind.object || extensible = JsHeap.bool true
+                    elif descriptorFlag (JsHeap.getByValue current (JsHeap.stringLiteral "configurable")) then true
+                    else
+                        let has (field: JsHeap.Value) = JsHeap.hasByValue desc field = JsHeap.bool true
+                        let field (field: JsHeap.Value) = JsHeap.getByStringInvokingAccessors desc field
+                        let currentField (field: JsHeap.Value) = JsHeap.getByValue current field
+                        let currentIsAccessor = JsHeap.hasByValue current (JsHeap.stringLiteral "get") = JsHeap.bool true
+                        let descIsAccessor = has (JsHeap.stringLiteral "get") || has (JsHeap.stringLiteral "set")
+                        let descIsData = has (JsHeap.stringLiteral "value") || has (JsHeap.stringLiteral "writable")
+                        if has (JsHeap.stringLiteral "configurable") && descriptorFlag (field (JsHeap.stringLiteral "configurable")) then false
+                        elif has (JsHeap.stringLiteral "enumerable")
+                             && descriptorFlag (field (JsHeap.stringLiteral "enumerable")) <> descriptorFlag (currentField (JsHeap.stringLiteral "enumerable")) then false
+                        elif not descIsAccessor && not descIsData then true
+                        elif currentIsAccessor && descIsData then false
+                        elif not currentIsAccessor && descIsAccessor then false
+                        elif currentIsAccessor then
+                            not (has (JsHeap.stringLiteral "get") && JsHeap.sameValue (field (JsHeap.stringLiteral "get")) (currentField (JsHeap.stringLiteral "get")) <> JsHeap.bool true)
+                            && not (has (JsHeap.stringLiteral "set") && JsHeap.sameValue (field (JsHeap.stringLiteral "set")) (currentField (JsHeap.stringLiteral "set")) <> JsHeap.bool true)
+                        elif descriptorFlag (currentField (JsHeap.stringLiteral "writable")) then true
+                        else
+                            not (has (JsHeap.stringLiteral "writable") && descriptorFlag (field (JsHeap.stringLiteral "writable")))
+                            && not (has (JsHeap.stringLiteral "value") && JsHeap.sameValue (field (JsHeap.stringLiteral "value")) (currentField (JsHeap.stringLiteral "value")) <> JsHeap.bool true)
+            if allowed then JsHeap.bool true
+            elif throwOnReject = JsHeap.bool true then
+                let message =
+                    if JsHeap.kind key = JsHeap.ValueKind.string then
+                        JsHeap.concat (JsHeap.stringLiteral "Cannot redefine property: ") key
+                    else JsHeap.stringLiteral "Cannot redefine property"
+                JsHeap.throwValue (typeError message)
+            else JsHeap.bool false
 
         and invalidEval (_thisArg: JsHeap.Value) =
             let prototype = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.errorSyntaxPrototype
@@ -421,6 +481,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue privateNameAlloc (JsHeap.nameLiteral "privateNameAlloc")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.derivedConstructorReturn
             (JsHeap.functionValue derivedConstructorReturn (JsHeap.nameLiteral "derivedConstructorReturn")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.definePropertyValidate
+            (JsHeap.functionValue definePropertyValidate (JsHeap.nameLiteral "definePropertyValidate")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateUndefined
             (JsHeap.newObjectWithPrototype (JsHeap.null_())) |> ignore
         JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "eval") publicEval |> ignore

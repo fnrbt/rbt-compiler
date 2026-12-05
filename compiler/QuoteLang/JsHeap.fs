@@ -253,7 +253,11 @@ module IteratorIntrinsic =
     /// ArraySpeciesCreate(original, length) (SpecGapsRuntime): the array a species
     /// constructor made, or undefined when the result is a plain array.
     let arraySpeciesCreate = 37L
-    let count = 38L
+    /// definePropertyValidate(obj, key, desc, throwOnReject) (LangIntrinsicsRuntime): the
+    /// checks ValidateAndApplyPropertyDescriptor makes against an existing non-configurable
+    /// property. true: the definition may go ahead; false (or a TypeError) otherwise.
+    let definePropertyValidate = 38L
+    let count = 39L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 

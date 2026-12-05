@@ -11599,6 +11599,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let jsSetByValAddr = origAddr "js_set_by_val"
     let inOrig = origAddr "js_in"
     let definePropertyOrig = origAddr "js_object_define_property"
+    let reflectDefinePropertyOrig = origAddr "reflect_define_property"
+    let isExtensibleAddr = origAddr "js_object_is_extensible"
+    let definePropertyValidateIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.definePropertyValidate
     let deletePropertyOrig = origAddr "reflect_delete_property"
     let instanceofOrig = origAddr "js_instanceof"
     // The [[GetPrototypeOf]] that follows Proxy traps (createProxyPropertyDefaultBuiltins).
@@ -12034,13 +12037,42 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                                     guard <- guard + 1L
                             if found then int64 jsTrue else int64 jsFalse
 
+        /// The realm's definePropertyValidate (LangIntrinsicsRuntime) on `obj[key]` and
+        /// `desc`: jsTrue when the definition may go ahead; otherwise a TypeError when
+        /// `throwOnReject`, else jsFalse. Before the realm intrinsics are installed (the
+        /// runtime's own definitions) it is jsTrue.
+        let define_validate (obj: Val) (key: Val) (desc: Val) (throwOnReject: bool) : int64 =
+            let realmBits = load64i (contextBase() + realmIntrinsicsOffset)
+            if realmBits = 0L || (realmBits &&& 7L) <> 0L then int64 jsTrue
+            else
+                let realm = coerce_liveBits realmBits
+                let validate = coerce_liveBits (int64 (load32i (realm + QMarkers.heapBase() + 8L + definePropertyValidateIndex * 4L)))
+                if coerce_heapTag validate <> 3L then int64 jsTrue
+                else
+                    let extensible = Val (int32 (callIndirect1 isExtensibleAddr (int64 obj)))
+                    let args = Arr.create 5L
+                    Arr.finish args |> ignore
+                    Arr.set args 0L obj
+                    Arr.set args 1L key
+                    Arr.set args 2L desc
+                    Arr.set args 3L (if throwOnReject then Val jsTrue else Val jsFalse)
+                    Arr.set args 4L extensible
+                    callIndirect3 fnApplyAddr validate (int64 jsUndefined) (heapRef args)
+
         /// Object.defineProperty, and through it the members of a class body and the
         /// accessors / computed data of object literals (LangIntrinsicsRuntime).
         let js_object_define_property (thisArg: Val) (obj: Val) (key: Val) (desc: Val) =
-            if not (coerce_keyIsObject key) then callIndirect4 definePropertyOrig (int64 thisArg) (int64 obj) (int64 key) (int64 desc)
-            else
-                let k = coerce_toPropertyKey key
-                callIndirect4 definePropertyOrig (int64 thisArg) (int64 obj) (int64 k) (int64 desc)
+            let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
+            define_validate obj k desc true |> ignore
+            callIndirect4 definePropertyOrig (int64 thisArg) (int64 obj) (int64 k) (int64 desc)
+
+        /// Reflect.defineProperty: false where Object.defineProperty would throw for a
+        /// non-configurable property.
+        let reflect_define_property (target: Val) (key: Val) (desc: Val) =
+            let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
+            if define_validate target k desc false = int64 jsTrue then
+                callIndirect3 reflectDefinePropertyOrig (int64 target) (int64 k) (int64 desc)
+            else int64 jsFalse
 
         /// An entry of the realm-intrinsics array (its current address).
         let private_realmEntry (index: int64) =
@@ -12127,7 +12159,8 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             let current =
                 if dense < 0L then 3L
                 else int64 ((JsObject.slotPtr (heapPtr<JsObjectHeader> storage) dense .*-> fun s -> s.Value) |> deref)
-            if current <> 3L then
+            // A function may be a private method, which is not writable: privateSet decides.
+            if current <> 3L && coerce_heapTag current <> 3L then
                 // A field holding undefined holds the marker instead (an empty slot is "absent").
                 let written = if value = Val jsUndefined then private_realmEntry privateUndefinedIndex else int64 value
                 (JsObject.slotPtr (heapPtr<JsObjectHeader> storage) dense .*-> fun s -> s.Value) *<- int32 written

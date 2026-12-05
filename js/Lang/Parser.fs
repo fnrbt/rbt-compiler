@@ -3002,7 +3002,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 let value = defaultArg value EUndefined
                 let init =
                     match privateSymId with
-                    | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); value])
+                    | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); value; EBool false])
                     | None -> fun (target: Expr) -> SExpr(EAssign(EProperty(target, actualName), value))
                 // A static field is defined on the constructor (CreateDataPropertyOrThrow), not
                 // assigned: it replaces the class's own non-writable `name` / `length`.
@@ -3075,7 +3075,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             [ for id in ids do
                 let ofKind k = members |> List.tryPick (fun (i, kind, f) -> if i = id && kind = k then Some f else None)
                 match ofKind 0 with
-                | Some fn -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); fn])
+                | Some fn -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); fn; EBool true])
                 | None ->
                     let getter = defaultArg (ofKind 1) EUndefined
                     let setter = defaultArg (ofKind 2) EUndefined
