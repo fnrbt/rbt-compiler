@@ -644,7 +644,7 @@ let private intrinsicCall (intrinsic: Intrinsic) (args: Expr list) : Expr =
 /// A binary expression; `#x in obj` is the private-name brand check.
 let private binaryExpr (op: BinOp) (left: Expr) (right: Expr) : Expr =
     match op, left with
-    | In, EPrivateSymbol id -> intrinsicCall PrivateHas [right; ENumber(float id)]
+    | In, EPrivateSymbol id -> intrinsicCall PrivateHas [right; EVar(privateNameBinding id)]
     | _ -> EBinary(op, left, right)
 
 /// Only an ordinary call whose reference is the identifier `eval` is a
@@ -1117,6 +1117,7 @@ and private parsePrimaryNested state = parseProduction {
             // `#x in obj`: the left operand of the brand check (binaryExpr).
             advance state |> ignore
             let id = resolvePrivateIdent name
+            noteReference state (privateNameBinding id)
             return buildExpr state (fun () -> EPrivateSymbol id)
         | _ ->
             let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
@@ -1409,6 +1410,7 @@ and private parseDotSuffix state expr =
     | TPrivateIdent name ->
         advance state |> ignore
         let id = resolvePrivateIdent name
+        noteReference state (privateNameBinding id)
         buildAs state MemberShape (fun () -> EIndex(tree expr, EPrivateSymbol id))
     | _ ->
         let name = consumeIdentifierName state
@@ -1522,6 +1524,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
             | TPrivateIdent _ ->
                 let pn = match advance state with TPrivateIdent n -> n | _ -> ""
                 let sym = resolvePrivateIdent pn
+                noteReference state (privateNameBinding sym)
                 let access = buildAs state MemberShape (fun () -> EIndex(tree tmpVar, EPrivateSymbol sym))
                 let! body =
                     if check state TLParen then parseTask {
@@ -2990,7 +2993,7 @@ and private parseClassBody state className = parseTask {
                 let value = defaultArg value EUndefined
                 let init =
                     match privateSymId with
-                    | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; ENumber(float id); value])
+                    | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); value])
                     | None -> fun (target: Expr) -> SExpr(EAssign(EProperty(target, actualName), value))
                 if isStatic then staticFields <- staticFields @ [init]
                 else instanceFields <- instanceFields @ [init]
@@ -3057,11 +3060,11 @@ and private parseClassBody state className = parseTask {
             [ for id in ids do
                 let ofKind k = members |> List.tryPick (fun (i, kind, f) -> if i = id && kind = k then Some f else None)
                 match ofKind 0 with
-                | Some fn -> SExpr(intrinsicCall PrivateDefine [target; ENumber(float id); fn])
+                | Some fn -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); fn])
                 | None ->
                     let getter = defaultArg (ofKind 1) EUndefined
                     let setter = defaultArg (ofKind 2) EUndefined
-                    SExpr(intrinsicCall PrivateDefineAccessor [target; ENumber(float id); getter; setter]) ]
+                    SExpr(intrinsicCall PrivateDefineAccessor [target; EVar(privateNameBinding id); getter; setter]) ]
         let privateMethodInits = privateMethodDefs EThis privateInstanceMethods
         let fieldInits = privateMethodInits @ instanceFieldInits
 
@@ -3180,11 +3183,11 @@ and private parseClassBody state className = parseTask {
             privateMethodDefs classHome privateStaticMethods
             @ (staticFields |> List.map (fun init -> init classHome))
 
-        // Private names are represented directly by their ids in expressions; the
-        // corresponding parser-generated declarations are local temporaries.
+        // Each evaluation of the class body allocates a fresh runtime id for every private
+        // name it declares (Intrinsic.PrivateNameAlloc); `#x` reads its binding.
         let privateSymbolDecls =
             privateNames |> Map.toList |> List.map (fun (_name, id) ->
-                SSyntheticDecl(sprintf "%%%%private_%d" id, ENumber(float id)))
+                SSyntheticDecl(privateNameBinding id, intrinsicCall PrivateNameAlloc []))
 
         let allStmts =
             privateSymbolDecls

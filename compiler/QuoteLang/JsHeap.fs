@@ -242,7 +242,13 @@ module IteratorIntrinsic =
     /// Function.prototype[@@hasInstance] as installed (SpecGapsRuntime): `instanceof`
     /// (js_instanceof) takes its own path for any other @@hasInstance.
     let functionHasInstance = 33L
-    let count = 34L
+    /// privateNameAlloc (LangIntrinsicsRuntime; Ast.Intrinsic.PrivateNameAlloc) and the
+    /// Smi count of private-name ids handed out. Part of the heap: the runtime image
+    /// carries it, a world reset rewinds it to the image's value (ids allocated before
+    /// the capture are never reissued).
+    let privateNameAlloc = 34L
+    let privateNameCounter = 35L
+    let count = 36L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 

@@ -259,7 +259,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
         // that enumerates or reflects (keys, for-in, JSON, spread, getOwnPropertyNames,
         // Reflect.ownKeys, Proxy traps) looks at hidden storage. An empty slot reads as
         // undefined and means "absent", so a member holding undefined stores the realm's
-        // `privateUndefined` marker instead. `id` is the parser's private-name number.
+        // `privateUndefined` marker instead. `id` comes from privateNameAlloc: one per
+        // private name per evaluation of a class body.
         and privateValueSlot (id: JsHeap.Value) = PrivateSlot.value + JsHeap.intValue id
 
         and privateAccessorSlot (id: JsHeap.Value) = PrivateSlot.accessor + JsHeap.intValue id
@@ -327,6 +328,13 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 JsHeap.hiddenSet obj (privateAccessorSlot id) pair |> ignore
                 privateCheckStored obj id
 
+        and privateNameAlloc (_thisArg: JsHeap.Value) =
+            let intrinsics = realm()
+            let previous = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.privateNameCounter
+            let next = if JsHeap.kind previous = JsHeap.ValueKind.number then JsHeap.intValue previous + 1L else 1L
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateNameCounter (JsHeap.int next) |> ignore
+            JsHeap.int next
+
         and privateHas (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) =
             if isPrimitive obj then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot use 'in' operator to search for a private member in a non-object"))
@@ -372,6 +380,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue privateDefineAccessor (JsHeap.nameLiteral "privateDefineAccessor")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateHas
             (JsHeap.functionValue privateHas (JsHeap.nameLiteral "privateHas")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateNameAlloc
+            (JsHeap.functionValue privateNameAlloc (JsHeap.nameLiteral "privateNameAlloc")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateUndefined
             (JsHeap.newObjectWithPrototype (JsHeap.null_())) |> ignore
         JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "eval") publicEval |> ignore

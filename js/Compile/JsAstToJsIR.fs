@@ -348,17 +348,19 @@ let private intrinsicCall (intrinsic: AST.Intrinsic) (args: JIR.Expr list) : JIR
 
 /// Private names: the member lives in the object's hidden storage, reached only through
 /// the private-name intrinsics (never a property key: JIR.Private does not reach a tier).
-let private privateId (id: int) = JIR.ELiteral(JIR.LNumber(float id))
-let private privateRead (obj: JIR.Expr) (id: int) = intrinsicCall AST.PrivateGet [obj; privateId id]
-let private privateWrite (obj: JIR.Expr) (id: int) (value: JIR.Expr) = intrinsicCall AST.PrivateSet [obj; privateId id; value]
+/// The runtime id of a private name is the value of the binding its class body declares
+/// (AST.privateNameBinding, allocated per class evaluation); `id` is only the parser's number.
+let private privateId (scope: LowerScope) (id: int) = JIR.EVar(bindName scope (AST.privateNameBinding id))
+let private privateRead scope (obj: JIR.Expr) (id: int) = intrinsicCall AST.PrivateGet [obj; privateId scope id]
+let private privateWrite scope (obj: JIR.Expr) (id: int) (value: JIR.Expr) = intrinsicCall AST.PrivateSet [obj; privateId scope id; value]
 /// A read / write of `key`: a property access, or a private member's intrinsic call.
-let private readKey (obj: JIR.Expr) (key: JIR.PropertyKey) =
+let private readKey scope (obj: JIR.Expr) (key: JIR.PropertyKey) =
     match key with
-    | JIR.Private id -> privateRead obj id
+    | JIR.Private id -> privateRead scope obj id
     | _ -> JIR.ERead(obj,key,false)
-let private writeKey (obj: JIR.Expr) (key: JIR.PropertyKey) (value: JIR.Expr) =
+let private writeKey scope (obj: JIR.Expr) (key: JIR.PropertyKey) (value: JIR.Expr) =
     match key with
-    | JIR.Private id -> privateWrite obj id value
+    | JIR.Private id -> privateWrite scope obj id value
     | _ -> JIR.EWrite(obj,key,value,true)
 
 /// [[Call]] with an argument array, by builtin address: the code `Reflect.apply`
@@ -387,7 +389,7 @@ let private leaf sc = function
         ValueSome(match sc.InArrow,sc.ThisAlias with true,Some n -> JIR.EVar n | _ -> JIR.EThis)
     | AST.EVar n -> ValueSome(JIR.EVar(bindName sc n))
     | AST.EIntrinsic i -> ValueSome(JIR.EIntrinsic i)
-    | AST.EPrivateSymbol i -> ValueSome(JIR.ELiteral(JIR.LNumber(float i)))
+    | AST.EPrivateSymbol i -> ValueSome(privateId sc i)
     | AST.ERegex(p,f) ->
         ValueSome(JIR.EBuiltinCall("regex_compile",[JIR.ELiteral(JIR.LString p);JIR.ELiteral(JIR.LString f)]))
     | _ -> ValueNone
@@ -595,7 +597,7 @@ let private lowerAssignment r scope lhs rhs = seq {
             key <- JIR.Computed r.V
         | _ -> invalidOp "expected member"
         yield Value(scope,rhs)
-        r.V <- writeKey obj key r.V
+        r.V <- writeKey scope obj key r.V
     | _ -> unsupported "unsupported assignment lhs: %A" lhs
 }
 
@@ -620,7 +622,7 @@ let private lowerCompound r scope lhs op rhs = seq {
             initKey <- Some(JIR.EAssign(v,r.V)); key <- JIR.Computed v
         | _ -> invalidOp "expected member"
         yield Value(scope,rhs)
-        let update = writeKey objVar key (JIR.EBinary(op,readKey objVar key,r.V))
+        let update = writeKey scope objVar key (JIR.EBinary(op,readKey scope objVar key,r.V))
         r.V <- JIR.ESequence(match initKey with Some k -> [initObj;k;update] | None -> [initObj;update])
     | AST.EVar _ -> yield! lowerAssignment r scope lhs (AST.EBinary(op,lhs,rhs))
     | _ -> unsupported "unsupported compound assignment lhs: %A" lhs
@@ -662,8 +664,8 @@ let private lowerPostUpdate r (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.
         yield Value(scope,obj)
         r.V <- JIR.ESequence [
             JIR.EAssign(objVar, r.V)
-            JIR.EAssign(oldVar, numericOld (privateRead objVar id))
-            privateWrite objVar id updatedValue
+            JIR.EAssign(oldVar, numericOld (privateRead scope objVar id))
+            privateWrite scope objVar id updatedValue
             oldVar
         ]
     | AST.EIndex(obj, key) ->
@@ -742,11 +744,11 @@ let private lowerCall r scope callee args = seq {
         let obj = r.V
         let fn = JIR.EVar(freshSyntheticVar scope "privateFn")
         if hasSpreadArgs args then
-            let init = [JIR.EAssign(receiver,obj);JIR.EAssign(fn,privateRead receiver i)]
+            let init = [JIR.EAssign(receiver,obj);JIR.EAssign(fn,privateRead scope receiver i)]
             yield! lowerSpreadArray r scope args
             r.V <- JIR.ESequence(init @ [applyCall fn receiver r.V])
         else
-            let init = [JIR.EAssign(receiver,obj);JIR.EAssign(fn,privateRead receiver i)]
+            let init = [JIR.EAssign(receiver,obj);JIR.EAssign(fn,privateRead scope receiver i)]
             yield CollectValues(scope,args)
             r.V <- JIR.ESequence(init @ [JIR.ECall(fn,Some receiver,r.Values,JIR.CallKind.Plain,false)])
     | AST.EIntrinsic AST.ClassDefineMembers,[ctor;AST.EArray groups] ->
@@ -766,7 +768,7 @@ let private lowerCall r scope callee args = seq {
             let fn = JIR.EVar(freshSyntheticVar scope "spreadFn")
             let key = match callee with AST.EProperty(_,n) -> JIR.Named n | AST.EIndex(_,AST.EPrivateSymbol i) -> JIR.Private i | _ -> invalidOp "expected member"
             yield! lowerSpreadArray r scope args
-            r.V <- JIR.ESequence [JIR.EAssign(receiver,obj);JIR.EAssign(fn,readKey receiver key);applyCall fn receiver r.V]
+            r.V <- JIR.ESequence [JIR.EAssign(receiver,obj);JIR.EAssign(fn,readKey scope receiver key);applyCall fn receiver r.V]
         | AST.EIndex(obj,k) ->
             let receiver = JIR.EVar(freshSyntheticVar scope "spreadThis")
             let key = JIR.EVar(freshSyntheticVar scope "spreadKey")
@@ -1257,7 +1259,7 @@ let rec private runLowering initial : LowerResults =
                                 current <- ValueSome b
                 | AST.EUnary(op,_) -> r.V <- JIR.EUnary(op,r.V)
                 | AST.EProperty(_,n) -> r.V <- JIR.ERead(r.V,JIR.Named n,false)
-                | AST.EIndex(_,AST.EPrivateSymbol i) -> r.V <- privateRead r.V i
+                | AST.EIndex(_,AST.EPrivateSymbol i) -> r.V <- privateRead sc r.V i
                 | _ -> invalidOp "expected operand parent"
     push initial
     while work.Count <> 0 do
