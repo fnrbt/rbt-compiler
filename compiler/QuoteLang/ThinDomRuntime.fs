@@ -72,7 +72,33 @@ type ThinImageDataBrand = ThinImageDataBrand
 let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHeap.Value> = <@
     let vmOperations = (%operationsExpr)
     let vmMode = JsHeap.bool (JsHeap.kind vmOperations = JsHeap.ValueKind.object)
-    let reportDomError (error: JsHeap.Value) =
+    // An exception no script caught, for the host's diagnostics (VM documents): one console-buffer
+    // line, `\u0001uncaught <script URL>\u0001<error>`, which the host takes out of the page's console
+    // output and reports as an uncaught error (EngineVm.classifyConsoleLine). The page still sees it
+    // through reportError.
+    let noteUncaught (error: JsHeap.Value) (source: JsHeap.Value) =
+        if vmMode = JsHeap.bool true then
+            let shown =
+                if JsHeap.kind error <> JsHeap.ValueKind.object then error
+                else
+                    let message = JsHeap.getByStringInvokingAccessors error (JsHeap.stringLiteral "message")
+                    if JsHeap.hasException() then
+                        JsHeap.takeException() |> ignore
+                        error
+                    elif JsHeap.kind message <> JsHeap.ValueKind.string then error
+                    else
+                        let name = JsHeap.getByStringInvokingAccessors error (JsHeap.stringLiteral "name")
+                        if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                        let label = if JsHeap.kind name = JsHeap.ValueKind.string then name else JsHeap.stringLiteral "Error"
+                        if JsHeap.stringLength message = 0L then label
+                        else JsHeap.concat (JsHeap.concat label (JsHeap.stringLiteral ": ")) message
+            JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001uncaught ") |> ignore
+            if JsHeap.kind source = JsHeap.ValueKind.string then JsHeap.consoleLogValue source |> ignore
+            JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001") |> ignore
+            JsHeap.consoleLogValue shown |> ignore
+            JsHeap.consoleLogNewline() |> ignore
+        JsHeap.undefined()
+    let reportToPage (error: JsHeap.Value) =
         let globalObj = JsHeap.globalThis()
         let reporter = JsHeap.get globalObj (JsHeap.nameLiteral "reportError")
         if JsHeap.kind reporter = JsHeap.ValueKind.function_ then
@@ -85,6 +111,10 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                 JsHeap.call1Protected errorMethod console error |> ignore
                 if JsHeap.hasException() then JsHeap.takeException() |> ignore
         JsHeap.undefined()
+    /// An exception no script caught (an event listener's, a script's): to the host and the page.
+    let reportDomError (error: JsHeap.Value) =
+        noteUncaught error (JsHeap.undefined()) |> ignore
+        reportToPage error
     // Executed only if native compilation fails. Keep the factory in this realm,
     // but obtain its prototype from the traced intrinsic array rather than the
     // page-replaceable global SyntaxError binding.
@@ -3859,9 +3889,31 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     let urlSearchParamsSort (_thisArg: JsHeap.Value) =
         JsHeap.undefined()
 
+    // A special URL (http, https, ws, wss, ftp, file) always has a path: an empty one serializes as
+    // "/" (URL Standard, the path start state): `new URL('https://a.example').href` is
+    // 'https://a.example/'.
+    let urlWithSpecialPath (raw: JsHeap.Value) =
+        let hostEnd = urlHostEnd raw
+        let protocol = urlProtocol raw
+        let special =
+            stringValueEquals protocol (JsHeap.stringLiteral "http:")
+            || stringValueEquals protocol (JsHeap.stringLiteral "https:")
+            || stringValueEquals protocol (JsHeap.stringLiteral "ws:")
+            || stringValueEquals protocol (JsHeap.stringLiteral "wss:")
+            || stringValueEquals protocol (JsHeap.stringLiteral "ftp:")
+            || stringValueEquals protocol (JsHeap.stringLiteral "file:")
+        let len = JsHeap.stringLength raw
+        if not special || hostEnd < 0L then raw
+        elif hostEnd >= len then JsHeap.concat raw (JsHeap.stringLiteral "/")
+        elif JsHeap.stringCharCodeAt raw hostEnd = 47L then raw
+        else
+            JsHeap.concat
+                (JsHeap.concat (JsHeap.stringSlice raw 0L hostEnd) (JsHeap.stringLiteral "/"))
+                (JsHeap.stringSlice raw hostEnd (len - hostEnd))
+
     let urlCtor (thisArg: JsHeap.Value) (urlValue: JsHeap.Value) (baseValue: JsHeap.Value) =
         let self = constructorTarget thisArg (JsHeap.nameLiteral "URL")
-        let raw = resolveUrlConstructorValue urlValue baseValue
+        let raw = urlWithSpecialPath (resolveUrlConstructorValue urlValue baseValue)
         let queryStart = stringIndexOfCharFrom raw 63L 0L
         let hashStart = stringIndexOfCharFrom raw 35L 0L
         let searchEnd = if hashStart >= 0L then hashStart else JsHeap.stringLength raw
@@ -5173,7 +5225,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     let executeScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
         JsHeap.executeClassicScript (textChainId source) classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
-            reportDomError (JsHeap.takeException()) |> ignore
+            let error = JsHeap.takeException()
+            reportDomError error |> ignore
             JsHeap.bool false
         else JsHeap.bool true
     // The private VM operations table receives either inline text or the document's borrowed
@@ -5183,10 +5236,12 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             let id = JsHeap.intValue source
             if id > 0L && HostBuffer.retain (HostBuffer.ofInt id) = 0L then -1L else id
         else textChainId source
-    let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
+    let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
         JsHeap.executePageScript (scriptChain source) classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
-            reportDomError (JsHeap.takeException()) |> ignore
+            let error = JsHeap.takeException()
+            noteUncaught error url |> ignore
+            reportToPage error |> ignore
             JsHeap.bool false
         else JsHeap.bool true
     let executeModuleScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
@@ -5201,7 +5256,9 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         if tailId > 0L then HostBuffer.release (HostBuffer.ofInt tailId) |> ignore
         JsHeap.executeModuleScript payload classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
-            reportDomError (JsHeap.takeException()) |> ignore
+            let error = JsHeap.takeException()
+            noteUncaught error url |> ignore
+            reportToPage error |> ignore
             JsHeap.bool false
         else JsHeap.bool true
     let navigationPending (_thisArg: JsHeap.Value) =
