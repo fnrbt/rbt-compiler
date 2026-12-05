@@ -6579,8 +6579,18 @@ let private getBinaryBuiltinWordSwapped jit builtinName invertBool =
         binaryWordAddrCache.[key] <- addr
         addr
 
+/// Emit the Smi fast path of ToNumber (unary `+`, and so the old value of `x++` / `x--`): a Smi is its
+/// own number. Operand in RDI (left intact), result in RAX.
+let private emitSmiToNumberFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+
 let private unaryBuiltinSmiFastPath = function
     | "js_neg_runtime" -> Some emitSmiNegFastPath
+    | "to_number" | "to_number_runtime" -> Some emitSmiToNumberFastPath
     | _ -> None
 
 let private getUnaryBuiltinWord jit builtinName =

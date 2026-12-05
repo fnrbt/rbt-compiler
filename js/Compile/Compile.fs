@@ -4122,6 +4122,14 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let linearProg = Linearity.linearizeProgram cpsProg
     let tLinear = sw.ElapsedMilliseconds
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
+    // Callers pass `paramCount` arguments and nothing else: an entry that was lowered with a
+    // closure environment or extra parameters would read every argument from the wrong slot
+    // (ic_populate_own_data did: its named-write inline caches were never populated).
+    match lowProg.Functions |> List.tryFind (fun f -> f.Name = Id.toLabel (Id.gen builtin.Name)) with
+    | Some entry when entry.Params.Length <> paramCount || entry.EnvParam || entry.ThisParam ->
+        failwithf "builtin %s: lowered entry takes %d parameters (env=%b this=%b), callers pass %d"
+            builtin.Name entry.Params.Length entry.EnvParam entry.ThisParam paramCount
+    | _ -> ()
     let tLower = sw.ElapsedMilliseconds
     let registry = getBuiltinRegistry()
     let (code, addrPatches, labels) = compileProgramToBytesWithLabels backend registry lowProg false
