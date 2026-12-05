@@ -214,8 +214,54 @@ let private runtimeContextSlotValue (slot: int64) =
             [ HL.CtxPtr
               HL.Const(Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L) ]))
 
-/// Arguments the implicit constructor of a derived class forwards on this tier.
-let private implicitConstructorArity = 8
+/// A rest parameter: a new array of the arguments the caller passed after the first
+/// `fixedCount`, read from the caller-pushed argument area (`js_arg_count` /
+/// `js_args_base` count and address the JS arguments only: the receiver and the closure
+/// environment are not among them). The area is re-read on every iteration: the backend
+/// roots it at every safepoint of a function that reads it, and the array store below can
+/// collect. The count and the index are raw integers, the base a raw (stack) address.
+let private restParameterArray (fixedCount: int) =
+    tmpCounter <- tmpCounter + 1
+    let n = tmpCounter
+    let argc = genStated (sprintf "restArgc%d" n) Js.IR.Types.ValueKind.Int
+    let index = genStated (sprintf "restIndex%d" n) Js.IR.Types.ValueKind.Int
+    let argsBase = genStated (sprintf "restArgsBase%d" n) Js.IR.Types.ValueKind.RawAddr
+    let element = fresh "restElement"
+    let array = fresh "restArray"
+    let w64 = Js.IR.Types.W64
+    let smiOf (raw: HL.Expr) =
+        jsResult (HL.Op(Js.IR.Types.IOr w64, [HL.Op(Js.IR.Types.IShl w64, [raw; HL.Const 3L]); HL.Const 1L]))
+    let readArgument =
+        HL.Let(
+            [argsBase],
+            HL.javaScriptFrontendBuiltin "js_args_base" [],
+            // W32: an argument is a JS value, so what it is bound to is a GC root.
+            HL.Load(
+                Js.IR.Types.W32,
+                Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
+                HL.Op(Js.IR.Types.IAdd w64, [HL.Var argsBase; HL.Op(Js.IR.Types.IMul w64, [HL.Var index; HL.Const 8L])])))
+    let loop =
+        HL.Loop(
+            HL.IfRawBool(
+                HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Lt), [HL.Var index; HL.Var argc]),
+                HL.seqList [
+                    HL.Let(
+                        [element],
+                        readArgument,
+                        HL.JsPropSetDyn(
+                            HL.Var array,
+                            smiOf (HL.Op(Js.IR.Types.ISub w64, [HL.Var index; HL.Const(int64 fixedCount)])),
+                            HL.Var element))
+                    HL.Set(index, HL.Op(Js.IR.Types.IAdd w64, [HL.Var index; HL.Const 1L]))
+                    HL.Continue 0 ],
+                HL.Break(0, [])))
+    HL.Let(
+        [array],
+        HL.JsNewArray [],
+        HL.Let(
+            [argc],
+            HL.javaScriptFrontendBuiltin "js_arg_count" [],
+            HL.Let([index], HL.Const(int64 fixedCount), HL.seqList [ loop; HL.Var array ])))
 
 let resetProcessLocalStateForTesting () =
     tmpCounter <- 0
@@ -490,7 +536,9 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
                 | Named name -> return HL.JsPropSet(obj,name,value)
                 | Private pid -> return HL.JsPropSetDyn(obj,HL.Lit(HL.LFloat(float pid)),value)
                 | Computed _ -> return failwith "computed key handled above" })
-        return HL.Let([objId], HL.javaScriptFrontendBuiltin "obj_create" [HL.Lit HL.LNull], HL.seqList (writes @ [obj]))
+        // An object literal's [[Prototype]] is %Object.prototype% (the context's, not a
+        // read of the global `Object`, which a page may replace).
+        return HL.Let([objId], HL.javaScriptFrontendBuiltin "obj_create_default" [HL.Lit HL.LUndefined], HL.seqList (writes @ [obj]))
     | EArray items ->
         let! values = mapLower (lowerExpr ctx) items
         return arrayOfOperands ctx values
@@ -814,23 +862,6 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     | Ordinary -> ()
     | Async -> unsupportedSuspension (sprintf "async function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
     | Generator -> unsupportedSuspension (sprintf "generator function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
-    // This tier has no rest parameters: a function declaring one does not compile
-    // below HL. The one rest parameter the compiler itself writes - the implicit
-    // constructor of a derived class, forwarding its arguments to the parent - is
-    // given a fixed number of positional parameters here instead, so derived classes
-    // without a constructor keep compiling on this tier. It forwards exactly
-    // `implicitConstructorArity` arguments (the baseline tier forwards all of them).
-    let fn =
-        match fn.RestParameter with
-        | Some rest when rest = Js.Lang.Ast.ImplicitConstructorArguments ->
-            let forwarded = List.init implicitConstructorArity (fun i -> sprintf "%s%d" rest i)
-            { fn with
-                Parameters = fn.Parameters @ forwarded
-                RestParameter = None
-                Body =
-                    SVarDecl [ { Name = rest; Kind = Var; Value = Some(EArray(forwarded |> List.map EVar)) } ]
-                    :: fn.Body }
-        | _ -> fn
     let declared = collectDeclaredNames fn.Body
     let localScope =
         declared
@@ -892,9 +923,15 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
                 else rest)
             parameterNames
             withDeclarations
+    // A rest parameter is bound at entry to an array of the arguments after the declared
+    // ones; below HL no function takes one (`restId` stays None).
+    let bodyExpr =
+        match fn.RestParameter with
+        | Some rest -> HL.Let([id rest], restParameterArray fn.Parameters.Length, bodyExpr)
+        | None -> bodyExpr
     // Every JS function takes a receiver; that is stated here, as data.
     let paramIds = HL.Params.withThis (id "this") (fn.Parameters |> List.map id)
-    let restId = fn.RestParameter |> Option.map id
+    let restId : Ident option = None
     match fn.Name with
     | Some name ->
         return HL.LetRec([id name, paramIds, restId, bodyExpr], HL.Var(id name))

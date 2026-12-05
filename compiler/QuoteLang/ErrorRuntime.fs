@@ -66,11 +66,20 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.concat (JsHeap.concat nameText (JsHeap.stringLiteral ": ")) message
 
+        /// A non-enumerable own data property (writable, configurable: flags 5).
+        and defineHidden (obj: JsHeap.Value) (name: JsHeap.Name) (key: JsHeap.Value) (value: JsHeap.Value) =
+            define obj name value |> ignore
+            JsHeap.setOwnPropertyFlagsByValue obj key 5L |> ignore
+            value
+
+        /// The own properties an Error constructor gives the object: `message` (unless the
+        /// message is undefined) and `stack`, neither enumerable. `name` is inherited from
+        /// the prototype (nameThePrototype).
         and initError (target: JsHeap.Value) (nameText: JsHeap.Value) (message: JsHeap.Value) =
             JsHeap.hiddenSet target JsHeap.HiddenSlot.errorData (JsHeap.int 1L) |> ignore
-            define target (JsHeap.nameLiteral "name") nameText |> ignore
-            define target (JsHeap.nameLiteral "message") (messageText message) |> ignore
-            define target (JsHeap.nameLiteral "stack") (errorStackText nameText message) |> ignore
+            if message <> JsHeap.undefined() then
+                defineHidden target (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "message") (messageText message) |> ignore
+            defineHidden target (JsHeap.nameLiteral "stack") (JsHeap.stringLiteral "stack") (errorStackText nameText message) |> ignore
             target
 
         // The prebuilt ReferenceError the baseline tier throws for a missing global: it stores
@@ -83,6 +92,17 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
 
         and referenceErrorStack (thisArg: JsHeap.Value) =
             JsHeap.concat (JsHeap.stringLiteral "ReferenceError: ") (referenceErrorMessage thisArg)
+
+        // Every error prototype has its own `name` and `message` ("") (the spec's
+        // %Error.prototype%.name and %NativeError.prototype%.name), so an error the engine
+        // builds from a prototype alone (LangIntrinsicsRuntime.errorWithPrototype) has a
+        // name. Writable and configurable, not enumerable (flags 5).
+        and nameThePrototype (proto: JsHeap.Value) (name: JsHeap.Value) =
+            JsHeap.defineOwnData proto (JsHeap.nameLiteral "name") name |> ignore
+            JsHeap.setOwnPropertyFlagsByValue proto (JsHeap.stringLiteral "name") 5L |> ignore
+            JsHeap.defineOwnData proto (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "") |> ignore
+            JsHeap.setOwnPropertyFlagsByValue proto (JsHeap.stringLiteral "message") 5L |> ignore
+            proto
 
         and constructError (thisArg: JsHeap.Value) (ctorName: JsHeap.Name) (nameText: JsHeap.Value) (fallbackProto: JsHeap.Value) (message: JsHeap.Value) =
             let target =
@@ -181,11 +201,6 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 syntaxErrorConstructor
                 errorPrototype
         publish (JsHeap.nameLiteral "SyntaxError") (JsClass.classConstructor syntaxErrorClass) |> ignore
-        // Engine-thrown syntax errors inherit their name, just like objects
-        // created by the public constructor. Do not put it in enumerable keys.
-        let syntaxPrototype = syntaxErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue
-        JsHeap.defineOwnData syntaxPrototype (JsHeap.nameLiteral "name") (JsHeap.stringLiteral "SyntaxError") |> ignore
-        JsHeap.setOwnPropertyFlagsByValue syntaxPrototype (JsHeap.stringLiteral "name") 5L |> ignore
 
         let referenceErrorClass =
             JsClass.defineNamedClass<ReferenceErrorBrand, _>
@@ -210,6 +225,18 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 evalErrorConstructor
                 errorPrototype
         publish (JsHeap.nameLiteral "EvalError") (JsClass.classConstructor evalErrorClass) |> ignore
+
+        // Every error prototype has its own `name` and `message` ("") (the spec's
+        // %Error.prototype%.name and %NativeError.prototype%.name), so an error the engine
+        // builds from a prototype alone (LangIntrinsicsRuntime.errorWithPrototype) has a
+        // name. Writable and configurable, not enumerable (flags 5).
+        nameThePrototype (errorClass |> JsClass.classPrototype |> JsClass.prototypeValue) (JsHeap.stringLiteral "Error") |> ignore
+        nameThePrototype (typeErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue) (JsHeap.stringLiteral "TypeError") |> ignore
+        nameThePrototype (rangeErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue) (JsHeap.stringLiteral "RangeError") |> ignore
+        nameThePrototype (syntaxErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue) (JsHeap.stringLiteral "SyntaxError") |> ignore
+        nameThePrototype (referenceErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue) (JsHeap.stringLiteral "ReferenceError") |> ignore
+        nameThePrototype (uriErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue) (JsHeap.stringLiteral "URIError") |> ignore
+        nameThePrototype (evalErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue) (JsHeap.stringLiteral "EvalError") |> ignore
 
         let typeErrorPrototype =
             typeErrorClass

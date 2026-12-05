@@ -718,7 +718,7 @@ let private derivedSuperCall (parent: Expr) (call: Expr) =
             r)
     EComma [
         EAssign(r, call)
-        ECall(EIntrinsic DerivedConstructorCheck, [EUnary(Not, EVar "%superCalled")])
+        ECall(EIntrinsic DerivedConstructorCheck, [EUnary(Not, EVar "%superCalled"); EBool true])
         EAssign(EVar "%superCalled", EBool true)
         // An array a built-in parent returns (a subclass of Array) is bound like any
         // object: it gets the subclass prototype (an array's [[Prototype]] is settable).
@@ -2823,26 +2823,37 @@ and private parseTryCatch state = parseTask {
 }
 and private parseClassExpr state = parseTask {
     expect state TClass
-    let name =
+    let name, anonymous =
         match peek state with
-        | TIdent n -> advance state |> ignore; n
-        | _ -> syntheticName "classExprTmp" state.Tokens.[state.Pos-1].Offset
+        | TIdent n -> advance state |> ignore; n, false
+        | _ -> syntheticName "classExprTmp" state.Tokens.[state.Pos-1].Offset, true
     let scoped = summarizing state
     if scoped then pushScope state false
     bindName state name
-    let! stmts = parseClassBody state name
+    if anonymous then bindName state ClassExpressionName
+    // A class without a name takes its `name` from the wrapper's parameter: "" unless
+    // the expression is bound to a name (JsAstToJsIR, NamedEvaluation). Its binding is
+    // the synthetic one and never JS-visible.
+    let visibleName = if anonymous then EVar ClassExpressionName else EString name
+    let! stmts = parseClassBody state name visibleName
     if scoped then finishLexicalScope state
-    return buildExpr state (fun () -> ECall(EArrowFunction([],stmts @ [SReturn(Some(EVar name))]),[]))
+    return buildExpr state (fun () ->
+        if anonymous then
+            ECall(EArrowFunction([ClassExpressionName],stmts @ [SReturn(Some(EVar name))]),[EString ""])
+        else
+            ECall(EArrowFunction([],stmts @ [SReturn(Some(EVar name))]),[]))
 }
 and private parseClassDecl state = parseTask {
     expect state TClass
     let name = match advance state with TIdent n -> n | _ -> failAt state "Expected class name"
     registerLexical state name LexicalBinding
     bindVar state name
-    let! stmts = parseClassBody state name
+    let! stmts = parseClassBody state name (EString name)
     return emitStmt state (fun () -> SSeq stmts)
 }
-and private parseClassBody state className = parseTask {
+/// `visibleName`: the value of the class's own `name` property, defined before the
+/// static members (a static `name` member replaces it).
+and private parseClassBody state className (visibleName: Expr) = parseTask {
     let eager = not (summarizing state)
     let enclosingStrict = state.Strict
     state.Strict <- true
@@ -2993,6 +3004,12 @@ and private parseClassBody state className = parseTask {
                     match privateSymId with
                     | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); value])
                     | None -> fun (target: Expr) -> SExpr(EAssign(EProperty(target, actualName), value))
+                // A static field is defined on the constructor (CreateDataPropertyOrThrow), not
+                // assigned: it replaces the class's own non-writable `name` / `length`.
+                let init =
+                    match privateSymId with
+                    | None when isStatic -> fun (target: Expr) -> SExpr(intrinsicCall DefineData [target; EString actualName; value])
+                    | _ -> init
                 if isStatic then staticFields <- staticFields @ [init]
                 else instanceFields <- instanceFields @ [init]
         else
@@ -3158,15 +3175,16 @@ and private parseClassBody state className = parseTask {
         // Static members live on the constructor. `this` inside one is the constructor it
         // was called on, and a subclass finds them through its [[Prototype]] (set by
         // `classInherit`).
+        // The class's own `name` (kind 4, LangIntrinsicsRuntime.MemberKind.className): first,
+        // so a static `name` member defined after it replaces it.
         let memberGroups =
-            methodGroups false methods generatorMethods
+            [ ENumber 4.0; EString "name"; visibleName; EUndefined ]
+            @ methodGroups false methods generatorMethods
             @ accessorGroups false methods
             @ computedGroups
             @ methodGroups true staticMethods generatorStaticMethods
             @ accessorGroups true staticMethods
-        let memberStmts =
-            if memberGroups.IsEmpty then []
-            else [ SExpr(intrinsicCall ClassDefineMembers [classHome; EArray memberGroups]) ]
+        let memberStmts = [ SExpr(intrinsicCall ClassDefineMembers [classHome; EArray memberGroups]) ]
 
         // The heritage: evaluated here, once. `classInherit` links the prototype objects
         // (so `new B() instanceof A`) and the constructors (static members are inherited,
