@@ -7460,6 +7460,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         arrayBufferTagBits
                     elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand = mkSmi 1 then
                         Str.literal "[object DataView]"
+                    elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.errorData = mkSmi 1 then
+                        Str.literal "[object Error]"
                     else Str.literal "[object Object]"
             let tag = int32 obj &&& 7
             if tag = 1 then Str.literal "[object Number]"
@@ -7732,6 +7734,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             bufferTag
                         elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand = mkSmi 1 then
                             Str.literal "[object DataView]"
+                        elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.errorData = mkSmi 1 then
+                            Str.literal "[object Error]"
                         else Str.literal "[object Object]"
                 elif heapTag = 3L then Str.literal "[object Function]" // Function
                 elif heapTag = 4L then Str.literal "[object Array]"   // Array

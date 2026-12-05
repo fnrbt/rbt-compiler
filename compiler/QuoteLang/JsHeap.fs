@@ -450,6 +450,9 @@ module HiddenSlot =
     /// [[NumberData]] / [[StringData]] / [[BooleanData]] of a primitive wrapper object
     /// (`new Number(5)`, `new String('a')`, `new Boolean(false)`).
     let primitiveValue = 215L
+    /// Smi 1 on an object an Error constructor initialized (the [[ErrorData]] internal
+    /// slot): Object.prototype.toString reports "[object Error]" for it (obj_tostring_tag).
+    let errorData = 216L
     let mediaSource = 48L
     let mediaSourceOwner = 50L
     let urlSearchParamsEntries = 51L
