@@ -1719,7 +1719,28 @@ type private LiteralWork =
 // instead of copying each entire arm before descending into the next compare.
 // Constant label parameters use the same walk, all parameters at once; only
 // compare exposure (labelRefs = Some) introduces new facts and folds branches.
+/// Whether `expr` defines (as a block of a label group, or a Label) any of `labels`.
+let private definesAnyLabel (labels: System.Collections.Generic.HashSet<string>) expr =
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    let mutable found = false
+    while not found && work.Count > 0 do
+        match work.Pop() with
+        | MultiLabel blocks ->
+            for name, _, body in blocks do
+                if labels.Contains name then found <- true
+                work.Push body
+        | Label(name, body) ->
+            if labels.Contains name then found <- true
+            work.Push body
+        | node -> iterExprSteps (fun child -> work.Push child) node
+    found
+
 let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<string> option) initial expr =
+    // A catch handler (and a Throw's continuation) is reached through the catch frame,
+    // not lexically: a folded branch is dropped only if it defines none of them (a
+    // `try` whose body always throws keeps its handler, which the code after it holds).
+    let unwindTargets = lazy (collectReferencedLabels false expr)
     let work = System.Collections.Generic.Stack<LiteralWork>()
     let results = ResizeArray<Expr>()
     let mutable revision = 0
@@ -1767,6 +1788,10 @@ let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<
                     | Lit n, CaseRawBool _ -> tryRawBoolLiteral n
                     | Lit n, _ -> tryTaggedBoolLiteral n
                     | _ -> None
+                let chosen =
+                    match chosen with
+                    | Some takeThen when definesAnyLabel unwindTargets.Value (if takeThen then els else thn) -> None
+                    | _ -> chosen
                 match chosen with
                 | Some takeThen ->
                     folded <- folded + 1L
@@ -2404,6 +2429,7 @@ let private unionFree (a: Set<int>) (b: Set<int>) =
     if a.IsEmpty then b elif b.IsEmpty then a else Set.union a b
 
 let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
+    let unwindTargets = lazy (collectReferencedLabels false expr)
     let protectedVRegs = collectProtectedVRegs expr
     let mutable stats = emptyStats
     let mutable uncountedRewrite = false
@@ -2638,6 +2664,12 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                 match cond with
                 | Lit n when foldBranches -> if raw then tryRawBoolLiteral n else tryTaggedBoolLiteral n
                 | _ -> None
+            // A branch that defines a catch handler (or a Throw's continuation) stays:
+            // those are reached through the catch frame, not lexically.
+            let chosen =
+                match chosen with
+                | Some takeThen when definesAnyLabel unwindTargets.Value (if takeThen then els else thn) -> None
+                | _ -> chosen
             match chosen with
             | Some takeThen ->
                 stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
