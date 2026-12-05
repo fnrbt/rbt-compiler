@@ -3,7 +3,8 @@
 /// The VM provider operates on the same traced JavaScript node objects that
 /// typed F# reads and mutates. The managed development provider still uses the
 /// legacy DOM command ring and handle-backed weak wrapper table. Prototype,
-/// event, custom-element, CSSOM and observer behavior is shared by both paths.
+/// custom-element, CSSOM and observer behavior is shared by both paths; on the VM the events
+/// (EventTarget, Event and its subclasses, event handlers, dispatch) are F# (engine/dom/Events.fs).
 module Js.QuoteLang.ThinDomRuntime
 
 open Microsoft.FSharp.Quotations
@@ -899,34 +900,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             |> JsObjectDef.value
             |> ignore
         element
-    let inlineAttributeName (name: JsHeap.Value) =
-        let normalized = lowerText name
-        JsHeap.stringLength normalized > 2L
-        && JsHeap.stringCharCodeAt normalized 0L = 111L
-        && JsHeap.stringCharCodeAt normalized 1L = 110L
-
-    let installInlineAttribute (node: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-        if (vmMode = JsHeap.bool true) && inlineAttributeName name then
-            let property = lowerText name
-            let handler =
-                if isUndefinedOrNull value then JsHeap.null_()
-                else
-                    let body = JsHeap.toString value
-                    let source =
-                        JsHeap.concat (JsHeap.stringLiteral "(function(event){\n")
-                            (JsHeap.concat body (JsHeap.stringLiteral "\n})"))
-                    let fn =
-                        JsHeap.executeClassicScript (textChainId source) classicSyntaxErrorFactory
-                    if JsHeap.hasException() then
-                        reportDomError (JsHeap.takeException()) |> ignore
-                        JsHeap.null_()
-                    else fn
-            JsHeap.setByValue node property handler |> ignore
-        JsHeap.undefined()
-    let inlineAttributeChanged (_table: JsHeap.Value) (node: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-        installInlineAttribute node name value
-
-
     let initializeNode (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) && isObjectLike node
            && JsHeap.hiddenGet node JsHeap.HiddenSlot.domInitialized <> JsHeap.bool true then
@@ -947,16 +920,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                 else nodeProtoValue
             JsHeap.setPrototype node prototype |> ignore
             JsHeap.hiddenSet node JsHeap.HiddenSlot.domInitialized (JsHeap.bool true) |> ignore
-            if kind = 1L then
-                if isHtml && tagNameIsMedia (vmCall1 (JsHeap.nameLiteral "tagName") node) then
-                    initMediaElementSurface node |> ignore
-                let names = vmCall1 (JsHeap.nameLiteral "attributeNames") node
-                let mutable index = 0L
-                while index < JsHeap.arrayLength names do
-                    let name = JsHeap.arrayGetIndex names index
-                    if inlineAttributeName name then
-                        installInlineAttribute node name (vmCall2 (JsHeap.nameLiteral "getAttribute") node name) |> ignore
-                    index <- index + 1L
+            if kind = 1L && isHtml && tagNameIsMedia (vmCall1 (JsHeap.nameLiteral "tagName") node) then
+                initMediaElementSurface node |> ignore
         node
 
     let wrapNodeId (nodeId: int64) =
@@ -1176,10 +1141,9 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     let thinAddEventListener (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) (options: JsHeap.Value) =
         if eventListenerCallable listener then
             let target = if usable thisArg then thisArg else windowEventTarget()
-            if not (vmMode = JsHeap.bool true) then
-                let nodeId = idOf target
-                if nodeId > 0L then
-                    JsHeap.setByValue listenerPins (JsHeap.int nodeId) target |> ignore
+            let nodeId = idOf target
+            if nodeId > 0L then
+                JsHeap.setByValue listenerPins (JsHeap.int nodeId) target |> ignore
             let typeText = JsHeap.toString eventType
             let listeners = eventListenerArray target typeText
             let capture = listenerCaptureOption options
@@ -1256,8 +1220,21 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         let obj = JsHeap.newObjectWithPrototype proto
         eventCtor obj eventType init
 
+    /// On the VM the listeners are the F# EventTarget's (engine/dom/Events.fs): the event goes
+    /// through the target's dispatchEvent, made by the page's Event constructor.
     let dispatchSimpleEvent (target: JsHeap.Value) (eventType: JsHeap.Value) =
-        thinDispatchEvent target (constructEvent eventType (JsHeap.newObject())) |> ignore
+        if (vmMode = JsHeap.bool true) then
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Event")
+            let dispatch = JsHeap.get target (JsHeap.nameLiteral "dispatchEvent")
+            if isFunction ctor && isFunction dispatch then
+                let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+                let created = JsHeap.call2Protected ctor (JsHeap.newObjectWithPrototype proto) eventType (JsHeap.newObject())
+                if JsHeap.hasException() then reportDomError (JsHeap.takeException()) |> ignore
+                else
+                    JsHeap.call1Protected dispatch target created |> ignore
+                    if JsHeap.hasException() then reportDomError (JsHeap.takeException()) |> ignore
+        else
+            thinDispatchEvent target (constructEvent eventType (JsHeap.newObject())) |> ignore
         JsHeap.undefined()
 
     // Ring-event target resolution: replace the legacy nodeForHandle callback so
@@ -3290,9 +3267,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ownerDocument") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.ownerDocument.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentNode") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentNode.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentElement") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentElement.get")) true true
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
         |> JsObjectDef.value
 
@@ -3335,11 +3309,22 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scrollingElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "head") (JsHeap.functionValue documentHeadGetter (JsHeap.nameLiteral "Document.head.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
     |> JsObjectDef.value
     |> ignore
+    // On the VM the document is an F# EventTarget (engine/dom/Events.fs).
+    if not (vmMode = JsHeap.bool true) then
+        JsObjectDef.ofValue<ThinDocumentBrand> documentObj
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
+        |> JsObjectDef.value
+        |> ignore
+        JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
+        |> JsObjectDef.value
+        |> ignore
     if (vmMode = JsHeap.bool true) then
         JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "write") (JsHeap.nameLiteral "Document.write") documentWrite
@@ -5152,24 +5137,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             else JsHeap.null_()
         JsHeap.defineOwnData node (JsHeap.nameLiteral "error") error |> ignore
         JsHeap.undefined()
-    let dispatchInput (_thisArg: JsHeap.Value) (node: JsHeap.Value) (details: JsHeap.Value) =
-        let eventType = JsHeap.get details (JsHeap.nameLiteral "type")
-        let event = constructEvent eventType details
-        let copyField name =
-            let value = JsHeap.get details name
-            if usable value then JsHeap.set event name value |> ignore
-        copyField (JsHeap.nameLiteral "key")
-        copyField (JsHeap.nameLiteral "shiftKey")
-        copyField (JsHeap.nameLiteral "ctrlKey")
-        copyField (JsHeap.nameLiteral "clientX")
-        copyField (JsHeap.nameLiteral "clientY")
-        copyField (JsHeap.nameLiteral "button")
-        copyField (JsHeap.nameLiteral "relatedTarget")
-        thinDispatchEvent node event
-    let dispatchLifecycle (_thisArg: JsHeap.Value) (target: JsHeap.Value) (eventType: JsHeap.Value) (bubbles: JsHeap.Value) =
-        let options = JsHeap.newObject()
-        JsHeap.set options (JsHeap.nameLiteral "bubbles") bubbles |> ignore
-        thinDispatchEvent target (constructEvent eventType options)
     let executeScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
         JsHeap.executeClassicScript (textChainId source) classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
@@ -5213,8 +5180,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             (JsHeap.nameLiteral "__vmTurn") (JsHeap.bool true) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "initializeNode")
             (JsHeap.functionValue initializeNode (JsHeap.nameLiteral "BrowserDom.initializeNode")) |> ignore
-        JsHeap.set vmOperations (JsHeap.nameLiteral "attributeChanged")
-            (JsHeap.functionValue inlineAttributeChanged (JsHeap.nameLiteral "BrowserDom.attributeChanged")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "record")
             (JsHeap.functionValue mutationRecord (JsHeap.nameLiteral "BrowserDom.recordMutation")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "checkpoint")
@@ -5223,10 +5188,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             (JsHeap.functionValue sampleIntersections (JsHeap.nameLiteral "BrowserDom.sampleIntersections")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "teardown")
             (JsHeap.functionValue mutationTeardown (JsHeap.nameLiteral "BrowserDom.mutationTeardown")) |> ignore
-        JsHeap.set vmOperations (JsHeap.nameLiteral "dispatchInput")
-            (JsHeap.functionValue dispatchInput (JsHeap.nameLiteral "BrowserDom.dispatchInput")) |> ignore
-        JsHeap.set vmOperations (JsHeap.nameLiteral "dispatchLifecycle")
-            (JsHeap.functionValue dispatchLifecycle (JsHeap.nameLiteral "BrowserDom.dispatchLifecycle")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "applyMediaState")
             (JsHeap.functionValue applyMediaState (JsHeap.nameLiteral "BrowserDom.applyMediaState")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "executeScript")
@@ -5238,25 +5199,27 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsHeap.set vmOperations (JsHeap.nameLiteral "navigationPending")
             (JsHeap.functionValue navigationPending (JsHeap.nameLiteral "BrowserDom.navigationPending")) |> ignore
 
-    // ShadyDOM saves "native" window listener methods via the window's
-    // prototype chain (window -> Window.prototype), which this engine's global
-    // object doesn't have. ShadyDOM's own guard (`window.__shady_native_X ===
-    // void 0 && ...`) makes pre-seeding them the sanctioned escape hatch.
-    let windowAddEventListener = JsHeap.functionValue thinAddEventListener (JsHeap.nameLiteral "Window.addEventListener")
-    let windowRemoveEventListener = JsHeap.functionValue thinRemoveEventListener (JsHeap.nameLiteral "Window.removeEventListener")
-    let windowDispatchEvent = JsHeap.functionValue thinDispatchEvent (JsHeap.nameLiteral "Window.dispatchEvent")
-    JsHeap.setGlobal (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
+    // On the VM the window is an F# EventTarget (engine/dom/Install.fs installEvents).
+    if not (vmMode = JsHeap.bool true) then
+        // ShadyDOM saves "native" window listener methods via the window's
+        // prototype chain (window -> Window.prototype), which this engine's global
+        // object doesn't have. ShadyDOM's own guard (`window.__shady_native_X ===
+        // void 0 && ...`) makes pre-seeding them the sanctioned escape hatch.
+        let windowAddEventListener = JsHeap.functionValue thinAddEventListener (JsHeap.nameLiteral "Window.addEventListener")
+        let windowRemoveEventListener = JsHeap.functionValue thinRemoveEventListener (JsHeap.nameLiteral "Window.removeEventListener")
+        let windowDispatchEvent = JsHeap.functionValue thinDispatchEvent (JsHeap.nameLiteral "Window.dispatchEvent")
+        JsHeap.setGlobal (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
 
     let locationPrototype =
         JsObjectDef.defineDefault<ThinLocationBrand> []

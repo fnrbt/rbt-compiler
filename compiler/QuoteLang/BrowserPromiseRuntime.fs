@@ -119,8 +119,26 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set thisArg (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool true) |> ignore
             JsHeap.undefined()
 
-        and makeUnhandledRejectionEvent (reason: JsHeap.Value) =
-            let eventObj =
+        /// The page's PromiseRejectionEvent when it has one (on the VM an F# Event, which is
+        /// all dispatchEvent accepts); otherwise an object that looks like one.
+        and makeUnhandledRejectionEvent (promise: JsHeap.Value) (reason: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "PromiseRejectionEvent")
+            let constructed =
+                if isFunction ctor then
+                    let init = JsHeap.newObject()
+                    JsHeap.set init (JsHeap.nameLiteral "promise") promise |> ignore
+                    JsHeap.set init (JsHeap.nameLiteral "reason") reason |> ignore
+                    JsHeap.set init (JsHeap.nameLiteral "cancelable") (JsHeap.bool true) |> ignore
+                    let target = JsHeap.newObjectWithPrototype (JsHeap.get ctor (JsHeap.nameLiteral "prototype"))
+                    let result = JsHeap.call2Protected ctor target (JsHeap.stringLiteral "unhandledrejection") init
+                    if JsHeap.hasException() then
+                        JsHeap.takeException() |> ignore
+                        JsHeap.undefined()
+                    elif JsHeap.kind result = JsHeap.ValueKind.object then result
+                    else target
+                else JsHeap.undefined()
+            if JsHeap.kind constructed = JsHeap.ValueKind.object then constructed
+            else
                 JsObjectDef.defineDefault<PromiseRejectionEventBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "type") (JsHeap.stringLiteral "unhandledrejection")
                     JsObjectDef.data (JsHeap.nameLiteral "reason") reason
@@ -130,14 +148,13 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsObjectDef.data (JsHeap.nameLiteral "preventDefault") (JsHeap.functionValue unhandledEventPreventDefault (JsHeap.nameLiteral "PromiseRejectionEvent.preventDefault"))
                 ]
                 |> JsObjectDef.value
-            eventObj
 
         and dispatchUnhandledRejection (promise: JsHeap.Value) =
             if stateOf promise = 2L && not (promiseHandled promise) then
                 let globalObj = ensureGlobalAliases()
                 let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
                 if JsHeap.kind dispatch = JsHeap.ValueKind.function_ then
-                    JsHeap.call1Protected dispatch globalObj (makeUnhandledRejectionEvent (valueOf promise)) |> ignore
+                    JsHeap.call1Protected dispatch globalObj (makeUnhandledRejectionEvent promise (valueOf promise)) |> ignore
                     if JsHeap.hasException() then
                         JsHeap.takeException() |> ignore
             JsHeap.undefined()
