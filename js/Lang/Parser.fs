@@ -720,15 +720,10 @@ let private derivedSuperCall (parent: Expr) (call: Expr) =
         EAssign(r, call)
         ECall(EIntrinsic DerivedConstructorCheck, [EUnary(Not, EVar "%superCalled")])
         EAssign(EVar "%superCalled", EBool true)
-        // An array a built-in parent returns is not bound: an array's [[Prototype]] cannot
-        // be set yet (Object.setPrototypeOf leaves it Array.prototype), so a subclass of
-        // Array keeps the object `new` made.
+        // An array a built-in parent returns (a subclass of Array) is bound like any
+        // object: it gets the subclass prototype (an array's [[Prototype]] is settable).
         ETernary(
-            EBinary(And,
-                EBinary(And, isObjectExpr r, EBinary(StrictNe, r, t)),
-                EUnary(Not, EBinary(And,
-                                EUnary(Not, EBuiltinCall("fn_is_page_function", [parent])),
-                                EBuiltinCall("js_array_is_array_static", [r])))),
+            EBinary(And, isObjectExpr r, EBinary(StrictNe, r, t)),
             EAssign(t, adopted),
             EUndefined)
         EBinary(And, EVar DerivedFieldInit, ECall(EVar DerivedFieldInit, []))
@@ -743,7 +738,8 @@ let private derivedConstructorPrologue (fieldInits: Stmt list) =
       SVar(DerivedFieldInit, Some(if List.isEmpty fieldInits then EUndefined else EArrowFunction([], fieldInits))) ]
 
 /// `return` in a derived constructor: `return;` returns `this` (and needs `super(...)` to
-/// have run); `return v` returns v when it is an object, else `this`. Only the
+/// have run); `return v` returns v when it is an object, `this` when it is undefined, and
+/// throws a TypeError for any other value (DerivedConstructorReturn). Only the
 /// constructor's own statements: functions and arrows live in expressions.
 let private derivedConstructorReturns (body: Stmt list) : Stmt list =
     let check = ECall(EIntrinsic DerivedConstructorCheck, [EVar "%superCalled"])
@@ -752,7 +748,9 @@ let private derivedConstructorReturns (body: Stmt list) : Stmt list =
         | SReturn None -> SReturn(Some(EComma [check; EVar DerivedThis]))
         | SReturn(Some value) ->
             let r = EVar DerivedSuperResult
-            SReturn(Some(EComma [EAssign(r, value); ETernary(isObjectExpr r, r, EComma [check; EVar DerivedThis])]))
+            SReturn(Some(EComma [EAssign(r, value)
+                                 ETernary(isObjectExpr r, r,
+                                          ECall(EIntrinsic DerivedConstructorReturn, [r; EVar DerivedThis; EVar "%superCalled"]))]))
         | SBlock b -> SBlock(List.map stmt b)
         | SSeq b -> SSeq(List.map stmt b)
         | SIf(c, y, n) -> SIf(c, stmt y, Option.map stmt n)

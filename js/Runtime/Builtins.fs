@@ -1045,6 +1045,9 @@ let objDynMapGetFlags (obj: Val) (nameStr: Val) : int64 = builtinStub "objDynMap
 let objGetShapeOwn (startAbs: int64) (nameHash: int64) (receiver: Val) (nameStr: Val) : Val = builtinStub "objGetShapeOwn"
 let objSetNamedObjectProp (obj: Val) (nameStr: Val) (value: Val) : Val = builtinStub "objSetNamedObjectProp"
 let obj_create (proto: Val) : Val = builtinStub "obj_create"
+/// The [[Prototype]] of a JS array (heap ref of a tag-4 object): Array.prototype unless
+/// its expando companion's hidden storage names another (HiddenSlot.arrayPrototype).
+let arr_get_proto (arr: int64) : int64 = builtinStub "arr_get_proto"
 let obj_create_default (dummy: int64) : Val = builtinStub "obj_create_default"
 
 /// Create the IC slow path builtin using struct/array accessors
@@ -1361,6 +1364,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             // protoOff = -1 means use earlyResult directly
             // protoOff = -2 means fall through to own-property scan below
             let mutable protoOff = -2L
+            // protoOff = -3 means scan the prototype protoDirect (an array's own [[Prototype]])
+            let mutable protoDirect = 0L
             let mutable protoCacheGuardId = 0L
             let mutable earlyResult = Val 3
 
@@ -1397,8 +1402,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         earlyResult <- Val (int32 ((arrLen <<< 3) ||| 1L))    // encode as Smi
                         protoOff <- -1L
                     elif propHash = protoNameHash then
-                        // __proto__ on array → return ArrayProtoAddr
-                        earlyResult <- Val (int32 (load64i(ctxAddr + arrayProtoOffset)))
+                        // __proto__ on array → its [[Prototype]]
+                        earlyResult <- Val (int32 (arr_get_proto (ptr - QMarkers.heapBase())))
                         protoOff <- -1L
                     elif arrIsLarge && (arrMapRef = 0L || (arrMapRef &&& 7L) <> 0L || load8i (arrMapRef + QMarkers.heapBase()) <> 2L) then
                         let largeNameStr = load32i(icDataAddr + icNameStrOffset)
@@ -1408,7 +1413,19 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
                                 earlyResult <- dynValue
                                 largeFound <- 1L
-                        if largeFound = 1L then protoOff <- -1L else protoOff <- arrayProtoOffset
+                        if largeFound = 1L then protoOff <- -1L
+                        else
+                            protoDirect <- arr_get_proto (ptr - QMarkers.heapBase())
+                            if (protoDirect &&& 7L) <> 0L || protoDirect = 0L then protoOff <- -1L
+                            elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then protoOff <- arrayProtoOffset
+                            else
+                                // Another [[Prototype]] (a subclass, setPrototypeOf): the generic
+                                // lookup, which also reads dictionary-mode prototypes.
+                                let arrNameStr = load32i(icDataAddr + icNameStrOffset)
+                                if icAddrOk <> 0L && int32 arrNameStr <> 0 then
+                                    earlyResult <- obj_get_by_name obj arrNameStr
+                                    protoOff <- -1L
+                                else protoOff <- -3L
                     else
                         // A promoted large array can retain the small array's private
                         // shape-bearing expando companion at MapRef.
@@ -1437,7 +1454,19 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 else
                                     bj <- bj + 1L
                                     ci <- ci + 1L
-                        if found = 1L then protoOff <- -1L else protoOff <- arrayProtoOffset
+                        if found = 1L then protoOff <- -1L
+                        else
+                            protoDirect <- arr_get_proto (ptr - QMarkers.heapBase())
+                            if (protoDirect &&& 7L) <> 0L || protoDirect = 0L then protoOff <- -1L
+                            elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then protoOff <- arrayProtoOffset
+                            else
+                                // Another [[Prototype]] (a subclass, setPrototypeOf): the generic
+                                // lookup, which also reads dictionary-mode prototypes.
+                                let arrNameStr = load32i(icDataAddr + icNameStrOffset)
+                                if icAddrOk <> 0L && int32 arrNameStr <> 0 then
+                                    earlyResult <- obj_get_by_name obj arrNameStr
+                                    protoOff <- -1L
+                                else protoOff <- -3L
                 elif tag = 3L then
                     bumpCounter icSlowNonOrdinaryCounterAddr
                     let propNameStr = load32i(icDataAddr + icNameStrOffset)
@@ -1556,8 +1585,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         protoOff <- regexpProtoOffset  // RegExp
 
             // Phase 2: Scan prototype chain if needed (walks full chain)
-            if protoOff >= 0L then
-                let protoRaw = load64i(ctxAddr + protoOff)
+            if protoOff >= 0L || protoOff = -3L then
+                let protoRaw = if protoOff = -3L then protoDirect else load64i(ctxAddr + protoOff)
                 if protoRaw <> 0L then
                     let heapBaseP = load64i(ctxAddr + heapBaseOffset)
                     let stBaseP = load64i(ctxAddr + shapeTableOffset)
@@ -3947,6 +3976,7 @@ let js_object_get_own_property_descriptor (_this: Val) (obj: Val) (nameStr: Val)
 /// ctxAddr is baked in as a constant
 /// Returns: the value
 let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
+    let arrayProtoOffsetSet = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
@@ -4115,8 +4145,17 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             if headerTag = 4L then
                 let s = Str.open_ (Val (int32 liveNameStr))
                 let strLen = Str.length s
+                if strLen = 9L && Str.get s 0L = 95L && Str.get s 1L = 95L && Str.get s 2L = 112L && Str.get s 3L = 114L
+                   && Str.get s 4L = 111L && Str.get s 5L = 116L && Str.get s 6L = 111L && Str.get s 7L = 95L && Str.get s 8L = 95L then
+                    // `array.__proto__ = v` (Object.prototype.__proto__'s setter): an object
+                    // or null becomes the array's [[Prototype]], anything else is ignored.
+                    if int64 value = int64 jsNull || ((int64 value &&& 7L) = 0L && int32 value <> 0) then
+                        let stored =
+                            if int64 value = load64i(ctxAddr + arrayProtoOffsetSet) then Val 3 else value
+                        hidden_slot_set (Val (int32 liveObjOff)) Js.QuoteLang.JsHeap.HiddenSlot.arrayPrototype stored |> ignore
+                    int64 value
                 // Check for "length" assignment
-                if strLen = 6L && Str.get s 0L = 108L && Str.get s 1L = 101L && Str.get s 2L = 110L && Str.get s 3L = 103L && Str.get s 4L = 116L && Str.get s 5L = 104L then
+                elif strLen = 6L && Str.get s 0L = 108L && Str.get s 1L = 101L && Str.get s 2L = 110L && Str.get s 3L = 103L && Str.get s 4L = 116L && Str.get s 5L = 104L then
                     // Set array length: decode numeric JS values and update packed header.
                     let newLen =
                         if int64 value &&& 7L = 1L then int64 value >>> 3  // Smi
@@ -4604,6 +4643,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ hidden_slot_get @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ hidden_slot_get_ic @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ hidden_slot_set @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_get_proto @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ browser_buffer_u8 @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ browser_buffer_slice @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ browser_buffer_append @>)
@@ -5308,7 +5348,7 @@ let createObjGetArrayByNameBuiltin (ctxAddr: int64) : Builtin =
                         hashI2 <- hashI2 + 1L
                     if hash2 = protoNameHash then
                         store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                        Val (int32 (load64i(ctxAddr + arrayProtoOffset)))
+                        Val (int32 (arr_get_proto (int64 liveObj)))
                     else
                         let isLarge = (((int64 (load32i absPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
                         let companionRaw = int64 (load32i(absPtr + (if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
@@ -5319,7 +5359,7 @@ let createObjGetArrayByNameBuiltin (ctxAddr: int64) : Builtin =
                             else Val 3
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then expVal
                         else
-                            let arrProtoOff = Val (int32 (load64i(ctxAddr + arrayProtoOffset)))
+                            let arrProtoOff = Val (int32 (arr_get_proto (int64 liveObj)))
                             if int32 arrProtoOff <> 0 && (int32 arrProtoOff &&& 7) = 0 then
                                 objGetProtoByName arrProtoOff liveObj nameStr
                             else Val 3
@@ -5913,7 +5953,7 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
                             else ((int64 (load32i absPtr)) >>> 16) &&& 0xFFFFL
                         mkSmi (int32 arrLen)
                     elif nameHash = protoHash then
-                        Val (int32 (load64i(ctxAddr + arrayProtoOffset)))
+                        Val (int32 (arr_get_proto (int64 liveObj)))
                     else
                         let companionRaw = int64 (load32i(absPtr + (if arrIsLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
                         let expVal =
@@ -5923,7 +5963,13 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
                                     objGetShapeChain compAbs nameHash liveObj (Val 0)
                                 else Val 3
                             else Val 3
-                        if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then expVal else lookupProtoByOffset arrayProtoOffset liveObj
+                        if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then expVal
+                        else
+                            let arrProto = arr_get_proto (int64 liveObj)
+                            if arrProto <> 0L && (arrProto &&& 7L) = 0L then
+                                objGetShapeChain (arrProto + hb) nameHash liveObj (Val 0)
+                            else
+                                Val 3
                 elif heapTag = 6L then
                     if nameHash = sourceHash then
                         load32i(absPtr + 12L)
@@ -9197,6 +9243,34 @@ let createHiddenSlotGetBuiltin (ctxAddr: int64) : Builtin =
                             let companionHdr = heapPtr<JsObjectHeader> companion
                             let companionTag = int64 (JsObject.packed companionHdr &&& 0xFF)
                             if companionTag = 2L then companion else 0L
+                    elif tag = 4L then
+                        // An array's hidden storage is its expando companion's (small
+                        // layout: the header word; large: MapRef when it is a companion).
+                        let arrHdr = heapPtr<JsArrayHeader> bits
+                        let packed = int64 ((arrHdr .*-> fun h -> h.Packed) |> deref)
+                        let companion0 =
+                            if ((packed >>> 16) &&& 0xFFFFL) = 0xFFFFL then
+                                int64 ((heapPtr<JsLargeArrayHeader> bits .*-> fun h -> h.MapRef) |> deref)
+                            else
+                                int64 ((arrHdr .*-> fun h -> h.Companion) |> deref)
+                        let companion = normalizeHeapBits companion0
+                        if companion = 0L || (companion &&& 7L) <> 0L then
+                            0L
+                        else
+                            let companionHdr = heapPtr<JsObjectHeader> companion
+                            if int64 (JsObject.packed companionHdr &&& 0xFF) = 2L then companion else 0L
+                    elif tag = 6L then
+                        // A RegExp's hidden storage is its expando object's: the word at
+                        // (16 + bytecode length) rounded up to 8; the length is at + 8.
+                        let reHdr = heapPtr<JsArrayHeader> bits
+                        let bcLen = int64 ((tailPtr<JsArrayHeader, JsArrayElem> reHdr 0L .*-> fun e -> e.Value) |> deref)
+                        let expandoWord = (((16L + bcLen + 7L) &&& ~~~7L) - 8L) / 4L
+                        let expando = normalizeHeapBits (int64 ((tailPtr<JsArrayHeader, JsArrayElem> reHdr expandoWord .*-> fun e -> e.Value) |> deref))
+                        if expando = 0L || (expando &&& 7L) <> 0L then
+                            0L
+                        else
+                            let expandoHdr = heapPtr<JsObjectHeader> expando
+                            if int64 (JsObject.packed expandoHdr &&& 0xFF) = 2L then expando else 0L
                     else
                         0L
             let hiddenShapeSlotIndex (shapeId: int64) (targetSlotId: int64) =
@@ -9278,6 +9352,34 @@ let createHiddenSlotGetIcBuiltin (ctxAddr: int64) : Builtin =
                             let companionHdr = heapPtr<JsObjectHeader> companion
                             let companionTag = int64 (JsObject.packed companionHdr &&& 0xFF)
                             if companionTag = 2L then companion else 0L
+                    elif tag = 4L then
+                        // An array's hidden storage is its expando companion's (small
+                        // layout: the header word; large: MapRef when it is a companion).
+                        let arrHdr = heapPtr<JsArrayHeader> bits
+                        let packed = int64 ((arrHdr .*-> fun h -> h.Packed) |> deref)
+                        let companion0 =
+                            if ((packed >>> 16) &&& 0xFFFFL) = 0xFFFFL then
+                                int64 ((heapPtr<JsLargeArrayHeader> bits .*-> fun h -> h.MapRef) |> deref)
+                            else
+                                int64 ((arrHdr .*-> fun h -> h.Companion) |> deref)
+                        let companion = normalizeHeapBits companion0
+                        if companion = 0L || (companion &&& 7L) <> 0L then
+                            0L
+                        else
+                            let companionHdr = heapPtr<JsObjectHeader> companion
+                            if int64 (JsObject.packed companionHdr &&& 0xFF) = 2L then companion else 0L
+                    elif tag = 6L then
+                        // A RegExp's hidden storage is its expando object's: the word at
+                        // (16 + bytecode length) rounded up to 8; the length is at + 8.
+                        let reHdr = heapPtr<JsArrayHeader> bits
+                        let bcLen = int64 ((tailPtr<JsArrayHeader, JsArrayElem> reHdr 0L .*-> fun e -> e.Value) |> deref)
+                        let expandoWord = (((16L + bcLen + 7L) &&& ~~~7L) - 8L) / 4L
+                        let expando = normalizeHeapBits (int64 ((tailPtr<JsArrayHeader, JsArrayElem> reHdr expandoWord .*-> fun e -> e.Value) |> deref))
+                        if expando = 0L || (expando &&& 7L) <> 0L then
+                            0L
+                        else
+                            let expandoHdr = heapPtr<JsObjectHeader> expando
+                            if int64 (JsObject.packed expandoHdr &&& 0xFF) = 2L then expando else 0L
                     else
                         0L
             let hiddenShapeSlotIndex (shapeId: int64) (targetSlotId: int64) =
@@ -9391,6 +9493,60 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
                                 let fnHdrNow = heapPtr<JsFunctionHeader> (int64 liveFn)
                                 let companionSlotNow = fnHdrNow .*-> fun f -> f.Companion
                                 companionSlotNow *<- int32 created
+                                created
+                    elif tag = 4L then
+                        // An array keeps its hidden storage in its expando companion,
+                        // created here when it has none (as a named-property write would:
+                        // a small array's Smi capacity moves to the companion). A large
+                        // array whose MapRef is a dynamic map has no companion: nothing is
+                        // stored.
+                        let arrHdr = heapPtr<JsArrayHeader> (int64 bits)
+                        let packed = int64 ((arrHdr .*-> fun h -> h.Packed) |> deref)
+                        let isLarge = ((packed >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                        let companion0 =
+                            if isLarge then Val ((heapPtr<JsLargeArrayHeader> (int64 bits) .*-> fun h -> h.MapRef) |> deref)
+                            else Val ((arrHdr .*-> fun h -> h.Companion) |> deref)
+                        let companion = normalizeHeapBits companion0
+                        let companionIsObject =
+                            if int32 companion = 0 || (int32 companion &&& 7) <> 0 then false
+                            else int64 (JsObject.packed (heapPtr<JsObjectHeader> (int64 companion)) &&& 0xFF) = 2L
+                        if companionIsObject then
+                            companion
+                        elif isLarge && int32 companion0 <> 0 then
+                            Val 0
+                        else
+                            let capacity =
+                                if (int32 companion0 &&& 7) = 1 then int64 (decodeSmi companion0)
+                                else (packed >>> 16) &&& 0xFFFFL
+                            let created = normalizeHeapBits (obj_create (Val 2))
+                            if int32 created = 0 || (int32 created &&& 7) <> 0 then
+                                Val 0
+                            else
+                                let liveArr = normalizeHeapBits bits
+                                if isLarge then
+                                    (heapPtr<JsLargeArrayHeader> (int64 liveArr) .*-> fun h -> h.MapRef) *<- int32 created
+                                else
+                                    store32i (toAbsolute created + Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity) (int32 capacity) |> ignore
+                                    (heapPtr<JsArrayHeader> (int64 liveArr) .*-> fun h -> h.Companion) *<- int32 created
+                                created
+                    elif tag = 6L then
+                        // A RegExp keeps its hidden storage in its expando object (null
+                        // prototype), created here when it has none.
+                        let bcLen = int64 (load32int (toAbsolute bits + 8L))
+                        let slotOff = (16L + bcLen + 7L) &&& ~~~7L
+                        let existing = normalizeHeapBits (load32i (toAbsolute bits + slotOff))
+                        let existingIsObject =
+                            if int32 existing = 0 || (int32 existing &&& 7) <> 0 then false
+                            else int64 (JsObject.packed (heapPtr<JsObjectHeader> (int64 existing)) &&& 0xFF) = 2L
+                        if existingIsObject then
+                            existing
+                        else
+                            let created = normalizeHeapBits (obj_create (Val 2))
+                            if int32 created = 0 || (int32 created &&& 7) <> 0 then
+                                Val 0
+                            else
+                                let liveRe = normalizeHeapBits bits
+                                store32i (toAbsolute liveRe + slotOff) (int32 created) |> ignore
                                 created
                     else
                         Val 0
@@ -9542,6 +9698,20 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
                     liveValue
     @>
     defineBuiltin "hidden_slot_set" quot.Raw
+
+/// arr_get_proto: the [[Prototype]] of an array. An array whose prototype was never
+/// changed has none recorded (Array.prototype); Object.setPrototypeOf and the `this` of
+/// an Array subclass record theirs in the expando companion's hidden storage, which only
+/// an array with a companion can have, so a plain array answers after a header read.
+let createArrGetProtoBuiltin (ctxAddr: int64) : Builtin =
+    let prototypeSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayPrototype
+    let quot = <@
+        fun (arr: int64) ->
+            let stored = int64 (hidden_slot_get (Val (int32 arr)) prototypeSlot)
+            if stored = 3L || stored = 0L then (ptr<RuntimeContext> ctxAddr .*-> fun c -> c.ArrayProtoAddr) |> deref
+            else stored
+    @>
+    defineLowLevelBuiltin "arr_get_proto" quot.Raw
 
 // ---------------------------------------------------------------------------
 // THE FIXED LAYOUT OF A SHARED RECORD (an F# record the typed front-end builds as a JS object,
@@ -10463,6 +10633,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
     defineBuiltin "obj_get_by_val" quot.Raw
 
 let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
+    let arrayProtoOffsetByVal = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
     let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
     let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
     let companionSlots = int64 Js.Object.JsObject.MAX_SLOTS
@@ -10654,6 +10825,10 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                 else
                     arr_set objBits (Val (int32 (((newLen - 1L) <<< 3) ||| 1L))) (Val 7) |> ignore
                 (int64 newValue)
+            let isProtoName (nameBits: Val) =
+                let s = Str.open_ nameBits
+                Str.length s = 9L && Str.get s 0L = 95L && Str.get s 1L = 95L && Str.get s 2L = 112L && Str.get s 3L = 114L
+                && Str.get s 4L = 111L && Str.get s 5L = 116L && Str.get s 6L = 111L && Str.get s 7L = 95L && Str.get s 8L = 95L
             let setArrayNamedProperty (objBits: Val) (nameBits: Val) (newValue: Val) =
                 let mutable arrAbs = toAbsolute (objBits)
                 let mutable arrTag = int64 (load32int arrAbs) &&& 0xFFL
@@ -10663,6 +10838,14 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     arrTag <- int64 (load32int arrAbs) &&& 0xFFL
                 if arrTag <> 4L then
                     (int64 newValue)
+                elif isProtoName nameBits then
+                    // `array["__proto__"] = v`: Object.prototype.__proto__'s setter, as in
+                    // obj_set_prop: an object or null becomes the array's [[Prototype]].
+                    if int64 newValue = int64 jsNull || ((int64 newValue &&& 7L) = 0L && int32 newValue <> 0) then
+                        let stored =
+                            if int64 newValue = load64i (ctxAddr + arrayProtoOffsetByVal) then Val 3 else newValue
+                        hidden_slot_set (Val (int32 (heapRef arrAbs))) Js.QuoteLang.JsHeap.HiddenSlot.arrayPrototype stored |> ignore
+                    int64 newValue
                 else
                     let isLarge = (((int64 (load32i arrAbs)) >>> 16) &&& 0xFFFFL) = 0xFFFFL
                     let slotOffset = if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L
@@ -10966,6 +11149,10 @@ let createBaselineNamedAccessBuiltins
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let globalLexicalSlot = Js.QuoteLang.JsHeap.HiddenSlot.globalLexicalEnvironment
+    // The [[GetPrototypeOf]] / [[SetPrototypeOf]] that follow Proxy traps
+    // (createProxyPropertyDefaultBuiltins, installed before these).
+    let getPrototypeProxyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_object_get_prototype_static"
+    let setPrototypeProxyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_object_set_prototype_static"
     defineBuiltins <@
         // The environment is reachable only through globalThis's traced hidden
         // storage. Its own hidden slots hold separate lexical and var maps.
@@ -11053,6 +11240,22 @@ let createBaselineNamedAccessBuiltins
                 arr_set (cell) ((mkSmi 1)) (value) |> ignore
                 2L
 
+        /// `key` is the string "__proto__": with no `get` / `set` trap on the way, a
+        /// Proxy's `__proto__` is Object.prototype's accessor run on the Proxy, so it
+        /// goes through the getPrototypeOf / setPrototypeOf traps.
+        let proxy_is_proto_key (key: Val) =
+            if (int64 key &&& 7L) <> 0L || int64 key = 0L then false
+            else
+                let mutable abs = int64 key + QMarkers.heapBase()
+                while load8i abs = 7L do
+                    abs <- int64 (load32i(abs + 4L)) + QMarkers.heapBase()
+                if load8i abs <> 1L then false
+                else
+                    let s = Str.open_ (Val (int32 (toOffset abs)))
+                    Str.length s = 9L && Str.get s 0L = 95L && Str.get s 1L = 95L && Str.get s 2L = 112L
+                    && Str.get s 3L = 114L && Str.get s 4L = 111L && Str.get s 5L = 116L && Str.get s 6L = 111L
+                    && Str.get s 7L = 95L && Str.get s 8L = 95L
+
         // Proxy lookup cannot use an ordinary shape or dyn-map IC. Resolve the
         // handler on every access, including handler Proxies and nested targets.
         let rec proxy_named_get (proxy: Val) (key: Val) (receiver: Val) (target: Val) : int64 =
@@ -11068,6 +11271,8 @@ let createBaselineNamedAccessBuiltins
             if int64 trapValue = int64 jsUndefined || int64 trapValue = int64 jsNull then
                 let nextTarget = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 target)))
                 if int64 nextTarget <> 3L then proxy_named_get target key receiver nextTarget
+                elif proxy_is_proto_key key then
+                    callIndirect1 getPrototypeProxyAddr (int64 receiver)
                 else
                     // The value-key accessor preserves symbols and numeric keys.
                     // Its accessor sentinel carries the target as this; replace
@@ -11178,6 +11383,9 @@ let createBaselineNamedAccessBuiltins
             if int64 trap = int64 jsUndefined || int64 trap = int64 jsNull then
                 let nextTarget = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 target)))
                 if int64 nextTarget <> 3L then proxy_named_set target key value receiver nextTarget |> ignore
+                elif proxy_is_proto_key key then
+                    if int64 value = int64 jsNull || ((int64 value &&& 7L) = 0L && int64 value <> 0L) then
+                        callIndirect2 setPrototypeProxyAddr (int64 receiver) (int64 value) |> ignore
                 else
                     let result = obj_set_by_val target key value
                     if int64 result = 7L then
@@ -11825,6 +12033,7 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
     let notAddr = origAddr "js_not"
     let objGetPrototypeOrig = origAddr "obj_get_prototype"
     let getPrototypeStaticOrig = origAddr "js_object_get_prototype_static"
+    let setPrototypeStaticOrig = origAddr "js_object_set_prototype_static"
     defineBuiltins <@
         let proxy_default_trap (handler: Val) (name: Val) : Val =
             let result = obj_get_by_name handler name
@@ -11888,6 +12097,29 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
         let obj_get_prototype (obj: Val) = proxy_get_prototype obj objGetPrototypeOrig
 
         let js_object_get_prototype_static (obj: Val) = proxy_get_prototype obj getPrototypeStaticOrig
+
+        /// [[SetPrototypeOf]]: a Proxy's `setPrototypeOf` trap, called with the target and
+        /// the prototype (no trap: the target's); otherwise the ordinary set. Returns obj.
+        let js_object_set_prototype_static (obj: Val) (proto: Val) =
+            let mutable source = obj
+            let mutable finished = false
+            while not finished do
+                let target = Val (int32 (callIndirect1 getTargetAddr (int64 source)))
+                if int64 target = 3L then
+                    callIndirect2 setPrototypeStaticOrig (int64 source) (int64 proto) |> ignore
+                    finished <- true
+                else
+                    let handler = Val (int32 (callIndirect1 getHandlerAddr (int64 source)))
+                    let trap = proxy_default_trap handler (Str.literal "setPrototypeOf")
+                    if int64 trap = 3L || int64 trap = 2L then source <- target
+                    else
+                        let args = Arr.create 2L
+                        Arr.set args 0L target
+                        Arr.set args 1L proto
+                        let array = Arr.finish args
+                        callIndirect3 fnApplyAddr (int64 trap) (int64 handler) (int64 array) |> ignore
+                        finished <- true
+            int64 obj
 
         let reflect_delete_property (obj: Val) (key: Val) =
             proxy_default_property obj key (Str.literal "deleteProperty") deleteOrig 1L
@@ -18302,7 +18534,7 @@ let createJsInstanceOfBuiltin (ctxAddr: int64) : Builtin =
                         if tag = 7L then
                             int64 jsUndefined
                         elif tag = 4L then
-                            load64i(ctxAddr + arrayProtoOffset)
+                            normalizeHeapBits (arr_get_proto (int64 live))
                         elif tag = 6L then
                             load64i(ctxAddr + regexpProtoOffset)
                         elif tag = 3L then
