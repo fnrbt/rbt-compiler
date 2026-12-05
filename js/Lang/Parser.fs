@@ -714,7 +714,17 @@ let private derivedSuperCall (parent: Expr) (call: Expr) =
         EAssign(r, call)
         ECall(EIntrinsic DerivedConstructorCheck, [EUnary(Not, EVar "%superCalled")])
         EAssign(EVar "%superCalled", EBool true)
-        ETernary(EBinary(And, isObjectExpr r, EBinary(StrictNe, r, t)), EAssign(t, adopted), EUndefined)
+        // An array a built-in parent returns is not bound: an array's [[Prototype]] cannot
+        // be set yet (Object.setPrototypeOf leaves it Array.prototype), so a subclass of
+        // Array keeps the object `new` made.
+        ETernary(
+            EBinary(And,
+                EBinary(And, isObjectExpr r, EBinary(StrictNe, r, t)),
+                EUnary(Not, EBinary(And,
+                                EUnary(Not, EBuiltinCall("fn_is_page_function", [parent])),
+                                EBuiltinCall("js_array_is_array_static", [r])))),
+            EAssign(t, adopted),
+            EUndefined)
         EBinary(And, EVar DerivedFieldInit, ECall(EVar DerivedFieldInit, []))
         t ]
 
