@@ -641,6 +641,12 @@ let private iterTakeExpr (source: Expr) (count: int) : Expr =
 let private intrinsicCall (intrinsic: Intrinsic) (args: Expr list) : Expr =
     ECall(EIntrinsic intrinsic, args)
 
+/// A binary expression; `#x in obj` is the private-name brand check.
+let private binaryExpr (op: BinOp) (left: Expr) (right: Expr) : Expr =
+    match op, left with
+    | In, EPrivateSymbol id -> intrinsicCall PrivateHas [right; EVar(privateNameBinding id)]
+    | _ -> EBinary(op, left, right)
+
 /// Only an ordinary call whose reference is the identifier `eval` is a
 /// candidate. Member, comma and optional calls retain the normal call form.
 /// The runtime checks the callee's identity after evaluating the arguments.
@@ -1107,6 +1113,12 @@ and private parsePrimaryNested state = parseProduction {
         | TAsync -> return! parseAsyncFunctionExpr state
         | TClass -> return! parseClassExpr state
         | TSlash | TSlashAssign -> return! parseRegexLiteral state
+        | TPrivateIdent name when checkAt state 1 TIn ->
+            // `#x in obj`: the left operand of the brand check (binaryExpr).
+            advance state |> ignore
+            let id = resolvePrivateIdent name
+            noteReference state (privateNameBinding id)
+            return buildExpr state (fun () -> EPrivateSymbol id)
         | _ ->
             let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
             let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
@@ -1398,6 +1410,7 @@ and private parseDotSuffix state expr =
     | TPrivateIdent name ->
         advance state |> ignore
         let id = resolvePrivateIdent name
+        noteReference state (privateNameBinding id)
         buildAs state MemberShape (fun () -> EIndex(tree expr, EPrivateSymbol id))
     | _ ->
         let name = consumeIdentifierName state
@@ -1511,6 +1524,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
             | TPrivateIdent _ ->
                 let pn = match advance state with TPrivateIdent n -> n | _ -> ""
                 let sym = resolvePrivateIdent pn
+                noteReference state (privateNameBinding sym)
                 let access = buildAs state MemberShape (fun () -> EIndex(tree tmpVar, EPrivateSymbol sym))
                 let! body =
                     if check state TLParen then parseTask {
@@ -1718,12 +1732,12 @@ and private parseBinaryTail state first =
     match parseExp state with
     | Completed second ->
         if (tryBinaryOp (peek state)).IsNone then
-            Completed(buildExpr state (fun () -> EBinary(firstOp, tree first, tree second)))
+            Completed(buildExpr state (fun () -> binaryExpr firstOp (tree first) (tree second)))
         else parseBinaryRest state first firstOp firstPrecedence second
     | _ as pending ->
         parseTask.Bind(pending, fun second ->
             if (tryBinaryOp (peek state)).IsNone then
-                Completed(buildExpr state (fun () -> EBinary(firstOp, tree first, tree second)))
+                Completed(buildExpr state (fun () -> binaryExpr firstOp (tree first) (tree second)))
             else parseBinaryRest state first firstOp firstPrecedence second)
 
 and private parseBinaryRest state first firstOp firstPrecedence second = parseProduction {
@@ -1741,7 +1755,7 @@ and private parseBinaryRest state first firstOp firstPrecedence second = parsePr
             let op, _ = operators.[operatorIndex]
             operators.RemoveAt(operatorIndex)
             let leftIndex = operands.Count - 1
-            operands.[leftIndex] <- buildExpr state (fun () -> EBinary(op, tree operands.[leftIndex], tree right))
+            operands.[leftIndex] <- buildExpr state (fun () -> binaryExpr op (tree operands.[leftIndex]) (tree right))
         while next.IsSome do
             let struct(op, precedence) = next.Value
             advance state |> ignore
@@ -2892,8 +2906,10 @@ and private parseClassBody state className = parseTask {
     let mutable methods: (string * bool * bool * bool * string list * Stmt list) list = []
     let mutable staticMethods: (string * bool * bool * bool * string list * Stmt list) list = []
 
-    let mutable staticFields: (string * Expr) list = []
-    let mutable instanceFields: (string * Expr) list = []
+    // Field initializers in declaration order, public and private: (target -> statement),
+    // the target being `this` (instance) or the class (static).
+    let mutable staticFields: (Expr -> Stmt) list = []
+    let mutable instanceFields: (Expr -> Stmt) list = []
     let mutable computedMethods: (Expr * string list * Stmt list) list = []
     // Generator methods (`*name() {}`, `static *name() {}`, `*[expr]() {}`): which of
     // the entries above are generators.
@@ -2904,11 +2920,11 @@ and private parseClassBody state className = parseTask {
     let mutable staticComputedMethods: Set<int> = Set.empty
     // `constructor() {}` was written (an empty body is still an explicit constructor).
     let mutable hasExplicitConstructor = false
-    // Private fields/methods: (privateSymbolId, initExpr)
-    let mutable privateInstanceFields: (int * Expr) list = []
-    // Private methods: installed before any field initializer runs (a field may use one that is
+    // Private methods and accessors: (privateSymbolId, kind 0 method / 1 getter / 2 setter,
+    // function). Installed before any field initializer runs (a field may use one that is
     // declared after it: #i = this.#c.bind(this) ahead of #c() in MDN's script).
-    let mutable privateInstanceMethods: (int * Expr) list = []
+    let mutable privateInstanceMethods: (int * int * Expr) list = []
+    let mutable privateStaticMethods: (int * int * Expr) list = []
 
     while not (check state TRBrace) && not (atEnd state) do
         // Skip semicolons (empty statements in class body)
@@ -2946,17 +2962,21 @@ and private parseClassBody state className = parseTask {
         // Check for private field/method
         let nameInfo = currentTokenInfo state
         let isPrivate = match peek state with TPrivateIdent _ -> true | _ -> false
-        let privateSymId: int option = if isPrivate then match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None else None
+        let memberPrivateId: int option = if isPrivate then match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None else None
         let methodName =
             if isPrivate then "privateDummy"  // dummy, not used
             else consumeLiteralPropertyName state
-        // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
-        let (actualName, isGetter, isSetter) =
-            if not isAsync && not isGenerator && isAccessorPrefix nameInfo && isLiteralPropertyName (peek state) then
+        // Check for getter/setter: get propName() { ... } / set propName(x) { ... } / get #x() { ... }
+        let (actualName, isGetter, isSetter, privateSymId) =
+            if not isAsync && not isGenerator && not isPrivate && isAccessorPrefix nameInfo && isLiteralPropertyName (peek state) then
                 let propName = consumeLiteralPropertyName state
-                (propName, methodName = "get", methodName = "set")
+                (propName, methodName = "get", methodName = "set", None)
+            elif not isAsync && not isGenerator && not isPrivate && isAccessorPrefix nameInfo
+                 && (match peek state with TPrivateIdent _ -> true | _ -> false) then
+                let id = match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None
+                ("privateDummy", methodName = "get", methodName = "set", id)
             else
-                (methodName, false, false)
+                (methodName, false, false, memberPrivateId)
         // Check for class field (= expr or ; or } after name, not method with parentheses)
         if not (isGetter || isSetter || isAsync || isGenerator) &&
            (check state TAssign || check state TSemi || check state TRBrace ||
@@ -2971,21 +2991,27 @@ and private parseClassBody state className = parseTask {
                 ignore (matchTok state TSemi) // optional semicolon
             if eager then
                 let value = defaultArg value EUndefined
-                match privateSymId with
-                | Some id ->
-                    privateInstanceFields <- privateInstanceFields @ [(id, value)]
-                | None ->
-                    if isStatic then
-                        staticFields <- staticFields @ [(actualName, value)]
-                    else
-                        instanceFields <- instanceFields @ [(actualName, value)]
+                let init =
+                    match privateSymId with
+                    | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); value])
+                    | None -> fun (target: Expr) -> SExpr(EAssign(EProperty(target, actualName), value))
+                if isStatic then staticFields <- staticFields @ [init]
+                else instanceFields <- instanceFields @ [init]
         else
             let! parameters', body' = methodBody memberStart
             if eager then
                 // Class code is strict: a method called without a receiver sees `this`
                 // undefined, not the global object.
                 let body' = if actualName = "constructor" then body' else SUseStrict :: body'
-                if actualName = "constructor" then
+                if privateSymId.IsSome then
+                    // Private method or accessor: kept in the object's (or for a static one,
+                    // the class's) hidden storage, see Intrinsic.PrivateDefine.
+                    let id = privateSymId.Value
+                    let funcExpr = if isAsync then EAsyncFunction(None, parameters', body') else EFunction(None, parameters', body')
+                    let kind = if isGetter then 1 elif isSetter then 2 else 0
+                    if isStatic then privateStaticMethods <- privateStaticMethods @ [(id, kind, funcExpr)]
+                    else privateInstanceMethods <- privateInstanceMethods @ [(id, kind, funcExpr)]
+                elif actualName = "constructor" then
                     constructorParams <- parameters'
                     constructorBody <- body'
                     hasExplicitConstructor <- true
@@ -2993,14 +3019,8 @@ and private parseClassBody state className = parseTask {
                     if isGenerator then generatorStaticMethods <- Set.add actualName generatorStaticMethods
                     staticMethods <- staticMethods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
                 else
-                    if isGenerator && privateSymId.IsNone then generatorMethods <- Set.add actualName generatorMethods
-                    match privateSymId with
-                    | Some id ->
-                        // Private method: emit as computed-key field initialized to function
-                        let funcExpr = if isAsync then EAsyncFunction(None, parameters', body') else EFunction(None, parameters', body')
-                        privateInstanceMethods <- privateInstanceMethods @ [(id, funcExpr)]
-                    | None ->
-                        methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
+                    if isGenerator then generatorMethods <- Set.add actualName generatorMethods
+                    methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
 
     expect state TRBrace
     let privateNames = ParserThreadState.PrivateSymbolMap
@@ -3032,17 +3052,21 @@ and private parseClassBody state className = parseTask {
         let rewriteSuperInBody body = rewriteSuperInBodyWith false body
 
         // Prepend instance field initializers to constructor body: this.field = value
-        let instanceFieldInits =
-            instanceFields |> List.map (fun (name, value) ->
-                SExpr(EAssign(EProperty(EThis, name), value)))
-        // Private field initializers: this[EPrivateSymbol(id)] = value (symbol-keyed)
-        let privateFieldInits =
-            privateInstanceFields |> List.map (fun (id, value) ->
-                SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
-        let privateMethodInits =
-            privateInstanceMethods |> List.map (fun (id, value) ->
-                SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
-        let fieldInits = privateMethodInits @ instanceFieldInits @ privateFieldInits
+        let instanceFieldInits = instanceFields |> List.map (fun init -> init EThis)
+        // Private methods and accessors: one definition per name (a getter and a setter
+        // of the same name are one accessor).
+        let privateMethodDefs (target: Expr) (members: (int * int * Expr) list) =
+            let ids = members |> List.map (fun (id, _, _) -> id) |> List.distinct
+            [ for id in ids do
+                let ofKind k = members |> List.tryPick (fun (i, kind, f) -> if i = id && kind = k then Some f else None)
+                match ofKind 0 with
+                | Some fn -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); fn])
+                | None ->
+                    let getter = defaultArg (ofKind 1) EUndefined
+                    let setter = defaultArg (ofKind 2) EUndefined
+                    SExpr(intrinsicCall PrivateDefineAccessor [target; EVar(privateNameBinding id); getter; setter]) ]
+        let privateMethodInits = privateMethodDefs EThis privateInstanceMethods
+        let fieldInits = privateMethodInits @ instanceFieldInits
 
         let fullBody =
             match parentClass with
@@ -3156,14 +3180,14 @@ and private parseClassBody state className = parseTask {
 
         // Static field initializers: ClassName.field = value
         let staticFieldStmts =
-            staticFields |> List.map (fun (name, value) ->
-                SExpr(EAssign(EProperty(classHome, name), value)))
+            privateMethodDefs classHome privateStaticMethods
+            @ (staticFields |> List.map (fun init -> init classHome))
 
-        // Private names are represented directly by their ids in expressions; the
-        // corresponding parser-generated declarations are local temporaries.
+        // Each evaluation of the class body allocates a fresh runtime id for every private
+        // name it declares (Intrinsic.PrivateNameAlloc); `#x` reads its binding.
         let privateSymbolDecls =
             privateNames |> Map.toList |> List.map (fun (_name, id) ->
-                SSyntheticDecl(sprintf "%%%%private_%d" id, ENumber(float id)))
+                SSyntheticDecl(privateNameBinding id, intrinsicCall PrivateNameAlloc []))
 
         let allStmts =
             privateSymbolDecls

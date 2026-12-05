@@ -175,6 +175,18 @@ let materializeFunction (fn: FuncDef) =
 
 /// The runtime-context slot an intrinsic's function lives in
 /// (compiler/QuoteLang/LangIntrinsicsRuntime.fs, CoroutineLayout.ContextSlot).
+/// The realm-intrinsics array entry (JsHeap.IteratorIntrinsic) of an intrinsic that
+/// lives there rather than in a runtime-context slot of its own.
+let realmIntrinsicIndex (intrinsic: Ast.Intrinsic) : int64 voption =
+    match intrinsic with
+    | Ast.PrivateGet -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateGet
+    | Ast.PrivateSet -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateSet
+    | Ast.PrivateDefine -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateDefine
+    | Ast.PrivateDefineAccessor -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateDefineAccessor
+    | Ast.PrivateHas -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateHas
+    | Ast.PrivateNameAlloc -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateNameAlloc
+    | _ -> ValueNone
+
 let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     match intrinsic with
     | Ast.DirectEval -> Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics
@@ -188,6 +200,9 @@ let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     | Ast.ArrayRest -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.arrayRest
     | Ast.ArrayAppend -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.arrayAppend
     | Ast.SpreadAppend -> Js.QuoteLang.CoroutineLayout.ContextSlot.spreadAppend
+    | Ast.PrivateGet | Ast.PrivateSet | Ast.PrivateDefine | Ast.PrivateDefineAccessor | Ast.PrivateHas
+    | Ast.PrivateNameAlloc ->
+        failwith "private-name intrinsics are realm-intrinsics array entries: JsAstToJsIR reads them from there (realmIntrinsicIndex)"
     | Ast.CallWithThis -> failwith "Intrinsic.CallWithThis is a call form, not a function: JsAstToJsIR lowers it to a call with an explicit this"
 
 /// Canonical FuncId of the top-level program body. Function stamping starts at 1.

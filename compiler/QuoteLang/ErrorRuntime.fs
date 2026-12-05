@@ -67,6 +67,7 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.concat (JsHeap.concat nameText (JsHeap.stringLiteral ": ")) message
 
         and initError (target: JsHeap.Value) (nameText: JsHeap.Value) (message: JsHeap.Value) =
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.errorData (JsHeap.int 1L) |> ignore
             define target (JsHeap.nameLiteral "name") nameText |> ignore
             define target (JsHeap.nameLiteral "message") (messageText message) |> ignore
             define target (JsHeap.nameLiteral "stack") (errorStackText nameText message) |> ignore

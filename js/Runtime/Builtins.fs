@@ -11387,6 +11387,13 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let inOrig = origAddr "js_in"
     let definePropertyOrig = origAddr "js_object_define_property"
     let deletePropertyOrig = origAddr "reflect_delete_property"
+    let instanceofOrig = origAddr "js_instanceof"
+    // The [[GetPrototypeOf]] that follows Proxy traps (createProxyPropertyDefaultBuiltins).
+    let getPrototypeAddr = origAddr "js_object_get_prototype_static"
+    let notAddr = origAddr "js_not"
+    let realmIntrinsicsOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics * 8L
+    let functionHasInstanceIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.functionHasInstance
     defineBuiltins <@
         /// The heap ref a value currently forwards to (non-heap values unchanged).
         let coerce_liveBits (bits: int64) =
@@ -11730,6 +11737,73 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 let k = coerce_toPropertyKey key
                 callIndirect2 deletePropertyOrig (int64 obj) (int64 k)
 
+        // ---- instanceof ----
+        /// `obj instanceof ctor` (InstanceofOperator): a callable ctor[@@hasInstance] other
+        /// than the original Function.prototype[@@hasInstance] decides (its result made a
+        /// boolean); otherwise ctor must be callable and OrdinaryHasInstance answers. The
+        /// original builtin walks ordinary prototype chains; when it says no, the chain is
+        /// walked again through [[GetPrototypeOf]], which follows Proxy traps.
+        let instanceof_isCallable (value: Val) =
+            let mutable bits = coerce_liveBits (int64 value)
+            let mutable guard = 0L
+            let mutable answer = false
+            let mutable finished = false
+            while not finished && guard < 64L do
+                if coerce_heapTag bits = 3L then
+                    answer <- true
+                    finished <- true
+                else
+                    let target = callIndirect1 proxyGetTargetAddr bits
+                    if target = 3L then finished <- true
+                    else
+                        bits <- coerce_liveBits target
+                        guard <- guard + 1L
+            answer
+
+        let instanceof_originalHasInstance () =
+            let realm = coerce_liveBits (load64i (contextBase() + realmIntrinsicsOffset))
+            if coerce_heapTag realm <> 4L then 0L
+            else coerce_liveBits (int64 (load32i (realm + QMarkers.heapBase() + 8L + functionHasInstanceIndex * 4L)))
+
+        let js_instanceof (obj: Val) (ctor: Val) =
+            if not (coerce_isObject (int64 ctor)) then
+                coerce_typeError 7
+            else
+                // A Proxy's `get` trap is handed the symbol itself (Symbol.hasInstance, the
+                // well-known symbol immediate 4), not its internal key string.
+                let hasInstance =
+                    if callIndirect1 proxyGetTargetAddr (int64 ctor) <> 3L then
+                        Val (int32 (callIndirect2 jsGetByValAddr (int64 ctor) ((4L <<< 3) ||| 6L)))
+                    else Val (int32 (callIndirect2 namedGet (int64 ctor) (int64 (Str.literal "@@4"))))
+                if int64 hasInstance <> 3L && int64 hasInstance <> 2L
+                   && coerce_liveBits (int64 hasInstance) <> instanceof_originalHasInstance () then
+                    if not (instanceof_isCallable hasInstance) then
+                        coerce_typeError 6
+                    else
+                        let args = Arr.create 1L
+                        Arr.set args 0L obj
+                        let array = Arr.finish args
+                        let answer = callIndirect3 fnApplyAddr (coerce_liveBits (int64 hasInstance)) (coerce_liveBits (int64 ctor)) (int64 array)
+                        callIndirect1 notAddr (callIndirect1 notAddr answer)
+                elif not (instanceof_isCallable ctor) then
+                    coerce_typeError 6
+                else
+                    let fast = callIndirect2 instanceofOrig (int64 obj) (int64 ctor)
+                    if fast = int64 jsTrue || not (coerce_isObject (int64 obj)) then fast
+                    else
+                        let prototype = Val (int32 (callIndirect2 namedGet (int64 ctor) (int64 (Str.literal "prototype"))))
+                        if not (coerce_isObject (int64 prototype)) then fast
+                        else
+                            let mutable current = Val (int32 (callIndirect1 getPrototypeAddr (int64 obj)))
+                            let mutable found = false
+                            let mutable guard = 0L
+                            while not found && coerce_isObject (int64 current) && guard < 100000L do
+                                if coerce_liveBits (int64 current) = coerce_liveBits (int64 prototype) then found <- true
+                                else
+                                    current <- Val (int32 (callIndirect1 getPrototypeAddr (int64 current)))
+                                    guard <- guard + 1L
+                            if found then int64 jsTrue else int64 jsFalse
+
         /// Object.defineProperty, and through it the members of a class body and the
         /// accessors / computed data of object literals (LangIntrinsicsRuntime).
         let js_object_define_property (thisArg: Val) (obj: Val) (key: Val) (desc: Val) =
@@ -11749,6 +11823,8 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
     let getTargetAddr = origAddr "proxy_get_target"
     let getHandlerAddr = origAddr "proxy_get_handler"
     let notAddr = origAddr "js_not"
+    let objGetPrototypeOrig = origAddr "obj_get_prototype"
+    let getPrototypeStaticOrig = origAddr "js_object_get_prototype_static"
     defineBuiltins <@
         let proxy_default_trap (handler: Val) (name: Val) : Val =
             let result = obj_get_by_name handler name
@@ -11785,6 +11861,33 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
 
         let js_in (key: Val) (obj: Val) =
             proxy_default_property obj key (Str.literal "has") inOrig 0L
+
+        /// [[GetPrototypeOf]]: a Proxy's `getPrototypeOf` trap, called with the target
+        /// (no trap: the target's), an ordinary object's own [[Prototype]] (`ordinaryAddr`).
+        let proxy_get_prototype (obj: Val) (ordinaryAddr: int64) =
+            let mutable source = obj
+            let mutable finished = false
+            let mutable answer = int64 jsUndefined
+            while not finished do
+                let target = Val (int32 (callIndirect1 getTargetAddr (int64 source)))
+                if int64 target = 3L then
+                    answer <- callIndirect1 ordinaryAddr (int64 source)
+                    finished <- true
+                else
+                    let handler = Val (int32 (callIndirect1 getHandlerAddr (int64 source)))
+                    let trap = proxy_default_trap handler (Str.literal "getPrototypeOf")
+                    if int64 trap = 3L || int64 trap = 2L then source <- target
+                    else
+                        let args = Arr.create 1L
+                        Arr.set args 0L target
+                        let array = Arr.finish args
+                        answer <- callIndirect3 fnApplyAddr (int64 trap) (int64 handler) (int64 array)
+                        finished <- true
+            answer
+
+        let obj_get_prototype (obj: Val) = proxy_get_prototype obj objGetPrototypeOrig
+
+        let js_object_get_prototype_static (obj: Val) = proxy_get_prototype obj getPrototypeStaticOrig
 
         let reflect_delete_property (obj: Val) (key: Val) =
             proxy_default_property obj key (Str.literal "deleteProperty") deleteOrig 1L

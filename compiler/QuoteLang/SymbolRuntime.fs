@@ -107,7 +107,7 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
         /// The TypeError thrower hand-written builtins call (through its context slot):
         /// ToString / ToNumber of a symbol, and - by the reason passed as `this` - 1: a
         /// named write on undefined or null (baseline_named_set), 2: Function.prototype.toString
-        /// on a value that is not a function.
+        /// on a value that is not a function, 6 / 7: the right-hand side of `instanceof`.
         and symbolCoercionThrower (thisArg: JsHeap.Value) =
             let error =
                 JsHeap.newObjectWithPrototype
@@ -118,6 +118,8 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                 elif thisArg = JsHeap.int 3L then JsHeap.stringLiteral "Proxy ownKeys trap must return unique string or symbol keys"
                 elif thisArg = JsHeap.int 4L then JsHeap.stringLiteral "Cannot convert a BigInt to Number"
                 elif thisArg = JsHeap.int 5L then JsHeap.stringLiteral "Cannot convert object to primitive value"
+                elif thisArg = JsHeap.int 6L then JsHeap.stringLiteral "Right-hand side of 'instanceof' is not callable"
+                elif thisArg = JsHeap.int 7L then JsHeap.stringLiteral "Right-hand side of 'instanceof' is not an object"
                 else JsHeap.stringLiteral "Cannot convert a Symbol value to a string"
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
             JsHeap.throwValue error

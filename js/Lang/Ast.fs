@@ -56,12 +56,38 @@ type Intrinsic =
     | ArrayAppend
     /// spreadAppend(target, iterable) -> target
     | SpreadAppend
+    /// Private names (`#x`). A private member lives in the object's hidden storage
+    /// (slot `PrivateNames.slotBase + id`), never among its properties: no key a page can
+    /// write reaches it and nothing that enumerates or reflects sees it. These are
+    /// entries of the realm-intrinsics array, not runtime-context slots (JsAstToJsIR).
+    /// privateGet(obj, id) -> value; TypeError when obj has no such member
+    | PrivateGet
+    /// privateSet(obj, id, value) -> value; TypeError when obj has no such member
+    | PrivateSet
+    /// privateDefine(obj, id, value) -> undefined; a field or method; TypeError when obj
+    /// already has it
+    | PrivateDefine
+    /// privateDefineAccessor(obj, id, getter, setter) -> undefined; `get #x` / `set #x`
+    | PrivateDefineAccessor
+    /// privateHas(obj, id) -> boolean; `#x in obj`, TypeError when obj is not an object
+    | PrivateHas
+    /// privateNameAlloc() -> a fresh private-name id (a number never handed out before in
+    /// this realm). Each evaluation of a class body allocates one per private name it
+    /// declares and binds it to `privateNameBinding n`; every `#x` of the body reads
+    /// that binding, so two evaluations of a class (or classes of two scripts whose
+    /// parser numbers coincide) never share a private name.
+    | PrivateNameAlloc
 
 /// The rest parameter of the constructor the compiler writes for a derived class that
 /// has none (`constructor(...args) { super(...args) }`). A compiler-internal marker,
 /// not a name: `%` cannot appear in an identifier. The HL tier, which has no rest
 /// parameters, recognises this one function by it (JsIRToHL.lowerFuncDef).
 let [<Literal>] ImplicitConstructorArguments = "%classArgs"
+
+/// The compiler-generated binding that holds the runtime id of the private name the
+/// parser numbered `n` (`EPrivateSymbol n`), declared by the class body (see
+/// Intrinsic.PrivateNameAlloc). `%` cannot appear in an identifier.
+let privateNameBinding (n: int) = sprintf "%%%%private_%d" n
 
 /// A body validated by the statement/expression grammar. Offsets are absolute
 /// UTF-16 indices, including the braces of a braced body. A child is keyed by

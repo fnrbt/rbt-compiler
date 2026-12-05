@@ -230,7 +230,25 @@ module IteratorIntrinsic =
     let originalEval = 24L
     let directEval = 25L
     let evalSyntaxThrower = 26L
-    let count = 27L
+    /// Private-name intrinsics (LangIntrinsicsRuntime; Ast.Intrinsic.PrivateGet ...).
+    let privateGet = 27L
+    let privateSet = 28L
+    let privateDefine = 29L
+    let privateDefineAccessor = 30L
+    let privateHas = 31L
+    /// The value a private field holding `undefined` stores: an empty hidden slot reads
+    /// as undefined and means "no such member".
+    let privateUndefined = 32L
+    /// Function.prototype[@@hasInstance] as installed (SpecGapsRuntime): `instanceof`
+    /// (js_instanceof) takes its own path for any other @@hasInstance.
+    let functionHasInstance = 33L
+    /// privateNameAlloc (LangIntrinsicsRuntime; Ast.Intrinsic.PrivateNameAlloc) and the
+    /// Smi count of private-name ids handed out. Part of the heap: the runtime image
+    /// carries it, a world reset rewinds it to the image's value (ids allocated before
+    /// the capture are never reissued).
+    let privateNameAlloc = 34L
+    let privateNameCounter = 35L
+    let count = 36L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -441,6 +459,9 @@ module HiddenSlot =
     /// [[NumberData]] / [[StringData]] / [[BooleanData]] of a primitive wrapper object
     /// (`new Number(5)`, `new String('a')`, `new Boolean(false)`).
     let primitiveValue = 215L
+    /// Smi 1 on an object an Error constructor initialized (the [[ErrorData]] internal
+    /// slot): Object.prototype.toString reports "[object Error]" for it (obj_tostring_tag).
+    let errorData = 216L
     let mediaSource = 48L
     let mediaSourceOwner = 50L
     let urlSearchParamsEntries = 51L
