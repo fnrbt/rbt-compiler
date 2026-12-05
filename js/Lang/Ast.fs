@@ -84,9 +84,14 @@ type Intrinsic =
 
 /// The rest parameter of the constructor the compiler writes for a derived class that
 /// has none (`constructor(...args) { super(...args) }`). A compiler-internal marker,
-/// not a name: `%` cannot appear in an identifier. The HL tier, which has no rest
-/// parameters, recognises this one function by it (JsIRToHL.lowerFuncDef).
+/// not a name: `%` cannot appear in an identifier.
 let [<Literal>] ImplicitConstructorArguments = "%classArgs"
+
+/// The one parameter of the function a class expression without a name is wrapped in
+/// (`(%className) => { ...class body...; return C }`): the class's `name`, "" unless the
+/// expression is bound to a name (NamedEvaluation: `const C = class {}`), which
+/// JsAstToJsIR puts in the call's argument. A compiler-internal marker, not a name.
+let [<Literal>] ClassExpressionName = "%className"
 
 /// The compiler-generated binding that holds the runtime id of the private name the
 /// parser numbered `n` (`EPrivateSymbol n`), declared by the class body (see

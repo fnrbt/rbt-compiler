@@ -351,8 +351,11 @@ let private intrinsicCall (intrinsic: AST.Intrinsic) (args: JIR.Expr list) : JIR
 /// The runtime id of a private name is the value of the binding its class body declares
 /// (AST.privateNameBinding, allocated per class evaluation); `id` is only the parser's number.
 let private privateId (scope: LowerScope) (id: int) = JIR.EVar(bindName scope (AST.privateNameBinding id))
-let private privateRead scope (obj: JIR.Expr) (id: int) = intrinsicCall AST.PrivateGet [obj; privateId scope id]
-let private privateWrite scope (obj: JIR.Expr) (id: int) (value: JIR.Expr) = intrinsicCall AST.PrivateSet [obj; privateId scope id; value]
+/// A read / write of a private member is one builtin call (Builtins js_private_get /
+/// js_private_set): a field is read or written in the object's hidden storage there, and
+/// everything else goes on to the realm's PrivateGet / PrivateSet intrinsic.
+let private privateRead scope (obj: JIR.Expr) (id: int) = JIR.EBuiltinCall("js_private_get", [obj; privateId scope id])
+let private privateWrite scope (obj: JIR.Expr) (id: int) (value: JIR.Expr) = JIR.EBuiltinCall("js_private_set", [obj; privateId scope id; value])
 /// A read / write of `key`: a property access, or a private member's intrinsic call.
 let private readKey scope (obj: JIR.Expr) (key: JIR.PropertyKey) =
     match key with
@@ -445,6 +448,11 @@ let private inferredName name expr =
     match expr with
     | JIR.EFunction fn when fn.Name.IsNone && fn.InferredName.IsNone ->
         JIR.EFunction { fn with InferredName = Some name }
+    // A class expression without a name: the wrapper's one argument is the class's
+    // `name` (AST.ClassExpressionName).
+    | JIR.ECall(JIR.EFunction wrapper, receiver, [JIR.ELiteral(JIR.LString "")], kind, optional)
+        when wrapper.Parameters = [AST.ClassExpressionName] ->
+        JIR.ECall(JIR.EFunction wrapper, receiver, [JIR.ELiteral(JIR.LString name)], kind, optional)
     | _ -> expr
 
 

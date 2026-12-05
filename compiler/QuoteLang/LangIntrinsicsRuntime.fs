@@ -42,7 +42,7 @@ module Slot =
     /// classCallCheck(self, ctor) -> undefined; TypeError unless `self` was created
     /// for `ctor` (a class constructor invoked without `new`)
     let classCallCheck = 53L
-    /// derivedConstructorCheck(superCalled) -> undefined; ReferenceError when a
+    /// derivedConstructorCheck(superCalled, secondCall) -> undefined; ReferenceError when a
     /// derived constructor finishes without having called `super(...)`
     let derivedConstructorCheck = 54L
     /// %ReferenceError.prototype%
@@ -63,6 +63,9 @@ module MemberKind =
     let staticMethod = 1
     let accessor = 2
     let staticAccessor = 3
+    /// (4, "name", the class's name, undefined): the constructor's own `name`, a
+    /// non-writable, non-enumerable, configurable data property.
+    let className = 4
     let groupSize = 4
 
 let langIntrinsicsQuotation : Expr<JsHeap.Value> =
@@ -83,9 +86,19 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             || kind = JsHeap.ValueKind.number
             || kind = JsHeap.ValueKind.string
 
+        /// An error the engine throws: `message` and `stack` of its own (as the Error
+        /// constructors make them), `name` from the prototype (ErrorRuntime.nameThePrototype).
         and errorWithPrototype (prototype: JsHeap.Value) (message: JsHeap.Value) =
             let error = JsHeap.newObjectWithPrototype prototype
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            JsHeap.setOwnPropertyFlagsByValue error (JsHeap.stringLiteral "message") 5L |> ignore
+            let name = JsHeap.get prototype (JsHeap.nameLiteral "name")
+            let stack =
+                if JsHeap.kind name = JsHeap.ValueKind.string then
+                    JsHeap.concat (JsHeap.concat name (JsHeap.stringLiteral ": ")) message
+                else message
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "stack") stack |> ignore
+            JsHeap.setOwnPropertyFlagsByValue error (JsHeap.stringLiteral "stack") 5L |> ignore
             error
 
         and typeError (message: JsHeap.Value) =
@@ -162,7 +175,14 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 let first = JsHeap.arrayGetIndex members (i + 2L)
                 let second = JsHeap.arrayGetIndex members (i + 3L)
                 let target = if (kind &&& 1L) <> 0L then ctor else prototype
-                if (kind &&& 2L) <> 0L then
+                if kind = 4L then
+                    let descriptor = newDescriptor ()
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") first |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool false) |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+                    JsHeap.defineProperty ctor key descriptor |> ignore
+                elif (kind &&& 2L) <> 0L then
                     defineAccessorOn target key first second false |> ignore
                 else
                     JsHeap.defineOwnData methodDescriptor (JsHeap.nameLiteral "value") first |> ignore
@@ -241,9 +261,16 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class constructor cannot be invoked without 'new'"))
 
-        and derivedConstructorCheck (_thisArg: JsHeap.Value) (superCalled: JsHeap.Value) =
+        /// `secondCall` true: the check of a `super(...)` call (`superCalled` is then
+        /// "super(...) had not run before"), which fails with its own message.
+        and derivedConstructorCheck (_thisArg: JsHeap.Value) (superCalled: JsHeap.Value) (secondCall: JsHeap.Value) =
             if superCalled = JsHeap.bool true then
                 JsHeap.undefined()
+            elif secondCall = JsHeap.bool true then
+                JsHeap.throwValue
+                    (errorWithPrototype
+                        (JsHeap.runtimeContextGet Slot.referenceErrorPrototype)
+                        (JsHeap.stringLiteral "Super constructor may only be called once"))
             else
                 JsHeap.throwValue
                     (errorWithPrototype
@@ -255,7 +282,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
         /// ReferenceError unless super(...) ran), anything else is a TypeError.
         and derivedConstructorReturn (_thisArg: JsHeap.Value) (value: JsHeap.Value) (thisValue: JsHeap.Value) (superCalled: JsHeap.Value) =
             if isUndefined value then
-                derivedConstructorCheck (JsHeap.undefined()) superCalled |> ignore
+                derivedConstructorCheck (JsHeap.undefined()) superCalled (JsHeap.bool false) |> ignore
                 thisValue
             else
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Derived constructors may only return object or undefined"))

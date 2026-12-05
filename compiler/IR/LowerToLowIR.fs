@@ -861,7 +861,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     let valAtom = lowerValue ctx value
-                    let setPrim = Low.javaScriptLowBuiltin "obj_set_by_val"
+                    // The runtime's Set: a nullish receiver throws, a proxy trap is dispatched
+                    // and a setter is invoked (obj_set_by_val answers an accessor with the
+                    // accessor sentinel and leaves the call to its caller).
+                    let setPrim = Low.javaScriptLowBuiltin "baseline_named_set"
                     // The set returns the value written (a JS value), which nothing reads.
                     frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsPropGetDyn(var, obj, key, body) ->
