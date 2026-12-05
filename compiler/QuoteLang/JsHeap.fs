@@ -239,7 +239,10 @@ module IteratorIntrinsic =
     /// The value a private field holding `undefined` stores: an empty hidden slot reads
     /// as undefined and means "no such member".
     let privateUndefined = 32L
-    let count = 33L
+    /// Function.prototype[@@hasInstance] as installed (SpecGapsRuntime): `instanceof`
+    /// (js_instanceof) takes its own path for any other @@hasInstance.
+    let functionHasInstance = 33L
+    let count = 34L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
