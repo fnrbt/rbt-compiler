@@ -48,6 +48,13 @@ module Slot =
     /// %ReferenceError.prototype%
     let referenceErrorPrototype = 55L
 
+/// Hidden-slot ids of private members (`#x`): base + the parser's private-name id.
+/// Disjoint from the fixed JsHeap.HiddenSlot ids and from the accessor-setter ids
+/// (0x1000000000000 | 48-bit name hash, ObjectDef / Builtins).
+module PrivateSlot =
+    let value = 0x2000000000000L
+    let accessor = 0x3000000000000L
+
 /// `kind` of a class member group: bit 0 = static, bit 1 = accessor.
 /// A method group is (kind, key, function, undefined); an accessor group is
 /// (kind, key, getter or undefined, setter or undefined).
@@ -245,6 +252,87 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
 
         and realm () = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
 
+        // Private names (`#x`, Intrinsic.PrivateGet ...). A private member of an object is
+        // in its hidden storage, never among its properties: a field or method at slot
+        // `PrivateSlot.value + id`, an accessor (a [getter, setter] array) at
+        // `PrivateSlot.accessor + id`. No property key reaches a hidden slot, and nothing
+        // that enumerates or reflects (keys, for-in, JSON, spread, getOwnPropertyNames,
+        // Reflect.ownKeys, Proxy traps) looks at hidden storage. An empty slot reads as
+        // undefined and means "absent", so a member holding undefined stores the realm's
+        // `privateUndefined` marker instead. `id` is the parser's private-name number.
+        and privateValueSlot (id: JsHeap.Value) = PrivateSlot.value + JsHeap.intValue id
+
+        and privateAccessorSlot (id: JsHeap.Value) = PrivateSlot.accessor + JsHeap.intValue id
+
+        and privateUndefinedMarker () = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.privateUndefined
+
+        and privateHasMember (obj: JsHeap.Value) (id: JsHeap.Value) =
+            not (isUndefined (JsHeap.hiddenGet obj (privateValueSlot id)))
+            || not (isUndefined (JsHeap.hiddenGet obj (privateAccessorSlot id)))
+
+        and privateGet (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) =
+            let stored = JsHeap.hiddenGet obj (privateValueSlot id)
+            if not (isUndefined stored) then
+                if stored = privateUndefinedMarker () then JsHeap.undefined() else stored
+            else
+                let accessor = JsHeap.hiddenGet obj (privateAccessorSlot id)
+                if isUndefined accessor then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot read private member from an object whose class did not declare it"))
+                else
+                    let getter = JsHeap.arrayGet accessor 0L
+                    if isUndefined getter then
+                        JsHeap.throwValue (typeError (JsHeap.stringLiteral "Private accessor was defined without a getter"))
+                    else
+                        JsHeap.call0 getter obj
+
+        and privateSet (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) (value: JsHeap.Value) =
+            let stored = JsHeap.hiddenGet obj (privateValueSlot id)
+            if not (isUndefined stored) then
+                JsHeap.hiddenSet obj (privateValueSlot id)
+                    (if isUndefined value then privateUndefinedMarker () else value) |> ignore
+                value
+            else
+                let accessor = JsHeap.hiddenGet obj (privateAccessorSlot id)
+                if isUndefined accessor then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot write private member to an object whose class did not declare it"))
+                else
+                    let setter = JsHeap.arrayGet accessor 1L
+                    if isUndefined setter then
+                        JsHeap.throwValue (typeError (JsHeap.stringLiteral "Private accessor was defined without a setter"))
+                    else
+                        JsHeap.call1 setter obj value |> ignore
+                        value
+
+        /// The member could not be stored: `obj` is a primitive, or an object without
+        /// hidden storage (only ordinary objects and functions have one).
+        and privateCheckStored (obj: JsHeap.Value) (id: JsHeap.Value) =
+            if privateHasMember obj id then JsHeap.undefined()
+            else JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot define a private member on this object"))
+
+        and privateDefine (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) (value: JsHeap.Value) =
+            if privateHasMember obj id then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot initialize private member twice on the same object"))
+            else
+                JsHeap.hiddenSet obj (privateValueSlot id)
+                    (if isUndefined value then privateUndefinedMarker () else value) |> ignore
+                privateCheckStored obj id
+
+        and privateDefineAccessor (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) (getter: JsHeap.Value) (setter: JsHeap.Value) =
+            if privateHasMember obj id then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot initialize private member twice on the same object"))
+            else
+                let pair = JsHeap.newArray 2L
+                JsHeap.arraySet pair 0L getter |> ignore
+                JsHeap.arraySet pair 1L setter |> ignore
+                JsHeap.hiddenSet obj (privateAccessorSlot id) pair |> ignore
+                privateCheckStored obj id
+
+        and privateHas (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (id: JsHeap.Value) =
+            if isPrimitive obj then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot use 'in' operator to search for a private member in a non-object"))
+            else
+                JsHeap.bool (privateHasMember obj id)
+
         and invalidEval (_thisArg: JsHeap.Value) =
             let prototype = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.errorSyntaxPrototype
             JsHeap.throwValue (errorWithPrototype prototype (JsHeap.stringLiteral "Invalid eval source"))
@@ -274,6 +362,18 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue directEval (JsHeap.nameLiteral "directEval")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.evalSyntaxThrower
             (JsHeap.functionValue invalidEval (JsHeap.nameLiteral "invalidEval")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateGet
+            (JsHeap.functionValue privateGet (JsHeap.nameLiteral "privateGet")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateSet
+            (JsHeap.functionValue privateSet (JsHeap.nameLiteral "privateSet")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateDefine
+            (JsHeap.functionValue privateDefine (JsHeap.nameLiteral "privateDefine")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateDefineAccessor
+            (JsHeap.functionValue privateDefineAccessor (JsHeap.nameLiteral "privateDefineAccessor")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateHas
+            (JsHeap.functionValue privateHas (JsHeap.nameLiteral "privateHas")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateUndefined
+            (JsHeap.newObjectWithPrototype (JsHeap.null_())) |> ignore
         JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "eval") publicEval |> ignore
         JsHeap.setGlobal (JsHeap.nameLiteral "eval") publicEval |> ignore
 

@@ -335,8 +335,31 @@ let private hasObjectAccessor (props: (AST.PropKey * AST.Expr) list) =
 
 /// A call of an engine intrinsic: the function in its runtime-context slot, called
 /// with `this` = undefined. Not a name lookup.
+/// The function value of an intrinsic: its runtime-context slot, or for one that is an
+/// entry of the realm-intrinsics array (JIR.realmIntrinsicIndex), that entry.
+let private intrinsicFunction (intrinsic: AST.Intrinsic) : JIR.Expr =
+    match JIR.realmIntrinsicIndex intrinsic with
+    | ValueSome index ->
+        JIR.ERead(JIR.EIntrinsic AST.DirectEval,JIR.Computed(JIR.ELiteral(JIR.LNumber(float index))),false)
+    | ValueNone -> JIR.EIntrinsic intrinsic
+
 let private intrinsicCall (intrinsic: AST.Intrinsic) (args: JIR.Expr list) : JIR.Expr =
-    JIR.ECall(JIR.EIntrinsic intrinsic, Some(JIR.ELiteral JIR.LUndefined), args, JIR.CallKind.Plain, false)
+    JIR.ECall(intrinsicFunction intrinsic, Some(JIR.ELiteral JIR.LUndefined), args, JIR.CallKind.Plain, false)
+
+/// Private names: the member lives in the object's hidden storage, reached only through
+/// the private-name intrinsics (never a property key: JIR.Private does not reach a tier).
+let private privateId (id: int) = JIR.ELiteral(JIR.LNumber(float id))
+let private privateRead (obj: JIR.Expr) (id: int) = intrinsicCall AST.PrivateGet [obj; privateId id]
+let private privateWrite (obj: JIR.Expr) (id: int) (value: JIR.Expr) = intrinsicCall AST.PrivateSet [obj; privateId id; value]
+/// A read / write of `key`: a property access, or a private member's intrinsic call.
+let private readKey (obj: JIR.Expr) (key: JIR.PropertyKey) =
+    match key with
+    | JIR.Private id -> privateRead obj id
+    | _ -> JIR.ERead(obj,key,false)
+let private writeKey (obj: JIR.Expr) (key: JIR.PropertyKey) (value: JIR.Expr) =
+    match key with
+    | JIR.Private id -> privateWrite obj id value
+    | _ -> JIR.EWrite(obj,key,value,true)
 
 /// [[Call]] with an argument array, by builtin address: the code `Reflect.apply`
 /// and `Function.prototype.apply` run.
@@ -572,7 +595,7 @@ let private lowerAssignment r scope lhs rhs = seq {
             key <- JIR.Computed r.V
         | _ -> invalidOp "expected member"
         yield Value(scope,rhs)
-        r.V <- JIR.EWrite(obj,key,r.V,true)
+        r.V <- writeKey obj key r.V
     | _ -> unsupported "unsupported assignment lhs: %A" lhs
 }
 
@@ -597,7 +620,7 @@ let private lowerCompound r scope lhs op rhs = seq {
             initKey <- Some(JIR.EAssign(v,r.V)); key <- JIR.Computed v
         | _ -> invalidOp "expected member"
         yield Value(scope,rhs)
-        let update = JIR.EWrite(objVar,key,JIR.EBinary(op,JIR.ERead(objVar,key,false),r.V),true)
+        let update = writeKey objVar key (JIR.EBinary(op,readKey objVar key,r.V))
         r.V <- JIR.ESequence(match initKey with Some k -> [initObj;k;update] | None -> [initObj;update])
     | AST.EVar _ -> yield! lowerAssignment r scope lhs (AST.EBinary(op,lhs,rhs))
     | _ -> unsupported "unsupported compound assignment lhs: %A" lhs
@@ -639,8 +662,8 @@ let private lowerPostUpdate r (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.
         yield Value(scope,obj)
         r.V <- JIR.ESequence [
             JIR.EAssign(objVar, r.V)
-            JIR.EAssign(oldVar, numericOld (JIR.ERead(objVar, JIR.Private id, false)))
-            JIR.EWrite(objVar, JIR.Private id, updatedValue, true)
+            JIR.EAssign(oldVar, numericOld (privateRead objVar id))
+            privateWrite objVar id updatedValue
             oldVar
         ]
     | AST.EIndex(obj, key) ->
@@ -711,6 +734,21 @@ let private lowerCall r scope callee args = seq {
             yield CollectValues(scope,args)
             r.V <- JIR.ECall(fn,Some receiver,r.Values,JIR.CallKind.Plain,false)
     | AST.EIntrinsic AST.CallWithThis,_ -> unsupported "Intrinsic.CallWithThis needs a callee and a receiver"
+    | AST.EIndex(obj,AST.EPrivateSymbol i),_ ->
+        // obj.#m(args): the receiver is evaluated once, then the member read, then the
+        // arguments.
+        let receiver = JIR.EVar(freshSyntheticVar scope "privateThis")
+        yield Value(scope,obj)
+        let obj = r.V
+        let fn = JIR.EVar(freshSyntheticVar scope "privateFn")
+        if hasSpreadArgs args then
+            let init = [JIR.EAssign(receiver,obj);JIR.EAssign(fn,privateRead receiver i)]
+            yield! lowerSpreadArray r scope args
+            r.V <- JIR.ESequence(init @ [applyCall fn receiver r.V])
+        else
+            let init = [JIR.EAssign(receiver,obj);JIR.EAssign(fn,privateRead receiver i)]
+            yield CollectValues(scope,args)
+            r.V <- JIR.ESequence(init @ [JIR.ECall(fn,Some receiver,r.Values,JIR.CallKind.Plain,false)])
     | AST.EIntrinsic AST.ClassDefineMembers,[ctor;AST.EArray groups] ->
         yield Value(scope,ctor)
         let ctor = r.V
@@ -728,7 +766,7 @@ let private lowerCall r scope callee args = seq {
             let fn = JIR.EVar(freshSyntheticVar scope "spreadFn")
             let key = match callee with AST.EProperty(_,n) -> JIR.Named n | AST.EIndex(_,AST.EPrivateSymbol i) -> JIR.Private i | _ -> invalidOp "expected member"
             yield! lowerSpreadArray r scope args
-            r.V <- JIR.ESequence [JIR.EAssign(receiver,obj);JIR.EAssign(fn,JIR.ERead(receiver,key,false));applyCall fn receiver r.V]
+            r.V <- JIR.ESequence [JIR.EAssign(receiver,obj);JIR.EAssign(fn,readKey receiver key);applyCall fn receiver r.V]
         | AST.EIndex(obj,k) ->
             let receiver = JIR.EVar(freshSyntheticVar scope "spreadThis")
             let key = JIR.EVar(freshSyntheticVar scope "spreadKey")
@@ -783,8 +821,7 @@ let private leafCall scope callee args =
                 match leaf scope obj with
                 | ValueSome receiver ->
                     match key with
-                    | AST.EPrivateSymbol i ->
-                        ValueSome(JIR.ERead(receiver,JIR.Private i,false),Some receiver,JIR.CallKind.Method)
+                    | AST.EPrivateSymbol _ -> ValueNone
                     | _ ->
                         match leaf scope key with
                         | ValueSome k ->
@@ -810,9 +847,8 @@ let private lowerComplexValue r scope expr = seq {
         | AST.EProperty(obj,n) ->
             yield Value(scope,obj)
             r.V <- JIR.EDelete(r.V,JIR.Named n)
-        | AST.EIndex(obj,AST.EPrivateSymbol i) ->
-            yield Value(scope,obj)
-            r.V <- JIR.EDelete(r.V,JIR.Private i)
+        | AST.EIndex(_,AST.EPrivateSymbol _) ->
+            failwith "SyntaxError: Private fields can not be deleted"
         | AST.EIndex(obj,k) ->
             yield Value(scope,obj)
             let obj = r.V
@@ -1221,7 +1257,7 @@ let rec private runLowering initial : LowerResults =
                                 current <- ValueSome b
                 | AST.EUnary(op,_) -> r.V <- JIR.EUnary(op,r.V)
                 | AST.EProperty(_,n) -> r.V <- JIR.ERead(r.V,JIR.Named n,false)
-                | AST.EIndex(_,AST.EPrivateSymbol i) -> r.V <- JIR.ERead(r.V,JIR.Private i,false)
+                | AST.EIndex(_,AST.EPrivateSymbol i) -> r.V <- privateRead r.V i
                 | _ -> invalidOp "expected operand parent"
     push initial
     while work.Count <> 0 do

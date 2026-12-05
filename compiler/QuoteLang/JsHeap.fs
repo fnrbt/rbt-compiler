@@ -230,7 +230,16 @@ module IteratorIntrinsic =
     let originalEval = 24L
     let directEval = 25L
     let evalSyntaxThrower = 26L
-    let count = 27L
+    /// Private-name intrinsics (LangIntrinsicsRuntime; Ast.Intrinsic.PrivateGet ...).
+    let privateGet = 27L
+    let privateSet = 28L
+    let privateDefine = 29L
+    let privateDefineAccessor = 30L
+    let privateHas = 31L
+    /// The value a private field holding `undefined` stores: an empty hidden slot reads
+    /// as undefined and means "no such member".
+    let privateUndefined = 32L
+    let count = 33L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
