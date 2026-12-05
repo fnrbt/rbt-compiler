@@ -641,6 +641,12 @@ let private iterTakeExpr (source: Expr) (count: int) : Expr =
 let private intrinsicCall (intrinsic: Intrinsic) (args: Expr list) : Expr =
     ECall(EIntrinsic intrinsic, args)
 
+/// A binary expression; `#x in obj` is the private-name brand check.
+let private binaryExpr (op: BinOp) (left: Expr) (right: Expr) : Expr =
+    match op, left with
+    | In, EPrivateSymbol id -> intrinsicCall PrivateHas [right; EVar(privateNameBinding id)]
+    | _ -> EBinary(op, left, right)
+
 /// Only an ordinary call whose reference is the identifier `eval` is a
 /// candidate. Member, comma and optional calls retain the normal call form.
 /// The runtime checks the callee's identity after evaluating the arguments.
@@ -672,6 +678,96 @@ let private afterDirectives initializers body =
 /// nobody has touched `Function.prototype.call` or given `fn` a `call` of its own.
 let private callWithThis (fn: Expr) (thisArg: Expr) (args: Expr list) : Expr =
     ECall(EIntrinsic CallWithThis, fn :: thisArg :: args)
+
+/// A derived class constructor's `this`: a variable, because `super(...)` binds it to the
+/// object the parent constructor returned. `%` cannot start an identifier.
+let [<Literal>] private DerivedThis = "%this"
+let [<Literal>] private DerivedSuperResult = "%superResult"
+/// The derived class's instance field initializers as an arrow function (or undefined),
+/// run by `super(...)` on the bound `this`.
+let [<Literal>] private DerivedFieldInit = "%fieldInit"
+
+/// `typeof x === 'object' && x !== null || typeof x === 'function'` (x is evaluated more than once)
+let private isObjectExpr (x: Expr) =
+    EBinary(Or,
+        EBinary(And, EBinary(StrictEq, EUnary(TypeOf, x), EString "object"), EBinary(StrictNe, x, ENull)),
+        EBinary(StrictEq, EUnary(TypeOf, x), EString "function"))
+
+/// `super(...)` in a derived constructor, given the parent constructor expression and the
+/// call of it with `%this` as receiver: Construct(parent, args, newTarget), then
+/// BindThisValue, then the derived class's field initializers. The parent is called with
+/// the object `new` made for the derived class (its [[Prototype]] is newTarget.prototype),
+/// so an ordinary parent initializes that object; an object the parent returns becomes
+/// `this` instead. A built-in parent (not a page function: Error, Array, an HTMLElement)
+/// ignores its receiver and returns a new object made from its own prototype; that object
+/// gets the [[Prototype]] newTarget would have given it. An object a page function returns
+/// is kept as it is (it may be an existing instance). A second `super(...)` throws a
+/// ReferenceError after the parent ran, as BindThisValue does.
+let private derivedSuperCall (parent: Expr) (call: Expr) =
+    let r = EVar DerivedSuperResult
+    let t = EVar DerivedThis
+    let parentPrototype = EProperty(parent, "prototype")
+    let adopted =
+        ETernary(
+            EBinary(And,
+                EUnary(Not, EBuiltinCall("fn_is_page_function", [parent])),
+                EBinary(And,
+                    EBinary(StrictEq, EBuiltinCall("js_object_get_prototype_static", [r]), parentPrototype),
+                    EBinary(StrictNe, EBuiltinCall("js_object_get_prototype_static", [t]), parentPrototype))),
+            EComma [ EBuiltinCall("js_object_set_prototype_static", [r; EBuiltinCall("js_object_get_prototype_static", [t])]); r ],
+            r)
+    EComma [
+        EAssign(r, call)
+        ECall(EIntrinsic DerivedConstructorCheck, [EUnary(Not, EVar "%superCalled")])
+        EAssign(EVar "%superCalled", EBool true)
+        // An array a built-in parent returns is not bound: an array's [[Prototype]] cannot
+        // be set yet (Object.setPrototypeOf leaves it Array.prototype), so a subclass of
+        // Array keeps the object `new` made.
+        ETernary(
+            EBinary(And,
+                EBinary(And, isObjectExpr r, EBinary(StrictNe, r, t)),
+                EUnary(Not, EBinary(And,
+                                EUnary(Not, EBuiltinCall("fn_is_page_function", [parent])),
+                                EBuiltinCall("js_array_is_array_static", [r])))),
+            EAssign(t, adopted),
+            EUndefined)
+        EBinary(And, EVar DerivedFieldInit, ECall(EVar DerivedFieldInit, []))
+        t ]
+
+/// The declarations a derived constructor starts with. `fieldInits` are already rewritten
+/// for `%this`.
+let private derivedConstructorPrologue (fieldInits: Stmt list) =
+    [ SVar("%superCalled", Some(EBool false))
+      SVar(DerivedThis, Some EThis)
+      SVar(DerivedSuperResult, None)
+      SVar(DerivedFieldInit, Some(if List.isEmpty fieldInits then EUndefined else EArrowFunction([], fieldInits))) ]
+
+/// `return` in a derived constructor: `return;` returns `this` (and needs `super(...)` to
+/// have run); `return v` returns v when it is an object, else `this`. Only the
+/// constructor's own statements: functions and arrows live in expressions.
+let private derivedConstructorReturns (body: Stmt list) : Stmt list =
+    let check = ECall(EIntrinsic DerivedConstructorCheck, [EVar "%superCalled"])
+    let rec stmt s =
+        match s with
+        | SReturn None -> SReturn(Some(EComma [check; EVar DerivedThis]))
+        | SReturn(Some value) ->
+            let r = EVar DerivedSuperResult
+            SReturn(Some(EComma [EAssign(r, value); ETernary(isObjectExpr r, r, EComma [check; EVar DerivedThis])]))
+        | SBlock b -> SBlock(List.map stmt b)
+        | SSeq b -> SSeq(List.map stmt b)
+        | SIf(c, y, n) -> SIf(c, stmt y, Option.map stmt n)
+        | SWhile(c, b) -> SWhile(c, stmt b)
+        | SDoWhile(b, c) -> SDoWhile(stmt b, c)
+        | SFor(i, c, u, b) -> SFor(i, c, u, stmt b)
+        | SForIn(d, e, b) -> SForIn(d, e, stmt b)
+        | SForOf(d, e, b) -> SForOf(d, e, stmt b)
+        | SLabel(l, b) -> SLabel(l, stmt b)
+        | SWith(e, b) -> SWith(e, List.map stmt b)
+        | STry(b, binding, h, f) -> STry(List.map stmt b, binding, List.map stmt h, Option.map (List.map stmt) f)
+        | SSwitch(e, cases) -> SSwitch(e, [ for c in cases -> { c with Body = List.map stmt c.Body } ])
+        | other -> other
+    List.map stmt body
+
 
 /// [[GetPrototypeOf]] of an object, by builtin address (the code behind
 /// `Object.getPrototypeOf`).
@@ -1017,6 +1113,12 @@ and private parsePrimaryNested state = parseProduction {
         | TAsync -> return! parseAsyncFunctionExpr state
         | TClass -> return! parseClassExpr state
         | TSlash | TSlashAssign -> return! parseRegexLiteral state
+        | TPrivateIdent name when checkAt state 1 TIn ->
+            // `#x in obj`: the left operand of the brand check (binaryExpr).
+            advance state |> ignore
+            let id = resolvePrivateIdent name
+            noteReference state (privateNameBinding id)
+            return buildExpr state (fun () -> EPrivateSymbol id)
         | _ ->
             let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
             let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
@@ -1308,6 +1410,7 @@ and private parseDotSuffix state expr =
     | TPrivateIdent name ->
         advance state |> ignore
         let id = resolvePrivateIdent name
+        noteReference state (privateNameBinding id)
         buildAs state MemberShape (fun () -> EIndex(tree expr, EPrivateSymbol id))
     | _ ->
         let name = consumeIdentifierName state
@@ -1421,6 +1524,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
             | TPrivateIdent _ ->
                 let pn = match advance state with TPrivateIdent n -> n | _ -> ""
                 let sym = resolvePrivateIdent pn
+                noteReference state (privateNameBinding sym)
                 let access = buildAs state MemberShape (fun () -> EIndex(tree tmpVar, EPrivateSymbol sym))
                 let! body =
                     if check state TLParen then parseTask {
@@ -1628,12 +1732,12 @@ and private parseBinaryTail state first =
     match parseExp state with
     | Completed second ->
         if (tryBinaryOp (peek state)).IsNone then
-            Completed(buildExpr state (fun () -> EBinary(firstOp, tree first, tree second)))
+            Completed(buildExpr state (fun () -> binaryExpr firstOp (tree first) (tree second)))
         else parseBinaryRest state first firstOp firstPrecedence second
     | _ as pending ->
         parseTask.Bind(pending, fun second ->
             if (tryBinaryOp (peek state)).IsNone then
-                Completed(buildExpr state (fun () -> EBinary(firstOp, tree first, tree second)))
+                Completed(buildExpr state (fun () -> binaryExpr firstOp (tree first) (tree second)))
             else parseBinaryRest state first firstOp firstPrecedence second)
 
 and private parseBinaryRest state first firstOp firstPrecedence second = parseProduction {
@@ -1651,7 +1755,7 @@ and private parseBinaryRest state first firstOp firstPrecedence second = parsePr
             let op, _ = operators.[operatorIndex]
             operators.RemoveAt(operatorIndex)
             let leftIndex = operands.Count - 1
-            operands.[leftIndex] <- buildExpr state (fun () -> EBinary(op, tree operands.[leftIndex], tree right))
+            operands.[leftIndex] <- buildExpr state (fun () -> binaryExpr op (tree operands.[leftIndex]) (tree right))
         while next.IsSome do
             let struct(op, precedence) = next.Value
             advance state |> ignore
@@ -2802,8 +2906,10 @@ and private parseClassBody state className = parseTask {
     let mutable methods: (string * bool * bool * bool * string list * Stmt list) list = []
     let mutable staticMethods: (string * bool * bool * bool * string list * Stmt list) list = []
 
-    let mutable staticFields: (string * Expr) list = []
-    let mutable instanceFields: (string * Expr) list = []
+    // Field initializers in declaration order, public and private: (target -> statement),
+    // the target being `this` (instance) or the class (static).
+    let mutable staticFields: (Expr -> Stmt) list = []
+    let mutable instanceFields: (Expr -> Stmt) list = []
     let mutable computedMethods: (Expr * string list * Stmt list) list = []
     // Generator methods (`*name() {}`, `static *name() {}`, `*[expr]() {}`): which of
     // the entries above are generators.
@@ -2814,11 +2920,11 @@ and private parseClassBody state className = parseTask {
     let mutable staticComputedMethods: Set<int> = Set.empty
     // `constructor() {}` was written (an empty body is still an explicit constructor).
     let mutable hasExplicitConstructor = false
-    // Private fields/methods: (privateSymbolId, initExpr)
-    let mutable privateInstanceFields: (int * Expr) list = []
-    // Private methods: installed before any field initializer runs (a field may use one that is
+    // Private methods and accessors: (privateSymbolId, kind 0 method / 1 getter / 2 setter,
+    // function). Installed before any field initializer runs (a field may use one that is
     // declared after it: #i = this.#c.bind(this) ahead of #c() in MDN's script).
-    let mutable privateInstanceMethods: (int * Expr) list = []
+    let mutable privateInstanceMethods: (int * int * Expr) list = []
+    let mutable privateStaticMethods: (int * int * Expr) list = []
 
     while not (check state TRBrace) && not (atEnd state) do
         // Skip semicolons (empty statements in class body)
@@ -2856,17 +2962,21 @@ and private parseClassBody state className = parseTask {
         // Check for private field/method
         let nameInfo = currentTokenInfo state
         let isPrivate = match peek state with TPrivateIdent _ -> true | _ -> false
-        let privateSymId: int option = if isPrivate then match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None else None
+        let memberPrivateId: int option = if isPrivate then match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None else None
         let methodName =
             if isPrivate then "privateDummy"  // dummy, not used
             else consumeLiteralPropertyName state
-        // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
-        let (actualName, isGetter, isSetter) =
-            if not isAsync && not isGenerator && isAccessorPrefix nameInfo && isLiteralPropertyName (peek state) then
+        // Check for getter/setter: get propName() { ... } / set propName(x) { ... } / get #x() { ... }
+        let (actualName, isGetter, isSetter, privateSymId) =
+            if not isAsync && not isGenerator && not isPrivate && isAccessorPrefix nameInfo && isLiteralPropertyName (peek state) then
                 let propName = consumeLiteralPropertyName state
-                (propName, methodName = "get", methodName = "set")
+                (propName, methodName = "get", methodName = "set", None)
+            elif not isAsync && not isGenerator && not isPrivate && isAccessorPrefix nameInfo
+                 && (match peek state with TPrivateIdent _ -> true | _ -> false) then
+                let id = match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None
+                ("privateDummy", methodName = "get", methodName = "set", id)
             else
-                (methodName, false, false)
+                (methodName, false, false, memberPrivateId)
         // Check for class field (= expr or ; or } after name, not method with parentheses)
         if not (isGetter || isSetter || isAsync || isGenerator) &&
            (check state TAssign || check state TSemi || check state TRBrace ||
@@ -2881,21 +2991,27 @@ and private parseClassBody state className = parseTask {
                 ignore (matchTok state TSemi) // optional semicolon
             if eager then
                 let value = defaultArg value EUndefined
-                match privateSymId with
-                | Some id ->
-                    privateInstanceFields <- privateInstanceFields @ [(id, value)]
-                | None ->
-                    if isStatic then
-                        staticFields <- staticFields @ [(actualName, value)]
-                    else
-                        instanceFields <- instanceFields @ [(actualName, value)]
+                let init =
+                    match privateSymId with
+                    | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); value])
+                    | None -> fun (target: Expr) -> SExpr(EAssign(EProperty(target, actualName), value))
+                if isStatic then staticFields <- staticFields @ [init]
+                else instanceFields <- instanceFields @ [init]
         else
             let! parameters', body' = methodBody memberStart
             if eager then
                 // Class code is strict: a method called without a receiver sees `this`
                 // undefined, not the global object.
                 let body' = if actualName = "constructor" then body' else SUseStrict :: body'
-                if actualName = "constructor" then
+                if privateSymId.IsSome then
+                    // Private method or accessor: kept in the object's (or for a static one,
+                    // the class's) hidden storage, see Intrinsic.PrivateDefine.
+                    let id = privateSymId.Value
+                    let funcExpr = if isAsync then EAsyncFunction(None, parameters', body') else EFunction(None, parameters', body')
+                    let kind = if isGetter then 1 elif isSetter then 2 else 0
+                    if isStatic then privateStaticMethods <- privateStaticMethods @ [(id, kind, funcExpr)]
+                    else privateInstanceMethods <- privateInstanceMethods @ [(id, kind, funcExpr)]
+                elif actualName = "constructor" then
                     constructorParams <- parameters'
                     constructorBody <- body'
                     hasExplicitConstructor <- true
@@ -2903,14 +3019,8 @@ and private parseClassBody state className = parseTask {
                     if isGenerator then generatorStaticMethods <- Set.add actualName generatorStaticMethods
                     staticMethods <- staticMethods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
                 else
-                    if isGenerator && privateSymId.IsNone then generatorMethods <- Set.add actualName generatorMethods
-                    match privateSymId with
-                    | Some id ->
-                        // Private method: emit as computed-key field initialized to function
-                        let funcExpr = if isAsync then EAsyncFunction(None, parameters', body') else EFunction(None, parameters', body')
-                        privateInstanceMethods <- privateInstanceMethods @ [(id, funcExpr)]
-                    | None ->
-                        methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
+                    if isGenerator then generatorMethods <- Set.add actualName generatorMethods
+                    methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
 
     expect state TRBrace
     let privateNames = ParserThreadState.PrivateSymbolMap
@@ -2938,21 +3048,25 @@ and private parseClassBody state className = parseTask {
         let superConstructor = prototypeOfExpr classHome
         let superCalledFlag = "%superCalled"
         let rewriteSuperInBodyWith inStatic body =
-            if parentClass.IsSome then rewriteClassSuper homeName inStatic body else body
+            if parentClass.IsSome then rewriteClassSuper homeName inStatic 0 body else body
         let rewriteSuperInBody body = rewriteSuperInBodyWith false body
 
         // Prepend instance field initializers to constructor body: this.field = value
-        let instanceFieldInits =
-            instanceFields |> List.map (fun (name, value) ->
-                SExpr(EAssign(EProperty(EThis, name), value)))
-        // Private field initializers: this[EPrivateSymbol(id)] = value (symbol-keyed)
-        let privateFieldInits =
-            privateInstanceFields |> List.map (fun (id, value) ->
-                SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
-        let privateMethodInits =
-            privateInstanceMethods |> List.map (fun (id, value) ->
-                SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
-        let fieldInits = privateMethodInits @ instanceFieldInits @ privateFieldInits
+        let instanceFieldInits = instanceFields |> List.map (fun init -> init EThis)
+        // Private methods and accessors: one definition per name (a getter and a setter
+        // of the same name are one accessor).
+        let privateMethodDefs (target: Expr) (members: (int * int * Expr) list) =
+            let ids = members |> List.map (fun (id, _, _) -> id) |> List.distinct
+            [ for id in ids do
+                let ofKind k = members |> List.tryPick (fun (i, kind, f) -> if i = id && kind = k then Some f else None)
+                match ofKind 0 with
+                | Some fn -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); fn])
+                | None ->
+                    let getter = defaultArg (ofKind 1) EUndefined
+                    let setter = defaultArg (ofKind 2) EUndefined
+                    SExpr(intrinsicCall PrivateDefineAccessor [target; EVar(privateNameBinding id); getter; setter]) ]
+        let privateMethodInits = privateMethodDefs EThis privateInstanceMethods
+        let fieldInits = privateMethodInits @ instanceFieldInits
 
         let fullBody =
             match parentClass with
@@ -2963,17 +3077,23 @@ and private parseClassBody state className = parseTask {
                 let restName = ImplicitConstructorArguments
                 constructorParams <- ["..." + restName]
                 // (`constructorBody` holds nothing but the class's source span here.)
-                constructorBody @ fieldInits @ [ SExpr(EBuiltinCall("fn_apply", [superConstructor; EThis; EVar restName])) ]
+                constructorBody
+                @ derivedConstructorPrologue (rewriteClassSuper homeName false 1 fieldInits)
+                @ [ SExpr(derivedSuperCall superConstructor
+                            (EBuiltinCall("fn_apply", [superConstructor; EVar DerivedThis; EVar restName])))
+                    SReturn(Some(EVar DerivedThis)) ]
             | Some _ ->
                 // A derived constructor must have called `super(...)` by the time it
-                // finishes. (Reading `this` before the call is not detected.)
-                [ SVar(superCalledFlag, Some(EBool false)) ]
-                @ fieldInits
-                @ rewriteSuperInBody constructorBody
+                // finishes. (Reading `this` before the call is not detected.) Its `this`
+                // is what the parent constructor returned (`%this`), which is also what
+                // it returns, unless it returns another object itself.
+                derivedConstructorPrologue (rewriteClassSuper homeName false 1 fieldInits)
+                @ derivedConstructorBody homeName constructorBody
                 @ [ SIf(
                         EUnary(Not, EVar superCalledFlag),
                         SExpr(intrinsicCall DerivedConstructorCheck [EVar superCalledFlag]),
-                        None) ]
+                        None)
+                    SReturn(Some(EVar DerivedThis)) ]
             | None ->
                 // A class constructor cannot be called without `new`. A derived class
                 // gets the same check from the base class its `super(...)` reaches.
@@ -3060,14 +3180,14 @@ and private parseClassBody state className = parseTask {
 
         // Static field initializers: ClassName.field = value
         let staticFieldStmts =
-            staticFields |> List.map (fun (name, value) ->
-                SExpr(EAssign(EProperty(classHome, name), value)))
+            privateMethodDefs classHome privateStaticMethods
+            @ (staticFields |> List.map (fun init -> init classHome))
 
-        // Private names are represented directly by their ids in expressions; the
-        // corresponding parser-generated declarations are local temporaries.
+        // Each evaluation of the class body allocates a fresh runtime id for every private
+        // name it declares (Intrinsic.PrivateNameAlloc); `#x` reads its binding.
         let privateSymbolDecls =
             privateNames |> Map.toList |> List.map (fun (_name, id) ->
-                SSyntheticDecl(sprintf "%%%%private_%d" id, ENumber(float id)))
+                SSyntheticDecl(privateNameBinding id, intrinsicCall PrivateNameAlloc []))
 
         let allStmts =
             privateSymbolDecls
@@ -3078,26 +3198,44 @@ and private parseClassBody state className = parseTask {
 
         return allStmts
 }
-and private rewriteClassSuper homeName inStatic body =
+and private rewriteClassSuper homeName inStatic (derived: int) body =
+    let derivedCtor = derived > 0
     let classHome = EVar homeName
     let ctor = prototypeOfExpr classHome
     let home = if inStatic then ctor else prototypeOfExpr (EProperty(classHome,"prototype"))
+    // In a derived constructor `this` is the variable `%this`: `super(...)` binds it to
+    // what the parent constructor returned (see derivedSuperCall). Arrow functions see
+    // the same variable; other functions have their own `this` and are not visited.
+    let thisExpr = if derivedCtor then EVar DerivedThis else EThis
     let rewrite original rebuilt =
         match original, rebuilt with
-        | StmtNode(SDeferredBody span), _ when List.contains "super" span.References ->
+        | StmtNode(SDeferredBody span), _ when List.contains "super" span.References || (derivedCtor && span.UsesThis) ->
             let refs = span.References |> List.filter ((<>) "super")
-            StmtNode(SDeferredBody { span with SuperHome = Some(homeName,inStatic); UsesThis = true
-                                               References = homeName :: "%superCalled" :: refs })
+            let extra = if derivedCtor then [ DerivedThis; DerivedSuperResult; DerivedFieldInit ] else []
+            StmtNode(SDeferredBody { span with SuperHome = Some(homeName,inStatic,(if derivedCtor then 1 else 0)); UsesThis = true
+                                               References = homeName :: "%superCalled" :: extra @ refs })
+        | ExprNode EThis, _ when derivedCtor -> ExprNode thisExpr
         | ExprNode(ECall(EVar "super", _)), ExprNode(ECall(_,args)) ->
-            ExprNode(EComma [callWithThis ctor EThis args; EAssign(EVar "%superCalled",EBool true); EThis])
+            if derivedCtor then ExprNode(derivedSuperCall ctor (callWithThis ctor thisExpr args))
+            else ExprNode(EComma [callWithThis ctor EThis args; EAssign(EVar "%superCalled",EBool true); EThis])
         | ExprNode(ECall(EProperty(EVar "super",m),_)), ExprNode(ECall(_,args)) ->
-            ExprNode(callWithThis (EProperty(home,m)) EThis args)
+            ExprNode(callWithThis (EProperty(home,m)) thisExpr args)
         | ExprNode(ECall(EIndex(EVar "super",_),_)), ExprNode(ECall(EIndex(_,key),args)) ->
-            ExprNode(callWithThis (EIndex(home,key)) EThis args)
+            ExprNode(callWithThis (EIndex(home,key)) thisExpr args)
         | ExprNode(EProperty(EVar "super",p)), _ -> ExprNode(EProperty(home,p))
         | ExprNode(EIndex(EVar "super",_)), ExprNode(EIndex(_,key)) -> ExprNode(EIndex(home,key))
         | _ -> rebuilt
     rewriteStmts rewrite true body
+/// A derived constructor's own statements: `super` and `this` rewritten, and its
+/// `return` statements. A body the lazy parser saved is marked to get the same when it is
+/// parsed.
+and private derivedConstructorBody homeName body =
+    rewriteClassSuper homeName false 1 body
+    |> List.map (function
+        | SDeferredBody span -> SDeferredBody { span with SuperHome = Some(homeName,false,2); UsesThis = true
+                                                          References = homeName :: "%superCalled" :: DerivedThis :: DerivedSuperResult :: DerivedFieldInit :: span.References }
+        | stmt -> stmt)
+    |> derivedConstructorReturns
 /// Re-enter at the grammar production that certified this body, in its original
 /// lexical context. Child headers are parsed normally; their body intervals are
 /// consumed by parseFunctionBody without producing their syntax a second time.
@@ -3121,7 +3259,10 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
                 stmts
         expect state TEof
         if traceDeferredBodies then traceDeferredBody "materialized" span
-        match span.SuperHome with Some(home,stat) -> rewriteClassSuper home stat body | None -> body
+        match span.SuperHome with
+        | Some(home,_,2) -> rewriteClassSuper home false 1 body |> derivedConstructorReturns
+        | Some(home,stat,derived) -> rewriteClassSuper home stat derived body
+        | None -> body
     finally
         ParserThreadState.PrivateScopeCounter <- saved
         ParserThreadState.PrivateSymbolMap <- names

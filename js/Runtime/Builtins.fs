@@ -1124,6 +1124,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let stringPrimitiveProtoGuardId = ICGuardSentinel.StringPrimitivePrototype
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let functionPrototypeICGuardId = ICGuardSentinel.FunctionPrototype
+    let ownAccessorICGuardId = ICGuardSentinel.OwnAccessor
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
 
@@ -1158,7 +1159,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
             let icAddrOk = if icDataAddr >= icDataBase && (icDataAddr + icDataSlotSize) <= icDataEnd then 1L else 0L
 
-            let cacheOwnData (shapeId: int64) (byteOffset: int64) =
+            // An own shape slot: data (guard 0) or an accessor whose getter the slot holds
+            // (guard OwnAccessor).
+            let cacheOwnSlot (shapeId: int64) (byteOffset: int64) (guard: int64) =
                 if icAddrOk <> 0L then
                     let mutable entryCount = int64 (load32int(icDataAddr + icEntryCountOffset))
                     if entryCount < 0L || entryCount > 4L then entryCount <- 0L
@@ -1193,7 +1196,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     let entry0 = icDataAddr + icEntry0Offset
                     store64i entry0 shapeId |> ignore
                     store32i(entry0 + 8L) (int32 byteOffset) |> ignore
-                    store32i(entry0 + 12L) 0 |> ignore
+                    store32i(entry0 + 12L) (int32 guard) |> ignore
                     let state =
                         if entryCount <= 0L then 0L
                         elif entryCount = 1L then 1L
@@ -1655,7 +1658,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 if (shapeFlags &&& 1L) = 1L then load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L) else Val 0
             if propHash = protoNameHash && (shapeFlags &&& 1L) = 1L && (shapeFlags &&& 2L) = 0L then
                 let protoVal = int64 (load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L))
-                cacheOwnData shapeIdRaw 8L
+                cacheOwnSlot shapeIdRaw 8L 0L
                 bumpCounter icSlowOwnShapeHitCounterAddr
                 protoVal
             elif (shapeFlags &&& 2L) <> 0L then
@@ -1739,12 +1742,14 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     // Getter property: store fn+this in context, return sentinel
                     store64i(ctxAddr + accessorGetterFnOffset) ownFound |> ignore
                     store64i(ctxAddr + accessorThisObjOffset) (int64 obj) |> ignore
-                    // DON'T cache IC for getter properties
+                    // Cached as an own accessor: a hit reads the getter from the slot.
+                    if ownFound > 0L && (ownFound &&& 7L) = 0L then
+                        cacheOwnSlot shapeIdRaw ownByteOff ownAccessorICGuardId
                     bumpCounter icSlowAccessorHitCounterAddr
                     0x7L  // accessor sentinel (tag 7, Reserved2)
                 else
                     // Cache as own-property IC hit
-                    cacheOwnData shapeIdRaw ownByteOff
+                    cacheOwnSlot shapeIdRaw ownByteOff 0L
                     bumpCounter icSlowOwnShapeHitCounterAddr
                     ownFound
             else
@@ -1839,8 +1844,29 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 // Not found in this proto's shape — check its dynamic map.
                                 let dynP = objDynMapRead (toOffset nextAbs) icPropNameStr obj
                                 if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
-                                    // Dynamic metadata and values can change independently of
-                                    // the receiver's shape; do not cache a prototype value.
+                                    // Cached like a shape hit on a prototype, under the chain's
+                                    // validity cell: every change to a dynamic map zeroes the
+                                    // owner's shape cell (objDynMapSet: insert, update, delete;
+                                    // objDynMapSetFlags; the write ICs' ic_try_set_own_dynmap*),
+                                    // so a cached value or getter is current while the cell lives.
+                                    let rpGuard = int64 receiverProtoGuard
+                                    let cacheable =
+                                        icAddrOk <> 0L
+                                        && ownDeleted = 0L
+                                        && rpGuard > 0L
+                                        && (rpGuard &&& 7L) = 0L
+                                        && int64 (load32i(ptr + objDynMapRefOffsetIC)) = 0L
+                                    if cacheable then
+                                        if int64 dynP = 7L then
+                                            let getterFn = load64i(ctxAddr + accessorGetterFnOffset)
+                                            if getterFn > 0L && (getterFn &&& 7L) = 0L && getterFn < 0x80000000L then
+                                                let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
+                                                if cellIdx > 0L then
+                                                    cacheEntry0 shapeIdRaw getterFn cellIdx rpGuard 1L
+                                        else
+                                            let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
+                                            if cellIdx > 0L then
+                                                cacheEntry0 shapeIdRaw (int64 dynP) cellIdx rpGuard 0L
                                     protoResult <- dynP
                                     protoFound <- 1L
                                     bumpCounter icSlowProtoDynHitCounterAddr
@@ -2257,6 +2283,10 @@ let createICTrySetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                                     if flagsOk = 0L then
                                                         0L
                                                     else
+                                                        // A prototype read may cache this value under the owner's validity cell.
+                                                        let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
+                                                        if cellIdx > 0L then
+                                                            ptr<int32> (((ctx .*-> fun c -> c.ValidityCellBase) |> deref) + cellIdx) *<- 0
                                                         ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
                                                         1L
     @>
@@ -2565,6 +2595,10 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                             if flagsOk = 0L then
                                                                 0L
                                                             else
+                                                                // A prototype read may cache this value under the owner's validity cell.
+                                                                let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
+                                                                if cellIdx > 0L then
+                                                                    ptr<int32> (((ctx .*-> fun c -> c.ValidityCellBase) |> deref) + cellIdx) *<- 0
                                                                 ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
                                                                 1L
     @>
@@ -2777,6 +2811,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let nextValidityCellOffsetGc = Js.Runtime.Context.ContextOffsets.NextValidityCell
     let validityCellLimitOffsetGc = Js.Runtime.Context.ContextOffsets.ValidityCellLimit
     let validityCellIdxFieldOffsetGc = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    // An own-accessor entry holds a slot offset, not a reference (the getter is read live).
+    let ownAccessorICGuardIdGc = ICGuardSentinel.OwnAccessor
     let gcPauseRingBase = gcPauseRingAddr
     let gcPauseRecordBytes = int64 (GcPauseRecordWords * 8)
     let gcPauseCapacity = int64 GcPauseRecordCapacity
@@ -3665,14 +3701,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let cached =
                     if guard = ownDynMapICGuardId then int64 (load32i (entryAddr + 4L))
                     else int64 (load32i (entryAddr + 8L))
-                guard <> 0L && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
+                guard <> 0L && guard <> ownAccessorICGuardIdGc && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
             // An inherited Entry0 also keeps the receiver's [[Prototype]] at payload+24 as
             // its guard: a young prototype moves, and another object could later be
             // allocated at its old address and pass the guard.
             let rec gcReceiverProtoYoung (payloadAddr: int64) (youngLimit: int64) : bool =
                 let guard = int64 (load32i (payloadAddr + 20L))
                 let proto = int64 (load32i (payloadAddr + 24L))
-                guard <> 0L && guard <> ownDynMapICGuardId && proto > 0L && (proto &&& 7L) = 0L && proto < youngLimit
+                guard <> 0L && guard <> ownDynMapICGuardId && guard <> ownAccessorICGuardIdGc && proto > 0L && (proto &&& 7L) = 0L && proto < youngLimit
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
             let mutable ici = 0L
@@ -11351,6 +11387,13 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let inOrig = origAddr "js_in"
     let definePropertyOrig = origAddr "js_object_define_property"
     let deletePropertyOrig = origAddr "reflect_delete_property"
+    let instanceofOrig = origAddr "js_instanceof"
+    // The [[GetPrototypeOf]] that follows Proxy traps (createProxyPropertyDefaultBuiltins).
+    let getPrototypeAddr = origAddr "js_object_get_prototype_static"
+    let notAddr = origAddr "js_not"
+    let realmIntrinsicsOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics * 8L
+    let functionHasInstanceIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.functionHasInstance
     defineBuiltins <@
         /// The heap ref a value currently forwards to (non-heap values unchanged).
         let coerce_liveBits (bits: int64) =
@@ -11694,6 +11737,73 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 let k = coerce_toPropertyKey key
                 callIndirect2 deletePropertyOrig (int64 obj) (int64 k)
 
+        // ---- instanceof ----
+        /// `obj instanceof ctor` (InstanceofOperator): a callable ctor[@@hasInstance] other
+        /// than the original Function.prototype[@@hasInstance] decides (its result made a
+        /// boolean); otherwise ctor must be callable and OrdinaryHasInstance answers. The
+        /// original builtin walks ordinary prototype chains; when it says no, the chain is
+        /// walked again through [[GetPrototypeOf]], which follows Proxy traps.
+        let instanceof_isCallable (value: Val) =
+            let mutable bits = coerce_liveBits (int64 value)
+            let mutable guard = 0L
+            let mutable answer = false
+            let mutable finished = false
+            while not finished && guard < 64L do
+                if coerce_heapTag bits = 3L then
+                    answer <- true
+                    finished <- true
+                else
+                    let target = callIndirect1 proxyGetTargetAddr bits
+                    if target = 3L then finished <- true
+                    else
+                        bits <- coerce_liveBits target
+                        guard <- guard + 1L
+            answer
+
+        let instanceof_originalHasInstance () =
+            let realm = coerce_liveBits (load64i (contextBase() + realmIntrinsicsOffset))
+            if coerce_heapTag realm <> 4L then 0L
+            else coerce_liveBits (int64 (load32i (realm + QMarkers.heapBase() + 8L + functionHasInstanceIndex * 4L)))
+
+        let js_instanceof (obj: Val) (ctor: Val) =
+            if not (coerce_isObject (int64 ctor)) then
+                coerce_typeError 7
+            else
+                // A Proxy's `get` trap is handed the symbol itself (Symbol.hasInstance, the
+                // well-known symbol immediate 4), not its internal key string.
+                let hasInstance =
+                    if callIndirect1 proxyGetTargetAddr (int64 ctor) <> 3L then
+                        Val (int32 (callIndirect2 jsGetByValAddr (int64 ctor) ((4L <<< 3) ||| 6L)))
+                    else Val (int32 (callIndirect2 namedGet (int64 ctor) (int64 (Str.literal "@@4"))))
+                if int64 hasInstance <> 3L && int64 hasInstance <> 2L
+                   && coerce_liveBits (int64 hasInstance) <> instanceof_originalHasInstance () then
+                    if not (instanceof_isCallable hasInstance) then
+                        coerce_typeError 6
+                    else
+                        let args = Arr.create 1L
+                        Arr.set args 0L obj
+                        let array = Arr.finish args
+                        let answer = callIndirect3 fnApplyAddr (coerce_liveBits (int64 hasInstance)) (coerce_liveBits (int64 ctor)) (int64 array)
+                        callIndirect1 notAddr (callIndirect1 notAddr answer)
+                elif not (instanceof_isCallable ctor) then
+                    coerce_typeError 6
+                else
+                    let fast = callIndirect2 instanceofOrig (int64 obj) (int64 ctor)
+                    if fast = int64 jsTrue || not (coerce_isObject (int64 obj)) then fast
+                    else
+                        let prototype = Val (int32 (callIndirect2 namedGet (int64 ctor) (int64 (Str.literal "prototype"))))
+                        if not (coerce_isObject (int64 prototype)) then fast
+                        else
+                            let mutable current = Val (int32 (callIndirect1 getPrototypeAddr (int64 obj)))
+                            let mutable found = false
+                            let mutable guard = 0L
+                            while not found && coerce_isObject (int64 current) && guard < 100000L do
+                                if coerce_liveBits (int64 current) = coerce_liveBits (int64 prototype) then found <- true
+                                else
+                                    current <- Val (int32 (callIndirect1 getPrototypeAddr (int64 current)))
+                                    guard <- guard + 1L
+                            if found then int64 jsTrue else int64 jsFalse
+
         /// Object.defineProperty, and through it the members of a class body and the
         /// accessors / computed data of object literals (LangIntrinsicsRuntime).
         let js_object_define_property (thisArg: Val) (obj: Val) (key: Val) (desc: Val) =
@@ -11713,6 +11823,8 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
     let getTargetAddr = origAddr "proxy_get_target"
     let getHandlerAddr = origAddr "proxy_get_handler"
     let notAddr = origAddr "js_not"
+    let objGetPrototypeOrig = origAddr "obj_get_prototype"
+    let getPrototypeStaticOrig = origAddr "js_object_get_prototype_static"
     defineBuiltins <@
         let proxy_default_trap (handler: Val) (name: Val) : Val =
             let result = obj_get_by_name handler name
@@ -11749,6 +11861,33 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
 
         let js_in (key: Val) (obj: Val) =
             proxy_default_property obj key (Str.literal "has") inOrig 0L
+
+        /// [[GetPrototypeOf]]: a Proxy's `getPrototypeOf` trap, called with the target
+        /// (no trap: the target's), an ordinary object's own [[Prototype]] (`ordinaryAddr`).
+        let proxy_get_prototype (obj: Val) (ordinaryAddr: int64) =
+            let mutable source = obj
+            let mutable finished = false
+            let mutable answer = int64 jsUndefined
+            while not finished do
+                let target = Val (int32 (callIndirect1 getTargetAddr (int64 source)))
+                if int64 target = 3L then
+                    answer <- callIndirect1 ordinaryAddr (int64 source)
+                    finished <- true
+                else
+                    let handler = Val (int32 (callIndirect1 getHandlerAddr (int64 source)))
+                    let trap = proxy_default_trap handler (Str.literal "getPrototypeOf")
+                    if int64 trap = 3L || int64 trap = 2L then source <- target
+                    else
+                        let args = Arr.create 1L
+                        Arr.set args 0L target
+                        let array = Arr.finish args
+                        answer <- callIndirect3 fnApplyAddr (int64 trap) (int64 handler) (int64 array)
+                        finished <- true
+            answer
+
+        let obj_get_prototype (obj: Val) = proxy_get_prototype obj objGetPrototypeOrig
+
+        let js_object_get_prototype_static (obj: Val) = proxy_get_prototype obj getPrototypeStaticOrig
 
         let reflect_delete_property (obj: Val) (key: Val) =
             proxy_default_property obj key (Str.literal "deleteProperty") deleteOrig 1L

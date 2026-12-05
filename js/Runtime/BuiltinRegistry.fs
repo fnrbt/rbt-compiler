@@ -7460,6 +7460,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         arrayBufferTagBits
                     elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand = mkSmi 1 then
                         Str.literal "[object DataView]"
+                    elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.errorData = mkSmi 1 then
+                        Str.literal "[object Error]"
                     else Str.literal "[object Object]"
             let tag = int32 obj &&& 7
             if tag = 1 then Str.literal "[object Number]"
@@ -7732,6 +7734,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             bufferTag
                         elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand = mkSmi 1 then
                             Str.literal "[object DataView]"
+                        elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.errorData = mkSmi 1 then
+                            Str.literal "[object Error]"
                         else Str.literal "[object Object]"
                 elif heapTag = 3L then Str.literal "[object Function]" // Function
                 elif heapTag = 4L then Str.literal "[object Array]"   // Array
@@ -9089,6 +9093,26 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif which = 3 then mkSmi 4
                 elif kind = 1L then nameOf fn
                 else mkSmi (int32 (lengthOf fn))
+        @>
+
+        // fn_is_page_function(fn): true when `fn` is a function compiled from page source (magic
+        // 0x42 with fewer than 6 slots: not a bound function, not a runtime function 0x43),
+        // else false. `super(...)` (js/Lang/Parser.fs derivedSuperCall) gives an object a
+        // parent constructor returns the derived prototype only when the parent is not one:
+        // a built-in called as a function makes its object from its own prototype, a page
+        // function's returned object is returned as it is.
+        define "fn_is_page_function" <@ fun (fn: Val) ->
+            if (int32 fn &&& 7) <> 0 || int32 fn = 0 then Val 4
+            else
+                let mutable a = toAbsolute fn
+                let mutable t = load8i a
+                while t = 7L do
+                    a <- toAbsolute (load32i(a + 4L))
+                    t <- load8i a
+                if t <> 3L then Val 4
+                else
+                    let packed = int64 (load32i a)
+                    if ((packed >>> 8) &&& 0xFFL) = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then Val 5 else Val 4
         @>
 
         // fn_meta_set([fn, name, length]): give a runtime function its intrinsic name

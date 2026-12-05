@@ -772,8 +772,10 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.functionValue reflectSet (JsHeap.nameLiteral "set"))
         if isObjectLike functionProto then
             // Not writable, not enumerable, not configurable.
-            JsHeap.defineOwnData functionProto (JsHeap.nameLiteral "@@4")
-                (JsHeap.functionValue functionHasInstance (JsHeap.nameLiteral "[Symbol.hasInstance]")) |> ignore
+            let hasInstance = JsHeap.functionValue functionHasInstance (JsHeap.nameLiteral "[Symbol.hasInstance]")
+            JsHeap.defineOwnData functionProto (JsHeap.nameLiteral "@@4") hasInstance |> ignore
+            JsHeap.arraySet (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics)
+                JsHeap.IteratorIntrinsic.functionHasInstance hasInstance |> ignore
             JsHeap.setOwnPropertyFlagsByValue functionProto (JsHeap.stringLiteral "@@4") 0L |> ignore
         if isObjectLike promiseCtor then
             defineMethodByValue promiseCtor (JsHeap.nameLiteral "try") (JsHeap.stringLiteral "try")

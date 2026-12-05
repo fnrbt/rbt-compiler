@@ -586,6 +586,7 @@ let private javaScriptBuiltinRootArgs =
             at [0; 2] [ "method_str_padStart"; "method_str_padEnd" ]
             // Function
             all [ "fn_apply"; "fn_apply_protected" ]
+            at [0] [ "fn_is_page_function" ]
             // Promise
             at [0] [ "promise_get_state_any"; "promise_get_value_any" ]
             // RegExp
