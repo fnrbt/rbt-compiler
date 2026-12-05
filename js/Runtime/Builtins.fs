@@ -11602,6 +11602,12 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let realmIntrinsicsOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics * 8L
     let functionHasInstanceIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.functionHasInstance
+    let privateGetIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateGet
+    let privateSetIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateSet
+    let privateUndefinedIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateUndefined
+    let privateValueSlotBase = Js.QuoteLang.LangIntrinsicsRuntime.PrivateSlot.value
+    let privateIcBase = int64 (HiddenSlotICLayout.EntryCapacity - HiddenSlotICLayout.PrivateFieldEntries)
+    let privateIcMask = int64 (HiddenSlotICLayout.PrivateFieldEntries - 1)
     defineBuiltins <@
         /// The heap ref a value currently forwards to (non-heap values unchanged).
         let coerce_liveBits (bits: int64) =
@@ -11933,6 +11939,17 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if target <> 3L then callIndirect3 jsSetByValAddr (int64 obj) (int64 k) (int64 value)
             else callIndirect3 setByValOrig (int64 obj) (int64 k) (int64 value)
 
+        // The Get / Set of a computed key that invoke accessors and dispatch proxy traps
+        // (the HL tier's `o[k]`, `o[k] = v`): an object key is converted to its property
+        // key first, after the value was evaluated, as on the baseline tier.
+        let js_get_by_val (obj: Val) (key: Val) =
+            let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
+            callIndirect2 jsGetByValAddr (int64 obj) (int64 k)
+
+        let js_set_by_val (obj: Val) (key: Val) (value: Val) =
+            let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
+            callIndirect3 jsSetByValAddr (int64 obj) (int64 k) (int64 value)
+
         let js_in (key: Val) (obj: Val) =
             if not (coerce_keyIsObject key) then callIndirect2 inOrig (int64 key) (int64 obj)
             else
@@ -12020,7 +12037,105 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 let k = coerce_toPropertyKey key
                 callIndirect4 definePropertyOrig (int64 thisArg) (int64 obj) (int64 k) (int64 desc)
 
-        js_object_define_property
+        /// An entry of the realm-intrinsics array (its current address).
+        let private_realmEntry (index: int64) =
+            let realm = coerce_liveBits (load64i (contextBase() + realmIntrinsicsOffset))
+            coerce_liveBits (int64 (load32i (realm + QMarkers.heapBase() + 8L + index * 4L)))
+
+        /// The hidden slot of the private field with runtime id `id` (a Smi), 0 for anything else.
+        let private_valueSlot (id: Val) =
+            if (int64 id &&& 7L) = 1L && int32 id > 0 then privateValueSlotBase + int64 (int32 id >>> 3) else 0L
+
+        /// The hidden storage (its live heap offset) of an ordinary object, 0 for anything
+        /// else (a primitive; a function, array or RegExp, whose private members the realm's
+        /// privateGet / privateSet reach through their companion).
+        let private_storage (obj: Val) : int64 =
+            let bits = coerce_liveBits (int64 obj)
+            if bits = 0L || (bits &&& 7L) <> 0L then 0L
+            else
+                let hdr = heapPtr<JsObjectHeader> bits
+                if int64 (JsObject.packed hdr &&& 0xFF) <> 2L then 0L
+                else
+                    let hidden = coerce_liveBits (int64 ((JsObject.hiddenStorageSlot hdr .*-> fun slot -> slot.Value) |> deref))
+                    if hidden = 0L || (hidden &&& 7L) <> 0L then 0L
+                    elif int64 (JsObject.packed (heapPtr<JsObjectHeader> hidden) &&& 0xFF) <> 2L then 0L
+                    else hidden
+
+        /// The dense index of hidden slot `slot` in `storage`, -1 when it has none. A hidden
+        /// shape never changes, so (shape, slot) -> index is cached: one entry per private
+        /// name, in the part of the hidden-slot inline-cache table kept for them
+        /// (HiddenSlotICLayout.PrivateFieldEntries).
+        let private_denseIndex (storage: int64) (slot: int64) : int64 =
+            let storageHdr = heapPtr<JsObjectHeader> storage
+            let shapeId = int64 (JsObject.shapeId storageHdr)
+            let entry = hiddenSlotICEntry (privateIcBase + (slot &&& privateIcMask))
+            let cachedShape = (entry .*-> fun e -> e.CachedShapeId) |> deref
+            let cachedSlot = (entry .*-> fun e -> e.SlotId) |> deref
+            let dense =
+                if cachedShape = shapeId && cachedSlot = slot then
+                    (entry .*-> fun e -> e.DenseIndex) |> deref
+                else
+                    let shapeCount = hiddenShapeCountPtr() |> deref
+                    let mutable cur = shapeId
+                    let mutable found = -1L
+                    while found < 0L && cur <> 0L && cur <> HiddenShapeLayout.EmptyShapeId && ((cur >>> 8) < shapeCount) do
+                        let shapeEntry = hiddenShapeEntry cur
+                        if ((shapeEntry .*-> fun e -> e.SlotId) |> deref) = slot then
+                            found <- (shapeEntry .*-> fun e -> e.DenseIndex) |> deref
+                        else
+                            cur <- (shapeEntry .*-> fun e -> e.ParentShapeId) |> deref
+                    if found >= 0L then
+                        (entry .*-> fun e -> e.SlotId) *<- slot
+                        (entry .*-> fun e -> e.DenseIndex) *<- found
+                        (entry .*-> fun e -> e.CachedShapeId) *<- shapeId
+                    found
+            if dense < 0L || dense >= JsObject.publicSlotCapacity storageHdr then -1L else dense
+
+        /// `obj.#x` (JsAstToJsIR privateRead): a private field of an ordinary object is read
+        /// from its hidden storage here, without a JS call and without a safepoint.
+        /// Everything else - no such member (TypeError), a private accessor, a field that
+        /// holds undefined (stored as the realm's privateUndefined marker), a primitive, a
+        /// function or array - is the realm's privateGet (LangIntrinsicsRuntime), called here.
+        let js_private_get (obj: Val) (id: Val) : Val =
+            let slot = private_valueSlot id
+            let storage = if slot = 0L then 0L else private_storage obj
+            let dense = if storage = 0L then -1L else private_denseIndex storage slot
+            let stored =
+                if dense < 0L then 3L
+                else coerce_liveBits (int64 ((JsObject.slotPtr (heapPtr<JsObjectHeader> storage) dense .*-> fun s -> s.Value) |> deref))
+            if stored <> 3L && stored <> private_realmEntry privateUndefinedIndex then
+                Val (int32 stored)
+            else
+                let args = Arr.create 2L
+                Arr.finish args |> ignore
+                Arr.set args 0L obj
+                Arr.set args 1L id
+                Val (int32 (callIndirect3 fnApplyAddr (private_realmEntry privateGetIndex) (int64 jsUndefined) (heapRef args)))
+
+        /// `obj.#x = value` (JsAstToJsIR privateWrite): a private field an ordinary object
+        /// has is written here (no safepoint between the lookup and the store); anything
+        /// else is the realm's privateSet. Returns `value`.
+        let js_private_set (obj: Val) (id: Val) (value: Val) : Val =
+            let slot = private_valueSlot id
+            let storage = if slot = 0L then 0L else private_storage obj
+            let dense = if storage = 0L then -1L else private_denseIndex storage slot
+            let current =
+                if dense < 0L then 3L
+                else int64 ((JsObject.slotPtr (heapPtr<JsObjectHeader> storage) dense .*-> fun s -> s.Value) |> deref)
+            if current <> 3L then
+                // A field holding undefined holds the marker instead (an empty slot is "absent").
+                let written = if value = Val jsUndefined then private_realmEntry privateUndefinedIndex else int64 value
+                (JsObject.slotPtr (heapPtr<JsObjectHeader> storage) dense .*-> fun s -> s.Value) *<- int32 written
+                value
+            else
+                let args = Arr.create 3L
+                Arr.finish args |> ignore
+                Arr.set args 0L obj
+                Arr.set args 1L id
+                Arr.set args 2L value
+                Val (int32 (callIndirect3 fnApplyAddr (private_realmEntry privateSetIndex) (int64 jsUndefined) (heapRef args)))
+
+        js_private_set
     @>
 
 /// Proxy defaults are dispatched before the key-coercion wrappers are installed.
