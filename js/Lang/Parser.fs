@@ -794,7 +794,9 @@ let private syntheticName (prefix: string) (n: int) : string =
     "%" + prefix + string n
 
 /// Parser-time AST queries share an explicit expression/statement work stack.
-type private AstQuery = ArgumentsQuery | AwaitQuery | SuspendQuery
+/// ArgumentsQuery: a use of `arguments` or a direct eval (which may use it); ArgumentsNameQuery:
+/// a use of `arguments` itself (the early error of class field initializers and static blocks).
+type private AstQuery = ArgumentsQuery | ArgumentsNameQuery | AwaitQuery | SuspendQuery
 type private AstNode = ExprNode of Expr | StmtNode of Stmt
 type private AstQueryFrame =
     | QueryExpr of Expr
@@ -863,6 +865,7 @@ type private AssignmentOperator =
 
 
 let private astContains query (root: AstQueryFrame) =
+    let isArgs = query = ArgumentsQuery || query = ArgumentsNameQuery
     let pending = System.Collections.Generic.Stack<AstQueryFrame>()
     let pushExpr e = pending.Push(QueryExpr e)
     let pushStmt s = pending.Push(QueryStmt s)
@@ -889,9 +892,9 @@ let private astContains query (root: AstQueryFrame) =
         | QueryExprs [] | QueryStmts [] | QueryProps [] | QueryCases [] -> ()
         | QueryExpr expr ->
             match expr with
-            | EVar "arguments" when query = ArgumentsQuery -> found <- true
+            | EVar "arguments" when isArgs -> found <- true
             | ECall(EIntrinsic DirectEval, _) when query = ArgumentsQuery -> found <- true
-            | EAwait _ when query <> ArgumentsQuery -> found <- true
+            | EAwait _ when query = AwaitQuery || query = SuspendQuery -> found <- true
             | EYield _ | EYieldStar _ when query = SuspendQuery -> found <- true
             | EBinary(_, a, b) | EIndex(a, b) | EAssign(a, b) | ECompoundAssign(_, a, b) ->
                 pushExpr b; pushExpr a
@@ -905,9 +908,9 @@ let private astContains query (root: AstQueryFrame) =
             | ETernary(cond, yes, no) ->
                 pushExpr no; pushExpr yes; pushExpr cond
             | EArrowFunction(parameters, body) ->
-                if query <> ArgumentsQuery || not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters) then
+                if not isArgs || not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters) then
                     pushStmts body
-            | EAsyncArrowFunction(parameters, body) when query = ArgumentsQuery ->
+            | EAsyncArrowFunction(parameters, body) when isArgs ->
                 if not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters) then
                     pushStmts body
             | _ -> ()
@@ -915,13 +918,13 @@ let private astContains query (root: AstQueryFrame) =
             match stmt with
             | SVar(_, value) -> Option.iter pushExpr value
             | SLet(name, value) ->
-                if query <> ArgumentsQuery || name <> "arguments" then Option.iter pushExpr value
+                if not isArgs || name <> "arguments" then Option.iter pushExpr value
             | SConst(name, value) | SSyntheticDecl(name, value) ->
-                if query <> ArgumentsQuery || name <> "arguments" then pushExpr value
+                if not isArgs || name <> "arguments" then pushExpr value
             | SExpr e | SThrow e | SExportDefault e -> pushExpr e
             | SReturn value -> Option.iter pushExpr value
             | SDeferredBody span ->
-                found <- if query <> ArgumentsQuery then span.HasAwait else span.UsesArguments
+                found <- if not isArgs then span.HasAwait else span.UsesArguments
             | SBlock stmts | SSeq stmts | SIteratorGuard(stmts, _) -> pushStmts stmts
             | SWith(e, stmts) -> pushStmts stmts; pushExpr e
             | SIf(cond, yes, no) -> Option.iter pushStmt no; pushStmt yes; pushExpr cond
@@ -930,14 +933,14 @@ let private astContains query (root: AstQueryFrame) =
             | SFor(init, cond, step, body) ->
                 pushStmt body; Option.iter pushExpr step; Option.iter pushExpr cond; Option.iter pushStmt init
             | SForIn(decl, source, body) | SForOf(decl, source, body) ->
-                if query <> ArgumentsQuery
+                if not isArgs
                     || (match decl with ForLet n | ForConst n -> n <> "arguments" | _ -> true) then
                     pushStmt body
                 pushExpr source
             | SLabel(_, inner) -> pushStmt inner
             | STry(body, exnVar, handler, cleanup) ->
                 Option.iter pushStmts cleanup
-                if query <> ArgumentsQuery || exnVar <> "arguments" then pushStmts handler
+                if not isArgs || exnVar <> "arguments" then pushStmts handler
                 pushStmts body
             | SSwitch(expr, cases) ->
                 pending.Push(QueryCases cases)
@@ -1744,7 +1747,10 @@ and private finishPostfix state expr =
         checkUnaryTarget state op expr
         advance state |> ignore
         buildExpr state (fun () -> EUnary(op, tree expr))
+    // No line terminator between the operand and a postfix `++` / `--` (a restricted
+    // production): `x <newline> ++y` is `x; ++y`.
     match peek state with
+    | TPlusPlus | TMinusMinus when (currentTokenInfo state).Line > state.Tokens.[state.Pos - 1].Line -> expr
     | TPlusPlus -> update PostInc
     | TMinusMinus -> update PostDec
     | _ -> expr
@@ -2627,7 +2633,11 @@ and private parseStmtNested state : Parse<Stmt option> = parseProduction {
         while (match peek state with
                | TIdent _ when checkAt state 1 TColon -> true
                | _ -> false) do
-            let label = match advance state with TIdent n -> n | _ -> failwith "unreachable"
+            let label =
+                match advance state with
+                | TIdent n when n.Length > 0 && n.[0] = '\\' -> failAt state "A reserved word cannot be a label"
+                | TIdent n -> n
+                | _ -> failwith "unreachable"
             expect state TColon
             labels.Add label
         let! innerStmt = parseStmt state
@@ -3264,6 +3274,8 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             let blockStart = state.Pos
             let! parameters, body = staticBlockBody blockStart
             if eager then
+                if astContains ArgumentsNameQuery (QueryStmts body) then
+                    failAt state "'arguments' is not allowed in a class static block"
                 let body = SUseStrict :: FunctionInfo.methodStmt :: body
                 let body =
                     if parentClass.IsSome then rewriteClassSuper (syntheticName "classHome" state.Tokens.[classStart].Offset) true 0 body
@@ -3298,6 +3310,9 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 if matchTok state TAssign then
                     let! expr = parseExpr state
                     value <- tryTree expr
+                    // A field initializer cannot contain `arguments` (early error).
+                    if eager && astContains ArgumentsNameQuery (QueryExpr (tree expr)) then
+                        failAt state "'arguments' is not allowed in class field initializer"
                 ignore (matchTok state TSemi)
                 if eager then
                     let keyName = syntheticName "classFieldKey" keyOffset
@@ -3352,6 +3367,9 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 let! expr = parseExpr state
                 ignore (matchTok state TSemi) // optional semicolon
                 value <- tryTree expr
+                // A field initializer cannot contain `arguments` (early error).
+                if eager && astContains ArgumentsNameQuery (QueryExpr (tree expr)) then
+                    failAt state "'arguments' is not allowed in class field initializer"
             else
                 ignore (matchTok state TSemi) // optional semicolon
             if eager then

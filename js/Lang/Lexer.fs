@@ -159,6 +159,10 @@ let private isIdStartCodePoint (cp: int) =
         | Globalization.UnicodeCategory.ModifierLetter
         | Globalization.UnicodeCategory.OtherLetter
         | Globalization.UnicodeCategory.LetterNumber -> true
+        // A code point this runtime's Unicode tables do not assign yet (they lag the
+        // standard: Unicode 17 letters), except the noncharacters.
+        | Globalization.UnicodeCategory.OtherNotAssigned ->
+            not ((cp >= 0xFDD0 && cp <= 0xFDEF) || (cp &&& 0xFFFE) = 0xFFFE)
         | _ -> false
 
 /// ID_Continue of a code point above U+007F, and ZWNJ / ZWJ (IdentifierPartChar): ID_Start,
@@ -525,11 +529,14 @@ let private readIdent state =
     else
         // A reserved word spelled with an escape is neither keyword nor identifier, only an
         // IdentifierName (a property name): TIdent with a leading backslash, which tryIdent
-        // rejects and tryIdentifierName strips. A contextual word (let, async, of, ...) is
-        // a plain identifier: an escape never spells its keyword use.
+        // rejects and tryIdentifierName strips. `await`, `yield`, `let` and `static` keep
+        // their tokens, so the parser's checks of them as identifiers (strict code, async
+        // and generator bodies) apply; where one is a keyword the parser tests for escapes
+        // (isUnescapedWord). The other contextual words (`async`, `of`, `from`, `as`) are
+        // plain identifiers: an escape never spells their keyword use.
         match identToken name with
-        | TIdent _ as token -> token
-        | TLet | TAsync | TAwait | TYield | TStatic | TOf | TFrom | TAs | TUndefined -> TIdent name
+        | TIdent _ | TLet | TAwait | TYield | TStatic | TUndefined as token -> token
+        | TAsync | TOf | TFrom | TAs -> TIdent name
         | _ -> TIdent("\\" + name)
 
 let private nextAfterTrivia state : TokenInfo =
