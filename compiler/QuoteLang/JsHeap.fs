@@ -51,6 +51,10 @@ let js_bigint_from_string (_text: Value) : Value = failwith "QuoteLang marker"
 let bi_string (_value: Value) (_radix: int64) : Value = failwith "QuoteLang marker"
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let bi_float_bits (_value: Value) : int64 = failwith "QuoteLang marker"
+/// 0 = extensible, 1 = not extensible, 2 = an array whose elements are sealed, 3 = an
+/// array whose elements are frozen (Object.preventExtensions / seal / freeze).
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let obj_integrity_level (_value: Value) : int64 = failwith "QuoteLang marker"
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let bi_truncate (_value: Value) (_width: int64) (_signed: bool) : Value = failwith "QuoteLang marker"
 

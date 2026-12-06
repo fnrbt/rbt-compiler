@@ -131,6 +131,17 @@ let bi_compare (_a: Val) (_b: Val) : int64 = 0L
 [<QuoteBuiltin>]
 let js_throw_range_error () : int64 = 0L
 
+/// 0 = extensible, 1 = not extensible, 2 = an array whose elements are sealed, 3 = an
+/// array whose elements are frozen (builtin of js/Runtime/BuiltinRegistry.fs).
+[<QuoteBuiltin>]
+let obj_integrity_level (_obj: Val) : int64 = 0L
+
+/// Throws the TypeError of a write the object's integrity forbids: reason 0 a new
+/// property of a non-extensible object, 1 a removed element of a sealed array, 2 a
+/// written element of a frozen array.
+[<QuoteBuiltin>]
+let js_throw_integrity_error (_reason: int64) : int64 = 0L
+
 /// Read heap base (R14 register)
 let heapBase () : int64 = 0L
 

@@ -4191,7 +4191,11 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     let curLen =
                         if lengthIsLarge then int64 ((ptr<JsLargeArrayHeader> rawAbsPtr .*-> fun h -> h.Length) |> deref)
                         else (oldHeader >>> 16) &&& 0xFFFFL
-                    if newLen < 0L then
+                    // A sealed array keeps its elements, a frozen one its length too.
+                    let lengthLocked =
+                        newLen >= 0L && newLen <> curLen && obj_integrity_level liveObjOff >= (if newLen < curLen then 2L else 3L)
+                    if lengthLocked then ()
+                    elif newLen < 0L then
                         js_throw_range_error () |> ignore
                     elif newLen <= curLen then
                         // Shrink (or no change): the storage already covers it.
@@ -4227,7 +4231,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         idx <- idx * 10L + (ch - 48L)
                     else valid <- 0L
                     pi <- pi + 1L
-                if valid = 1L then
+                // A frozen, sealed or non-extensible array: the element write checks it (arr_set).
+                if valid = 1L && idx < 0x7FFFFFFL && obj_integrity_level liveObjOff >= 1L then
+                    int64 (arr_set liveObjOff (Val (int32 ((idx <<< 3) ||| 1L))) value)
+                elif valid = 1L then
                     if (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL || idx + 1L >= 0xFFFFL then
                         // Large flat layout stores elements at LargeArrayData. Mirrors the
                         // small path below but layout-aware, via the discriminating Arr.*.
@@ -4408,6 +4415,8 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         else -1L
                     let existingComp = scanCompA compDescHdr 0L 0L
                     if existingComp >= 0L then existingComp
+                    // A non-extensible array takes no new named property (Object.preventExtensions).
+                    elif (int64 (Shape.flagsPtr compDescHdr |> deref) &&& 4L) <> 0L then int64 value
                     else
                         let cachedCompIdx = shape_transition_lookup compTableIdx hash2
                         if cachedCompIdx >= 0L then
@@ -4778,6 +4787,21 @@ let createJsThrowBufferTypeErrorBuiltin () : Builtin =
         Js.QuoteLang.JsHeap.throwValue error
     @>
     defineBuiltin "js_throw_buffer_type_error" quot.Raw
+
+/// The TypeError of a write an object's integrity level forbids (QuoteLang.js_throw_integrity_error).
+let createJsThrowIntegrityErrorBuiltin () : Builtin =
+    let quot = <@
+        fun (reason: int64) ->
+            let error = Js.QuoteLang.JsHeap.newObjectWithPrototype
+                            (Js.QuoteLang.JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+            let message =
+                if reason = 0L then Js.QuoteLang.JsHeap.stringLiteral "Cannot add property, object is not extensible"
+                elif reason = 1L then Js.QuoteLang.JsHeap.stringLiteral "Cannot delete an element of a sealed array"
+                else Js.QuoteLang.JsHeap.stringLiteral "Cannot assign to read only element of a frozen array"
+            Js.QuoteLang.JsHeap.defineOwnData error (Js.QuoteLang.JsHeap.nameLiteral "message") message |> ignore
+            Js.QuoteLang.JsHeap.throwValue error
+    @>
+    defineBuiltin "js_throw_integrity_error" quot.Raw
 
 let createJsBufferDescriptorBuiltins () : Builtin list =
     let logicalLengthSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength
@@ -6533,200 +6557,204 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
     let shapeAllocCatchupCounterAddr = shapeAllocCatchupAddr
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
-            let hasLiveDynMapEntriesAt (objAbs: int64) =
-                if objAbs = 0L || (int64 (load32int objAbs) &&& 0xFFL) <> 2L then
-                    false
-                else
-                    let objHdr = JsObject.header objAbs
-                    let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
-                    if mapRef = 0L || (mapRef &&& 7L) <> 0L then
-                        false
-                    else
-                        let mapHdr = heapPtr<JsDynMapHeader> mapRef
-                        let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
-                        if mapTag <> dynMapTag then
-                            false
-                        else
-                            (int64 ((mapHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3 > 0L
-
-            let mutable rawAbsPtr = int64 obj + QMarkers.heapBase()
-            let mutable headerTag = int64 (load32int rawAbsPtr) &&& 0xFFL
-            while headerTag = 7L do
-                let fwd = int64 (load32i(rawAbsPtr + 4L))
-                rawAbsPtr <- fwd + QMarkers.heapBase()
-                headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
-            let mutable liveObjOff = toOffset rawAbsPtr
-            let currentGlobalOff = int64 (load32i(ctxAddr + globalThisOffset))
-            let mutable currentGlobalLiveOff = currentGlobalOff
-            if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
-                let mutable globalAbs = currentGlobalLiveOff + QMarkers.heapBase()
-                let mutable globalTag = int64 (load32int globalAbs) &&& 0xFFL
-                while globalTag = 7L do
-                    currentGlobalLiveOff <- int64 (load32i(globalAbs + 4L))
-                    globalAbs <- currentGlobalLiveOff + QMarkers.heapBase()
-                    globalTag <- int64 (load32int globalAbs) &&& 0xFFL
-                if currentGlobalLiveOff <> currentGlobalOff then
-                    store32i(ctxAddr + globalThisOffset) (int32 currentGlobalLiveOff) |> ignore
-            let isGlobalThis =
-                currentGlobalLiveOff <> 0L &&
-                (currentGlobalLiveOff &&& 7L) = 0L &&
-                int64 liveObjOff = currentGlobalLiveOff
-            let s = Str.open_ (Val (int32 nameStr))
-            let strLen = Str.length s
-            let mutable hashI = 0L
-            let mutable hash = ~~~0x340d631b7bdddcdaL
-            while hashI < strLen do
-                hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
-                hashI <- hashI + 1L
-            let hasDynamicMapEntries =
-                not isGlobalThis &&
-                hash <> prototypeHash &&
-                hash <> protoNameHash &&
-                hasLiveDynMapEntriesAt rawAbsPtr
-            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-            let mutable absPtr = rawAbsPtr
-            let curShapeId = int64 (load32i(absPtr + 4L))
-            let shapeCountRaw = load64i(ctxAddr + shapeCountOffset)
-            let curTableIdxRaw = curShapeId >>> 8
-            let shapeCount =
-                if curTableIdxRaw >= shapeCountRaw then
-                    let bumped = curTableIdxRaw + 1L
-                    store64i(ctxAddr + shapeCountOffset) bumped |> ignore
-                    store64i shapeAllocCatchupCounterAddr (load64i shapeAllocCatchupCounterAddr + bumped - shapeCountRaw) |> ignore
-                    bumped
-                else shapeCountRaw
-            let curTableIdx = if curTableIdxRaw >= 0L then curTableIdxRaw else 0L
-            let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
-            let curHdr = Shape.header curDescAddr
-            let curPropCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
-            let cachedChildIdx = shape_transition_lookup curTableIdx hash
-            if hasDynamicMapEntries || cachedChildIdx < 0L || cachedChildIdx >= shapeCount then
-                -1L
+            // A non-extensible object takes no new property (Object.preventExtensions /
+            // seal / freeze): the write is ignored, as a failed [[Set]] in sloppy code.
+            if obj_integrity_level obj >= 1L then int64 value
             else
-                let hasProtoSlotC = int64 (load32int(curDescAddr + flagsFieldOffset)) &&& 1L
-                let slotIdxC = curPropCount + hasProtoSlotC
-                let normalizeHeapBits (bits: Val) : Val =
-                    if int32 bits = 0 || (int32 bits &&& 7) <> 0 then bits
-                    else
-                        let mutable abs = int64 bits + QMarkers.heapBase()
-                        let mutable tag = int64 (load32int abs) &&& 0xFFL
-                        let mutable live = bits
-                        while tag = 7L do
-                            live <- load32i(abs + 4L)
-                            abs <- int64 live + QMarkers.heapBase()
-                            tag <- int64 (load32int abs) &&& 0xFFL
-                        live
-                let stringEquals (aBits: Val) (bBits: Val) =
-                    let aLive = normalizeHeapBits aBits
-                    let bLive = normalizeHeapBits bBits
-                    if aLive = bLive then
-                        true
-                    elif int32 aLive = 0 || int32 bLive = 0 || (int32 aLive &&& 7) <> 0 || (int32 bLive &&& 7) <> 0 then
+                let hasLiveDynMapEntriesAt (objAbs: int64) =
+                    if objAbs = 0L || (int64 (load32int objAbs) &&& 0xFFL) <> 2L then
                         false
                     else
-                        let aAbs = int64 aLive + QMarkers.heapBase()
-                        let bAbs = int64 bLive + QMarkers.heapBase()
-                        let aTag = int64 (load32int aAbs) &&& 0xFFL
-                        let bTag = int64 (load32int bAbs) &&& 0xFFL
-                        if aTag <> 1L || bTag <> 1L then
+                        let objHdr = JsObject.header objAbs
+                        let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                        if mapRef = 0L || (mapRef &&& 7L) <> 0L then
                             false
                         else
-                            let a = Str.open_ (Val (int32 aLive))
-                            let b = Str.open_ (Val (int32 bLive))
-                            let len = Str.length a
-                            if len <> Str.length b then
+                            let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                            let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                            if mapTag <> dynMapTag then
                                 false
                             else
-                                let mutable i = 0L
-                                let mutable ok = true
-                                while i < len && ok do
-                                    if Str.get a i <> Str.get b i then ok <- false
-                                    i <- i + 1L
-                                ok
-                let childDescAddr = shapeTableBase + cachedChildIdx * shapeDescSize
-                let childPropCount = int64 (Shape.propCountPtr (Shape.header childDescAddr) |> deref)
-                let activeNameStr = normalizeHeapBits nameStr
-                let activeNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
-                let nameTableBase = load64i(ctxAddr + nameTableBaseOffset)
-                let activeNameSymbolMatchesHash =
-                    activeNameSymbol > 0L &&
-                    activeNameSymbol < load64i(ctxAddr + nameTableCountOffset) &&
-                    nameTableBase <> 0L &&
-                    load64i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryHashOffset) = hash &&
-                    (int32 activeNameStr = 0 ||
-                     stringEquals activeNameStr (load32i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryStringBitsOffset)))
-                let mutable validatedChild = 0L
-                let mutable vblk = childDescAddr
-                let mutable vbj = 0L
-                let mutable vpi = 0L
-                while vpi < childPropCount && validatedChild = 0L do
-                    if vbj >= maxPB then
-                        vblk <- load64i(vblk + shapeHeaderSize + maxPB * propDescSize)
-                        vbj <- 0L
-                    let pd = vblk + shapeHeaderSize + vbj * propDescSize
-                    let rawSI = int64 (load32i(pd + 8L))
-                    let si = rawSI &&& 0xFFFFL
-                    let descNameSymbol = int64 (load32int(pd + descNameSymbolOffset))
-                    let hashMatches = load64i pd = hash
-                    let nameStringMatches =
-                        if not hashMatches then
-                            false
-                        elif int32 activeNameStr = 0 then
-                            true
-                        else
-                            let descNameStr = normalizeHeapBits (load32i(pd + descNameStrOffset))
-                            if int32 descNameStr = 0 then
-                                true
-                            elif (int32 descNameStr &&& 7) <> 0 then
-                                true
-                            else
-                                let descNameAbs = int64 descNameStr + QMarkers.heapBase()
-                                let descNameTag = int64 (load32int descNameAbs) &&& 0xFFL
-                                descNameTag <> 1L || stringEquals activeNameStr descNameStr
-                    let descriptorMatches =
-                        nameStringMatches ||
-                        (hashMatches && activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
-                    if si = slotIdxC && descriptorMatches then
-                        validatedChild <- 1L
-                    vbj <- vbj + 1L
-                    vpi <- vpi + 1L
-                if validatedChild = 0L then
+                                (int64 ((mapHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3 > 0L
+
+                let mutable rawAbsPtr = int64 obj + QMarkers.heapBase()
+                let mutable headerTag = int64 (load32int rawAbsPtr) &&& 0xFFL
+                while headerTag = 7L do
+                    let fwd = int64 (load32i(rawAbsPtr + 4L))
+                    rawAbsPtr <- fwd + QMarkers.heapBase()
+                    headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
+                let mutable liveObjOff = toOffset rawAbsPtr
+                let currentGlobalOff = int64 (load32i(ctxAddr + globalThisOffset))
+                let mutable currentGlobalLiveOff = currentGlobalOff
+                if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
+                    let mutable globalAbs = currentGlobalLiveOff + QMarkers.heapBase()
+                    let mutable globalTag = int64 (load32int globalAbs) &&& 0xFFL
+                    while globalTag = 7L do
+                        currentGlobalLiveOff <- int64 (load32i(globalAbs + 4L))
+                        globalAbs <- currentGlobalLiveOff + QMarkers.heapBase()
+                        globalTag <- int64 (load32int globalAbs) &&& 0xFFL
+                    if currentGlobalLiveOff <> currentGlobalOff then
+                        store32i(ctxAddr + globalThisOffset) (int32 currentGlobalLiveOff) |> ignore
+                let isGlobalThis =
+                    currentGlobalLiveOff <> 0L &&
+                    (currentGlobalLiveOff &&& 7L) = 0L &&
+                    int64 liveObjOff = currentGlobalLiveOff
+                let s = Str.open_ (Val (int32 nameStr))
+                let strLen = Str.length s
+                let mutable hashI = 0L
+                let mutable hash = ~~~0x340d631b7bdddcdaL
+                while hashI < strLen do
+                    hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
+                    hashI <- hashI + 1L
+                let hasDynamicMapEntries =
+                    not isGlobalThis &&
+                    hash <> prototypeHash &&
+                    hash <> protoNameHash &&
+                    hasLiveDynMapEntriesAt rawAbsPtr
+                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                let mutable absPtr = rawAbsPtr
+                let curShapeId = int64 (load32i(absPtr + 4L))
+                let shapeCountRaw = load64i(ctxAddr + shapeCountOffset)
+                let curTableIdxRaw = curShapeId >>> 8
+                let shapeCount =
+                    if curTableIdxRaw >= shapeCountRaw then
+                        let bumped = curTableIdxRaw + 1L
+                        store64i(ctxAddr + shapeCountOffset) bumped |> ignore
+                        store64i shapeAllocCatchupCounterAddr (load64i shapeAllocCatchupCounterAddr + bumped - shapeCountRaw) |> ignore
+                        bumped
+                    else shapeCountRaw
+                let curTableIdx = if curTableIdxRaw >= 0L then curTableIdxRaw else 0L
+                let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
+                let curHdr = Shape.header curDescAddr
+                let curPropCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
+                let cachedChildIdx = shape_transition_lookup curTableIdx hash
+                if hasDynamicMapEntries || cachedChildIdx < 0L || cachedChildIdx >= shapeCount then
                     -1L
                 else
-                    let childShapeId = (cachedChildIdx <<< 8) ||| heapTagObject
-                    let oldCellIdxC = int64 (load32int(curDescAddr + validityCellIdxFieldOffset))
-                    if oldCellIdxC > 0L then
-                        store32i(load64i(ctxAddr + validityCellBaseOffset) + oldCellIdxC) 0 |> ignore
-                    // New layout: grow the out-of-line props array (object stays put).
-                    // This can collect: everything below is read after it.
-                    liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff slotIdxC
-                    let heapBaseC = load64i(ctxAddr + heapBaseOffset)
-                    let youngFromBaseC = load64i(ctxAddr + youngFromBaseOffset)
-                    let heapAllocEndC = load64i(ctxAddr + allocPtrOffset)
-                    let oldGenBaseC = load64i(ctxAddr + oldGenBaseOffset)
-                    let oldAllocPtrC = load64i(ctxAddr + oldAllocPtrOffset)
-                    let isWritableObjectAbsC (candidate: int64) =
-                        (candidate >= youngFromBaseC && candidate < heapAllocEndC) ||
-                        (candidate >= oldGenBaseC && candidate < oldAllocPtrC)
-                    // The store itself carries the write barrier (LowCodeGen storeBarrierBytes).
-                    let maybeMarkWriteC (_targetAbsPtr: int64) (_storedVal: int64) = ()
-                    let mutable absPtrWriteC = int64 liveObjOff + heapBaseC
-                    if not (isWritableObjectAbsC absPtrWriteC) then
-                        let mutable retryAbsC = int64 obj + heapBaseC
-                        let mutable retryTagC = int64 (load32int retryAbsC) &&& 0xFFL
-                        while retryTagC = 7L do
-                            let fwdC = int64 (load32i(retryAbsC + 4L))
-                            retryAbsC <- fwdC + heapBaseC
-                            retryTagC <- int64 (load32int retryAbsC) &&& 0xFFL
-                        liveObjOff <- toOffset retryAbsC
-                        absPtrWriteC <- retryAbsC
-                    absPtr <- absPtrWriteC
-                    if isWritableObjectAbsC absPtrWriteC then
-                        store32i(absPtrWriteC + 4L) (int32 childShapeId) |> ignore
-                        let slotAddrC = int64 (load32i(absPtrWriteC + 8L)) + QMarkers.heapBase() + 4L + slotIdxC * 4L
-                        maybeMarkWriteC slotAddrC (int64 value)
-                        store32i slotAddrC (int32 value) |> ignore
-                    int64 value
+                    let hasProtoSlotC = int64 (load32int(curDescAddr + flagsFieldOffset)) &&& 1L
+                    let slotIdxC = curPropCount + hasProtoSlotC
+                    let normalizeHeapBits (bits: Val) : Val =
+                        if int32 bits = 0 || (int32 bits &&& 7) <> 0 then bits
+                        else
+                            let mutable abs = int64 bits + QMarkers.heapBase()
+                            let mutable tag = int64 (load32int abs) &&& 0xFFL
+                            let mutable live = bits
+                            while tag = 7L do
+                                live <- load32i(abs + 4L)
+                                abs <- int64 live + QMarkers.heapBase()
+                                tag <- int64 (load32int abs) &&& 0xFFL
+                            live
+                    let stringEquals (aBits: Val) (bBits: Val) =
+                        let aLive = normalizeHeapBits aBits
+                        let bLive = normalizeHeapBits bBits
+                        if aLive = bLive then
+                            true
+                        elif int32 aLive = 0 || int32 bLive = 0 || (int32 aLive &&& 7) <> 0 || (int32 bLive &&& 7) <> 0 then
+                            false
+                        else
+                            let aAbs = int64 aLive + QMarkers.heapBase()
+                            let bAbs = int64 bLive + QMarkers.heapBase()
+                            let aTag = int64 (load32int aAbs) &&& 0xFFL
+                            let bTag = int64 (load32int bAbs) &&& 0xFFL
+                            if aTag <> 1L || bTag <> 1L then
+                                false
+                            else
+                                let a = Str.open_ (Val (int32 aLive))
+                                let b = Str.open_ (Val (int32 bLive))
+                                let len = Str.length a
+                                if len <> Str.length b then
+                                    false
+                                else
+                                    let mutable i = 0L
+                                    let mutable ok = true
+                                    while i < len && ok do
+                                        if Str.get a i <> Str.get b i then ok <- false
+                                        i <- i + 1L
+                                    ok
+                    let childDescAddr = shapeTableBase + cachedChildIdx * shapeDescSize
+                    let childPropCount = int64 (Shape.propCountPtr (Shape.header childDescAddr) |> deref)
+                    let activeNameStr = normalizeHeapBits nameStr
+                    let activeNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
+                    let nameTableBase = load64i(ctxAddr + nameTableBaseOffset)
+                    let activeNameSymbolMatchesHash =
+                        activeNameSymbol > 0L &&
+                        activeNameSymbol < load64i(ctxAddr + nameTableCountOffset) &&
+                        nameTableBase <> 0L &&
+                        load64i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryHashOffset) = hash &&
+                        (int32 activeNameStr = 0 ||
+                         stringEquals activeNameStr (load32i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryStringBitsOffset)))
+                    let mutable validatedChild = 0L
+                    let mutable vblk = childDescAddr
+                    let mutable vbj = 0L
+                    let mutable vpi = 0L
+                    while vpi < childPropCount && validatedChild = 0L do
+                        if vbj >= maxPB then
+                            vblk <- load64i(vblk + shapeHeaderSize + maxPB * propDescSize)
+                            vbj <- 0L
+                        let pd = vblk + shapeHeaderSize + vbj * propDescSize
+                        let rawSI = int64 (load32i(pd + 8L))
+                        let si = rawSI &&& 0xFFFFL
+                        let descNameSymbol = int64 (load32int(pd + descNameSymbolOffset))
+                        let hashMatches = load64i pd = hash
+                        let nameStringMatches =
+                            if not hashMatches then
+                                false
+                            elif int32 activeNameStr = 0 then
+                                true
+                            else
+                                let descNameStr = normalizeHeapBits (load32i(pd + descNameStrOffset))
+                                if int32 descNameStr = 0 then
+                                    true
+                                elif (int32 descNameStr &&& 7) <> 0 then
+                                    true
+                                else
+                                    let descNameAbs = int64 descNameStr + QMarkers.heapBase()
+                                    let descNameTag = int64 (load32int descNameAbs) &&& 0xFFL
+                                    descNameTag <> 1L || stringEquals activeNameStr descNameStr
+                        let descriptorMatches =
+                            nameStringMatches ||
+                            (hashMatches && activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
+                        if si = slotIdxC && descriptorMatches then
+                            validatedChild <- 1L
+                        vbj <- vbj + 1L
+                        vpi <- vpi + 1L
+                    if validatedChild = 0L then
+                        -1L
+                    else
+                        let childShapeId = (cachedChildIdx <<< 8) ||| heapTagObject
+                        let oldCellIdxC = int64 (load32int(curDescAddr + validityCellIdxFieldOffset))
+                        if oldCellIdxC > 0L then
+                            store32i(load64i(ctxAddr + validityCellBaseOffset) + oldCellIdxC) 0 |> ignore
+                        // New layout: grow the out-of-line props array (object stays put).
+                        // This can collect: everything below is read after it.
+                        liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff slotIdxC
+                        let heapBaseC = load64i(ctxAddr + heapBaseOffset)
+                        let youngFromBaseC = load64i(ctxAddr + youngFromBaseOffset)
+                        let heapAllocEndC = load64i(ctxAddr + allocPtrOffset)
+                        let oldGenBaseC = load64i(ctxAddr + oldGenBaseOffset)
+                        let oldAllocPtrC = load64i(ctxAddr + oldAllocPtrOffset)
+                        let isWritableObjectAbsC (candidate: int64) =
+                            (candidate >= youngFromBaseC && candidate < heapAllocEndC) ||
+                            (candidate >= oldGenBaseC && candidate < oldAllocPtrC)
+                        // The store itself carries the write barrier (LowCodeGen storeBarrierBytes).
+                        let maybeMarkWriteC (_targetAbsPtr: int64) (_storedVal: int64) = ()
+                        let mutable absPtrWriteC = int64 liveObjOff + heapBaseC
+                        if not (isWritableObjectAbsC absPtrWriteC) then
+                            let mutable retryAbsC = int64 obj + heapBaseC
+                            let mutable retryTagC = int64 (load32int retryAbsC) &&& 0xFFL
+                            while retryTagC = 7L do
+                                let fwdC = int64 (load32i(retryAbsC + 4L))
+                                retryAbsC <- fwdC + heapBaseC
+                                retryTagC <- int64 (load32int retryAbsC) &&& 0xFFL
+                            liveObjOff <- toOffset retryAbsC
+                            absPtrWriteC <- retryAbsC
+                        absPtr <- absPtrWriteC
+                        if isWritableObjectAbsC absPtrWriteC then
+                            store32i(absPtrWriteC + 4L) (int32 childShapeId) |> ignore
+                            let slotAddrC = int64 (load32i(absPtrWriteC + 8L)) + QMarkers.heapBase() + 4L + slotIdxC * 4L
+                            maybeMarkWriteC slotAddrC (int64 value)
+                            store32i slotAddrC (int32 value) |> ignore
+                        int64 value
     @>
     defineBuiltin "objSetNamedObjectPropCachedChild" quot.Raw
 
@@ -6764,143 +6792,147 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
     let shapeAllocNamedNewCounterAddr = shapeAllocNamedNewAddr
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
-            let hasLiveDynMapEntriesAt (objAbs: int64) =
-                if objAbs = 0L || (int64 (load32int objAbs) &&& 0xFFL) <> 2L then
-                    false
-                else
-                    let objHdr = JsObject.header objAbs
-                    let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
-                    if mapRef = 0L || (mapRef &&& 7L) <> 0L then
+            // A non-extensible object takes no new property (Object.preventExtensions /
+            // seal / freeze): the write is ignored, as a failed [[Set]] in sloppy code.
+            if obj_integrity_level obj >= 1L then value
+            else
+                let hasLiveDynMapEntriesAt (objAbs: int64) =
+                    if objAbs = 0L || (int64 (load32int objAbs) &&& 0xFFL) <> 2L then
                         false
                     else
-                        let mapHdr = heapPtr<JsDynMapHeader> mapRef
-                        let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
-                        if mapTag <> dynMapTag then
+                        let objHdr = JsObject.header objAbs
+                        let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                        if mapRef = 0L || (mapRef &&& 7L) <> 0L then
                             false
                         else
-                            (int64 ((mapHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3 > 0L
+                            let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                            let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                            if mapTag <> dynMapTag then
+                                false
+                            else
+                                (int64 ((mapHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3 > 0L
 
-            let liveValue = value
-            let namedParentFanoutEntries =
-                arr<NamedShapeParentFanoutEntry> namedShapeParentFanoutBase namedShapeParentFanoutCapacityL
-            let namedParentFanoutSlot (parentShapeIdx: int64) =
-                ((parentShapeIdx * 1099511628211L) ^^^ (parentShapeIdx >>> 23)) &&& (namedShapeParentFanoutCapacityL - 1L)
-            let namedParentFanoutCount (parentShapeIdx: int64) =
-                let mutable slot = namedParentFanoutSlot parentShapeIdx
-                let mutable probes = 0L
-                let mutable countOut = 0L
-                let mutable keepGoing = true
-                while keepGoing && probes < namedShapeParentFanoutProbeLimit do
-                    let entry = namedParentFanoutEntries .@. slot
-                    let count = (entry .*-> fun e -> e.TransitionCount) |> deref
-                    if count = 0L then
-                        keepGoing <- false
-                    elif ((entry .*-> fun e -> e.ParentShapeIdx) |> deref) = parentShapeIdx then
-                        countOut <- count
-                        keepGoing <- false
-                    else
-                        slot <- (slot + 1L) &&& (namedShapeParentFanoutCapacityL - 1L)
-                        probes <- probes + 1L
-                countOut
-            let namedParentFanoutRecord (parentShapeIdx: int64) =
-                let mutable slot = namedParentFanoutSlot parentShapeIdx
-                let mutable probes = 0L
-                let mutable keepGoing = true
-                while keepGoing && probes < namedShapeParentFanoutProbeLimit do
-                    let entry = namedParentFanoutEntries .@. slot
-                    let count = (entry .*-> fun e -> e.TransitionCount) |> deref
-                    if count = 0L then
-                        (entry .*-> fun e -> e.ParentShapeIdx) *<- parentShapeIdx
-                        (entry .*-> fun e -> e.TransitionCount) *<- 1L
-                        keepGoing <- false
-                    elif ((entry .*-> fun e -> e.ParentShapeIdx) |> deref) = parentShapeIdx then
-                        if count < 0x3FFFFFFFL then
-                            (entry .*-> fun e -> e.TransitionCount) *<- (count + 1L)
-                        keepGoing <- false
-                    else
-                        slot <- (slot + 1L) &&& (namedShapeParentFanoutCapacityL - 1L)
-                        probes <- probes + 1L
-                0L
-            let mutable rawAbsPtr = int64 obj + QMarkers.heapBase()
-            let mutable headerTag = int64 (load32int rawAbsPtr) &&& 0xFFL
-            while headerTag = 7L do
-                let fwd = int64 (load32i(rawAbsPtr + 4L))
-                rawAbsPtr <- fwd + QMarkers.heapBase()
-                headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
-            let mutable liveObjOff = toOffset rawAbsPtr
-            let currentGlobalOff = int64 (load32i(ctxAddr + globalThisOffset))
-            let mutable currentGlobalLiveOff = currentGlobalOff
-            if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
-                let mutable globalAbs = currentGlobalLiveOff + QMarkers.heapBase()
-                let mutable globalTag = int64 (load32int globalAbs) &&& 0xFFL
-                while globalTag = 7L do
-                    currentGlobalLiveOff <- int64 (load32i(globalAbs + 4L))
-                    globalAbs <- currentGlobalLiveOff + QMarkers.heapBase()
-                    globalTag <- int64 (load32int globalAbs) &&& 0xFFL
-                if currentGlobalLiveOff <> currentGlobalOff then
-                    store32i(ctxAddr + globalThisOffset) (int32 currentGlobalLiveOff) |> ignore
-            let isGlobalThis =
-                currentGlobalLiveOff <> 0L &&
-                (currentGlobalLiveOff &&& 7L) = 0L &&
-                int64 liveObjOff = currentGlobalLiveOff
-            let s = Str.open_ (Val (int32 nameStr))
-            let strLen = Str.length s
-            let mutable hashI = 0L
-            let mutable hash = ~~~0x340d631b7bdddcdaL
-            while hashI < strLen do
-                hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
-                hashI <- hashI + 1L
-            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-            let mutable absPtr = rawAbsPtr
-            let curShapeId = int64 (load32i(absPtr + 4L))
-            let shapeCountRaw = load64i(ctxAddr + shapeCountOffset)
-            let curTableIdxRaw = curShapeId >>> 8
-            let shapeCount =
-                if curTableIdxRaw >= shapeCountRaw then
-                    let bumped = curTableIdxRaw + 1L
-                    store64i(ctxAddr + shapeCountOffset) bumped |> ignore
-                    store64i shapeAllocCatchupCounterAddr (load64i shapeAllocCatchupCounterAddr + bumped - shapeCountRaw) |> ignore
-                    bumped
-                else shapeCountRaw
-            let curTableIdx = if curTableIdxRaw >= 0L then curTableIdxRaw else 0L
-            let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
-            let curHdr = Shape.header curDescAddr
-            let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
-            // This is the authoritative fallback after the cached-child fast
-            // path declined. Do not trust a raw transition-cache hit here:
-            // cache entries are hints and must not suppress property creation
-            // after descriptor validation has rejected them.
-            // Very wide objects are dictionary-like for this runtime. So are
-            // objects that already have dynamic-map entries: keep existing shape
-            // fields fast, but route brand-new named fields to the map once the
-            // object has crossed into dictionary storage.
-            let hasDynamicMapEntries =
-                not isGlobalThis &&
-                hash <> prototypeHash &&
-                hash <> protoNameHash &&
-                hasLiveDynMapEntriesAt rawAbsPtr
-            let useMapForNewNamedShape =
-                hasDynamicMapEntries ||
-                curPropCount >= namedShapeMapThreshold ||
-                (not isGlobalThis &&
-                 hash <> prototypeHash &&
-                 hash <> protoNameHash &&
-                 namedParentFanoutCount curTableIdx >= namedShapeParentFanoutThreshold)
-            if useMapForNewNamedShape then
-                objDynMapSet liveObjOff nameStr liveValue
-            else
-                let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
-                store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
-                store64i shapeAllocNamedNewCounterAddr (load64i shapeAllocNamedNewCounterAddr + 1L) |> ignore
-                let newShapeId = (newShapeCounter <<< 8) ||| 2L
-                let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
-                objSetNamedObjectPropInitNewShape (raw curHdr) newDescAddr curPropCount |> ignore
-                let newSlotIdx = objSetNamedObjectPropFillNewShape curDescAddr newDescAddr curPropCount hash nameStr
-                liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff newSlotIdx
-                objSetNamedObjectPropCommit liveValue liveObjOff liveObjOff newShapeId newSlotIdx |> ignore
-                objSetNamedObjectPropRecordTransition (raw curHdr) 0L curPropCount hash newShapeCounter |> ignore
-                namedParentFanoutRecord curTableIdx |> ignore
-                liveValue
+                let liveValue = value
+                let namedParentFanoutEntries =
+                    arr<NamedShapeParentFanoutEntry> namedShapeParentFanoutBase namedShapeParentFanoutCapacityL
+                let namedParentFanoutSlot (parentShapeIdx: int64) =
+                    ((parentShapeIdx * 1099511628211L) ^^^ (parentShapeIdx >>> 23)) &&& (namedShapeParentFanoutCapacityL - 1L)
+                let namedParentFanoutCount (parentShapeIdx: int64) =
+                    let mutable slot = namedParentFanoutSlot parentShapeIdx
+                    let mutable probes = 0L
+                    let mutable countOut = 0L
+                    let mutable keepGoing = true
+                    while keepGoing && probes < namedShapeParentFanoutProbeLimit do
+                        let entry = namedParentFanoutEntries .@. slot
+                        let count = (entry .*-> fun e -> e.TransitionCount) |> deref
+                        if count = 0L then
+                            keepGoing <- false
+                        elif ((entry .*-> fun e -> e.ParentShapeIdx) |> deref) = parentShapeIdx then
+                            countOut <- count
+                            keepGoing <- false
+                        else
+                            slot <- (slot + 1L) &&& (namedShapeParentFanoutCapacityL - 1L)
+                            probes <- probes + 1L
+                    countOut
+                let namedParentFanoutRecord (parentShapeIdx: int64) =
+                    let mutable slot = namedParentFanoutSlot parentShapeIdx
+                    let mutable probes = 0L
+                    let mutable keepGoing = true
+                    while keepGoing && probes < namedShapeParentFanoutProbeLimit do
+                        let entry = namedParentFanoutEntries .@. slot
+                        let count = (entry .*-> fun e -> e.TransitionCount) |> deref
+                        if count = 0L then
+                            (entry .*-> fun e -> e.ParentShapeIdx) *<- parentShapeIdx
+                            (entry .*-> fun e -> e.TransitionCount) *<- 1L
+                            keepGoing <- false
+                        elif ((entry .*-> fun e -> e.ParentShapeIdx) |> deref) = parentShapeIdx then
+                            if count < 0x3FFFFFFFL then
+                                (entry .*-> fun e -> e.TransitionCount) *<- (count + 1L)
+                            keepGoing <- false
+                        else
+                            slot <- (slot + 1L) &&& (namedShapeParentFanoutCapacityL - 1L)
+                            probes <- probes + 1L
+                    0L
+                let mutable rawAbsPtr = int64 obj + QMarkers.heapBase()
+                let mutable headerTag = int64 (load32int rawAbsPtr) &&& 0xFFL
+                while headerTag = 7L do
+                    let fwd = int64 (load32i(rawAbsPtr + 4L))
+                    rawAbsPtr <- fwd + QMarkers.heapBase()
+                    headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
+                let mutable liveObjOff = toOffset rawAbsPtr
+                let currentGlobalOff = int64 (load32i(ctxAddr + globalThisOffset))
+                let mutable currentGlobalLiveOff = currentGlobalOff
+                if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
+                    let mutable globalAbs = currentGlobalLiveOff + QMarkers.heapBase()
+                    let mutable globalTag = int64 (load32int globalAbs) &&& 0xFFL
+                    while globalTag = 7L do
+                        currentGlobalLiveOff <- int64 (load32i(globalAbs + 4L))
+                        globalAbs <- currentGlobalLiveOff + QMarkers.heapBase()
+                        globalTag <- int64 (load32int globalAbs) &&& 0xFFL
+                    if currentGlobalLiveOff <> currentGlobalOff then
+                        store32i(ctxAddr + globalThisOffset) (int32 currentGlobalLiveOff) |> ignore
+                let isGlobalThis =
+                    currentGlobalLiveOff <> 0L &&
+                    (currentGlobalLiveOff &&& 7L) = 0L &&
+                    int64 liveObjOff = currentGlobalLiveOff
+                let s = Str.open_ (Val (int32 nameStr))
+                let strLen = Str.length s
+                let mutable hashI = 0L
+                let mutable hash = ~~~0x340d631b7bdddcdaL
+                while hashI < strLen do
+                    hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
+                    hashI <- hashI + 1L
+                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                let mutable absPtr = rawAbsPtr
+                let curShapeId = int64 (load32i(absPtr + 4L))
+                let shapeCountRaw = load64i(ctxAddr + shapeCountOffset)
+                let curTableIdxRaw = curShapeId >>> 8
+                let shapeCount =
+                    if curTableIdxRaw >= shapeCountRaw then
+                        let bumped = curTableIdxRaw + 1L
+                        store64i(ctxAddr + shapeCountOffset) bumped |> ignore
+                        store64i shapeAllocCatchupCounterAddr (load64i shapeAllocCatchupCounterAddr + bumped - shapeCountRaw) |> ignore
+                        bumped
+                    else shapeCountRaw
+                let curTableIdx = if curTableIdxRaw >= 0L then curTableIdxRaw else 0L
+                let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
+                let curHdr = Shape.header curDescAddr
+                let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
+                // This is the authoritative fallback after the cached-child fast
+                // path declined. Do not trust a raw transition-cache hit here:
+                // cache entries are hints and must not suppress property creation
+                // after descriptor validation has rejected them.
+                // Very wide objects are dictionary-like for this runtime. So are
+                // objects that already have dynamic-map entries: keep existing shape
+                // fields fast, but route brand-new named fields to the map once the
+                // object has crossed into dictionary storage.
+                let hasDynamicMapEntries =
+                    not isGlobalThis &&
+                    hash <> prototypeHash &&
+                    hash <> protoNameHash &&
+                    hasLiveDynMapEntriesAt rawAbsPtr
+                let useMapForNewNamedShape =
+                    hasDynamicMapEntries ||
+                    curPropCount >= namedShapeMapThreshold ||
+                    (not isGlobalThis &&
+                     hash <> prototypeHash &&
+                     hash <> protoNameHash &&
+                     namedParentFanoutCount curTableIdx >= namedShapeParentFanoutThreshold)
+                if useMapForNewNamedShape then
+                    objDynMapSet liveObjOff nameStr liveValue
+                else
+                    let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
+                    store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
+                    store64i shapeAllocNamedNewCounterAddr (load64i shapeAllocNamedNewCounterAddr + 1L) |> ignore
+                    let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                    let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
+                    objSetNamedObjectPropInitNewShape (raw curHdr) newDescAddr curPropCount |> ignore
+                    let newSlotIdx = objSetNamedObjectPropFillNewShape curDescAddr newDescAddr curPropCount hash nameStr
+                    liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff newSlotIdx
+                    objSetNamedObjectPropCommit liveValue liveObjOff liveObjOff newShapeId newSlotIdx |> ignore
+                    objSetNamedObjectPropRecordTransition (raw curHdr) 0L curPropCount hash newShapeCounter |> ignore
+                    namedParentFanoutRecord curTableIdx |> ignore
+                    liveValue
     @>
     defineBuiltin "objSetNamedObjectPropNewShape" quot.Raw
 
@@ -8577,6 +8609,8 @@ let createObjSetComputedKeyBuiltin (_ctxAddr: int64) : Builtin =
             // the object's dynamic map instead of a new shape.
             let front = objSetNamedObjectPropFront obj nameStr value
             if front <> -1L then front
+            // A non-extensible object takes no new property (Object.preventExtensions).
+            elif obj_integrity_level obj >= 1L then int64 value
             else int64 (objDynMapSet obj nameStr value)
     @>
     defineBuiltin "objSetComputedKey" quot.Raw
@@ -10812,13 +10846,17 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                 let curLen =
                     if lengthIsLarge then int64 ((ptr<JsLargeArrayHeader> arrAbs .*-> fun h -> h.Length) |> deref)
                     else (oldHeader >>> 16) &&& 0xFFFFL
+                // A sealed array keeps its elements, a frozen one its length too.
+                let lengthLocked =
+                    newLen >= 0L && newLen <> curLen && obj_integrity_level objBits >= (if newLen < curLen then 2L else 3L)
                 // The same rules as the named store (obj_set_prop). This copy used to
                 // write the length field alone, for growth too: the header then announced
                 // elements past the allocation (and, in the small layout, 16 bits of the
                 // length), and the collector, which sizes an array by its header, copied
                 // and scanned whatever followed it. It is the store the optimizing tier
                 // uses for `a.length = n`.
-                if newLen < 0L then
+                if lengthLocked then ()
+                elif newLen < 0L then
                     js_throw_range_error () |> ignore
                 elif newLen <= curLen then
                     if lengthIsLarge then
@@ -11601,6 +11639,15 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let definePropertyOrig = origAddr "js_object_define_property"
     let reflectDefinePropertyOrig = origAddr "reflect_define_property"
     let isExtensibleAddr = origAddr "js_object_is_extensible"
+    let preventExtensionsOrig = origAddr "js_object_prevent_extensions"
+    let arrPushOrig = origAddr "method_arr_push"
+    let getOwnDescriptorOrig = origAddr "js_object_get_own_property_descriptor"
+    let arrPopOrig = origAddr "method_arr_pop"
+    let arrShiftOrig = origAddr "method_arr_shift"
+    let sealOrig = origAddr "js_object_seal"
+    let freezeOrig = origAddr "js_object_freeze"
+    let integrityLargeMapRef = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
+    let integrityCompanionCapacity = Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity
     let definePropertyValidateIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.definePropertyValidate
     let deletePropertyOrig = origAddr "reflect_delete_property"
     let instanceofOrig = origAddr "js_instanceof"
@@ -11964,8 +12011,36 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 let k = coerce_toPropertyKey key
                 callIndirect2 inOrig (int64 k) (int64 obj)
 
+        /// The array index a property key names (a Smi or a canonical numeric string), -1 for any other.
+        let integrity_index_of_key (key: Val) : int64 =
+            if (int64 key &&& 7L) = 1L then
+                let i = int64 (decodeSmi key)
+                if i >= 0L then i else -1L
+            elif coerce_heapTag (int64 key) = 1L then
+                let text = Str.open_ (Val (int32 (coerce_liveBits (int64 key))))
+                let len = Str.length text
+                if len = 0L || len > 9L || (len > 1L && Str.get text 0L = 48L) then -1L
+                else
+                    let mutable value = 0L
+                    let mutable i = 0L
+                    while i < len && value >= 0L do
+                        let c = Str.get text i
+                        if c >= 48L && c <= 57L then value <- value * 10L + (c - 48L) else value <- -1L
+                        i <- i + 1L
+                    value
+            else -1L
+
+        /// An element of a sealed or frozen array is not configurable: delete answers false.
+        let integrity_element_kept (obj: Val) (key: Val) : bool =
+            if coerce_heapTag (int64 obj) <> 4L then false
+            elif obj_integrity_level obj < 2L then false
+            else
+                let index = integrity_index_of_key key
+                index >= 0L && index < Arr.length (Arr.open_ (Val (int32 (coerce_liveBits (int64 obj)))))
+
         let reflect_delete_property (obj: Val) (key: Val) =
-            if not (coerce_keyIsObject key) then callIndirect2 deletePropertyOrig (int64 obj) (int64 key)
+            if integrity_element_kept obj key then int64 jsFalse
+            elif not (coerce_keyIsObject key) then callIndirect2 deletePropertyOrig (int64 obj) (int64 key)
             else
                 let k = coerce_toPropertyKey key
                 callIndirect2 deletePropertyOrig (int64 obj) (int64 k)
@@ -12058,6 +12133,98 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                     Arr.set args 3L (if throwOnReject then Val jsTrue else Val jsFalse)
                     Arr.set args 4L extensible
                     callIndirect3 fnApplyAddr validate (int64 jsUndefined) (heapRef args)
+
+        /// A function or an array keeps its own named properties, and with them its
+        /// extensibility, in a companion object it gets with its first named property.
+        /// Object.preventExtensions / seal / freeze give it one first, so that it has a
+        /// shape to carry the flags (BuiltinRegistry obj_integrity_level).
+        let integrity_ensure_companion (obj: Val) : int64 =
+            let tag = coerce_heapTag (int64 obj)
+            if tag = 3L then
+                let bits = coerce_liveBits (int64 obj)
+                let comp = int64 (load32i (bits + QMarkers.heapBase() + 8L))
+                if comp = 0L || (comp &&& 7L) <> 0L then
+                    // A constructor's `prototype` lives in the companion: make it first.
+                    objGetFunctionPrototype (Val (int32 bits)) |> ignore
+                    let live = coerce_liveBits (int64 obj)
+                    let comp2 = int64 (load32i (live + QMarkers.heapBase() + 8L))
+                    if comp2 = 0L || (comp2 &&& 7L) <> 0L then
+                        let created = obj_create (Val 2)
+                        let liveAfter = coerce_liveBits (int64 obj)
+                        store32i (liveAfter + QMarkers.heapBase() + 8L) (int32 created) |> ignore
+                0L
+            elif tag = 4L then
+                let bits = coerce_liveBits (int64 obj)
+                let abs = bits + QMarkers.heapBase()
+                let large = ((int64 (load32int abs) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                let offset = if large then integrityLargeMapRef else 4L
+                let comp = int64 (load32i (abs + offset))
+                // Small: a Smi capacity until the companion; large: 0 (a dynamic map
+                // holds named properties without a shape and is left as it is).
+                if (not large && (comp &&& 7L) = 1L) || (large && comp = 0L) then
+                    let created = obj_create (Val 2)
+                    let liveAfter = coerce_liveBits (int64 obj) + QMarkers.heapBase()
+                    if not large then
+                        store32i (int64 created + QMarkers.heapBase() + integrityCompanionCapacity) (int32 (comp >>> 3)) |> ignore
+                    store32i (liveAfter + offset) (int32 created) |> ignore
+                0L
+            else 0L
+
+        /// An array's integrity level, read only when it has a companion (only then can
+        /// it be non-extensible, sealed or frozen).
+        let integrity_array_level (arr: Val) : int64 =
+            let bits = coerce_liveBits (int64 arr)
+            if bits = 0L || (bits &&& 7L) <> 0L || load8i (bits + QMarkers.heapBase()) <> 4L then 0L
+            else
+                let abs = bits + QMarkers.heapBase()
+                let companion =
+                    if ((int64 (load32int abs) >>> 16) &&& 0xFFFFL) = 0xFFFFL then int64 (load32i (abs + integrityLargeMapRef))
+                    else int64 (load32i (abs + 4L))
+                if companion = 0L || (companion &&& 7L) <> 0L then 0L else obj_integrity_level arr
+
+        /// Array.prototype.push / pop / shift: a non-extensible array takes no new
+        /// element, a sealed or frozen one loses none (a TypeError, as Set / DeletePropertyOrThrow).
+        let method_arr_push (arr: Val) (value: Val) : int64 =
+            if integrity_array_level arr >= 1L then js_throw_integrity_error 0L |> ignore
+            callIndirect2 arrPushOrig (int64 arr) (int64 value)
+
+        let method_arr_pop (arr: Val) : int64 =
+            if integrity_array_level arr >= 2L && Arr.length (Arr.open_ (Val (int32 (coerce_liveBits (int64 arr))))) > 0L then
+                js_throw_integrity_error 1L |> ignore
+            callIndirect1 arrPopOrig (int64 arr)
+
+        let method_arr_shift (arr: Val) : int64 =
+            if integrity_array_level arr >= 2L && Arr.length (Arr.open_ (Val (int32 (coerce_liveBits (int64 arr))))) > 0L then
+                js_throw_integrity_error 1L |> ignore
+            callIndirect1 arrShiftOrig (int64 arr)
+
+        /// An element of a sealed array is not configurable, one of a frozen array not
+        /// writable either: the descriptor the original builtin made says so.
+        let js_object_get_own_property_descriptor (thisArg: Val) (obj: Val) (key: Val) =
+            let desc = Val (int32 (callIndirect3 getOwnDescriptorOrig (int64 thisArg) (int64 obj) (int64 key)))
+            let objIsArray = coerce_heapTag (int64 obj) = 4L
+            let thisIsArray = not objIsArray && coerce_heapTag (int64 thisArg) = 4L
+            let target = if thisIsArray then thisArg else obj
+            let level = if objIsArray || thisIsArray then integrity_array_level target else 0L
+            let index = if objIsArray then integrity_index_of_key key elif thisIsArray then integrity_index_of_key obj else -1L
+            if level >= 2L && index >= 0L && coerce_heapTag (int64 desc) = 2L
+               && index < Arr.length (Arr.open_ (Val (int32 (coerce_liveBits (int64 target))))) then
+                callIndirect3 setByValOrig (int64 desc) (int64 (Str.literal "configurable")) (int64 jsFalse) |> ignore
+                if level >= 3L then
+                    callIndirect3 setByValOrig (int64 desc) (int64 (Str.literal "writable")) (int64 jsFalse) |> ignore
+            int64 desc
+
+        let js_object_prevent_extensions (obj: Val) =
+            integrity_ensure_companion obj |> ignore
+            callIndirect1 preventExtensionsOrig (int64 obj)
+
+        let js_object_seal (obj: Val) =
+            integrity_ensure_companion obj |> ignore
+            callIndirect1 sealOrig (int64 obj)
+
+        let js_object_freeze (obj: Val) =
+            integrity_ensure_companion obj |> ignore
+            callIndirect1 freezeOrig (int64 obj)
 
         /// Object.defineProperty, and through it the members of a class body and the
         /// accessors / computed data of object literals (LangIntrinsicsRuntime).

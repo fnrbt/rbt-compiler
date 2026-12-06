@@ -377,6 +377,16 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             result
 
+        /// The TypeError of a mutation the array's integrity level forbids
+        /// (Object.preventExtensions / seal / freeze: JsHeap.obj_integrity_level 1 / 2 / 3).
+        /// Its callers test the level themselves: a call of a helper that only throws was
+        /// dropped from them.
+        and integrityError (level: int64) =
+            typeError
+                (if level >= 3L then JsHeap.stringLiteral "Cannot assign to read only element of a frozen array"
+                 elif level = 2L then JsHeap.stringLiteral "Cannot delete an element of a sealed array"
+                 else JsHeap.stringLiteral "Cannot add property, object is not extensible")
+
         and typeError (message: JsHeap.Value) =
             let error =
                 JsHeap.newObjectWithPrototype
@@ -580,6 +590,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let len = lengthOf thisArg
             let startIndex = clampIndex len 0L startArg
             let endIndex = clampIndex len len endArg
+            if endIndex > startIndex && JsHeap.obj_integrity_level thisArg >= 3L then
+                JsHeap.throwValue (integrityError 3L) |> ignore
             let mutable i = startIndex
             while i < endIndex do
                 setItem thisArg i value
@@ -615,6 +627,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayReverse (thisArg: JsHeap.Value) =
             let len = lengthOf thisArg
+            if len > 1L && JsHeap.obj_integrity_level thisArg >= 3L then
+                JsHeap.throwValue (integrityError 3L) |> ignore
             let mutable leftIndex = 0L
             let mutable rightIndex = len - 1L
             while leftIndex < rightIndex do
@@ -632,6 +646,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let args = JsArgs.current()
             let count = JsArgs.count args
             let len = lengthOf thisArg
+            if count > 0L && JsHeap.obj_integrity_level thisArg >= 1L then
+                JsHeap.throwValue (integrityError 1L) |> ignore
             if count > 0L then
                 let mutable i = len - 1L
                 while i >= 0L do
@@ -667,6 +683,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let insertCount =
                 if argc > 2L then argc - 2L
                 else 0L
+            if insertCount > deleteCount && JsHeap.obj_integrity_level thisArg >= 1L then
+                JsHeap.throwValue (integrityError 1L) |> ignore
+            if deleteCount > insertCount && JsHeap.obj_integrity_level thisArg >= 2L then
+                JsHeap.throwValue (integrityError 2L) |> ignore
+            if (deleteCount > 0L || insertCount > 0L) && JsHeap.obj_integrity_level thisArg >= 3L then
+                JsHeap.throwValue (integrityError 3L) |> ignore
             let created = speciesTarget thisArg deleteCount
             let speciesResult = isArray created
             let removed = if speciesResult then created else JsHeap.newArray 0L
@@ -896,6 +918,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arraySort (thisArg: JsHeap.Value) (compareFn: JsHeap.Value) =
             let len = lengthOf thisArg
+            if len > 1L && JsHeap.obj_integrity_level thisArg >= 3L then
+                JsHeap.throwValue (integrityError 3L) |> ignore
             let values = JsHeap.newArray 0L
             let mutable undefinedCount = 0L
             let mutable scan = 0L

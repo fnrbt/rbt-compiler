@@ -5067,6 +5067,13 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(X64.jeRel32 0)
     let jeLargeWrite = buf.Position - 4
     // --- Small array write (elements @ +8). ---
+    // Only an array without a companion (+4 holds its Smi capacity): one with a
+    // companion may be frozen or not extensible (obj_integrity_level), which the
+    // slow path (arr_set) checks.
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 4)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    slowPatch ()
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)
     buf.Emit(X64.cmpImm32 Reg.RAX 0)
@@ -5085,6 +5092,10 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(X64.ret())
     // --- Large array inline write (struct-derived offsets). ---
     patchRel32 buf jeLargeWrite buf.Position
+    // As above: a large array with a map or a companion takes the slow path.
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef))
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    slowPatch ()
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength))
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)

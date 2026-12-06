@@ -1324,6 +1324,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Set element in array (idx is Smi-encoded)
         // If idx extends past current length, update length to idx+1.
+        let largeArrayMapRefForSet = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
         define "arr_set" <@ fun (arr: Val) (idx: Val) (value: Val) ->
             let a = Arr.open_ arr
             let i =
@@ -1349,7 +1350,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if sign = 1L then -intPart else intPart
                     else 0L
                 else 0L
-            if i >= 0L then
+            // An array with a companion may be non-extensible (no new element), or have
+            // sealed (no new element) or frozen elements (no write): Object.preventExtensions
+            // / seal / freeze. The write is ignored, as a failed [[Set]] in sloppy code.
+            let companionBits =
+                if ((int64 (load32int a) >>> 16) &&& 0xFFFFL) = 0xFFFFL then int64 (load32i (a + largeArrayMapRefForSet))
+                else int64 (load32i (a + 4L))
+            let integrity =
+                if companionBits <> 0L && (companionBits &&& 7L) = 0L then obj_integrity_level arr else 0L
+            let writable =
+                if integrity = 0L then true
+                elif integrity >= 3L then false
+                else i >= 0L && i < Arr.length a && int32 (Arr.get a i) <> 7
+            if i >= 0L && writable then
                 let len = Arr.length a
                 if i < len then
                     // In-bounds write: safe, slot is already allocated
@@ -9945,7 +9958,38 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         let proxyShapeIdForObjectOps = int32 Js.Object.Shape.registry.ProxyShape.Id
+        let largeArrayMapRefOffset2 = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
         defineBuiltins <@
+            /// The object that carries the shape (and with it the extensibility flag) of a
+            /// function or an array: its companion, 0 when it has none yet (then it is
+            /// extensible and has no own named property); -1 for any other value.
+            let extensibilityCarrier (obj: Val) =
+                if (int32 obj &&& 7) <> 0 || int32 obj = 0 then -1L
+                else
+                    let mutable absObj = toAbsolute obj
+                    let mutable hdrTag = int64 (load32int absObj) &&& 0xFFL
+                    while hdrTag = 7L do
+                        absObj <- toAbsolute (load32i(absObj + 4L))
+                        hdrTag <- int64 (load32int absObj) &&& 0xFFL
+                    // A RegExp keeps its expandos in a side object and has no shape to carry
+                    // the flag: it always reads as extensible (preventExtensions leaves it).
+                    if hdrTag = 6L then 0L
+                    elif hdrTag <> 3L && hdrTag <> 4L then -1L
+                    else
+                        let companionOffset =
+                            if hdrTag = 3L then 8L
+                            elif ((int64 (load32int absObj) >>> 16) &&& 0xFFFFL) = 0xFFFFL then largeArrayMapRefOffset2
+                            else 4L
+                        let companionRaw = load32i(absObj + companionOffset)
+                        if (int32 companionRaw &&& 7) <> 0 || int32 companionRaw = 0 then 0L
+                        else
+                            let mutable companionAbs = toAbsolute companionRaw
+                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
+                            while companionTag = 7L do
+                                companionAbs <- toAbsolute (load32i(companionAbs + 4L))
+                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
+                            if companionTag = 2L then companionAbs else 0L
+
             let resolveOrdinaryObject (obj: Val) =
                 let tag = int32 obj &&& 7
                 if tag = 0 && int32 obj <> 0 then
@@ -10008,7 +10052,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     -1L
 
             let js_object_prevent_extensions (obj: Val) =
-                let absPtr = resolveOrdinaryObject obj
+                let carrier = extensibilityCarrier obj
+                let absPtr = if carrier >= 0L then carrier else resolveOrdinaryObject obj
                 if absPtr <> 0L then
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                     let curHdr = Shape.header (objectShapeHeaderAddr absPtr)
@@ -10057,8 +10102,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     obj
 
             let js_object_is_extensible (obj: Val) =
-                let absObj = resolveOrdinaryObject obj
-                if absObj <> 0L then
+                let carrier = extensibilityCarrier obj
+                let absObj = if carrier >= 0L then carrier else resolveOrdinaryObject obj
+                if carrier = 0L then
+                    // A function or an array without a companion: nothing made it non-extensible.
+                    5
+                elif absObj <> 0L then
                     let curHdr = Shape.header (objectShapeHeaderAddr absObj)
                     let flags = int64 (Shape.flagsPtr curHdr |> deref)
                     if (flags &&& 4L) <> 0L then 4 else 5
@@ -10120,6 +10169,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             js_object_has_own
         @>
 
+        let largeArrayMapRefOffset3 = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
         defineBuiltins <@
             let resolveFreezeSealTarget (obj: Val) =
                 let tag = int32 obj &&& 7
@@ -10145,13 +10195,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if companionTag = 2L then companionAbs else 0L
                         else 0L
                     elif headerTag0 = 4L then
-                        let companionRaw = load32i(rawAbsPtr + 4L)
+                        let companionOffset =
+                            if ((int64 (load32int rawAbsPtr) >>> 16) &&& 0xFFFFL) = 0xFFFFL then largeArrayMapRefOffset3 else 4L
+                        let companionRaw = load32i(rawAbsPtr + companionOffset)
                         if (int32 companionRaw &&& 7) = 0 && int32 companionRaw <> 0 then
                             let mutable companionAbs = toAbsolute companionRaw
                             let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
                             while companionTag = 7L do
                                 let fwd = load32i(companionAbs + 4L)
-                                store32i(rawAbsPtr + 4L) (int32 fwd) |> ignore
+                                store32i(rawAbsPtr + companionOffset) (int32 fwd) |> ignore
                                 companionAbs <- toAbsolute fwd
                                 companionTag <- int64 (load32int companionAbs) &&& 0xFFL
                             if companionTag = 2L then companionAbs else 0L
@@ -10168,6 +10220,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let curShapeId = int64 (load32i(absPtr + 4L))
                     let curTableIdx = curShapeId >>> 8
                     shapeTableBase + curTableIdx * shapeDescSize2
+
+            /// A function value (heap tag 3): with no companion it has no own named
+            /// property and is extensible.
+            let extensibleWithoutCompanion (obj: Val) =
+                if (int32 obj &&& 7) <> 0 || int32 obj = 0 then false
+                else
+                    let mutable abs = toAbsolute obj
+                    let mutable tag = int64 (load32int abs) &&& 0xFFL
+                    while tag = 7L do
+                        abs <- toAbsolute (load32i(abs + 4L))
+                        tag <- int64 (load32int abs) &&& 0xFFL
+                    tag = 3L
 
             let copyWithPatchedProps (absPtr: int64) (curHdrAddr: int64) (patchMode: int64) =
                 let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
@@ -10286,14 +10350,46 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let flags = int64 (Shape.flagsPtr (Shape.header (shapeHeaderAddrFor absPtr)) |> deref)
                     if (flags &&& 4L) <> 0L then 5 else 4
 
+            /// The length of an array (-1 for anything else): its elements are frozen or
+            /// sealed through the flags of its companion's shape (0x200 frozen, 0x100
+            /// sealed), which the element writes and the array methods read
+            /// (obj_integrity_level).
+            let arrayLengthForIntegrity (obj: Val) =
+                if (int32 obj &&& 7) <> 0 || int32 obj = 0 then -1L
+                else
+                    let mutable abs = toAbsolute obj
+                    let mutable tag = int64 (load32int abs) &&& 0xFFL
+                    while tag = 7L do
+                        abs <- toAbsolute (load32i(abs + 4L))
+                        tag <- int64 (load32int abs) &&& 0xFFL
+                    if tag <> 4L then -1L
+                    else
+                        let small = (int64 (load32int abs) >>> 16) &&& 0xFFFFL
+                        if small = 0xFFFFL then int64 (load32int(abs + 4L)) else small
+
+            let markArrayIntegrity (absPtr: int64) (bits: int64) =
+                let hdr = Shape.header (shapeHeaderAddrFor absPtr)
+                Shape.flagsPtr hdr *<- int32 ((int64 (Shape.flagsPtr hdr |> deref)) ||| bits)
+
+            let arrayIntegrityHolds (obj: Val) (absPtr: int64) (bits: int64) =
+                let len = arrayLengthForIntegrity obj
+                if len <= 0L then true
+                else
+                    let flags = int64 (Shape.flagsPtr (Shape.header (shapeHeaderAddrFor absPtr)) |> deref)
+                    (flags &&& bits) <> 0L
+
             let js_object_freeze (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
                     let curHdrAddr = shapeHeaderAddrFor absPtr
                     if curHdrAddr <> 0L then
-                        let alreadyFrozen = checkFrozenLike absPtr 0L = 5
+                        let isArray = arrayLengthForIntegrity obj >= 0L
+                        let alreadyFrozen = checkFrozenLike absPtr 0L = 5 && arrayIntegrityHolds obj absPtr 0x200L
                         if not alreadyFrozen then
+                            // The copy is a shape of its own (copyWithPatchedProps), so its
+                            // flags can take the array's element bits.
                             copyWithPatchedProps absPtr curHdrAddr 1L
+                            if isArray then markArrayIntegrity absPtr 0x300L
                 obj
 
             let js_object_seal (obj: Val) =
@@ -10301,26 +10397,46 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if absPtr <> 0L then
                     let curHdrAddr = shapeHeaderAddrFor absPtr
                     if curHdrAddr <> 0L then
-                        let alreadySealed = checkFrozenLike absPtr 1L = 5
+                        let isArray = arrayLengthForIntegrity obj >= 0L
+                        let alreadySealed = checkFrozenLike absPtr 1L = 5 && arrayIntegrityHolds obj absPtr 0x300L
                         if not alreadySealed then
                             copyWithPatchedProps absPtr curHdrAddr 0L
+                            if isArray then markArrayIntegrity absPtr 0x100L
                 obj
 
             let js_object_is_frozen (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
-                    checkFrozenLike absPtr 0L
+                    if checkFrozenLike absPtr 0L = 5 && arrayIntegrityHolds obj absPtr 0x200L then 5 else 4
+                elif arrayLengthForIntegrity obj >= 0L || extensibleWithoutCompanion obj then
+                    // A function or an array without a companion is extensible.
+                    4
                 else
                     5
 
             let js_object_is_sealed (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
-                    checkFrozenLike absPtr 1L
+                    if checkFrozenLike absPtr 1L = 5 && arrayIntegrityHolds obj absPtr 0x300L then 5 else 4
+                elif arrayLengthForIntegrity obj >= 0L || extensibleWithoutCompanion obj then
+                    4
                 else
                     5
 
-            js_object_is_sealed
+            /// 0 = extensible, 1 = not extensible, 2 = an array whose elements are sealed,
+            /// 3 = an array whose elements are frozen (Object.freeze / seal of an array).
+            /// For a function or an array: its companion's shape; for an object: its own.
+            let obj_integrity_level (obj: Val) =
+                let absPtr = resolveFreezeSealTarget obj
+                if absPtr = 0L then 0L
+                else
+                    let flags = int64 (Shape.flagsPtr (Shape.header (shapeHeaderAddrFor absPtr)) |> deref)
+                    if (flags &&& 0x200L) <> 0L then 3L
+                    elif (flags &&& 0x100L) <> 0L then 2L
+                    elif (flags &&& 4L) <> 0L then 1L
+                    else 0L
+
+            obj_integrity_level
         @>
 
         // =========================================================================

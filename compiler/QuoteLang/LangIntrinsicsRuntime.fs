@@ -397,7 +397,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
 
         /// The checks ValidateAndApplyPropertyDescriptor makes when `obj` already has `key`
         /// as a non-configurable own property: none of them passes, `desc` may not change
-        /// it, and an ordinary object that is not `extensible` takes no new property. (A
+        /// it, and an object that is not `extensible` takes no new property. (A
         /// configurable property is the definition's own business; a proxy has its own
         /// defineProperty trap.) Returns true when the definition may go ahead; otherwise
         /// throws a TypeError when `throwOnReject` is true, or returns false.
@@ -407,7 +407,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 else
                     let current = JsHeap.getOwnPropertyDescriptor obj key
                     if isUndefined current then
-                        JsHeap.kind obj <> JsHeap.ValueKind.object || extensible = JsHeap.bool true
+                        extensible = JsHeap.bool true
                     elif descriptorFlag (JsHeap.getByValue current (JsHeap.stringLiteral "configurable")) then true
                     else
                         let has (field: JsHeap.Value) = JsHeap.hasByValue desc field = JsHeap.bool true

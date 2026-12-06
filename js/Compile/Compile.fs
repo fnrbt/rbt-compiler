@@ -7374,6 +7374,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createComputedStringDynMapGetICBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsThrowBufferTypeErrorBuiltin()) 0 |> ignore
+    compileSingleBuiltin jit (createJsThrowIntegrityErrorBuiltin()) 1 |> ignore
     for getter in createJsBufferDescriptorBuiltins () do
         compileSingleBuiltin jit getter 1 |> ignore
     compileSingleBuiltin jit (createObjGetByValBuiltin ctxAddr) 2 |> ignore

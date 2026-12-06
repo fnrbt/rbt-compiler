@@ -206,6 +206,10 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             let mutable from = clampRelative (toIntegerOr 0L startArg) len
             let final = clampRelative (toIntegerOr len endArg) len
             let mutable count = if final - from < len - target then final - from else len - target
+            // A frozen array's elements are read-only (Object.freeze).
+            if count > 0L && JsHeap.obj_integrity_level obj >= 3L then
+                JsHeap.throwValue
+                    (typeError (JsHeap.stringLiteral "Cannot assign to read only element of a frozen array")) |> ignore
             if count > 0L then
                 if from < target && target < from + count then
                     // Overlapping, destination after source: copy backwards.
