@@ -690,11 +690,13 @@ let private nextAfterTrivia state : TokenInfo =
                 TIdent("\\")
             | '#' ->
                 advance state |> ignore
-                if not (atEnd state) && (System.Char.IsLetter(peek state) || peek state = '_') then
-                    let startPos = state.Pos
-                    while not (atEnd state) && (System.Char.IsLetterOrDigit(peek state) || peek state = '_') do
-                        advance state |> ignore
-                    TPrivateIdent(state.Input.Substring(startPos, state.Pos - startPos))
+                // PrivateIdentifier: `#` IdentifierName (`#$x`, `#_x`, `#℘`, `#\u{6F}`).
+                if not (atEnd state) &&
+                   (isIdentStart (peek state) || (peek state = '\\' && peekNext state = 'u') ||
+                    (int (peek state) > 127 && (let struct (cp, _) = codePointAt state in isIdStart cp))) then
+                    let struct (name, escaped) = readIdentifierName state
+                    if escaped = 2 then failwith "Invalid escape in private name"
+                    TPrivateIdent name
                 else
                     TIdent("#")
             | '@' ->
