@@ -41,13 +41,16 @@ let private extractExports (stmts: Stmt list) : Map<string, string> * Expr optio
             | SConst(name, _) ->
                 exports <- Map.add name name exports
             | SBlock stmts | SSeq stmts ->
-                // A declaration may expand into multiple statements (e.g. a class).
-                for inner in stmts do
-                    match inner with
+                // A declaration may expand into multiple statements (a class; a
+                // destructuring, whose declarations may sit in an iterator guard).
+                let pending = System.Collections.Generic.Stack<Stmt>(List.rev stmts)
+                while pending.Count > 0 do
+                    match pending.Pop() with
                     | SVar(name, _) | SLet(name, _) | SConst(name, _) ->
                         exports <- Map.add name name exports
                     | SFunction(name, _, _) ->
                         exports <- Map.add name name exports
+                    | SSeq inner | SIteratorGuard(inner, _) -> for x in List.rev inner do pending.Push x
                     | _ -> ()
             | _ -> ()
         | SExportDefault expr ->

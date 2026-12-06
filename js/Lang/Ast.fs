@@ -81,6 +81,23 @@ type Intrinsic =
     /// that binding, so two evaluations of a class (or classes of two scripts whose
     /// parser numbers coincide) never share a private name.
     | PrivateNameAlloc
+    /// Array destructuring steps its source's iterator one element at a time
+    /// (ForOfRuntime). destructOpen(source) -> the source itself when it is an array
+    /// whose iteration cannot be observed (the pattern indexes it), otherwise an
+    /// iterator record; TypeError when the source is not iterable.
+    | DestructOpen
+    /// destructStep(record, index) -> the next value, undefined once the iterator is done
+    /// (`next` is not called again)
+    | DestructStep
+    /// destructRest(record, index) -> a new array of the remaining values
+    | DestructRest
+    /// destructClose(record, isThrow) -> undefined; IteratorClose of a record that is not
+    /// done (quietly for a throw completion); nothing for an array or undefined
+    | DestructClose
+    /// copyDataExcluding(target, source, excludedKeys) -> target; CopyDataProperties: the
+    /// source's own enumerable properties except the excluded keys, each read once, in
+    /// key order. RequireObjectCoercible(source) first; an undefined target only checks.
+    | CopyDataExcluding
 
 /// The rest parameter of the constructor the compiler writes for a derived class that
 /// has none (`constructor(...args) { super(...args) }`). A compiler-internal marker,
@@ -219,6 +236,11 @@ and Stmt =
     | SBlock of Stmt list                // { stmts }
     // Non-scoping sequence (for destructuring desugaring — no block scope)
     | SSeq of Stmt list
+    // The steps of an array destructuring (never from source text), non-scoping like SSeq:
+    // their declarations belong to the enclosing block. When they complete abruptly, each
+    // iterator record the named temporaries hold (Intrinsic.DestructOpen results) is
+    // closed, last first (Intrinsic.DestructClose: quietly for a throw).
+    | SIteratorGuard of Stmt list * string list
     // If statement
     | SIf of Expr * Stmt * Stmt option   // if (cond) then [else]
     // While loop
@@ -423,7 +445,7 @@ and private collectDeclaredNames includeVar includeLexical (stmts: Stmt list) : 
         | SDeferredBody span ->
             if includeVar then names <- Set.union names (Set.ofList span.VarNames)
             if includeLexical then names <- Set.union names (Set.ofList span.LexicalNames)
-        | SBlock body | SSeq body -> List.iter push body
+        | SBlock body | SSeq body | SIteratorGuard(body, _) -> List.iter push body
         | SIf(_, yes, no) -> push yes; Option.iter push no
         | SWhile(_, body) | SDoWhile(body, _) | SLabel(_, body) -> push body
         | SFor(init, _, _, body) -> Option.iter push init; push body
@@ -485,7 +507,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 match pending.Pop() with
                 | SLet(n,_) | SConst(n,_) | SSyntheticDecl(n,_) -> names <- Set.add n names
                 | SDeferredBody span -> names <- Set.union names (Set.ofList span.LexicalNames)
-                | SSeq stmts -> List.iter pending.Push stmts
+                | SSeq stmts | SIteratorGuard(stmts,_) -> List.iter pending.Push stmts
                 | _ -> ()
             names
         | _ -> scope
@@ -660,7 +682,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                     let sc = lexicalScope scope b
                     match x with SWith(e,_) -> ve e | _ -> ()
                     for stmt in b do push (VisitStmt(sc,stmt))
-                | SSeq b -> List.iter vs b
+                | SSeq b | SIteratorGuard(b,_) -> List.iter vs b
                 | SIf(c,t,f) -> ve c; vs t; Option.iter vs f
                 | SWhile(c,b) -> ve c; vs b
                 | SForIn(d,c,b) | SForOf(d,c,b) ->
@@ -708,6 +730,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 | SExpr e -> SExpr(takeExpr e)
                 | SBlock stmts -> SBlock(stmts |> List.map takeStmt)
                 | SSeq stmts -> SSeq(stmts |> List.map takeStmt)
+                | SIteratorGuard(stmts, records) -> SIteratorGuard(stmts |> List.map takeStmt, records)
                 | SIf(cond, t, e) -> SIf(takeExpr cond, takeStmt t, e |> Option.map takeStmt)
                 | SWhile(cond, body) -> SWhile(takeExpr cond, takeStmt body)
                 | SDoWhile(body, cond) -> SDoWhile(takeStmt body, takeExpr cond)
@@ -777,7 +800,7 @@ let prepareEvalProgram materialize direct inheritedStrict (program: Program) : P
         if not finish then
             pending.Push(struct(true,s))
             match s with
-            | SBlock b | SSeq b | SWith(_,b) -> List.iter push b
+            | SBlock b | SSeq b | SWith(_,b) | SIteratorGuard(b,_) -> List.iter push b
             | SIf(_,t,f) -> push t; Option.iter push f
             | SWhile(_,b) | SDoWhile(b,_) | SFor(_,_,_,b) | SForIn(_,_,b) | SForOf(_,_,b)
             | SLabel(_,b) -> push b
@@ -799,6 +822,7 @@ let prepareEvalProgram materialize direct inheritedStrict (program: Program) : P
                 | SExpr e -> SExpr(EAssign(slot,e))
                 | SBlock b -> SBlock(take b)
                 | SSeq b -> SSeq(take b)
+                | SIteratorGuard(b,records) -> SIteratorGuard(take b,records)
                 | SIf(c,t,f) -> control (SIf(c,pop t,Option.map pop f))
                 | SWhile(c,b) -> control (SWhile(c,pop b))
                 | SDoWhile(b,c) -> control (SDoWhile(pop b,c))

@@ -403,6 +403,51 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     throwNotIterable ()
 
+        /// Array destructuring (Ast.Intrinsic.DestructOpen ...): the pattern steps the
+        /// iterator once per element position, interleaved with its targets and
+        /// defaults. destructOpen is forofOpen: an array whose iteration cannot be
+        /// observed comes back as it is (the pattern indexes it), anything else as an
+        /// iterator record.
+        and destructOpen (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
+            forofOpen (JsHeap.undefined()) source
+
+        /// The value at an element position: undefined once the iterator is done, and
+        /// `next` is not called again then.
+        and destructStep (_thisArg: JsHeap.Value) (opened: JsHeap.Value) (index: JsHeap.Value) =
+            if isArray opened then
+                let i = JsHeap.intValue index
+                if i < JsHeap.arrayLength opened then arrayElement opened i else JsHeap.undefined()
+            elif JsHeap.hiddenGet opened Layout.hiddenIterDone = JsHeap.bool true then
+                JsHeap.undefined()
+            else
+                let value = stepRecord opened
+                if value = doneSentinel () then JsHeap.undefined() else value
+
+        /// A rest element: the values from `index` on (for a record, the values its
+        /// iterator has not produced yet).
+        and destructRest (_thisArg: JsHeap.Value) (opened: JsHeap.Value) (index: JsHeap.Value) =
+            let result = JsHeap.newArray 0L
+            if isArray opened then
+                let len = JsHeap.arrayLength opened
+                let mutable i = JsHeap.intValue index
+                while i < len do
+                    JsHeap.arrayPush result (arrayElement opened i) |> ignore
+                    i <- i + 1L
+            elif JsHeap.hiddenGet opened Layout.hiddenIterDone = JsHeap.bool false then
+                let mutable running = true
+                while running do
+                    let value = stepRecord opened
+                    if value = doneSentinel () then running <- false
+                    else JsHeap.arrayPush result value |> ignore
+            result
+
+        /// IteratorClose when the pattern ends before the iterator (isThrow false), or
+        /// on an abrupt completion of the pattern (isThrow true for a throw: quietly).
+        /// Nothing for an array, a done record, or a record never opened (undefined).
+        and destructClose (_thisArg: JsHeap.Value) (opened: JsHeap.Value) (isThrow: JsHeap.Value) =
+            if JsHeap.kind opened = JsHeap.ValueKind.object then closeRecord opened (isThrow <> JsHeap.bool true)
+            else JsHeap.undefined()
+
         /// Array.from: an iterable is iterated through its iterator; anything
         /// without an @@iterator method is read as an array-like. The mapper, when
         /// it is a function, sees (value, index); when it throws, the iterator is
@@ -475,6 +520,15 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                     index <- index + 1L
             result
 
+        let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.destructOpen
+            (JsHeap.functionValue destructOpen (JsHeap.nameLiteral "destructOpen")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.destructStep
+            (JsHeap.functionValue destructStep (JsHeap.nameLiteral "destructStep")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.destructRest
+            (JsHeap.functionValue destructRest (JsHeap.nameLiteral "destructRest")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.destructClose
+            (JsHeap.functionValue destructClose (JsHeap.nameLiteral "destructClose")) |> ignore
         if JsHeap.kind (JsHeap.runtimeContextGet Layout.ContextSlot.forofDone) <> JsHeap.ValueKind.object then
             JsHeap.runtimeContextSet Layout.ContextSlot.forofDone (JsHeap.newObject()) |> ignore
         let objectCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")

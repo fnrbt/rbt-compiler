@@ -258,7 +258,13 @@ module IteratorIntrinsic =
     let createDynamicFunction = 38L
     /// Throws the SyntaxError of the last failed dynamic function compilation.
     let dynamicFunctionSyntaxThrower = 39L
-    let count = 40L
+    /// Destructuring (ForOfRuntime / LangIntrinsicsRuntime; Ast.Intrinsic.DestructOpen ...).
+    let destructOpen = 40L
+    let destructStep = 41L
+    let destructRest = 42L
+    let destructClose = 43L
+    let copyDataExcluding = 44L
+    let count = 45L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 

@@ -230,6 +230,44 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
             result
 
+        /// CopyDataProperties for an object rest element (Ast.Intrinsic.CopyDataExcluding):
+        /// the source's own enumerable string keys in key order, except the keys the
+        /// pattern named before the rest, each property read once. The source must not
+        /// be null or undefined (RequireObjectCoercible, also for an empty pattern: an
+        /// undefined target only checks).
+        and copyDataExcluding (_thisArg: JsHeap.Value) (target: JsHeap.Value) (source: JsHeap.Value) (excluded: JsHeap.Value) =
+            if isUndefinedOrNull source then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot destructure 'undefined' or 'null'"))
+            elif isUndefined target then
+                target
+            else
+                let count = JsHeap.arrayLength excluded
+                let keys = JsHeap.newArray 0L
+                let mutable i = 0L
+                while i < count do
+                    let key = JsHeap.arrayGetIndex excluded i
+                    let kind = JsHeap.kind key
+                    let propertyKey =
+                        if kind = JsHeap.ValueKind.string then key
+                        elif kind = JsHeap.ValueKind.other then JsHeap.symbolKey key
+                        else JsHeap.toString key
+                    JsHeap.arrayPush keys propertyKey |> ignore
+                    i <- i + 1L
+                let names = JsHeap.ownEnumerableStringKeys source
+                let n = JsHeap.arrayLength names
+                let mutable j = 0L
+                while j < n do
+                    let name = JsHeap.arrayGetIndex names j
+                    let mutable skip = false
+                    let mutable e = 0L
+                    while not skip && e < count do
+                        if JsHeap.strictEquals (JsHeap.arrayGetIndex keys e) name = JsHeap.bool true then skip <- true
+                        e <- e + 1L
+                    if not skip then
+                        JsHeap.defineOwnDataByValue target name (JsHeap.getByStringInvokingAccessors source name) |> ignore
+                    j <- j + 1L
+                target
+
         and arrayAppend (_thisArg: JsHeap.Value) (target: JsHeap.Value) (items: JsHeap.Value) =
             let len = JsHeap.arrayLength items
             let mutable i = 0L
@@ -452,6 +490,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue privateNameAlloc (JsHeap.nameLiteral "privateNameAlloc")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.derivedConstructorReturn
             (JsHeap.functionValue derivedConstructorReturn (JsHeap.nameLiteral "derivedConstructorReturn")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.copyDataExcluding
+            (JsHeap.functionValue copyDataExcluding (JsHeap.nameLiteral "copyDataExcluding")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateUndefined
             (JsHeap.newObjectWithPrototype (JsHeap.null_())) |> ignore
         JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "eval") publicEval |> ignore
