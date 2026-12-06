@@ -69,7 +69,8 @@ module MemberKind =
     /// non-writable, non-enumerable, configurable data property.
     let className = 4
     /// Bit 3, with a method kind: a computed key; the method's `name` is the key
-    /// (SetFunctionName: a symbol gives "[description]").
+    /// (SetFunctionName: a symbol gives "[description]"). With an accessor kind: the
+    /// getter's is "get " + the key, the setter's "set " + the key.
     let nameFromKey = 8
     let groupSize = 4
 
@@ -226,6 +227,9 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                     JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
                     JsHeap.defineProperty ctor key descriptor |> ignore
                 elif (kind &&& 2L) <> 0L then
+                    if (rawKind &&& 8L) <> 0L then
+                        nameFunctionFromKeyWithPrefix first key (JsHeap.stringLiteral "get ") |> ignore
+                        nameFunctionFromKeyWithPrefix second key (JsHeap.stringLiteral "set ") |> ignore
                     defineAccessorOn target key first second false |> ignore
                 else
                     let method = if (rawKind &&& 8L) <> 0L then nameFunctionFromKey first key else first

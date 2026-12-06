@@ -3168,6 +3168,12 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
         let! stmts = parseFunctionBody state false
         return if eager then injectArguments state memberStart ps (defaults @ withFunctionSpan state memberStart stmts) else [],[]
     })
+    // A static block's body (`static { ... }`): a method body without parameters.
+    let staticBlockBody memberStart = parseFunctionHeaderScope state None false (fun () -> parseTask {
+        bindName state "super"
+        let! stmts = parseFunctionBody state false
+        return if eager then injectArguments state memberStart [] (withFunctionSpan state memberStart stmts) else [],[]
+    })
     // The class text starts at the `class` keyword, consumed just before (optionally
     // followed by the name).
     let classStart =
@@ -3223,6 +3229,11 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
     let mutable staticFields: (Expr -> Stmt) list = []
     let mutable instanceFields: (Expr -> Stmt) list = []
     let mutable computedMethods: (Expr * string list * Stmt list) list = []
+    // Computed accessors (`get [expr]() {}`): (key, getter, static, parameters, body).
+    let mutable computedAccessors: (Expr * bool * bool * string list * Stmt list) list = []
+    // Computed field keys (`[expr] = value;`): (synthetic binding, key), evaluated once
+    // when the class is defined.
+    let mutable computedFieldKeys: (string * Expr) list = []
     // Generator methods (`*name() {}`, `static *name() {}`, `*[expr]() {}`): which of
     // the entries above are generators.
     let mutable generatorMethods: Set<string> = Set.empty
@@ -3246,6 +3257,20 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             (match state.Tokens.[state.Pos + 1].Token with
              | TPrivateIdent _ | TLBracket | TStar -> true
              | tok -> isLiteralPropertyName tok)
+        // `static { ... }`: a static initialization block, run with `this` the class.
+        if check state TStatic && isUnescapedWord 6 (currentTokenInfo state) &&
+           state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLBrace then
+            advance state |> ignore
+            let blockStart = state.Pos
+            let! parameters, body = staticBlockBody blockStart
+            if eager then
+                let body = SUseStrict :: FunctionInfo.methodStmt :: body
+                let body =
+                    if parentClass.IsSome then rewriteClassSuper (syntheticName "classHome" state.Tokens.[classStart].Offset) true 0 body
+                    else body
+                let init (target: Expr) = SExpr(callWithThis (EFunction(None, parameters, body)) target [])
+                staticFields <- staticFields @ [init]
+        else
         let isStatic =
             check state TStatic && isUnescapedWord 6 (currentTokenInfo state) &&
             startsModifiedMember () && matchTok state TStatic
@@ -3260,14 +3285,44 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
         if isGenerator && isAsync then failwith "async generator methods are not supported in class bodies"
         // Handle computed method names: [expr]() { ... }
         if peek state = TLBracket then
+            let keyOffset = (currentTokenInfo state).Offset
             advance state |> ignore  // consume [
             let! keyExpr = parseAssignment state
             expect state TRBracket
+            if not isAsync && not isGenerator &&
+               (check state TAssign || check state TSemi || check state TRBrace ||
+                (not (check state TLParen) && state.Tokens.[state.Pos - 1].Line < (currentTokenInfo state).Line)) then
+                // A field with a computed name: the key is evaluated once, when the class is
+                // defined; each initialization defines the property (CreateDataPropertyOrThrow).
+                let mutable value = None
+                if matchTok state TAssign then
+                    let! expr = parseExpr state
+                    value <- tryTree expr
+                ignore (matchTok state TSemi)
+                if eager then
+                    let keyName = syntheticName "classFieldKey" keyOffset
+                    computedFieldKeys <- computedFieldKeys @ [(keyName, tree keyExpr)]
+                    let value = defaultArg value EUndefined
+                    let init (target: Expr) = SExpr(intrinsicCall DefineData [target; EVar keyName; value; EBool false])
+                    if isStatic then staticFields <- staticFields @ [init]
+                    else instanceFields <- instanceFields @ [init]
+            else
             let! parameters, body = methodBody memberStart
             if eager then
                 if isGenerator then generatorComputedMethods <- Set.add computedMethods.Length generatorComputedMethods
                 if isStatic then staticComputedMethods <- Set.add computedMethods.Length staticComputedMethods
                 computedMethods <- computedMethods @ [(tree keyExpr, parameters, body)]
+        elif not isAsync && not isGenerator && isAccessorPrefix (currentTokenInfo state) &&
+             state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLBracket then
+            // `get [expr]() {}` / `set [expr](v) {}`
+            let isGetter = isUnescapedWord 3 (currentTokenInfo state) && (peek state = TIdent "get")
+            advance state |> ignore  // get / set
+            advance state |> ignore  // [
+            let! keyExpr = parseAssignment state
+            expect state TRBracket
+            let! parameters, body = methodBody memberStart
+            if eager then
+                computedAccessors <- computedAccessors @ [(tree keyExpr, isGetter, isStatic, parameters, body)]
         else
         // Check for private field/method
         let nameInfo = currentTokenInfo state
@@ -3479,6 +3534,16 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 | ENumber kind :: rest -> ENumber(float (int kind ||| 8)) :: rest
                 | group -> group)
             |> List.concat
+        // Accessor groups with bit 3: the function is named "get " / "set " + the key.
+        let computedAccessorGroups =
+            computedAccessors
+            |> List.collect (fun (keyExpr, isGetter, inStatic, parameters, body) ->
+                let body' = rewriteSuperInBodyWith inStatic (SUseStrict :: FunctionInfo.methodStmt :: body)
+                let fn = EFunction(None, parameters, body')
+                let getter, setter = if isGetter then fn, EUndefined else EUndefined, fn
+                match memberGroup inStatic true keyExpr getter setter with
+                | ENumber kind :: rest -> ENumber(float (int kind ||| 8)) :: rest
+                | group -> group)
 
         // Static members live on the constructor. `this` inside one is the constructor it
         // was called on, and a subclass finds them through its [[Prototype]] (set by
@@ -3490,6 +3555,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             @ methodGroups false methods generatorMethods
             @ accessorGroups false methods
             @ computedGroups
+            @ computedAccessorGroups
             @ methodGroups true staticMethods generatorStaticMethods
             @ accessorGroups true staticMethods
         let memberStmts = [ SExpr(intrinsicCall ClassDefineMembers [classHome; EArray memberGroups]) ]
@@ -3517,6 +3583,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             privateSymbolDecls
             @ [SFunction(className, constructorParams, fullBody); SSyntheticDecl(homeName, EVar className)]
             @ inheritStmts
+            @ (computedFieldKeys |> List.map (fun (name, key) -> SSyntheticDecl(name, key)))
             @ memberStmts
             @ staticFieldStmts
 
