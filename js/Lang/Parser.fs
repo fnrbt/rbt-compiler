@@ -2085,8 +2085,15 @@ and private parseAssignment state =
     state.CoverAllowed <- false
     let coverBefore = state.CoverPending
     let finish (expr: ParsedExpr) =
-        if not coverAllowed && state.CoverPending > coverBefore then
-            failAt state "SyntaxError: Invalid shorthand property initializer"
+        if state.CoverPending > coverBefore then
+            // A literal element keeps its shorthand initializers only while it may still
+            // become a pattern: `[{a = 0}] = x`, not `[{a = 0}.x] = x` or `[b = {a = 0}] = x`.
+            let mayBePattern =
+                match expr with
+                | Tree(EArray _ | EObject _) | Shape(PatternShape _) -> true
+                | _ -> false
+            if not coverAllowed || not mayBePattern then
+                failAt state "SyntaxError: Invalid shorthand property initializer"
         expr
     let afterLeft expr =
         if hasAssignmentToken state then
@@ -3068,6 +3075,8 @@ and private forTargetHead state =
             depth <- depth - 1
             if depth < 0 then result <- ValueSome false
         | TSemi when depth = 0 -> result <- ValueSome false
+        // A conditional is no for-in / for-of target; `a ? b in c : d` is a classic init.
+        | TQuestion when depth = 0 -> result <- ValueSome false
         | TOf | TIn when depth = 0 -> result <- ValueSome(i > state.Pos)
         | _ -> ()
         i <- i + 1
