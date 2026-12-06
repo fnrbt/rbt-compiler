@@ -298,7 +298,12 @@ module IteratorIntrinsic =
     /// tdzError(name): throws the ReferenceError of a binding read before its
     /// declaration (LangIntrinsicsRuntime; Ast.Intrinsic.TdzError).
     let tdzError = 54L
-    let count = 55L
+    /// makeArguments(array, callee, strict): the Arguments object of a function, made in
+    /// place from its arguments array (SpecGapsRuntime; Ast.Intrinsic.MakeArguments).
+    let makeArguments = 55L
+    /// %ThrowTypeError%: getter and setter of a strict Arguments object's `callee`.
+    let throwTypeError = 56L
+    let count = 57L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -499,6 +504,9 @@ module HiddenSlot =
     /// in the hidden storage of its companion. The intrinsic value is then no own
     /// property (fn_meta is not consulted for it).
     let fnIntrinsicDeleted = 218L
+    /// Smi 1 on an Arguments object (an array's companion; makeArguments): it is no
+    /// Array (IsArray false, Object.prototype.toString "[object Arguments]").
+    let argumentsObject = 219L
     /// Private constructor implementation; not an observable function property.
     let constructImplementation = 208L
     /// Private [realm, instance] brand on an exported Wasm ArrayBuffer. The

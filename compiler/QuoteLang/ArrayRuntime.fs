@@ -30,6 +30,13 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and isArray (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.array
 
+        /// IsArray of the spec: an array that is not an Arguments object (SpecGapsRuntime
+        /// makeArguments keeps a function's arguments array and marks it). `isArray` is
+        /// the storage test of the element fast paths.
+        and isArraySpec (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.array
+            && not (JsHeap.hiddenGet value JsHeap.HiddenSlot.argumentsObject = JsHeap.int 1L)
+
         and isString (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.string
 
@@ -149,7 +156,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             index
 
         and appendConcatArrayOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
-            if isArray value then
+            if isArraySpec value then
                 let len = lengthOf value
                 let mutable i = 0L
                 while i < len do
@@ -163,7 +170,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             result
 
         and appendFlatMappedOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
-            if isArray value then
+            if isArraySpec value then
                 let len = lengthOf value
                 let mutable i = 0L
                 while i < len do
@@ -214,7 +221,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 result
 
         and arrayIsArrayStatic (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            JsHeap.bool (isArray value)
+            JsHeap.bool (isArraySpec value)
 
         and arrayOfStatic (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
             let args = JsArgs.current()
@@ -298,7 +305,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         /// `constructor`): the array the species constructor made, else undefined (the
         /// caller makes a plain array). A plain array answers after a few loads.
         and speciesTarget (original: JsHeap.Value) (length: int64) =
-            if not (isArray original) || JsHeap.arrayConcatPristineFast original then
+            if not (isArraySpec original) || JsHeap.arrayConcatPristineFast original then
                 JsHeap.undefined()
             else
                 let create = intrinsic JsHeap.IteratorIntrinsic.arraySpeciesCreate
@@ -351,7 +358,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             result
 
         and appendFlat (result: JsHeap.Value) (value: JsHeap.Value) (depth: int64) =
-            if depth > 0L && isArray value then
+            if depth > 0L && isArraySpec value then
                 let len = lengthOf value
                 let mutable i = 0L
                 while i < len do

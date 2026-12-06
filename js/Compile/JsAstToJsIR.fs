@@ -1053,12 +1053,20 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
                       selfBinding |> Option.map Set.singleton |> Option.defaultValue Set.empty
                       thisAlias |> Option.map Set.singleton |> Option.defaultValue Set.empty ]
             localNames |> Seq.fold (fun names name -> Map.remove name names) inheritedLexical
+    // The parser's makeArguments statement passes the function itself as `callee`:
+    // that binding (Ast.CalleeBindingName) is the function object, set at entry.
+    let calleeBinding =
+        if body |> List.exists (function
+            | AST.SExpr(AST.ECall(AST.EIntrinsic AST.MakeArguments, [_; AST.EVar n; _])) -> n = AST.CalleeBindingName
+            | _ -> false)
+        then Some AST.CalleeBindingName
+        else None
     let syntheticVars = ResizeArray<string>()
     let bodyScope =
         {
             Bound =
                 boundChild enclosingScope.Bound parameters
-                    (Option.toList selfBinding)
+                    (Option.toList selfBinding @ Option.toList calleeBinding)
                     (Some body) functionScopedNames
             Lexical = lexical
             ThisAlias = if isArrow then enclosingScope.ThisAlias else thisAlias
@@ -1093,6 +1101,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
         Name = name
         InferredName = None
         SelfBinding = selfBinding
+        CalleeBinding = calleeBinding
         Kind = kind
         Parameters = positional
         RestParameter = rest
