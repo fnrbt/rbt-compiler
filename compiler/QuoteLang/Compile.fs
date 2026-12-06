@@ -3162,6 +3162,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (objImp, _, env') = child env objExpr
         return (jsBuiltin "obj_keys" [objImp], TInt64, env')
 
+    | Call(None, mi, [objExpr]) when isModuleCall "JsHeap" mi && mi.Name = "ownSymbolKeyStrings" ->
+        let! (objImp, _, env') = child env objExpr
+        return (jsBuiltin "obj_symbol_keys" [objImp], TInt64, env')
+
     | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getOwnValueByKey" ->
         let! (objImp, _, env') = child env objExpr
         let! (keyImp, _, env'') = child env' keyExpr

@@ -276,7 +276,13 @@ module IteratorIntrinsic =
     /// assignment or delete the object refused (reason: obj_set_strict_reason's, 6 a
     /// delete of a non-configurable property).
     let strictFailure = 43L
-    let count = 44L
+    /// Destructuring (ForOfRuntime / LangIntrinsicsRuntime; Ast.Intrinsic.DestructOpen ...).
+    let destructOpen = 44L
+    let destructStep = 45L
+    let destructRest = 46L
+    let destructClose = 47L
+    let copyDataExcluding = 48L
+    let count = 49L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -688,6 +694,9 @@ let arraySetHole (_array: Value) (_index: int64) : Value = failwith "QuoteLang m
 let arraySet (_array: Value) (_index: int64) (_value: Value) : Value = failwith "QuoteLang marker"
 let ownEnumerableStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
+/// The property key strings of an object's own symbol-keyed properties ("@@N" for a
+/// well-known symbol, "@@s<id>" for a heap symbol: `symbolKey`), in creation order.
+let ownSymbolKeyStrings (_obj: Value) : Value = failwith "QuoteLang marker"
 let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 
 /// Only JS-visible capture arrays need an expando for these properties.

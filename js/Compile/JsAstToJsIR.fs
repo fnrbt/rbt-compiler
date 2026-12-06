@@ -146,7 +146,8 @@ let private bodyNeedsArrowThisCapture body =
             | AST.EBinary(_,a,b) | AST.EAssign(a,b) | AST.EIndex(a,b) | AST.ECompoundAssign(_,a,b) ->
                 if not (irrelevant b) then push (Expr(d,b))
                 current <- a
-            | AST.EUnary(_,a) | AST.EProperty(a,_) | AST.ESpread a | AST.EAwait a | AST.EYield a | AST.EYieldStar a -> current <- a
+            | AST.EUnary(_,a) | AST.EProperty(a,_) | AST.ESpread a | AST.EAwait a | AST.EYield a | AST.EYieldStar a
+            | AST.ETemps(_,a) -> current <- a
             | _ ->
                 if not (irrelevant current) then push (Expr(d,current))
                 scanning <- false
@@ -173,7 +174,8 @@ let private bodyNeedsArrowThisCapture body =
             | AST.EThis -> found <- d
             | AST.EArrowFunction(_,b) | AST.EAsyncArrowFunction(_,b) -> stmts true b
             | AST.EBinary _ | AST.EAssign _ | AST.EIndex _ | AST.ECompoundAssign _
-            | AST.EUnary _ | AST.EProperty _ | AST.ESpread _ | AST.EAwait _ | AST.EYield _ | AST.EYieldStar _ -> expr d x
+            | AST.EUnary _ | AST.EProperty _ | AST.ESpread _ | AST.EAwait _ | AST.EYield _ | AST.EYieldStar _
+            | AST.ETemps _ -> expr d x
             | AST.ECall(fn,args) ->
                 let capture = d || spread args
                 exprs capture args; expr capture fn
@@ -194,7 +196,7 @@ let private bodyNeedsArrowThisCapture body =
             | AST.SDeferredBody span -> found <- span.UsesThis
             | AST.SVar(_,v) | AST.SLet(_,v) | AST.SReturn v -> Option.iter (expr d) v
             | AST.SConst(_,v) | AST.SSyntheticDecl(_,v) | AST.SExpr v | AST.SThrow v | AST.SExportDefault v -> expr d v
-            | AST.SBlock b | AST.SSeq b -> stmts d b
+            | AST.SBlock b | AST.SSeq b | AST.SIteratorGuard(b,_) -> stmts d b
             | AST.SWith(v,b) -> stmts d b; expr d v
             | AST.SIf(c,t,f) -> Option.iter (stmt d) f; stmt d t; expr d c
             | AST.SWhile(c,b) | AST.SForIn(_,c,b) | AST.SForOf(_,c,b) -> stmt d b; expr d c
@@ -232,17 +234,20 @@ type private StmtCursor(stmts: AST.Stmt list) =
                 scanning <- false
         result
 
-let private sequenceLeaves stmts = seq {
-    let cursor = StmtCursor stmts
-    let mutable current = cursor.Next()
-    while ValueOption.isSome current do
-        yield ValueOption.get current
-        current <- cursor.Next()
+/// The statements a statement list declares in its own scope: SSeq and SIteratorGuard
+/// are transparent.
+let private declarationLeaves stmts = seq {
+    let pending = Stack<AST.Stmt>()
+    for stmt in List.rev stmts do pending.Push stmt
+    while pending.Count > 0 do
+        match pending.Pop() with
+        | AST.SSeq b | AST.SIteratorGuard(b,_) -> for stmt in List.rev b do pending.Push stmt
+        | stmt -> yield stmt
 }
 
 let private lexicalNamesInStmtList stmts =
     let names = ResizeArray<string>()
-    for stmt in sequenceLeaves stmts do
+    for stmt in declarationLeaves stmts do
         match stmt with
         | AST.SLet(n,_) | AST.SConst(n,_) | AST.SSyntheticDecl(n,_) -> names.Add n
         | AST.SDeferredBody span -> names.AddRange span.LexicalNames
@@ -250,7 +255,7 @@ let private lexicalNamesInStmtList stmts =
     names |> Seq.distinct |> Seq.toList
 
 let private scriptLexicalDecls stmts =
-    sequenceLeaves stmts
+    declarationLeaves stmts
     |> Seq.choose (function
         | AST.SLet(n,_) -> Some(n,JIR.BindingKind.Let)
         | AST.SConst(n,_) -> Some(n,JIR.BindingKind.Const)
@@ -258,7 +263,7 @@ let private scriptLexicalDecls stmts =
     |> Seq.toList
 
 let private syntheticNamesInStmtList stmts =
-    sequenceLeaves stmts |> Seq.choose (function AST.SSyntheticDecl(n,_) -> Some n | _ -> None) |> Seq.distinct
+    declarationLeaves stmts |> Seq.choose (function AST.SSyntheticDecl(n,_) -> Some n | _ -> None) |> Seq.distinct
 
 let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string> =
     let names = ResizeArray<string>()
@@ -274,7 +279,8 @@ let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string
         | AST.SAsyncFunction(name, _, _)
         | AST.SGeneratorFunction(name, _, _) -> add name
         | AST.SBlock stmts
-        | AST.SSeq stmts -> stmts |> List.iter walkStmt
+        | AST.SSeq stmts
+        | AST.SIteratorGuard(stmts, _) -> stmts |> List.iter walkStmt
         | AST.SIf(_, t, e) -> walkStmt t; e |> Option.iter walkStmt
         | AST.SWhile(_, body)
         | AST.SDoWhile(body, _) -> walkStmt body
@@ -925,6 +931,11 @@ let private lowerComplexValue r scope expr = seq {
         let kind = match expr with AST.EArrowFunction _ -> JIR.FuncKind.Ordinary | _ -> JIR.FuncKind.Async
         yield Function(scope,kind,true,None,None,p,b)
         r.V <- JIR.EFunction r.Fn
+    | AST.ETemps(names,x) ->
+        // Locals of the function being lowered (declared in front of its body), like the
+        // temporaries this lowering makes itself.
+        scope.Synthetics.AddRange names
+        yield Value(scope,x)
     | AST.EAwait x | AST.EYield x | AST.EYieldStar x ->
         yield Value(scope,x)
         let site = scope.Ids.Site()
@@ -1101,6 +1112,16 @@ let private lowerStatement r scope stmt = seq {
     | AST.SLabel(n,b) ->
         yield! lowerMany r scope b
         r.S <- JIR.SLabel(n,r.Body)
+    | AST.SIteratorGuard(b,records) ->
+        // The steps in the enclosing scope (their declarations are its own), protected:
+        // an abrupt completion closes every iterator record still open, last first;
+        // quietly for a throw, whose exception then propagates.
+        let exn = freshLexicalName scope.Ids "iteratorGuard"
+        let close isThrow =
+            records |> List.rev |> List.map (fun record ->
+                JIR.SExpr(intrinsicCall AST.DestructClose [JIR.EVar(bindName scope record); JIR.ELiteral(JIR.LBool isThrow)]))
+        yield Statements(scope,b)
+        r.S <- JIR.STry(r.Body, Some { Binding=Some exn; Body=close true @ [JIR.SThrow(JIR.EVar exn)] }, Some(close false))
     | AST.STry(b,n,h,f) ->
         let sc = blockScope b
         let mutable handler: JIR.CatchClause option = None

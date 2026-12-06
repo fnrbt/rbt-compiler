@@ -194,6 +194,11 @@ let realmIntrinsicIndex (intrinsic: Ast.Intrinsic) : int64 voption =
     | Ast.CopyDataProperties -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataProperties
     | Ast.ObjectLiteralProto -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.objectLiteralProto
     | Ast.StrictFailure -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.strictFailure
+    | Ast.DestructOpen -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.destructOpen
+    | Ast.DestructStep -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.destructStep
+    | Ast.DestructRest -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.destructRest
+    | Ast.DestructClose -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.destructClose
+    | Ast.CopyDataExcluding -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataExcluding
     | _ -> ValueNone
 
 let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
@@ -210,7 +215,8 @@ let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     | Ast.ArrayAppend -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.arrayAppend
     | Ast.SpreadAppend -> Js.QuoteLang.CoroutineLayout.ContextSlot.spreadAppend
     | Ast.PrivateGet | Ast.PrivateSet | Ast.PrivateDefine | Ast.PrivateDefineAccessor | Ast.PrivateHas
-    | Ast.PrivateNameAlloc | Ast.DerivedConstructorReturn | Ast.CopyDataProperties | Ast.ObjectLiteralProto | Ast.StrictFailure ->
+    | Ast.PrivateNameAlloc | Ast.DerivedConstructorReturn | Ast.CopyDataProperties | Ast.ObjectLiteralProto | Ast.StrictFailure
+    | Ast.DestructOpen | Ast.DestructStep | Ast.DestructRest | Ast.DestructClose | Ast.CopyDataExcluding ->
         failwith "private-name and derived-constructor-return intrinsics are realm-intrinsics array entries: JsAstToJsIR reads them from there (realmIntrinsicIndex)"
     | Ast.NamedEvaluation -> failwith "Intrinsic.NamedEvaluation is a naming form, not a function: JsAstToJsIR lowers its definition under the name"
     | Ast.CallWithThis -> failwith "Intrinsic.CallWithThis is a call form, not a function: JsAstToJsIR lowers it to a call with an explicit this"
