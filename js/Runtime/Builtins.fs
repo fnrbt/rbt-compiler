@@ -15787,63 +15787,74 @@ let createJsObjectDefinePropertyBuiltin
                         let targetNow = Val (int32 (load64i (ctxAddr + targetRootOffset)))
                         let nameNow = Val (int32 (load64i (ctxAddr + nameRootOffset)))
                         let descNow = Val (int32 (load64i (ctxAddr + descRootOffset)))
-                        let existingData =
-                            existingFlags >= 0L && (existingFlags &&& 0x18L) = 0L
-                        let existingDataValue =
-                            if existingData then
-                                Val (int32 (callIndirect2 objGetByNameAddr (int64 targetNow) (int64 nameNow)))
-                            else
-                                Val jsUndefined
-                        let value =
-                            if valueFlags <> missingFlags then
-                                Val (int32 (callIndirect2 objGetByNameAddr (int64 descNow) (int64 (Str.literal "value"))))
-                            else
-                                existingDataValue
-                        store64i (ctxAddr + valueRootOffset) (int64 value) |> ignore
-                        let mutable flags = 0L
-                        if writableVal = 5L then flags <- flags + 1L
-                        if enumerableVal = 5L then flags <- flags + 2L
-                        if configurableVal = 5L then flags <- flags + 4L
-                        let sameDataDescriptor = existingData && flags = existingFlags
-                        let sameDataValue = valueFlags = missingFlags || (int64 value) = (int64 existingDataValue)
-                        if sameDataDescriptor && sameDataValue then
-                            ()
+                        // A generic descriptor (no value, writable, get or set) on an
+                        // accessor keeps the accessor and changes only enumerable /
+                        // configurable (ValidateAndApplyPropertyDescriptor); it used to
+                        // become a data property and lose its get / set.
+                        let existingAccessor = existingFlags >= 0L && (existingFlags &&& 0x18L) <> 0L
+                        if existingAccessor && valueFlags = missingFlags && writableFlags = missingFlags then
+                            let mutable flags = existingFlags &&& 0x18L
+                            if enumerableVal = 5L then flags <- flags + 2L
+                            if configurableVal = 5L then flags <- flags + 4L
+                            callIndirect3 objSetPropFlagsAddr (int64 targetNow) (int64 nameNow) ((flags <<< 3) ||| 1L) |> ignore
                         else
-                            let fusedNew =
-                                if existingFlags < 0L then
-                                    objDefineOwnPropertyByNameFlags
-                                        targetNow
-                                        nameNow
-                                        (Val (int32 (load64i (ctxAddr + valueRootOffset))))
-                                        (Val (int32 undefinedVal))
-                                        ((flags <<< 3) ||| 1L)
+                            let existingData =
+                                existingFlags >= 0L && (existingFlags &&& 0x18L) = 0L
+                            let existingDataValue =
+                                if existingData then
+                                    Val (int32 (callIndirect2 objGetByNameAddr (int64 targetNow) (int64 nameNow)))
                                 else
-                                    int64 jsFalse
-                            if fusedNew <> int64 jsTrue then
-                                if sameDataDescriptor && (existingFlags &&& 1L) <> 0L then
-                                    objSetNamedObjectProp
-                                        targetNow
-                                        nameNow
-                                        (Val (int32 (load64i (ctxAddr + valueRootOffset))))
-                                    |> ignore
+                                    Val jsUndefined
+                            let value =
+                                if valueFlags <> missingFlags then
+                                    Val (int32 (callIndirect2 objGetByNameAddr (int64 descNow) (int64 (Str.literal "value"))))
                                 else
-                                    callIndirect3
-                                        objSetPropFlagsAddr
-                                        (int64 targetNow)
-                                        (int64 nameNow)
-                                        (((flags ||| 1L) <<< 3) ||| 1L)
-                                    |> ignore
-                                    objSetNamedObjectProp
-                                        targetNow
-                                        nameNow
-                                        (Val (int32 (load64i (ctxAddr + valueRootOffset))))
-                                    |> ignore
-                                    callIndirect3
-                                        objSetPropFlagsAddr
-                                        (int64 targetNow)
-                                        (int64 nameNow)
-                                        ((flags <<< 3) ||| 1L)
-                                    |> ignore
+                                    existingDataValue
+                            store64i (ctxAddr + valueRootOffset) (int64 value) |> ignore
+                            let mutable flags = 0L
+                            if writableVal = 5L then flags <- flags + 1L
+                            if enumerableVal = 5L then flags <- flags + 2L
+                            if configurableVal = 5L then flags <- flags + 4L
+                            let sameDataDescriptor = existingData && flags = existingFlags
+                            let sameDataValue = valueFlags = missingFlags || (int64 value) = (int64 existingDataValue)
+                            if sameDataDescriptor && sameDataValue then
+                                ()
+                            else
+                                let fusedNew =
+                                    if existingFlags < 0L then
+                                        objDefineOwnPropertyByNameFlags
+                                            targetNow
+                                            nameNow
+                                            (Val (int32 (load64i (ctxAddr + valueRootOffset))))
+                                            (Val (int32 undefinedVal))
+                                            ((flags <<< 3) ||| 1L)
+                                    else
+                                        int64 jsFalse
+                                if fusedNew <> int64 jsTrue then
+                                    if sameDataDescriptor && (existingFlags &&& 1L) <> 0L then
+                                        objSetNamedObjectProp
+                                            targetNow
+                                            nameNow
+                                            (Val (int32 (load64i (ctxAddr + valueRootOffset))))
+                                        |> ignore
+                                    else
+                                        callIndirect3
+                                            objSetPropFlagsAddr
+                                            (int64 targetNow)
+                                            (int64 nameNow)
+                                            (((flags ||| 1L) <<< 3) ||| 1L)
+                                        |> ignore
+                                        objSetNamedObjectProp
+                                            targetNow
+                                            nameNow
+                                            (Val (int32 (load64i (ctxAddr + valueRootOffset))))
+                                        |> ignore
+                                        callIndirect3
+                                            objSetPropFlagsAddr
+                                            (int64 targetNow)
+                                            (int64 nameNow)
+                                            ((flags <<< 3) ||| 1L)
+                                        |> ignore
                     let resultObj = load64i (ctxAddr + targetRootOffset)
                     store64i (ctxAddr + targetRootOffset) 0L |> ignore
                     store64i (ctxAddr + nameRootOffset) 0L |> ignore
@@ -19138,7 +19149,8 @@ let createReflectSetBuiltin () : Builtin =
         Parameters = [ target; prop; value ]
         Body =
             HL.Seq(
-                jsBuiltin "obj_set_by_val" [ HL.Var target; HL.Var prop; HL.Var value ],
+                // js_set_by_val runs the setter of an accessor the store finds.
+                jsBuiltin "js_set_by_val" [ HL.Var target; HL.Var prop; HL.Var value ],
                 HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }
