@@ -514,6 +514,18 @@ let private sameReceiver (facts: System.Collections.Generic.Dictionary<ReceiverP
         else facts.[root] <- false
         equal
 
+/// The function's own body reads `this` (an arrow's `this` is an alias the
+/// enclosing function binds, so nested functions are not entered).
+let private readsOwnReceiver body =
+    let mutable reads = false
+    Walk.run (Walk.body body) (fun push node ->
+        match node with
+        | Walk.Expression EThis -> reads <- true
+        | Walk.Expression(EFunction _) | Walk.Statement(SFunctionDecl _) -> ()
+        | _ -> Walk.children push node
+        true) |> ignore
+    reads
+
 let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = lower {
     match expr with
     | ELiteral lit -> return lowerLiteral lit
@@ -682,8 +694,9 @@ and private lowerCall ctx target thisArg args kind = lower {
                 match target, ctx.WithScopes with
                 | EVar name, _ :: _ when not (isLexical ctx name) ->
                     lower.Return(chooseWith ctx.WithScopes name HL.Var (fun () -> callThisArg))
-                | _ when ctx.FromBaseline -> lower.Return(HL.Lit HL.LUndefined)
-                | _ -> lower.Return callThisArg
+                // A plain call passes undefined; a sloppy-mode callee substitutes the
+                // global object at its entry (lowerFuncDef), a strict one keeps it.
+                | _ -> lower.Return(HL.Lit HL.LUndefined)
             | _, Some thisExpr -> lowerExpr ctx thisExpr
             | _ -> lower.Return callThisArg
         // Calls go through the runtime's generic fn_apply:
@@ -930,8 +943,19 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
         match fn.RestParameter with
         | Some rest -> HL.Let([id rest], restParameterArray fn.Parameters.Length, bodyExpr)
         | None -> bodyExpr
+    // OrdinaryCallBindThis: a sloppy-mode function sees the global object for an
+    // undefined or null receiver; a strict one (a "use strict" directive of its own or
+    // of an enclosing scope: fn.IsStrict) sees the receiver as passed.
+    let receiverParam, bodyExpr =
+        if not fn.IsStrict && readsOwnReceiver fn.Body then
+            let incoming = fresh "incomingThis"
+            let raw = HL.Var incoming
+            let actual =
+                HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), raw)
+            incoming, HL.Let([id "this"], actual, bodyExpr)
+        else id "this", bodyExpr
     // Every JS function takes a receiver; that is stated here, as data.
-    let paramIds = HL.Params.withThis (id "this") (fn.Parameters |> List.map id)
+    let paramIds = HL.Params.withThis receiverParam (fn.Parameters |> List.map id)
     let restId : Ident option = None
     // The JS-visible name (the declared one, else the inferred one) is stated on the
     // binder as data: a pass that renames the binder keeps it.

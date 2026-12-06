@@ -68,6 +68,9 @@ module MemberKind =
     /// (4, "name", the class's name, undefined): the constructor's own `name`, a
     /// non-writable, non-enumerable, configurable data property.
     let className = 4
+    /// Bit 3, with a method kind: a computed key; the method's `name` is the key
+    /// (SetFunctionName: a symbol gives "[description]").
+    let nameFromKey = 8
     let groupSize = 4
 
 let langIntrinsicsQuotation : Expr<JsHeap.Value> =
@@ -166,13 +169,43 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                     JsHeap.undefined()
 
         /// Every method and accessor of a class body, in one call.
+        /// SetFunctionName(fn, key): the `name` of an anonymous function defined under a
+        /// computed key is the key, a symbol's as "[description]" ("" without one).
+        and nameFunctionFromKey (fn: JsHeap.Value) (key: JsHeap.Value) =
+            let keyKind = JsHeap.kind key
+            if JsHeap.kind fn = JsHeap.ValueKind.function_ then
+                let name =
+                    if keyKind = JsHeap.ValueKind.other then
+                        let description =
+                            if key = JsHeap.wellKnownSymbol 1L then JsHeap.stringLiteral "Symbol.iterator"
+                            elif key = JsHeap.wellKnownSymbol 2L then JsHeap.stringLiteral "Symbol.toPrimitive"
+                            elif key = JsHeap.wellKnownSymbol 3L then JsHeap.stringLiteral "Symbol.toStringTag"
+                            elif key = JsHeap.wellKnownSymbol 4L then JsHeap.stringLiteral "Symbol.hasInstance"
+                            elif key = JsHeap.wellKnownSymbol 0L then JsHeap.stringLiteral "Symbol.matchAll"
+                            else
+                                // A heap symbol holds its description as an own data property.
+                                let own = JsHeap.getOwnPropertyDescriptor key (JsHeap.stringLiteral "description")
+                                if isUndefined own then JsHeap.undefined()
+                                else JsHeap.get own (JsHeap.nameLiteral "value")
+                        if isUndefined description then JsHeap.stringLiteral ""
+                        else JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "[") (JsHeap.toString description)) (JsHeap.stringLiteral "]")
+                    else JsHeap.toString key
+                let descriptor = newDescriptor ()
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") name |> ignore
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool false) |> ignore
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+                JsHeap.defineProperty fn (JsHeap.stringLiteral "name") descriptor |> ignore
+            fn
+
         and classDefineMembers (_thisArg: JsHeap.Value) (ctor: JsHeap.Value) (members: JsHeap.Value) =
             let prototype = JsHeap.getInvokingAccessors ctor (JsHeap.nameLiteral "prototype")
             let count = JsHeap.arrayLength members
             let methodDescriptor = newMethodDescriptor ()
             let mutable i = 0L
             while i < count do
-                let kind = JsHeap.intValue (JsHeap.arrayGetIndex members i)
+                let rawKind = JsHeap.intValue (JsHeap.arrayGetIndex members i)
+                let kind = rawKind &&& 7L
                 let key = JsHeap.arrayGetIndex members (i + 1L)
                 let first = JsHeap.arrayGetIndex members (i + 2L)
                 let second = JsHeap.arrayGetIndex members (i + 3L)
@@ -187,7 +220,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 elif (kind &&& 2L) <> 0L then
                     defineAccessorOn target key first second false |> ignore
                 else
-                    JsHeap.defineOwnData methodDescriptor (JsHeap.nameLiteral "value") first |> ignore
+                    let method = if (rawKind &&& 8L) <> 0L then nameFunctionFromKey first key else first
+                    JsHeap.defineOwnData methodDescriptor (JsHeap.nameLiteral "value") method |> ignore
                     JsHeap.defineProperty target key methodDescriptor |> ignore
                 i <- i + 4L
             JsHeap.undefined()
@@ -196,8 +230,11 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             defineAccessorOn target key getter setter true |> ignore
             target
 
-        and defineData (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) =
+        /// `nameFromKey` true: `value` is an anonymous function definition and takes its
+        /// name from the key (an object-literal member under a computed key).
+        and defineData (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) (nameFromKey: JsHeap.Value) =
             let descriptor = newDescriptor ()
+            let value = if nameFromKey = JsHeap.bool true then nameFunctionFromKey value key else value
             JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") value |> ignore
             JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool true) |> ignore
             JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool true) |> ignore

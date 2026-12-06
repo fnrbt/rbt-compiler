@@ -179,7 +179,11 @@ let private bodyNeedsArrowThisCapture body =
                 exprs capture args; expr capture fn
             | AST.ENew(fn,args) -> exprs (d || spread args) args; expr d fn
             | AST.EObject props ->
-                let capture = d || (props |> List.exists (function (AST.PropSpread | AST.PropGetter _ | AST.PropSetter _),_ -> true | _ -> false))
+                let capture =
+                    d || (props |> List.exists (function
+                        | (AST.PropSpread | AST.PropGetter _ | AST.PropSetter _),_ -> true
+                        | AST.PropExpr _,(AST.EFunction(None,_,_) | AST.EAsyncFunction(None,_,_) | AST.EGeneratorFunction(None,_,_) | AST.EArrowFunction _ | AST.EAsyncArrowFunction _) -> true
+                        | _ -> false))
                 push (Props(capture,props))
             | AST.EArray xs -> exprs (d || spread xs) xs
             | AST.EComma xs | AST.EBuiltinCall(_,xs) | AST.ETemplateLiteral(_,xs) -> exprs d xs
@@ -324,6 +328,17 @@ let private hasSpreadArgs (args: AST.Expr list) =
 
 let private hasObjectSpread (props: (AST.PropKey * AST.Expr) list) =
     props |> List.exists (fun (k, _) -> match k with | AST.PropSpread -> true | _ -> false)
+
+/// An anonymous function definition: under a computed key it takes its `name` from the
+/// key at runtime (SetFunctionName; LangIntrinsicsRuntime.defineData).
+let private isAnonymousFunctionDefinition = function
+    | AST.EFunction(None,_,_) | AST.EAsyncFunction(None,_,_) | AST.EGeneratorFunction(None,_,_)
+    | AST.EArrowFunction _ | AST.EAsyncArrowFunction _ -> true
+    | _ -> false
+
+/// A computed member whose value takes its name from the key goes through defineData.
+let private hasComputedFunctionMember (props: (AST.PropKey * AST.Expr) list) =
+    props |> List.exists (function AST.PropExpr _, v -> isAnonymousFunctionDefinition v | _ -> false)
 
 let private hasObjectAccessor (props: (AST.PropKey * AST.Expr) list) =
     props
@@ -502,7 +517,11 @@ let private lowerMembers r scope props = seq {
 }
 
 let private lowerObject r scope props = seq {
-    let plain (k,_) = match k with AST.PropName _ | AST.PropExpr _ -> true | _ -> false
+    let plain (k,v) =
+        match k with
+        | AST.PropName _ -> true
+        | AST.PropExpr _ -> not (isAnonymousFunctionDefinition v)
+        | _ -> false
     let named (k,_) = match k with AST.PropName _ -> true | _ -> false
     let copy a b = JIR.EBuiltinCall("js_object_assign",[a;b])
     let undef = JIR.ELiteral JIR.LUndefined
@@ -526,7 +545,8 @@ let private lowerObject r scope props = seq {
             yield Value(scope,key)
             let key = r.V
             yield Value(scope,v)
-            acc <- intrinsicCall AST.DefineData [acc;key;r.V]
+            let nameFromKey = JIR.ELiteral(JIR.LBool(isAnonymousFunctionDefinition v))
+            acc <- intrinsicCall AST.DefineData [acc;key;r.V;nameFromKey]
             rest <- xs
         | (AST.PropName _,_)::_ ->
             let run,xs = splitLeading named rest
@@ -1241,7 +1261,7 @@ let rec private runLowering initial : LowerResults =
                             match x with
                             | AST.EAssign(a,b) -> lowerAssignment r sc a b
                             | AST.ECompoundAssign(op,a,b) -> lowerCompound r sc a (compoundToBinary op) b
-                            | AST.EObject props when hasObjectSpread props || hasObjectAccessor props -> lowerObject r sc props
+                            | AST.EObject props when hasObjectSpread props || hasObjectAccessor props || hasComputedFunctionMember props -> lowerObject r sc props
                             | AST.EObject props -> lowerMembers r sc props
                             | _ -> lowerComplexValue r sc x
                         suspend steps

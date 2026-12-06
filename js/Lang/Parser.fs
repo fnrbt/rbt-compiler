@@ -3008,7 +3008,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 // assigned: it replaces the class's own non-writable `name` / `length`.
                 let init =
                     match privateSymId with
-                    | None when isStatic -> fun (target: Expr) -> SExpr(intrinsicCall DefineData [target; EString actualName; value])
+                    | None when isStatic -> fun (target: Expr) -> SExpr(intrinsicCall DefineData [target; EString actualName; value; EBool false])
                     | _ -> init
                 if isStatic then staticFields <- staticFields @ [init]
                 else instanceFields <- instanceFields @ [init]
@@ -3169,7 +3169,11 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 let funcExpr =
                     if generatorComputedMethods.Contains index then EGeneratorFunction(None, parameters, body')
                     else EFunction(None, parameters, body')
-                memberGroup inStatic false keyExpr funcExpr EUndefined)
+                // Bit 3 (MemberKind.nameFromKey): the method takes its `name` from the
+                // computed key at runtime (SetFunctionName).
+                match memberGroup inStatic false keyExpr funcExpr EUndefined with
+                | ENumber kind :: rest -> ENumber(float (int kind ||| 8)) :: rest
+                | group -> group)
             |> List.concat
 
         // Static members live on the constructor. `this` inside one is the constructor it
@@ -3315,7 +3319,7 @@ let private parseSource defaultDefer inheritedStrict moduleUrl (input: string) :
             input.Length state.DeferredBodies state.DeferredBodyUnits
     if not state.UsesImportMeta then program
     else
-        let metadata = intrinsicCall DefineData [EBuiltinCall("obj_create", [ENull]); EString "url"; EString moduleUrl.Value]
+        let metadata = intrinsicCall DefineData [EBuiltinCall("obj_create", [ENull]); EString "url"; EString moduleUrl.Value; EBool false]
         afterDirectives [SSyntheticDecl("%importMeta", metadata)] program
 
 let parsePage defaultDefer input = parseSource defaultDefer false ValueNone input
