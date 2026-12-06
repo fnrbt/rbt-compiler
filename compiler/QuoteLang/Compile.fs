@@ -3494,6 +3494,9 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (yBitsImp, _, env'') = child env' yBitsExpr
         return (hostBuiltin "browser_dom_scroll_by" [xBitsImp; yBitsImp] |> decodeSmiExpr, TInt64, env'')
 
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "takeResolvedModules" ->
+        return (hostBuiltin "browser_take_resolved_modules" [] |> decodeSmiExpr, TInt64, env)
+
     | Call(None, mi, [modeExpr; inputChainExpr; baseChainExpr]) when isModuleCall "HostDom" mi && mi.Name = "urlParse" ->
         let! (modeImp, _, env') = child env modeExpr
         let! (inputChainImp, _, env'') = child env' inputChainExpr

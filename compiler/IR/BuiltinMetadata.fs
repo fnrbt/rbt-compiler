@@ -200,6 +200,7 @@ let private knownSharedAbiBuiltinNames =
         "browser_dom_location_component_chain"
         "browser_dom_match_media"
         "browser_url_parse"
+        "browser_take_resolved_modules"
         "browser_dom_matches"
         "browser_dom_navigate"
         "browser_dom_next_sibling"
