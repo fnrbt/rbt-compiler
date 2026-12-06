@@ -116,13 +116,20 @@ let private skipWhitespace state =
     let mutable cont = true
     while cont && not (atEnd state) do
         match peek state with
-        | ' ' | '\t' | '\r' | '\n' ->
+        | ' ' | '\t' | '\r' | '\n' | '\011' | '\012' ->
+            advance state |> ignore
+        | '\u2028' | '\u2029' ->
+            // LINE SEPARATOR / PARAGRAPH SEPARATOR: line terminators.
+            advance state |> ignore
+            state.Line <- state.Line + 1
+            state.Column <- 1
+        | c when int c > 127 && (c = '\uFEFF' || Globalization.CharUnicodeInfo.GetUnicodeCategory c = Globalization.UnicodeCategory.SpaceSeparator) ->
             advance state |> ignore
         | '/' when peekNext state = '/' ->
             // Single-line comment
             advance state |> ignore
             advance state |> ignore
-            while not (atEnd state) && peek state <> '\n' do
+            while not (atEnd state) && peek state <> '\n' && peek state <> '\r' && peek state <> '\u2028' && peek state <> '\u2029' do
                 advance state |> ignore
         | '/' when peekNext state = '*' ->
             // Multi-line comment
@@ -138,17 +145,58 @@ let private skipWhitespace state =
 /// Check if character is digit
 let private isDigit c = c >= '0' && c <= '9'
 
+/// ID_Start of a code point above U+007F: the letter categories (Lu, Ll, Lt, Lm, Lo) and
+/// letter numbers (Nl), plus Other_ID_Start, minus Pattern_Syntax (U+2E2F).
+let private isIdStartCodePoint (cp: int) =
+    match cp with
+    | 0x1885 | 0x1886 | 0x2118 | 0x212E | 0x309B | 0x309C -> true
+    | 0x2E2F -> false
+    | _ ->
+        match Globalization.CharUnicodeInfo.GetUnicodeCategory cp with
+        | Globalization.UnicodeCategory.UppercaseLetter
+        | Globalization.UnicodeCategory.LowercaseLetter
+        | Globalization.UnicodeCategory.TitlecaseLetter
+        | Globalization.UnicodeCategory.ModifierLetter
+        | Globalization.UnicodeCategory.OtherLetter
+        | Globalization.UnicodeCategory.LetterNumber -> true
+        | _ -> false
+
+/// ID_Continue of a code point above U+007F, and ZWNJ / ZWJ (IdentifierPartChar): ID_Start,
+/// the marks (Mn, Mc), decimal digits (Nd), connector punctuation (Pc), Other_ID_Continue.
+let private isIdPartCodePoint (cp: int) =
+    isIdStartCodePoint cp ||
+    match cp with
+    | 0x200C | 0x200D | 0x00B7 | 0x0387 | 0x19DA | 0x30FB | 0xFF65 -> true
+    | _ when cp >= 0x1369 && cp <= 0x1371 -> true
+    | _ ->
+        match Globalization.CharUnicodeInfo.GetUnicodeCategory cp with
+        | Globalization.UnicodeCategory.NonSpacingMark
+        | Globalization.UnicodeCategory.SpacingCombiningMark
+        | Globalization.UnicodeCategory.DecimalDigitNumber
+        | Globalization.UnicodeCategory.ConnectorPunctuation -> true
+        | _ -> false
+
+let private isAsciiIdentStart c =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_' || c = '$'
+
+/// IdentifierStartChar / IdentifierPartChar of a code point.
+let private isIdStart (cp: int) =
+    if cp < 128 then isAsciiIdentStart (char cp) else isIdStartCodePoint cp
+let private isIdPart (cp: int) =
+    if cp < 128 then isAsciiIdentStart (char cp) || isDigit (char cp) else isIdPartCodePoint cp
+
+/// The code point at the lexer position (a surrogate pair as one) and its UTF-16 length.
+let private codePointAt state =
+    let c = state.Input.[state.Pos]
+    if Char.IsHighSurrogate c && state.Pos + 1 < state.Limit && Char.IsLowSurrogate state.Input.[state.Pos + 1] then
+        struct (Char.ConvertToUtf32(c, state.Input.[state.Pos + 1]), 2)
+    else struct (int c, 1)
+
 /// Check if character is identifier start
-let private isIdentStart c =
-    (c >= 'a' && c <= 'z')
-    || (c >= 'A' && c <= 'Z')
-    || c = '_'
-    || c = '$'
-    || (int c > 127 && Char.IsLetter(c))
+let private isIdentStart c = isIdStart (int c)
 
 /// Check if character is identifier part
-let private isIdentPart c =
-    isIdentStart c || isDigit c || (int c > 127 && Char.IsDigit(c))
+let private isIdentPart c = isIdPart (int c)
 
 /// Check if character is hex digit
 let private isHexDigit c =
@@ -395,45 +443,77 @@ let private identToken ident =
 // interning table grows with input, and none of these lexemes is a keyword.
 let private asciiIdentifiers = Array.init 128 (fun i -> TIdent(string (char i)))
 
+/// The IdentifierName characters from the lexer position (the first one is an
+/// IdentifierStartChar or a backslash): code points with ID_Start (the first) or
+/// ID_Continue, and `\u` escapes of such code points. Returns the decoded name and 0 (no
+/// escape), 1 (escapes) or 2 (an escape of a code point that is no identifier character).
+let private readIdentifierName state =
+    let start = state.Pos
+    let mutable sb : StringBuilder = null
+    let mutable first = true
+    let mutable invalid = false
+    let mutable go = true
+    while go && not (atEnd state) do
+        let c = peek state
+        if c = '\\' then
+            if peekNext state <> 'u' then go <- false
+            else
+                if isNull sb then
+                    sb <- StringBuilder()
+                    sb.Append(state.Input, start, state.Pos - start) |> ignore
+                advance state |> ignore  // '\'
+                advance state |> ignore  // 'u'
+                let value =
+                    if not (atEnd state) && peek state = '{' then
+                        advance state |> ignore  // '{'
+                        let mutable value = 0
+                        let mutable digits = 0
+                        while not (atEnd state) && peek state <> '}' do
+                            let c = advance state
+                            let d = hexVal c
+                            if d < 0 then failwithf "Invalid hex digit in identifier unicode escape: %c" c
+                            value <- min 0x110000 (value * 16 + d)
+                            digits <- digits + 1
+                        if atEnd state then failwith "Unterminated identifier unicode escape"
+                        if digits = 0 then failwith "Empty identifier unicode escape"
+                        advance state |> ignore  // '}'
+                        value
+                    else readHexDigits state 4
+                // The lexer does not throw here: a regex body lexed as tokens (a misjudged
+                // division context) can hold any escape. The name is marked instead.
+                if value > 0x10FFFF || not (if first then isIdStart value else isIdPart value) then invalid <- true
+                else appendCodePoint sb value
+        else
+            let struct (cp, width) = codePointAt state
+            if (if first then isIdStart cp else isIdPart cp) then
+                // Identifier chars cannot contain a newline, so update position/column directly.
+                if not (isNull sb) then sb.Append(state.Input, state.Pos, width) |> ignore
+                state.Pos <- state.Pos + width
+                state.Column <- state.Column + 1
+            else go <- false
+        first <- false
+    if isNull sb then struct (state.Input.Substring(start, state.Pos - start), 0)
+    elif invalid then struct ("\\", 2)
+    else struct (sb.ToString(), 1)
+
 /// Read an identifier or keyword
 let private readIdent state =
     let start = state.Pos
-    while not (atEnd state) && isIdentPart (peek state) do
-        // Identifier chars cannot contain a newline, so update position/column directly.
-        state.Pos <- state.Pos + 1
-        state.Column <- state.Column + 1
-
-    if atEnd state || not (peek state = '\\' && peekNext state = 'u') then
+    let struct (name, escaped) = readIdentifierName state
+    if escaped = 0 then
         if state.Pos - start = 1 && int state.Input.[start] < asciiIdentifiers.Length then
             asciiIdentifiers.[int state.Input.[start]]
-        else identToken (state.Input.Substring(start, state.Pos - start))
+        else identToken name
+    elif escaped = 2 then TIdent name
     else
-        let sb = StringBuilder()
-        sb.Append(state.Input, start, state.Pos - start) |> ignore
-        while not (atEnd state) && (isIdentPart (peek state) || (peek state = '\\' && peekNext state = 'u')) do
-            if peek state = '\\' && peekNext state = 'u' then
-                advance state |> ignore  // '\'
-                advance state |> ignore  // 'u'
-                if not (atEnd state) && peek state = '{' then
-                    advance state |> ignore  // '{'
-                    let mutable value = 0
-                    let mutable digits = 0
-                    while not (atEnd state) && peek state <> '}' do
-                        let c = advance state
-                        let d = hexVal c
-                        if d < 0 then failwithf "Invalid hex digit in identifier unicode escape: %c" c
-                        value <- value * 16 + d
-                        digits <- digits + 1
-                    if atEnd state then failwith "Unterminated identifier unicode escape"
-                    if digits = 0 then failwith "Empty identifier unicode escape"
-                    advance state |> ignore  // '}'
-                    appendCodePoint sb value
-                else
-                    let value = readHexDigits state 4
-                    sb.Append(char value) |> ignore
-            else
-                sb.Append(advance state) |> ignore
-        identToken (sb.ToString())
+        // A reserved word spelled with an escape is neither keyword nor identifier, only an
+        // IdentifierName (a property name): TIdent with a leading backslash, which tryIdent
+        // rejects and tryIdentifierName strips. A contextual word (let, async, of, ...) is
+        // a plain identifier: an escape never spells its keyword use.
+        match identToken name with
+        | TIdent _ as token -> token
+        | TLet | TAsync | TAwait | TYield | TStatic | TOf | TFrom | TAs | TUndefined -> TIdent name
+        | _ -> TIdent("\\" + name)
 
 let private nextAfterTrivia state : TokenInfo =
     let line = state.Line
@@ -448,6 +528,7 @@ let private nextAfterTrivia state : TokenInfo =
             match c with
             | c when isDigit c -> readNumber state
             | c when isIdentStart c || (c = '\\' && peekNext state = 'u') -> readIdent state
+            | c when int c > 127 && (let struct (cp, _) = codePointAt state in isIdStart cp) -> readIdent state
             | '`' -> advance state |> ignore; readTemplateSegment state true
             | '"' | '\'' -> readString state c
             | '+' ->

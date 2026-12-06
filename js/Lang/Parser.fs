@@ -377,6 +377,9 @@ let private expect state tok =
 // IdentifierReference/BindingIdentifier and IdentifierName are different
 // productions: `break` names a property, not a variable in a shorthand.
 let private tryIdent = function
+    // A name with a leading backslash is a reserved word spelled with an escape (or an
+    // escape of no identifier character): no identifier (Lexer.readIdent).
+    | TIdent n when n.Length > 0 && n.[0] = '\\' -> ValueNone
     | TIdent n -> ValueSome n
     | TFrom -> ValueSome "from" | TAs -> ValueSome "as" | TOf -> ValueSome "of"
     | TStatic -> ValueSome "static" | TUndefined -> ValueSome "undefined"
@@ -401,6 +404,7 @@ let private tryIdentifierName = function
     | TDefault -> ValueSome "default" | TFinally -> ValueSome "finally" | TClass -> ValueSome "class"
     | TExtends -> ValueSome "extends" | TSuper -> ValueSome "super" | TInstanceOf -> ValueSome "instanceof"
     | TDelete -> ValueSome "delete" | TImport -> ValueSome "import" | TExport -> ValueSome "export"
+    | TIdent n when n.Length > 1 && n.[0] = '\\' -> ValueSome(n.Substring 1)
     | tok -> tryIdent tok
 
 let private consumeIdentifierName state =
@@ -443,6 +447,7 @@ let private tryPrimaryAtom = function
     | TFalse -> ValueSome(BoolAtom false)
     | TNull -> ValueSome NullAtom
     | TUndefined -> ValueSome UndefinedAtom
+    | TIdent name when name.Length > 0 && name.[0] = '\\' -> ValueNone
     | TIdent name -> ValueSome(IdentifierAtom name)
     | _ -> ValueNone
 
