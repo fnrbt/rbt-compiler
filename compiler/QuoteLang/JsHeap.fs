@@ -261,7 +261,10 @@ module IteratorIntrinsic =
     /// checks ValidateAndApplyPropertyDescriptor makes against an existing non-configurable
     /// property. true: the definition may go ahead; false (or a TypeError) otherwise.
     let definePropertyValidate = 38L
-    let count = 39L
+    /// copyDataProperties(target, source) -> target: object spread `{...source}`
+    /// (CopyDataProperties: own enumerable keys defined on target, never set).
+    let copyDataProperties = 39L
+    let count = 40L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 

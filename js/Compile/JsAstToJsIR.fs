@@ -523,7 +523,7 @@ let private lowerObject r scope props = seq {
         | AST.PropExpr _ -> not (isAnonymousFunctionDefinition v)
         | _ -> false
     let named (k,_) = match k with AST.PropName _ -> true | _ -> false
-    let copy a b = JIR.EBuiltinCall("js_object_assign",[a;b])
+    let copy a b = intrinsicCall AST.CopyDataProperties [a;b]
     let undef = JIR.ELiteral JIR.LUndefined
     let leading,tail = splitLeading plain props
     yield! lowerMembers r scope leading

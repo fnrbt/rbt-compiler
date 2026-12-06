@@ -284,14 +284,14 @@ let private lowerLiteral = function
 let private callThisArg = globalThis ()
 
 /// Keep the value, not an expression that the HL flattener can evaluate after
-/// subsequent operands' statements (e.g. `x + (x = 3)` or a computed setter).
-let private withOperand ctx value next =
+/// subsequent operands' statements (e.g. `x + (x = 3)`, a computed setter, or the
+/// read of `o.x += f()`, which throws for a nullish `o` before `f` runs).
+let private withOperand (_ctx: LowerCtx) value next =
     match value with
     | HL.Lit _ -> next value
-    | _ when ctx.FromBaseline ->
+    | _ ->
         let saved = fresh "operand"
         HL.Let([saved], value, next (HL.Var saved))
-    | _ -> next value
 
 let private arrayOfOperands ctx items =
     if not ctx.FromBaseline then HL.JsNewArray items else
@@ -409,13 +409,12 @@ let private optLower f = function
 
 // Allocate the temporary before visiting the next operand. Wrapping the
 // finished operation is independent of the number of children below it.
-let private saveOperand ctx value =
+let private saveOperand (_ctx: LowerCtx) value =
     match value with
     | HL.Lit _ -> value, (fun body -> body)
-    | _ when ctx.FromBaseline ->
+    | _ ->
         let temp = fresh "operand"
         HL.Var temp, (fun body -> HL.Let([temp], value, body))
-    | _ -> value, (fun body -> body)
 
 /// The JsIR API also accepts a separately built receiver equal to the read's
 /// base. Compare structurally, without asking generated equality to descend
@@ -582,14 +581,24 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
             return wrapObj (wrapKey (withOperand ctx v (fun v -> HL.JsPropSetDyn(obj,k,v))))
     | EDelete(baseExpr, key) ->
         let! obj = lowerExpr ctx baseExpr
+        // `delete` of a property of undefined / null is a TypeError (ToObject of the
+        // base), as on the baseline tier; a read of the nullish base throws it.
+        let requireObject (obj: HL.Expr) deletion =
+            HL.IfTaggedBool(
+                HL.JsOp(Js.IR.Types.JsEq, [obj; HL.Lit HL.LNull]),
+                HL.JsPropGet(obj, "delete"),
+                deletion)
         match key with
         // [[Delete]] as the baseline tier does it (configurability, global var records).
-        | Named name -> return builtin "reflect_delete_property" [obj;HL.Lit(HL.LString name)]
+        | Named name ->
+            let obj, wrap = saveOperand ctx obj
+            return wrap (requireObject obj (builtin "reflect_delete_property" [obj;HL.Lit(HL.LString name)]))
         | Private pid -> return builtin "obj_delete_by_key" [obj;HL.Lit(HL.LFloat(float pid))]
         | Computed k ->
             let obj, wrap = saveOperand ctx obj
             let! k = lowerExpr ctx k
-            return wrap (builtin "reflect_delete_property" [obj;k])
+            let k, wrapKey = saveOperand ctx k
+            return wrap (wrapKey (requireObject obj (builtin "reflect_delete_property" [obj;k])))
     | ECall(target, receiver, args, kind, _) -> return! lowerCall ctx target receiver args kind
     | EBuiltinCall(name,args) ->
         let! args = mapLower (lowerExpr ctx) args

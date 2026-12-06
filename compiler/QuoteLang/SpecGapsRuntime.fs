@@ -565,6 +565,50 @@ let specGapsQuotation : Expr<JsHeap.Value> =
 
         // ---- Object.assign: symbol keys, and enumerability checked when a key is copied ----
 
+        /// CopyDataProperties(target, source) for object spread `{...source}`: every own
+        /// enumerable property of source becomes an own data property of target
+        /// (CreateDataProperty: a setter or a read-only property up target's prototype
+        /// chain is never consulted). A source with no accessor (objectAssignSourcePlainFast)
+        /// runs no page code while it is read, so its string keys need no re-check.
+        and copyDataProperties (_thisArg: JsHeap.Value) (target: JsHeap.Value) (source: JsHeap.Value) =
+            // The usual pair: nothing up target's chain a store could run or be refused
+            // by, and a source with no accessor - plain stores are definitions then.
+            if JsHeap.objectAssignTargetPlainFast target && JsHeap.objectAssignSourcePlainFast source then
+                JsHeap.objectAssignNative target source |> ignore
+            elif isObjectLike source then
+                let sourcePlain = JsHeap.objectAssignSourcePlainFast source
+                let keys = JsHeap.ownEnumerableStringKeys source
+                let keyCount = JsHeap.arrayLength keys
+                let mutable k = 0L
+                while k < keyCount do
+                    let key = JsHeap.arrayGetIndex keys k
+                    // A getter run for an earlier key may have changed this one.
+                    if sourcePlain || k = 0L || JsHeap.call1 originalPropertyIsEnumerable source key = JsHeap.bool true then
+                        JsHeap.defineOwnDataByValue target key (JsHeap.getOwnValueByKey source key) |> ignore
+                    k <- k + 1L
+                // Read when called: Object.getOwnPropertySymbols is installed after this
+                // runtime (SymbolRuntime).
+                let getOwnPropertySymbols = JsHeap.get objectCtor (JsHeap.nameLiteral "getOwnPropertySymbols")
+                if JsHeap.kind getOwnPropertySymbols = JsHeap.ValueKind.function_ then
+                    let symbols = JsHeap.call1 getOwnPropertySymbols (JsHeap.undefined()) source
+                    if JsHeap.kind symbols = JsHeap.ValueKind.array then
+                        let symbolCount = JsHeap.arrayLength symbols
+                        let mutable j = 0L
+                        while j < symbolCount do
+                            let symbol = JsHeap.arrayGetIndex symbols j
+                            if JsHeap.call1 originalPropertyIsEnumerable source symbol = JsHeap.bool true then
+                                // Defined by its property key string ("@@s<id>").
+                                JsHeap.defineOwnDataByValue target (JsHeap.symbolKey symbol) (JsHeap.getByValue source symbol) |> ignore
+                            j <- j + 1L
+            elif JsHeap.kind source = JsHeap.ValueKind.string then
+                // A string's indices.
+                let len = JsHeap.stringLength source
+                let mutable i = 0L
+                while i < len do
+                    JsHeap.defineOwnDataByValue target (JsHeap.toString (JsHeap.int i)) (JsHeap.stringSlice source i 1L) |> ignore
+                    i <- i + 1L
+            target
+
         and objectAssign (_thisArg: JsHeap.Value) (target: JsHeap.Value) (_firstSource: JsHeap.Value) =
             let args = JsArgs.current()
             let count = JsArgs.count args
@@ -805,6 +849,8 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.functionValue arrayConcat (JsHeap.nameLiteral "concat")) |> ignore
                 JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.arraySpeciesCreate
                     (JsHeap.functionValue arraySpeciesCreate (JsHeap.nameLiteral "arraySpeciesCreate")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.copyDataProperties
+                    (JsHeap.functionValue copyDataProperties (JsHeap.nameLiteral "copyDataProperties")) |> ignore
         if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
             defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
                 (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))

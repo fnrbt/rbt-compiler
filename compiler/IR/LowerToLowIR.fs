@@ -881,8 +881,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
                     let setPrim = Low.javaScriptLowBuiltin "js_set_by_val"
+                    // A nullish receiver throws (PutValue's ToObject), as for a read.
+                    let coercible = coercibleReadWrapper ctx objAtom
                     // The set returns the value written (a JS value), which nothing reads.
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
+                    frames.Add(fun b -> coercible (Low.LetPrim(fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value), setPrim, [objAtom; keyAtom; valAtom], b))); cur <- body
                 | LLetJsNewArray(var, elems, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)

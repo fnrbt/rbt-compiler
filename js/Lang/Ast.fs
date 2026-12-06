@@ -81,6 +81,10 @@ type Intrinsic =
     /// that binding, so two evaluations of a class (or classes of two scripts whose
     /// parser numbers coincide) never share a private name.
     | PrivateNameAlloc
+    /// copyDataProperties(target, source) -> target; object spread `{...source}`:
+    /// source's own enumerable properties are defined on target, never set through
+    /// its prototype chain. A realm-intrinsics array entry.
+    | CopyDataProperties
 
 /// The rest parameter of the constructor the compiler writes for a derived class that
 /// has none (`constructor(...args) { super(...args) }`). A compiler-internal marker,
