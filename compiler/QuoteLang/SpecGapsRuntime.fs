@@ -411,6 +411,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         let functionProto = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Function")) (JsHeap.nameLiteral "prototype")
         let promiseCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Promise")
         let mapCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Map")
+        let numberCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Number")
         let regExpCtor = JsHeap.get globalObj (JsHeap.nameLiteral "RegExp")
         let matchSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "match")
         let speciesSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "species")
@@ -699,21 +700,53 @@ let specGapsQuotation : Expr<JsHeap.Value> =
 
         // ---- Reflect.set with a receiver (OrdinarySetWithOwnDescriptor) ----
 
+        /// A typed array's canonical numeric key (CanonicalNumericIndexString): -1 when
+        /// `holder` is no typed array or `key` no such string, -2 for a key that is no valid
+        /// integer index of it, 0 for a valid one. (The native own-property lookup this
+        /// runtime uses does not see typed-array elements.)
+        and typedArrayKeyState (holder: JsHeap.Value) (key: JsHeap.Value) =
+            let keyKind = JsHeap.kind key
+            if keyKind = JsHeap.ValueKind.other then -1L
+            elif JsHeap.kind (JsHeap.hiddenGet holder JsHeap.HiddenSlot.typedArrayBuffer) <> JsHeap.ValueKind.object then -1L
+            else
+                let text = if keyKind = JsHeap.ValueKind.string then key else JsHeap.toString key
+                if JsHeap.strictEquals text (JsHeap.stringLiteral "-0") = JsHeap.bool true then -2L
+                else
+                    let number = JsHeap.call1 numberCtor (JsHeap.undefined()) text
+                    if JsHeap.strictEquals (JsHeap.toString number) text <> JsHeap.bool true then -1L
+                    else
+                        let bits = JsHeap.float64Bits number
+                        let whole = Float.toInt bits
+                        let length = JsHeap.getInvokingAccessors holder (JsHeap.nameLiteral "length")
+                        if Float.fromInt whole = bits && whole >= 0L && JsHeap.kind length = JsHeap.ValueKind.number
+                           && whole < Float.toInt (JsHeap.float64Bits length) then 0L
+                        else -2L
+
         and reflectSet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) (receiver: JsHeap.Value) =
             if not (isObjectLike target) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reflect.set called on non-object"))
             elif JsArgs.count (JsArgs.current()) < 4L || receiver = target then
                 JsHeap.call3 originalReflectSet (JsHeap.undefined()) target key value
             else
+                // ToPropertyKey: a number key is its string.
+                let key = if JsHeap.kind key = JsHeap.ValueKind.number then JsHeap.toString key else key
                 let mutable holder = target
                 let mutable descriptor = JsHeap.undefined()
-                while isObjectLike holder && isUndefined descriptor do
+                let mutable typedState = -1L
+                while isObjectLike holder && isUndefined descriptor && typedState = -1L do
                     descriptor <- JsHeap.getOwnPropertyDescriptor holder key
                     if isUndefined descriptor then
-                        holder <- JsHeap.prototypeOf holder
+                        typedState <- typedArrayKeyState holder key
+                        if typedState = -1L then holder <- JsHeap.prototypeOf holder
+                let typedInvalid = typedState = -2L
+                // A valid index of a typed array: a writable data property.
                 let found = isObjectLike descriptor
                 let writable = if found then JsHeap.get descriptor (JsHeap.nameLiteral "writable") else JsHeap.bool true
-                if found && isUndefined writable then
+                if typedInvalid then
+                    // A typed array's [[Set]] for a canonical numeric key that is no valid
+                    // index of it: true, nothing stored (on the receiver neither).
+                    JsHeap.bool true
+                elif found && isUndefined writable then
                     // An accessor: its setter runs with the receiver.
                     let setter = JsHeap.get descriptor (JsHeap.nameLiteral "set")
                     if JsHeap.kind setter = JsHeap.ValueKind.function_ then

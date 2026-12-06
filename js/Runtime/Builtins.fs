@@ -6548,6 +6548,10 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                             nextHT <- load8i nextAbs
                         if nextHT <> heapTagObject then
                             protoWalking <- 0L
+                        elif int64 (load32int (nextAbs + 16L)) <> 0L && typed_array_key_state (toOffset nextAbs) nameStr = -2L then
+                            // A typed array up the chain and a canonical numeric key that is no
+                            // valid index of it: its [[Set]] answers true and stores nothing.
+                            setterFound <- 3L
                         else
                             let nextSID = int64 (load32i(nextAbs + 4L))
                             let nextDescA = Shape.header (shapeTableBase + ((nextSID >>> 8) * shapeDescSize))
@@ -14341,6 +14345,7 @@ let createObjSetInheritedBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Bu
 /// or a symbol answers 0. Allocates nothing and runs no page code.
 let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let numFormatCell = Js.QuoteLang.JsHeap.numFormatCellAddress + 8L
     let shapeDescSize = int64 ShapeDescriptorSize
     let quot = <@
         fun (obj: Val) (key: Val) ->
@@ -14397,7 +14402,18 @@ let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) :
                         reason <- if objKind = 2L then 5L elif obj_integrity_level obj >= 1L then 4L else 0L
                     else
                         let flagsSmi = obj_get_prop_flags proto key
-                        if flagsSmi <> absentSmi then
+                        // A typed array up the chain answers true, storing nothing, for a
+                        // canonical numeric key that is no valid index of it.
+                        let typedInvalid =
+                            if flagsSmi = absentSmi && keyTag <> 6L && int64 (load32int (toAbsolute proto + 16L)) <> 0L
+                               && (load8i (toAbsolute proto) = 2L || load8i (toAbsolute proto) = 7L) then
+                                let keyStr =
+                                    if keyTag = 1L then Val (int32 (callIndirect3 (load64i numFormatCell) (int64 key) (int64 (mkSmi 0)) (int64 (mkSmi 0))))
+                                    else key
+                                typed_array_key_state proto keyStr = -2L
+                            else false
+                        if typedInvalid then reason <- 0L
+                        elif flagsSmi <> absentSmi then
                             let flags = flagsSmi >>> 3
                             reason <-
                                 if (flags &&& 16L) <> 0L then 0L
@@ -17107,11 +17123,12 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
     let ctorNameText = ctorName
     let toStringTagText = "[object " + ctorName + "]"
     let elementBytesBits = int64 (mkSmi (int32 elementBytes))
+    let toNumberCell = Js.QuoteLang.JsHeap.toNumberCellAddress
     let quot = <@
         fun (value: Val) (byteOffsetArg: Val) (lengthArg: Val) ->
             let ctorNameBits = int64 (Str.literal ctorNameText)
             let toStringTagBits = int64 (Str.literal toStringTagText)
-            let valueToLength (bits: int64) =
+            let numberToLength (bits: int64) =
                 let tag = bits &&& 7L
                 if tag = 1L then
                     int64 (decodeSmi (Val (int32 bits)))
@@ -17120,6 +17137,13 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                     if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
                 else
                     0L
+            // ToIndex's ToNumber for anything but a number or undefined (a symbol throws a
+            // TypeError, an object's valueOf runs): `to_number` through its cell.
+            let valueToLength (bits: int64) =
+                let tag = bits &&& 7L
+                if tag = 1L || bits = int64 jsUndefined || bits = 0L then numberToLength bits
+                elif tag = 0L && int64 (load8i (toAbsolute (Val (int32 bits)))) = 0L then numberToLength bits
+                else numberToLength (callIndirect1 (load64i toNumberCell) bits)
             let stringEquals (leftBits: int64) (rightBits: int64) =
                 if leftBits = rightBits then
                     true
