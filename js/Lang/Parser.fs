@@ -1218,7 +1218,7 @@ and private parseObjectLiteral state = parseProduction {
                 add (fun () -> if name = "get" then PropGetter key else PropSetter key) value
             elif matchTok state TColon then
                 let! value = parseAssignment state
-                add (fun () -> PropName name) value
+                add (fun () -> if name = "__proto__" then PropProto else PropName name) value
             elif check state TLParen then
                 let! value = parseMethodValue state propStart EFunction
                 add (fun () -> PropName name) value
@@ -1833,6 +1833,9 @@ and private desugarDestructuringAssignment state site pattern rhs =
                     | PropName name ->
                         pending.Push(AssignObject(sourceExpr, rest, name :: keys))
                         pending.Push(AssignTarget(target, EProperty(sourceExpr, name)))
+                    | PropProto ->
+                        pending.Push(AssignObject(sourceExpr, rest, "__proto__" :: keys))
+                        pending.Push(AssignTarget(target, EProperty(sourceExpr, "__proto__")))
                     | PropExpr keyExpr ->
                         pending.Push(AssignObject(sourceExpr, rest, keys))
                         pending.Push(AssignTarget(target, EIndex(sourceExpr, keyExpr)))

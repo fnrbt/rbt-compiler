@@ -7455,6 +7455,9 @@ let initializeIC (jit: JitCompiler) =
             yield (b, List.length b.Parameters)
     ]
     let objGetPropFlagsAddr = compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2
+    // The raw [[GetPrototypeOf]]: the Proxy-following one replaces it below.
+    compileSingleBuiltin jit (createObjSetInheritedBuiltin ctxAddr (Js.Runtime.BuiltinRegistry.getAddress "js_object_get_prototype_static")) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetStrictReasonBuiltin ctxAddr (Js.Runtime.BuiltinRegistry.getAddress "js_object_get_prototype_static")) 2 |> ignore
     compileSingleBuiltin jit (createReflectDeletePropertyBuiltin()) 2 |> ignore
     let descriptorBuiltins =
         createJsObjectDescriptorBuiltins ctxAddr objGetByNameAddr objSetPropAddr objSetPropFlagsAddr objGetPropFlagsAddr

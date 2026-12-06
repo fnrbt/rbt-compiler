@@ -544,7 +544,9 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
             | _ ->
                 let! value = lowerExpr ctx v
                 match k with
-                | Named name -> return HL.JsPropSet(obj,name,value)
+                // A literal's member is defined (CreateDataPropertyOrThrow), never set:
+                // a setter or a read-only property up the prototype chain plays no part.
+                | Named name -> return builtin "obj_define_own_data_by_name" [obj; HL.Lit(HL.LString name); value]
                 | Private pid -> return HL.JsPropSetDyn(obj,HL.Lit(HL.LFloat(float pid)),value)
                 | Computed _ -> return failwith "computed key handled above" })
         // An object literal's [[Prototype]] is %Object.prototype% (the context's, not a
@@ -563,7 +565,7 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
             let obj, wrap = saveOperand ctx obj
             let! value = lowerExpr ctx k
             return wrap (HL.JsPropGetDyn(obj,value))
-    | EWrite(baseExpr, key, value, _) ->
+    | EWrite(baseExpr, key, value, isStrict) ->
         let! obj = lowerExpr ctx baseExpr
         match key with
         | Private pid ->
@@ -572,13 +574,21 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
         | Named name ->
             let obj, wrap = saveOperand ctx obj
             let! v = lowerExpr ctx value
-            return wrap (withOperand ctx v (fun v -> HL.JsPropSet(obj,name,v)))
+            // Strict code: a store OrdinarySet would refuse throws, checked once the
+            // value is evaluated (Builtins js_strict_set_check).
+            let store v =
+                if isStrict then HL.Seq(builtin "js_strict_set_check" [obj; HL.Lit(HL.LString name)], HL.JsPropSet(obj,name,v))
+                else HL.JsPropSet(obj,name,v)
+            return wrap (withOperand ctx v store)
         | Computed k ->
             let obj, wrapObj = saveOperand ctx obj
             let! k = lowerExpr ctx k
             let k, wrapKey = saveOperand ctx k
             let! v = lowerExpr ctx value
-            return wrapObj (wrapKey (withOperand ctx v (fun v -> HL.JsPropSetDyn(obj,k,v))))
+            let store v =
+                if isStrict then HL.Seq(builtin "js_strict_set_check" [obj; k], HL.JsPropSetDyn(obj,k,v))
+                else HL.JsPropSetDyn(obj,k,v)
+            return wrapObj (wrapKey (withOperand ctx v store))
     | EDelete(baseExpr, key) ->
         let! obj = lowerExpr ctx baseExpr
         // `delete` of a property of undefined / null is a TypeError (ToObject of the
@@ -1230,11 +1240,14 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
             let lenTmp = fresh "iterLen"
             let idxTmp = fresh "iterIdx"
             let valueTmp = fresh "iterValue"
+            let sourceTmp = fresh "iterSource"
             let! source = lowerExpr ctx sourceExpr
-            let keys = builtin "obj_keys_enum_proto" [source]
+            let keys = builtin "obj_keys_enum_proto" [HL.Var sourceTmp]
             let! assign = lowerAssignTargetValue ctx loopTarget (HL.Var valueTmp)
             let! iteration = iteration ()
+            // A key deleted before it is reached is not visited ([[HasProperty]]).
             return
+                HL.Let([sourceTmp], source,
                 HL.Let(
                     [itemsTmp],
                     keys,
@@ -1253,11 +1266,13 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
                                         HL.seqList [
                                             HL.Set(valueTmp, HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp))
                                             HL.Set(idxTmp, HL.JsOp(Js.IR.Types.JsAdd, [HL.Var idxTmp; one]))
-                                            assign
-                                            iteration
+                                            HL.IfTaggedBool(
+                                                builtin "js_in" [HL.Var valueTmp; HL.Var sourceTmp],
+                                                HL.seqList [assign; iteration],
+                                                HL.Lit HL.LUndefined)
                                             HL.Continue 0
                                         ],
-                                        HL.Break(0, [])))))))
+                                        HL.Break(0, []))))))))
         | IterationKind.ForOf, Some loopTarget, Some sourceExpr ->
             return! lowerForOf ctx labels loopTarget sourceExpr body
         | _ ->

@@ -264,7 +264,14 @@ module IteratorIntrinsic =
     /// copyDataProperties(target, source) -> target: object spread `{...source}`
     /// (CopyDataProperties: own enumerable keys defined on target, never set).
     let copyDataProperties = 39L
-    let count = 40L
+    /// objectLiteralProto(target, value) -> target: an object literal's `__proto__: value`
+    /// (an object or null becomes target's [[Prototype]], anything else is ignored).
+    let objectLiteralProto = 40L
+    /// strictFailure(this = reason, key, obj): throws the TypeError of a strict-mode
+    /// assignment or delete the object refused (reason: obj_set_strict_reason's, 6 a
+    /// delete of a non-configurable property).
+    let strictFailure = 41L
+    let count = 42L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -296,6 +303,9 @@ let symbolToKeyCellAddress = fnMetaCellAddress + 16L
 /// (0 until published).
 let arrayPrototypeCellAddress = fnMetaCellAddress + 24L
 let hiddenSlotSetCellAddress = fnMetaCellAddress + 32L
+/// + 40 holds that of `obj_set_inherited` (the prototype-chain part of [[Set]] for a
+/// function or an array receiver), which obj_set_prop, compiled before it, calls.
+let inheritedSetCellAddress = fnMetaCellAddress + 40L
 
 /// Fixed native address of the process-local number-formatting block (not heap, not part
 /// of a snapshot; allocated by Js.Runtime.NumberFormat, published by BuiltinRegistry):

@@ -187,6 +187,8 @@ let realmIntrinsicIndex (intrinsic: Ast.Intrinsic) : int64 voption =
     | Ast.PrivateNameAlloc -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateNameAlloc
     | Ast.DerivedConstructorReturn -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.derivedConstructorReturn
     | Ast.CopyDataProperties -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataProperties
+    | Ast.ObjectLiteralProto -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.objectLiteralProto
+    | Ast.StrictFailure -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.strictFailure
     | _ -> ValueNone
 
 let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
@@ -203,7 +205,7 @@ let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     | Ast.ArrayAppend -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.arrayAppend
     | Ast.SpreadAppend -> Js.QuoteLang.CoroutineLayout.ContextSlot.spreadAppend
     | Ast.PrivateGet | Ast.PrivateSet | Ast.PrivateDefine | Ast.PrivateDefineAccessor | Ast.PrivateHas
-    | Ast.PrivateNameAlloc | Ast.DerivedConstructorReturn | Ast.CopyDataProperties ->
+    | Ast.PrivateNameAlloc | Ast.DerivedConstructorReturn | Ast.CopyDataProperties | Ast.ObjectLiteralProto | Ast.StrictFailure ->
         failwith "private-name and derived-constructor-return intrinsics are realm-intrinsics array entries: JsAstToJsIR reads them from there (realmIntrinsicIndex)"
     | Ast.CallWithThis -> failwith "Intrinsic.CallWithThis is a call form, not a function: JsAstToJsIR lowers it to a call with an explicit this"
 

@@ -750,8 +750,15 @@ let private defineAccessorPropertyValueExpr
                 actions.Add(statedJsValue (jsBuiltin "obj_set_prop_flags" [target; nameRef; flags]))
                 HL.seqList (Seq.toList actions))))
 
+/// [[Set]]: obj_set_by_val answers 7 when the property is an accessor (own or up the
+/// prototype chain) and leaves its setter, receiver and value in the context; the
+/// setter is then run, as the baseline write words do.
 let private setPropertyExpr target name value =
-    statedJsValue (jsBuiltin "obj_set_by_val" [target; name; value])
+    bindExpr "__js_set_result" (statedJsValue (jsBuiltin "obj_set_by_val" [target; name; value])) (fun result ->
+        HL.IfRawBool(
+            HL.Op(ICmp(W64, Eq), [result; intLit 7L]),
+            statedJsValue (jsBuiltin "invoke_accessor_setter" [result]),
+            result))
 
 let private isModuleCall (moduleName: string) (mi: MethodInfo) =
     not (isNull mi.DeclaringType) && mi.DeclaringType.Name = moduleName

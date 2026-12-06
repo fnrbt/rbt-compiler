@@ -3951,6 +3951,7 @@ let obj_get_by_val (obj: Val) (key: Val) : Val = builtinStub "obj_get_by_val"
 let obj_set_by_val (obj: Val) (key: Val) (value: Val) : Val = builtinStub "obj_set_by_val"
 let obj_set_prop_flags (obj: Val) (nameStr: Val) (flags: int64) : int64 = builtinStub "obj_set_prop_flags"
 let obj_get_prop_flags (obj: Val) (nameStr: Val) : int64 = builtinStub "obj_get_prop_flags"
+let obj_set_strict_reason (obj: Val) (key: Val) : int64 = builtinStub "obj_set_strict_reason"
 let to_string (value: Val) : Val = builtinStub "to_string"
 let objDefineOwnPropertyByNameFlags (obj: Val) (nameStr: Val) (value: Val) (setter: Val) (flags: int64) : int64 = builtinStub "objDefineOwnPropertyByNameFlags"
 let objDeleteOwnByNameFast (obj: Val) (nameStr: Val) : int64 = builtinStub "objDeleteOwnByNameFast"
@@ -4029,6 +4030,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let oldGenBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenBase"))
     let oldGenEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenEnd"))
     let computedFlagAddr = computedKeyWriteFlagAddr
+    let inheritedSetCell = Js.QuoteLang.JsHeap.inheritedSetCellAddress
     let objSetPropCounterAddr = builtinPerfAddr 3
     let perfEnabledAddr = builtinPerfEnabledAddr
     let objSetPropComputedCounterAddr = objSetPropComputedAddr
@@ -4146,6 +4148,17 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 currentGlobalLiveOff <> 0L &&
                 (currentGlobalLiveOff &&& 7L) = 0L &&
                 int64 liveObjOff = currentGlobalLiveOff
+            // A function's or an array's own properties do not sit behind a prototype
+            // slot the named-write paths below walk: obj_set_inherited consults the
+            // prototype chain for a setter or a read-only property first (an array
+            // only for a key that is not an index Smi).
+            let inheritedSetFn = load64i inheritedSetCell
+            let inheritedSet =
+                if inheritedSetFn <> 0L && (headerTag = 3L || (headerTag = 4L && (int64 liveNameStr &&& 7L) <> 1L)) then
+                    callIndirect3 inheritedSetFn (int64 liveObjOff) (int64 liveNameStr) (int64 value)
+                else -1L
+            if inheritedSet >= 0L then inheritedSet
+            else
             // Check if target is an array (tag=4) — handle numeric index and length
             if headerTag = 4L then
                 let s = Str.open_ (Val (int32 liveNameStr))
@@ -4669,6 +4682,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_set_by_val @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_set_prop_flags @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_prop_flags @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_set_strict_reason @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ to_string @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDefineOwnPropertyByNameFlags @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDeleteOwnByNameFast @>)
@@ -10677,10 +10691,18 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
     let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
     let companionSlots = int64 Js.Object.JsObject.MAX_SLOTS
     let numFormatCellAddr = Js.QuoteLang.JsHeap.numFormatCellAddress + 8L
+    let inheritedSetCell = Js.QuoteLang.JsHeap.inheritedSetCellAddress
     let quot = <@
         fun (obj: Val) (key: Val) (value: Val) ->
             let nativeScratchRootAddr (slot: int64) =
                 load64i (ctxAddr + nativeRootTableBaseOffset) + slot * 8L
+            // A function's or an array's named key: an inherited setter or read-only
+            // property first (obj_set_inherited; -1 when nothing intercepts the store).
+            let inheritedSet (objTag: int64) (keyName: Val) =
+                let fn = load64i inheritedSetCell
+                if fn <> 0L && (objTag = 3L || objTag = 4L) then
+                    callIndirect3 fn (int64 obj) (int64 keyName) (int64 value)
+                else -1L
             let normalizeHeapBits (bits: int64) =
                 if bits = 0L || (bits &&& 7L) <> 0L then bits
                 else
@@ -10999,7 +11021,9 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                 // array too (it used to go to the ordinary-object setter, which stored it
                 // as element 0).
                 let keyName = symbolKeyToString (int64 key)
-                if objectHeapTag (int64 obj) = 4L then
+                let inherited = inheritedSet (objectHeapTag (int64 obj)) (Val (int32 keyName))
+                if inherited >= 0L then inherited
+                elif objectHeapTag (int64 obj) = 4L then
                     store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
                     setArrayNamedProperty (obj) (Val (int32 keyName)) (value)
                 else
@@ -11015,7 +11039,12 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                 if keyHeapTag = 1L then
                     let liveKey = Val (int32 (normalizeHeapBits (heapRef keyAbs)))
                     let objTag = objectHeapTag (int64 obj)
-                    if objTag = 4L && isLengthString (int64 liveKey) then
+                    let inherited =
+                        if objTag = 3L || (objTag = 4L && not (isLengthString (int64 liveKey)) && parseArrayIndexString (int64 liveKey) < 0L) then
+                            inheritedSet objTag liveKey
+                        else -1L
+                    if inherited >= 0L then inherited
+                    elif objTag = 4L && isLengthString (int64 liveKey) then
                         setArrayLength (obj) (value)
                     elif objTag = 4L then
                         let idx = parseArrayIndexString (int64 liveKey)
@@ -11050,7 +11079,9 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     let liveKey = Val (int32 (normalizeHeapBits (heapRef keyAbs)))
                     let keyName = symbolKeyToString (int64 liveKey)
                     store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
-                    if objectHeapTag (int64 obj) = 4L then setArrayNamedProperty (obj) (Val (int32 keyName)) (value)
+                    let inherited = inheritedSet (objectHeapTag (int64 obj)) (Val (int32 keyName))
+                    if inherited >= 0L then inherited
+                    elif objectHeapTag (int64 obj) = 4L then setArrayNamedProperty (obj) (Val (int32 keyName)) (value)
                     else int64 (objSetNamedObjectProp obj (Val (int32 keyName)) value)
                 elif keyHeapTag = 0L then
                     let bits = Num.bits keyAbs
@@ -11660,6 +11691,8 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let privateGetIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateGet
     let privateSetIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateSet
     let privateUndefinedIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateUndefined
+    let strictFailureIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.strictFailure
+    let namedSetOrig = origAddr "baseline_named_set"
     let privateValueSlotBase = Js.QuoteLang.LangIntrinsicsRuntime.PrivateSlot.value
     let privateIcBase = int64 (HiddenSlotICLayout.EntryCapacity - HiddenSlotICLayout.PrivateFieldEntries)
     let privateIcMask = int64 (HiddenSlotICLayout.PrivateFieldEntries - 1)
@@ -12339,6 +12372,34 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 Arr.set args 1L id
                 Arr.set args 2L value
                 Val (int32 (callIndirect3 fnApplyAddr (private_realmEntry privateSetIndex) (int64 jsUndefined) (heapRef args)))
+
+        // ---- strict-mode assignments ----
+        /// Throws the TypeError of a strict-mode assignment OrdinarySet refuses
+        /// (obj_set_strict_reason; the realm's strictFailure builds it). Returns 0 otherwise.
+        let strict_set_refuse (obj: Val) (key: Val) : int64 =
+            let reason = obj_set_strict_reason obj key
+            if reason <> 0L then
+                let args = Arr.create 2L
+                Arr.finish args |> ignore
+                Arr.set args 0L key
+                Arr.set args 1L obj
+                callIndirect3 fnApplyAddr (private_realmEntry strictFailureIndex) (int64 (mkSmi (int32 reason))) (heapRef args) |> ignore
+            0L
+
+        /// The slow paths of the baseline tier's strict write words (BaselineV4).
+        let baseline_named_set_strict (receiver: Val) (nameStr: Val) (value: Val) =
+            strict_set_refuse receiver nameStr |> ignore
+            callIndirect3 namedSetOrig (int64 receiver) (int64 nameStr) (int64 value)
+
+        let obj_set_by_val_strict (obj: Val) (key: Val) (value: Val) =
+            let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
+            strict_set_refuse obj k |> ignore
+            obj_set_by_val obj k value
+
+        /// The HL tier's strict-mode write: the check before the store (JsIRToHL).
+        let js_strict_set_check (obj: Val) (key: Val) : Val =
+            strict_set_refuse obj key |> ignore
+            Val jsUndefined
 
         js_private_set
     @>
@@ -13646,6 +13707,149 @@ let createObjEntriesBuiltin (_ctxAddr: int64) (invokeAccessorGetterAddr: int64) 
             else int64 (Arr.finish (Arr.create 0L))
     @>
     defineBuiltin "obj_entries" quot.Raw
+
+/// OrdinarySet's walk up the prototype chain (OrdinarySetWithOwnDescriptor step 2) for
+/// a receiver whose own properties obj_set_prop does not resolve through a shape with a
+/// prototype slot: a function (its companion) or an array (named keys). Called by
+/// obj_set_prop through the cell JsHeap.inheritedSetCellAddress, before it adds the
+/// property. Returns 3 (refused) for an own read-only data property, -1 when the
+/// receiver has the property itself otherwise or nothing up the chain intercepts the store (obj_set_prop then stores as before); 7 with the setter,
+/// receiver and value left in the context (the caller runs invoke_accessor_setter) for
+/// an inherited setter; 3 for an inherited getter-only or read-only property (the store
+/// is refused). A Proxy on the chain ends the walk. Allocates nothing and runs no page code.
+let createObjSetInheritedBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Builtin =
+    let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
+    let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
+    let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let quot = <@
+        fun (receiver: Val) (nameStr: Val) (value: Val) ->
+            let absentSmi = int64 (mkSmi (-1))
+            let ownSmi = obj_get_prop_flags receiver nameStr
+            if ownSmi <> absentSmi then
+                // An own read-only data property (a function's `name` and `length` have
+                // nothing stored that a write could change) refuses the store.
+                let own = ownSmi >>> 3
+                if (own &&& 0x18L) = 0L && (own &&& 1L) = 0L then 3L else -1L
+            else
+                let mutable result = -1L
+                let mutable walking = true
+                let mutable depth = 0L
+                let mutable proto = Val (int32 (callIndirect1 getPrototypeAddr (int64 receiver)))
+                while walking do
+                    if (int64 proto &&& 7L) <> 0L || int32 proto = 0 || depth > 100000L then
+                        walking <- false
+                    else
+                        let mutable protoAbs = toAbsolute proto
+                        while load8i protoAbs = 7L do
+                            protoAbs <- toAbsolute (Val (int32 (load32i(protoAbs + 4L))))
+                        let isProxy =
+                            load8i protoAbs = 2L
+                            && (int64 (Shape.flagsPtr (Shape.header (load64i(ctxAddr + shapeTableOffset) + (int64 (load32i(protoAbs + 4L)) >>> 8) * shapeDescSize)) |> deref) &&& 2L) <> 0L
+                        if isProxy then
+                            walking <- false
+                        else
+                            let flagsSmi = obj_get_prop_flags proto nameStr
+                            if flagsSmi <> absentSmi then
+                                let flags = flagsSmi >>> 3
+                                walking <- false
+                                if (flags &&& 16L) <> 0L then
+                                    let setterFn = obj_get_accessor_setter proto nameStr
+                                    store64i(ctxAddr + accessorSetterFnOffset) (int64 setterFn) |> ignore
+                                    store64i(ctxAddr + accessorSetterThisObjOffset) (int64 receiver) |> ignore
+                                    store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
+                                    result <- 7L
+                                elif (flags &&& 8L) <> 0L || (flags &&& 1L) = 0L then
+                                    result <- 3L
+                            else
+                                proto <- Val (int32 (callIndirect1 getPrototypeAddr (int64 proto)))
+                                depth <- depth + 1L
+                result
+    @>
+    defineBuiltin "obj_set_inherited" quot.Raw
+
+/// Why a strict-mode [[Set]] of key on obj would be refused (OrdinarySet returning false;
+/// PutValue then throws a TypeError): 0 when it would not, 2 an accessor without a
+/// setter, 3 a read-only data property (own, inherited, or an element of a frozen
+/// array), 4 a new property on an object that is not extensible, 5 a property created on
+/// a primitive. Asked by the strict write paths before they store (only off the inline
+/// caches: an inline-cache hit is a writable slot or a cached transition of an
+/// extensible object). A Proxy, a typed array or a key that is not a string, an index
+/// or a symbol answers 0. Allocates nothing and runs no page code.
+let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let quot = <@
+        fun (obj: Val) (key: Val) ->
+            let absentSmi = int64 (mkSmi (-1))
+            let keyTag = int64 key &&& 7L
+            let keyKind =
+                if keyTag = 1L || keyTag = 6L then 1L
+                elif keyTag = 0L && int64 key <> 0L then
+                    let mutable kAbs = toAbsolute key
+                    while load8i kAbs = 7L do
+                        kAbs <- toAbsolute (Val (int32 (load32i(kAbs + 4L))))
+                    let kt = load8i kAbs
+                    if kt = 1L || kt = 5L then 1L else 0L
+                else 0L
+            // The kind of obj: 1 an ordinary object, function or array; 2 a primitive; 0 skip.
+            let objTag = int64 obj &&& 7L
+            let mutable objAbs = 0L
+            let objKind =
+                if keyKind = 0L then 0L
+                elif objTag = 0L && int64 obj <> 0L then
+                    objAbs <- toAbsolute obj
+                    while load8i objAbs = 7L do
+                        objAbs <- toAbsolute (Val (int32 (load32i(objAbs + 4L))))
+                    let ht = load8i objAbs
+                    if ht = 1L || ht = 0L || ht = 5L then 2L
+                    elif ht = 3L || ht = 4L then 1L
+                    elif ht = 2L then
+                        let flags = int64 (Shape.flagsPtr (Shape.header (load64i(ctxAddr + shapeTableOffset) + (int64 (load32i(objAbs + 4L)) >>> 8) * shapeDescSize)) |> deref)
+                        if (flags &&& 2L) <> 0L then 0L
+                        elif (int64 (hidden_slot_get obj typedArrayBytesPerElementHiddenSlot) &&& 7L) = 1L then 0L
+                        else 1L
+                    else 0L
+                elif objTag = 1L || objTag = 4L || objTag = 5L then 2L
+                else 0L
+            if objKind = 0L then 0L
+            else
+                // Own property (an object's only).
+                let mutable reason = -1L
+                if objKind = 1L then
+                    let own = obj_get_prop_flags obj key
+                    if own <> absentSmi then
+                        let flags = own >>> 3
+                        reason <-
+                            if (flags &&& 16L) <> 0L then 0L
+                            elif (flags &&& 8L) <> 0L then 2L
+                            elif (flags &&& 1L) = 0L then 3L
+                            elif load8i objAbs = 4L && keyTag <> 6L && obj_integrity_level obj >= 3L then 3L
+                            else 0L
+                // Up the prototype chain: the first object that has the key decides.
+                let mutable proto = if reason < 0L then Val (int32 (callIndirect1 getPrototypeAddr (int64 obj))) else Val 3
+                let mutable depth = 0L
+                while reason < 0L do
+                    if (int64 proto &&& 7L) <> 0L || int32 proto = 0 || depth > 100000L then
+                        reason <- if objKind = 2L then 5L elif obj_integrity_level obj >= 1L then 4L else 0L
+                    else
+                        let flagsSmi = obj_get_prop_flags proto key
+                        if flagsSmi <> absentSmi then
+                            let flags = flagsSmi >>> 3
+                            reason <-
+                                if (flags &&& 16L) <> 0L then 0L
+                                elif (flags &&& 8L) <> 0L then 2L
+                                elif (flags &&& 1L) = 0L then 3L
+                                elif objKind = 2L then 5L
+                                elif obj_integrity_level obj >= 1L then 4L
+                                else 0L
+                        else
+                            proto <- Val (int32 (callIndirect1 getPrototypeAddr (int64 proto)))
+                            depth <- depth + 1L
+                reason
+    @>
+    defineBuiltin "obj_set_strict_reason" quot.Raw
 
 /// Object.assign: copy properties from source to target
 /// Parameters: target (heap offset), source (heap offset)

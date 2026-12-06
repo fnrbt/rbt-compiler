@@ -85,6 +85,13 @@ type Intrinsic =
     /// source's own enumerable properties are defined on target, never set through
     /// its prototype chain. A realm-intrinsics array entry.
     | CopyDataProperties
+    /// objectLiteralProto(target, value) -> target; an object literal's `__proto__: value`
+    /// (B.3.1): an object or null becomes target's [[Prototype]], anything else is
+    /// ignored. A realm-intrinsics array entry.
+    | ObjectLiteralProto
+    /// strictFailure(this = reason, key, obj): throws the TypeError of a strict-mode
+    /// assignment or delete the object refused. A realm-intrinsics array entry.
+    | StrictFailure
 
 /// The rest parameter of the constructor the compiler writes for a derived class that
 /// has none (`constructor(...args) { super(...args) }`). A compiler-internal marker,
@@ -141,7 +148,9 @@ type DeferredBody = {
     Children: DeferredBody list
 }
 /// Property key for object literals
-type PropKey = PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string
+/// PropProto: `__proto__: value` (identifier or string key, not computed, shorthand or
+/// method), which sets the literal's [[Prototype]] instead of defining a property.
+type PropKey = PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string | PropProto
 
 /// Expression AST
 and Expr =

@@ -160,10 +160,10 @@ let resetArrayIterPristineCache () =
 do resetArrayIterPristineCache()
 
 /// Process-local cells holding the code addresses of `fn_meta`, `fn_meta_set`,
-/// `symbol_to_key`, `arr_get_proto` and `hidden_slot_set` (JsHeap.fnMetaCellAddress,
-/// + 8, + 16, + 24, + 32).
+/// `symbol_to_key`, `arr_get_proto`, `hidden_slot_set` and `obj_set_inherited`
+/// (JsHeap.fnMetaCellAddress, + 8, + 16, + 24, + 32, + 40).
 let private fnMetaCellBuf =
-    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.fnMetaCellAddress 40
+    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.fnMetaCellAddress 48
 
 let private regexCompileTraceCapacity = 4096
 let private regexCompileTraceCapacityL = int64 regexCompileTraceCapacity
@@ -10965,6 +10965,7 @@ let publishArrayIterPristine () =
     Marshal.WriteInt64(fnMetaCellBuf + 16n, getAddress "symbol_to_key")
     Marshal.WriteInt64(fnMetaCellBuf + 24n, getAddress "arr_get_proto")
     Marshal.WriteInt64(fnMetaCellBuf + 32n, getAddress "hidden_slot_set")
+    Marshal.WriteInt64(fnMetaCellBuf + 40n, getAddress "obj_set_inherited")
     // Number formatting: the managed core's JIT entry and `num_format`.
     Marshal.WriteInt64(Js.Runtime.NumberFormat.cellAddress, getAddress "num_format_host")
     Marshal.WriteInt64(Js.Runtime.NumberFormat.cellAddress + 8n, getAddress "num_format")

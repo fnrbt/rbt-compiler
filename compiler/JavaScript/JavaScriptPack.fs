@@ -252,5 +252,11 @@ let pack : Backend.LanguagePack =
               "js_throw_buffer_type_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_integrity_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "obj_integrity_level", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot
+              // Strict-mode assignment (Builtins obj_set_strict_reason and the strict write paths).
+              "obj_set_strict_reason", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
+              "js_strict_set_check", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
+              "baseline_named_set_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "obj_set_by_val_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "obj_set_inherited", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsNonRoot
               "js_throw_invalid_string_length", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics ] }
