@@ -914,6 +914,10 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     // The JS-visible name (the declared one, else the inferred one) is stated on the
     // binder as data: a pass that renames the binder keeps it.
     let visibleName = Js.Compile.JsIR.jsVisibleName fn |> Option.defaultValue ""
+    // The function object's metadata (length, own-property bits, source span) is data
+    // on the binder too: the lowering hands it to FuncTable with the closure's slot.
+    let withFunctionName name ident =
+        withFunctionName name ident |> Js.IR.Ident.withFunctionMeta (Js.Compile.JsIR.functionMeta fn)
     match fn.Name with
     | Some name ->
         return HL.LetRec([withFunctionName visibleName (id name), paramIds, restId, bodyExpr], HL.Var(id name))

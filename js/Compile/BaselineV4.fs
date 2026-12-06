@@ -8704,12 +8704,8 @@ and private compileFunctionBodyIntoSlot
 
 and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) = Emission (seq {
     let funcIdx = Js.Runtime.FuncTable.allocSlot()
-    // The own properties the function object has besides name / length
-    // (FuncTable.metaNoPrototype / metaSloppyOrdinary, above the length's 16 bits).
-    let ownPropertyBits =
-        (if fn.Kind = FuncKind.Generator || (not fn.IsArrow && not fn.IsMethod && fn.Kind = FuncKind.Ordinary) then 0 else Js.Runtime.FuncTable.metaNoPrototype)
-        ||| (if not fn.IsArrow && not fn.IsMethod && fn.Kind = FuncKind.Ordinary && not fn.IsStrict then Js.Runtime.FuncTable.metaSloppyOrdinary else 0)
-    Js.Runtime.FuncTable.setMeta funcIdx (fn.FormalLength ||| ownPropertyBits) fn.SourceId fn.SourceStart fn.SourceEnd
+    // length, own-property bits and source span: the same record the HL tier writes.
+    Js.Compile.JsIR.setFunctionMeta funcIdx (Js.Compile.JsIR.functionMeta fn)
     if emitter.DeferFunctionBodies && activationLazy then
         registerDeferredFunctionBody jit emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout
     else

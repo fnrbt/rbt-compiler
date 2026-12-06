@@ -243,6 +243,21 @@ let jsVisibleName (fn: FuncDef) : string option =
     | Some _ as declared -> declared
     | None -> fn.InferredName
 
+/// The metadata of the function object a FuncDef makes, as both tiers record it in its
+/// FuncTable slot (FuncTable.setMeta): the formal length with the own-property bits
+/// (no own `prototype`: an arrow, a method, an async function; own `arguments` /
+/// `caller`: a sloppy ordinary function), the source id and the source span.
+let functionMeta (fn: FuncDef) : int64[] =
+    let ordinary = not fn.IsArrow && not fn.IsMethod && fn.Kind = FuncKind.Ordinary
+    let ownPropertyBits =
+        (if fn.Kind = FuncKind.Generator || ordinary then 0 else Js.Runtime.FuncTable.metaNoPrototype)
+        ||| (if ordinary && not fn.IsStrict then Js.Runtime.FuncTable.metaSloppyOrdinary else 0)
+    [| int64 (fn.FormalLength ||| ownPropertyBits ||| Js.Runtime.FuncTable.metaPresent); int64 fn.SourceId; int64 fn.SourceStart; int64 fn.SourceEnd |]
+
+/// Record `meta` (functionMeta) for FuncTable slot `funcIdx`.
+let setFunctionMeta (funcIdx: int) (meta: int64[]) =
+    Js.Runtime.FuncTable.setMeta funcIdx (int meta.[0]) (int meta.[1]) (int meta.[2]) (int meta.[3])
+
 /// One-level child expansion in source order. Function bodies are explicit so a
 /// scope analysis can stop at a declaration without accidentally entering it.
 module internal Walk =

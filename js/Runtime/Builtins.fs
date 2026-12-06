@@ -5502,10 +5502,15 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
             while (int64 (load32int gateAbs) &&& 0xFFL) = 7L do
                 gateAbs <- int64 (load32i(gateAbs + 4L)) + load64i(ctxAddr + heapBaseOffset)
             let gatePacked = int64 (load32int gateAbs)
+            // (An HL-tier closure is one when its slot holds page metadata: metaPresent.)
             let noPrototype =
-                if (gatePacked &&& 0xFFL) = 3L && ((gatePacked >>> 8) &&& 0xFFL) = 0x42L && ((gatePacked >>> 16) &&& 0xFFFFL) < 6L then
+                let gateMagic = (gatePacked >>> 8) &&& 0xFFL
+                if (gatePacked &&& 0xFFL) = 3L
+                   && ((gateMagic = 0x42L && ((gatePacked >>> 16) &&& 0xFFFFL) < 6L) || gateMagic = 0x43L) then
                     let idx = (int64 (load32i (gateAbs + 4L))) >>> 3
-                    idx >= 0L && (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaNoPrototype) <> 0L
+                    idx >= 0L
+                    && (gateMagic = 0x42L || (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaPresent) <> 0L)
+                    && (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaNoPrototype) <> 0L
                 else false
             if noPrototype then
                 store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
@@ -13311,9 +13316,15 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
             else
                 let a = bits + QMarkers.heapBase()
                 let packed = int64 (load32i a)
-                if load8i a = 3L && ((packed >>> 8) &&& 0xFFL) = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then
+                let magic = (packed >>> 8) &&& 0xFFL
+                if load8i a = 3L && ((magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L) || magic = 0x43L) then
                     let idx = (int64 (load32i (a + 4L))) >>> 3
-                    if idx >= 0L then 4L ||| ((int64 (load32i (fnMetaTableBase + idx * 16L)) >>> 16) &&& 3L) else 0L
+                    if idx < 0L then 0L
+                    else
+                        let word = int64 (load32i (fnMetaTableBase + idx * 16L))
+                        // An HL-tier closure is a page function when its slot holds page metadata.
+                        if magic = 0x43L && (word &&& int64 Js.Runtime.FuncTable.metaPresent) = 0L then 0L
+                        else 4L ||| ((word >>> 16) &&& 3L)
                 else 0L
 
         /// The own string keys of a function, given the keys of its companion (`prototype`
@@ -13921,9 +13932,15 @@ let createFnMetaLiveBuiltin (fnMetaAddr: int64) : Builtin =
                     fa <- toAbsolute (load32i (fa + 4L))
                 let packed = int64 (load32i fa)
                 let ownBits =
-                    if load8i fa = 3L && ((packed >>> 8) &&& 0xFFL) = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then
+                    let magic = (packed >>> 8) &&& 0xFFL
+                    if load8i fa = 3L && ((magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L) || magic = 0x43L) then
                         let idx = (int64 (load32i (fa + 4L))) >>> 3
-                        if idx >= 0L then 4L ||| ((int64 (load32i (fnMetaTableBase + idx * 16L)) >>> 16) &&& 3L) else 0L
+                        if idx < 0L then 0L
+                        else
+                            let word = int64 (load32i (fnMetaTableBase + idx * 16L))
+                            // An HL-tier closure is a page function when its slot holds page metadata.
+                            if magic = 0x43L && (word &&& int64 Js.Runtime.FuncTable.metaPresent) = 0L then 0L
+                            else 4L ||| ((word >>> 16) &&& 3L)
                     else 0L
                 if ownBits = 0L then r
                 else
