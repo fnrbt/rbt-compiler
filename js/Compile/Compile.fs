@@ -194,6 +194,7 @@ let clearPropNameStringCache () =
 /// Clear a suffix of the active native shape table before rewinding ShapeCount.
 /// This prevents runtime-created shapes from reusing stale descriptor blocks.
 let clearShapeTableRange (startIndex: int64) (endIndexExclusive: int64) =
+    Js.Runtime.Builtins.shapeTableRewound ()
     if endIndexExclusive > startIndex then
         let blockBytes = int64 ShapeDescriptorSize
         for tableIndex in startIndex .. endIndexExclusive - 1L do
@@ -975,20 +976,76 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
 // Separate Compilation for Escaping Functions
 // ============================================================================
 
-/// Maps function name -> FuncTable index (for escaping functions)
-let private funcNameToFtIdx = System.Collections.Generic.Dictionary<string, int>()
+/// The lazy-compilation state of one HL/CPS program: its deferred bodies and snapshots, its
+/// function-table slots and the names they stand for, what has been compiled. Each program
+/// compiled on the HL tier gets its own (`lz` while it compiles), and a lazy stub compiles in
+/// the state of the program that owns its function-table slot (`lazyPrograms`), so a script
+/// compiled at run time (new Function, indirect eval) does not drop its caller's deferred functions.
+type private LazyProgram() =
+    /// Maps function name -> FuncTable index (for escaping functions)
+    member val funcNameToFtIdx = System.Collections.Generic.Dictionary<string, int>() with get, set
+    /// Reverse mapping for the current compilation: FuncTable index -> function name.
+    member val ftIdxToName = System.Collections.Generic.Dictionary<int, string>() with get, set
+    /// Last patched absolute address for each FuncTable slot.
+    member val ftIdxToPatchedAddr = System.Collections.Generic.Dictionary<int, int64>() with get, set
+    member val lazyStubAddrByFtIdx = System.Collections.Generic.Dictionary<int, int64>() with get, set
+    /// Tracks which functions have already been compiled via compileMiniModule
+    member val compiledFunctions = System.Collections.Generic.HashSet<string>() with get, set
+    /// Tracks compiled deferred FuncTable slots (name-independent).
+    member val compiledFtIndices = System.Collections.Generic.HashSet<int>() with get, set
+    /// Saved deferred function bodies for lazy compilation
+    /// Key = function name, Value = (name, params, rest, body) binding tuple
+    member val savedDeferredBodies = System.Collections.Generic.Dictionary<string, Ident * HL.Params * Ident option * HL.Expr>() with get, set
+    /// Saved non-escaping LetRec bindings (needed in mini-module for direct calls from deferred functions)
+    member val savedNonEscapingBindings = ResizeArray<Ident * HL.Params * Ident option * HL.Expr>() with get, set
+    /// All top-level LetRec bindings by name for the current module.
+    member val savedAllBindingsByName = System.Collections.Generic.Dictionary<string, Ident * HL.Params * Ident option * HL.Expr>() with get, set
+    /// Snapshot of lowered LowIR program captured before lazy stubbing.
+    /// Lazy callback compiles from this snapshot to preserve closure/capture decisions.
+    member val savedDeferredLowProgram : Low.Program option = None with get, set
+    /// CFG snapshot captured before lazy lowering for giant wrapper/IIFE modules.
+    member val savedDeferredCfgProgram : Cfg.CoreModule option = None with get, set
+    /// Name-indexed view of deferred snapshot functions (for on-demand subset compilation).
+    member val savedDeferredFunctionsByName : Map<string, Low.FunDef> = Map.empty with get, set
+    /// Name-indexed view of deferred CFG snapshot functions.
+    member val savedDeferredCfgFunctionsByName : Map<string, Cfg.CoreFunDef> = Map.empty with get, set
+    /// FuncTable index -> lowered function name (when available).
+    member val savedDeferredLowNameByFtIdx = System.Collections.Generic.Dictionary<int, string>() with get, set
+    /// FuncTable index -> CFG snapshot function name (when available).
+    member val savedDeferredCfgNameByFtIdx = System.Collections.Generic.Dictionary<int, string>() with get, set
+    /// FuncTable-indexed view of deferred snapshot functions.
+    member val savedDeferredFunctionsByFtIdx : Map<int, Low.FunDef> = Map.empty with get, set
+    /// FuncTable-indexed view of deferred CFG snapshot functions.
+    member val savedDeferredCfgFunctionsByFtIdx : Map<int, Cfg.CoreFunDef> = Map.empty with get, set
+    /// Direct static-call graph for functions in savedDeferredLowProgram.
+    member val savedDeferredDirectCallees : Map<string, Set<string>> = Map.empty with get, set
+    /// Direct static-call graph for functions in savedDeferredCfgProgram.
+    member val savedDeferredCfgDirectCallees : Map<string, Set<string>> = Map.empty with get, set
+    /// FuncTable-indexed direct static-call graph for deferred snapshot functions.
+    member val savedDeferredDirectCalleesByFtIdx : Map<int, Set<int>> = Map.empty with get, set
+    /// FuncTable-indexed direct static-call graph for deferred CFG snapshot functions.
+    member val savedDeferredCfgDirectCalleesByFtIdx : Map<int, Set<int>> = Map.empty with get, set
+    /// Fallback HL-level direct-call graph for deferred functions (used when no Low snapshot is available).
+    member val savedDeferredHlDirectCallees : Map<string, Set<string>> = Map.empty with get, set
+    /// HL-level direct-call graph for all top-level LetRec bindings.
+    member val savedAllHlDirectCallees : Map<string, Set<string>> = Map.empty with get, set
+    /// HL-level dependency graph for all top-level LetRec bindings (calls + function-value refs).
+    member val savedAllHlDeps : Map<string, Set<string>> = Map.empty with get, set
+    /// Linearity FuncTable indices corresponding to savedDeferredLowProgram.
+    member val savedDeferredLinearityFtIndices = System.Collections.Generic.Dictionary<string, int>() with get, set
+    /// Preassigned FuncTable indices corresponding to savedDeferredCfgProgram.
+    member val savedDeferredCfgFtIndices = System.Collections.Generic.Dictionary<string, int>() with get, set
+    member val deferredFunctionNames = System.Collections.Generic.HashSet<string>() with get, set
 
-/// Reverse mapping for the current compilation: FuncTable index -> function name.
-let private ftIdxToName = System.Collections.Generic.Dictionary<int, string>()
+/// The program whose lazy state the compiler works in.
+let mutable private lz = LazyProgram()
+/// The program that owns each function-table slot with lazy state.
+let private lazyPrograms = System.Collections.Generic.Dictionary<int, LazyProgram>()
 
-
-/// Last patched absolute address for each FuncTable slot.
-let private ftIdxToPatchedAddr = System.Collections.Generic.Dictionary<int, int64>()
-let private lazyStubAddrByFtIdx = System.Collections.Generic.Dictionary<int, int64>()
 let mutable private activeLazyJit : JitCompiler option = None
 
 let private patchLazyStubTarget (ftIdx: int) (absAddr: int64) =
-    match lazyStubAddrByFtIdx.TryGetValue(ftIdx) with
+    match lz.lazyStubAddrByFtIdx.TryGetValue(ftIdx) with
     | true, stubAddr when stubAddr <> absAddr ->
         let rel = absAddr - (stubAddr + 5L)
         if rel >= int64 System.Int32.MinValue && rel <= int64 System.Int32.MaxValue then
@@ -1009,62 +1066,15 @@ let private patchLazyStubTarget (ftIdx: int) (absAddr: int64) =
 
 let private patchFuncTable (ftIdx: int) (absAddr: int64) =
     Js.Runtime.FuncTable.patch ftIdx absAddr
-    ftIdxToPatchedAddr.[ftIdx] <- absAddr
+    lz.ftIdxToPatchedAddr.[ftIdx] <- absAddr
     patchLazyStubTarget ftIdx absAddr
 
-/// Tracks which functions have already been compiled via compileMiniModule
-let private compiledFunctions = System.Collections.Generic.HashSet<string>()
-/// Tracks compiled deferred FuncTable slots (name-independent).
-let private compiledFtIndices = System.Collections.Generic.HashSet<int>()
 
-/// Saved deferred function bodies for lazy compilation
-/// Key = function name, Value = (name, params, rest, body) binding tuple
-let private savedDeferredBodies = System.Collections.Generic.Dictionary<string, Ident * HL.Params * Ident option * HL.Expr>()
 
-/// Saved non-escaping LetRec bindings (needed in mini-module for direct calls from deferred functions)
-let private savedNonEscapingBindings = ResizeArray<Ident * HL.Params * Ident option * HL.Expr>()
-/// All top-level LetRec bindings by name for the current module.
-let private savedAllBindingsByName = System.Collections.Generic.Dictionary<string, Ident * HL.Params * Ident option * HL.Expr>()
 
-/// Snapshot of lowered LowIR program captured before lazy stubbing.
-/// Lazy callback compiles from this snapshot to preserve closure/capture decisions.
-let mutable private savedDeferredLowProgram: Low.Program option = None
-/// CFG snapshot captured before lazy lowering for giant wrapper/IIFE modules.
-let mutable private savedDeferredCfgProgram: Cfg.CoreModule option = None
 
-/// Name-indexed view of deferred snapshot functions (for on-demand subset compilation).
-let mutable private savedDeferredFunctionsByName: Map<string, Low.FunDef> = Map.empty
-/// Name-indexed view of deferred CFG snapshot functions.
-let mutable private savedDeferredCfgFunctionsByName: Map<string, Cfg.CoreFunDef> = Map.empty
-/// FuncTable index -> lowered function name (when available).
-let private savedDeferredLowNameByFtIdx = System.Collections.Generic.Dictionary<int, string>()
-/// FuncTable index -> CFG snapshot function name (when available).
-let private savedDeferredCfgNameByFtIdx = System.Collections.Generic.Dictionary<int, string>()
-/// FuncTable-indexed view of deferred snapshot functions.
-let mutable private savedDeferredFunctionsByFtIdx: Map<int, Low.FunDef> = Map.empty
-/// FuncTable-indexed view of deferred CFG snapshot functions.
-let mutable private savedDeferredCfgFunctionsByFtIdx: Map<int, Cfg.CoreFunDef> = Map.empty
 
-/// Direct static-call graph for functions in savedDeferredLowProgram.
-let mutable private savedDeferredDirectCallees: Map<string, Set<string>> = Map.empty
-/// Direct static-call graph for functions in savedDeferredCfgProgram.
-let mutable private savedDeferredCfgDirectCallees: Map<string, Set<string>> = Map.empty
-/// FuncTable-indexed direct static-call graph for deferred snapshot functions.
-let mutable private savedDeferredDirectCalleesByFtIdx: Map<int, Set<int>> = Map.empty
-/// FuncTable-indexed direct static-call graph for deferred CFG snapshot functions.
-let mutable private savedDeferredCfgDirectCalleesByFtIdx: Map<int, Set<int>> = Map.empty
-/// Fallback HL-level direct-call graph for deferred functions (used when no Low snapshot is available).
-let mutable private savedDeferredHlDirectCallees: Map<string, Set<string>> = Map.empty
-/// HL-level direct-call graph for all top-level LetRec bindings.
-let mutable private savedAllHlDirectCallees: Map<string, Set<string>> = Map.empty
-/// HL-level dependency graph for all top-level LetRec bindings (calls + function-value refs).
-let mutable private savedAllHlDeps: Map<string, Set<string>> = Map.empty
 
-/// Linearity FuncTable indices corresponding to savedDeferredLowProgram.
-let private savedDeferredLinearityFtIndices = System.Collections.Generic.Dictionary<string, int>()
-/// Preassigned FuncTable indices corresponding to savedDeferredCfgProgram.
-let private savedDeferredCfgFtIndices = System.Collections.Generic.Dictionary<string, int>()
-let private deferredFunctionNames = System.Collections.Generic.HashSet<string>()
 
 // ============================================================================
 // Lazy Compilation Infrastructure
@@ -1403,15 +1413,15 @@ let private collectDeferredCompileClosure (roots: string list) : Set<string> =
     let visited = System.Collections.Generic.HashSet<string>()
     let q = System.Collections.Generic.Queue<string>()
     for r in roots do
-        if Map.containsKey r savedDeferredFunctionsByName then
+        if Map.containsKey r lz.savedDeferredFunctionsByName then
             q.Enqueue(r)
     while q.Count > 0 do
         let name = q.Dequeue()
         if visited.Add(name) then
-            match Map.tryFind name savedDeferredDirectCallees with
+            match Map.tryFind name lz.savedDeferredDirectCallees with
             | Some callees ->
                 for callee in callees do
-                    if Map.containsKey callee savedDeferredFunctionsByName && not (visited.Contains(callee)) then
+                    if Map.containsKey callee lz.savedDeferredFunctionsByName && not (visited.Contains(callee)) then
                         q.Enqueue(callee)
             | None -> ()
     visited |> Seq.toList |> Set.ofList
@@ -1482,15 +1492,15 @@ let private collectDeferredCfgCompileClosure (roots: string list) : Set<string> 
     let visited = System.Collections.Generic.HashSet<string>()
     let q = System.Collections.Generic.Queue<string>()
     for r in roots do
-        if Map.containsKey r savedDeferredCfgFunctionsByName then
+        if Map.containsKey r lz.savedDeferredCfgFunctionsByName then
             q.Enqueue(r)
     while q.Count > 0 do
         let name = q.Dequeue()
         if visited.Add(name) then
-            match Map.tryFind name savedDeferredCfgDirectCallees with
+            match Map.tryFind name lz.savedDeferredCfgDirectCallees with
             | Some callees ->
                 for callee in callees do
-                    if Map.containsKey callee savedDeferredCfgFunctionsByName && not (visited.Contains(callee)) then
+                    if Map.containsKey callee lz.savedDeferredCfgFunctionsByName && not (visited.Contains(callee)) then
                         q.Enqueue(callee)
             | None -> ()
     visited |> Seq.toList |> Set.ofList
@@ -1650,7 +1660,7 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-    LowerToLowIR.preseedIndices <- funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+    LowerToLowIR.preseedIndices <- lz.funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
     LowerToLowIR.allocPermanentString <- allocPermString
@@ -1718,36 +1728,59 @@ let private refreshJsCallFrameHeapPointers (framePtr: nativeint) =
     for i in 0L .. argCount - 1L do
         refreshSlot (framePtr + 24n + nativeint (i * 8L))
 
+/// Starts the lazy state of a new program (an HL/CPS or a baseline compile); the programs
+/// compiled before keep theirs, for their lazy stubs.
+let private startLazyProgram () =
+    lz <- LazyProgram()
+    lazyCallCount <- 0
+    if lazyCompileCounterAddr <> 0n then
+        Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
+
+/// Records the function-table slots the current program owns.
+let private registerLazyProgram () =
+    let own (idx: int) = lazyPrograms.[idx] <- lz
+    for kv in lz.funcNameToFtIdx do own kv.Value
+    for kv in lz.ftIdxToName do own kv.Key
+    for kv in lz.lazyStubAddrByFtIdx do own kv.Key
+    for kv in lz.savedDeferredLowNameByFtIdx do own kv.Key
+    for kv in lz.savedDeferredCfgNameByFtIdx do own kv.Key
+    for kv in lz.savedDeferredLinearityFtIndices do own kv.Value
+    for kv in lz.savedDeferredCfgFtIndices do own kv.Value
+
 let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
+    // The stub's slot belongs to a program: compile in that program's state.
+    match lazyPrograms.TryGetValue(int ftIdx) with
+    | true, owner -> lz <- owner
+    | _ -> ()
     try
         lazyCallCount <- lazyCallCount + 1
         let idx = int ftIdx
         let nameHint =
-            match ftIdxToName.TryGetValue(idx) with
+            match lz.ftIdxToName.TryGetValue(idx) with
             | true, n -> n
             | _ ->
-                match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+                match lz.savedDeferredLowNameByFtIdx.TryGetValue(idx) with
                 | true, n -> n
                 | _ ->
-                    match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
+                    match lz.savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
                     | true, n -> n
                     | _ -> "<unknown>"
         eprintfn "[lazy-callback] call=%d ftIdx=%d name=%s" lazyCallCount idx nameHint
         let rootName =
-            match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
-            | true, lowName when deferredFunctionNames.Contains(lowName) && not (compiledFtIndices.Contains(idx)) -> Some lowName
+            match lz.savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+            | true, lowName when lz.deferredFunctionNames.Contains(lowName) && not (lz.compiledFtIndices.Contains(idx)) -> Some lowName
             | _ ->
-                match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
-                | true, cfgName when deferredFunctionNames.Contains(cfgName) && not (compiledFtIndices.Contains(idx)) -> Some cfgName
+                match lz.savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
+                | true, cfgName when lz.deferredFunctionNames.Contains(cfgName) && not (lz.compiledFtIndices.Contains(idx)) -> Some cfgName
                 | _ ->
-                    match ftIdxToName.TryGetValue(idx) with
-                    | true, name when deferredFunctionNames.Contains(name) && not (compiledFtIndices.Contains(idx)) -> Some name
+                    match lz.ftIdxToName.TryGetValue(idx) with
+                    | true, name when lz.deferredFunctionNames.Contains(name) && not (lz.compiledFtIndices.Contains(idx)) -> Some name
                     | _ -> None
         match rootName with
         | None ->
             // Avoid trampoline spin when FT entry is not owned by deferred compilation.
-            if compiledFtIndices.Contains(idx) then
-                match ftIdxToPatchedAddr.TryGetValue(idx) with
+            if lz.compiledFtIndices.Contains(idx) then
+                match lz.ftIdxToPatchedAddr.TryGetValue(idx) with
                 | true, absAddr ->
                     patchFuncTable idx absAddr
                     eprintfn "[lazy-callback] remapped compiled ftIdx=%d name=%s -> 0x%X" idx nameHint absAddr
@@ -1763,28 +1796,28 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
             | None -> eprintfn "[lazy] ERROR: no JIT available"
             | Some jit ->
                 let rootLowName =
-                    match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+                    match lz.savedDeferredLowNameByFtIdx.TryGetValue(idx) with
                     | true, lowName -> lowName
                     | _ ->
-                        match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
+                        match lz.savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
                         | true, cfgName -> cfgName
                         | _ -> root
                 let rootNodes =
-                    match Map.tryFind rootLowName savedDeferredFunctionsByName with
+                    match Map.tryFind rootLowName lz.savedDeferredFunctionsByName with
                     | Some f -> lowExprNodeCount f.Body
                     | None ->
-                        match Map.tryFind rootLowName savedDeferredCfgFunctionsByName with
+                        match Map.tryFind rootLowName lz.savedDeferredCfgFunctionsByName with
                         | Some f -> f.Blocks |> List.sumBy (fun b -> 1 + b.Stmts.Length)
                         | None -> 0
                 let rootCallees =
-                    match Map.tryFind rootLowName savedDeferredDirectCallees with
+                    match Map.tryFind rootLowName lz.savedDeferredDirectCallees with
                     | Some s -> s |> Seq.truncate 12 |> Seq.toList
                     | None ->
-                        match Map.tryFind rootLowName savedDeferredCfgDirectCallees with
+                        match Map.tryFind rootLowName lz.savedDeferredCfgDirectCallees with
                         | Some s -> s |> Seq.truncate 12 |> Seq.toList
                         | None -> []
                 let rootJsCalliSamples =
-                    match Map.tryFind rootLowName savedDeferredFunctionsByName with
+                    match Map.tryFind rootLowName lz.savedDeferredFunctionsByName with
                     | Some f -> lowExprJsCalliSamples f.Body
                     | None -> []
                 eprintfn "[lazy-callback] shape root=%s nodes=%d directCallees=%A jsCalli=%A"
@@ -1795,13 +1828,13 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                 let compileHlByNameSet (targetNames: string list) =
                     let toCompile =
                         targetNames
-                        |> List.filter (fun name -> not (compiledFunctions.Contains(name)))
+                        |> List.filter (fun name -> not (lz.compiledFunctions.Contains(name)))
                         |> List.distinct
                     if not (List.isEmpty toCompile) then
                         let bindingList =
                             toCompile
                             |> List.choose (fun name ->
-                                match savedAllBindingsByName.TryGetValue(name) with
+                                match lz.savedAllBindingsByName.TryGetValue(name) with
                                 | true, b -> Some b
                                 | _ -> None)
                         if not (List.isEmpty bindingList) then
@@ -1810,22 +1843,22 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                             lazyDeferredBytes <- lazyDeferredBytes + codeSize
                             lazyDeferredModules <- lazyDeferredModules + 1
                             for name in toCompile do
-                                compiledFunctions.Add(name) |> ignore
-                                match funcNameToFtIdx.TryGetValue(name) with
-                                | true, ftIdx -> compiledFtIndices.Add(ftIdx) |> ignore
+                                lz.compiledFunctions.Add(name) |> ignore
+                                match lz.funcNameToFtIdx.TryGetValue(name) with
+                                | true, ftIdx -> lz.compiledFtIndices.Add(ftIdx) |> ignore
                                 | _ -> ()
                             eprintfn "[lazy-callback] hl-fallback compiled=%d codeSize=%d" toCompile.Length codeSize
 
                 let compileAllRemainingHl () =
                     let toCompile =
-                        savedAllBindingsByName.Keys
-                        |> Seq.filter (fun name -> not (compiledFunctions.Contains(name)))
+                        lz.savedAllBindingsByName.Keys
+                        |> Seq.filter (fun name -> not (lz.compiledFunctions.Contains(name)))
                         |> Seq.toList
                     compileHlByNameSet toCompile
 
-                match savedDeferredLowProgram, savedDeferredCfgProgram with
+                match lz.savedDeferredLowProgram, lz.savedDeferredCfgProgram with
                 | Some _, _ ->
-                    match Map.tryFind rootLowName savedDeferredFunctionsByName with
+                    match Map.tryFind rootLowName lz.savedDeferredFunctionsByName with
                     | Some f ->
                         let (calli, jscalli) = lowExprIndirectCallCounts f.Body
                         eprintfn "[lazy-callback] root=%s this=%b params=%d calli=%d jscalli=%d"
@@ -1835,7 +1868,7 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                     if not (Set.isEmpty closure) then
                         // Compile only the requested function and its static closure (direct calls + function-label refs).
                         let moduleFunctions =
-                            savedDeferredFunctionsByName
+                            lz.savedDeferredFunctionsByName
                             |> Map.toList
                             |> List.choose (fun (name, f) -> if Set.contains name closure then Some f else None)
                         let lowModule: Low.Program =
@@ -1852,21 +1885,21 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                         let toPatchNames =
                             closure
                             |> Seq.filter (fun name ->
-                                let ftFromLow = savedDeferredLinearityFtIndices.TryGetValue(name)
-                                let ftFromJs = funcNameToFtIdx.TryGetValue(name)
+                                let ftFromLow = lz.savedDeferredLinearityFtIndices.TryGetValue(name)
+                                let ftFromJs = lz.funcNameToFtIdx.TryGetValue(name)
                                 let hasFt, ftIdx =
                                     match ftFromLow, ftFromJs with
                                     | (true, x), _ -> (true, x)
                                     | _, (true, x) -> (true, x)
                                     | _ -> (false, -1)
-                                hasFt && not (compiledFtIndices.Contains(ftIdx)))
+                                hasFt && not (lz.compiledFtIndices.Contains(ftIdx)))
                             |> Seq.toList
                         for name in toPatchNames do
                             let ftInfo =
-                                match savedDeferredLinearityFtIndices.TryGetValue(name) with
+                                match lz.savedDeferredLinearityFtIndices.TryGetValue(name) with
                                 | true, ft -> Some ft
                                 | _ ->
-                                    match funcNameToFtIdx.TryGetValue(name) with
+                                    match lz.funcNameToFtIdx.TryGetValue(name) with
                                     | true, ft -> Some ft
                                     | _ -> None
                             match ftInfo, Map.tryFind name labelOffsets with
@@ -1886,27 +1919,27 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
 
                         for name in toPatchNames do
                             let ftInfo =
-                                match savedDeferredLinearityFtIndices.TryGetValue(name) with
+                                match lz.savedDeferredLinearityFtIndices.TryGetValue(name) with
                                 | true, ft -> Some ft
                                 | _ ->
-                                    match funcNameToFtIdx.TryGetValue(name) with
+                                    match lz.funcNameToFtIdx.TryGetValue(name) with
                                     | true, ft -> Some ft
                                     | _ -> None
                             match ftInfo with
                             | Some ftIdx ->
-                                compiledFtIndices.Add(ftIdx) |> ignore
-                                match ftIdxToName.TryGetValue(ftIdx) with
-                                | true, canonical -> compiledFunctions.Add(canonical) |> ignore
+                                lz.compiledFtIndices.Add(ftIdx) |> ignore
+                                match lz.ftIdxToName.TryGetValue(ftIdx) with
+                                | true, canonical -> lz.compiledFunctions.Add(canonical) |> ignore
                                 | _ ->
-                                    match Map.tryFind ftIdx savedDeferredFunctionsByFtIdx with
-                                    | Some f -> compiledFunctions.Add(f.Name) |> ignore
+                                    match Map.tryFind ftIdx lz.savedDeferredFunctionsByFtIdx with
+                                    | Some f -> lz.compiledFunctions.Add(f.Name) |> ignore
                                     | None -> ()
                             | None -> ()
                 | None, Some _ ->
                     let closure = collectDeferredCfgCompileClosure [rootLowName]
                     if not (Set.isEmpty closure) then
                         let moduleFunctions =
-                            savedDeferredCfgFunctionsByName
+                            lz.savedDeferredCfgFunctionsByName
                             |> Map.toList
                             |> List.choose (fun (name, f) -> if Set.contains name closure then Some f else None)
                         let cfgMain : Cfg.CoreBlock list =
@@ -1918,7 +1951,7 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                               MainBlocks = cfgMain
                               MainEntry = 0 }
                         let preseed =
-                            savedDeferredCfgFtIndices
+                            lz.savedDeferredCfgFtIndices
                             |> Seq.map (fun kv -> (kv.Key, kv.Value))
                             |> Seq.toList
                         let (lowModule, loweredFt) = lowerCfgModuleToLow jit cfgModule preseed
@@ -1933,8 +1966,8 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                         let toPatchNames =
                             closure
                             |> Seq.filter (fun name ->
-                                match savedDeferredCfgFtIndices.TryGetValue(name) with
-                                | true, ftIdx -> not (compiledFtIndices.Contains(ftIdx))
+                                match lz.savedDeferredCfgFtIndices.TryGetValue(name) with
+                                | true, ftIdx -> not (lz.compiledFtIndices.Contains(ftIdx))
                                 | _ -> false)
                             |> Seq.toList
                         for name in toPatchNames do
@@ -1942,7 +1975,7 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                                 match Map.tryFind name loweredFtMap with
                                 | Some ftIdx -> Some ftIdx
                                 | None ->
-                                    match savedDeferredCfgFtIndices.TryGetValue(name) with
+                                    match lz.savedDeferredCfgFtIndices.TryGetValue(name) with
                                     | true, ftIdx -> Some ftIdx
                                     | _ -> None
                             match ftInfo, Map.tryFind name labelOffsets with
@@ -1961,10 +1994,10 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                             eprintfn "[lazy-callback] cfg missing labels (sample): %A" (misses |> Seq.toList)
 
                         for name in toPatchNames do
-                            match savedDeferredCfgFtIndices.TryGetValue(name) with
+                            match lz.savedDeferredCfgFtIndices.TryGetValue(name) with
                             | true, ftIdx ->
-                                compiledFtIndices.Add(ftIdx) |> ignore
-                                compiledFunctions.Add(name) |> ignore
+                                lz.compiledFtIndices.Add(ftIdx) |> ignore
+                                lz.compiledFunctions.Add(name) |> ignore
                             | _ -> ()
                 | None, None ->
                     // Fallback path for small modules or explicitly disabled low snapshots.
@@ -1977,7 +2010,8 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                 refreshJsCallFrameHeapPointers framePtr
 
                 // Update native counter
-                Marshal.WriteInt64(lazyCompileCounterAddr, int64 (max compiledFunctions.Count compiledFtIndices.Count))
+                Marshal.WriteInt64(lazyCompileCounterAddr, int64 (max lz.compiledFunctions.Count lz.compiledFtIndices.Count))
+        registerLazyProgram ()
     with ex ->
         eprintfn "[lazy] EXCEPTION in callback: %s" ex.Message
 
@@ -2077,7 +2111,7 @@ let private compileLazyStubs (jit: JitCompiler) (deferrableIndices: (string * in
     for (_, ftIdx) in deferrableIndices do
         let stubOffset = stubPositions.[ftIdx]
         let stubAddr = int64 codeBase + int64 stubOffset
-        lazyStubAddrByFtIdx.[ftIdx] <- stubAddr
+        lz.lazyStubAddrByFtIdx.[ftIdx] <- stubAddr
         patchFuncTable ftIdx stubAddr
 
     eprintfn "[lazy] installed %d stubs + shared trampoline (%d bytes total) at base 0x%X" stubCount code.Length codeBase
@@ -2536,7 +2570,9 @@ let private compileAstToHl
 
 /// Compile JS source with functions through the HL/CPS optimizing pipeline.
 /// Escaping functions are deferred (lazy stubs installed) when above threshold; otherwise compiled eagerly.
-let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+/// The HL/CPS compile of a parsed program (`source` is its text, or a stand-in of its size, for
+/// the log and the large-source decisions).
+let private compileHlCpsProgram (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) (ast: Js.Lang.Ast.Program) : CompiledFuncWithHeap =
     activeLazyJit <- Some jit
     let swTotal = System.Diagnostics.Stopwatch.StartNew()
     let logHlCpsStage (stage: string) =
@@ -2544,7 +2580,6 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
     let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     logHlCpsStage "before-parse"
-    let ast, _ = parseWithPreparseCache false source
     logHlCpsStage "after-parse"
     let directOptimizing = (not useBaselineJIT) && directOptimizingEntryEnabled ()
     let preferBuiltinNamedGet = directOptimizing
@@ -2564,36 +2599,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
         |> seedFrontendInlineCaches compileShapes)
     syncShapeTable compileShapes
 
-    funcNameToFtIdx.Clear()
-    ftIdxToName.Clear()
-    ftIdxToPatchedAddr.Clear()
-    compiledFunctions.Clear()
-    compiledFtIndices.Clear()
-    savedDeferredBodies.Clear()
-    savedNonEscapingBindings.Clear()
-    savedAllBindingsByName.Clear()
-    savedDeferredLowProgram <- None
-    savedDeferredCfgProgram <- None
-    savedDeferredFunctionsByName <- Map.empty
-    savedDeferredCfgFunctionsByName <- Map.empty
-    savedDeferredLowNameByFtIdx.Clear()
-    savedDeferredCfgNameByFtIdx.Clear()
-    savedDeferredFunctionsByFtIdx <- Map.empty
-    savedDeferredCfgFunctionsByFtIdx <- Map.empty
-    savedDeferredDirectCallees <- Map.empty
-    savedDeferredCfgDirectCallees <- Map.empty
-    savedDeferredDirectCalleesByFtIdx <- Map.empty
-    savedDeferredCfgDirectCalleesByFtIdx <- Map.empty
-    savedDeferredHlDirectCallees <- Map.empty
-    savedAllHlDirectCallees <- Map.empty
-    savedAllHlDeps <- Map.empty
-    savedDeferredLinearityFtIndices.Clear()
-    savedDeferredCfgFtIndices.Clear()
-    deferredFunctionNames.Clear()
-    lazyStubAddrByFtIdx.Clear()
-    lazyCallCount <- 0
-    if lazyCompileCounterAddr <> 0n then
-        Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
+    startLazyProgram ()
 
     lazyCompilations <- lazyCompilations + 1
 
@@ -2642,9 +2648,9 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
         |> Map.ofList
     for b in allBindings do
         let (name, _, _, _) = b
-        savedAllBindingsByName.[Id.toLabel name] <- b
-    savedAllHlDirectCallees <- bindingCallees
-    savedAllHlDeps <- bindingDeps
+        lz.savedAllBindingsByName.[Id.toLabel name] <- b
+    lz.savedAllHlDirectCallees <- bindingCallees
+    lz.savedAllHlDeps <- bindingDeps
     logHlCpsStage (sprintf "after-binding-metadata bindings=%d" totalIrFunctions)
     let hlMainReachable = collectHLReachableFromMain forcedProg.Main bindingDeps allBindingNames
     logHlCpsStage (sprintf "after-hl-main-reachable count=%d" hlMainReachable.Count)
@@ -2707,21 +2713,21 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
         lazyDeferredModules <- 0
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
-        for name in deferrableNames do deferredFunctionNames.Add(name) |> ignore
+        for name in deferrableNames do lz.deferredFunctionNames.Add(name) |> ignore
         match deferredLowSnapshotOpt, deferredLinearityFtOpt, deferredCfgSnapshotOpt, deferredCfgFtOpt with
             | Some deferredLowSnapshot, Some deferredLinearityFt, _, _ ->
                 let deferredSnapshot = { deferredLowSnapshot with Main = Low.Return(Low.Lit(int64 Js.Value.Tagged.jsUndefined)) }
-                savedDeferredLowProgram <- Some deferredSnapshot
+                lz.savedDeferredLowProgram <- Some deferredSnapshot
                 let (funcsByName, calleesByName) = buildDeferredCallGraph deferredSnapshot
-                savedDeferredFunctionsByName <- funcsByName
-                savedDeferredDirectCallees <- calleesByName
-                savedDeferredLinearityFtIndices.Clear()
-                savedDeferredLowNameByFtIdx.Clear()
+                lz.savedDeferredFunctionsByName <- funcsByName
+                lz.savedDeferredDirectCallees <- calleesByName
+                lz.savedDeferredLinearityFtIndices.Clear()
+                lz.savedDeferredLowNameByFtIdx.Clear()
                 for (name, idx) in deferredLinearityFt do
-                    savedDeferredLinearityFtIndices.[name] <- idx
-                    savedDeferredLowNameByFtIdx.[idx] <- name
+                    lz.savedDeferredLinearityFtIndices.[name] <- idx
+                    lz.savedDeferredLowNameByFtIdx.[idx] <- name
                 let ftIdxByLowName = deferredLinearityFt |> Map.ofList
-                savedDeferredFunctionsByFtIdx <-
+                lz.savedDeferredFunctionsByFtIdx <-
                     funcsByName
                     |> Map.toList
                     |> List.choose (fun (name, f) ->
@@ -2729,7 +2735,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                         | Some ftIdx -> Some (ftIdx, f)
                         | None -> None)
                     |> Map.ofList
-                savedDeferredDirectCalleesByFtIdx <-
+                lz.savedDeferredDirectCalleesByFtIdx <-
                     calleesByName
                     |> Map.toList
                     |> List.choose (fun (name, callees) ->
@@ -2743,17 +2749,17 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                             Some (ftIdx, calleeFt))
                     |> Map.ofList
             | None, None, Some deferredCfgSnapshot, Some deferredCfgFt ->
-                savedDeferredCfgProgram <- Some deferredCfgSnapshot
+                lz.savedDeferredCfgProgram <- Some deferredCfgSnapshot
                 let (funcsByName, calleesByName) = buildDeferredCfgCallGraph deferredCfgSnapshot
-                savedDeferredCfgFunctionsByName <- funcsByName
-                savedDeferredCfgDirectCallees <- calleesByName
-                savedDeferredCfgFtIndices.Clear()
-                savedDeferredCfgNameByFtIdx.Clear()
+                lz.savedDeferredCfgFunctionsByName <- funcsByName
+                lz.savedDeferredCfgDirectCallees <- calleesByName
+                lz.savedDeferredCfgFtIndices.Clear()
+                lz.savedDeferredCfgNameByFtIdx.Clear()
                 for (name, idx) in deferredCfgFt do
-                    savedDeferredCfgFtIndices.[name] <- idx
-                    savedDeferredCfgNameByFtIdx.[idx] <- name
+                    lz.savedDeferredCfgFtIndices.[name] <- idx
+                    lz.savedDeferredCfgNameByFtIdx.[idx] <- name
                 let ftIdxByCfgName = deferredCfgFt |> Map.ofList
-                savedDeferredCfgFunctionsByFtIdx <-
+                lz.savedDeferredCfgFunctionsByFtIdx <-
                     funcsByName
                     |> Map.toList
                     |> List.choose (fun (name, f) ->
@@ -2761,7 +2767,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                         | Some ftIdx -> Some (ftIdx, f)
                         | None -> None)
                     |> Map.ofList
-                savedDeferredCfgDirectCalleesByFtIdx <-
+                lz.savedDeferredCfgDirectCalleesByFtIdx <-
                     calleesByName
                     |> Map.toList
                     |> List.choose (fun (name, callees) ->
@@ -2775,20 +2781,20 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                             Some (ftIdx, calleeFt))
                     |> Map.ofList
             | _ ->
-                savedDeferredLowProgram <- None
-                savedDeferredCfgProgram <- None
-                savedDeferredFunctionsByName <- Map.empty
-                savedDeferredCfgFunctionsByName <- Map.empty
-                savedDeferredLowNameByFtIdx.Clear()
-                savedDeferredCfgNameByFtIdx.Clear()
-                savedDeferredFunctionsByFtIdx <- Map.empty
-                savedDeferredCfgFunctionsByFtIdx <- Map.empty
-                savedDeferredDirectCallees <- Map.empty
-                savedDeferredCfgDirectCallees <- Map.empty
-                savedDeferredDirectCalleesByFtIdx <- Map.empty
-                savedDeferredCfgDirectCalleesByFtIdx <- Map.empty
-                savedDeferredLinearityFtIndices.Clear()
-                savedDeferredCfgFtIndices.Clear()
+                lz.savedDeferredLowProgram <- None
+                lz.savedDeferredCfgProgram <- None
+                lz.savedDeferredFunctionsByName <- Map.empty
+                lz.savedDeferredCfgFunctionsByName <- Map.empty
+                lz.savedDeferredLowNameByFtIdx.Clear()
+                lz.savedDeferredCfgNameByFtIdx.Clear()
+                lz.savedDeferredFunctionsByFtIdx <- Map.empty
+                lz.savedDeferredCfgFunctionsByFtIdx <- Map.empty
+                lz.savedDeferredDirectCallees <- Map.empty
+                lz.savedDeferredCfgDirectCallees <- Map.empty
+                lz.savedDeferredDirectCalleesByFtIdx <- Map.empty
+                lz.savedDeferredCfgDirectCalleesByFtIdx <- Map.empty
+                lz.savedDeferredLinearityFtIndices.Clear()
+                lz.savedDeferredCfgFtIndices.Clear()
 
         let stubbedProg =
             match prog.Force().Main with
@@ -2797,7 +2803,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                 let stubbedBindings = bindings |> List.map (fun ((name, parms, rest, expr) as binding) ->
                     let nameLabel = Id.toLabel name
                     if Set.contains nameLabel deferrableNames then
-                        savedDeferredBodies.[nameLabel] <- binding
+                        lz.savedDeferredBodies.[nameLabel] <- binding
                         let bodyFreeVars = HL.freeVars expr
                         let paramSet = Set.ofList (HL.Params.all parms)
                         let paramSet = match rest with Some r -> Set.add r paramSet | None -> paramSet
@@ -2806,19 +2812,19 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                             captureVars |> List.fold (fun acc v -> HL.Seq(HL.Var v, acc)) (HL.Lit(HL.LInt 3L))
                         (name, parms, rest, stubBody)
                     else
-                        savedNonEscapingBindings.Add(binding)
+                        lz.savedNonEscapingBindings.Add(binding)
                         eagerCount <- eagerCount + 1
                         binding
                 )
                 eprintfn "[lazy] %d total IR functions: %d eager, %d deferrable"
-                    (List.length bindings) eagerCount savedDeferredBodies.Count
+                    (List.length bindings) eagerCount lz.savedDeferredBodies.Count
                 { HL.Main = HL.LetRec(stubbedBindings, body) }
             | _ ->
                 prog.Force()
 
-        let deferredNameSet = deferredFunctionNames |> Seq.toList |> Set.ofList
-        savedDeferredHlDirectCallees <-
-            savedDeferredBodies
+        let deferredNameSet = lz.deferredFunctionNames |> Seq.toList |> Set.ofList
+        lz.savedDeferredHlDirectCallees <-
+            lz.savedDeferredBodies
             |> Seq.map (fun kv ->
                 let (name, _, _, expr) = kv.Value
                 let nameLabel = Id.toLabel name
@@ -2870,7 +2876,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                 lazyEagerBytes <- lastMainModuleCodeSize
                 codeBase
 
-        if savedDeferredBodies.Count > 0 then
+        if lz.savedDeferredBodies.Count > 0 then
             let deferrableIndices =
                 ftIndexList
                 |> Seq.filter (fun (name, _) -> Set.contains name deferrableNames)
@@ -2888,44 +2894,20 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                 | None, None -> []
             compileLazyStubs jit deferrableIndices |> ignore
 
+        registerLazyProgram ()
         lazyJit <- Some jit
 
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
-let private resetCompileWithFunctionsState () =
-    funcNameToFtIdx.Clear()
-    ftIdxToName.Clear()
-    ftIdxToPatchedAddr.Clear()
-    compiledFunctions.Clear()
-    compiledFtIndices.Clear()
-    savedDeferredBodies.Clear()
-    savedNonEscapingBindings.Clear()
-    savedAllBindingsByName.Clear()
-    savedDeferredLowProgram <- None
-    savedDeferredCfgProgram <- None
-    savedDeferredFunctionsByName <- Map.empty
-    savedDeferredCfgFunctionsByName <- Map.empty
-    savedDeferredLowNameByFtIdx.Clear()
-    savedDeferredCfgNameByFtIdx.Clear()
-    savedDeferredFunctionsByFtIdx <- Map.empty
-    savedDeferredCfgFunctionsByFtIdx <- Map.empty
-    savedDeferredDirectCallees <- Map.empty
-    savedDeferredCfgDirectCallees <- Map.empty
-    savedDeferredDirectCalleesByFtIdx <- Map.empty
-    savedDeferredCfgDirectCalleesByFtIdx <- Map.empty
-    savedDeferredHlDirectCallees <- Map.empty
-    savedAllHlDirectCallees <- Map.empty
-    savedAllHlDeps <- Map.empty
-    savedDeferredLinearityFtIndices.Clear()
-    savedDeferredCfgFtIndices.Clear()
-    deferredFunctionNames.Clear()
-    lazyStubAddrByFtIdx.Clear()
-    lazyCallCount <- 0
-    if lazyCompileCounterAddr <> 0n then
-        Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
+let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    let ast, _ = parseWithPreparseCache false source
+    compileHlCpsProgram allowGlobalConstFold jit source ast
+
+let private resetCompileWithFunctionsState () = startLazyProgram ()
 
 let resetLazyCompilationForTesting () =
     resetCompileWithFunctionsState ()
+    lazyPrograms.Clear()
     lazyJit <- None
     activeLazyJit <- None
     // The counter cell is a fixed cell kept for the process (lazyCompileCounterCell).
@@ -3203,28 +3185,12 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
             compileWithFunctionsCoreHlCps allowGlobalConstFold jit source
     compile ()
 
-let initDynCompile (jit: JitCompiler) =
-    // Copy UTF-16 (including lone surrogates) before compilation can move the
-    // source. Only the generated script's executable address crosses back.
-    let compile = DomTernaryDelegate(fun sourceAddress direct strict ->
-        let address = nativeint sourceAddress
-        let length = int (uint32 (Marshal.ReadInt32 address) >>> 8)
-        let source = Marshal.PtrToStringUni(address + 4n, length)
-        let heap = Js.Runtime.Heap.get()
-        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-        try
-            try
-                let parsed = Js.Lang.Parser.parseEval (strict <> 0L) source
-                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody (direct <> 0L) (strict <> 0L) parsed
-                int64 (compileBaselineV4 jit (createCompileShapeRegistry ())
-                            (baselineV4DeferBodiesForSourceLength source.Length) (pageTiering jit) ast)
-            with ex ->
-                eprintfn "[eval] compilation failed: %s" ex.Message
-                0L
-        finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr()))
-    let compileAddr =
-        registerManagedHostBuiltinAddr jit "compile_eval_source" [HostArg.Ref; HostArg.Smi; HostArg.Smi] HostResult.Raw compile
-    match Js.Runtime.BuiltinRegistry.tryGet "eval_compile" with
+/// The stub of a compiling builtin (`eval_compile`, `dynamic_function_compile`): its first three
+/// arguments go to the managed compiler `compileAddr`, which returns the executable address of
+/// a script or 0; the script is run and its completion value returned, or on 0 the fourth
+/// argument (rooted across compilation) is called to throw.
+let private registerCompileAndRunStub (jit: JitCompiler) (name: string) (compileAddr: int64) =
+    match Js.Runtime.BuiltinRegistry.tryGet name with
     | Some builtin when jit.ContainsExecAddress builtin.Address -> ()
     | _ ->
         let buf = CodeBuffer()
@@ -3274,7 +3240,126 @@ let initDynCompile (jit: JitCompiler) =
         buf.Emit(X64.pop Reg.RBP)
         buf.Emit(X64.ret ())
         let addr, _ = writeCodeBuffer jit buf
-        Js.Runtime.BuiltinRegistry.registerByAddress "eval_compile" (int64 addr) 4
+        Js.Runtime.BuiltinRegistry.registerByAddress name (int64 addr) 4
+
+
+/// A script compiled at run time (new Function, eval): its executable address. On the HL tier
+/// (the optimizing entry) an indirect eval or a Function constructor's script compiles on HL
+/// too, in a lazy state of its own; a direct eval, which reaches its caller's scope, and every
+/// script on the baseline tier compile on baseline.
+let private compileRuntimeScript (jit: JitCompiler) (source: string) (ast: Js.Lang.Ast.Program) (direct: bool) (deferBodies: bool) : int64 =
+    if not direct && not useBaselineJIT && directOptimizingEntryEnabled () then
+        eprintfn "[jsir-wrapper] branch=hl-cps runtime-script=true"
+        let compiled = compileHlCpsProgram true jit source ast
+        int64 (Marshal.GetFunctionPointerForDelegate compiled)
+    else
+        int64 (compileBaselineV4 jit (createCompileShapeRegistry ())
+                    deferBodies (pageTiering jit) ast)
+
+/// A UTF-16 string of the JS heap (flat: header, then the code units), "" for no reference.
+let private readHeapString (address: nativeint) =
+    if address = 0n then ""
+    else
+        let length = int (uint32 (Marshal.ReadInt32 address) >>> 8)
+        Marshal.PtrToStringUni(address + 4n, length)
+
+/// CreateDynamicFunction (`new Function(...)`, event handler content attributes): the request
+/// the runtime (LangIntrinsicsRuntime.createDynamicFunction) stages part by part - the name, the
+/// parameter names or parameter text, the body - each copied here as it arrives; then
+/// `dynamic_function_compile` parses the parameters and the body EACH ALONE
+/// (Parser.parseDynamicFunction) and builds the script as syntax, never as source text:
+///   no scope objects:  ({ [name]: function (params) { body } })[name]
+///   n scope objects:   (function (%scope0, ..., %scope<n-1>) {
+///                         with (%scope<n-1>) ... with (%scope0) { return <the above> } })
+/// so the function's scope chain is %scope0 (innermost) ... %scope<n-1>, then the global scope.
+/// The name comes from the property definition (NamedEvaluation): it is not a binding.
+type private DynamicFunctionRequest = {
+    mutable Name: string
+    Names: ResizeArray<string>
+    mutable ParameterText: string option
+    mutable Body: string
+    mutable Error: string }
+
+let private dynamicFunction =
+    { Name = "anonymous"; Names = ResizeArray(); ParameterText = None; Body = ""; Error = "" }
+
+let private dynamicFunctionProgram (scopeCount: int) : Js.Lang.Ast.Program =
+    let request = dynamicFunction
+    let parameters =
+        match request.ParameterText with
+        | Some text -> Js.Lang.Parser.ParameterText text
+        | None -> Js.Lang.Parser.ParameterNames (List.ofSeq request.Names)
+    let fn = Js.Lang.Parser.parseDynamicFunction request.Name parameters request.Body
+    let named =
+        Js.Lang.Ast.EProperty(Js.Lang.Ast.EObject [ Js.Lang.Ast.PropName request.Name, fn ], request.Name)
+    if scopeCount = 0 then [ Js.Lang.Ast.SExpr named ]
+    else
+        let scopes = [ for i in 0 .. scopeCount - 1 -> "%scope" + string i ]
+        let body =
+            List.fold (fun body scope -> [ Js.Lang.Ast.SWith(Js.Lang.Ast.EVar scope, body) ])
+                [ Js.Lang.Ast.SReturn(Some named) ] scopes
+        [ Js.Lang.Ast.SExpr(Js.Lang.Ast.EFunction(None, scopes, body)) ]
+
+let private initDynamicFunction (jit: JitCompiler) =
+    // (kind, text): 0 starts a request, 1 the name, 2 a parameter name, 3 parameter text, 4 the body.
+    registerManagedHostBuiltin jit "dynamic_function_part" [ HostArg.Smi; HostArg.Ref ] HostResult.Smi
+        (DomBinaryDelegate(fun kind address ->
+            let text = readHeapString (nativeint address)
+            let request = dynamicFunction
+            match kind with
+            | 0L ->
+                request.Name <- "anonymous"; request.Names.Clear(); request.ParameterText <- None
+                request.Body <- ""; request.Error <- ""
+            | 1L -> request.Name <- text
+            | 2L -> request.Names.Add text
+            | 3L -> request.ParameterText <- Some text
+            | _ -> request.Body <- text
+            0L))
+    // The message of the last failed compilation, as a new string.
+    registerManagedHostBuiltin jit "dynamic_function_error" [] HostResult.Raw
+        (DomNullaryDelegate(fun () ->
+            let heap = Js.Runtime.Heap.get()
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            try int64 (Js.Runtime.Heap.allocStringValue dynamicFunction.Error).Bits
+            finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())))
+    let compile = DomTernaryDelegate(fun scopeCount _ _ ->
+        let heap = Js.Runtime.Heap.get()
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        try
+            try
+                let program = dynamicFunctionProgram (int scopeCount)
+                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody false false program
+                compileRuntimeScript jit dynamicFunction.Body ast false false
+            with ex ->
+                dynamicFunction.Error <- ex.Message
+                0L
+        finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr()))
+    let compileAddr =
+        registerManagedHostBuiltinAddr jit "compile_dynamic_function" [HostArg.Smi; HostArg.Smi; HostArg.Smi] HostResult.Raw compile
+    registerCompileAndRunStub jit "dynamic_function_compile" compileAddr
+
+let initDynCompile (jit: JitCompiler) =
+    // Copy UTF-16 (including lone surrogates) before compilation can move the
+    // source. Only the generated script's executable address crosses back.
+    let compile = DomTernaryDelegate(fun sourceAddress direct strict ->
+        let address = nativeint sourceAddress
+        let length = int (uint32 (Marshal.ReadInt32 address) >>> 8)
+        let source = Marshal.PtrToStringUni(address + 4n, length)
+        let heap = Js.Runtime.Heap.get()
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        try
+            try
+                let parsed = Js.Lang.Parser.parseEval (strict <> 0L) source
+                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody (direct <> 0L) (strict <> 0L) parsed
+                compileRuntimeScript jit source ast (direct <> 0L) (baselineV4DeferBodiesForSourceLength source.Length)
+            with ex ->
+                eprintfn "[eval] compilation failed: %s" ex.Message
+                0L
+        finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr()))
+    let compileAddr =
+        registerManagedHostBuiltinAddr jit "compile_eval_source" [HostArg.Ref; HostArg.Smi; HostArg.Smi] HostResult.Raw compile
+    registerCompileAndRunStub jit "eval_compile" compileAddr
+    initDynamicFunction jit
 
 // ============================================================================
 // Dynamic Import (import() expression support)
@@ -6934,6 +7019,7 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                             (Js.Runtime.Builtins.noCollectionScopeLabel ())
                     | 7L -> "heap verifier: the walk of old space reached a word that is no object header"
                     | 9L -> "heap verifier: a root points into the nursery evacuated by the previous collection"
+                    | 11L -> "heap verifier: a shape block older than the last collection holds a property name in the nursery (a name written into a block that was not just made)"
                     | 10L -> "heap verifier: a stack-map root holds a reference-shaped value (tag 0) that is no object start: an integer or an address in a register stated a JS value"
                     | 8L -> "heap verifier: an object being promoted holds a reference into the nursery evacuated by the previous collection"
                     | 6L -> "heap verifier: an old object holds a reference into the evacuated nursery"
@@ -6994,6 +7080,9 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     eprintfn "  root at 0x%X holds 0x%X (root frame chain head 0x%X)" slot value
                         (Js.Runtime.Context.readCtx64 (int ContextOffsets.GcRootSpillBase))
+                if reason = 11L then
+                    let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
+                    eprintfn "  shape block 0x%X, name slot 0x%X holds 0x%X" obj slot value
                 if reason = 6L || reason = 8L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     let hdr (a: int64) (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint a + nativeint (i * 4))
@@ -7680,6 +7769,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) stBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    Js.Runtime.Builtins.shapeTableRewound ()
     clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
     Js.Runtime.Context.initNativeSideTables()

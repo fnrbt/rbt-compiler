@@ -2859,6 +2859,16 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (flags, _, e3) = child e2 strict
         let! (fail, _, e4) = child e3 thrower
         return (jsBuiltin "eval_compile" [s;d;flags;fail], TInt64, e4)
+    | Call(None, mi, [kindExpr; textExpr]) when isModuleCall "JsHeap" mi && mi.Name = "dynamicFunctionPart" ->
+        let! (kindImp, _, e1) = child env kindExpr
+        let! (textImp, _, e2) = child e1 textExpr
+        return (hostBuiltin "dynamic_function_part" [mkSmiExpr kindImp; textImp] |> decodeSmiExpr, TInt64, e2)
+    | Call(None, mi, [countExpr; throwerExpr]) when isModuleCall "JsHeap" mi && mi.Name = "compileDynamicFunction" ->
+        let! (count, _, e1) = child env countExpr
+        let! (fail, _, e2) = child e1 throwerExpr
+        return (jsBuiltin "dynamic_function_compile" [count; count; count; fail], TInt64, e2)
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "dynamicFunctionError" ->
+        return (hostBuiltin "dynamic_function_error" [], TInt64, env)
     | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executeClassicScript" ->
         let! (chainImp, _, env') = child env chainExpr
         let! (factoryImp, _, env'') = child env' factoryExpr
@@ -3490,6 +3500,12 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (xBitsImp, _, env') = child env xBitsExpr
         let! (yBitsImp, _, env'') = child env' yBitsExpr
         return (hostBuiltin "browser_dom_scroll_by" [xBitsImp; yBitsImp] |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [modeExpr; inputChainExpr; baseChainExpr]) when isModuleCall "HostDom" mi && mi.Name = "urlParse" ->
+        let! (modeImp, _, env') = child env modeExpr
+        let! (inputChainImp, _, env'') = child env' inputChainExpr
+        let! (baseChainImp, _, env''') = child env'' baseChainExpr
+        return (hostBuiltin "browser_url_parse" [mkSmiExpr modeImp; mkSmiExpr inputChainImp; mkSmiExpr baseChainImp] |> decodeSmiExpr, TInt64, env''')
 
     | Call(None, mi, [queryChainExpr]) when isModuleCall "HostDom" mi && mi.Name = "matchMedia" ->
         let! (queryChainImp, _, env') = child env queryChainExpr

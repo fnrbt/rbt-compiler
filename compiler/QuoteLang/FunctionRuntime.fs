@@ -24,8 +24,10 @@ let functionGlobalsQuotation : Expr<JsHeap.Value> =
             define globalObj name value |> ignore
             value
 
-        /// Function(p1, ..., pn, body): CreateDynamicFunction. The source is evaluated in the
-        /// global scope (indirect eval), so the function closes over globals only.
+        /// Function(p1, ..., pn, body): CreateDynamicFunction. The parameter strings, joined
+        /// with "," (the spec's P), are parsed alone as FormalParameters and the body alone
+        /// as FunctionBody (LangIntrinsicsRuntime.createDynamicFunction); the function's
+        /// scope is the global scope.
         and functionConstructor (_thisArg: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
@@ -38,15 +40,9 @@ let functionGlobalsQuotation : Expr<JsHeap.Value> =
             let body =
                 if argc > 0L then JsHeap.toString (JsArgs.at args (argc - 1L))
                 else JsHeap.stringLiteral ""
-            let source =
-                JsHeap.concat
-                    (JsHeap.concat
-                        (JsHeap.concat (JsHeap.stringLiteral "(function anonymous(") parameters)
-                        (JsHeap.concat (JsHeap.stringLiteral "\n) {\n") body))
-                    (JsHeap.stringLiteral "\n})")
             let realm = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
-            let fail = JsHeap.arrayGet realm JsHeap.IteratorIntrinsic.evalSyntaxThrower
-            JsHeap.compileEval source (JsHeap.int 0L) (JsHeap.int 0L) fail
+            let create = JsHeap.arrayGet realm JsHeap.IteratorIntrinsic.createDynamicFunction
+            JsHeap.call4 create (JsHeap.undefined()) (JsHeap.stringLiteral "anonymous") parameters body (JsHeap.undefined())
 
         let globalObj = JsHeap.globalThis()
         let oldFunctionCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Function")

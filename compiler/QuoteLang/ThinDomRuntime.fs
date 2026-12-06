@@ -3,7 +3,8 @@
 /// The VM provider operates on the same traced JavaScript node objects that
 /// typed F# reads and mutates. The managed development provider still uses the
 /// legacy DOM command ring and handle-backed weak wrapper table. Prototype,
-/// event, custom-element, CSSOM and observer behavior is shared by both paths.
+/// custom-element, CSSOM and observer behavior is shared by both paths; on the VM the events
+/// (EventTarget, Event and its subclasses, event handlers, dispatch) are F# (engine/dom/Events.fs).
 module Js.QuoteLang.ThinDomRuntime
 
 open Microsoft.FSharp.Quotations
@@ -72,7 +73,33 @@ type ThinImageDataBrand = ThinImageDataBrand
 let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHeap.Value> = <@
     let vmOperations = (%operationsExpr)
     let vmMode = JsHeap.bool (JsHeap.kind vmOperations = JsHeap.ValueKind.object)
-    let reportDomError (error: JsHeap.Value) =
+    // An exception no script caught, for the host's diagnostics (VM documents): one console-buffer
+    // line, `\u0001uncaught <script URL>\u0001<error>`, which the host takes out of the page's console
+    // output and reports as an uncaught error (EngineVm.classifyConsoleLine). The page still sees it
+    // through reportError.
+    let noteUncaught (error: JsHeap.Value) (source: JsHeap.Value) =
+        if vmMode = JsHeap.bool true then
+            let shown =
+                if JsHeap.kind error <> JsHeap.ValueKind.object then error
+                else
+                    let message = JsHeap.getByStringInvokingAccessors error (JsHeap.stringLiteral "message")
+                    if JsHeap.hasException() then
+                        JsHeap.takeException() |> ignore
+                        error
+                    elif JsHeap.kind message <> JsHeap.ValueKind.string then error
+                    else
+                        let name = JsHeap.getByStringInvokingAccessors error (JsHeap.stringLiteral "name")
+                        if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                        let label = if JsHeap.kind name = JsHeap.ValueKind.string then name else JsHeap.stringLiteral "Error"
+                        if JsHeap.stringLength message = 0L then label
+                        else JsHeap.concat (JsHeap.concat label (JsHeap.stringLiteral ": ")) message
+            JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001uncaught ") |> ignore
+            if JsHeap.kind source = JsHeap.ValueKind.string then JsHeap.consoleLogValue source |> ignore
+            JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001") |> ignore
+            JsHeap.consoleLogValue shown |> ignore
+            JsHeap.consoleLogNewline() |> ignore
+        JsHeap.undefined()
+    let reportToPage (error: JsHeap.Value) =
         let globalObj = JsHeap.globalThis()
         let reporter = JsHeap.get globalObj (JsHeap.nameLiteral "reportError")
         if JsHeap.kind reporter = JsHeap.ValueKind.function_ then
@@ -85,6 +112,10 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                 JsHeap.call1Protected errorMethod console error |> ignore
                 if JsHeap.hasException() then JsHeap.takeException() |> ignore
         JsHeap.undefined()
+    /// An exception no script caught (an event listener's, a script's): to the host and the page.
+    let reportDomError (error: JsHeap.Value) =
+        noteUncaught error (JsHeap.undefined()) |> ignore
+        reportToPage error
     // Executed only if native compilation fails. Keep the factory in this realm,
     // but obtain its prototype from the traced intrinsic array rather than the
     // page-replaceable global SyntaxError binding.
@@ -899,34 +930,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             |> JsObjectDef.value
             |> ignore
         element
-    let inlineAttributeName (name: JsHeap.Value) =
-        let normalized = lowerText name
-        JsHeap.stringLength normalized > 2L
-        && JsHeap.stringCharCodeAt normalized 0L = 111L
-        && JsHeap.stringCharCodeAt normalized 1L = 110L
-
-    let installInlineAttribute (node: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-        if (vmMode = JsHeap.bool true) && inlineAttributeName name then
-            let property = lowerText name
-            let handler =
-                if isUndefinedOrNull value then JsHeap.null_()
-                else
-                    let body = JsHeap.toString value
-                    let source =
-                        JsHeap.concat (JsHeap.stringLiteral "(function(event){\n")
-                            (JsHeap.concat body (JsHeap.stringLiteral "\n})"))
-                    let fn =
-                        JsHeap.executeClassicScript (textChainId source) classicSyntaxErrorFactory
-                    if JsHeap.hasException() then
-                        reportDomError (JsHeap.takeException()) |> ignore
-                        JsHeap.null_()
-                    else fn
-            JsHeap.setByValue node property handler |> ignore
-        JsHeap.undefined()
-    let inlineAttributeChanged (_table: JsHeap.Value) (node: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-        installInlineAttribute node name value
-
-
     let initializeNode (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
         if (vmMode = JsHeap.bool true) && isObjectLike node
            && JsHeap.hiddenGet node JsHeap.HiddenSlot.domInitialized <> JsHeap.bool true then
@@ -947,16 +950,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                 else nodeProtoValue
             JsHeap.setPrototype node prototype |> ignore
             JsHeap.hiddenSet node JsHeap.HiddenSlot.domInitialized (JsHeap.bool true) |> ignore
-            if kind = 1L then
-                if isHtml && tagNameIsMedia (vmCall1 (JsHeap.nameLiteral "tagName") node) then
-                    initMediaElementSurface node |> ignore
-                let names = vmCall1 (JsHeap.nameLiteral "attributeNames") node
-                let mutable index = 0L
-                while index < JsHeap.arrayLength names do
-                    let name = JsHeap.arrayGetIndex names index
-                    if inlineAttributeName name then
-                        installInlineAttribute node name (vmCall2 (JsHeap.nameLiteral "getAttribute") node name) |> ignore
-                    index <- index + 1L
+            if kind = 1L && isHtml && tagNameIsMedia (vmCall1 (JsHeap.nameLiteral "tagName") node) then
+                initMediaElementSurface node |> ignore
         node
 
     let wrapNodeId (nodeId: int64) =
@@ -1176,10 +1171,9 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     let thinAddEventListener (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) (options: JsHeap.Value) =
         if eventListenerCallable listener then
             let target = if usable thisArg then thisArg else windowEventTarget()
-            if not (vmMode = JsHeap.bool true) then
-                let nodeId = idOf target
-                if nodeId > 0L then
-                    JsHeap.setByValue listenerPins (JsHeap.int nodeId) target |> ignore
+            let nodeId = idOf target
+            if nodeId > 0L then
+                JsHeap.setByValue listenerPins (JsHeap.int nodeId) target |> ignore
             let typeText = JsHeap.toString eventType
             let listeners = eventListenerArray target typeText
             let capture = listenerCaptureOption options
@@ -1256,8 +1250,21 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         let obj = JsHeap.newObjectWithPrototype proto
         eventCtor obj eventType init
 
+    /// On the VM the listeners are the F# EventTarget's (engine/dom/Events.fs): the event goes
+    /// through the target's dispatchEvent, made by the page's Event constructor.
     let dispatchSimpleEvent (target: JsHeap.Value) (eventType: JsHeap.Value) =
-        thinDispatchEvent target (constructEvent eventType (JsHeap.newObject())) |> ignore
+        if (vmMode = JsHeap.bool true) then
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Event")
+            let dispatch = JsHeap.get target (JsHeap.nameLiteral "dispatchEvent")
+            if isFunction ctor && isFunction dispatch then
+                let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+                let created = JsHeap.call2Protected ctor (JsHeap.newObjectWithPrototype proto) eventType (JsHeap.newObject())
+                if JsHeap.hasException() then reportDomError (JsHeap.takeException()) |> ignore
+                else
+                    JsHeap.call1Protected dispatch target created |> ignore
+                    if JsHeap.hasException() then reportDomError (JsHeap.takeException()) |> ignore
+        else
+            thinDispatchEvent target (constructEvent eventType (JsHeap.newObject())) |> ignore
         JsHeap.undefined()
 
     // Ring-event target resolution: replace the legacy nodeForHandle callback so
@@ -1679,175 +1686,31 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         elementSetAttribute thisArg attrName text |> ignore
         text
 
+    /// The URL Standard parser (engine/WhatwgUrl.fs) through HostDom.urlParse: an array of the
+    /// components href, protocol, username, password, host, hostname, port, pathname, search,
+    /// hash, origin; empty when the input does not parse. Mode 0 alone, 1 against `baseText`, 2
+    /// against the document's base URL.
+    let urlParseComponents (mode: int64) (input: JsHeap.Value) (baseText: JsHeap.Value) =
+        let text = textFromChain (HostDom.urlParse mode (textChain input) (textChain baseText))
+        let parts = JsHeap.newArray 0L
+        let len = JsHeap.stringLength text
+        let mutable pos = 0L
+        while pos < len do
+            let nl = stringIndexOfCharFrom text 10L pos
+            let finish = if nl >= 0L then nl else len
+            JsHeap.arrayPush parts (JsHeap.stringSlice text pos (finish - pos)) |> ignore
+            pos <- finish + 1L
+        parts
+
+    /// A URL-valued attribute (href, src, action): parsed against the document's base URL and
+    /// serialized; the attribute as it is when it does not parse.
     let resolveUrlAttributeValue (rawValue: JsHeap.Value) =
         let raw = domStringValue rawValue
-        let len = JsHeap.stringLength raw
-        if len = 0L
-           || stringValueStartsWith raw (JsHeap.stringLiteral "http://")
-           || stringValueStartsWith raw (JsHeap.stringLiteral "https://")
-           || stringValueStartsWith raw (JsHeap.stringLiteral "file://")
-           || stringValueStartsWith raw (JsHeap.stringLiteral "blob:")
-           || stringValueStartsWith raw (JsHeap.stringLiteral "data:")
-           || stringValueStartsWith raw (JsHeap.stringLiteral "about:") then
-            raw
-        elif (vmMode = JsHeap.bool true) then
+        if (vmMode = JsHeap.bool true) then
             vmCall1 (JsHeap.nameLiteral "resolveUrl") raw
-        elif stringValueStartsWith raw (JsHeap.stringLiteral "//") then
-            JsHeap.concat (locationComponent 2L) raw
-        elif JsHeap.stringCharCodeAt raw 0L = 47L then
-            JsHeap.concat (locationComponent 9L) raw
         else
-            let href = locationComponent 1L
-            let hrefLen = JsHeap.stringLength href
-            let queryStart = stringIndexOfCharFrom href 63L 0L
-            let hashStart = stringIndexOfCharFrom href 35L 0L
-            let pathEnd =
-                if queryStart >= 0L && hashStart >= 0L then
-                    if queryStart < hashStart then queryStart else hashStart
-                elif queryStart >= 0L then queryStart
-                elif hashStart >= 0L then hashStart
-                else hrefLen
-            let slash = stringLastIndexOfCharUntil href 47L pathEnd
-            let baseText =
-                if slash >= 0L then
-                    JsHeap.stringSlice href 0L (slash + 1L)
-                else
-                    JsHeap.concat (locationComponent 9L) (JsHeap.stringLiteral "/")
-            JsHeap.concat baseText raw
-
-    let absoluteOrSpecialUrl (raw: JsHeap.Value) =
-        let len = JsHeap.stringLength raw
-        len = 0L
-        || stringValueStartsWith raw (JsHeap.stringLiteral "http://")
-        || stringValueStartsWith raw (JsHeap.stringLiteral "https://")
-        || stringValueStartsWith raw (JsHeap.stringLiteral "file://")
-        || stringValueStartsWith raw (JsHeap.stringLiteral "blob:")
-        || stringValueStartsWith raw (JsHeap.stringLiteral "data:")
-        || stringValueStartsWith raw (JsHeap.stringLiteral "about:")
-
-    let urlBaseDirectory (baseText: JsHeap.Value) =
-        let href =
-            if absoluteOrSpecialUrl baseText then baseText else locationComponent 1L
-        let hrefLen = JsHeap.stringLength href
-        let queryStart = stringIndexOfCharFrom href 63L 0L
-        let hashStart = stringIndexOfCharFrom href 35L 0L
-        let pathEnd =
-            if queryStart >= 0L && hashStart >= 0L then
-                if queryStart < hashStart then queryStart else hashStart
-            elif queryStart >= 0L then queryStart
-            elif hashStart >= 0L then hashStart
-            else hrefLen
-        let slash = stringLastIndexOfCharUntil href 47L pathEnd
-        if slash >= 0L then
-            JsHeap.stringSlice href 0L (slash + 1L)
-        else
-            JsHeap.concat (locationComponent 9L) (JsHeap.stringLiteral "/")
-
-    let resolveUrlConstructorValue (urlValue: JsHeap.Value) (baseValue: JsHeap.Value) =
-        let raw = domStringValue urlValue
-        if not (usable baseValue) then
-            resolveUrlAttributeValue raw
-        elif absoluteOrSpecialUrl raw then
-            raw
-        elif stringValueStartsWith raw (JsHeap.stringLiteral "//") then
-            JsHeap.concat (locationComponent 2L) raw
-        elif JsHeap.stringLength raw > 0L && JsHeap.stringCharCodeAt raw 0L = 47L then
-            JsHeap.concat (locationComponent 9L) raw
-        else
-            let baseText =
-                if isObjectLike baseValue then
-                    let href = JsHeap.get baseValue (JsHeap.nameLiteral "href")
-                    if usable href then JsHeap.toString href else JsHeap.toString baseValue
-                else
-                    JsHeap.toString baseValue
-            let baseDir = urlBaseDirectory baseText
-            let rawLen = JsHeap.stringLength raw
-            if stringValueEquals raw (JsHeap.stringLiteral ".")
-               || stringValueEquals raw (JsHeap.stringLiteral "./") then
-                baseDir
-            elif stringValueStartsWith raw (JsHeap.stringLiteral "./") then
-                JsHeap.concat baseDir (JsHeap.stringSlice raw 2L (rawLen - 2L))
-            else
-                JsHeap.concat baseDir raw
-
-    let urlSchemeColon (raw: JsHeap.Value) =
-        let colon = stringIndexOfCharFrom raw 58L 0L
-        let slash = stringIndexOfCharFrom raw 47L 0L
-        if colon >= 0L && (slash < 0L || colon < slash) then colon else -1L
-
-    let urlFirstOf3From (raw: JsHeap.Value) (start: int64) (a: int64) (b: int64) (c: int64) =
-        let len = JsHeap.stringLength raw
-        let mutable i = if start < 0L then 0L else start
-        let mutable found = -1L
-        while i < len && found < 0L do
-            let ch = JsHeap.stringCharCodeAt raw i
-            if ch = a || ch = b || ch = c then found <- i
-            i <- i + 1L
-        found
-
-    let urlComponentEnd (raw: JsHeap.Value) =
-        let len = JsHeap.stringLength raw
-        let queryStart = stringIndexOfCharFrom raw 63L 0L
-        let hashStart = stringIndexOfCharFrom raw 35L 0L
-        if queryStart >= 0L && hashStart >= 0L then
-            if queryStart < hashStart then queryStart else hashStart
-        elif queryStart >= 0L then queryStart
-        elif hashStart >= 0L then hashStart
-        else len
-
-    let urlAuthorityStart (raw: JsHeap.Value) =
-        let colon = urlSchemeColon raw
-        let len = JsHeap.stringLength raw
-        if colon >= 0L
-           && colon + 2L < len
-           && JsHeap.stringCharCodeAt raw (colon + 1L) = 47L
-           && JsHeap.stringCharCodeAt raw (colon + 2L) = 47L then
-            colon + 3L
-        else
-            -1L
-
-    let urlHostEnd (raw: JsHeap.Value) =
-        let authStart = urlAuthorityStart raw
-        if authStart < 0L then -1L
-        else
-            let endAt = urlFirstOf3From raw authStart 47L 63L 35L
-            if endAt >= 0L then endAt else JsHeap.stringLength raw
-
-    let urlProtocol (raw: JsHeap.Value) =
-        let colon = urlSchemeColon raw
-        if colon >= 0L then JsHeap.stringSlice raw 0L (colon + 1L) else JsHeap.stringLiteral ""
-
-    let urlHost (raw: JsHeap.Value) =
-        let authStart = urlAuthorityStart raw
-        let hostEnd = urlHostEnd raw
-        if authStart >= 0L && hostEnd >= authStart then JsHeap.stringSlice raw authStart (hostEnd - authStart)
-        else JsHeap.stringLiteral ""
-
-    let urlHostname (raw: JsHeap.Value) =
-        let host = urlHost raw
-        let colon = stringIndexOfCharFrom host 58L 0L
-        if colon >= 0L then JsHeap.stringSlice host 0L colon else host
-
-    let urlPathname (raw: JsHeap.Value) =
-        let componentEnd = urlComponentEnd raw
-        let authStart = urlAuthorityStart raw
-        let pathStart =
-            if authStart >= 0L then
-                let slash = stringIndexOfCharFrom raw 47L authStart
-                if slash >= 0L && slash < componentEnd then slash else componentEnd
-            else
-                let colon = urlSchemeColon raw
-                if colon >= 0L then colon + 1L else 0L
-        if pathStart >= componentEnd then
-            JsHeap.stringLiteral "/"
-        else
-            let path = JsHeap.stringSlice raw pathStart (componentEnd - pathStart)
-            if JsHeap.stringLength path = 0L then JsHeap.stringLiteral "/" else path
-
-    let urlHash (raw: JsHeap.Value) =
-        let hashStart = stringIndexOfCharFrom raw 35L 0L
-        if hashStart >= 0L then JsHeap.stringSlice raw hashStart (JsHeap.stringLength raw - hashStart)
-        else JsHeap.stringLiteral ""
+            let parts = urlParseComponents 2L raw (JsHeap.stringLiteral "")
+            if JsHeap.arrayLength parts > 0L then JsHeap.arrayGetIndex parts 0L else raw
 
     let isMediaSource (value: JsHeap.Value) =
         isObjectLike value && JsHeap.hiddenGet value JsHeap.HiddenSlot.mediaSource = JsHeap.bool true
@@ -3290,9 +3153,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ownerDocument") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.ownerDocument.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentNode") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentNode.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentElement") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentElement.get")) true true
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
         |> JsObjectDef.value
 
@@ -3335,11 +3195,22 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scrollingElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "head") (JsHeap.functionValue documentHeadGetter (JsHeap.nameLiteral "Document.head.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
     |> JsObjectDef.value
     |> ignore
+    // On the VM the document is an F# EventTarget (engine/dom/Events.fs).
+    if not (vmMode = JsHeap.bool true) then
+        JsObjectDef.ofValue<ThinDocumentBrand> documentObj
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
+        |> JsObjectDef.value
+        |> ignore
+        JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
+        |> JsObjectDef.value
+        |> ignore
     if (vmMode = JsHeap.bool true) then
         JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "write") (JsHeap.nameLiteral "Document.write") documentWrite
@@ -3859,35 +3730,46 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
     let urlSearchParamsSort (_thisArg: JsHeap.Value) =
         JsHeap.undefined()
 
+    // A special URL (http, https, ws, wss, ftp, file) always has a path: an empty one serializes as
+    // "/" (URL Standard, the path start state): `new URL('https://a.example').href` is
+    // 'https://a.example/'.
+    /// URL on the .NET engine: the URL Standard parser on the managed side (HostDom.urlParse),
+    /// the one the VM's URL binding uses. The components are data properties of the object.
     let urlCtor (thisArg: JsHeap.Value) (urlValue: JsHeap.Value) (baseValue: JsHeap.Value) =
         let self = constructorTarget thisArg (JsHeap.nameLiteral "URL")
-        let raw = resolveUrlConstructorValue urlValue baseValue
-        let queryStart = stringIndexOfCharFrom raw 63L 0L
-        let hashStart = stringIndexOfCharFrom raw 35L 0L
-        let searchEnd = if hashStart >= 0L then hashStart else JsHeap.stringLength raw
-        let search =
-            if queryStart >= 0L && queryStart < searchEnd then JsHeap.stringSlice raw queryStart (searchEnd - queryStart)
-            else JsHeap.stringLiteral ""
-        let searchParams = urlSearchParamsCtor (JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "URLSearchParams"))) search
-        let protocol = urlProtocol raw
-        let host = urlHost raw
-        JsObjectDef.ofValue<ThinURLBrand> self
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "href") raw
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "protocol") protocol
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "host") host
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "hostname") (urlHostname raw)
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "pathname") (urlPathname raw)
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "search") search
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "hash") (urlHash raw)
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "searchParams") searchParams
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "origin")
-            (if JsHeap.stringLength protocol > 0L && JsHeap.stringLength host > 0L then
-                JsHeap.concat (JsHeap.concat protocol (JsHeap.stringLiteral "//")) host
-             else
-                locationComponent 9L)
-        |> JsObjectDef.value
-        |> ignore
-        self
+        let input = domStringValue urlValue
+        let parts =
+            if JsHeap.kind baseValue = JsHeap.ValueKind.undefined then
+                urlParseComponents 0L input (JsHeap.stringLiteral "")
+            else
+                let baseText =
+                    if isObjectLike baseValue then
+                        let href = JsHeap.get baseValue (JsHeap.nameLiteral "href")
+                        if usable href then JsHeap.toString href else domStringValue baseValue
+                    else domStringValue baseValue
+                urlParseComponents 1L input baseText
+        if JsHeap.arrayLength parts < 11L then
+            JsHeap.throwValue (typeErrorValue (JsHeap.concat (JsHeap.stringLiteral "Failed to construct 'URL': Invalid URL ") input))
+        else
+            let part (i: int64) = JsHeap.arrayGetIndex parts i
+            let search = part 8L
+            let searchParams = urlSearchParamsCtor (JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "URLSearchParams"))) search
+            JsObjectDef.ofValue<ThinURLBrand> self
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "href") (part 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "protocol") (part 1L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "username") (part 2L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "password") (part 3L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "host") (part 4L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "hostname") (part 5L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "port") (part 6L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "pathname") (part 7L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "search") search
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "hash") (part 9L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "searchParams") searchParams
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "origin") (part 10L)
+            |> JsObjectDef.value
+            |> ignore
+            self
 
     let urlToString (thisArg: JsHeap.Value) =
         JsHeap.get thisArg (JsHeap.nameLiteral "href")
@@ -5152,28 +5034,11 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             else JsHeap.null_()
         JsHeap.defineOwnData node (JsHeap.nameLiteral "error") error |> ignore
         JsHeap.undefined()
-    let dispatchInput (_thisArg: JsHeap.Value) (node: JsHeap.Value) (details: JsHeap.Value) =
-        let eventType = JsHeap.get details (JsHeap.nameLiteral "type")
-        let event = constructEvent eventType details
-        let copyField name =
-            let value = JsHeap.get details name
-            if usable value then JsHeap.set event name value |> ignore
-        copyField (JsHeap.nameLiteral "key")
-        copyField (JsHeap.nameLiteral "shiftKey")
-        copyField (JsHeap.nameLiteral "ctrlKey")
-        copyField (JsHeap.nameLiteral "clientX")
-        copyField (JsHeap.nameLiteral "clientY")
-        copyField (JsHeap.nameLiteral "button")
-        copyField (JsHeap.nameLiteral "relatedTarget")
-        thinDispatchEvent node event
-    let dispatchLifecycle (_thisArg: JsHeap.Value) (target: JsHeap.Value) (eventType: JsHeap.Value) (bubbles: JsHeap.Value) =
-        let options = JsHeap.newObject()
-        JsHeap.set options (JsHeap.nameLiteral "bubbles") bubbles |> ignore
-        thinDispatchEvent target (constructEvent eventType options)
     let executeScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
         JsHeap.executeClassicScript (textChainId source) classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
-            reportDomError (JsHeap.takeException()) |> ignore
+            let error = JsHeap.takeException()
+            reportDomError error |> ignore
             JsHeap.bool false
         else JsHeap.bool true
     // The private VM operations table receives either inline text or the document's borrowed
@@ -5183,10 +5048,12 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             let id = JsHeap.intValue source
             if id > 0L && HostBuffer.retain (HostBuffer.ofInt id) = 0L then -1L else id
         else textChainId source
-    let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
+    let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
         JsHeap.executePageScript (scriptChain source) classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
-            reportDomError (JsHeap.takeException()) |> ignore
+            let error = JsHeap.takeException()
+            noteUncaught error url |> ignore
+            reportToPage error |> ignore
             JsHeap.bool false
         else JsHeap.bool true
     let executeModuleScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
@@ -5201,7 +5068,9 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         if tailId > 0L then HostBuffer.release (HostBuffer.ofInt tailId) |> ignore
         JsHeap.executeModuleScript payload classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
-            reportDomError (JsHeap.takeException()) |> ignore
+            let error = JsHeap.takeException()
+            noteUncaught error url |> ignore
+            reportToPage error |> ignore
             JsHeap.bool false
         else JsHeap.bool true
     let navigationPending (_thisArg: JsHeap.Value) =
@@ -5213,8 +5082,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             (JsHeap.nameLiteral "__vmTurn") (JsHeap.bool true) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "initializeNode")
             (JsHeap.functionValue initializeNode (JsHeap.nameLiteral "BrowserDom.initializeNode")) |> ignore
-        JsHeap.set vmOperations (JsHeap.nameLiteral "attributeChanged")
-            (JsHeap.functionValue inlineAttributeChanged (JsHeap.nameLiteral "BrowserDom.attributeChanged")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "record")
             (JsHeap.functionValue mutationRecord (JsHeap.nameLiteral "BrowserDom.recordMutation")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "checkpoint")
@@ -5223,10 +5090,6 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             (JsHeap.functionValue sampleIntersections (JsHeap.nameLiteral "BrowserDom.sampleIntersections")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "teardown")
             (JsHeap.functionValue mutationTeardown (JsHeap.nameLiteral "BrowserDom.mutationTeardown")) |> ignore
-        JsHeap.set vmOperations (JsHeap.nameLiteral "dispatchInput")
-            (JsHeap.functionValue dispatchInput (JsHeap.nameLiteral "BrowserDom.dispatchInput")) |> ignore
-        JsHeap.set vmOperations (JsHeap.nameLiteral "dispatchLifecycle")
-            (JsHeap.functionValue dispatchLifecycle (JsHeap.nameLiteral "BrowserDom.dispatchLifecycle")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "applyMediaState")
             (JsHeap.functionValue applyMediaState (JsHeap.nameLiteral "BrowserDom.applyMediaState")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "executeScript")
@@ -5238,25 +5101,27 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsHeap.set vmOperations (JsHeap.nameLiteral "navigationPending")
             (JsHeap.functionValue navigationPending (JsHeap.nameLiteral "BrowserDom.navigationPending")) |> ignore
 
-    // ShadyDOM saves "native" window listener methods via the window's
-    // prototype chain (window -> Window.prototype), which this engine's global
-    // object doesn't have. ShadyDOM's own guard (`window.__shady_native_X ===
-    // void 0 && ...`) makes pre-seeding them the sanctioned escape hatch.
-    let windowAddEventListener = JsHeap.functionValue thinAddEventListener (JsHeap.nameLiteral "Window.addEventListener")
-    let windowRemoveEventListener = JsHeap.functionValue thinRemoveEventListener (JsHeap.nameLiteral "Window.removeEventListener")
-    let windowDispatchEvent = JsHeap.functionValue thinDispatchEvent (JsHeap.nameLiteral "Window.dispatchEvent")
-    JsHeap.setGlobal (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
+    // On the VM the window is an F# EventTarget (engine/dom/Install.fs installEvents).
+    if not (vmMode = JsHeap.bool true) then
+        // ShadyDOM saves "native" window listener methods via the window's
+        // prototype chain (window -> Window.prototype), which this engine's global
+        // object doesn't have. ShadyDOM's own guard (`window.__shady_native_X ===
+        // void 0 && ...`) makes pre-seeding them the sanctioned escape hatch.
+        let windowAddEventListener = JsHeap.functionValue thinAddEventListener (JsHeap.nameLiteral "Window.addEventListener")
+        let windowRemoveEventListener = JsHeap.functionValue thinRemoveEventListener (JsHeap.nameLiteral "Window.removeEventListener")
+        let windowDispatchEvent = JsHeap.functionValue thinDispatchEvent (JsHeap.nameLiteral "Window.dispatchEvent")
+        JsHeap.setGlobal (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
 
     let locationPrototype =
         JsObjectDef.defineDefault<ThinLocationBrand> []

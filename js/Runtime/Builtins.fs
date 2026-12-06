@@ -257,7 +257,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 184
+let private builtinPerfSlotCount = 185
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -507,6 +507,14 @@ let gcWeakOffSlot = 183
 do
     if System.Environment.GetEnvironmentVariable "JS_GC_WEAK" = "0" then
         Marshal.WriteInt64(builtinPerfBuf + nativeint (gcWeakOffSlot * 8), 1L)
+// Slot 184: the shape blocks below this index hold no young name (every name a nursery collection
+// would have to update lies in a block made since the last collection: a descriptor's name is written
+// only into a block just taken from ShapeCount, copied names included). The collector sets it to
+// ShapeCount after each collection and scans only the blocks from it; rewinding the shape table
+// (clearShapeTableRange, a world reset) sets it to 0. With JS_GC_VERIFY the blocks below it are
+// checked too (FATAL reason 11).
+let gcShapeScanFromSlot = 184
+let shapeTableRewound () = Marshal.WriteInt64(builtinPerfBuf + nativeint (gcShapeScanFromSlot * 8), 0L)
 let gcWeakCounts () : int64 * int64 =
     Marshal.ReadInt64(builtinPerfBuf + nativeint (gcWeakFoundSlot * 8)),
     Marshal.ReadInt64(builtinPerfBuf + nativeint (gcWeakClearedSlot * 8))
@@ -2817,6 +2825,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcPoisonAddr = builtinPerfAddr gcPoisonFlagSlot
     let gcExhaustedObjectAddr = builtinPerfAddr gcExhaustedObjectSlot
     let gcVerifyAddr = builtinPerfAddr gcVerifyFlagSlot
+    let gcShapeScanFromAddr = builtinPerfAddr gcShapeScanFromSlot
     let gcVerifySlotAddr = builtinPerfAddr gcVerifySlotSlot
     let gcVerifyValueAddr = builtinPerfAddr gcVerifyValueSlot
     let gcNoCollectAddr = builtinPerfAddr gcNoCollectDepthSlot
@@ -3522,10 +3531,15 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
 
             let shapeTableBase = load64i (ctxAddr + shapeTableBaseOffset)
             let shapeCount = load64i (ctxAddr + shapeCountOffset)
-            let mutable shapeIdx = 0L
             // Every descriptor's name slot of every block (a world reset can leave names past
             // PropCount). Nearly all are old (property names outlive a nursery): the hand-assembled
             // strided scan finds the few that point into condemned space, one call per block.
+            // A nursery collection starts at the first block made since the last collection
+            // (slot 184): the blocks below it hold old names only, and with the DOM bindings
+            // there are thousands of them (3.5 MB read per collection otherwise).
+            let scanFromRecorded = load64i gcShapeScanFromAddr
+            let scanFrom = if isFull || scanFromRecorded > shapeCount then 0L else scanFromRecorded
+            let mutable shapeIdx = if load64i gcVerifyAddr <> 0L then 0L else scanFrom
             while shapeIdx < shapeCount do
                 let blockBase = shapeTableBase + shapeIdx * shapeDescSize
                 let namesEnd = blockBase + shapeHeaderSize + descSlotsPerShapeBlock * propDescSize
@@ -3533,10 +3547,17 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 while nameSlot < namesEnd do
                     let hit = gc_next_ref_strided nameSlot namesEnd heapBase c0Lo c0Hi c1Lo c1Hi propDescSize
                     if hit < namesEnd then
+                        if shapeIdx < scanFrom then
+                            // JS_GC_VERIFY: a young name in a block older than the last collection.
+                            store64i gcExhaustedObjectAddr blockBase |> ignore
+                            store64i gcVerifySlotAddr hit |> ignore
+                            store64i gcVerifyValueAddr (int64 (load32int hit)) |> ignore
+                            gc_heap_exhausted 11L |> ignore
                         gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd hit
                         nameSlot <- hit + propDescSize
                     else nameSlot <- namesEnd
                 shapeIdx <- shapeIdx + 1L
+            store64i gcShapeScanFromAddr shapeCount |> ignore
 
             if pauseRecord <> 0L then gcPauseStamp (pauseRecord + 8L)
             let cardsInHeap = (oldGenBase + 2L * oldSpaceSize - heapBase) >>> cardShift

@@ -486,6 +486,33 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             let prototype = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.errorSyntaxPrototype
             JsHeap.throwValue (errorWithPrototype prototype (JsHeap.stringLiteral "Invalid eval source"))
 
+        and dynamicFunctionSyntaxError (_thisArg: JsHeap.Value) =
+            let prototype = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.errorSyntaxPrototype
+            JsHeap.throwValue (errorWithPrototype prototype (JsHeap.dynamicFunctionError()))
+
+        /// CreateDynamicFunction(name, parameters, body, scopes): `parameters` is an array of
+        /// parameter names or a string parsed as FormalParameters; `body` is parsed as
+        /// FunctionBody; `scopes` (an array, innermost first, or undefined) are the object
+        /// environments between the function and the global scope. Each part goes to the
+        /// compiler on its own; a syntax error throws a SyntaxError.
+        and createDynamicFunction (_thisArg: JsHeap.Value) (name: JsHeap.Value) (parameters: JsHeap.Value) (body: JsHeap.Value) (scopes: JsHeap.Value) =
+            JsHeap.dynamicFunctionPart 0L (JsHeap.stringLiteral "") |> ignore
+            JsHeap.dynamicFunctionPart 1L (JsHeap.toString name) |> ignore
+            if JsHeap.kind parameters = JsHeap.ValueKind.array then
+                let count = JsHeap.arrayLength parameters
+                let mutable i = 0L
+                while i < count do
+                    JsHeap.dynamicFunctionPart 2L (JsHeap.toString (JsHeap.arrayGet parameters i)) |> ignore
+                    i <- i + 1L
+            else
+                JsHeap.dynamicFunctionPart 3L (JsHeap.toString parameters) |> ignore
+            JsHeap.dynamicFunctionPart 4L (JsHeap.toString body) |> ignore
+            let scopeCount = if JsHeap.kind scopes = JsHeap.ValueKind.array then JsHeap.arrayLength scopes else 0L
+            let thrower = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.dynamicFunctionSyntaxThrower
+            let compiled = JsHeap.compileDynamicFunction (JsHeap.int scopeCount) thrower
+            if scopeCount = 0L then compiled
+            else JsHeap.call compiled (JsHeap.undefined()) scopes
+
         and indirectEval (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
             if JsHeap.kind source <> JsHeap.ValueKind.string then source
             else
@@ -511,6 +538,10 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue directEval (JsHeap.nameLiteral "directEval")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.evalSyntaxThrower
             (JsHeap.functionValue invalidEval (JsHeap.nameLiteral "invalidEval")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.dynamicFunctionSyntaxThrower
+            (JsHeap.functionValue dynamicFunctionSyntaxError (JsHeap.nameLiteral "dynamicFunctionSyntaxError")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.createDynamicFunction
+            (JsHeap.functionValue createDynamicFunction (JsHeap.nameLiteral "createDynamicFunction")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateGet
             (JsHeap.functionValue privateGet (JsHeap.nameLiteral "privateGet")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateSet
