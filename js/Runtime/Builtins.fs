@@ -10666,7 +10666,8 @@ let private typedElementBits () =
                 // reached through its cell (JsHeap.toBigIntCellAddress).
                 lowBits (Val (int32 (callIndirect1 (load64i Js.QuoteLang.JsHeap.toBigIntCellAddress) raw)))
         elif rawTag = 1L then
-            let n = raw >>> 3
+            // A Smi's payload is signed: sign-extend the 32-bit word before untagging.
+            let n = int64 (int32 raw) >>> 3
             if kind = 3L then
                 if width = 8L then FloatI.fromInt n else (%doubleToFloatBits) (FloatI.fromInt n)
             elif kind = 2L then (if n < 0L then 0L elif n > 255L then 255L else n)
@@ -10680,7 +10681,7 @@ let private typedElementBits () =
                 else Val (int32 (callIndirect1 (load64i toNumberCell) raw))
             let nraw = int64 num
             if (nraw &&& 7L) = 1L then
-                let n = nraw >>> 3
+                let n = int64 (int32 nraw) >>> 3
                 if kind = 3L then
                     if width = 8L then FloatI.fromInt n else (%doubleToFloatBits) (FloatI.fromInt n)
                 elif kind = 2L then (if n < 0L then 0L elif n > 255L then 255L else n)
