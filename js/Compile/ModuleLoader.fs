@@ -155,25 +155,18 @@ let resolveModules (entryPath: string) : ResolvedModule list =
         (fun _ ex -> System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex)
         path (System.IO.File.ReadAllText path)
 
-/// Resolve a URL-relative module specifier
-let private resolveUrl (importerUrl: string) (specifier: string) : string =
-    if specifier.StartsWith("./") || specifier.StartsWith("../") then
-        let baseUri = System.Uri(importerUrl)
-        System.Uri(baseUri, specifier).AbsoluteUri
-    elif specifier.StartsWith("/") then
-        let baseUri = System.Uri(importerUrl)
-        let root = sprintf "%s://%s" baseUri.Scheme baseUri.Authority
-        root + specifier
-    elif specifier.StartsWith("http://") || specifier.StartsWith("https://") then
-        specifier
-    else
-        // Bare specifier — not supported for URL resolution
-        failwithf "Bare module specifier '%s' not supported" specifier
-
-/// Resolve module graph from a URL entry point using a fetcher function.
-/// fetchSource is called with a URL and should return the JS source text.
-let resolveModulesFromUrl (entryUrl: string) (entrySource: string) (fetchSource: string -> string) : ResolvedModule list =
-    resolveGraph resolveUrl id (fun _ url -> fetchSource url)
+/// Resolve a module graph from a URL entry point. The host resolves specifiers:
+/// `resolveSpecifier baseUrl specifier` returns the module's URL or throws (for a web page, HTML
+/// "resolve a module specifier" with the page's import map, engine/ImportMap.fs). The base URL is
+/// `entryBaseUrl` for the entry's own imports (the document base URL of an inline module script)
+/// and each module's URL for its imports. `fetchSource` returns a module's source text.
+let resolveModulesFromUrl
+    (resolveSpecifier: string -> string -> string)
+    (entryUrl: string) (entryBaseUrl: string) (entrySource: string)
+    (fetchSource: string -> string) : ResolvedModule list =
+    let resolve importer specifier =
+        resolveSpecifier (if importer = entryUrl then entryBaseUrl else importer) specifier
+    resolveGraph resolve id (fun _ url -> fetchSource url)
         (eprintfn "[module] Circular dependency: %s")
         (fun url ex -> eprintfn "[module] Failed to fetch %s: %s" url ex.Message)
         entryUrl entrySource

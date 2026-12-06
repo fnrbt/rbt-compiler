@@ -5089,8 +5089,13 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             reportToPage error |> ignore
             JsHeap.bool false
         else JsHeap.bool true
-    let executeModuleScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
-        let prefix = JsHeap.concat (JsHeap.toString url) (JsHeap.stringLiteral "\n")
+    // The host's module loader reads three header lines: the module's URL, the base URL of its
+    // imports and the import map (the resolution context the VM document passes).
+    let executeModuleScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) (resolution: JsHeap.Value) =
+        let prefix =
+            JsHeap.concat
+                (JsHeap.concat (JsHeap.toString url) (JsHeap.stringLiteral "\n"))
+                (JsHeap.concat (JsHeap.toString resolution) (JsHeap.stringLiteral "\n"))
         let tailId = scriptChain source
         let header = HostBuffer.fromString prefix
         // Append makes a new view retaining its components, not a VM string the size of the module.
