@@ -22,8 +22,15 @@ type Ident =
     /// states it (null: none stated). Like Kind, it travels with the binder through renaming
     /// (a pass that renames a function's identifier does not lose its name).
     val FunctionName: string
-    new(name, ns, kind) = { Name = name; Ns = ns; Kind = kind; FunctionName = null }
-    new(name, ns, kind, functionName) = { Name = name; Ns = ns; Kind = kind; FunctionName = functionName }
+    /// On a function definition's name: the words the front-end states for the function
+    /// object's runtime metadata (null: none). Opaque to the compiler: the lowering hands
+    /// them, with the function's table slot, to the front-end's hook
+    /// (LowerToLowIR.funcTableSetMeta). It travels with the binder like FunctionName.
+    val FunctionMeta: int64[]
+    new(name, ns, kind) = { Name = name; Ns = ns; Kind = kind; FunctionName = null; FunctionMeta = null }
+    new(name, ns, kind, functionName) = { Name = name; Ns = ns; Kind = kind; FunctionName = functionName; FunctionMeta = null }
+    new(name, ns, kind, functionName, functionMeta) =
+        { Name = name; Ns = ns; Kind = kind; FunctionName = functionName; FunctionMeta = functionMeta }
     override this.Equals(other: obj) =
         match other with
         | :? Ident as v -> v.Ns = this.Ns && System.String.Equals(v.Name, this.Name)
@@ -61,14 +68,19 @@ let isSource (id: Ident) : bool = id.Ns = Source
 let toLabel (id: Ident) : string =
     if id.Ns = Source then id.Name else id.Name + "$" + string id.Ns
 /// `id` stating `kind`.
-let withKind (kind: ValueKind) (id: Ident) : Ident = Ident(id.Name, id.Ns, ValueSome kind, id.FunctionName)
+let withKind (kind: ValueKind) (id: Ident) : Ident = Ident(id.Name, id.Ns, ValueSome kind, id.FunctionName, id.FunctionMeta)
 /// `id` naming a function whose JS-visible name is `functionName`.
-let withFunctionName (functionName: string) (id: Ident) : Ident = Ident(id.Name, id.Ns, id.Kind, functionName)
+let withFunctionName (functionName: string) (id: Ident) : Ident = Ident(id.Name, id.Ns, id.Kind, functionName, id.FunctionMeta)
+/// `id` naming a function whose object's metadata words are `meta` (see Ident.FunctionMeta).
+let withFunctionMeta (meta: int64[]) (id: Ident) : Ident = Ident(id.Name, id.Ns, id.Kind, id.FunctionName, meta)
+/// The metadata words stated on a function definition's identifier, if any.
+let functionMeta (id: Ident) : int64[] voption =
+    if isNull id.FunctionMeta then ValueNone else ValueSome id.FunctionMeta
 /// The JS-visible name stated on a function definition's identifier, if any.
 let functionName (id: Ident) : string voption =
     if isNull id.FunctionName then ValueNone else ValueSome id.FunctionName
 /// A new identifier `(name, ns)` renaming `old`: its binder holds what `old`'s holds.
-let renamed (old: Ident) (name: string) (ns: int) : Ident = Ident(name, ns, old.Kind, old.FunctionName)
+let renamed (old: Ident) (name: string) (ns: int) : Ident = Ident(name, ns, old.Kind, old.FunctionName, old.FunctionMeta)
 
 /// The calling-convention roles of a function's leading parameters.
 ///

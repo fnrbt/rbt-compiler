@@ -4791,9 +4791,18 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                             if perfEnabled then
                                 store64i objSetPropNamedCrossDynHitsCounterAddr (load64i objSetPropNamedCrossDynHitsCounterAddr + 1L) |> ignore
-                            // A read-only data entry (Object.freeze, defineProperty) keeps its value.
+                            // A read-only data entry (Object.freeze, defineProperty) keeps its value;
+                            // an accessor entry runs its setter (the caller invokes it on 7) or, with
+                            // a getter only, refuses the store.
                             let entryFlags = objDynMapGetFlags liveObjOff liveNameStr
-                            if entryFlags >= 0L && (entryFlags &&& 25L) = 0L then int64 value
+                            if entryFlags >= 0L && (entryFlags &&& 16L) <> 0L then
+                                let setterFn = obj_get_accessor_setter liveObjOff liveNameStr
+                                store64i(ctxAddr + accessorSetterFnOffset) (int64 setterFn) |> ignore
+                                store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
+                                store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
+                                0x7L
+                            elif entryFlags >= 0L && (entryFlags &&& 8L) <> 0L then int64 value
+                            elif entryFlags >= 0L && (entryFlags &&& 25L) = 0L then int64 value
                             else int64 (objDynMapSet liveObjOff liveNameStr value)
                         else
                             objSetNamedObjectPropAfterOwnMiss liveObjOff liveNameStr value
@@ -5690,10 +5699,15 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
             while (int64 (load32int gateAbs) &&& 0xFFL) = 7L do
                 gateAbs <- int64 (load32i(gateAbs + 4L)) + load64i(ctxAddr + heapBaseOffset)
             let gatePacked = int64 (load32int gateAbs)
+            // (An HL-tier closure is one when its slot holds page metadata: metaPresent.)
             let noPrototype =
-                if (gatePacked &&& 0xFFL) = 3L && ((gatePacked >>> 8) &&& 0xFFL) = 0x42L && ((gatePacked >>> 16) &&& 0xFFFFL) < 6L then
+                let gateMagic = (gatePacked >>> 8) &&& 0xFFL
+                if (gatePacked &&& 0xFFL) = 3L
+                   && ((gateMagic = 0x42L && ((gatePacked >>> 16) &&& 0xFFFFL) < 6L) || gateMagic = 0x43L) then
                     let idx = (int64 (load32i (gateAbs + 4L))) >>> 3
-                    idx >= 0L && (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaNoPrototype) <> 0L
+                    idx >= 0L
+                    && (gateMagic = 0x42L || (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaPresent) <> 0L)
+                    && (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaNoPrototype) <> 0L
                 elif (gatePacked &&& 0xFFL) = 3L && ((gatePacked >>> 8) &&& 0xFFL) = 0x42L then
                     // A bound function (fn_meta's layout: 6 slots or more, companion Smi 0,
                     // no name) has no `prototype` either.
@@ -11759,6 +11773,16 @@ let createBaselineNamedAccessBuiltins
                 internal_prop_set (map) (nameStr) (cellBits) |> ignore
             0L
 
+        /// CreateGlobalVarBinding (a script's `var` or function declaration): a global
+        /// object without the property gets it, undefined, writable, enumerable and not
+        /// configurable; an existing property is left as it is.
+        let baseline_global_var_create (nameStr: Val) =
+            let globalObj = load32i (contextBase() + globalThisOffset)
+            let flags = obj_get_prop_flags (globalObj) nameStr
+            if flags = int64 (mkSmi (-1)) then
+                objDefineOwnPropertyByNameFlags (globalObj) nameStr (Val jsUndefined) (Val jsUndefined) 3L |> ignore
+            0L
+
         // Return 0 for TDZ, 1 for const assignment, 2 for success.
         // Initialization is separate from assignment even for let without an
         // initializer; its value becomes undefined at its declaration.
@@ -12150,6 +12174,8 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let notAddr = origAddr "js_not"
     let realmIntrinsicsOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics * 8L
+    let toObjectIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.toObject
+    let sloppyGlobalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let functionHasInstanceIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.functionHasInstance
     let privateGetIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateGet
     let privateSetIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateSet
@@ -12453,6 +12479,46 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if coerce_isBigInt p then callIndirect1 bigNegate (int64 p)
             else callIndirect2 mulSlowOrig (int64 p) (int64 (mkSmi -1))
 
+        /// OrdinaryCallBindThis of a sloppy-mode function: undefined and null are the global
+        /// object, a primitive is ToObject of it (the realm's toObject), an object itself.
+        let js_sloppy_this (value: Val) =
+            let bits = int64 value
+            if bits = int64 jsUndefined || bits = int64 jsNull then int64 (load32i (contextBase() + sloppyGlobalThisOffset))
+            elif coerce_isObject (coerce_liveBits bits) then bits
+            else
+                // The argument list first: its allocation may collect, the realm is read after it.
+                let args = Arr.create 1L
+                Arr.set args 0L value
+                let array = Arr.finish args
+                let realm = coerce_liveBits (load64i (contextBase() + realmIntrinsicsOffset))
+                if coerce_heapTag realm <> 4L then int64 value
+                else
+                    let fn = coerce_liveBits (int64 (load32i (realm + QMarkers.heapBase() + 8L + toObjectIndex * 4L)))
+                    if (fn &&& 7L) <> 0L || fn = 0L then int64 value
+                    else callIndirect3 fnApplyAddr fn (int64 jsUndefined) (int64 array)
+
+        /// ToNumeric (the old value of a postfix `++` / `--`): a BigInt stays a BigInt,
+        /// anything else is ToNumber of its primitive.
+        let to_numeric (a: Val) =
+            if ((int64 a) &&& 7L) = 1L then int64 a
+            else
+                let p = coerce_toNumeric a
+                if coerce_isBigInt p then int64 p else callIndirect1 toNumberOrig (int64 p)
+
+        /// The value of `++x` / `x++`: ToNumeric(x) plus one of its own type (a BigInt
+        /// plus 1n: -(~x)). A Smi is done inline by the baseline word.
+        let js_increment (a: Val) =
+            let p = coerce_toNumeric a
+            if coerce_isBigInt p then callIndirect1 bigNegate (callIndirect1 bigNot (int64 p))
+            else callIndirect2 addSlowOrig (callIndirect1 toNumberOrig (int64 p)) (int64 (mkSmi 1))
+
+        /// The value of `--x` / `x--`: ToNumeric(x) minus one of its own type (a BigInt
+        /// minus 1n: ~(-x)).
+        let js_decrement (a: Val) =
+            let p = coerce_toNumeric a
+            if coerce_isBigInt p then callIndirect1 bigNot (callIndirect1 bigNegate (int64 p))
+            else callIndirect2 subSlowOrig (callIndirect1 toNumberOrig (int64 p)) (int64 (mkSmi 1))
+
         // ---- property keys ----
         /// A key that ToPropertyKey has to convert: an object, function, array or regexp
         /// (strings, numbers, symbols and immediates are left to the property builtins,
@@ -12486,9 +12552,10 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
 
         let obj_set_by_val (obj: Val) (key: Val) (value: Val) =
             let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
-            let target = callIndirect1 proxyGetTargetAddr (int64 obj)
-            if target <> 3L then callIndirect3 jsSetByValAddr (int64 obj) (int64 k) (int64 value)
-            else callIndirect3 setByValOrig (int64 obj) (int64 k) (int64 value)
+            // js_set_by_val also runs the setter of an accessor the store finds (the plain
+            // store answers 7 for it: an own accessor in the dynamic map, as defineProperty
+            // leaves an index key, used to be dropped here).
+            callIndirect3 jsSetByValAddr (int64 obj) (int64 k) (int64 value)
 
         // The Get / Set of a computed key that invoke accessors and dispatch proxy traps
         // (the HL tier's `o[k]`, `o[k] = v`): an object key is converted to its property
@@ -13645,9 +13712,15 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
             else
                 let a = bits + QMarkers.heapBase()
                 let packed = int64 (load32i a)
-                if load8i a = 3L && ((packed >>> 8) &&& 0xFFL) = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then
+                let magic = (packed >>> 8) &&& 0xFFL
+                if load8i a = 3L && ((magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L) || magic = 0x43L) then
                     let idx = (int64 (load32i (a + 4L))) >>> 3
-                    if idx >= 0L then 4L ||| ((int64 (load32i (fnMetaTableBase + idx * 16L)) >>> 16) &&& 3L) else 0L
+                    if idx < 0L then 0L
+                    else
+                        let word = int64 (load32i (fnMetaTableBase + idx * 16L))
+                        // An HL-tier closure is a page function when its slot holds page metadata.
+                        if magic = 0x43L && (word &&& int64 Js.Runtime.FuncTable.metaPresent) = 0L then 0L
+                        else 4L ||| ((word >>> 16) &&& 3L)
                 else 0L
 
         /// The own string keys of a function, given the keys of its companion (`prototype`
@@ -14255,9 +14328,15 @@ let createFnMetaLiveBuiltin (fnMetaAddr: int64) : Builtin =
                     fa <- toAbsolute (load32i (fa + 4L))
                 let packed = int64 (load32i fa)
                 let ownBits =
-                    if load8i fa = 3L && ((packed >>> 8) &&& 0xFFL) = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then
+                    let magic = (packed >>> 8) &&& 0xFFL
+                    if load8i fa = 3L && ((magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L) || magic = 0x43L) then
                         let idx = (int64 (load32i (fa + 4L))) >>> 3
-                        if idx >= 0L then 4L ||| ((int64 (load32i (fnMetaTableBase + idx * 16L)) >>> 16) &&& 3L) else 0L
+                        if idx < 0L then 0L
+                        else
+                            let word = int64 (load32i (fnMetaTableBase + idx * 16L))
+                            // An HL-tier closure is a page function when its slot holds page metadata.
+                            if magic = 0x43L && (word &&& int64 Js.Runtime.FuncTable.metaPresent) = 0L then 0L
+                            else 4L ||| ((word >>> 16) &&& 3L)
                     else 0L
                 if ownBits = 0L then r
                 else
@@ -16111,63 +16190,74 @@ let createJsObjectDefinePropertyBuiltin
                         let targetNow = Val (int32 (load64i (ctxAddr + targetRootOffset)))
                         let nameNow = Val (int32 (load64i (ctxAddr + nameRootOffset)))
                         let descNow = Val (int32 (load64i (ctxAddr + descRootOffset)))
-                        let existingData =
-                            existingFlags >= 0L && (existingFlags &&& 0x18L) = 0L
-                        let existingDataValue =
-                            if existingData then
-                                Val (int32 (callIndirect2 objGetByNameAddr (int64 targetNow) (int64 nameNow)))
-                            else
-                                Val jsUndefined
-                        let value =
-                            if valueFlags <> missingFlags then
-                                Val (int32 (callIndirect2 objGetByNameAddr (int64 descNow) (int64 (Str.literal "value"))))
-                            else
-                                existingDataValue
-                        store64i (ctxAddr + valueRootOffset) (int64 value) |> ignore
-                        let mutable flags = 0L
-                        if writableVal = 5L then flags <- flags + 1L
-                        if enumerableVal = 5L then flags <- flags + 2L
-                        if configurableVal = 5L then flags <- flags + 4L
-                        let sameDataDescriptor = existingData && flags = existingFlags
-                        let sameDataValue = valueFlags = missingFlags || (int64 value) = (int64 existingDataValue)
-                        if sameDataDescriptor && sameDataValue then
-                            ()
+                        // A generic descriptor (no value, writable, get or set) on an
+                        // accessor keeps the accessor and changes only enumerable /
+                        // configurable (ValidateAndApplyPropertyDescriptor); it used to
+                        // become a data property and lose its get / set.
+                        let existingAccessor = existingFlags >= 0L && (existingFlags &&& 0x18L) <> 0L
+                        if existingAccessor && valueFlags = missingFlags && writableFlags = missingFlags then
+                            let mutable flags = existingFlags &&& 0x18L
+                            if enumerableVal = 5L then flags <- flags + 2L
+                            if configurableVal = 5L then flags <- flags + 4L
+                            callIndirect3 objSetPropFlagsAddr (int64 targetNow) (int64 nameNow) ((flags <<< 3) ||| 1L) |> ignore
                         else
-                            let fusedNew =
-                                if existingFlags < 0L then
-                                    objDefineOwnPropertyByNameFlags
-                                        targetNow
-                                        nameNow
-                                        (Val (int32 (load64i (ctxAddr + valueRootOffset))))
-                                        (Val (int32 undefinedVal))
-                                        ((flags <<< 3) ||| 1L)
+                            let existingData =
+                                existingFlags >= 0L && (existingFlags &&& 0x18L) = 0L
+                            let existingDataValue =
+                                if existingData then
+                                    Val (int32 (callIndirect2 objGetByNameAddr (int64 targetNow) (int64 nameNow)))
                                 else
-                                    int64 jsFalse
-                            if fusedNew <> int64 jsTrue then
-                                if sameDataDescriptor && (existingFlags &&& 1L) <> 0L then
-                                    objSetNamedObjectProp
-                                        targetNow
-                                        nameNow
-                                        (Val (int32 (load64i (ctxAddr + valueRootOffset))))
-                                    |> ignore
+                                    Val jsUndefined
+                            let value =
+                                if valueFlags <> missingFlags then
+                                    Val (int32 (callIndirect2 objGetByNameAddr (int64 descNow) (int64 (Str.literal "value"))))
                                 else
-                                    callIndirect3
-                                        objSetPropFlagsAddr
-                                        (int64 targetNow)
-                                        (int64 nameNow)
-                                        (((flags ||| 1L) <<< 3) ||| 1L)
-                                    |> ignore
-                                    objSetNamedObjectProp
-                                        targetNow
-                                        nameNow
-                                        (Val (int32 (load64i (ctxAddr + valueRootOffset))))
-                                    |> ignore
-                                    callIndirect3
-                                        objSetPropFlagsAddr
-                                        (int64 targetNow)
-                                        (int64 nameNow)
-                                        ((flags <<< 3) ||| 1L)
-                                    |> ignore
+                                    existingDataValue
+                            store64i (ctxAddr + valueRootOffset) (int64 value) |> ignore
+                            let mutable flags = 0L
+                            if writableVal = 5L then flags <- flags + 1L
+                            if enumerableVal = 5L then flags <- flags + 2L
+                            if configurableVal = 5L then flags <- flags + 4L
+                            let sameDataDescriptor = existingData && flags = existingFlags
+                            let sameDataValue = valueFlags = missingFlags || (int64 value) = (int64 existingDataValue)
+                            if sameDataDescriptor && sameDataValue then
+                                ()
+                            else
+                                let fusedNew =
+                                    if existingFlags < 0L then
+                                        objDefineOwnPropertyByNameFlags
+                                            targetNow
+                                            nameNow
+                                            (Val (int32 (load64i (ctxAddr + valueRootOffset))))
+                                            (Val (int32 undefinedVal))
+                                            ((flags <<< 3) ||| 1L)
+                                    else
+                                        int64 jsFalse
+                                if fusedNew <> int64 jsTrue then
+                                    if sameDataDescriptor && (existingFlags &&& 1L) <> 0L then
+                                        objSetNamedObjectProp
+                                            targetNow
+                                            nameNow
+                                            (Val (int32 (load64i (ctxAddr + valueRootOffset))))
+                                        |> ignore
+                                    else
+                                        callIndirect3
+                                            objSetPropFlagsAddr
+                                            (int64 targetNow)
+                                            (int64 nameNow)
+                                            (((flags ||| 1L) <<< 3) ||| 1L)
+                                        |> ignore
+                                        objSetNamedObjectProp
+                                            targetNow
+                                            nameNow
+                                            (Val (int32 (load64i (ctxAddr + valueRootOffset))))
+                                        |> ignore
+                                        callIndirect3
+                                            objSetPropFlagsAddr
+                                            (int64 targetNow)
+                                            (int64 nameNow)
+                                            ((flags <<< 3) ||| 1L)
+                                        |> ignore
                     let resultObj = load64i (ctxAddr + targetRootOffset)
                     store64i (ctxAddr + targetRootOffset) 0L |> ignore
                     store64i (ctxAddr + nameRootOffset) 0L |> ignore
@@ -19368,7 +19458,8 @@ let createReflectSetBuiltin () : Builtin =
         Parameters = [ target; prop; value ]
         Body =
             HL.Seq(
-                jsBuiltin "obj_set_by_val" [ HL.Var target; HL.Var prop; HL.Var value ],
+                // js_set_by_val runs the setter of an accessor the store finds.
+                jsBuiltin "js_set_by_val" [ HL.Var target; HL.Var prop; HL.Var value ],
                 HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }

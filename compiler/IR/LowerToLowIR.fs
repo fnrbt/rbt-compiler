@@ -67,6 +67,10 @@ module ClosureLayout =
 let mutable funcTableBaseAddr: int64 = 0L
 let mutable funcTableRegister: (int64 -> int) = fun _ -> 0
 let mutable funcTablePatch: (int -> int64 -> unit) = fun _ _ -> ()
+/// The front-end's hook for a function definition whose identifier states metadata words
+/// (Ident.FunctionMeta): called with the function's table slot and the words when a
+/// closure of it is lowered. The words are opaque here.
+let mutable funcTableSetMeta: (int -> int64[] -> unit) = fun _ _ -> ()
 
 /// Heap base address (set by js/Compile before lowering)
 /// Linearity closures use heap-relative offsets (32-bit) for GC safety.
@@ -99,6 +103,8 @@ type private LoweringThread =
     static val mutable private funcUserParamCounts: System.Collections.Generic.Dictionary<Ident, int>
     [<System.ThreadStatic; DefaultValue>]
     static val mutable private funcJsNames: System.Collections.Generic.Dictionary<Ident, string>
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private funcMetas: System.Collections.Generic.Dictionary<Ident, int64[]>
     static member Isolating with get () = LoweringThread.isolating and set v = LoweringThread.isolating <- v
     static member IsolatedLinearityFuncTableIndices
         with get () = LoweringThread.isolatedLinearityFuncTableIndices
@@ -122,6 +128,12 @@ type private LoweringThread =
                 LoweringThread.funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
             LoweringThread.funcJsNames
         and set value = LoweringThread.funcJsNames <- value
+    static member FuncMetas
+        with get () =
+            if isNull LoweringThread.funcMetas then
+                LoweringThread.funcMetas <- System.Collections.Generic.Dictionary<Ident, int64[]>()
+            LoweringThread.funcMetas
+        and set value = LoweringThread.funcMetas <- value
 
 /// Run `body` - converting and lowering programs on this thread, start to end - with the
 /// tables that otherwise belong to the process (CoreToCFG's capture counts, the Linearity
@@ -789,6 +801,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let captureCount = List.length captures
                     let closureSize = ClosureLayout.size captureCount
                     let smiIdx = reserveFuncTableSlot funcLabel
+                    match LoweringThread.FuncMetas.TryGetValue(funcName) with
+                    | true, meta -> funcTableSetMeta (int (smiIdx >>> 3)) meta
+                    | false, _ -> ()
                     let callMetaVal =
                         match LoweringThread.FuncUserParamCounts.TryGetValue(funcName) with
                         | true, pc ->
@@ -1246,10 +1261,12 @@ let resetProcessLocalStateForTesting () =
     funcTableBaseAddr <- 0L
     funcTableRegister <- fun _ -> 0
     funcTablePatch <- fun _ _ -> ()
+    funcTableSetMeta <- fun _ _ -> ()
     heapBaseAddr <- 0L
     LoweringThread.LinearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
     LoweringThread.FuncUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
     LoweringThread.FuncJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
+    LoweringThread.FuncMetas <- System.Collections.Generic.Dictionary<Ident, int64[]>()
     preseedFunctionNames <- []
     allocPermanentString <- fun _ -> 3L
     preseedIndices <- []
@@ -1275,6 +1292,7 @@ let lowerProgramWithOptimizationContract
     LoweringThread.FuncUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
     // Build function name map for function.name support
     LoweringThread.FuncJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
+    LoweringThread.FuncMetas <- System.Collections.Generic.Dictionary<Ident, int64[]>()
     let funcThisParams = System.Collections.Generic.Dictionary<Ident, bool>()
     let funcResultKinds = System.Collections.Generic.Dictionary<Ident, ValueKind>()
     let funcEnvParams = System.Collections.Generic.Dictionary<Ident, bool>()
@@ -1319,6 +1337,9 @@ let lowerProgramWithOptimizationContract
                 | ValueSome n -> n
                 | ValueNone -> if Ident.isSource f.Name then Ident.name f.Name else ""
         LoweringThread.FuncJsNames.[f.Name] <- jsName
+        match Ident.functionMeta f.Name with
+        | ValueSome meta -> LoweringThread.FuncMetas.[f.Name] <- meta
+        | ValueNone -> ()
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
 

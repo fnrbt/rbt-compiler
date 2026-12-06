@@ -603,7 +603,8 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
         | Named name ->
             let obj, wrap = saveOperand ctx obj
             return wrap (requireObject obj (builtin "reflect_delete_property" [obj;HL.Lit(HL.LString name)]))
-        | Private pid -> return builtin "obj_delete_by_key" [obj;HL.Lit(HL.LFloat(float pid))]
+        // `delete o.#x` is a SyntaxError and private names never reach a tier (JsAstToJsIR).
+        | Private _ -> return invalidOp "JsIRToHL: delete of a private name"
         | Computed k ->
             let obj, wrap = saveOperand ctx obj
             let! k = lowerExpr ctx k
@@ -740,92 +741,24 @@ and private lowerCall ctx target thisArg args kind = lower {
 and private lowerUnary ctx op inner = lower {
     let! e = lowerExpr ctx inner
     let one = HL.Const((1L <<< 3) ||| 1L)
-    let emitPrePostIncDec (isPre: bool) (isInc: bool) = lower {
-        let jsOp = if isInc then Js.IR.Types.JsAdd else Js.IR.Types.JsSub
-        let oldVal = fresh "old"
-        let numVal = fresh "num"
-        let newVal = fresh "new"
-        let computeNew =
-            [ HL.Set(numVal, builtin "to_number" [HL.Var oldVal])
-              HL.Set(newVal, HL.JsOp(jsOp, [HL.Var numVal; one])) ]
-        match inner with
-        | EVar name ->
-            return
-              if isLexical ctx name then
-                HL.Let(
-                    [oldVal],
-                    readLocal ctx name,
-                    HL.seqList (
-                        computeNew @
-                        [ writeLocal ctx name (HL.Var newVal)
-                          if isPre then HL.Var newVal else HL.Var oldVal ]))
-              else
-                let objTmp = fresh "global"
-                HL.Let(
-                    [objTmp],
-                    globalThis (),
-                    HL.Let(
-                        [oldVal],
-                        HL.JsPropGet(HL.Var objTmp, name),
-                        HL.seqList (
-                            computeNew @
-                            [ HL.JsPropSet(HL.Var objTmp, name, HL.Var newVal)
-                              if isPre then HL.Var newVal else HL.Var oldVal ])))
-        | ERead(baseExpr, Named name, _) ->
-            let objTmp = fresh "obj"
-            let! obj = lowerExpr ctx baseExpr
-            return HL.Let(
-                [objTmp],
-                obj,
-                HL.Let(
-                    [oldVal],
-                    HL.JsPropGet(HL.Var objTmp, name),
-                    HL.seqList (
-                        computeNew @
-                        [ HL.JsPropSet(HL.Var objTmp, name, HL.Var newVal)
-                          if isPre then HL.Var newVal else HL.Var oldVal ])))
-        | ERead(baseExpr, Computed keyExpr, _) ->
-            let objTmp = fresh "obj"
-            let keyTmp = fresh "key"
-            let! obj = lowerExpr ctx baseExpr
-            let! k = lowerExpr ctx keyExpr
-            return HL.Let(
-                [objTmp],
-                obj,
-                HL.Let(
-                    [keyTmp],
-                    k,
-                    HL.Let(
-                        [oldVal],
-                        HL.JsPropGetDyn(HL.Var objTmp, HL.Var keyTmp),
-                        HL.seqList (
-                            computeNew @
-                            [ HL.JsPropSetDyn(HL.Var objTmp, HL.Var keyTmp, HL.Var newVal)
-                              if isPre then HL.Var newVal else HL.Var oldVal ]))))
-        | ERead(baseExpr, Private pid, _) ->
-            let objTmp = fresh "obj"
-            let keyExpr = HL.Lit(HL.LFloat(float pid))
-            let! obj = lowerExpr ctx baseExpr
-            return HL.Let(
-                [objTmp],
-                obj,
-                HL.Let(
-                    [oldVal],
-                    HL.JsPropGetDyn(HL.Var objTmp, keyExpr),
-                    HL.seqList (
-                        computeNew @
-                        [ HL.JsPropSetDyn(HL.Var objTmp, keyExpr, HL.Var newVal)
-                          if isPre then HL.Var newVal else HL.Var oldVal ])))
-        | _ ->
-            return HL.Let(
-                [oldVal],
-                e,
-                HL.seqList (computeNew @ [if isPre then HL.Var newVal else HL.Var oldVal])) }
+    // `EUnary(PreInc | PreDec, v)` is the value of an update (JsAstToJsIR does the read
+    // and the write): a Smi steps inline, anything else is the shared js_increment /
+    // js_decrement (ToNumeric, then one of its own type).
+    let step jsOp builtinName =
+        let t = fresh "update"
+        let w64 = Js.IR.Types.W64
+        HL.Let(
+            [t],
+            e,
+            HL.IfRawBool(
+                HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Op(Js.IR.Types.IAnd w64, [HL.Var t; HL.Const 7L]); HL.Const 1L]),
+                HL.JsOp(jsOp, [HL.Var t; one]),
+                builtin builtinName [HL.Var t]))
     match op with
     | Js.Lang.Ast.UnaryOp.TypeOf -> return HL.JsOp(Js.IR.Types.JsTypeOf, [e])
     | Js.Lang.Ast.UnaryOp.Not -> return HL.JsOp(Js.IR.Types.JsNot, [e])
     | Js.Lang.Ast.UnaryOp.Neg -> return HL.JsOp(Js.IR.Types.JsNeg, [e])
-    | Js.Lang.Ast.UnaryOp.Pos -> return builtin "to_number" [e]
+    | Js.Lang.Ast.UnaryOp.Pos -> return builtin "to_number_runtime" [e]
     | Js.Lang.Ast.UnaryOp.BitNot -> return builtin "js_bitnot" [e]
     | Js.Lang.Ast.UnaryOp.Void -> return HL.seqList [e; HL.Lit HL.LUndefined]
     | Js.Lang.Ast.UnaryOp.Delete ->
@@ -834,10 +767,11 @@ and private lowerUnary ctx op inner = lower {
         | EVar name -> return builtin "reflect_delete_property" [globalThis (); HL.Lit(HL.LString name)]
         | ERead(baseExpr, key, _) -> return! lowerExpr ctx (EDelete(baseExpr, key))
         | _ -> return HL.Lit(HL.LBool true)
-    | Js.Lang.Ast.UnaryOp.PreInc -> return! emitPrePostIncDec true true
-    | Js.Lang.Ast.UnaryOp.PreDec -> return! emitPrePostIncDec true false
-    | Js.Lang.Ast.UnaryOp.PostInc -> return! emitPrePostIncDec false true
-    | Js.Lang.Ast.UnaryOp.PostDec -> return! emitPrePostIncDec false false
+    | Js.Lang.Ast.UnaryOp.PreInc -> return step Js.IR.Types.JsAdd "js_increment"
+    | Js.Lang.Ast.UnaryOp.PreDec -> return step Js.IR.Types.JsSub "js_decrement"
+    | Js.Lang.Ast.UnaryOp.ToNumeric -> return builtin "to_numeric" [e]
+    | Js.Lang.Ast.UnaryOp.PostInc | Js.Lang.Ast.UnaryOp.PostDec ->
+        return invalidOp "JsIRToHL: a postfix update reaches the tier only lowered (JsAstToJsIR)"
 }
 
 and private lowerBinary ctx op a b = lower {
@@ -969,8 +903,9 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
         if not fn.IsStrict && readsOwnReceiver fn.Body then
             let incoming = fresh "incomingThis"
             let raw = HL.Var incoming
+            // A primitive receiver is boxed (js_sloppy_this, the baseline tier's operation).
             let actual =
-                HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), raw)
+                HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), builtin "js_sloppy_this" [raw])
             incoming, HL.Let([id "this"], actual, bodyExpr)
         else id "this", bodyExpr
     // Every JS function takes a receiver; that is stated here, as data.
@@ -979,6 +914,10 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     // The JS-visible name (the declared one, else the inferred one) is stated on the
     // binder as data: a pass that renames the binder keeps it.
     let visibleName = Js.Compile.JsIR.jsVisibleName fn |> Option.defaultValue ""
+    // The function object's metadata (length, own-property bits, source span) is data
+    // on the binder too: the lowering hands it to FuncTable with the closure's slot.
+    let withFunctionName name ident =
+        withFunctionName name ident |> Js.IR.Ident.withFunctionMeta (Js.Compile.JsIR.functionMeta fn)
     match fn.Name with
     | Some name ->
         return HL.LetRec([withFunctionName visibleName (id name), paramIds, restId, bodyExpr], HL.Var(id name))
@@ -1507,6 +1446,25 @@ and private collectDeclaredNames (stmts: Stmt list) =
         true) |> ignore
     names
 
+/// The names a script's var-scoped declarations bind on the global object (CreateGlobalVarBinding):
+/// `var` declarations outside nested functions and the top-level function declarations, as
+/// the baseline tier's script prologue declares them.
+let private scriptVarNames (program: Program) =
+    let names = ResizeArray<string>()
+    Walk.run (Walk.body program.Body) (fun push node ->
+        match node with
+        | Walk.Declaration d -> if d.Kind = BindingKind.Var then names.Add d.Name
+        | Walk.Catch c -> Walk.body c.Body push
+        | Walk.Statement _ -> Walk.children push node
+        | _ -> ()
+        true) |> ignore
+    for stmt in program.Body do
+        match stmt with
+        | SFunctionDecl(name, _) -> names.Add name
+        | _ -> ()
+    let synthetic = Set.ofList program.SyntheticLocals
+    names |> Seq.filter (fun n -> not (Set.contains n synthetic)) |> Seq.distinct |> List.ofSeq
+
 let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.Module =
     tmpCounter <- 0
     // JsIR name reads are already lowered as live globalThis property reads
@@ -1530,6 +1488,13 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
     }
     let mainBody =
         let body = runLower (lowerStmtListWithTopLevelReturn ctx (hoistFunctionDeclarations program.Body))
+        // A script's var and function declarations are global-object properties that are
+        // not configurable (the shared baseline_global_var_create), created before the body.
+        let body =
+            if program.Kind <> ProgramKind.Script then body
+            else
+                (scriptVarNames program, body)
+                ||> List.foldBack (fun name rest -> HL.Seq(builtin "baseline_global_var_create" [HL.Lit(HL.LString name)], rest))
         (programLocals, body)
         ||> Set.foldBack (fun name body -> bindLocal ctx name (HL.Lit HL.LUndefined) body)
     { HL.Main =
@@ -1594,7 +1559,7 @@ let private tryTierEntry (fn: FuncDef) makeEntry =
                 let incoming = fresh "incomingThis"
                 let raw = HL.Var incoming
                 let actual =
-                    HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), raw)
+                    HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), builtin "js_sloppy_this" [raw])
                 incoming, HL.Let([receiver], actual, withLocals)
             else receiver, withLocals
         let entry = genStated label Js.IR.Types.ValueKind.Value

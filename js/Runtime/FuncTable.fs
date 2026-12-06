@@ -163,6 +163,11 @@ let metaNoPrototype = 0x10000
 /// Bit of the formalLength word: a sloppy ordinary function, with own `arguments`
 /// and `caller` (null, non-writable, non-enumerable, non-configurable).
 let metaSloppyOrdinary = 0x20000
+/// Bit of the formalLength word: the slot holds a page function's metadata. A baseline
+/// function object (magic 0x42) always has it; an HL-tier closure (magic 0x43, the
+/// runtime's closure layout) is a page function exactly when its slot has this bit
+/// (runtime functions' slots stay zero).
+let metaPresent = 0x40000
 
 let setMeta (idx: int) (formalLength: int) (sourceId: int) (startChar: int) (endChar: int) =
     if idx >= 0 && idx < metaCapacity then

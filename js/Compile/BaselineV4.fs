@@ -941,6 +941,10 @@ let private computeRestFrameReadNames (fn: FuncDef) =
             Walk.run (Walk.body fn.Body) (fun push node ->
                 match node with
                 | Walk.Expression e when isAllowedRestRead e -> true
+                // `r[0](x)` calls with the rest array as `this`: the array escapes,
+                // so it must exist (the method-call emission reads the receiver).
+                | Walk.Expression(ECall(ERead(EVar name, _, _), Some _, _, _, _)) when Set.contains name candidates ->
+                    false
                 | Walk.VariableRead name | Walk.Statement(SFunctionDecl(name, _)) ->
                     not (Set.contains name candidates)
                 | Walk.Expression(EAssign(target, value)) ->
@@ -1842,6 +1846,7 @@ let private unaryOpcode = function
     | Js.Lang.Ast.Neg -> 0 | Js.Lang.Ast.Pos -> 1 | Js.Lang.Ast.Not -> 2 | Js.Lang.Ast.TypeOf -> 3
     | Js.Lang.Ast.BitNot -> 4 | Js.Lang.Ast.Void -> 5 | Js.Lang.Ast.Delete -> 6
     | Js.Lang.Ast.PreInc -> 7 | Js.Lang.Ast.PreDec -> 8 | Js.Lang.Ast.PostInc -> 9 | Js.Lang.Ast.PostDec -> 10
+    | Js.Lang.Ast.ToNumeric -> 11
 
 let private binaryOpcode = function
     | Js.Lang.Ast.Add -> 0 | Js.Lang.Ast.Sub -> 1 | Js.Lang.Ast.Mul -> 2 | Js.Lang.Ast.Div -> 3
@@ -4452,26 +4457,11 @@ let private compileGlobalVarDeclareWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
     buf.Emit(X64.shlImm Reg.RAX 4)
     buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
-    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
-    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
+    // CreateGlobalVarBinding: absent -> undefined, not configurable (the runtime decides).
+    emitRootedRawBuiltinCall buf 0 1 "baseline_global_var_create"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
-    buf.Emit(X64.jneRel32 0)
-    let jneExistingPatch = buf.Position - 4
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
-    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 currentNameSymbolDisp)
-    buf.Emit(X64.shlImm Reg.RAX 4)
-    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
-    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
-    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 3 "obj_define_own_data_by_name"
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    let donePos = buf.Position
-    patchRel32 buf jneExistingPatch donePos
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileGlobalVarDeclareWord" buf
 
@@ -6093,6 +6083,18 @@ let private emitSmiNegFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) 
     buf.Emit(X64.joRel32 0); recordSlowPatch (buf.Position - 4)
     buf.Emit(X64.movsxd Reg.RAX)
 
+/// `++` / `--` of a Smi (js_increment / js_decrement): the tagged value plus or minus
+/// one Smi step in 32 bits; not a Smi or an overflow is the builtin.
+let private emitSmiStepFastPath (step: int) (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.addImm32_32 Reg.RAX (step <<< 3))
+    buf.Emit(X64.joRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movsxd Reg.RAX)
+
 /// Emit a Smi-Smi fast path for a signed comparison.  Both operands must be
 /// Smi; the result is jsTrue/jsFalse based on `setccByte(rdi cmp rsi)`.
 let private emitSmiSmiCompareFastPath
@@ -6650,7 +6652,9 @@ let private emitSmiToNumberFastPath (buf: CodeBuffer) (recordSlowPatch: int -> u
 
 let private unaryBuiltinSmiFastPath = function
     | "js_neg_runtime" -> Some emitSmiNegFastPath
-    | "to_number" | "to_number_runtime" -> Some emitSmiToNumberFastPath
+    | "to_number" | "to_number_runtime" | "to_numeric" -> Some emitSmiToNumberFastPath
+    | "js_increment" -> Some(emitSmiStepFastPath 1)
+    | "js_decrement" -> Some(emitSmiStepFastPath -1)
     | _ -> None
 
 let private getUnaryBuiltinWord jit builtinName =
@@ -6706,6 +6710,10 @@ let private getUnaryBuiltinCachedWord jit builtinName depth =
 
 let private tryGetUnaryBuiltinSpec = function
     | Js.Lang.Ast.Not -> Some "js_not"
+    // Updates (JsAstToJsIR): the value operations of `++` / `--`, in the shared runtime.
+    | Js.Lang.Ast.PreInc -> Some "js_increment"
+    | Js.Lang.Ast.PreDec -> Some "js_decrement"
+    | Js.Lang.Ast.ToNumeric -> Some "to_numeric"
     | Js.Lang.Ast.BitNot -> Some "js_bitnot"
     | _ -> None
 
@@ -8575,6 +8583,38 @@ and private compileFunctionBodyIntoSlot
         patchRel32FromAfterOperand emitter endPatch emitter.Buffer.Position
         emitStoreRaxToBinding emitter name)
 
+    // OrdinaryCallBindThis, the rest of it: a sloppy-mode function boxes a primitive
+    // receiver (js_sloppy_this; undefined and null became the global object above). An
+    // object (heap tag 2, 3, 4 or 6) is kept inline; the frame is complete here, so the
+    // builtin may allocate.
+    if not fn.IsStrict && not fn.IsArrow then
+        emitFlushStackCache emitter
+        markThisRooted emitter
+        let buf = emitter.Buffer
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
+        buf.Emit(X64.movRegReg Reg.RCX Reg.RAX)
+        buf.Emit(andImm32 Reg.RCX 7)
+        buf.Emit(X64.cmpImm32 Reg.RCX 0)
+        buf.Emit(X64.jneRel32 0)
+        let primitivePatch = buf.Position - 4
+        buf.Emit(X64.movRegReg Reg.RCX Reg.RAX)
+        buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RCX 0)
+        buf.Emit(andImm32 Reg.RCX 0xFF)
+        let keepPatches = ResizeArray<int>()
+        for objectTag in [ 2; 3; 4; 6 ] do
+            buf.Emit(X64.cmpImm32 Reg.RCX objectTag)
+            buf.Emit(X64.jeRel32 0)
+            keepPatches.Add(buf.Position - 4)
+        patchRel32 buf primitivePatch buf.Position
+        emitPushThisInline emitter
+        emitUnaryBuiltinInline emitter "js_sloppy_this"
+        emitFlushStackCache emitter
+        buf.Emit(X64.subImm32 Reg.R13 8)
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
+        buf.Emit(movMemDisp8Reg Reg.RBP 16y Reg.RAX)
+        for patch in keepPatches do patchRel32 buf patch buf.Position
+
     match fn.RestParameter with
     | Some name when restFrameReadNames.IsEmpty ->
         emitInitializeRestParameterInline emitter fn.Parameters.Length name
@@ -8664,12 +8704,8 @@ and private compileFunctionBodyIntoSlot
 
 and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) = Emission (seq {
     let funcIdx = Js.Runtime.FuncTable.allocSlot()
-    // The own properties the function object has besides name / length
-    // (FuncTable.metaNoPrototype / metaSloppyOrdinary, above the length's 16 bits).
-    let ownPropertyBits =
-        (if fn.Kind = FuncKind.Generator || (not fn.IsArrow && not fn.IsMethod && fn.Kind = FuncKind.Ordinary) then 0 else Js.Runtime.FuncTable.metaNoPrototype)
-        ||| (if not fn.IsArrow && not fn.IsMethod && fn.Kind = FuncKind.Ordinary && not fn.IsStrict then Js.Runtime.FuncTable.metaSloppyOrdinary else 0)
-    Js.Runtime.FuncTable.setMeta funcIdx (fn.FormalLength ||| ownPropertyBits) fn.SourceId fn.SourceStart fn.SourceEnd
+    // length, own-property bits and source span: the same record the HL tier writes.
+    Js.Compile.JsIR.setFunctionMeta funcIdx (Js.Compile.JsIR.functionMeta fn)
     if emitter.DeferFunctionBodies && activationLazy then
         registerDeferredFunctionBody jit emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout
     else

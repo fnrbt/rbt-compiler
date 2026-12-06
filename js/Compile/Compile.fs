@@ -815,6 +815,7 @@ let private configureJsLowering jit =
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
     Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
@@ -1128,6 +1129,7 @@ let private buildDeferredLowSnapshot (jit: JitCompiler) (prog: HL.Module) (prese
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
     LowerToLowIR.allocPermanentString <- allocPermString
@@ -1188,6 +1190,7 @@ let private lowerCfgModuleToLow (jit: JitCompiler) (cfgProg: Cfg.CoreModule) (pr
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
     LowerToLowIR.allocPermanentString <- allocPermString
@@ -1676,6 +1679,7 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.preseedIndices <- lz.funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
@@ -2493,6 +2497,7 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
     LowerToLowIR.allocPermanentString <- allocPermString
@@ -7551,7 +7556,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createICPopulateOwnDynMapKeyBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createICTrySetOwnDynMapKeyBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjSetByValBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createReflectSetBuiltin()) 3 |> ignore
     compileSingleBuiltin jit (createReflectSetPrototypeOfBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectIsExtensibleBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createReflectPreventExtensionsBuiltin()) 1 |> ignore
@@ -7701,6 +7705,9 @@ let initializeIC (jit: JitCompiler) =
             yield (b, List.length b.Parameters)
     ]
     compileSingleBuiltin jit (createReflectHasBuiltin()) 2 |> ignore
+    // Reflect.set stores through js_set_by_val (it runs an accessor's setter), which exists
+    // only from here on.
+    compileSingleBuiltin jit (createReflectSetBuiltin()) 3 |> ignore
     compileSingleBuiltin jit (createReflectGetBuiltin ctxAddr invokeAccessorGetterAddr (Js.Runtime.BuiltinRegistry.getAddress "obj_get_by_val")) 3 |> ignore
     // String(x) is ToString(x): compiled after the group so it reaches the coercing to_string.
     let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"

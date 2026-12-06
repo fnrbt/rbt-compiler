@@ -385,6 +385,28 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue arrayLastIndexOf (JsHeap.nameLiteral "lastIndexOf"))
         defineMethodByValue arrayProto (JsHeap.nameLiteral "copyWithin") (JsHeap.stringLiteral "copyWithin")
             (JsHeap.functionValue arrayCopyWithin (JsHeap.nameLiteral "copyWithin"))
+        // Array.prototype[@@unscopables]: the names a `with` over an array does not bind
+        // (withHasBinding reads it).
+        let unscopablesKey = JsHeap.get symbolCtor (JsHeap.nameLiteral "unscopables")
+        let blocked = JsHeap.newObjectWithPrototype (JsHeap.null_())
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "at") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "copyWithin") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "entries") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "fill") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "find") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "findIndex") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "findLast") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "findLastIndex") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "flat") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "flatMap") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "includes") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "keys") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "toReversed") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "toSorted") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "toSpliced") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnData blocked (JsHeap.nameLiteral "values") (JsHeap.bool true) |> ignore
+        JsHeap.defineOwnDataByValue arrayProto (JsHeap.symbolKey unscopablesKey) blocked |> ignore
+        JsHeap.setOwnPropertyFlagsByValue arrayProto (JsHeap.symbolKey unscopablesKey) 4L |> ignore
 
         defineMethodByValue stringCtor (JsHeap.nameLiteral "fromCodePoint") (JsHeap.stringLiteral "fromCodePoint")
             (JsHeap.functionValue stringFromCodePoint (JsHeap.nameLiteral "fromCodePoint"))
@@ -425,6 +447,11 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         let mapProto = if isObjectLike mapCtor then JsHeap.get mapCtor (JsHeap.nameLiteral "prototype") else JsHeap.undefined()
         let originalMapGet = if isObjectLike mapProto then JsHeap.get mapProto (JsHeap.nameLiteral "get") else JsHeap.undefined()
         let originalMapSet = if isObjectLike mapProto then JsHeap.get mapProto (JsHeap.nameLiteral "set") else JsHeap.undefined()
+
+        let numberPrototype = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Number")) (JsHeap.nameLiteral "prototype")
+        let booleanPrototype = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Boolean")) (JsHeap.nameLiteral "prototype")
+        let symbolPrototype =
+            if isObjectLike symbolCtor then JsHeap.get symbolCtor (JsHeap.nameLiteral "prototype") else JsHeap.undefined()
 
         let rec truthyValue (value: JsHeap.Value) =
             let kind = JsHeap.kind value
@@ -616,6 +643,45 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             if isObjectLike value || JsHeap.kind value = JsHeap.ValueKind.null_ then
                 JsHeap.setPrototype target value |> ignore
             target
+
+        /// HasBinding of an object environment record (`with (obj)`, Ast.Intrinsic.WithHasBinding):
+        /// HasProperty(obj, name), unless obj[@@unscopables] is an object whose `name` is truthy.
+        and withHasBinding (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (name: JsHeap.Value) =
+            if not (JsHeap.hasByValue obj name = JsHeap.bool true) then JsHeap.bool false
+            else
+                let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+                let symbol = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.unscopablesSymbol
+                if isUndefined symbol then JsHeap.bool true
+                else
+                    let unscopables = JsHeap.getByStringInvokingAccessors obj symbol
+                    if not (isObjectLike unscopables) then JsHeap.bool true
+                    else
+                        let blocked = JsHeap.getByStringInvokingAccessors unscopables name
+                        JsHeap.bool (not (truthyValue blocked))
+
+        /// ToObject of a primitive (not undefined / null): a wrapper holding it, with the
+        /// prototype of its type as installed; an object is itself.
+        and toObject (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            let proto =
+                if kind = JsHeap.ValueKind.number then numberPrototype
+                elif kind = JsHeap.ValueKind.string then JsHeap.intrinsicStringPrototype()
+                elif kind = JsHeap.ValueKind.true_ || kind = JsHeap.ValueKind.false_ then booleanPrototype
+                elif kind = JsHeap.ValueKind.other then symbolPrototype
+                elif kind = JsHeap.ValueKind.bigint then JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.bigIntPrototype
+                else JsHeap.undefined()
+            if isUndefined proto then value
+            else
+                let wrapper = JsHeap.newObjectWithPrototype proto
+                JsHeap.hiddenSet wrapper JsHeap.HiddenSlot.primitiveValue value |> ignore
+                if kind = JsHeap.ValueKind.string then
+                    let descriptor = JsHeap.newObjectWithPrototype (JsHeap.null_())
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") (JsHeap.int (JsHeap.stringLength value)) |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool false) |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
+                    JsHeap.defineProperty wrapper (JsHeap.stringLiteral "length") descriptor |> ignore
+                wrapper
 
         /// The TypeError of a strict-mode assignment or delete the object refused: `this` is
         /// the reason (obj_set_strict_reason: 2 an accessor without a setter, 3 a read-only
@@ -935,6 +1001,14 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.functionValue strictFailure (JsHeap.nameLiteral "strictFailure")) |> ignore
                 JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.objectLiteralProto
                     (JsHeap.functionValue objectLiteralProto (JsHeap.nameLiteral "objectLiteralProto")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.unscopablesSymbol
+                    (JsHeap.get symbolCtor (JsHeap.nameLiteral "unscopables")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.withHasBinding
+                    (JsHeap.functionValue withHasBinding (JsHeap.nameLiteral "withHasBinding")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.toObject
+                    (JsHeap.functionValue toObject (JsHeap.nameLiteral "toObject")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.objectFreeze
+                    (JsHeap.get objectCtor (JsHeap.nameLiteral "freeze")) |> ignore
         if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
             defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
                 (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))
