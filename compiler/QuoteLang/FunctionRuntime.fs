@@ -3,6 +3,9 @@ module Js.QuoteLang.FunctionRuntime
 open Microsoft.FSharp.Quotations
 module JsHeap = Js.QuoteLang.JsHeap
 module JsArgs = Js.QuoteLang.JsArgs
+module JsObjectDef = Js.QuoteLang.JsObjectDef
+
+type FunctionRuntimeBrand = class end
 
 let functionGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -52,7 +55,11 @@ let functionGlobalsQuotation : Expr<JsHeap.Value> =
         if usable oldFunctionCtor then
             let functionProto = JsHeap.get oldFunctionCtor (JsHeap.nameLiteral "prototype")
             if usable functionProto then
-                define functionFn (JsHeap.nameLiteral "prototype") functionProto |> ignore
+                // Function.prototype: not writable, enumerable or configurable.
+                JsObjectDef.ofValue<FunctionRuntimeBrand> functionFn
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "prototype") functionProto false false false
+                |> JsObjectDef.value
+                |> ignore
                 define functionProto (JsHeap.nameLiteral "constructor") functionFn |> ignore
 
         publish (JsHeap.nameLiteral "Function") functionFn |> ignore

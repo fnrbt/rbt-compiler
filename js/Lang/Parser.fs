@@ -1254,7 +1254,8 @@ and private parseArrayLiteral state = parseProduction {
 }
 
 and private parseMethodValue state start constructor =
-    parseFunctionValue state start None true constructor
+    // A method is no constructor: it has no own `prototype`, `arguments` or `caller`.
+    parseFunctionValue state start None true (fun (name, parameters, body) -> constructor(name, parameters, FunctionInfo.methodStmt :: body))
 
 and private parseFunctionValue state start name uniqueParameters constructor =
     parseFunctionHeaderScope state name false (fun () -> parseTask {
@@ -2370,6 +2371,14 @@ and private parseStmtNested state : Parse<Stmt option> = parseProduction {
 /// Uses a temp to avoid double-evaluating the access expression
 and private emitDefault (makeDecl: string -> Expr -> Stmt) valTmp name accessExpr defaultExpr =
     // var valTmp = accessExpr; var name = valTmp === undefined ? defaultExpr : valTmp
+    // An anonymous function or class default is named after the binding (NamedEvaluation).
+    let isAnonymousDefinition =
+        match defaultExpr with
+        | EFunction(None,_,_) | EAsyncFunction(None,_,_) | EGeneratorFunction(None,_,_)
+        | EArrowFunction _ | EAsyncArrowFunction _ -> true
+        | ECall(EArrowFunction([p],_),[EString ""]) -> p = ClassExpressionName
+        | _ -> false
+    let defaultExpr = if isAnonymousDefinition then intrinsicCall NamedEvaluation [EString name; defaultExpr] else defaultExpr
     [ makeDecl valTmp accessExpr
       makeDecl name (ETernary(EBinary(StrictEq, EVar valTmp, EUndefined), defaultExpr, EVar valTmp)) ]
 
@@ -3020,7 +3029,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             if eager then
                 // Class code is strict: a method called without a receiver sees `this`
                 // undefined, not the global object.
-                let body' = if actualName = "constructor" then body' else SUseStrict :: body'
+                let body' = if actualName = "constructor" then body' else SUseStrict :: FunctionInfo.methodStmt :: body'
                 if privateSymId.IsSome then
                     // Private method or accessor: kept in the object's (or for a static one,
                     // the class's) hidden storage, see Intrinsic.PrivateDefine.

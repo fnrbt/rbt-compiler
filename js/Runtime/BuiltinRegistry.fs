@@ -8999,7 +8999,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let packed = int64 (load32i a)
                     if ((packed >>> 8) &&& 0xFFL) = 0x42L then
                         let idx = (int64 (load32i(a + 4L))) >>> 3
-                        if idx >= 0L then len <- int64 (load32i(fnMetaTableBase + idx * 16L))
+                        if idx >= 0L then len <- int64 (load32i(fnMetaTableBase + idx * 16L)) &&& 0xFFFFL
                     else
                         // A negative Smi (int32): -(8 * (payload + 1)) + 1; length = payload >> 1.
                         let meta = (int64 (load32i(a + 16L))) &&& 0xFFFFFFFFL
@@ -10272,6 +10272,42 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         tag <- int64 (load32int abs) &&& 0xFFL
                     tag = 3L || tag = 6L
 
+            /// The dyn-map properties (computed keys) of the object at absPtr: patchMode 1
+            /// freezes them, 0 seals them (their attributes in the aux array, see
+            /// objDictInsert); checkMode 1 / 0 instead answers whether all are already
+            /// frozen / sealed (1) or not (0).
+            let dynMapIntegrity (absPtr: int64) (mode: int64) (check: bool) =
+                let mutable ok = 1L
+                if load8i absPtr = 2L then
+                    let mapRef = int64 ((JsObject.dynMapSlot (JsObject.header absPtr) .*-> fun sl -> sl.Value) |> deref)
+                    if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                        let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                        if int64 (((mapHdr .*-> fun mh -> mh.Packed) |> deref) &&& 0xFFu) = Js.QuoteLang.TypedPtr.Offsets.DynMapTag then
+                            let cap = (int64 ((mapHdr .*-> fun mh -> mh.CapacitySmi) |> deref)) >>> 3
+                            let auxRef = int64 ((mapHdr .*-> fun mh -> mh.Reserved1) |> deref)
+                            let bucketsRef = (mapHdr .*-> fun mh -> mh.Buckets) |> deref
+                            if auxRef <> 0L && (auxRef &&& 7L) = 0L && int32 bucketsRef <> 0 then
+                                let aux = Arr.open_ (Val (int32 auxRef))
+                                let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> (Arr.open_ (Val bucketsRef))) cap
+                                if Arr.length aux >= cap then
+                                    let mutable i = 0L
+                                    while i < cap do
+                                        let k = int64 (((entries .@. i) .*-> fun e -> e.Key) |> deref)
+                                        let v = int64 (((entries .@. i) .*-> fun e -> e.Value) |> deref)
+                                        if k <> 0L && v <> 7L then
+                                            let raw = int64 (Arr.get aux i)
+                                            let packed = if (raw &&& 7L) = 1L then raw >>> 3 else 7L
+                                            let flags = packed &&& 0x7FL
+                                            let isAccessor = (flags &&& 0x18L) <> 0L
+                                            let cleared = if mode = 1L && not isAccessor then 5L else 4L
+                                            if check then
+                                                if (flags &&& cleared) <> 0L then ok <- 0L
+                                            elif (flags &&& cleared) <> 0L then
+                                                let newPacked = (packed &&& ~~~0x7FL) ||| (flags &&& ~~~cleared)
+                                                Arr.set aux i (Val (int32 ((newPacked <<< 3) ||| 1L)))
+                                        i <- i + 1L
+                ok
+
             let copyWithPatchedProps (absPtr: int64) (curHdrAddr: int64) (patchMode: int64) =
                 let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                 let curHdr = Shape.header curHdrAddr
@@ -10345,6 +10381,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     dstJ <- dstJ + 1L
                     i <- i + 1L
                 store32i(absPtr + 4L) (int32 newShapeId) |> ignore
+                dynMapIntegrity absPtr patchMode false |> ignore
 
             let checkFrozenLike (absPtr: int64) (sealMode: int64) =
                 let curHdr = Shape.header (shapeHeaderAddrFor absPtr)
@@ -10383,7 +10420,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 ok <- 0L
                     bj <- bj + 1L
                     i <- i + 1L
-                if ok = 0L then
+                if ok = 0L || dynMapIntegrity absPtr (1L - sealMode) true = 0L then
                     4
                 else
                     let flags = int64 (Shape.flagsPtr (Shape.header (shapeHeaderAddrFor absPtr)) |> deref)

@@ -758,6 +758,9 @@ let private lowerCall r scope callee args = seq {
             yield CollectValues(scope,args)
             r.V <- JIR.ECall(fn,Some receiver,r.Values,JIR.CallKind.Plain,false)
     | AST.EIntrinsic AST.CallWithThis,_ -> unsupported "Intrinsic.CallWithThis needs a callee and a receiver"
+    | AST.EIntrinsic AST.NamedEvaluation,[AST.EString name;definition] ->
+        yield Named(scope,name,definition)
+    | AST.EIntrinsic AST.NamedEvaluation,_ -> unsupported "Intrinsic.NamedEvaluation needs a name and a definition"
     | AST.EIndex(obj,AST.EPrivateSymbol i),_ ->
         // obj.#m(args): the receiver is evaluated once, then the member read, then the
         // arguments.
@@ -943,6 +946,7 @@ let private lowerComplexValue r scope expr = seq {
 let private lowerFunction r enclosingScope kind isArrow name (selfBinding: string option) parameters body = seq {
     let funcId = enclosingScope.Ids.Function()
     let prologueLength = AST.FunctionInfo.parameterPrologueLength body
+    let isMethod = AST.FunctionInfo.isMethod body
     let (formalLength, sourceId, sourceStart, sourceEnd, body) = AST.FunctionInfo.extract body
     let positional, rest = splitParameters parameters
     let inheritedLexical = enclosingScope.Lexical
@@ -1018,6 +1022,8 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
         Body = loweredBody
         PrologueLength = loweredPrologueLength
         IsStrict = bodyScope.IsStrict
+        IsArrow = isArrow
+        IsMethod = isMethod
         FormalLength = (if formalLength >= 0 then formalLength else positional.Length)
         SourceId = sourceId
         SourceStart = sourceStart

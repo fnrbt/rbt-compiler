@@ -86,7 +86,8 @@ let lookup (idx: int) : int64 =
 // Per-function metadata of page (baseline) functions, indexed by FuncIdx like the
 // table above: 16 bytes per slot, [formalLength:int32][sourceLength:int32]
 // [sourceAddress:int64]. `formalLength` is the spec `length` (parameters before the
-// first default / rest); the source fields are the function's text (UTF-16 code
+// first default / rest) in its low 16 bits; above them metaNoPrototype /
+// metaSloppyOrdinary say which own properties the function has; the source fields are the function's text (UTF-16 code
 // units) for Function.prototype.toString (0 / 0 when there is none). Written once when the
 // function's slot is allocated (BaselineV4.compileFunctionBody); read by the
 // `fn_meta` builtin. Nothing is paid per call or per closure creation.
@@ -156,6 +157,13 @@ let private materializeSource (entry: SourceEntry) =
         entry.Text <- null
 
 /// Record the metadata of the function in slot `idx`. `sourceId` < 0: no source text.
+/// Bit of the formalLength word: the function has no own `prototype` (an arrow, a
+/// method that is not a generator, an async function). Clear in a word no one set.
+let metaNoPrototype = 0x10000
+/// Bit of the formalLength word: a sloppy ordinary function, with own `arguments`
+/// and `caller` (null, non-writable, non-enumerable, non-configurable).
+let metaSloppyOrdinary = 0x20000
+
 let setMeta (idx: int) (formalLength: int) (sourceId: int) (startChar: int) (endChar: int) =
     if idx >= 0 && idx < metaCapacity then
         let p = metaPtr + nativeint (int64 idx * 16L)

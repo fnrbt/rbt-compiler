@@ -410,6 +410,13 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
         let ctorSlotIdx = 1  // slot index (slot 0 = __proto__, slot 1 = constructor)
         let ctorFlags = 0x85  // 0x80 (flags-present) | 5 (writable+configurable, not enumerable)
         Marshal.WriteInt32(ctorSlotAddr, ctorSlotIdx ||| (ctorFlags <<< 16))
+    // Patch FuncProtoCompanionShape: a function's lazily made `prototype` is writable,
+    // not enumerable, not configurable (flags 1, raw 0x81); slot 0.
+    let funcProtoCompId = shapeRegistry.FuncProtoCompanionShape.Id
+    let funcProtoCompTableIndex = funcProtoCompId >>> 8
+    if funcProtoCompTableIndex >= int64 currentCount then
+        let descAddr = nativeint (shapeTableBase + funcProtoCompTableIndex * int64 ShapeDescriptorSize)
+        Marshal.WriteInt32(descAddr + 24n, 0 ||| (0x81 <<< 16))
 
     // Update ShapeTableBase and ShapeCount in context buffer.
     // ShapeCount must be at least nextCounter (highest managed index + 1) so JIT

@@ -4627,7 +4627,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                             if perfEnabled then
                                 store64i objSetPropNamedCrossDynHitsCounterAddr (load64i objSetPropNamedCrossDynHitsCounterAddr + 1L) |> ignore
-                            int64 (objDynMapSet liveObjOff liveNameStr value)
+                            // A read-only data entry (Object.freeze, defineProperty) keeps its value.
+                            let entryFlags = objDynMapGetFlags liveObjOff liveNameStr
+                            if entryFlags >= 0L && (entryFlags &&& 25L) = 0L then int64 value
+                            else int64 (objDynMapSet liveObjOff liveNameStr value)
                         else
                             objSetNamedObjectPropAfterOwnMiss liveObjOff liveNameStr value
                     else
@@ -5434,6 +5437,7 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
     let companionObjSize = (8L + companionSlots * 4L + 7L) &&& ~~~7L
     let prototypeHash = hashPropertyName "prototype"
     let shapeAllocFunctionPrototypeCounterAddr = shapeAllocFunctionPrototypeAddr
+    let fnMetaTableBase = Js.Runtime.FuncTable.metaBaseAddress
     let quot = <@
         fun (obj: Val) ->
             let extend32 (raw: int64) =
@@ -5470,74 +5474,161 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                 store64i(ctxAddr + propertyLookupFoundOffset) found |> ignore
                 value
 
-            let hb = load64i(ctxAddr + heapBaseOffset)
-            let mutable absPtr = int64 obj + hb
-            let mutable heapTag = int64 (load32int absPtr) &&& 0xFFL
-            while heapTag = 7L do
-                let fwd = int64 (load32i(absPtr + 4L))
-                absPtr <- fwd + hb
-                heapTag <- int64 (load32int absPtr) &&& 0xFFL
-            let companionRaw0 = load32i(absPtr + 8L)
-            let mutable companionRaw = companionRaw0
-            let mutable companionAbs = 0L
-            let mutable companionTag = -1L
-            if ((int64 companionRaw) &&& 7L) = 0L && (int64 companionRaw) <> 0L then
-                companionAbs <- (int64 companionRaw) + hb
-                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
-                while companionTag = 7L do
-                    companionRaw <- load32i(companionAbs + 4L)
-                    store32i(absPtr + 8L) (int32 companionRaw) |> ignore
+            // A page function that is no constructor (an arrow, a method, an async
+            // function: FuncTable.metaNoPrototype) has no own `prototype`.
+            let mutable gateAbs = int64 obj + load64i(ctxAddr + heapBaseOffset)
+            while (int64 (load32int gateAbs) &&& 0xFFL) = 7L do
+                gateAbs <- int64 (load32i(gateAbs + 4L)) + load64i(ctxAddr + heapBaseOffset)
+            let gatePacked = int64 (load32int gateAbs)
+            let noPrototype =
+                if (gatePacked &&& 0xFFL) = 3L && ((gatePacked >>> 8) &&& 0xFFL) = 0x42L && ((gatePacked >>> 16) &&& 0xFFFFL) < 6L then
+                    let idx = (int64 (load32i (gateAbs + 4L))) >>> 3
+                    idx >= 0L && (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaNoPrototype) <> 0L
+                else false
+            if noPrototype then
+                store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                Val 3
+            else
+                let hb = load64i(ctxAddr + heapBaseOffset)
+                let mutable absPtr = int64 obj + hb
+                let mutable heapTag = int64 (load32int absPtr) &&& 0xFFL
+                while heapTag = 7L do
+                    let fwd = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwd + hb
+                    heapTag <- int64 (load32int absPtr) &&& 0xFFL
+                let companionRaw0 = load32i(absPtr + 8L)
+                let mutable companionRaw = companionRaw0
+                let mutable companionAbs = 0L
+                let mutable companionTag = -1L
+                if ((int64 companionRaw) &&& 7L) = 0L && (int64 companionRaw) <> 0L then
                     companionAbs <- (int64 companionRaw) + hb
                     companionTag <- int64 (load32int companionAbs) &&& 0xFFL
-            let existingProto =
-                if ((int64 companionRaw) &&& 7L) = 0L && (int64 companionRaw) <> 0L then
-                    if companionTag = 2L then
-                        // Function constructors have an own `prototype` property.
-                        // Static constructor inheritance should not make an
-                        // inherited prototype suppress lazy creation here.
-                        getOwnObjectPropByHash companionAbs prototypeHash
+                    while companionTag = 7L do
+                        companionRaw <- load32i(companionAbs + 4L)
+                        store32i(absPtr + 8L) (int32 companionRaw) |> ignore
+                        companionAbs <- (int64 companionRaw) + hb
+                        companionTag <- int64 (load32int companionAbs) &&& 0xFFL
+                let existingProto =
+                    if ((int64 companionRaw) &&& 7L) = 0L && (int64 companionRaw) <> 0L then
+                        if companionTag = 2L then
+                            // Function constructors have an own `prototype` property.
+                            // Static constructor inheritance should not make an
+                            // inherited prototype suppress lazy creation here.
+                            getOwnObjectPropByHash companionAbs prototypeHash
+                        else
+                            store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                            Val 3
                     else
                         store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                         Val 3
-                else
-                    store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                    Val 3
-            if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L && int32 existingProto <> 0 then
-                let mutable existingProtoLive = existingProto
-                if (int32 existingProtoLive &&& 7) = 0 then
-                    let mutable existingProtoAbs0 = int64 existingProtoLive + hb
-                    let mutable existingProtoTag0 = int64 (load32int existingProtoAbs0) &&& 0xFFL
-                    while existingProtoTag0 = 7L do
-                        existingProtoLive <- load32i(existingProtoAbs0 + 4L)
-                        existingProtoAbs0 <- int64 existingProtoLive + hb
-                        existingProtoTag0 <- int64 (load32int existingProtoAbs0) &&& 0xFFL
-                let existingProtoIsSelfNameString =
+                if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L && int32 existingProto <> 0 then
+                    let mutable existingProtoLive = existingProto
                     if (int32 existingProtoLive &&& 7) = 0 then
-                        let existingProtoAbs = int64 existingProtoLive + hb
-                        if (int64 (load32int existingProtoAbs) &&& 0xFFL) = 1L then
-                            let ps = Str.open_ (Val (int32 existingProtoLive))
-                            Str.length ps = 9L &&
-                            Str.get ps 0L = 0x70L &&
-                            Str.get ps 1L = 0x72L &&
-                            Str.get ps 2L = 0x6FL &&
-                            Str.get ps 3L = 0x74L &&
-                            Str.get ps 4L = 0x6FL &&
-                            Str.get ps 5L = 0x74L &&
-                            Str.get ps 6L = 0x79L &&
-                            Str.get ps 7L = 0x70L &&
-                            Str.get ps 8L = 0x65L
+                        let mutable existingProtoAbs0 = int64 existingProtoLive + hb
+                        let mutable existingProtoTag0 = int64 (load32int existingProtoAbs0) &&& 0xFFL
+                        while existingProtoTag0 = 7L do
+                            existingProtoLive <- load32i(existingProtoAbs0 + 4L)
+                            existingProtoAbs0 <- int64 existingProtoLive + hb
+                            existingProtoTag0 <- int64 (load32int existingProtoAbs0) &&& 0xFFL
+                    let existingProtoIsSelfNameString =
+                        if (int32 existingProtoLive &&& 7) = 0 then
+                            let existingProtoAbs = int64 existingProtoLive + hb
+                            if (int64 (load32int existingProtoAbs) &&& 0xFFL) = 1L then
+                                let ps = Str.open_ (Val (int32 existingProtoLive))
+                                Str.length ps = 9L &&
+                                Str.get ps 0L = 0x70L &&
+                                Str.get ps 1L = 0x72L &&
+                                Str.get ps 2L = 0x6FL &&
+                                Str.get ps 3L = 0x74L &&
+                                Str.get ps 4L = 0x6FL &&
+                                Str.get ps 5L = 0x74L &&
+                                Str.get ps 6L = 0x79L &&
+                                Str.get ps 7L = 0x70L &&
+                                Str.get ps 8L = 0x65L
+                            else
+                                false
                         else
                             false
+                    if existingProtoIsSelfNameString then
+                        // Bounded and unchecked: this builtin sits under ordinary property
+                        // reads, which must not collect. The nursery reserve covers it.
+                        let pcap = 16L
+                        let ppropsBytes = (4L + pcap * 4L + 7L) &&& ~~~7L
+                        let protoTotal = 24L + ppropsBytes
+                        let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
+                        store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + protoTotal) |> ignore
+                        let objProtoVal = load64i(ctxAddr + objectProtoOffset)
+                        let mutable ctorAbs = int64 obj + hb
+                        let mutable ctorTag = int64 (load32int ctorAbs) &&& 0xFFL
+                        while ctorTag = 7L do
+                            let fwd = int64 (load32i(ctorAbs + 4L))
+                            ctorAbs <- fwd + hb
+                            ctorTag <- int64 (load32int ctorAbs) &&& 0xFFL
+                        let ctorObj = heapRef ctorAbs
+                        let protoPropsAddr = protoAllocPtr + 24L
+                        store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
+                        store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId) |> ignore
+                        store32i (protoAllocPtr + 8L) (int32 (heapRef protoPropsAddr)) |> ignore
+                        store32i (protoAllocPtr + 12L) 0 |> ignore
+                        store32i (protoAllocPtr + 16L) 0 |> ignore
+                        store32i protoPropsAddr (int32 (8L ||| (0x42L <<< 8) ||| (pcap <<< 16))) |> ignore
+                        let mutable pzi = 4L
+                        while pzi < 4L + pcap * 4L do
+                            store32i (protoPropsAddr + pzi) 0 |> ignore
+                            pzi <- pzi + 4L
+                        if objProtoVal <> 0L && (objProtoVal &&& 7L) = 0L then
+                            store32i (protoPropsAddr + 4L) (int32 objProtoVal) |> ignore
+                        else
+                            store32i (protoPropsAddr + 4L) 2 |> ignore
+                        store32i (protoPropsAddr + 8L) (int32 ctorObj) |> ignore  // props[1] = constructor
+                        let protoObj = heapRef protoAllocPtr
+                        store64i(ctxAddr + prototypeRootOffset) protoObj |> ignore
+                        let liveProtoObj = Val (int32 (load64i(ctxAddr + prototypeRootOffset)))
+                        let mutable companionLive = companionRaw
+                        let mutable companionLiveAbs = int64 companionLive + hb
+                        let mutable companionLiveTag = int64 (load32int companionLiveAbs) &&& 0xFFL
+                        while companionLiveTag = 7L do
+                            companionLive <- load32i(companionLiveAbs + 4L)
+                            store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
+                            companionLiveAbs <- int64 companionLive + hb
+                            companionLiveTag <- int64 (load32int companionLiveAbs) &&& 0xFFL
+                        if companionLiveTag = 2L then
+                            let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                            let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
+                            let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
+                            let companionPropCount = int64 (Shape.propCountPtr (Shape.header companionDescHdr) |> deref)
+                            let mutable pblk = companionDescHdr
+                            let mutable pbj = 0L
+                            let mutable pi = 0L
+                            let mutable patchedPrototype = 0L
+                            while pi < companionPropCount && patchedPrototype = 0L do
+                                if pbj >= maxPB then
+                                    pblk <- load64i(pblk + shapeHeaderSize + maxPB * propDescSize)
+                                    pbj <- 0L
+                                let pd = pblk + shapeHeaderSize + pbj * propDescSize
+                                if load64i(pd + descNameHashOffset) = prototypeHash then
+                                    let psi = (int64 (load32int(pd + descSlotIndexOffset))) &&& 0xFFFFL
+                                    store32i(int64 (load32i(companionLiveAbs + 8L)) + hb + 4L + psi * 4L) (int32 liveProtoObj) |> ignore
+                                    patchedPrototype <- 1L
+                                pbj <- pbj + 1L
+                                pi <- pi + 1L
+                            if patchedPrototype = 0L then
+                                objDynMapSet companionLive prototypeName liveProtoObj |> ignore
+                        store64i(ctxAddr + prototypeRootOffset) 0L |> ignore
+                        liveProtoObj
                     else
-                        false
-                if existingProtoIsSelfNameString then
-                    // Bounded and unchecked: this builtin sits under ordinary property
-                    // reads, which must not collect. The nursery reserve covers it.
+                        existingProtoLive
+                else
                     let pcap = 16L
                     let ppropsBytes = (4L + pcap * 4L + 7L) &&& ~~~7L
                     let protoTotal = 24L + ppropsBytes
+                    let ccap = 16L
+                    let cpropsBytes = (4L + ccap * 4L + 7L) &&& ~~~7L
+                    let needsCompanion = ((int64 companionRaw) &&& 7L) <> 0L || (int64 companionRaw) = 0L
+                    // Bounded and unchecked, like the branch above: the prototype and (when
+                    // there is none) the companion, one block.
                     let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
-                    store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + protoTotal) |> ignore
+                    store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + (if needsCompanion then protoTotal + 24L + cpropsBytes else protoTotal)) |> ignore
                     let objProtoVal = load64i(ctxAddr + objectProtoOffset)
                     let mutable ctorAbs = int64 obj + hb
                     let mutable ctorTag = int64 (load32int ctorAbs) &&& 0xFFL
@@ -5563,140 +5654,78 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                         store32i (protoPropsAddr + 4L) 2 |> ignore
                     store32i (protoPropsAddr + 8L) (int32 ctorObj) |> ignore  // props[1] = constructor
                     let protoObj = heapRef protoAllocPtr
-                    store64i(ctxAddr + prototypeRootOffset) protoObj |> ignore
-                    let liveProtoObj = Val (int32 (load64i(ctxAddr + prototypeRootOffset)))
-                    let mutable companionLive = companionRaw
-                    let mutable companionLiveAbs = int64 companionLive + hb
-                    let mutable companionLiveTag = int64 (load32int companionLiveAbs) &&& 0xFFL
-                    while companionLiveTag = 7L do
-                        companionLive <- load32i(companionLiveAbs + 4L)
-                        store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
-                        companionLiveAbs <- int64 companionLive + hb
-                        companionLiveTag <- int64 (load32int companionLiveAbs) &&& 0xFFL
-                    if companionLiveTag = 2L then
-                        let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
-                        let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
-                        let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
-                        let companionPropCount = int64 (Shape.propCountPtr (Shape.header companionDescHdr) |> deref)
-                        let mutable pblk = companionDescHdr
-                        let mutable pbj = 0L
-                        let mutable pi = 0L
-                        let mutable patchedPrototype = 0L
-                        while pi < companionPropCount && patchedPrototype = 0L do
-                            if pbj >= maxPB then
-                                pblk <- load64i(pblk + shapeHeaderSize + maxPB * propDescSize)
-                                pbj <- 0L
-                            let pd = pblk + shapeHeaderSize + pbj * propDescSize
-                            if load64i(pd + descNameHashOffset) = prototypeHash then
-                                let psi = (int64 (load32int(pd + descSlotIndexOffset))) &&& 0xFFFFL
-                                store32i(int64 (load32i(companionLiveAbs + 8L)) + hb + 4L + psi * 4L) (int32 liveProtoObj) |> ignore
-                                patchedPrototype <- 1L
-                            pbj <- pbj + 1L
-                            pi <- pi + 1L
-                        if patchedPrototype = 0L then
-                            objDynMapSet companionLive prototypeName liveProtoObj |> ignore
-                    store64i(ctxAddr + prototypeRootOffset) 0L |> ignore
-                    liveProtoObj
-                else
-                    existingProtoLive
-            else
-                let pcap = 16L
-                let ppropsBytes = (4L + pcap * 4L + 7L) &&& ~~~7L
-                let protoTotal = 24L + ppropsBytes
-                let ccap = 16L
-                let cpropsBytes = (4L + ccap * 4L + 7L) &&& ~~~7L
-                let needsCompanion = ((int64 companionRaw) &&& 7L) <> 0L || (int64 companionRaw) = 0L
-                // Bounded and unchecked, like the branch above: the prototype and (when
-                // there is none) the companion, one block.
-                let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
-                store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + (if needsCompanion then protoTotal + 24L + cpropsBytes else protoTotal)) |> ignore
-                let objProtoVal = load64i(ctxAddr + objectProtoOffset)
-                let mutable ctorAbs = int64 obj + hb
-                let mutable ctorTag = int64 (load32int ctorAbs) &&& 0xFFL
-                while ctorTag = 7L do
-                    let fwd = int64 (load32i(ctorAbs + 4L))
-                    ctorAbs <- fwd + hb
-                    ctorTag <- int64 (load32int ctorAbs) &&& 0xFFL
-                let ctorObj = heapRef ctorAbs
-                let protoPropsAddr = protoAllocPtr + 24L
-                store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
-                store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId) |> ignore
-                store32i (protoAllocPtr + 8L) (int32 (heapRef protoPropsAddr)) |> ignore
-                store32i (protoAllocPtr + 12L) 0 |> ignore
-                store32i (protoAllocPtr + 16L) 0 |> ignore
-                store32i protoPropsAddr (int32 (8L ||| (0x42L <<< 8) ||| (pcap <<< 16))) |> ignore
-                let mutable pzi = 4L
-                while pzi < 4L + pcap * 4L do
-                    store32i (protoPropsAddr + pzi) 0 |> ignore
-                    pzi <- pzi + 4L
-                if objProtoVal <> 0L && (objProtoVal &&& 7L) = 0L then
-                    store32i (protoPropsAddr + 4L) (int32 objProtoVal) |> ignore
-                else
-                    store32i (protoPropsAddr + 4L) 2 |> ignore
-                store32i (protoPropsAddr + 8L) (int32 ctorObj) |> ignore  // props[1] = constructor
-                let protoObj = heapRef protoAllocPtr
-                let mutable resultProtoObj = Val (int32 protoObj)
-                let companionObj =
-                    let existingCompanion = (int64 companionRaw)
-                    if (existingCompanion &&& 7L) = 0L && existingCompanion <> 0L then
-                        Val (int32 existingCompanion)
-                    else
-                        let compAllocPtr = protoAllocPtr + protoTotal
-                        let compPropsAddr = compAllocPtr + 24L
-                        store32i compAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
-                        store32i (compAllocPtr + 4L) (int32 funcProtoCompShapeId) |> ignore
-                        store32i (compAllocPtr + 8L) (int32 (heapRef compPropsAddr)) |> ignore
-                        store32i (compAllocPtr + 12L) 0 |> ignore
-                        store32i (compAllocPtr + 16L) 0 |> ignore
-                        store32i compPropsAddr (int32 (8L ||| (0x42L <<< 8) ||| (ccap <<< 16))) |> ignore
-                        let mutable czi = 4L
-                        while czi < 4L + ccap * 4L do
-                            store32i (compPropsAddr + czi) 0 |> ignore
-                            czi <- czi + 4L
-                        store32i (compPropsAddr + 4L) (int32 protoObj) |> ignore
-                        let compObj = toOffset compAllocPtr
-                        store32i(ctorAbs + 8L) (int32 compObj) |> ignore
-                        compObj
-                if int32 companionObj <> 0 && (int32 companionObj &&& 7) = 0 && int64 companionObj = int64 (load32i(ctorAbs + 8L)) && int64 companionObj <> (int64 companionRaw0) then
-                    ()
-                elif int32 companionObj <> 0 && (int32 companionObj &&& 7) = 0 then
-                    store64i(ctxAddr + prototypeRootOffset) protoObj |> ignore
-                    let mutable companionLive = companionObj
-                    let mutable companionLiveAbs = int64 companionLive + hb
-                    let mutable companionLiveTag = int64 (load32int companionLiveAbs) &&& 0xFFL
-                    while companionLiveTag = 7L do
-                        companionLive <- load32i(companionLiveAbs + 4L)
-                        store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
-                        companionLiveAbs <- int64 companionLive + hb
-                        companionLiveTag <- int64 (load32int companionLiveAbs) &&& 0xFFL
-                    if companionLiveTag = 2L then
-                        let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
-                        let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
-                        let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
-                        let companionPropCount = int64 (Shape.propCountPtr (Shape.header companionDescHdr) |> deref)
-                        let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
-                        store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
-                        store64i shapeAllocFunctionPrototypeCounterAddr (load64i shapeAllocFunctionPrototypeCounterAddr + 1L) |> ignore
-                        let newShapeId = (newShapeCounter <<< 8) ||| 2L
-                        let newDescAddr = shapeTableBase2 + newShapeCounter * shapeDescSize
-                        objSetNamedObjectPropInitNewShape companionDescHdr newDescAddr companionPropCount |> ignore
-                        let newSlotIdx =
-                            objSetNamedObjectPropFillNewShape
-                                companionDescHdr
-                                newDescAddr
-                                companionPropCount
-                                prototypeHash
-                                prototypeName
-                        companionLive <- objSetNamedObjectPropEnsureCapacity companionLive newSlotIdx
-                        if companionLive <> companionObj then
+                    let mutable resultProtoObj = Val (int32 protoObj)
+                    let companionObj =
+                        let existingCompanion = (int64 companionRaw)
+                        if (existingCompanion &&& 7L) = 0L && existingCompanion <> 0L then
+                            Val (int32 existingCompanion)
+                        else
+                            let compAllocPtr = protoAllocPtr + protoTotal
+                            let compPropsAddr = compAllocPtr + 24L
+                            store32i compAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
+                            store32i (compAllocPtr + 4L) (int32 funcProtoCompShapeId) |> ignore
+                            store32i (compAllocPtr + 8L) (int32 (heapRef compPropsAddr)) |> ignore
+                            store32i (compAllocPtr + 12L) 0 |> ignore
+                            store32i (compAllocPtr + 16L) 0 |> ignore
+                            store32i compPropsAddr (int32 (8L ||| (0x42L <<< 8) ||| (ccap <<< 16))) |> ignore
+                            let mutable czi = 4L
+                            while czi < 4L + ccap * 4L do
+                                store32i (compPropsAddr + czi) 0 |> ignore
+                                czi <- czi + 4L
+                            store32i (compPropsAddr + 4L) (int32 protoObj) |> ignore
+                            let compObj = toOffset compAllocPtr
+                            store32i(ctorAbs + 8L) (int32 compObj) |> ignore
+                            compObj
+                    if int32 companionObj <> 0 && (int32 companionObj &&& 7) = 0 && int64 companionObj = int64 (load32i(ctorAbs + 8L)) && int64 companionObj <> (int64 companionRaw0) then
+                        ()
+                    elif int32 companionObj <> 0 && (int32 companionObj &&& 7) = 0 then
+                        store64i(ctxAddr + prototypeRootOffset) protoObj |> ignore
+                        let mutable companionLive = companionObj
+                        let mutable companionLiveAbs = int64 companionLive + hb
+                        let mutable companionLiveTag = int64 (load32int companionLiveAbs) &&& 0xFFL
+                        while companionLiveTag = 7L do
+                            companionLive <- load32i(companionLiveAbs + 4L)
                             store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
-                        let liveProtoObj = Val (int32 (load64i(ctxAddr + prototypeRootOffset)))
-                        objSetNamedObjectPropCommit liveProtoObj companionLive companionLive newShapeId newSlotIdx |> ignore
-                        objSetNamedObjectPropRecordTransition companionDescHdr 0L companionPropCount prototypeHash newShapeCounter |> ignore
-                        resultProtoObj <- liveProtoObj
-                    store64i(ctxAddr + prototypeRootOffset) 0L |> ignore
-                store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                resultProtoObj
+                            companionLiveAbs <- int64 companionLive + hb
+                            companionLiveTag <- int64 (load32int companionLiveAbs) &&& 0xFFL
+                        if companionLiveTag = 2L then
+                            let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                            let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
+                            let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
+                            let companionPropCount = int64 (Shape.propCountPtr (Shape.header companionDescHdr) |> deref)
+                            let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
+                            store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
+                            store64i shapeAllocFunctionPrototypeCounterAddr (load64i shapeAllocFunctionPrototypeCounterAddr + 1L) |> ignore
+                            let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                            let newDescAddr = shapeTableBase2 + newShapeCounter * shapeDescSize
+                            objSetNamedObjectPropInitNewShape companionDescHdr newDescAddr companionPropCount |> ignore
+                            let newSlotIdx =
+                                objSetNamedObjectPropFillNewShape
+                                    companionDescHdr
+                                    newDescAddr
+                                    companionPropCount
+                                    prototypeHash
+                                    prototypeName
+                            // `prototype` is writable, not enumerable, not configurable (flags 1):
+                            // the transition is recorded as defineProperty records one with those
+                            // flags, so an ordinary `o.prototype = v` never takes it.
+                            let mutable pBlk = Shape.header newDescAddr
+                            let mutable pJ = companionPropCount
+                            while pJ >= maxPB do
+                                pBlk <- Shape.nextBlockPtr pBlk |> deref |> Shape.header
+                                pJ <- pJ - maxPB
+                            ShapeProp.slotIndexPtr (Shape.propPtr pBlk pJ) *<- int32 ((newSlotIdx &&& 0xFFFFL) ||| (0x81L <<< 16))
+                            companionLive <- objSetNamedObjectPropEnsureCapacity companionLive newSlotIdx
+                            if companionLive <> companionObj then
+                                store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
+                            let liveProtoObj = Val (int32 (load64i(ctxAddr + prototypeRootOffset)))
+                            objSetNamedObjectPropCommit liveProtoObj companionLive companionLive newShapeId newSlotIdx |> ignore
+                            let prototypeTransitionHash = prototypeHash ^^^ ((1L + 1L) * 1099511628211L) ^^^ 0x51D7348D2B3BL
+                            objSetNamedObjectPropRecordTransition companionDescHdr 0L companionPropCount prototypeTransitionHash newShapeCounter |> ignore
+                            resultProtoObj <- liveProtoObj
+                        store64i(ctxAddr + prototypeRootOffset) 0L |> ignore
+                    store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                    resultProtoObj
     @>
     defineBuiltin "objGetFunctionPrototype" quot.Raw
 
@@ -12557,6 +12586,7 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
 /// mode bit 0: include non-enumerable keys; mode bit 1: symbol keys instead of string keys.
 let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
     let fnIntrinsicDeletedSlot = Js.QuoteLang.JsHeap.HiddenSlot.fnIntrinsicDeleted
+    let fnMetaTableBase = Js.Runtime.FuncTable.metaBaseAddress
     let symbolIdCounterOffsetK =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolIdCounter * 8L
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
@@ -13199,17 +13229,33 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                 elif n = 6L && Str.get s 0L = 0x6CL && Str.get s 1L = 0x65L && Str.get s 2L = 0x6EL && Str.get s 3L = 0x67L && Str.get s 4L = 0x74L && Str.get s 5L = 0x68L then 2L
                 else 0L
 
-        /// The own string keys of a function, given the keys of its companion: every
-        /// function has `length` and `name` (listed first unless the companion holds a
-        /// redefinition, which keeps its place).
+        /// The own-property bits of a page function: 4, with FuncTable.metaNoPrototype >>> 16 = 1
+        /// and metaSloppyOrdinary >>> 16 = 2; 0 for any other function.
+        let ownkeys_fnOwnBits (fnVal: Val) =
+            let bits = ownkeys_liveBits (int64 fnVal)
+            if bits = 0L || (bits &&& 7L) <> 0L then 0L
+            else
+                let a = bits + QMarkers.heapBase()
+                let packed = int64 (load32i a)
+                if load8i a = 3L && ((packed >>> 8) &&& 0xFFL) = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then
+                    let idx = (int64 (load32i (a + 4L))) >>> 3
+                    if idx >= 0L then 4L ||| ((int64 (load32i (fnMetaTableBase + idx * 16L)) >>> 16) &&& 3L) else 0L
+                else 0L
+
+        /// The own string keys of a function, given the keys of its companion (`prototype`
+        /// first when it holds one): `length`, `name`, then for a sloppy ordinary function
+        /// `arguments` and `caller`, then `prototype` (a constructor or generator has one
+        /// before it is first read), then the rest; a redefined `length` / `name` keeps
+        /// its place, a deleted one is not listed (HiddenSlot.fnIntrinsicDeleted).
         let ownkeys_withFunctionMeta (fnVal: Val) (keysVal: Val) (visited: Val) =
-            // A deleted intrinsic `name` / `length` is not listed (HiddenSlot.fnIntrinsicDeleted).
             let deletedBits0 = int64 (hidden_slot_get fnVal fnIntrinsicDeletedSlot)
             let deletedBits = if (deletedBits0 &&& 7L) = 1L then deletedBits0 >>> 3 else 0L
+            let ownBits = ownkeys_fnOwnBits fnVal
             let keys0 = Arr.open_ (keysVal)
             let n = Arr.length keys0
             let mutable hasLength = (deletedBits >>> 1) &&& 1L
             let mutable hasName = deletedBits &&& 1L
+            let mutable hasPrototype = 0L
             let mutable i = 0L
             while i < n do
                 let k = Arr.get keys0 i
@@ -13217,16 +13263,23 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                     let kind = ownkeys_functionMetaKind k
                     if kind = 2L then hasLength <- 1L
                     elif kind = 1L then hasName <- 1L
+                    elif ownkeys_isFunctionPrototypeName k then hasPrototype <- 1L
                 i <- i + 1L
+            let addArgs = if (ownBits &&& 2L) <> 0L then 1L else 0L
+            let addProto = if (ownBits &&& 4L) <> 0L && (ownBits &&& 1L) = 0L && hasPrototype = 0L then 1L else 0L
             if int32 visited <> 0 then
                 // An enumerable redefinition stays in the stream. Unredefined
                 // virtual names mask farther names just like hidden slots.
                 if hasLength = 0L then ownkeys_markVisited visited (Str.literal "length") |> ignore
                 if hasName = 0L then ownkeys_markVisited visited (Str.literal "name") |> ignore
+                if addArgs <> 0L then
+                    ownkeys_markVisited visited (Str.literal "arguments") |> ignore
+                    ownkeys_markVisited visited (Str.literal "caller") |> ignore
+                if addProto <> 0L then ownkeys_markVisited visited (Str.literal "prototype") |> ignore
                 int64 keysVal
-            elif hasLength <> 0L && hasName <> 0L then (int64 keysVal)
+            elif hasLength <> 0L && hasName <> 0L && addArgs = 0L && addProto = 0L then (int64 keysVal)
             else
-                let extra = (1L - hasLength) + (1L - hasName)
+                let extra = (1L - hasLength) + (1L - hasName) + addArgs * 2L + addProto
                 // GC: `res` is the raw address Arr.create returned (see ownkeys_concatKeys).
                 let res = Arr.create (n + extra)
                 Arr.finish res |> ignore
@@ -13236,6 +13289,13 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                     w <- w + 1L
                 if hasName = 0L then
                     Arr.set res w (Str.literal "name")
+                    w <- w + 1L
+                if addArgs <> 0L then
+                    Arr.set res w (Str.literal "arguments")
+                    Arr.set res (w + 1L) (Str.literal "caller")
+                    w <- w + 2L
+                if addProto <> 0L then
+                    Arr.set res w (Str.literal "prototype")
                     w <- w + 1L
                 let keys = Arr.open_ (keysVal)
                 let mutable j = 0L
@@ -13761,12 +13821,13 @@ let createObjEntriesBuiltin (_ctxAddr: int64) (invokeAccessorGetterAddr: int64) 
 /// is no own property: modes 3 and 4 answer absent for it.
 let createFnMetaLiveBuiltin (fnMetaAddr: int64) : Builtin =
     let fnIntrinsicDeletedSlot = Js.QuoteLang.JsHeap.HiddenSlot.fnIntrinsicDeleted
+    let fnMetaTableBase = Js.Runtime.FuncTable.metaBaseAddress
     let quot = <@
         fun (fn: Val) (which: int64) (key: Val) ->
             let r = callIndirect3 fnMetaAddr (int64 fn) which (int64 key)
             let present = (which = 3L && r <> int64 (mkSmi (-1))) || (which = 4L && r <> 7L)
-            if not present then r
-            else
+            if which <> 3L && which <> 4L then r
+            elif present then
                 // Present only for "name" (4 characters) or "length" (6).
                 let mutable ka = toAbsolute key
                 while load8i ka = 7L do
@@ -13776,6 +13837,41 @@ let createFnMetaLiveBuiltin (fnMetaAddr: int64) : Builtin =
                 if (deleted &&& 7L) = 1L && ((deleted >>> 3) &&& bit) <> 0L then
                     if which = 3L then int64 (mkSmi (-1)) else 7L
                 else r
+            elif (int64 key &&& 7L) <> 0L || int64 key = 0L || (int64 fn &&& 7L) <> 0L || int64 fn = 0L then r
+            else
+                // A page function's own `arguments` / `caller` (sloppy ordinary: null,
+                // nothing writable, enumerable or configurable) and `prototype` before
+                // it is first read (FuncTable.metaNoPrototype / metaSloppyOrdinary).
+                let mutable fa = toAbsolute fn
+                while load8i fa = 7L do
+                    fa <- toAbsolute (load32i (fa + 4L))
+                let packed = int64 (load32i fa)
+                let ownBits =
+                    if load8i fa = 3L && ((packed >>> 8) &&& 0xFFL) = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then
+                        let idx = (int64 (load32i (fa + 4L))) >>> 3
+                        if idx >= 0L then 4L ||| ((int64 (load32i (fnMetaTableBase + idx * 16L)) >>> 16) &&& 3L) else 0L
+                    else 0L
+                if ownBits = 0L then r
+                else
+                    let mutable ka = toAbsolute key
+                    while load8i ka = 7L do
+                        ka <- toAbsolute (load32i (ka + 4L))
+                    if load8i ka <> 1L then r
+                    else
+                        let n = Str.length ka
+                        let isArguments =
+                            n = 9L && Str.get ka 0L = 0x61L && Str.get ka 1L = 0x72L && Str.get ka 2L = 0x67L && Str.get ka 3L = 0x75L
+                            && Str.get ka 4L = 0x6DL && Str.get ka 5L = 0x65L && Str.get ka 6L = 0x6EL && Str.get ka 7L = 0x74L && Str.get ka 8L = 0x73L
+                        let isCaller =
+                            n = 6L && Str.get ka 0L = 0x63L && Str.get ka 1L = 0x61L && Str.get ka 2L = 0x6CL && Str.get ka 3L = 0x6CL
+                            && Str.get ka 4L = 0x65L && Str.get ka 5L = 0x72L
+                        let isPrototype =
+                            n = 9L && Str.get ka 0L = 0x70L && Str.get ka 1L = 0x72L && Str.get ka 2L = 0x6FL && Str.get ka 3L = 0x74L
+                            && Str.get ka 4L = 0x6FL && Str.get ka 5L = 0x74L && Str.get ka 6L = 0x79L && Str.get ka 7L = 0x70L && Str.get ka 8L = 0x65L
+                        if (ownBits &&& 2L) <> 0L && (isArguments || isCaller) then
+                            if which = 3L then int64 (mkSmi 0) else 2L
+                        elif which = 3L && (ownBits &&& 1L) = 0L && isPrototype then int64 (mkSmi 1)
+                        else r
     @>
     defineBuiltin "fn_meta_live" quot.Raw
 
@@ -15209,7 +15305,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     if t0 = 3L || t0 = 7L then
                         let intrinsic = callIndirect3 (load64i fnMetaCellAddr) (int64 obj) 4L (int64 liveNameStr)
                         if intrinsic <> 7L then
-                            foundFlags <- 4L
+                            foundFlags <- (callIndirect3 (load64i fnMetaCellAddr) (int64 obj) 3L (int64 liveNameStr)) >>> 3
                             foundValue <- Val (int32 intrinsic)
 
                 // A RegExp's lastIndex (writable until frozen).

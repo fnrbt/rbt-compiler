@@ -101,6 +101,11 @@ and FuncDef = {
     /// generator object exists; the rest runs on the first `next()`. 0 otherwise.
     PrologueLength: int
     IsStrict: bool
+    /// An arrow function: no own `prototype`, `arguments` or `caller`.
+    IsArrow: bool
+    /// A method (object literal or class member, accessor included): no own
+    /// `prototype` (unless a generator), `arguments` or `caller`.
+    IsMethod: bool
     /// The spec `length`: parameters before the first default / rest parameter
     /// (recorded by the parser; `Parameters` may have been rewritten since).
     FormalLength: int
@@ -207,6 +212,7 @@ let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     | Ast.PrivateGet | Ast.PrivateSet | Ast.PrivateDefine | Ast.PrivateDefineAccessor | Ast.PrivateHas
     | Ast.PrivateNameAlloc | Ast.DerivedConstructorReturn | Ast.CopyDataProperties | Ast.ObjectLiteralProto | Ast.StrictFailure ->
         failwith "private-name and derived-constructor-return intrinsics are realm-intrinsics array entries: JsAstToJsIR reads them from there (realmIntrinsicIndex)"
+    | Ast.NamedEvaluation -> failwith "Intrinsic.NamedEvaluation is a naming form, not a function: JsAstToJsIR lowers its definition under the name"
     | Ast.CallWithThis -> failwith "Intrinsic.CallWithThis is a call form, not a function: JsAstToJsIR lowers it to a call with an explicit this"
 
 /// Canonical FuncId of the top-level program body. Function stamping starts at 1.

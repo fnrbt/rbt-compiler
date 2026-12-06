@@ -769,7 +769,7 @@ let private realizeClassDef (jit: Js.Asm.Jit.JitCompiler) (classDef: Js.Runtime.
     let instanceProtoBits = realizePrototypeDef jit classDef.InstancePrototype
     let ctorBits = realizeValueDef jit classDef.Constructor
     setPrototypeBits ctorBits (classDef.ConstructorPrototype())
-    defineProperty ctorBits { Name = "prototype"; Value = instanceProtoBits; Flags = PropertyFlags.method_ }
+    defineProperty ctorBits { Name = "prototype"; Value = instanceProtoBits; Flags = PropertyFlags.frozen }
     defineProperty instanceProtoBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
     for memberDef in classDef.StaticMembers do
         realizeEntityMember jit ctorBits memberDef
@@ -1010,7 +1010,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installFunctionMetaTable jit
 
 let linkConstructorAndPrototype (ctorBits: int64) (protoBits: int64) =
-    defineProperty ctorBits { Name = "prototype"; Value = protoBits; Flags = PropertyFlags.method_ }
+    defineProperty ctorBits { Name = "prototype"; Value = protoBits; Flags = PropertyFlags.frozen }
     defineProperty protoBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
 
 let publishGlobal (name: string) (valueBits: int64) =

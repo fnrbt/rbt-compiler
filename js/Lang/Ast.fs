@@ -32,6 +32,10 @@ type Intrinsic =
     /// `fn` with an explicit `this` (what `fn.call(thisArg, ...args)` was used for). The
     /// arguments may contain spreads.
     | CallWithThis
+    /// Not a function: `ECall(EIntrinsic NamedEvaluation, [EString name; definition])` is
+    /// `definition`, an anonymous function or class definition, evaluated as bound to
+    /// `name` (it gets that `name`): a destructuring default (`{ f = function () {} }`).
+    | NamedEvaluation
     /// A syntactically direct eval candidate, not a call of a statically known
     /// function. The lowered call compares the resolved value to the realm's eval.
     | DirectEval
@@ -316,6 +320,16 @@ module FunctionInfo =
 
     let private paramsEndText = "\u0001fn-params-end"
 
+    let private methodText = "\u0001fn-method"
+
+    /// The function is a method (object literal or class member, accessor included):
+    /// not a constructor, so it has no own `prototype`, `arguments` or `caller`.
+    let methodStmt : Stmt = SExpr(EString methodText)
+
+    /// Whether `body` (before `extract`) holds the method statement.
+    let isMethod (body: Stmt list) =
+        body |> List.exists (function SExpr(EString text) -> text = methodText | _ -> false)
+
     /// End of the statements that bind the parameters (defaults, destructuring): what
     /// precedes it in the body runs when the function is CALLED, also for a generator.
     let paramsEndStmt : Stmt = SExpr(EString paramsEndText)
@@ -327,7 +341,7 @@ module FunctionInfo =
 
     let private isInfo (stmt: Stmt) =
         match stmt with
-        | SExpr(EString text) -> text.Length > 4 && text.[0] = '\u0001' && (text.StartsWith(lengthPrefix, System.StringComparison.Ordinal) || text.StartsWith(spanPrefix, System.StringComparison.Ordinal) || text = paramsEndText)
+        | SExpr(EString text) -> text.Length > 4 && text.[0] = '\u0001' && (text.StartsWith(lengthPrefix, System.StringComparison.Ordinal) || text.StartsWith(spanPrefix, System.StringComparison.Ordinal) || text = paramsEndText || text = methodText)
         | _ -> false
 
     /// How many statements of `extract`'s result body bind the parameters (0 when the
