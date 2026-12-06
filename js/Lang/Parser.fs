@@ -3116,6 +3116,10 @@ and private forTargetHead state =
     let mutable depth = 0
     let mutable i = state.Pos
     let mutable result = ValueNone
+    // Open `?` of conditionals at depth 0: an `in` between `?` and its `:` is allowed in
+    // a classic init (`a ? b in c : d`); one after the `:` is not (`a ? b : c in d`),
+    // and takes the for-in path, which rejects the conditional as a target.
+    let mutable openConditionals = 0
     while result.IsNone && i < state.Tokens.Length do
         match state.Tokens.[i].Token with
         | TLBracket | TLBrace | TLParen -> depth <- depth + 1
@@ -3123,8 +3127,9 @@ and private forTargetHead state =
             depth <- depth - 1
             if depth < 0 then result <- ValueSome false
         | TSemi when depth = 0 -> result <- ValueSome false
-        // A conditional is no for-in / for-of target; `a ? b in c : d` is a classic init.
-        | TQuestion when depth = 0 -> result <- ValueSome false
+        | TQuestion when depth = 0 -> openConditionals <- openConditionals + 1
+        | TColon when depth = 0 && openConditionals > 0 -> openConditionals <- openConditionals - 1
+        | TIn when depth = 0 && openConditionals > 0 -> ()
         | TOf | TIn when depth = 0 -> result <- ValueSome(i > state.Pos)
         | _ -> ()
         i <- i + 1

@@ -172,10 +172,16 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                     JsHeap.undefined()
 
         /// ToPropertyKey, once per definition (SetFunctionName and the definition share
-        /// it): a string or a symbol as it is, anything else through ToString.
+        /// it): ToPrimitive with hint string, then a string or a symbol as it is, anything
+        /// else through ToString.
         and propertyKey (key: JsHeap.Value) =
             let kind = JsHeap.kind key
-            if kind = JsHeap.ValueKind.string || kind = JsHeap.ValueKind.other then key else JsHeap.toString key
+            if kind = JsHeap.ValueKind.string || kind = JsHeap.ValueKind.other then key
+            else
+                let primitive = JsHeap.coerce_toPrimitive key 2L
+                let primitiveKind = JsHeap.kind primitive
+                if primitiveKind = JsHeap.ValueKind.string || primitiveKind = JsHeap.ValueKind.other then primitive
+                else JsHeap.toString primitive
 
         /// Every method and accessor of a class body, in one call.
         /// SetFunctionName(fn, key): the `name` of an anonymous function defined under a
