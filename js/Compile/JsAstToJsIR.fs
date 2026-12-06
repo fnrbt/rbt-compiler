@@ -639,6 +639,12 @@ let private lowerAssignment r scope lhs rhs = seq {
     | _ -> unsupported "unsupported assignment lhs: %A" lhs
 }
 
+/// `&&=`, `||=`, `??=`: the operator of a logical assignment.
+let private isLogicalOp op =
+    match op with
+    | AST.BinOp.And | AST.BinOp.Or | AST.BinOp.NullCoalesce -> true
+    | _ -> false
+
 let private lowerCompound r scope lhs op rhs = seq {
     match lhs with
     | AST.EProperty(obj,_) | AST.EIndex(obj,_) ->
@@ -660,8 +666,13 @@ let private lowerCompound r scope lhs op rhs = seq {
             initKey <- Some(JIR.EAssign(v,r.V)); key <- JIR.Computed v
         | _ -> invalidOp "expected member"
         yield Value(scope,rhs)
-        let update = writeKey scope objVar key (JIR.EBinary(op,readKey scope objVar key,r.V))
+        let update =
+            if isLogicalOp op then
+                // `a.k ||= v`: the write happens only when the operator does not short-circuit.
+                JIR.EBinary(op,readKey scope objVar key,writeKey scope objVar key r.V)
+            else writeKey scope objVar key (JIR.EBinary(op,readKey scope objVar key,r.V))
         r.V <- JIR.ESequence(match initKey with Some k -> [initObj;k;update] | None -> [initObj;update])
+    | AST.EVar _ when isLogicalOp op -> yield Value(scope,AST.EBinary(op,lhs,AST.EAssign(lhs,rhs)))
     | AST.EVar _ -> yield! lowerAssignment r scope lhs (AST.EBinary(op,lhs,rhs))
     | _ -> unsupported "unsupported compound assignment lhs: %A" lhs
 }
