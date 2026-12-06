@@ -244,6 +244,8 @@ let pack : Backend.LanguagePack =
               "coerce_toPrimitive", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               // The value operations of `++` / `--` (Builtins createCoercionBuiltins).
               "to_numeric", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              // Unary `+` (the baseline word's slow path; the HL tier calls it for every `+x`).
+              "to_number_runtime", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "js_increment", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "js_decrement", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "js_sloppy_this", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot

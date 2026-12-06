@@ -758,7 +758,7 @@ and private lowerUnary ctx op inner = lower {
     | Js.Lang.Ast.UnaryOp.TypeOf -> return HL.JsOp(Js.IR.Types.JsTypeOf, [e])
     | Js.Lang.Ast.UnaryOp.Not -> return HL.JsOp(Js.IR.Types.JsNot, [e])
     | Js.Lang.Ast.UnaryOp.Neg -> return HL.JsOp(Js.IR.Types.JsNeg, [e])
-    | Js.Lang.Ast.UnaryOp.Pos -> return builtin "to_number" [e]
+    | Js.Lang.Ast.UnaryOp.Pos -> return builtin "to_number_runtime" [e]
     | Js.Lang.Ast.UnaryOp.BitNot -> return builtin "js_bitnot" [e]
     | Js.Lang.Ast.UnaryOp.Void -> return HL.seqList [e; HL.Lit HL.LUndefined]
     | Js.Lang.Ast.UnaryOp.Delete ->
