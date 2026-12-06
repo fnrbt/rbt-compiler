@@ -97,10 +97,18 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                     (JsHeap.stringLiteral "/"))
                 (regexFlagsText thisArg)
 
+        /// A global RegExp writes lastIndex on every exec / test: a frozen one (lastIndex
+        /// read-only) throws, as Set(R, "lastIndex", e, true) does.
+        and requireWritableLastIndex (thisArg: JsHeap.Value) =
+            if truthy (JsHeap.regexIsGlobal thisArg) && JsHeap.obj_integrity_level thisArg >= 3L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot assign to read only property 'lastIndex' of object")) |> ignore
+
         and regexTest (thisArg: JsHeap.Value) (input: JsHeap.Value) =
+            requireWritableLastIndex thisArg
             JsHeap.regexTest thisArg (JsHeap.toString input)
 
         and regexExec (thisArg: JsHeap.Value) (input: JsHeap.Value) =
+            requireWritableLastIndex thisArg
             let str = JsHeap.toString input
             let isGlobal = JsHeap.regexIsGlobal thisArg
             let start =

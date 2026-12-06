@@ -159,7 +159,7 @@ let resetArrayIterPristineCache () =
 
 do resetArrayIterPristineCache()
 
-/// Process-local cells holding the code addresses of `fn_meta`, `fn_meta_set`,
+/// Process-local cells holding the code addresses of `fn_meta` (fn_meta_live), `fn_meta_set`,
 /// `symbol_to_key`, `arr_get_proto`, `hidden_slot_set` and `obj_set_inherited`
 /// (JsHeap.fnMetaCellAddress, + 8, + 16, + 24, + 32, + 40).
 let private fnMetaCellBuf =
@@ -9963,6 +9963,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             /// The object that carries the shape (and with it the extensibility flag) of a
             /// function or an array: its companion, 0 when it has none yet (then it is
             /// extensible and has no own named property); -1 for any other value.
+            /// A RegExp keeps its own named properties in its expando object (the word
+            /// after its bytecode): that object carries its extensibility and integrity
+            /// (lastIndex is not writable when the expando's shape has the frozen bit).
+            let regexpExpandoAbs (reAbs: int64) =
+                let bcLen = int64 (load32int (reAbs + 8L))
+                let expando = load32i (reAbs + ((16L + bcLen + 7L) &&& ~~~7L))
+                if int32 expando = 0 || (int32 expando &&& 7) <> 0 then 0L
+                else
+                    let mutable a = toAbsolute expando
+                    while load8i a = 7L do
+                        a <- toAbsolute (load32i (a + 4L))
+                    if load8i a = 2L then a else 0L
+            let isRegExpValue (obj: Val) =
+                if (int32 obj &&& 7) <> 0 || int32 obj = 0 then false
+                else
+                    let mutable a = toAbsolute obj
+                    while load8i a = 7L do
+                        a <- toAbsolute (load32i (a + 4L))
+                    load8i a = 6L
             let extensibilityCarrier (obj: Val) =
                 if (int32 obj &&& 7) <> 0 || int32 obj = 0 then -1L
                 else
@@ -9971,9 +9990,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     while hdrTag = 7L do
                         absObj <- toAbsolute (load32i(absObj + 4L))
                         hdrTag <- int64 (load32int absObj) &&& 0xFFL
-                    // A RegExp keeps its expandos in a side object and has no shape to carry
-                    // the flag: it always reads as extensible (preventExtensions leaves it).
-                    if hdrTag = 6L then 0L
+                    // A RegExp: its expando object (0, extensible, while it has none).
+                    if hdrTag = 6L then regexpExpandoAbs absObj
                     elif hdrTag <> 3L && hdrTag <> 4L then -1L
                     else
                         let companionOffset =
@@ -10171,6 +10189,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         let largeArrayMapRefOffset3 = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
         defineBuiltins <@
+            /// A RegExp keeps its own named properties in its expando object (the word
+            /// after its bytecode): that object carries its extensibility and integrity
+            /// (lastIndex is not writable when the expando's shape has the frozen bit).
+            let regexpExpandoAbs (reAbs: int64) =
+                let bcLen = int64 (load32int (reAbs + 8L))
+                let expando = load32i (reAbs + ((16L + bcLen + 7L) &&& ~~~7L))
+                if int32 expando = 0 || (int32 expando &&& 7) <> 0 then 0L
+                else
+                    let mutable a = toAbsolute expando
+                    while load8i a = 7L do
+                        a <- toAbsolute (load32i (a + 4L))
+                    if load8i a = 2L then a else 0L
+            let isRegExpValue (obj: Val) =
+                if (int32 obj &&& 7) <> 0 || int32 obj = 0 then false
+                else
+                    let mutable a = toAbsolute obj
+                    while load8i a = 7L do
+                        a <- toAbsolute (load32i (a + 4L))
+                    load8i a = 6L
             let resolveFreezeSealTarget (obj: Val) =
                 let tag = int32 obj &&& 7
                 if tag = 0 && int32 obj <> 0 then
@@ -10182,6 +10219,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         headerTag0 <- int64 (load32int rawAbsPtr) &&& 0xFFL
                     if headerTag0 = 2L || headerTag0 = 5L then
                         rawAbsPtr
+                    elif headerTag0 = 6L then
+                        regexpExpandoAbs rawAbsPtr
                     elif headerTag0 = 3L then
                         let companionRaw = load32i(rawAbsPtr + 8L)
                         if (int32 companionRaw &&& 7) = 0 && int32 companionRaw <> 0 then
@@ -10231,7 +10270,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     while tag = 7L do
                         abs <- toAbsolute (load32i(abs + 4L))
                         tag <- int64 (load32int abs) &&& 0xFFL
-                    tag = 3L
+                    tag = 3L || tag = 6L
 
             let copyWithPatchedProps (absPtr: int64) (curHdrAddr: int64) (patchMode: int64) =
                 let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
@@ -10373,7 +10412,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
             let arrayIntegrityHolds (obj: Val) (absPtr: int64) (bits: int64) =
                 let len = arrayLengthForIntegrity obj
-                if len <= 0L then true
+                if isRegExpValue obj then
+                    // lastIndex: never configurable; writable until the frozen bit.
+                    bits = 0x300L || (int64 (Shape.flagsPtr (Shape.header (shapeHeaderAddrFor absPtr)) |> deref) &&& bits) <> 0L
+                elif len <= 0L then true
                 else
                     let flags = int64 (Shape.flagsPtr (Shape.header (shapeHeaderAddrFor absPtr)) |> deref)
                     (flags &&& bits) <> 0L
@@ -10389,7 +10431,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             // The copy is a shape of its own (copyWithPatchedProps), so its
                             // flags can take the array's element bits.
                             copyWithPatchedProps absPtr curHdrAddr 1L
-                            if isArray then markArrayIntegrity absPtr 0x300L
+                            if isArray || isRegExpValue obj then markArrayIntegrity absPtr 0x300L
                 obj
 
             let js_object_seal (obj: Val) =
@@ -10960,7 +11002,7 @@ let publishArrayIterPristine () =
     Marshal.WriteInt64(arrayIterPristineBuf + 80n, getAddress "obj_assign_target_plain")
     Marshal.WriteInt64(arrayIterPristineBuf + 112n, getAddress "obj_assign_source_plain")
     resetArrayIterPristineCache ()
-    Marshal.WriteInt64(fnMetaCellBuf, getAddress "fn_meta")
+    Marshal.WriteInt64(fnMetaCellBuf, getAddress "fn_meta_live")
     Marshal.WriteInt64(fnMetaCellBuf + 8n, getAddress "fn_meta_set")
     Marshal.WriteInt64(fnMetaCellBuf + 16n, getAddress "symbol_to_key")
     Marshal.WriteInt64(fnMetaCellBuf + 24n, getAddress "arr_get_proto")

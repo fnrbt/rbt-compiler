@@ -258,5 +258,6 @@ let pack : Backend.LanguagePack =
               "baseline_named_set_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_by_val_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_inherited", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsNonRoot
+              "fn_meta_live", bigIntBuiltin [0;2] BuiltinMetadata.ResultIsRoot
               "js_throw_invalid_string_length", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics ] }

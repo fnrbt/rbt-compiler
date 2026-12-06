@@ -451,6 +451,10 @@ module HiddenSlot =
     /// subclass instance, Object.setPrototypeOf): in the hidden storage of the array's
     /// expando companion. Empty (undefined) means Array.prototype; null is stored as null.
     let arrayPrototype = 217L
+    /// A function whose intrinsic `name` (bit 1) / `length` (bit 2) was deleted: a Smi
+    /// in the hidden storage of its companion. The intrinsic value is then no own
+    /// property (fn_meta is not consulted for it).
+    let fnIntrinsicDeleted = 218L
     /// Private constructor implementation; not an observable function property.
     let constructImplementation = 208L
     /// Private [realm, instance] brand on an exported Wasm ArrayBuffer. The

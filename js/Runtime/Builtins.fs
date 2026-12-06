@@ -4587,6 +4587,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 let srLen = Str.length sr
                 // Check for "lastIndex" (9 chars)
                 if srLen = 9L && Str.get sr 0L = 108L && Str.get sr 1L = 97L && Str.get sr 2L = 115L && Str.get sr 3L = 116L && Str.get sr 4L = 73L && Str.get sr 5L = 110L && Str.get sr 6L = 100L && Str.get sr 7L = 101L && Str.get sr 8L = 120L then
+                  // A frozen RegExp's lastIndex is read-only: the store is refused.
+                  if obj_integrity_level liveObjOff >= 3L then 3L
+                  else
                     // Store lastIndex: untag SMI value and write to offset 4
                     let idx = if int64 value &&& 7L = 1L then int64 value >>> 3 else 0L
                     store32i (rawAbsPtr + 4L) (int32 idx) |> ignore
@@ -5829,6 +5832,7 @@ let createObjGetFunctionByNameBuiltin (ctxAddr: int64) : Builtin =
     let nameHash = hashPropertyName "name"
     let lengthHash = hashPropertyName "length"
     let fnMetaCell = Js.QuoteLang.JsHeap.fnMetaCellAddress
+    let fnIntrinsicDeletedSlot = Js.QuoteLang.JsHeap.HiddenSlot.fnIntrinsicDeleted
     let promiseHash = hashPropertyName "Promise"
     let resolveHash = hashPropertyName "resolve"
     let rejectHash = hashPropertyName "reject"
@@ -5878,6 +5882,13 @@ let createObjGetFunctionByNameBuiltin (ctxAddr: int64) : Builtin =
                 if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                     own
                 else
+                    let deletedBits = int64 (hidden_slot_get obj fnIntrinsicDeletedSlot)
+                    let bit = if hash3 = nameHash then 1L else 2L
+                    if (deletedBits &&& 7L) = 1L && ((deletedBits >>> 3) &&& bit) <> 0L then
+                        // Deleted: Function.prototype's, "" and 0.
+                        store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                        if bit = 1L then Str.literal "" else mkSmi 0
+                    else
                     let r = Val (int32 (callIndirect3 (load64i fnMetaCell) (int64 obj) (if hash3 = nameHash then 0L else 1L) 0L))
                     store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                     r
@@ -5937,6 +5948,7 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
     let prototypeHash = hashPropertyName "prototype"
     let nameHashConst = hashPropertyName "name"
     let fnMetaCellAddr = Js.QuoteLang.JsHeap.fnMetaCellAddress
+    let fnIntrinsicDeletedSlot = Js.QuoteLang.JsHeap.HiddenSlot.fnIntrinsicDeleted
     let sourceHash = hashPropertyName "source"
     let flagsHash = hashPropertyName "flags"
     let lastIndexHash = hashPropertyName "lastIndex"
@@ -6062,6 +6074,13 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                             own
                         else
+                            let deletedBits = int64 (hidden_slot_get liveObj fnIntrinsicDeletedSlot)
+                            let bit = if nameHash = nameHashConst then 1L else 2L
+                            if (deletedBits &&& 7L) = 1L && ((deletedBits >>> 3) &&& bit) <> 0L then
+                                // Deleted: Function.prototype's, "" and 0.
+                                store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                                if bit = 1L then Str.literal "" else mkSmi 0
+                            else
                             let r = Val (int32 (callIndirect3 (load64i fnMetaCellAddr) (int64 liveObj) (if nameHash = nameHashConst then 0L else 1L) 0L))
                             store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                             r
@@ -9245,6 +9264,13 @@ let createInternalPropSetBuiltin (ctxAddr: int64) : Builtin =
                     let bcLen = int64 (load32int (abs + 8L))
                     let slotOff = (16L + bcLen + 7L) &&& ~~~7L
                     let existing = load32i (abs + slotOff)
+                    // A non-extensible RegExp takes no new expando; a frozen one changes none.
+                    let refused =
+                        int32 existing <> 0 && (int32 existing &&& 7) = 0
+                        && (let level = obj_integrity_level existing
+                            level >= 3L || (level >= 1L && objDynMapGetFlags existing keyStr < 0L))
+                    if refused then value
+                    else
                     let expando =
                         if int32 existing <> 0 then existing
                         else
@@ -12201,6 +12227,15 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                         store32i (int64 created + QMarkers.heapBase() + integrityCompanionCapacity) (int32 (comp >>> 3)) |> ignore
                     store32i (liveAfter + offset) (int32 created) |> ignore
                 0L
+            elif tag = 6L then
+                let bits = coerce_liveBits (int64 obj)
+                let abs = bits + QMarkers.heapBase()
+                let slotOff = (16L + int64 (load32int (abs + 8L)) + 7L) &&& ~~~7L
+                if int32 (load32i (abs + slotOff)) = 0 then
+                    let created = obj_create (Val 2)   // null prototype
+                    let liveAfter = coerce_liveBits (int64 obj) + QMarkers.heapBase()
+                    store32i (liveAfter + slotOff) (int32 created) |> ignore
+                0L
             else 0L
 
         /// An array's integrity level, read only when it has a companion (only then can
@@ -12521,6 +12556,7 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
 /// is enough to interleave the two exactly.
 /// mode bit 0: include non-enumerable keys; mode bit 1: symbol keys instead of string keys.
 let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
+    let fnIntrinsicDeletedSlot = Js.QuoteLang.JsHeap.HiddenSlot.fnIntrinsicDeleted
     let symbolIdCounterOffsetK =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolIdCounter * 8L
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
@@ -13166,11 +13202,14 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
         /// The own string keys of a function, given the keys of its companion: every
         /// function has `length` and `name` (listed first unless the companion holds a
         /// redefinition, which keeps its place).
-        let ownkeys_withFunctionMeta (keysVal: Val) (visited: Val) =
+        let ownkeys_withFunctionMeta (fnVal: Val) (keysVal: Val) (visited: Val) =
+            // A deleted intrinsic `name` / `length` is not listed (HiddenSlot.fnIntrinsicDeleted).
+            let deletedBits0 = int64 (hidden_slot_get fnVal fnIntrinsicDeletedSlot)
+            let deletedBits = if (deletedBits0 &&& 7L) = 1L then deletedBits0 >>> 3 else 0L
             let keys0 = Arr.open_ (keysVal)
             let n = Arr.length keys0
-            let mutable hasLength = 0L
-            let mutable hasName = 0L
+            let mutable hasLength = (deletedBits >>> 1) &&& 1L
+            let mutable hasName = deletedBits &&& 1L
             let mutable i = 0L
             while i < n do
                 let k = Arr.get keys0 i
@@ -13279,10 +13318,10 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
                                 Arr.set keys j (Arr.get keys (j - 1L))
                                 j <- j - 1L
                             Arr.set keys 0L protoKey
-                        if allKeys <> 0L && wantSymbols = 0L then ownkeys_withFunctionMeta (Val (int32 keysVal)) visited
+                        if allKeys <> 0L && wantSymbols = 0L then ownkeys_withFunctionMeta target (Val (int32 keysVal)) visited
                         else keysVal
                     elif allKeys <> 0L && wantSymbols = 0L then
-                        ownkeys_withFunctionMeta (Val (int32 (ownkeys_emptyArray()))) visited
+                        ownkeys_withFunctionMeta target (Val (int32 (ownkeys_emptyArray()))) visited
                     else
                         ownkeys_emptyArray()
                 elif heapTag = 2L then
@@ -13717,6 +13756,29 @@ let createObjEntriesBuiltin (_ctxAddr: int64) (invokeAccessorGetterAddr: int64) 
 /// receiver and value left in the context (the caller runs invoke_accessor_setter) for
 /// an inherited setter; 3 for an inherited getter-only or read-only property (the store
 /// is refused). A Proxy on the chain ends the walk. Allocates nothing and runs no page code.
+/// fn_meta as every caller reaches it (JsHeap.fnMetaCellAddress): the intrinsic
+/// `name` / `length` of a function whose property was deleted (HiddenSlot.fnIntrinsicDeleted)
+/// is no own property: modes 3 and 4 answer absent for it.
+let createFnMetaLiveBuiltin (fnMetaAddr: int64) : Builtin =
+    let fnIntrinsicDeletedSlot = Js.QuoteLang.JsHeap.HiddenSlot.fnIntrinsicDeleted
+    let quot = <@
+        fun (fn: Val) (which: int64) (key: Val) ->
+            let r = callIndirect3 fnMetaAddr (int64 fn) which (int64 key)
+            let present = (which = 3L && r <> int64 (mkSmi (-1))) || (which = 4L && r <> 7L)
+            if not present then r
+            else
+                // Present only for "name" (4 characters) or "length" (6).
+                let mutable ka = toAbsolute key
+                while load8i ka = 7L do
+                    ka <- toAbsolute (load32i (ka + 4L))
+                let bit = if Str.length ka = 4L then 1L else 2L
+                let deleted = int64 (hidden_slot_get fn fnIntrinsicDeletedSlot)
+                if (deleted &&& 7L) = 1L && ((deleted >>> 3) &&& bit) <> 0L then
+                    if which = 3L then int64 (mkSmi (-1)) else 7L
+                else r
+    @>
+    defineBuiltin "fn_meta_live" quot.Raw
+
 let createObjSetInheritedBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Builtin =
     let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
     let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
@@ -13804,7 +13866,7 @@ let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) :
                         objAbs <- toAbsolute (Val (int32 (load32i(objAbs + 4L))))
                     let ht = load8i objAbs
                     if ht = 1L || ht = 0L || ht = 5L then 2L
-                    elif ht = 3L || ht = 4L then 1L
+                    elif ht = 3L || ht = 4L || ht = 6L then 1L
                     elif ht = 2L then
                         let flags = int64 (Shape.flagsPtr (Shape.header (load64i(ctxAddr + shapeTableOffset) + (int64 (load32i(objAbs + 4L)) >>> 8) * shapeDescSize)) |> deref)
                         if (flags &&& 2L) <> 0L then 0L
@@ -14307,6 +14369,16 @@ let createObjDeleteOwnByNameFastBuiltin (ctxAddr: int64) : Builtin =
     let shapeDescSize = int64 ShapeDescriptorSize
     let maxPB = int64 MaxPropsPerBlock
     let deletedSentinel = 7L
+    let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
+    let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    // The transition from a shape to the shape without one of its properties is cached
+    // under the property's hash mixed with this salt (a cached add transition has one
+    // property more: the propCount check below tells them apart).
+    let deleteTransitionSalt = 0x6D3E1E7E5A1BL
+    // Shapes made by a delete are also recorded under their content (no shape has
+    // this index as its parent).
+    let contentKeyParent = -2L
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
             let notHandled = 0L
@@ -14394,6 +14466,8 @@ let createObjDeleteOwnByNameFastBuiltin (ctxAddr: int64) : Builtin =
                             let curHdr = Shape.header curDescAddr
                             let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
                             let mutable result = int64 jsTrue
+                            let mutable removeAt = -1L
+                            let mutable removeHash = 0L
                             let mutable doneScan = false
                             let mutable blk = curHdr
                             let mutable bj = 0L
@@ -14431,15 +14505,187 @@ let createObjDeleteOwnByNameFastBuiltin (ctxAddr: int64) : Builtin =
                                                 elif (propFlags &&& 4L) = 0L then
                                                     result <- int64 jsFalse
                                                 else
-                                                    store32i slotAddr (int32 deletedSentinel) |> ignore
                                                     let cellIdx = int64 (Shape.validityCellIdxPtr curHdr |> deref)
                                                     if cellIdx > 0L then
                                                         let vcBase = load64i(ctxAddr + validityCellBaseOffset)
                                                         store32i(vcBase + cellIdx) 0 |> ignore
+                                                    let globalOff = int64 (load32i(ctxAddr + globalThisOffset))
+                                                    let isGlobal =
+                                                        globalOff <> 0L && (globalOff &&& 7L) = 0L
+                                                        && globalOff + QMarkers.heapBase() = targetAbs
+                                                    // The global object keeps the tombstone (its
+                                                    // bindings are reached by slot); a proxy has no
+                                                    // ordinary slots.
+                                                    if isGlobal || (int64 (Shape.flagsPtr curHdr |> deref) &&& 2L) <> 0L then
+                                                        store32i slotAddr (int32 deletedSentinel) |> ignore
+                                                    else
+                                                        removeAt <- i
+                                                        removeHash <- h
                                                     result <- int64 jsTrue
                                         doneScan <- true
                                     bj <- bj + 1L
                                     i <- i + 1L
+                            // The object moves to the shape without the property, its later
+                            // slots one down: a key added again goes last, and the key
+                            // order of the object is the shape's.
+                            if removeAt >= 0L then
+                                let curTableIdx = curShapeId >>> 8
+                                let newCount = curPropCount - 1L
+                                let hasProto = int64 (Shape.flagsPtr curHdr |> deref) &&& 1L
+                                let transitionHash = removeHash ^^^ deleteTransitionSalt
+                                let shapeCount = load64i(ctxAddr + shapeCountOffset)
+                                let cachedIdx = shape_transition_lookup curTableIdx transitionHash
+                                let mutable childIdx = -1L
+                                if cachedIdx >= 0L && cachedIdx < shapeCount then
+                                    let cachedHdr = Shape.header (shapeTableBase + cachedIdx * shapeDescSize)
+                                    if int64 (Shape.propCountPtr cachedHdr |> deref) = newCount then
+                                        childIdx <- cachedIdx
+                                // The same properties reached another way (delete and add again
+                                // in a loop) are the same shape: shapes made by a delete are
+                                // also found by their content, so a loop makes no new shapes.
+                                let newFlags = int64 (Shape.flagsPtr curHdr |> deref) &&& ~~~8L
+                                let mutable contentHash = (newCount * 1099511628211L) ^^^ (newFlags * 16777619L) ^^^ 0x2C1B3C6D5E7FL
+                                if childIdx < 0L then
+                                    let mutable hblk = curHdr
+                                    let mutable hj = 0L
+                                    let mutable hk = 0L
+                                    let mutable hpos = 0L
+                                    while hk < curPropCount do
+                                        if hj >= maxPB then
+                                            hblk <- Shape.nextBlockPtr hblk |> deref |> Shape.header
+                                            hj <- 0L
+                                        if hk <> removeAt then
+                                            let d = Shape.propPtr hblk hj
+                                            let raw = (int64 (ShapeProp.slotIndexPtr d |> deref) &&& ~~~0xFFFFL) ||| (hpos + hasProto)
+                                            contentHash <- ((contentHash ^^^ (ShapeProp.nameHashPtr d |> deref)) * 0x100000001b3L) ^^^ raw
+                                            hpos <- hpos + 1L
+                                        hj <- hj + 1L
+                                        hk <- hk + 1L
+                                    let sameIdx = shape_transition_lookup contentKeyParent contentHash
+                                    if sameIdx >= 0L && sameIdx < shapeCount then
+                                        let sHdr = Shape.header (shapeTableBase + sameIdx * shapeDescSize)
+                                        if int64 (Shape.propCountPtr sHdr |> deref) = newCount
+                                           && int64 (Shape.flagsPtr sHdr |> deref) = newFlags
+                                           && int64 (Shape.objectSizePtr sHdr |> deref) = int64 (Shape.objectSizePtr curHdr |> deref) then
+                                            let mutable same = true
+                                            let mutable ablk = curHdr
+                                            let mutable aj = 0L
+                                            let mutable bblk = sHdr
+                                            let mutable bj2 = 0L
+                                            let mutable ak = 0L
+                                            let mutable apos = 0L
+                                            while ak < curPropCount && same do
+                                                if aj >= maxPB then
+                                                    ablk <- Shape.nextBlockPtr ablk |> deref |> Shape.header
+                                                    aj <- 0L
+                                                if ak <> removeAt then
+                                                    if bj2 >= maxPB then
+                                                        bblk <- Shape.nextBlockPtr bblk |> deref |> Shape.header
+                                                        bj2 <- 0L
+                                                    let da = Shape.propPtr ablk aj
+                                                    let db = Shape.propPtr bblk bj2
+                                                    let rawA = (int64 (ShapeProp.slotIndexPtr da |> deref) &&& ~~~0xFFFFL) ||| (apos + hasProto)
+                                                    if (ShapeProp.nameHashPtr da |> deref) <> (ShapeProp.nameHashPtr db |> deref)
+                                                       || rawA <> int64 (ShapeProp.slotIndexPtr db |> deref) then
+                                                        same <- false
+                                                    bj2 <- bj2 + 1L
+                                                    apos <- apos + 1L
+                                                aj <- aj + 1L
+                                                ak <- ak + 1L
+                                            if same then
+                                                childIdx <- sameIdx
+                                                shape_transition_record curTableIdx transitionHash sameIdx |> ignore
+                                if childIdx < 0L then
+                                    let newIdx = load64i(ctxAddr + shapeCountOffset)
+                                    store64i(ctxAddr + shapeCountOffset) (newIdx + 1L) |> ignore
+                                    let newHdr = Shape.header (shapeTableBase + newIdx * shapeDescSize)
+                                    Shape.propCountPtr newHdr *<- int32 newCount
+                                    Shape.objectSizePtr newHdr *<- (Shape.objectSizePtr curHdr |> deref)
+                                    Shape.flagsPtr newHdr *<- int32 (int64 (Shape.flagsPtr curHdr |> deref) &&& ~~~8L)
+                                    Shape.validityCellIdxPtr newHdr *<- 0
+                                    Shape.nextBlockPtr newHdr *<- 0L
+                                    let mutable srcBlk = curHdr
+                                    let mutable dstBlk = newHdr
+                                    let mutable srcJ = 0L
+                                    let mutable dstJ = 0L
+                                    let mutable k = 0L
+                                    let mutable written = 0L
+                                    while k < curPropCount do
+                                        if srcJ >= maxPB then
+                                            srcBlk <- Shape.nextBlockPtr srcBlk |> deref |> Shape.header
+                                            srcJ <- 0L
+                                        if k <> removeAt then
+                                            if dstJ >= maxPB then
+                                                let ovIdx = load64i(ctxAddr + shapeCountOffset)
+                                                store64i(ctxAddr + shapeCountOffset) (ovIdx + 1L) |> ignore
+                                                let ovAddr = shapeTableBase + ovIdx * shapeDescSize
+                                                let ovHdr = Shape.header ovAddr
+                                                Shape.propCountPtr ovHdr *<- 0
+                                                Shape.objectSizePtr ovHdr *<- 0
+                                                Shape.flagsPtr ovHdr *<- 0
+                                                Shape.validityCellIdxPtr ovHdr *<- 0
+                                                Shape.nextBlockPtr ovHdr *<- 0L
+                                                Shape.nextBlockPtr dstBlk *<- ovAddr
+                                                dstBlk <- ovHdr
+                                                dstJ <- 0L
+                                            let srcDesc = Shape.propPtr srcBlk srcJ
+                                            let dstDesc = Shape.propPtr dstBlk dstJ
+                                            let rawSI = int64 (ShapeProp.slotIndexPtr srcDesc |> deref)
+                                            ShapeProp.nameHashPtr dstDesc *<- (ShapeProp.nameHashPtr srcDesc |> deref)
+                                            ShapeProp.slotIndexPtr dstDesc *<- int32 ((rawSI &&& ~~~0xFFFFL) ||| (written + hasProto))
+                                            ShapeProp.nameStrPtr dstDesc *<- (ShapeProp.nameStrPtr srcDesc |> deref)
+                                            ShapeProp.nameSymbolPtr dstDesc *<- (ShapeProp.nameSymbolPtr srcDesc |> deref)
+                                            dstJ <- dstJ + 1L
+                                            written <- written + 1L
+                                        srcJ <- srcJ + 1L
+                                        k <- k + 1L
+                                    shape_transition_record curTableIdx transitionHash newIdx |> ignore
+                                    shape_transition_record contentKeyParent contentHash newIdx |> ignore
+                                    childIdx <- newIdx
+                                // Move the values: slot of the k-th property in the old shape to
+                                // its place in the new one (every property after the removed one).
+                                let propsOff = int64 (load32i(targetAbs + 8L))
+                                if propsOff <> 0L && (propsOff &&& 7L) = 0L then
+                                    let propsAbs = propsOff + QMarkers.heapBase() + 4L
+                                    let mutable mblk = curHdr
+                                    let mutable mj = 0L
+                                    let mutable k2 = 0L
+                                    let mutable dst = 0L
+                                    while k2 < curPropCount do
+                                        if mj >= maxPB then
+                                            mblk <- Shape.nextBlockPtr mblk |> deref |> Shape.header
+                                            mj <- 0L
+                                        if k2 <> removeAt then
+                                            let oldSlot = int64 (ShapeProp.slotIndexPtr (Shape.propPtr mblk mj) |> deref) &&& 0xFFFFL
+                                            let newSlot = dst + hasProto
+                                            if oldSlot <> newSlot then
+                                                store32i (propsAbs + newSlot * 4L) (int32 (load32i (propsAbs + oldSlot * 4L))) |> ignore
+                                            dst <- dst + 1L
+                                        mj <- mj + 1L
+                                        k2 <- k2 + 1L
+                                    store32i (propsAbs + (newCount + hasProto) * 4L) 0 |> ignore
+                                store32i(targetAbs + 4L) (int32 ((childIdx <<< 8) ||| 2L)) |> ignore
+                                // A key of the dyn map placed after the removed property is
+                                // placed after one shape property fewer.
+                                let objHdr = ptr<JsObjectHeader> targetAbs
+                                let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun sl -> sl.Value) |> deref)
+                                if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                                    let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                    if int64 (((mapHdr .*-> fun mh -> mh.Packed) |> deref) &&& 0xFFu) = dynMapTag then
+                                        let cap = (int64 ((mapHdr .*-> fun mh -> mh.CapacitySmi) |> deref)) >>> 3
+                                        let auxRef = int64 ((mapHdr .*-> fun mh -> mh.Reserved1) |> deref)
+                                        if auxRef <> 0L && (auxRef &&& 7L) = 0L then
+                                            let aux = Arr.open_ (Val (int32 auxRef))
+                                            if Arr.length aux > cap * 2L then
+                                                let mutable ai = 0L
+                                                while ai < cap do
+                                                    let v = int64 (Arr.get aux ai)
+                                                    if (v &&& 7L) = 1L then
+                                                        let packed = v >>> 3
+                                                        let atCount = packed >>> 7
+                                                        if atCount > removeAt then
+                                                            Arr.set aux ai (Val (int32 ((((packed &&& 0x7FL) ||| ((atCount - 1L) <<< 7)) <<< 3) ||| 1L)))
+                                                    ai <- ai + 1L
                             result
     @>
     defineBuiltin "objDeleteOwnByNameFast" quot.Raw
@@ -14687,6 +14933,23 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                     if isLength then int64 (mkSmi 1)
                     elif index >= 0L && index < Arr.length liveAbs && int64 (Arr.get liveAbs index) <> 7L then int64 (mkSmi 7)
                     else shapeFlags
+                elif load8i liveAbs = 6L && validName then
+                    // A RegExp: `lastIndex` (writable until frozen, never enumerable or
+                    // configurable) and its expandos (in its expando object's dyn map).
+                    let rs = Str.open_ liveNameStr
+                    let level = obj_integrity_level obj
+                    if Str.length rs = 9L && Str.get rs 0L = 108L && Str.get rs 1L = 97L && Str.get rs 2L = 115L && Str.get rs 3L = 116L && Str.get rs 4L = 73L && Str.get rs 5L = 110L && Str.get rs 6L = 100L && Str.get rs 7L = 101L && Str.get rs 8L = 120L then
+                        if level >= 3L then int64 (mkSmi 0) else int64 (mkSmi 1)
+                    else
+                        let bcLen = int64 (load32int (liveAbs + 8L))
+                        let expando = load32i (liveAbs + ((16L + bcLen + 7L) &&& ~~~7L))
+                        if int32 expando = 0 || (int32 expando &&& 7) <> 0 then shapeFlags
+                        else
+                            let f = objDynMapGetFlags expando liveNameStr
+                            if f < 0L then shapeFlags
+                            elif level >= 3L then int64 (mkSmi (int32 (f &&& ~~~5L)))
+                            elif level >= 2L then int64 (mkSmi (int32 (f &&& ~~~4L)))
+                            else int64 (mkSmi (int32 f))
                 else shapeFlags
             else
                 shapeFlags
@@ -14948,6 +15211,14 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                         if intrinsic <> 7L then
                             foundFlags <- 4L
                             foundValue <- Val (int32 intrinsic)
+
+                // A RegExp's lastIndex (writable until frozen).
+                if foundFlags = -1L && ((int64 liveNameStr) &&& 7L) = 0L && (int64 liveNameStr) <> 0L && load8i (toAbsolute (Val (int32 liveNameStr))) = 1L
+                   && load8i (toAbsolute obj) = 6L then
+                    let rs = Str.open_ (Val (int32 liveNameStr))
+                    if Str.length rs = 9L && Str.get rs 0L = 108L && Str.get rs 1L = 97L && Str.get rs 2L = 115L && Str.get rs 3L = 116L && Str.get rs 4L = 73L && Str.get rs 5L = 110L && Str.get rs 6L = 100L && Str.get rs 7L = 101L && Str.get rs 8L = 120L then
+                        foundFlags <- if obj_integrity_level obj >= 3L then 0L else 1L
+                        foundValue <- mkSmi (int32 (load32i (toAbsolute obj + 4L)))
 
                 // An array's index properties (an element that is not a hole: writable,
                 // enumerable, configurable) and its `length` (writable only).
@@ -18696,6 +18967,7 @@ let createReflectDeletePropertyBuiltin () : Builtin =
     let symbolToKeyCellAddr = Js.QuoteLang.JsHeap.symbolToKeyCellAddress
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let globalLexicalSlot = Js.QuoteLang.JsHeap.HiddenSlot.globalLexicalEnvironment
+    let fnIntrinsicDeletedSlot = Js.QuoteLang.JsHeap.HiddenSlot.fnIntrinsicDeleted
     let quot = <@
         fun (target: Val) (prop: Val) ->
             let clearGlobalVarRecord (obj: Val) (name: Val) =
@@ -18725,6 +18997,18 @@ let createReflectDeletePropertyBuiltin () : Builtin =
             elif (((flags >>> 3) &&& 4L) = 0L) then
                 int64 jsFalse
             else
+                // A function's `name` / `length`: the intrinsic value is gone too.
+                if load8i (toAbsolute target) = 3L then
+                    let ks = Str.open_ key
+                    let kn = Str.length ks
+                    let bit =
+                        if kn = 4L && Str.get ks 0L = 0x6EL && Str.get ks 1L = 0x61L && Str.get ks 2L = 0x6DL && Str.get ks 3L = 0x65L then 1L
+                        elif kn = 6L && Str.get ks 0L = 0x6CL && Str.get ks 1L = 0x65L && Str.get ks 2L = 0x6EL && Str.get ks 3L = 0x67L && Str.get ks 4L = 0x74L && Str.get ks 5L = 0x68L then 2L
+                        else 0L
+                    if bit <> 0L then
+                        let old = int64 (hidden_slot_get target fnIntrinsicDeletedSlot)
+                        let oldBits = if (old &&& 7L) = 1L then old >>> 3 else 0L
+                        hidden_slot_set target fnIntrinsicDeletedSlot (mkSmi (int32 (oldBits ||| bit))) |> ignore
                 let mutable abs = toAbsolute (target)
                 let mutable tag = load8i abs
                 while tag = 7L do
