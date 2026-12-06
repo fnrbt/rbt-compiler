@@ -661,6 +661,9 @@ let arraySetHole (_array: Value) (_index: int64) : Value = failwith "QuoteLang m
 let arraySet (_array: Value) (_index: int64) (_value: Value) : Value = failwith "QuoteLang marker"
 let ownEnumerableStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
+/// The property key strings of an object's own symbol-keyed properties ("@@N" for a
+/// well-known symbol, "@@s<id>" for a heap symbol: `symbolKey`), in creation order.
+let ownSymbolKeyStrings (_obj: Value) : Value = failwith "QuoteLang marker"
 let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 
 /// Only JS-visible capture arrays need an expando for these properties.

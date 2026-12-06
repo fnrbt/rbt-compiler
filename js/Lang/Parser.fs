@@ -100,6 +100,11 @@ type ParserState = {
     /// The next parseAssignment parses an element of an array or object literal, which
     /// may still turn out to be (part of) a pattern.
     mutable CoverAllowed: bool
+    /// Iterator records of destructuring assignments in expression position that may
+    /// suspend (an `await` or `yield` in the pattern) and must close their iterators on
+    /// an abrupt completion: the statement that contains them takes them
+    /// (SIteratorGuard around it, `parseStmt`), or a concise arrow body.
+    GuardRecords: ResizeArray<string>
 }
 /// A typed parser computation whose continuation is resumed by the iterative
 /// driver. No grammar production needs a managed call frame while it waits for
@@ -225,7 +230,7 @@ let private createState tokens input lazyPreparse =
       LazyPreparse = lazyPreparse; Scope = null; Header = null; Children = ResizeArray(); SavedChildren = Map.empty
       Declarations = DeclarationRegion(null,null,false)
       Strict = false; HasDirectEval = false; UsesThis = false; HasAwait = false; DeferredBodies = 0; DeferredBodyUnits = 0
-      CoverPending = 0; CoverAllowed = false }
+      CoverPending = 0; CoverAllowed = false; GuardRecords = ResizeArray() }
 let create (tokens: TokenInfo list) = createState (Array.ofList tokens) "" false
 
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
@@ -800,7 +805,7 @@ type private UnaryPrefix = PrefixOp of UnaryOp | PrefixAwait
 /// `[a = 1] = []` in `[[a = 1] = []] = xs`, is expanded before the outer literal turns
 /// out to be a pattern, where it is a nested pattern with a default; and an expression
 /// statement that is one gets the statement form (with its iterator guard).
-let private expandedPatterns = System.Runtime.CompilerServices.ConditionalWeakTable<Expr, Expr * Expr * int>()
+let private expandedPatterns = System.Runtime.CompilerServices.ConditionalWeakTable<Expr, Expr * Expr * int * string list>()
 
 /// The work list of a pattern lowering (`lowerPattern`).
 type private PatternTask =
@@ -1854,7 +1859,10 @@ and private lowerPattern state (site: int) (targets: PatternTargets) (pattern: E
                     match target with
                     | ETemps _ ->
                         match expandedPatterns.TryGetValue target with
-                        | true, (nested, defaultExpr, _) -> EAssign(nested, defaultExpr)
+                        | true, (nested, defaultExpr, _, nestedRecords) ->
+                            // Part of this pattern now: its own records are not left to a statement.
+                            for record in nestedRecords do state.GuardRecords.Remove record |> ignore
+                            EAssign(nested, defaultExpr)
                         | _ -> target
                     | _ -> target
                 match target with
@@ -1965,10 +1973,12 @@ and private assignmentStatements state (site: int) (pattern: Expr) (rhs: Expr) =
 /// A destructuring assignment as an expression (its value is the right-hand side). Its
 /// steps are inline, in the function that evaluates it, over temporaries that are locals
 /// of that function (ETemps), so an `await` or `yield` anywhere in the pattern suspends
-/// that function. When an abrupt completion of the steps must close an iterator and the
-/// pattern does not suspend, it is the statement form in an invoked arrow (whose `this`,
-/// `arguments` and `new.target` are the enclosing function's); an expression statement
-/// gets the statement form directly (`expressionStatement`).
+/// that function. When an abrupt completion of the steps must close an iterator, a
+/// pattern that suspends leaves its iterator records to the statement that contains it
+/// (`GuardRecords`: SIteratorGuard around that statement; a record not yet opened, or
+/// done, closes as nothing), and one that does not is the statement form in an invoked
+/// arrow (whose `this`, `arguments` and `new.target` are the enclosing function's). An
+/// expression statement gets the statement form directly (`expressionStatement`).
 and private desugarDestructuringAssignment state site pattern rhs =
         let resultTmp = syntheticName "destructValue" site
         let lowering = lowerPattern state site AssignmentTargets pattern (EVar resultTmp)
@@ -1978,7 +1988,13 @@ and private desugarDestructuringAssignment state site pattern rhs =
             else
                 let steps = lowering.Steps |> List.map (function SExpr e -> e | _ -> invalidOp "assignment pattern step")
                 ETemps(resultTmp :: lowering.Temps, EComma(EAssign(EVar resultTmp, rhs) :: steps @ [EVar resultTmp]))
-        expandedPatterns.Add(expansion, (pattern, rhs, site))
+        let leftRecords =
+            match expansion with
+            | ETemps _ when lowering.NeedsGuard ->
+                state.GuardRecords.AddRange lowering.Records
+                lowering.Records
+            | _ -> []
+        expandedPatterns.Add(expansion, (pattern, rhs, site, leftRecords))
         expansion
 
 /// An expression statement; a destructuring assignment gets its statement form.
@@ -1986,7 +2002,11 @@ and private expressionStatement state (e: Expr) =
     match e with
     | ETemps _ | ECall(EArrowFunction _, []) ->
         match expandedPatterns.TryGetValue e with
-        | true, (pattern, rhs, site) -> SSeq(assignmentStatements state site pattern rhs)
+        | true, (pattern, rhs, site, leftRecords) ->
+            // The statement form guards its own records.
+            for record in leftRecords do state.GuardRecords.Remove record |> ignore
+            let lowering = lowerPattern state site AssignmentTargets pattern rhs
+            SSeq(patternStatements lowering)
         | _ -> SExpr e
     | _ -> SExpr e
 
@@ -2051,22 +2071,31 @@ and private parseLiteralElement state =
 
 and private parseAssignmentTail state lhs =
     let op = consumeAssignmentOperator state lhs
+    let coverBefore = state.CoverPending
     match parseTernary state with
     | Completed rhs ->
-        if hasAssignmentToken state then parseAssignmentRest state lhs op rhs
+        if hasAssignmentToken state then parseAssignmentRest state lhs op coverBefore rhs
         else Completed(assignmentResult state lhs op rhs)
     | _ as pending ->
         parseTask.Bind(pending, fun rhs ->
-            if hasAssignmentToken state then parseAssignmentRest state lhs op rhs
+            if hasAssignmentToken state then parseAssignmentRest state lhs op coverBefore rhs
             else Completed(assignmentResult state lhs op rhs))
 
-and private parseAssignmentRest state first firstOp second = parseTask {
+/// `a = b = c ...`: each middle operand that is a pattern (`[a] = [b = 1] = x`) takes
+/// the shorthand initializers inside it (`coverBefore`: CoverPending before it).
+and private parseAssignmentRest state first firstOp coverBefore second = parseTask {
     let pending = ResizeArray<struct (ParsedExpr * AssignmentOperator)>()
     pending.Add(struct (first, firstOp))
     let mutable expr = second
+    let mutable exprCover = coverBefore
     while hasAssignmentToken state do
+        match expr with
+        | Tree(EArray _ | EObject _) | Shape(PatternShape _) when peek state = TAssign ->
+            state.CoverPending <- exprCover
+        | _ -> ()
         let op = consumeAssignmentOperator state expr
         pending.Add(struct (expr, op))
+        exprCover <- state.CoverPending
         let! nextExpr = parseTernary state
         expr <- nextExpr
     let mutable result = expr
@@ -2332,6 +2361,14 @@ and private scopedBlock<'T> (state: ParserState) (parse: unit -> Parse<'T>) : Pa
     if scoped then finishLexicalScope state
     return result
 }
+/// A concise arrow body takes the iterator records its expression left (`GuardRecords`).
+and private guardConciseBody state (mark: int) (body: Stmt list) =
+    if state.GuardRecords.Count > mark then
+        let records = List.ofSeq (state.GuardRecords.GetRange(mark, state.GuardRecords.Count - mark))
+        state.GuardRecords.RemoveRange(mark, state.GuardRecords.Count - mark)
+        if List.isEmpty body then body else [SIteratorGuard(body, records)]
+    else body
+
 and private parseStatementList state close trackDirectives =
     let statements = if summarizing state then null else ResizeArray<Stmt>()
     let mutable directives = trackDirectives
@@ -2380,8 +2417,10 @@ and private parseFunctionBody state expressionBody = parseTask {
         let outer = state.Declarations
         state.Declarations <- DeclarationRegion(null,state.Header,false)
         if expressionBody then
+            let mark = state.GuardRecords.Count
             let! expr = parseAssignment state
             let body = match tryTree expr with Some e -> [SReturn(Some e)] | None -> []
+            let body = guardConciseBody state mark body
             state.Declarations <- outer
             return struct(body,false)
         else
@@ -2452,7 +2491,25 @@ and private parseFunctionBody state expressionBody = parseTask {
 }
 and private emitStmt state build : Stmt option =
     if summarizing state then None else Some(build ())
+/// A statement; one whose expressions left iterator records to close on an abrupt
+/// completion (`GuardRecords`) is guarded (SIteratorGuard). A label stays on its loop.
 and private parseStmt state : Parse<Stmt option> =
+    let mark = state.GuardRecords.Count
+    let finish (stmt: Stmt option) =
+        let stmt =
+            match stmt with
+            | Some(SLabel(label, SIteratorGuard([inner], records))) -> Some(SIteratorGuard([SLabel(label, inner)], records))
+            | _ -> stmt
+        if state.GuardRecords.Count > mark then
+            let records = List.ofSeq (state.GuardRecords.GetRange(mark, state.GuardRecords.Count - mark))
+            state.GuardRecords.RemoveRange(mark, state.GuardRecords.Count - mark)
+            stmt |> Option.map (fun s -> SIteratorGuard([s], records))
+        else stmt
+    match parseStmtInner state with
+    | Completed stmt -> Completed(finish stmt)
+    | pending -> parseTask.Bind(pending, fun stmt -> Completed(finish stmt))
+
+and private parseStmtInner state : Parse<Stmt option> =
     match peek state with
     | TVar -> parseVarDecl state
     | TLet -> parseLetDecl state
@@ -3459,7 +3516,9 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
         state.ModuleUrl <- span.ModuleUrl
         state.SavedChildren <- span.Children |> Seq.map (fun child -> child.Start,child) |> Map.ofSeq
         let body =
-            if span.IsExpression then [SReturn(Some(tree (parseRun (parseAssignment state))))]
+            if span.IsExpression then
+                let body = [SReturn(Some(tree (parseRun (parseAssignment state))))]
+                guardConciseBody state 0 body
             else
                 let struct(stmts,_) = parseRun (parseBracedStatements state true)
                 stmts
