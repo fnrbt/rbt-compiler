@@ -515,6 +515,7 @@ do
 // checked too (FATAL reason 11).
 let gcShapeScanFromSlot = 184
 let shapeTableRewound () = Marshal.WriteInt64(builtinPerfBuf + nativeint (gcShapeScanFromSlot * 8), 0L)
+let gcShapeScanMark () = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcShapeScanFromSlot * 8))
 let gcWeakCounts () : int64 * int64 =
     Marshal.ReadInt64(builtinPerfBuf + nativeint (gcWeakFoundSlot * 8)),
     Marshal.ReadInt64(builtinPerfBuf + nativeint (gcWeakClearedSlot * 8))

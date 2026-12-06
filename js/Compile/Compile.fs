@@ -7083,6 +7083,8 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                 if reason = 11L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     eprintfn "  shape block 0x%X, name slot 0x%X holds 0x%X" obj slot value
+                    let tableBase = Js.Runtime.Context.readCtx64 (int ContextOffsets.ShapeTableBase)
+                    eprintfn "  block index %d, ShapeCount %d, scan mark %d (a block just below the mark: taken, then a collection, then the name written)" ((obj - tableBase) / int64 ShapeDescriptorSize) (Js.Runtime.Context.readCtx64 (int ContextOffsets.ShapeCount)) (Js.Runtime.Builtins.gcShapeScanMark ())
                 if reason = 6L || reason = 8L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     let hdr (a: int64) (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint a + nativeint (i * 4))

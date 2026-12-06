@@ -9578,6 +9578,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let curFlags = int64 (Shape.flagsPtr (Shape.header curDescAddr) |> deref)
                         let hasProtoSlot = curFlags &&& 1L
                         let newSlotIdx = curPropCount + hasProtoSlot
+                        // The name is allocated before the block is taken: an allocation can
+                        // collect, and a name is written only into a block taken since the
+                        // last collection (the collector's shape scan mark, slot 184).
+                        let protoNameStr = Str.literal "__proto__"
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                         store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
                         let newShapeId = (newShapeCounter <<< 8) ||| 2L
@@ -9603,7 +9607,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newPropDesc = newDescAddr + shapeHeaderSize2 + curPropCount * propDescSize2
                         store64i(newPropDesc + descNameHashOffset2) protoHash2 |> ignore
                         store32i(newPropDesc + descSlotIndexOffset2) (int32 newSlotIdx) |> ignore
-                        store32i(newPropDesc + descNameStrOffset2) (int32 (Str.literal "__proto__")) |> ignore
+                        store32i(newPropDesc + descNameStrOffset2) (int32 protoNameStr) |> ignore
                         store32i(newPropDesc + descNameSymbolOffset2) 0 |> ignore
                         store32i(companionAbs + 4L) (int32 newShapeId) |> ignore
                         store32i(companionAbs + 8L + newSlotIdx * 4L) (int32 proto) |> ignore
@@ -9885,6 +9889,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 (dstSlot .*-> fun s -> s.Value) *<- 0
                                 slotI <- slotI + 1L
                             JsObject.propsRefPtr compHdr *<- int32 (toOffset newPropsAbs)
+                        // The name is allocated before the block is taken (see the path above).
+                        let protoNameStr = Str.literal "__proto__"
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                         store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
                         let newShapeId = (newShapeCounter <<< 8) ||| 2L
@@ -9944,7 +9950,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newPropDesc = Shape.propPtr dstBlk dstJ
                         ShapeProp.nameHashPtr newPropDesc *<- protoHash2
                         ShapeProp.slotIndexPtr newPropDesc *<- int32 newSlotIdx
-                        ShapeProp.nameStrPtr newPropDesc *<- int32 (Str.literal "__proto__")
+                        ShapeProp.nameStrPtr newPropDesc *<- int32 protoNameStr
                         ShapeProp.nameSymbolPtr newPropDesc *<- 0
                         (compHdr .*-> fun h -> h.ShapeId) *<- int32 newShapeId
                         let propsHdr = JsObject.propsArray compHdr

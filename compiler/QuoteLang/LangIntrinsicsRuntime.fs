@@ -201,12 +201,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
         and classDefineMembers (_thisArg: JsHeap.Value) (ctor: JsHeap.Value) (members: JsHeap.Value) =
             let prototype = JsHeap.getInvokingAccessors ctor (JsHeap.nameLiteral "prototype")
             // A class's `prototype` is not writable either (nor enumerable, nor configurable).
-            let prototypeDescriptor = newDescriptor ()
-            JsHeap.defineOwnData prototypeDescriptor (JsHeap.nameLiteral "value") prototype |> ignore
-            JsHeap.defineOwnData prototypeDescriptor (JsHeap.nameLiteral "writable") (JsHeap.bool false) |> ignore
-            JsHeap.defineOwnData prototypeDescriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
-            JsHeap.defineOwnData prototypeDescriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
-            JsHeap.defineProperty ctor (JsHeap.stringLiteral "prototype") prototypeDescriptor |> ignore
+            JsHeap.setOwnPropertyFlagsByValue ctor (JsHeap.stringLiteral "prototype") 0L |> ignore
             let count = JsHeap.arrayLength members
             let methodDescriptor = newMethodDescriptor ()
             let mutable i = 0L
