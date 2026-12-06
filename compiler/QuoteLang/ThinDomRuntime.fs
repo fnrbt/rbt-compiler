@@ -5111,6 +5111,9 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             reportToPage error |> ignore
             JsHeap.bool false
         else JsHeap.bool true
+    // The resolved-module-set entries of the module scripts run since the last call, as JSON.
+    let takeResolvedModules (_thisArg: JsHeap.Value) =
+        textFromChain (HostDom.takeResolvedModules ())
     let navigationPending (_thisArg: JsHeap.Value) =
         JsHeap.bool (HostTimer.vmHasNavigation() <> 0L)
 
@@ -5142,6 +5145,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             (JsHeap.functionValue executePageScript (JsHeap.nameLiteral "BrowserDom.executePageScript")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "executeModuleScript")
             (JsHeap.functionValue executeModuleScript (JsHeap.nameLiteral "BrowserDom.executeModuleScript")) |> ignore
+        JsHeap.set vmOperations (JsHeap.nameLiteral "takeResolvedModules")
+            (JsHeap.functionValue takeResolvedModules (JsHeap.nameLiteral "BrowserDom.takeResolvedModules")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "navigationPending")
             (JsHeap.functionValue navigationPending (JsHeap.nameLiteral "BrowserDom.navigationPending")) |> ignore
 
