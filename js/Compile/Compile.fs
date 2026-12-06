@@ -194,6 +194,7 @@ let clearPropNameStringCache () =
 /// Clear a suffix of the active native shape table before rewinding ShapeCount.
 /// This prevents runtime-created shapes from reusing stale descriptor blocks.
 let clearShapeTableRange (startIndex: int64) (endIndexExclusive: int64) =
+    Js.Runtime.Builtins.shapeTableRewound ()
     if endIndexExclusive > startIndex then
         let blockBytes = int64 ShapeDescriptorSize
         for tableIndex in startIndex .. endIndexExclusive - 1L do
@@ -7003,6 +7004,7 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                             (Js.Runtime.Builtins.noCollectionScopeLabel ())
                     | 7L -> "heap verifier: the walk of old space reached a word that is no object header"
                     | 9L -> "heap verifier: a root points into the nursery evacuated by the previous collection"
+                    | 11L -> "heap verifier: a shape block older than the last collection holds a property name in the nursery (a name written into a block that was not just made)"
                     | 10L -> "heap verifier: a stack-map root holds a reference-shaped value (tag 0) that is no object start: an integer or an address in a register stated a JS value"
                     | 8L -> "heap verifier: an object being promoted holds a reference into the nursery evacuated by the previous collection"
                     | 6L -> "heap verifier: an old object holds a reference into the evacuated nursery"
@@ -7063,6 +7065,9 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     eprintfn "  root at 0x%X holds 0x%X (root frame chain head 0x%X)" slot value
                         (Js.Runtime.Context.readCtx64 (int ContextOffsets.GcRootSpillBase))
+                if reason = 11L then
+                    let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
+                    eprintfn "  shape block 0x%X, name slot 0x%X holds 0x%X" obj slot value
                 if reason = 6L || reason = 8L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     let hdr (a: int64) (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint a + nativeint (i * 4))
@@ -7744,6 +7749,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) stBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    Js.Runtime.Builtins.shapeTableRewound ()
     clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
     Js.Runtime.Context.initNativeSideTables()
