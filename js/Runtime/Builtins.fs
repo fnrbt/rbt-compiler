@@ -5694,6 +5694,17 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                 if (gatePacked &&& 0xFFL) = 3L && ((gatePacked >>> 8) &&& 0xFFL) = 0x42L && ((gatePacked >>> 16) &&& 0xFFFFL) < 6L then
                     let idx = (int64 (load32i (gateAbs + 4L))) >>> 3
                     idx >= 0L && (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaNoPrototype) <> 0L
+                elif (gatePacked &&& 0xFFL) = 3L && ((gatePacked >>> 8) &&& 0xFFL) = 0x42L then
+                    // A bound function (fn_meta's layout: 6 slots or more, companion Smi 0,
+                    // no name) has no `prototype` either.
+                    let target = int64 (load32i (gateAbs + 16L))
+                    if int64 (load32i (gateAbs + 8L)) = 1L && int64 (load32i (gateAbs + 12L)) = 3L
+                       && (target &&& 7L) = 0L && target <> 0L then
+                        let mutable targetAbs = target + load64i(ctxAddr + heapBaseOffset)
+                        while (int64 (load32int targetAbs) &&& 0xFFL) = 7L do
+                            targetAbs <- int64 (load32i(targetAbs + 4L)) + load64i(ctxAddr + heapBaseOffset)
+                        (int64 (load32int targetAbs) &&& 0xFFL) = 3L
+                    else false
                 else false
             if noPrototype then
                 store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
