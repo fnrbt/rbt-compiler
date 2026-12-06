@@ -4649,9 +4649,18 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                             if perfEnabled then
                                 store64i objSetPropNamedCrossDynHitsCounterAddr (load64i objSetPropNamedCrossDynHitsCounterAddr + 1L) |> ignore
-                            // A read-only data entry (Object.freeze, defineProperty) keeps its value.
+                            // A read-only data entry (Object.freeze, defineProperty) keeps its value;
+                            // an accessor entry runs its setter (the caller invokes it on 7) or, with
+                            // a getter only, refuses the store.
                             let entryFlags = objDynMapGetFlags liveObjOff liveNameStr
-                            if entryFlags >= 0L && (entryFlags &&& 25L) = 0L then int64 value
+                            if entryFlags >= 0L && (entryFlags &&& 16L) <> 0L then
+                                let setterFn = obj_get_accessor_setter liveObjOff liveNameStr
+                                store64i(ctxAddr + accessorSetterFnOffset) (int64 setterFn) |> ignore
+                                store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
+                                store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
+                                0x7L
+                            elif entryFlags >= 0L && (entryFlags &&& 8L) <> 0L then int64 value
+                            elif entryFlags >= 0L && (entryFlags &&& 25L) = 0L then int64 value
                             else int64 (objDynMapSet liveObjOff liveNameStr value)
                         else
                             objSetNamedObjectPropAfterOwnMiss liveObjOff liveNameStr value
@@ -12100,9 +12109,10 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
 
         let obj_set_by_val (obj: Val) (key: Val) (value: Val) =
             let k = if coerce_keyIsObject key then coerce_toPropertyKey key else key
-            let target = callIndirect1 proxyGetTargetAddr (int64 obj)
-            if target <> 3L then callIndirect3 jsSetByValAddr (int64 obj) (int64 k) (int64 value)
-            else callIndirect3 setByValOrig (int64 obj) (int64 k) (int64 value)
+            // js_set_by_val also runs the setter of an accessor the store finds (the plain
+            // store answers 7 for it: an own accessor in the dynamic map, as defineProperty
+            // leaves an index key, used to be dropped here).
+            callIndirect3 jsSetByValAddr (int64 obj) (int64 k) (int64 value)
 
         // The Get / Set of a computed key that invoke accessors and dispatch proxy traps
         // (the HL tier's `o[k]`, `o[k] = v`): an object key is converted to its property
