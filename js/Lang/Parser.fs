@@ -794,10 +794,15 @@ type private AstQueryFrame =
     | QueryCases of SwitchCase list
 type private UnaryPrefix = PrefixOp of UnaryOp | PrefixAwait
 
+/// The inline expansion of each destructuring assignment, mapped to its pattern and
+/// right-hand side: an assignment parsed inside an array or object literal, `[a = 1] = []`
+/// in `[[a = 1] = []] = xs`, is expanded before the outer literal turns out to be a
+/// pattern, where it is a nested pattern with a default.
+let private expandedPatterns = System.Runtime.CompilerServices.ConditionalWeakTable<Expr, Expr * Expr>()
+
 type private DestructAssignTask =
     | AssignTarget of Expr * Expr
-    | AssignObject of Expr * (PropKey * Expr) list * string list
-    | DeleteExtracted of string * string
+    | AssignObject of Expr * (PropKey * Expr) list * Expr list
 
 [<Struct>]
 type private AssignmentOperator =
@@ -845,7 +850,7 @@ let private astContains query (root: AstQueryFrame) =
             | EAwait _ when query = AwaitQuery -> found <- true
             | EBinary(_, a, b) | EIndex(a, b) | EAssign(a, b) | ECompoundAssign(_, a, b) ->
                 pushExpr b; pushExpr a
-            | EUnary(_, e) | EProperty(e, _) | EAwait e | EYield e | EYieldStar e | ESpread e ->
+            | EUnary(_, e) | EProperty(e, _) | EAwait e | EYield e | EYieldStar e | ESpread e | ETemps(_, e) ->
                 pushExpr e
             | ECall(fn, args) | ENew(fn, args) ->
                 pushExprs args; pushExpr fn
@@ -914,7 +919,7 @@ let private rewriteAst (rewrite: AstNode -> AstNode -> AstNode) includeAsyncArro
         | ExprNode expr ->
             match expr with
             | EBinary(_, a, b) | EIndex(a, b) | EAssign(a, b) | ECompoundAssign(_, a, b) -> [e a; e b]
-            | EUnary(_, x) | EProperty(x, _) | EAwait x | EYield x | EYieldStar x | ESpread x -> [e x]
+            | EUnary(_, x) | EProperty(x, _) | EAwait x | EYield x | EYieldStar x | ESpread x | ETemps(_, x) -> [e x]
             | ECall(fn, args) | ENew(fn, args) -> e fn :: es args
             | EObject props ->
                 [ for key, value in props do
@@ -971,6 +976,7 @@ let private rewriteAst (rewrite: AstNode -> AstNode -> AstNode) includeAsyncArro
                 | EYield _ -> EYield(ex())
                 | EYieldStar _ -> EYieldStar(ex())
                 | ESpread _ -> ESpread(ex())
+                | ETemps(names, _) -> ETemps(names, ex())
                 | ECall(_, args) -> let fn = ex() in ECall(fn, es args)
                 | ENew(_, args) -> let ctor = ex() in ENew(ctor, es args)
                 | EObject props ->
@@ -1222,6 +1228,13 @@ and private parseObjectLiteral state = parseProduction {
             elif check state TLParen then
                 let! value = parseMethodValue state propStart EFunction
                 add (fun () -> PropName name) value
+            elif (tryIdent token).IsSome && check state TAssign then
+                // `{ a = 1 }` (CoverInitializedName): only valid as an assignment pattern,
+                // where it is the target `a` with a default.
+                let target = refExpr state name
+                advance state |> ignore
+                let! fallback = parseAssignment state
+                add (fun () -> PropName name) (buildAs state DefaultShape (fun () -> EAssign(tree target, tree fallback)))
             elif (tryIdent token).IsSome then
                 add (fun () -> PropName name) (refExpr state name)
             else failAt state "Expected ':' or '(' after property name"
@@ -1784,33 +1797,46 @@ and private parseTernaryTail state cond = parseProduction {
 }
 
 and private desugarDestructuringAssignment state site pattern rhs =
+        // Lowered inline, in the function that evaluates the assignment: every step is an
+        // expression over temporaries that are locals of that function (ETemps), so an
+        // `await` or `yield` anywhere in the pattern (a default value, a computed key, a
+        // target's member expression) suspends that function, and the steps run in the
+        // order of DestructuringAssignmentEvaluation: a computed key, then the target's
+        // reference, then the read of the value, then its default.
         // All the scratch bindings of this expansion belong to this single `=`.
         // Its absolute source offset is stable across nested interval replay.
         let sourceTmp = syntheticName "destructAssignTmp" site
-        let mutable ordinal = 0
+        let temps = ResizeArray<string>([sourceTmp])
         let fresh () =
-            ordinal <- ordinal + 1
-            sourceTmp + "_" + string ordinal
-        let stmts = ResizeArray<Stmt>()
-
-        // The right-hand side is evaluated outside the invoked arrow and passed to it: an
-        // `await` or `yield` in it belongs to the enclosing async function or generator.
+            let name = sourceTmp + "_" + string temps.Count
+            temps.Add name
+            name
+        let steps = ResizeArray<Expr>()
+        steps.Add(EAssign(EVar sourceTmp, rhs))
         let pending = System.Collections.Generic.Stack<DestructAssignTask>()
         pending.Push(AssignTarget(pattern, EVar sourceTmp))
         while pending.Count > 0 do
             match pending.Pop() with
             | AssignTarget(target, value) ->
+                let target =
+                    match target with
+                    | ETemps _ ->
+                        match expandedPatterns.TryGetValue target with
+                        | true, (nested, defaultExpr) -> EAssign(nested, defaultExpr)
+                        | _ -> target
+                    | _ -> target
                 match target with
                 | EAssign(inner, defaultExpr) ->
+                    // The read happens inside the target's assignment, after its reference.
                     let valueTmp = fresh ()
-                    stmts.Add(SVar(valueTmp, Some value))
                     pending.Push(AssignTarget(
                         inner,
-                        ETernary(EBinary(StrictEq, EVar valueTmp, EUndefined), defaultExpr, EVar valueTmp)))
+                        ETernary(EBinary(StrictEq, EAssign(EVar valueTmp, value), EUndefined),
+                                 defaultExpr, EVar valueTmp)))
                 | EArray items ->
                     let nestedTmp = fresh ()
                     let hasRest = List.exists (function ESpread _ -> true | _ -> false) items
-                    stmts.Add(SVar(nestedTmp, Some(iterTakeExpr value (if hasRest then -1 else items.Length))))
+                    steps.Add(EAssign(EVar nestedTmp, iterTakeExpr value (if hasRest then -1 else items.Length)))
                     for index, item in List.rev (List.mapi (fun i item -> i, item) items) do
                         match item with
                         | EUndefined -> ()
@@ -1821,34 +1847,41 @@ and private desugarDestructuringAssignment state site pattern rhs =
                             pending.Push(AssignTarget(item, EIndex(EVar nestedTmp, ENumber(float index))))
                 | EObject props ->
                     let nestedTmp = fresh ()
-                    stmts.Add(SVar(nestedTmp, Some value))
+                    steps.Add(EAssign(EVar nestedTmp, value))
                     pending.Push(AssignObject(EVar nestedTmp, props, []))
                 | _ ->
                     if not (Expr.isLValue target) then failAt state "Invalid assignment target"
-                    stmts.Add(SExpr(EAssign(target, value)))
+                    steps.Add(EAssign(target, value))
             | AssignObject(sourceExpr, props, keys) ->
                 match props with
                 | [] -> ()
                 | (propKey, target) :: rest ->
                     match propKey with
                     | PropName name ->
-                        pending.Push(AssignObject(sourceExpr, rest, name :: keys))
+                        pending.Push(AssignObject(sourceExpr, rest, EString name :: keys))
                         pending.Push(AssignTarget(target, EProperty(sourceExpr, name)))
                     | PropExpr keyExpr ->
-                        pending.Push(AssignObject(sourceExpr, rest, keys))
-                        pending.Push(AssignTarget(target, EIndex(sourceExpr, keyExpr)))
+                        // The key is evaluated before the target's reference.
+                        let keyTmp = fresh ()
+                        steps.Add(EAssign(EVar keyTmp, keyExpr))
+                        pending.Push(AssignObject(sourceExpr, rest, EVar keyTmp :: keys))
+                        pending.Push(AssignTarget(target, EIndex(sourceExpr, EVar keyTmp)))
                     | PropSpread ->
                         pending.Push(AssignObject(sourceExpr, rest, keys))
-                        match target with
-                        | EVar restName ->
-                            for key in keys do pending.Push(DeleteExtracted(restName, key))
-                        | _ -> ()
-                        pending.Push(AssignTarget(target, copyPropertiesExpr (EObject []) sourceExpr))
+                        // The rest object: the target's reference first, then the copy
+                        // without the keys the pattern named before it.
+                        let restTmp = fresh ()
+                        let excluded =
+                            keys |> List.rev |> List.map (function
+                                | EString key -> EUnary(Delete, EProperty(EVar restTmp, key))
+                                | key -> EUnary(Delete, EIndex(EVar restTmp, key)))
+                        let copy = EAssign(EVar restTmp, copyPropertiesExpr (EObject []) sourceExpr)
+                        pending.Push(AssignTarget(target, EComma(copy :: excluded @ [EVar restTmp])))
                     | PropGetter _ | PropSetter _ -> failAt state "Invalid assignment target"
-            | DeleteExtracted(restName, key) ->
-                stmts.Add(SExpr(EUnary(Delete, EProperty(EVar restName, key))))
-        stmts.Add(SReturn(Some (EVar sourceTmp)))
-        ECall(EArrowFunction([sourceTmp], List.ofSeq stmts), [rhs])
+        steps.Add(EVar sourceTmp)
+        let expansion = ETemps(List.ofSeq temps, EComma(List.ofSeq steps))
+        expandedPatterns.Add(expansion, (pattern, rhs))
+        expansion
 
 and private hasAssignmentToken state =
     let token = peek state
@@ -1875,7 +1908,8 @@ and private assignmentResult state lhs op rhs =
         Tree(desugarDestructuringAssignment state site pattern (tree rhs))
     | SimpleAssignment _, Tree e -> Tree(EAssign(e, tree rhs))
     | CompoundAssignment compound, Tree e -> Tree(ECompoundAssign(compound, e, tree rhs))
-    | SimpleAssignment _, Shape(PatternShape _) -> Shape ValueShape // eager lowering: an invoked destructuring closure
+    // An inline destructuring (ETemps); inside a literal, a nested pattern with a default.
+    | SimpleAssignment _, Shape(PatternShape _) -> Shape DefaultShape
     | SimpleAssignment _, Shape _ -> Shape DefaultShape
     | CompoundAssignment _, Shape _ -> Shape ValueShape
 
@@ -2759,11 +2793,53 @@ and private parseFor state = parseProduction {
         advance state |> ignore
         noteReference state name
         return! iteration (ForExisting name)
+    | _ when forTargetHead state ->
+        // `for ([a, b] of xs)`, `for ({a} in o)`, `for (o.k in p)`: each value goes to a
+        // fresh loop binding and the body starts with the assignment of it to the target.
+        let site = (currentTokenInfo state).Offset
+        let! target = parsePostfix state
+        if not (check state TOf || check state TIn) then failAt state "Invalid left-hand side in for-in/for-of"
+        match target with
+        | Tree(EArray _ | EObject _) | Shape(PatternShape true) -> ()
+        | Tree node when Expr.isLValue node -> ()
+        | Shape(NameShape | MemberShape) -> ()
+        | _ -> failAt state "Invalid left-hand side in for-in/for-of"
+        let tmp = syntheticName "forHeadTmp" site
+        declareLexical state tmp
+        let isOf = advance state = TOf
+        let! source = parseExpr state
+        expect state TRParen
+        let! body = parseStmt state
+        return emitStmt state (fun () ->
+            let assign =
+                match assignmentResult state target (SimpleAssignment site) (Tree(EVar tmp)) with
+                | Tree e -> SExpr e
+                | Shape _ -> invalidOp "for head pattern without a tree"
+            let body = SBlock [assign; body.Value]
+            if isOf then SForOf(ForLet tmp,tree source,body) else SForIn(ForLet tmp,tree source,body))
     | _ ->
         let! init = parseExpr state
         expect state TSemi
         return! parseForTail state (Option.map SExpr (tryTree init))
 }
+/// Whether the head of a for statement (at its first token) is a for-in / for-of head
+/// with an expression target: an `of` or `in` outside brackets before any `;`. The init
+/// of a classic for loop cannot contain a bare `in`.
+and private forTargetHead state =
+    let mutable depth = 0
+    let mutable i = state.Pos
+    let mutable result = ValueNone
+    while result.IsNone && i < state.Tokens.Length do
+        match state.Tokens.[i].Token with
+        | TLBracket | TLBrace | TLParen -> depth <- depth + 1
+        | TRBracket | TRBrace | TRParen ->
+            depth <- depth - 1
+            if depth < 0 then result <- ValueSome false
+        | TSemi when depth = 0 -> result <- ValueSome false
+        | TOf | TIn when depth = 0 -> result <- ValueSome(i > state.Pos)
+        | _ -> ()
+        i <- i + 1
+    result = ValueSome true
 and private lineBreakAfterKeyword state =
     let prev = state.Tokens.[state.Pos-1]
     let next = currentTokenInfo state

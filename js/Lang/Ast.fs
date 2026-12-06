@@ -196,6 +196,12 @@ and Expr =
     | EPrivateSymbol of int
     // An engine intrinsic (never produced from source text; see `Intrinsic`)
     | EIntrinsic of Intrinsic
+    // Compiler temporaries (never produced from source text): the expression, with these
+    // names declared as locals of the function that evaluates it. A lowering that needs
+    // scratch bindings inside an expression (destructuring assignment) uses them instead
+    // of an invoked closure, so an `await` or `yield` in the expression belongs to that
+    // function. The names are synthetic (`isSyntheticName`).
+    | ETemps of string list * Expr
 
 /// Statement AST
 and Stmt =
@@ -500,7 +506,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
     let free scope name =
         match mode with
         | Builtins _ -> false
-        | _ -> name <> withName && not (Set.contains name scope)
+        | _ -> name <> withName && not (Set.contains name scope) && not (isSyntheticName name)
     let guard n yes no = ETernary(EBinary(In, EString n, withObj), yes, no)
     let mutable nestedWiths = 0
     let reverseChildren start = if work.Count > start + 1 then work.Reverse(start, work.Count - start)
@@ -542,6 +548,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                         ve v
                 | EArray xs | EComma xs | EBuiltinCall(_,xs) | ETemplateLiteral(_,xs) -> List.iter ve xs
                 | ETernary(c,t,f) -> ve c; ve t; ve f
+                | ETemps(_,a) -> ve a
                 | EFunction(n,ps,b) | EAsyncFunction(n,ps,b) | EGeneratorFunction(n,ps,b) ->
                     let sc = functionScope scope n ps b
                     for stmt in b do push (VisitStmt(sc,stmt))
@@ -593,6 +600,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 | EAssign(lhs, rhs) -> EAssign(takeExpr lhs, takeExpr rhs)
                 | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, takeExpr lhs, takeExpr rhs)
                 | ETernary(c, t, f) -> ETernary(takeExpr c, takeExpr t, takeExpr f)
+                | ETemps(names, e) -> ETemps(names, takeExpr e)
                 | EFunction(name, parms, body) -> EFunction(name, parms, takeBody body)
                 | EArrowFunction(parms, body) -> EArrowFunction(parms, takeBody body)
                 | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, takeBody body)

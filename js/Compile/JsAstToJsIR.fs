@@ -146,7 +146,8 @@ let private bodyNeedsArrowThisCapture body =
             | AST.EBinary(_,a,b) | AST.EAssign(a,b) | AST.EIndex(a,b) | AST.ECompoundAssign(_,a,b) ->
                 if not (irrelevant b) then push (Expr(d,b))
                 current <- a
-            | AST.EUnary(_,a) | AST.EProperty(a,_) | AST.ESpread a | AST.EAwait a | AST.EYield a | AST.EYieldStar a -> current <- a
+            | AST.EUnary(_,a) | AST.EProperty(a,_) | AST.ESpread a | AST.EAwait a | AST.EYield a | AST.EYieldStar a
+            | AST.ETemps(_,a) -> current <- a
             | _ ->
                 if not (irrelevant current) then push (Expr(d,current))
                 scanning <- false
@@ -173,7 +174,8 @@ let private bodyNeedsArrowThisCapture body =
             | AST.EThis -> found <- d
             | AST.EArrowFunction(_,b) | AST.EAsyncArrowFunction(_,b) -> stmts true b
             | AST.EBinary _ | AST.EAssign _ | AST.EIndex _ | AST.ECompoundAssign _
-            | AST.EUnary _ | AST.EProperty _ | AST.ESpread _ | AST.EAwait _ | AST.EYield _ | AST.EYieldStar _ -> expr d x
+            | AST.EUnary _ | AST.EProperty _ | AST.ESpread _ | AST.EAwait _ | AST.EYield _ | AST.EYieldStar _
+            | AST.ETemps _ -> expr d x
             | AST.ECall(fn,args) ->
                 let capture = d || spread args
                 exprs capture args; expr capture fn
@@ -899,6 +901,11 @@ let private lowerComplexValue r scope expr = seq {
         let kind = match expr with AST.EArrowFunction _ -> JIR.FuncKind.Ordinary | _ -> JIR.FuncKind.Async
         yield Function(scope,kind,true,None,None,p,b)
         r.V <- JIR.EFunction r.Fn
+    | AST.ETemps(names,x) ->
+        // Locals of the function being lowered (declared in front of its body), like the
+        // temporaries this lowering makes itself.
+        scope.Synthetics.AddRange names
+        yield Value(scope,x)
     | AST.EAwait x | AST.EYield x | AST.EYieldStar x ->
         yield Value(scope,x)
         let site = scope.Ids.Site()
