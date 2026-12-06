@@ -66,8 +66,23 @@ type private LowerScope = {
     /// while lowering is textually before the declaration in the same activation of its
     /// scope, so it throws (Intrinsic.TdzError). One set per function: a nested
     /// function may run later and gets its own. Uses from closures and from later
-    /// `switch` cases are not checked.
+    /// `switch` cases are checked at run time (Dynamic).
     Pending: System.Collections.Generic.HashSet<string>
+    /// The dead zone a use cannot be decided for while lowering (markPending): a
+    /// function created before the declaration completes can read the binding, and so
+    /// can a later `switch` case. Such a binding is declared at the start of its block
+    /// holding the hole marker (JIR.LHole), its declaration becomes an assignment, and a
+    /// use from another function or another case of its switch compares with the hole
+    /// first (tdzRead / tdzWrite). Renamed binding -> (FunctionId, CaseKey) of its
+    /// declaration. Shared by the whole program.
+    Dynamic: System.Collections.Generic.Dictionary<string, struct(obj * obj)>
+    /// The function being lowered: a fresh object per function body.
+    FunctionId: obj
+    /// The `switch` case being lowered (null outside one).
+    CaseKey: obj
+    /// The Dynamic bindings this block declares, put at its start by the first
+    /// Statements that lowers it.
+    Holes: string list ref
 }
 
 let private sanitizeSyntheticPart (name: string) =
@@ -106,19 +121,130 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
             Bound = boundChild scope.Bound [] additional None ValueNone
             Lexical = lexical }
 
-/// Mark the block's own `let` / `const` declarations as in their dead zone (see Pending).
-let private markPending (body: AST.Stmt list) (scope: LowerScope) =
-    let rec visit stmts =
+/// The names a statement mentions: every variable read or written, with the outward
+/// references of a deferred body (over-approximated: shadowing is ignored). With
+/// `insideFunctions` only those inside a function the statement creates.
+let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
+    let names = System.Collections.Generic.HashSet<string>()
+    let pending = Stack<struct(bool * Choice<AST.Stmt, AST.Expr>)>()
+    let pushS f s = pending.Push(struct(f, Choice1Of2 s))
+    let pushE f e = pending.Push(struct(f, Choice2Of2 e))
+    let fnBody (b: AST.Stmt list) = for s in b do pushS true s
+    pushS (not insideFunctions) root
+    while pending.Count > 0 do
+        let struct(inFn, node) = pending.Pop()
+        match node with
+        | Choice2Of2 expr ->
+            match expr with
+            | AST.EVar n -> if inFn then names.Add n |> ignore
+            | AST.EBinary(_, a, b) | AST.EIndex(a, b) | AST.EAssign(a, b) | AST.ECompoundAssign(_, a, b) ->
+                pushE inFn a; pushE inFn b
+            | AST.EUnary(_, a) | AST.EProperty(a, _) | AST.EAwait a | AST.EYield a | AST.EYieldStar a
+            | AST.ESpread a | AST.ETemps(_, a) -> pushE inFn a
+            | AST.ECall(fn, args) | AST.ENew(fn, args) -> pushE inFn fn; for a in args do pushE inFn a
+            | AST.EObject props ->
+                for key, value in props do
+                    match key with AST.PropExpr k -> pushE inFn k | _ -> ()
+                    pushE inFn value
+            | AST.EArray xs | AST.EComma xs | AST.EBuiltinCall(_, xs) | AST.ETemplateLiteral(_, xs) ->
+                for x in xs do pushE inFn x
+            | AST.ETernary(a, b, c) -> pushE inFn a; pushE inFn b; pushE inFn c
+            | AST.EFunction(_, _, b) | AST.EAsyncFunction(_, _, b) | AST.EGeneratorFunction(_, _, b)
+            | AST.EArrowFunction(_, b) | AST.EAsyncArrowFunction(_, b) -> fnBody b
+            | AST.ENumber _ | AST.EString _ | AST.EBool _ | AST.ENull | AST.EUndefined | AST.EThis
+            | AST.ERegex _ | AST.EPrivateSymbol _ | AST.EIntrinsic _ -> ()
+        | Choice1Of2 stmt ->
+            let ve x = pushE inFn x
+            let vs x = pushS inFn x
+            match stmt with
+            | AST.SDeferredBody span -> for n in span.References do names.Add n |> ignore
+            | AST.SVar(_, v) | AST.SLet(_, v) | AST.SReturn v -> Option.iter ve v
+            | AST.SConst(_, v) | AST.SSyntheticDecl(_, v) | AST.SExpr v | AST.SThrow v | AST.SExportDefault v -> ve v
+            | AST.SBlock b | AST.SSeq b | AST.SIteratorGuard(b, _) -> List.iter vs b
+            | AST.SWith(x, b) -> ve x; List.iter vs b
+            | AST.SIf(c, t, f) -> ve c; vs t; Option.iter vs f
+            | AST.SWhile(c, b) | AST.SDoWhile(b, c) -> ve c; vs b
+            | AST.SFor(i, c, st, b) -> Option.iter vs i; Option.iter ve c; Option.iter ve st; vs b
+            | AST.SForIn(d, x, b) | AST.SForOf(d, x, b) ->
+                match d with
+                | AST.ForExisting n when inFn -> names.Add n |> ignore
+                | _ -> ()
+                ve x; vs b
+            | AST.SFunction(_, _, b) | AST.SAsyncFunction(_, _, b) | AST.SGeneratorFunction(_, _, b) -> fnBody b
+            | AST.SLabel(_, b) -> vs b
+            | AST.SExport(AST.ExportDecl b) -> vs b
+            | AST.STry(b, _, h, f) -> List.iter vs b; List.iter vs h; Option.iter (List.iter vs) f
+            | AST.SSwitch(x, cases) ->
+                ve x
+                for c in cases do
+                    Option.iter ve c.Test
+                    List.iter vs c.Body
+            | AST.SUseStrict | AST.SBreak _ | AST.SContinue _ | AST.SEmpty | AST.SImport _ | AST.SExport _ -> ()
+    names
+
+/// Mark the `let` / `const` declarations of a block, or of the cases of a `switch`
+/// (one scope, `blocks` one statement list per case, `caseKeys` theirs), as in their
+/// dead zone (see Pending), and decide which need a check at run time (see Dynamic):
+/// one that a function created before its declaration completes mentions (a function
+/// declaration of the block is created on entry), or that another case mentions.
+/// Returns the renamed Dynamic bindings, to be declared holding the hole at the start.
+let private markPendingCases (blocks: AST.Stmt list list) (caseKeys: obj list) (scope: LowerScope) =
+    let declared = ResizeArray<struct(string * string * int)>()
+    let rec visit index stmts =
         for stmt in stmts do
             match stmt with
             | AST.SLet(n,_) | AST.SConst(n,_) ->
                 match Map.tryFind n scope.Lexical with
-                | Some renamed -> scope.Pending.Add renamed |> ignore
+                | Some renamed ->
+                    scope.Pending.Add renamed |> ignore
+                    declared.Add(struct(n, renamed, index))
                 | None -> ()
-            | AST.SSeq xs -> visit xs
+            | AST.SSeq xs -> visit index xs
             | _ -> ()
-    visit body
-    scope
+    blocks |> List.iteri visit
+    if declared.Count = 0 then []
+    else
+        let dynamic = System.Collections.Generic.HashSet<string>()
+        let undeclared = System.Collections.Generic.HashSet<string>()
+        for item in declared do
+            let struct(n, _, _) = item
+            undeclared.Add n |> ignore
+        let all = System.Collections.Generic.HashSet<string>(undeclared)
+        let rec scan stmts =
+            for stmt in stmts do
+                match stmt with
+                | AST.SSeq xs -> scan xs
+                | AST.SFunction _ | AST.SAsyncFunction _ | AST.SGeneratorFunction _ ->
+                    for n in mentionedNames true stmt do
+                        if all.Contains n then dynamic.Add n |> ignore
+                | _ ->
+                    if undeclared.Count > 0 then
+                        for n in mentionedNames true stmt do
+                            if undeclared.Contains n then dynamic.Add n |> ignore
+                    match stmt with
+                    | AST.SLet(n,_) | AST.SConst(n,_) -> undeclared.Remove n |> ignore
+                    | _ -> ()
+        for b in blocks do scan b
+        if List.length blocks > 1 then
+            let mentions = blocks |> List.map (fun b -> mentionedNames false (AST.SSeq b)) |> Array.ofList
+            for item in declared do
+                let struct(n, _, index) = item
+                if mentions |> Array.indexed |> Array.exists (fun (j, m) -> j <> index && m.Contains n) then
+                    dynamic.Add n |> ignore
+        let keys = Array.ofList caseKeys
+        [ for item in declared do
+            let struct(n, renamed, index) = item
+            if dynamic.Contains n then
+                scope.Dynamic.[renamed] <- struct(scope.FunctionId, (if keys.Length = 0 then null else keys.[index]))
+                yield renamed ]
+
+let private markPending (body: AST.Stmt list) (scope: LowerScope) =
+    let holes = markPendingCases [ body ] [] scope
+    { scope with Holes = ref holes }
+
+/// The declaration of a Dynamic binding at the start of its block: the hole marker.
+let private holeDecl name =
+    JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Let; Value = Some(JIR.ELiteral JIR.LHole) }]
 
 let private freshSyntheticVar (scope: LowerScope) prefix =
     let name = scope.Ids.Synthetic prefix
@@ -390,6 +516,33 @@ let private intrinsicCall (intrinsic: AST.Intrinsic) (args: JIR.Expr list) : JIR
 let private tdzError (name: string) =
     intrinsicCall AST.TdzError [JIR.ELiteral(JIR.LString name)]
 
+/// A use of a Dynamic binding (LowerScope.Dynamic) whose initialization is not
+/// proven: from another function than the declaring one, or another `switch` case.
+let private needsTdzCheck (sc: LowerScope) (bound: string) =
+    sc.Dynamic.Count > 0 &&
+    match sc.Dynamic.TryGetValue bound with
+    | true, struct(fn, case) ->
+        not (obj.ReferenceEquals(fn, sc.FunctionId))
+        || (not (isNull case) && not (obj.ReferenceEquals(case, sc.CaseKey)))
+    | _ -> false
+
+let private isHole (bound: string) =
+    JIR.EBinary(AST.StrictEq, JIR.EVar bound, JIR.ELiteral JIR.LHole)
+
+let private tdzRead (sc: LowerScope) (name: string) (bound: string) =
+    if needsTdzCheck sc bound then JIR.EConditional(isHole bound, tdzError name, JIR.EVar bound)
+    else JIR.EVar bound
+
+/// An assignment: the value is computed first, then the binding is checked.
+let private tdzWrite (sc: LowerScope) (name: string) (bound: string) (value: JIR.Expr) =
+    if needsTdzCheck sc bound then
+        let tmp = JIR.EVar(freshSyntheticVar sc "tdzValue")
+        JIR.EAssign(JIR.EVar bound,
+            JIR.ESequence [ JIR.EAssign(tmp, value)
+                            JIR.EConditional(isHole bound, tdzError name, JIR.ELiteral JIR.LUndefined)
+                            tmp ])
+    else JIR.EAssign(JIR.EVar bound, value)
+
 let private privateId (scope: LowerScope) (id: int) = JIR.EVar(bindName scope (AST.privateNameBinding id))
 /// A read / write of a private member is one builtin call (Builtins js_private_get /
 /// js_private_set): a field is read or written in the object's hidden storage there, and
@@ -433,7 +586,7 @@ let private leaf sc = function
     | AST.EVar n ->
         let name = bindName sc n
         if sc.Pending.Contains name then ValueSome(tdzError n)
-        else ValueSome(JIR.EVar name)
+        else ValueSome(tdzRead sc n name)
     | AST.EIntrinsic i -> ValueSome(JIR.EIntrinsic i)
     | AST.EPrivateSymbol i -> ValueSome(privateId sc i)
     | AST.ERegex(p,f) ->
@@ -465,9 +618,9 @@ type private LowerRequest =
     | Function of LowerScope * JIR.FuncKind * bool * string option * string option * string list * AST.Stmt list
     | FinishValues of LowerScope * int
     | FinishName of string
-    | FinishVarAssignment of string * string
+    | FinishVarAssignment of LowerScope * string * string
     | FinishTdzAssignment of string
-    | FinishDeclaration of string * JIR.BindingKind * string voption * System.Collections.Generic.HashSet<string>
+    | FinishDeclaration of string * JIR.BindingKind * string voption * System.Collections.Generic.HashSet<string> * dynamic: bool
     | FinishSequence
     | FinishArray
     | FinishBuiltinCall of string
@@ -645,7 +798,7 @@ let private lowerAssignment r scope lhs rhs = seq {
         yield Named(scope,name,rhs)
         let target = bindName scope name
         if scope.Pending.Contains target then r.V <- JIR.ESequence [r.V; tdzError name]
-        else r.V <- JIR.EAssign(JIR.EVar target,r.V)
+        else r.V <- tdzWrite scope name target r.V
     | AST.EProperty(obj,_) | AST.EIndex(obj,_) ->
         yield Value(scope,obj)
         let obj = r.V
@@ -1075,6 +1228,10 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
             Ids = enclosingScope.Ids
             Synthetics = syntheticVars
             Pending = System.Collections.Generic.HashSet<string>()
+            Dynamic = enclosingScope.Dynamic
+            FunctionId = obj()
+            CaseKey = null
+            Holes = ref []
         }
         |> withLexicalBindings directLexicalList
         |> markPending body
@@ -1222,17 +1379,24 @@ let private lowerStatement r scope stmt = seq {
     | AST.SSwitch(x,cases) ->
         yield Value(scope,x)
         let value = r.V
+        // The cases share one scope: a binding one case declares is visible (and in its
+        // dead zone unless that case ran) in the others.
+        let bodies = cases |> List.map (fun c -> c.Body)
+        let keys = cases |> List.map (fun _ -> obj())
+        let sc = withLexicalBindings (lexicalNamesInStmtList (List.concat bodies)) scope
+        let holes = markPendingCases bodies keys sc
         let arms = ResizeArray<JIR.SwitchCase>()
-        for c in cases do
+        for c, key in List.zip cases keys do
             let mutable test = None
             match c.Test with
             | Some x ->
-                yield Value(scope,x)
+                yield Value(sc,x)
                 test <- Some r.V
             | None -> ()
-            yield Statements(blockScope c.Body,c.Body)
+            yield Statements({ sc with CaseKey = key; Holes = ref [] },c.Body)
             arms.Add { Test=test; Body=r.Body }
-        r.S <- JIR.SSwitch(value,List.ofSeq arms)
+        let switch = JIR.SSwitch(value,List.ofSeq arms)
+        r.S <- if holes.IsEmpty then switch else JIR.SBlock(List.map holeDecl holes @ [switch])
     | AST.SWith(x,b) ->
         let n = scope.Ids.Synthetic "with"
         // The object comes first on the scope chain for every name the body does not declare
@@ -1326,7 +1490,7 @@ let rec private runLowering initial : LowerResults =
                     let bound = bindName sc name
                     match leaf sc rhs with
                     | ValueSome v when sc.Pending.Contains bound -> r.V <- JIR.ESequence [v; tdzError name]
-                    | ValueSome v -> r.V <- JIR.EAssign(JIR.EVar bound,inferredName name v)
+                    | ValueSome v -> r.V <- tdzWrite sc name bound (inferredName name v)
                     | ValueNone when sc.Pending.Contains bound ->
                         if spine.Count > boundary then push (FinishValues(sc,boundary))
                         push (FinishTdzAssignment name)
@@ -1334,7 +1498,7 @@ let rec private runLowering initial : LowerResults =
                         running <- false
                     | ValueNone ->
                         if spine.Count > boundary then push (FinishValues(sc,boundary))
-                        push (FinishVarAssignment(name,bound))
+                        push (FinishVarAssignment(sc,name,bound))
                         push (Value(sc,rhs))
                         running <- false
                 | AST.EComma xs ->
@@ -1426,8 +1590,8 @@ let rec private runLowering initial : LowerResults =
         | FinishValues(sc,boundary) -> values sc boundary ValueNone
         | Named(sc,n,x) -> push (FinishName n); values sc spine.Count (ValueSome x)
         | FinishName n -> r.V <- inferredName n r.V
-        | FinishVarAssignment(name,bound) ->
-            r.V <- JIR.EAssign(JIR.EVar bound,inferredName name r.V)
+        | FinishVarAssignment(sc,name,bound) ->
+            r.V <- tdzWrite sc name bound (inferredName name r.V)
         | FinishTdzAssignment name -> r.V <- JIR.ESequence [r.V; tdzError name]
         | FinishSequence -> r.V <- JIR.ESequence r.Values
         | FinishArray -> r.V <- JIR.EArray r.Values
@@ -1437,16 +1601,22 @@ let rec private runLowering initial : LowerResults =
         | FinishBlock -> r.S <- JIR.SBlock r.Body
         | FinishFunctionDecl name -> r.S <- JIR.SFunctionDecl(name,r.Fn)
         | FinishExportDefault -> r.S <- JIR.SExportDefault r.V
-        | FinishDeclaration(name,kind,infer,pending) ->
+        | FinishDeclaration(name,kind,infer,pending,dynamic) ->
             pending.Remove name |> ignore
             let value = match infer with ValueSome n -> inferredName n r.V | ValueNone -> r.V
-            r.S <- JIR.SVarDecl [{ Name=name; Kind=kind; Value=Some value }]
+            // A Dynamic binding is declared at the start of its block (Holes).
+            r.S <-
+                if dynamic then JIR.SExpr(JIR.EAssign(JIR.EVar name, value))
+                else JIR.SVarDecl [{ Name=name; Kind=kind; Value=Some value }]
         | FinishExpressionStatement -> r.S <- JIR.SExpr r.V
         | Statements(sc,body) ->
+            let holes = sc.Holes.Value
+            if not holes.IsEmpty then sc.Holes.Value <- []
             if List.isEmpty body then r.Body <- []
             else
                 let cursor = StmtCursor body
                 let lowered = ResizeArray<JIR.Stmt>()
+                for name in holes do lowered.Add(holeDecl name)
                 match cursor.Next() with
                 | ValueSome next ->
                     push (ContinueStatements(sc,cursor,lowered))
@@ -1496,7 +1666,7 @@ let rec private runLowering initial : LowerResults =
                 match span.UsesThis, sc.ThisAlias with
                 | true, Some alias -> alias :: names
                 | _ -> names
-            let saved = { sc with Bound=bound; Synthetics=ResizeArray(); Pending=System.Collections.Generic.HashSet<string>() }
+            let saved = { sc with Bound=bound; Synthetics=ResizeArray(); Pending=System.Collections.Generic.HashSet<string>(); FunctionId=obj(); CaseKey=null; Holes=ref [] }
             let body = lazy (
                 let stmts = Parser.parseDeferredBody span
                 // Rebuilding class syntax can introduce hidden home-object
@@ -1529,16 +1699,18 @@ let rec private runLowering initial : LowerResults =
                 | _ -> JIR.BindingKind.Let,bindName sc n
             match init with
             | Some x ->
-                push (FinishDeclaration(name,kind,ValueSome n,sc.Pending))
+                push (FinishDeclaration(name,kind,ValueSome n,sc.Pending,sc.Dynamic.ContainsKey name))
                 values sc spine.Count (ValueSome x)
             | None ->
                 sc.Pending.Remove name |> ignore
-                r.S <- JIR.SVarDecl [{ Name=name; Kind=kind; Value=None }]
+                r.S <-
+                    if sc.Dynamic.ContainsKey name then JIR.SExpr(JIR.EAssign(JIR.EVar name, JIR.ELiteral JIR.LUndefined))
+                    else JIR.SVarDecl [{ Name=name; Kind=kind; Value=None }]
         | Statement(sc,AST.SConst(n,x)) ->
-            push (FinishDeclaration(bindName sc n,JIR.BindingKind.Const,ValueSome n,sc.Pending))
+            push (FinishDeclaration(bindName sc n,JIR.BindingKind.Const,ValueSome n,sc.Pending,sc.Dynamic.ContainsKey(bindName sc n)))
             values sc spine.Count (ValueSome x)
         | Statement(sc,AST.SSyntheticDecl(n,x)) ->
-            push (FinishDeclaration(bindName sc n,JIR.BindingKind.Let,ValueNone,sc.Pending))
+            push (FinishDeclaration(bindName sc n,JIR.BindingKind.Let,ValueNone,sc.Pending,false))
             values sc spine.Count (ValueSome x)
         | Statement(sc,AST.SExpr x) ->
             push FinishExpressionStatement
@@ -1570,6 +1742,10 @@ let compileProgram (program: AST.Program) : JIR.Program =
             Ids = ids
             Synthetics = syntheticVars
             Pending = System.Collections.Generic.HashSet<string>()
+            Dynamic = System.Collections.Generic.Dictionary<string, struct(obj * obj)>()
+            FunctionId = obj()
+            CaseKey = null
+            Holes = ref []
         }
         // Script lexical declarations live in the global declarative
         // environment, so their source names must survive lowering. Module and
