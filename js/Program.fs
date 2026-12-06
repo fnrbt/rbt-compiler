@@ -104,7 +104,17 @@ let private baselineExecutionTimeoutActive () =
     Js.Compile.Compile.useBaselineJIT
     || Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
 
+/// The execution budget ends the process (exit 124) when a JIT execution runs
+/// past it. Only test runners turn it on (`enableExecutionBudget`, from the
+/// test entry points of app/src/Main.fs): a page script never ends the browser,
+/// a long-running one just runs, as in browsers. `--browse` and headed mode
+/// never enable it, whatever JS_BASELINE_EXEC_TIMEOUT_MS says.
+let mutable private executionBudgetEnabled = false
+
+let enableExecutionBudget () = executionBudgetEnabled <- true
+
 let private configuredBaselineExecutionTimeoutMs () =
+    if not executionBudgetEnabled then 0 else
     match Environment.GetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS") with
     | null
     | "" -> 5000
