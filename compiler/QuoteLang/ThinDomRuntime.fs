@@ -73,11 +73,11 @@ type ThinImageDataBrand = ThinImageDataBrand
 let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHeap.Value> = <@
     let vmOperations = (%operationsExpr)
     let vmMode = JsHeap.bool (JsHeap.kind vmOperations = JsHeap.ValueKind.object)
-    // An exception no script caught, for the host's diagnostics (VM documents): one console-buffer
-    // line, `\u0001uncaught <script URL>\u0001<error>`, which the host takes out of the page's console
-    // output and reports as an uncaught error (EngineVm.classifyConsoleLine). The page still sees it
-    // through reportError.
-    let noteUncaught (error: JsHeap.Value) (source: JsHeap.Value) =
+    // An exception reported and not canceled, for the host's diagnostics (VM documents): one
+    // console-buffer line, `\u0001uncaught <script URL>\u0001<prefix><error>`, which the host takes
+    // out of the page's console output and reports as an uncaught error
+    // (EngineVm.classifyConsoleLine). The prefix is "(in promise) " for an unhandled rejection.
+    let noteUncaughtWith (error: JsHeap.Value) (source: JsHeap.Value) (prefix: JsHeap.Value) =
         if vmMode = JsHeap.bool true then
             let shown =
                 if JsHeap.kind error <> JsHeap.ValueKind.object then error
@@ -96,6 +96,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001uncaught ") |> ignore
             if JsHeap.kind source = JsHeap.ValueKind.string then JsHeap.consoleLogValue source |> ignore
             JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001") |> ignore
+            if JsHeap.kind prefix = JsHeap.ValueKind.string then JsHeap.consoleLogValue prefix |> ignore
             JsHeap.consoleLogValue shown |> ignore
             JsHeap.consoleLogNewline() |> ignore
         JsHeap.undefined()
@@ -112,10 +113,24 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
                 JsHeap.call1Protected errorMethod console error |> ignore
                 if JsHeap.hasException() then JsHeap.takeException() |> ignore
         JsHeap.undefined()
-    /// An exception no script caught (an event listener's, a script's): to the host and the page.
+    let noteUncaught (error: JsHeap.Value) (source: JsHeap.Value) =
+        noteUncaughtWith error source (JsHeap.undefined())
+    /// An exception no script caught (a script's, a callback's), with the script's URL when known.
+    /// VM: HTML "report an exception" on the F# window (VmEntry's reportException: the ErrorEvent
+    /// and window.onerror first; the host's report only when they do not cancel it).
+    let reportException (error: JsHeap.Value) (source: JsHeap.Value) =
+        let reporter =
+            if vmMode = JsHeap.bool true then JsHeap.get vmOperations (JsHeap.nameLiteral "reportException")
+            else JsHeap.undefined()
+        if JsHeap.kind reporter = JsHeap.ValueKind.function_ then
+            JsHeap.call2Protected reporter vmOperations error source |> ignore
+            if JsHeap.hasException() then JsHeap.takeException() |> ignore
+            JsHeap.undefined()
+        else
+            noteUncaught error source |> ignore
+            reportToPage error
     let reportDomError (error: JsHeap.Value) =
-        noteUncaught error (JsHeap.undefined()) |> ignore
-        reportToPage error
+        reportException error (JsHeap.undefined())
     // Executed only if native compilation fails. Keep the factory in this realm,
     // but obtain its prototype from the traced intrinsic array rather than the
     // page-replaceable global SyntaxError binding.
@@ -5052,8 +5067,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsHeap.executePageScript (scriptChain source) classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
             let error = JsHeap.takeException()
-            noteUncaught error url |> ignore
-            reportToPage error |> ignore
+            reportException error url |> ignore
             JsHeap.bool false
         else JsHeap.bool true
     // The host's module loader reads three header lines: the module's URL, the base URL of its
@@ -5074,10 +5088,11 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         JsHeap.executeModuleScript payload classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
             let error = JsHeap.takeException()
-            noteUncaught error url |> ignore
-            reportToPage error |> ignore
+            reportException error url |> ignore
             JsHeap.bool false
         else JsHeap.bool true
+    let noteUncaughtOperation (_thisArg: JsHeap.Value) (error: JsHeap.Value) (source: JsHeap.Value) (prefix: JsHeap.Value) =
+        noteUncaughtWith error source prefix
     // The resolved-module-set entries of the module scripts run since the last call, as JSON.
     let takeResolvedModules (_thisArg: JsHeap.Value) =
         textFromChain (HostDom.takeResolvedModules ())
@@ -5106,6 +5121,8 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             (JsHeap.functionValue executePageScript (JsHeap.nameLiteral "BrowserDom.executePageScript")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "executeModuleScript")
             (JsHeap.functionValue executeModuleScript (JsHeap.nameLiteral "BrowserDom.executeModuleScript")) |> ignore
+        JsHeap.set vmOperations (JsHeap.nameLiteral "noteUncaught")
+            (JsHeap.functionValue noteUncaughtOperation (JsHeap.nameLiteral "BrowserDom.noteUncaught")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "takeResolvedModules")
             (JsHeap.functionValue takeResolvedModules (JsHeap.nameLiteral "BrowserDom.takeResolvedModules")) |> ignore
         JsHeap.set vmOperations (JsHeap.nameLiteral "navigationPending")
