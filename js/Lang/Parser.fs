@@ -3255,11 +3255,9 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             check state TAsync && isUnescapedWord 5 (currentTokenInfo state) && startsModifiedMember () &&
             state.Tokens.[state.Pos].Line = state.Tokens.[state.Pos + 1].Line && matchTok state TAsync
         let isGenerator = matchTok state TStar
-        // Async generator methods are stage S6; private generator methods are not
-        // wired up. Reject both rather than silently compiling something else.
+        // Async generator methods are stage S6. Reject them rather than silently compiling
+        // something else.
         if isGenerator && isAsync then failwith "async generator methods are not supported in class bodies"
-        if isGenerator && (match peek state with TPrivateIdent _ -> true | _ -> false) then
-            failwith "private generator methods are not supported in class bodies"
         // Handle computed method names: [expr]() { ... }
         if peek state = TLBracket then
             advance state |> ignore  // consume [
@@ -3325,7 +3323,10 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                     // Private method or accessor: kept in the object's (or for a static one,
                     // the class's) hidden storage, see Intrinsic.PrivateDefine.
                     let id = privateSymId.Value
-                    let funcExpr = if isAsync then EAsyncFunction(None, parameters', body') else EFunction(None, parameters', body')
+                    let funcExpr =
+                        if isGenerator then EGeneratorFunction(None, parameters', body')
+                        elif isAsync then EAsyncFunction(None, parameters', body')
+                        else EFunction(None, parameters', body')
                     let kind = if isGetter then 1 elif isSetter then 2 else 0
                     if isStatic then privateStaticMethods <- privateStaticMethods @ [(id, kind, funcExpr)]
                     else privateInstanceMethods <- privateInstanceMethods @ [(id, kind, funcExpr)]
