@@ -8939,6 +8939,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // function [@16 target, @24 bound args]; 0x43 is a runtime function whose
         // call-metadata word @16 carries the length.
         let fnMetaTableBase = Js.Runtime.FuncTable.metaBaseAddress
+        let fnMetaPresent = int64 Js.Runtime.FuncTable.metaPresent
         define "fn_meta" <@ fun (fn: Val) (which: int32) (key: Val) ->
             let fnAbsOf (bits: Val) =
                 if (int32 bits &&& 7) <> 0 || int32 bits = 0 then 0L
@@ -8949,6 +8950,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         a <- toAbsolute (load32i(a + 4L))
                         t <- load8i a
                     if t = 3L then a else 0L
+            // The FuncTable slot of a page function (a baseline function object, or an
+            // HL-tier closure whose slot holds page metadata: FuncTable.metaPresent), or -1.
+            let pageMetaIdxOf (a: int64) =
+                let packed = int64 (load32i a)
+                let magic = (packed >>> 8) &&& 0xFFL
+                let idx = (int64 (load32i(a + 4L))) >>> 3
+                if idx < 0L then -1L
+                elif magic = 0x42L then idx
+                elif magic = 0x43L && (int64 (load32i(fnMetaTableBase + idx * 16L)) &&& fnMetaPresent) <> 0L then idx
+                else -1L
             let isBoundAbs (a: int64) =
                 let packed = int64 (load32i a)
                 ((packed >>> 8) &&& 0xFFL) = 0x42L
@@ -8997,9 +9008,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable len = 0L
                 if a <> 0L then
                     let packed = int64 (load32i a)
-                    if ((packed >>> 8) &&& 0xFFL) = 0x42L then
-                        let idx = (int64 (load32i(a + 4L))) >>> 3
-                        if idx >= 0L then len <- int64 (load32i(fnMetaTableBase + idx * 16L)) &&& 0xFFFFL
+                    let pageIdx = pageMetaIdxOf a
+                    if pageIdx >= 0L then
+                        len <- int64 (load32i(fnMetaTableBase + pageIdx * 16L)) &&& 0xFFFFL
+                    elif ((packed >>> 8) &&& 0xFFL) = 0x42L then
+                        ()
                     else
                         // A negative Smi (int32): -(8 * (payload + 1)) + 1; length = payload >> 1.
                         let meta = (int64 (load32i(a + 16L))) &&& 0xFFFFFFFFL
@@ -9067,14 +9080,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if a = 0L then Val 3
                 elif isBoundAbs a then nativeTextOf bits 0L
                 else
-                    let packed = int64 (load32i a)
                     let mutable srcLen = 0L
                     let mutable srcPtr = 0L
-                    if ((packed >>> 8) &&& 0xFFL) = 0x42L then
-                        let idx = (int64 (load32i(a + 4L))) >>> 3
-                        if idx >= 0L then
-                            srcLen <- int64 (load32i(fnMetaTableBase + idx * 16L + 4L))
-                            srcPtr <- load64i(fnMetaTableBase + idx * 16L + 8L)
+                    let idx = pageMetaIdxOf a
+                    if idx >= 0L then
+                        srcLen <- int64 (load32i(fnMetaTableBase + idx * 16L + 4L))
+                        srcPtr <- load64i(fnMetaTableBase + idx * 16L + 8L)
                     if srcLen > 0L && srcPtr <> 0L then
                         let out = Str.create srcLen
                         let mutable i = 0L
@@ -9118,6 +9129,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // parent constructor returns the derived prototype only when the parent is not one:
         // a built-in called as a function makes its object from its own prototype, a page
         // function's returned object is returned as it is.
+        let fnMetaPresentBase = Js.Runtime.FuncTable.metaBaseAddress
+        let fnMetaPresentBit = int64 Js.Runtime.FuncTable.metaPresent
         define "fn_is_page_function" <@ fun (fn: Val) ->
             if (int32 fn &&& 7) <> 0 || int32 fn = 0 then Val 4
             else
@@ -9129,7 +9142,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if t <> 3L then Val 4
                 else
                     let packed = int64 (load32i a)
-                    if ((packed >>> 8) &&& 0xFFL) = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then Val 5 else Val 4
+                    let magic = (packed >>> 8) &&& 0xFFL
+                    let idx = (int64 (load32i(a + 4L))) >>> 3
+                    if magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L then Val 5
+                    elif magic = 0x43L && idx >= 0L && (int64 (load32i(fnMetaPresentBase + idx * 16L)) &&& fnMetaPresentBit) <> 0L then Val 5
+                    else Val 4
         @>
 
         // fn_meta_set([fn, name, length]): give a runtime function its intrinsic name

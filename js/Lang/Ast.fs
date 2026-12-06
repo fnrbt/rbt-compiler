@@ -20,6 +20,11 @@ type CompoundOp =
 type UnaryOp =
     | Neg | Pos | Not | TypeOf | BitNot | Void | Delete
     | PreInc | PreDec | PostInc | PostDec
+    /// Not produced by the parser: the JsIR's ToNumeric, the old value of a postfix update
+    /// (a BigInt stays a BigInt). In the JsIR, `EUnary(PreInc, v)` / `EUnary(PreDec, v)` are
+    /// values, not stores: ToNumeric(v) plus or minus one of its own type
+    /// (JsAstToJsIR lowers every update to a read, this value and a write).
+    | ToNumeric
 
 /// Engine intrinsics the front end calls to implement language constructs.
 ///
@@ -113,6 +118,14 @@ type Intrinsic =
     /// source's own enumerable properties except the excluded keys, each read once, in
     /// key order. RequireObjectCoercible(source) first; an undefined target only checks.
     | CopyDataExcluding
+    /// withHasBinding(obj, name) -> boolean; HasBinding of the object environment record of
+    /// `with (obj)`: HasProperty, unless obj[@@unscopables][name] is truthy. A
+    /// realm-intrinsics array entry.
+    | WithHasBinding
+    /// tdzError(name) -> never returns; ReferenceError "Cannot access 'name' before
+    /// initialization" (a `let` / `const` used before its declaration ran). A
+    /// realm-intrinsics array entry.
+    | TdzError
 
 /// The rest parameter of the constructor the compiler writes for a derived class that
 /// has none (`constructor(...args) { super(...args) }`). A compiler-internal marker,
@@ -516,6 +529,10 @@ type private Rewrite =
     | Builtins of (DeferredBody -> Stmt list)
     | WithObject of string * Expr * (DeferredBody -> Stmt list)
     | EvalEnvironment of string * (DeferredBody -> Stmt list)
+    /// The parameters of a sloppy function with a simple parameter list that uses
+    /// `arguments`: each parameter (name -> index) is the element of the arguments
+    /// array (the binding named here) at its index (a mapped arguments object).
+    | MappedArguments of Map<string, int> * string * (DeferredBody -> Stmt list)
 type private RewriteFrame =
     | VisitExpr of Set<string> * Expr
     | VisitStmt of Set<string> * Stmt
@@ -562,7 +579,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
     let functionScope scope name parms body =
         match mode with
         | Builtins _ -> scope
-        | WithObject _ | EvalEnvironment _ ->
+        | WithObject _ | EvalEnvironment _ | MappedArguments _ ->
             let locals = parms |> List.fold (fun st (p:string) -> Set.add (if p.StartsWith("...") then p.Substring 3 else p) st) scope
             let includeLexical = match mode with WithObject _ -> true | _ -> false
             let declared = collectDeclaredNamesInBody includeLexical body
@@ -572,12 +589,24 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
     match mode with
     | WithObject(n,obj,_) -> withName <- n; withObj <- obj
     | EvalEnvironment(n,_) -> withName <- n; withObj <- EVar n
+    | MappedArguments(_,n,_) -> withName <- n; withObj <- EVar n
     | Builtins _ -> ()
     let free scope name =
         match mode with
         | Builtins _ -> false
+        | MappedArguments(map,_,_) -> Map.containsKey name map && not (Set.contains name scope)
         | _ -> name <> withName && not (Set.contains name scope) && not (isSyntheticName name)
-    let guard n yes no = ETernary(EBinary(In, EString n, withObj), yes, no)
+    let guard n yes no =
+        match mode with
+        | WithObject _ -> ETernary(ECall(EIntrinsic WithHasBinding, [withObj; EString n]), yes, no)
+        | MappedArguments _ -> yes
+        | _ -> ETernary(EBinary(In, EString n, withObj), yes, no)
+    /// Where a free name lives: a property of the object, or (mapped arguments) the
+    /// element of the arguments array.
+    let target n =
+        match mode with
+        | MappedArguments(map,_,_) -> EIndex(withObj, ENumber(float map.[n]))
+        | _ -> EProperty(withObj,n)
     let mutable nestedWiths = 0
     let reverseChildren start = if work.Count > start + 1 then work.Reverse(start, work.Count - start)
     let initialScope = lexicalScope initialScope program
@@ -591,11 +620,11 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
         | VisitExpr(scope, x) ->
             let ve x = push (VisitExpr(scope, x))
             match x with
-            | EVar n when free scope n -> exprs.Add(guard n (EProperty(withObj,n)) x)
+            | EVar n when free scope n -> exprs.Add(guard n (target n) x)
             | EUnary((TypeOf | PreInc | PostInc | PreDec | PostDec) as op,EVar n) when free scope n ->
-                exprs.Add(guard n (EUnary(op,EProperty(withObj,n))) x)
+                exprs.Add(guard n (EUnary(op,target n)) x)
             | EUnary(Delete,EVar n) when free scope n ->
-                let bound = match mode with EvalEnvironment _ -> EBool false | _ -> EUnary(Delete,EProperty(withObj,n))
+                let bound = match mode with EvalEnvironment _ | MappedArguments _ -> EBool false | _ -> EUnary(Delete,target n)
                 exprs.Add(guard n bound x)
             | EAssign(EVar n,rhs) | ECompoundAssign(_,EVar n,rhs) when free scope n ->
                 push (FinishFreeAssign(x,n)); ve rhs
@@ -631,13 +660,16 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
             let i = exprs.Count - 1
             let rhs = exprs.[i]
             let assign target = match lhs with ECompoundAssign(op,_,_) -> ECompoundAssign(op,target,rhs) | _ -> EAssign(target,rhs)
-            exprs.[i] <- guard n (assign (EProperty(withObj,n))) (assign (EVar n))
+            exprs.[i] <- guard n (assign (target n)) (assign (EVar n))
         | FinishFreeCall(n,start) ->
             let mutable args = []
             for i = exprs.Count - 1 downto start do args <- exprs.[i] :: args
             exprs.RemoveRange(start,exprs.Count - start)
-            let target = EProperty(withObj,n)
+            let target = target n
             match mode with
+            | MappedArguments _ ->
+                // A plain call: `this` is undefined, not the arguments array.
+                exprs.Add(ECall(EIntrinsic CallWithThis, target :: EUndefined :: args))
             | EvalEnvironment _ ->
                 // Select the reference, not two copies of the argument list.
                 // f(f(...)) must not double in size at every level.
@@ -705,7 +737,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
             // `var n = e` in a with body: the declaration hoists to the function, the
             // initialization is an assignment that resolves through the object. An anonymous
             // function keeps the binding's name (NamedEvaluation).
-            | SVar(n, Some e), WithObject _ when free scope n ->
+            | SVar(n, Some e), (WithObject _ | MappedArguments _) when free scope n ->
                 let named =
                     match e with
                     | EFunction(None,_,_) | EAsyncFunction(None,_,_) | EGeneratorFunction(None,_,_)
@@ -713,7 +745,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                     | _ -> e
                 push (VisitStmt(scope, SSeq [ SVar(n, None); SExpr(EAssign(EVar n, named)) ]))
             | SDeferredBody span, Builtins materialize -> push (VisitStmt(scope,SSeq(materialize span)))
-            | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize))
+            | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize) | MappedArguments(_,_,materialize))
                 when span.HasDirectEval || List.exists (free scope) span.References ->
                 let body = materialize span
                 let sc = functionScope scope None [] body
@@ -810,6 +842,12 @@ let rewriteBuiltins materialize (program: Program) : Program = rewriteSyntax (Bu
 /// Desugar free references in a with body, preserving lexical bindings and method receivers.
 let desugarWithBody materialize (withVarName: string) (enclosingScope: Set<string>) (body: Stmt list) : Stmt list =
     rewriteSyntax (WithObject(withVarName,EVar withVarName,materialize)) (Set.union enclosingScope (withBodyNames body)) body
+
+/// A sloppy function with simple parameters that uses `arguments`: its parameters are the
+/// elements of the arguments array `argumentsName` (a write to one is seen by the other).
+let mapParametersToArguments materialize (argumentsName: string) (parameters: string list) (body: Stmt list) : Stmt list =
+    let map = parameters |> List.mapi (fun i p -> p, i) |> Map.ofList
+    rewriteSyntax (MappedArguments(map,argumentsName,materialize)) Set.empty body
 
 /// Classify a program as Script or Module based on presence of import/export
 let classifySource (program: Program) : SourceType =

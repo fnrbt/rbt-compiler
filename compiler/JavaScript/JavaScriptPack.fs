@@ -242,6 +242,16 @@ let pack : Backend.LanguagePack =
                   RootArgs = BuiltinMetadata.RootArgsAt []
                   Result = BuiltinMetadata.ResultIsNonRoot }
               "coerce_toPrimitive", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              // The value operations of `++` / `--` (Builtins createCoercionBuiltins).
+              "to_numeric", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              // Unary `+` (the baseline word's slow path; the HL tier calls it for every `+x`).
+              "to_number_runtime", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_increment", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_decrement", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_sloppy_this", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              // A script's `var` / function name on the global object, non-configurable
+              // (Builtins, the global-declaration group); the HL tier calls it too.
+              "baseline_global_var_create", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot
               "bi_from_i64", bigIntBuiltin [] BuiltinMetadata.ResultIsRoot
               "bi_from_float", bigIntBuiltin [] BuiltinMetadata.ResultIsRoot
               "js_bigint_from_string", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot

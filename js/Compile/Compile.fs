@@ -815,6 +815,7 @@ let private configureJsLowering jit =
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
     Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
@@ -1128,6 +1129,7 @@ let private buildDeferredLowSnapshot (jit: JitCompiler) (prog: HL.Module) (prese
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
     LowerToLowIR.allocPermanentString <- allocPermString
@@ -1188,6 +1190,7 @@ let private lowerCfgModuleToLow (jit: JitCompiler) (cfgProg: Cfg.CoreModule) (pr
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
     LowerToLowIR.allocPermanentString <- allocPermString
@@ -1676,6 +1679,7 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.preseedIndices <- lz.funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
@@ -2493,6 +2497,7 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
     LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
     let allocPermString = allocInternedStringLiteral
     LowerToLowIR.allocPermanentString <- allocPermString

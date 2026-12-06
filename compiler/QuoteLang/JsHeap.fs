@@ -282,7 +282,23 @@ module IteratorIntrinsic =
     let destructRest = 46L
     let destructClose = 47L
     let copyDataExcluding = 48L
-    let count = 49L
+    /// The template objects of tagged templates by site (LangIntrinsicsRuntime
+    /// templateObject): a null-prototype object keyed by the parser's site key.
+    let templateRegistry = 49L
+    /// Symbol.unscopables (SpecGapsRuntime) and withHasBinding(obj, name): HasBinding of
+    /// an object environment record (`with`), Ast.Intrinsic.WithHasBinding.
+    let unscopablesSymbol = 50L
+    let withHasBinding = 51L
+    /// toObject(value) -> ToObject(value) for a primitive other than undefined / null (a
+    /// wrapper with the realm's prototype); an object is answered as itself
+    /// (SpecGapsRuntime). The `this` of a sloppy-mode function (js_sloppy_this).
+    let toObject = 52L
+    /// Object.freeze as installed (SpecGapsRuntime): template objects are frozen with it.
+    let objectFreeze = 53L
+    /// tdzError(name): throws the ReferenceError of a binding read before its
+    /// declaration (LangIntrinsicsRuntime; Ast.Intrinsic.TdzError).
+    let tdzError = 54L
+    let count = 55L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 

@@ -32,7 +32,7 @@ module Slot =
     /// defineData(obj, key, value) -> obj; a computed object-literal member that
     /// follows a spread or an accessor
     let defineData = 49L
-    /// templateObject(cooked, raw) -> cooked, carrying `raw`
+    /// templateObject(cooked, raw, site) -> the site's frozen template object
     let templateObject = 50L
     /// arrayRest(source, start) -> a new array of source[start..]
     let arrayRest = 51L
@@ -245,9 +245,29 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             JsHeap.defineProperty target key descriptor |> ignore
             target
 
-        and templateObject (_thisArg: JsHeap.Value) (cooked: JsHeap.Value) (raw: JsHeap.Value) =
-            JsHeap.set cooked (JsHeap.nameLiteral "raw") raw |> ignore
-            cooked
+        /// GetTemplateObject: one frozen template object per site (the parser's `site`
+        /// key: source id and offset), with a frozen `raw` that is not enumerable.
+        and templateObject (_thisArg: JsHeap.Value) (cooked: JsHeap.Value) (raw: JsHeap.Value) (site: JsHeap.Value) =
+            let intrinsics = realm()
+            let mutable registry = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.templateRegistry
+            if isUndefined registry then
+                registry <- JsHeap.newObjectWithPrototype (JsHeap.null_())
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.templateRegistry registry |> ignore
+            let cached = JsHeap.getByValue registry site
+            if not (isUndefined cached) then cached
+            else
+                let freeze = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.objectFreeze
+                let canFreeze = JsHeap.kind freeze = JsHeap.ValueKind.function_
+                if canFreeze then JsHeap.call1 freeze (JsHeap.undefined()) raw |> ignore
+                let descriptor = newDescriptor ()
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") raw |> ignore
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool false) |> ignore
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
+                JsHeap.defineProperty cooked (JsHeap.stringLiteral "raw") descriptor |> ignore
+                if canFreeze then JsHeap.call1 freeze (JsHeap.undefined()) cooked |> ignore
+                JsHeap.setByValue registry site cooked |> ignore
+                cooked
 
         /// The rest element of an array pattern. `source` is what `iter_take` handed
         /// the pattern: an array, or a value it left alone (a string, an array-like).
@@ -379,6 +399,16 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                     (errorWithPrototype
                         (JsHeap.runtimeContextGet Slot.referenceErrorPrototype)
                         (JsHeap.stringLiteral "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
+
+        /// A read or write of a `let` / `const` binding before its declaration ran
+        /// (Ast.Intrinsic.TdzError): the ReferenceError of its temporal dead zone.
+        and tdzError (_thisArg: JsHeap.Value) (name: JsHeap.Value) : JsHeap.Value =
+            JsHeap.throwValue
+                (errorWithPrototype
+                    (JsHeap.runtimeContextGet Slot.referenceErrorPrototype)
+                    (JsHeap.concat
+                        (JsHeap.concat (JsHeap.stringLiteral "Cannot access '") name)
+                        (JsHeap.stringLiteral "' before initialization")))
 
         /// `return value` in a derived constructor, for a value that is not an object
         /// (the caller returns an object itself): undefined returns `this` (a
@@ -617,6 +647,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue definePropertyValidate (JsHeap.nameLiteral "definePropertyValidate")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.copyDataExcluding
             (JsHeap.functionValue copyDataExcluding (JsHeap.nameLiteral "copyDataExcluding")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.tdzError
+            (JsHeap.functionValue tdzError (JsHeap.nameLiteral "tdzError")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateUndefined
             (JsHeap.newObjectWithPrototype (JsHeap.null_())) |> ignore
         JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "eval") publicEval |> ignore

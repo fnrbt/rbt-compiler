@@ -3117,87 +3117,6 @@ let private leaveJsOpSlowPath (operandCount: int) : S =
         yield Context.reloadAllocPtr
     ]
 
-/// Blocks: go to `yes` when operand `slot` is an object (a heap value that is not
-/// a number, a string or a symbol), else to `no`. Clobbers RAX, RDX, RSI.
-let private jsOpIfObject (pfx: string) (slot: int) (yes: string) (no: string) : (string * S) list =
-    [
-        (pfx, seqList [
-            loadJsOpSlot Reg.RAX slot
-            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Instr(andImmBest Reg.RDX 7)
-            Br(Cond.CNotZero(Reg.RDX), no, pfx + "_ref")
-        ])
-        (pfx + "_ref", Br(Cond.CZero(Reg.RAX), no, pfx + "_tag"))
-        (pfx + "_tag", seqList [
-            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Heap.addBase Reg.RDX
-            Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-            Instr(X64.movImm32 Reg.RSI 2u)
-            Br(Cond.CBelow(Reg.RDX, Reg.RSI), no, pfx + "_sym")
-        ])
-        (pfx + "_sym", seqList [
-            Instr(X64.subImmBest Reg.RDX 5)
-            Br(Cond.CZero(Reg.RDX), no, yes)
-        ])
-    ]
-
-/// Blocks: ToPrimitive(operand `slot`, hint number) in place - valueOf, then
-/// toString when there is no valueOf or it returned an object; primitives pass.
-/// Then to `next`.
-let private jsOpToPrimitive (pfx: string) (slot: int) (next: string) : (string * S) list =
-    if not ((toPrimStrAddr <> 0L || toPrimNumAddr <> 0L) && fnApplyAddr <> 0L) then
-        [ (pfx, Goto next) ]
-    else
-        let callFnApplyOnOperand () =
-            // RAX = the conversion function; `this` = the operand.
-            seqList [
-                loadJsOpSlot Reg.RDX slot
-                callInJsOpFrame fnApplyAddr [ pushImm64Best 3L; Instr(X64.push Reg.RDX); Instr(X64.push Reg.RAX) ]
-            ]
-        let tryToString =
-            if toPrimStrAddr <> 0L then
-                seqList [
-                    loadJsOpSlot Reg.RAX slot
-                    callInJsOpFrame toPrimStrAddr [ Instr(X64.push Reg.RAX) ]
-                    Br(Cond.CNotZero(Reg.RAX), pfx + "_toString", next)
-                ]
-            else Goto next
-        jsOpIfObject pfx slot (pfx + "_valueOf") next @
-        [
-            (pfx + "_valueOf",
-                if toPrimNumAddr <> 0L then
-                    seqList [
-                        loadJsOpSlot Reg.RAX slot
-                        callInJsOpFrame toPrimNumAddr [ Instr(X64.push Reg.RAX) ]
-                        Br(Cond.CNotZero(Reg.RAX), pfx + "_callValueOf", pfx + "_tryToString")
-                    ]
-                else Goto (pfx + "_tryToString"))
-            (pfx + "_callValueOf", seqList [
-                callFnApplyOnOperand ()
-                Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                Instr(andImmBest Reg.RDX 7)
-                Br(Cond.CNotZero(Reg.RDX), pfx + "_store", pfx + "_vref")
-            ])
-            (pfx + "_vref", Br(Cond.CZero(Reg.RAX), pfx + "_store", pfx + "_vtag"))
-            (pfx + "_vtag", seqList [
-                Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                Heap.addBase Reg.RDX
-                Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                Instr(X64.movImm32 Reg.RSI 2u)
-                // A number or a string is the primitive; anything else: toString.
-                Br(Cond.CBelow(Reg.RDX, Reg.RSI), pfx + "_store", pfx + "_tryToString")
-            ])
-            (pfx + "_tryToString", tryToString)
-            (pfx + "_toString", seqList [
-                callFnApplyOnOperand ()
-                Goto (pfx + "_store")
-            ])
-            (pfx + "_store", seqList [
-                storeJsOpSlot slot Reg.RAX
-                Goto next
-            ])
-        ]
-
 /// The getter or proxy-trap call of an inline-cache read whose slow path returned
 /// the accessor sentinel; the operands are in context fields (AccessorGetterFn,
 /// AccessorThisObj; for a proxy also ProxyTarget, ProxyPropKey, ProxyReceiver).
@@ -4998,10 +4917,11 @@ let rec private genPrimopWithCallerSaved
     /// The slow path of an arithmetic operator (+ - * / %): ToPrimitive on both
     /// operands, then the operator's builtin, in the JS-operator frame
     /// (enterJsOpSlowPath). Blocks ("slow", ...); jumps to doneLabel.
+    /// The slow path of an arithmetic operator: the shared operation with the original
+    /// operands (ToPrimitive / ToNumeric, strings, BigInt, Symbol TypeErrors: what the
+    /// baseline tier calls), in the JS-operator frame.
     let genArithSlowWithConversion (slowAddr: int64) (doneLabel: string) : (string * S) list =
-        [ ("slow", seqList [ enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]; Goto "conv_a" ]) ]
-        @ jsOpToPrimitive "conv_a" 0 "conv_b"
-        @ jsOpToPrimitive "conv_b" 1 "slow_call"
+        [ ("slow", seqList [ enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]; Goto "slow_call" ]) ]
         @ [ ("slow_call", seqList [
                 loadJsOpSlot Reg.RAX 0
                 loadJsOpSlot Reg.RCX 1
@@ -5011,8 +4931,8 @@ let rec private genPrimopWithCallerSaved
             ]) ]
 
     // Helper: relational operator with Smi, string (lexicographic), and float paths
-    let jsRelational a b smiCC strCC strLenCC floatCC =
-        let relcmpAddr = BuiltinRegistry.getAddress builtins "js_relcmp"
+    let jsRelational a b smiCC strCC strLenCC floatCC (slowName: string) (swapped: bool) =
+        let slowAddr = BuiltinRegistry.getAddress builtins slowName
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
@@ -5203,46 +5123,19 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.addImmBest Reg.RSP 16)  // discard saved originals
                     Goto "done"
                 ])
-                // Slow path: restore the originals; ToPrimitive (hint number) on both,
-                // js_relcmp(a, b) - in the JS-operator frame.
+                // Slow path: restore the originals; the shared relational operation
+                // (ToPrimitive, strings, BigInt; what the baseline tier calls), in the
+                // JS-operator frame. `a > b` is LessThan(b, a), as on the baseline tier.
                 ("cmp_slow", seqList [
                     Instr(X64.pop Reg.RCX)   // restore original b
                     Instr(X64.pop Reg.RAX)   // restore original a
                     enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
-                    Goto "rel_conv_a"
-                ])
-                yield! jsOpToPrimitive "rel_conv_a" 0 "rel_conv_b"
-                yield! jsOpToPrimitive "rel_conv_b" 1 "rel_call"
-                ("rel_call", seqList [
                     loadJsOpSlot Reg.RAX 0
                     loadJsOpSlot Reg.RCX 1
-                    callInJsOpFrame relcmpAddr [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+                    callInJsOpFrame slowAddr
+                        (if swapped then [ Instr(X64.push Reg.RAX); Instr(X64.push Reg.RCX) ]
+                         else [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ])
                     leaveJsOpSlowPath 2
-                    // Result is tagged: either SMI 0 or heap Number with difference
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "slow_smi", "slow_heap")
-                ])
-                ("slow_smi", seqList [
-                    Instr(X64.movsxd Reg.RAX)
-                    Instr(X64.sarImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto "slow_cmp"
-                ])
-                ("slow_heap", seqList [
-                    Heap.addBase Reg.RAX
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto "slow_cmp"
-                ])
-                ("slow_cmp", seqList [
-                    Instr(X64.xorRegReg Reg.RAX Reg.RAX)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RAX)
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(floatCC Reg.RAX)
-                    Instr(setnp Reg.RDX)       // RDX=1 if not NaN
-                    Instr(andRegReg Reg.RAX Reg.RDX) // clear result if NaN
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImmBest Reg.RAX 4)
                     Goto "done"
                 ])
                 ("done", Nil)
@@ -6361,7 +6254,7 @@ let rec private genPrimopWithCallerSaved
 
     // JS semantics operations
     | LowJsOp(JsAdd), [a; b] ->
-        let slowAddr = BuiltinRegistry.getAddress builtins "js_add_slow"
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_add_slow_runtime"
         // JsAdd does NOT use jsArithNorm: we must pass original tagged values to
         // js_add_slow so it can distinguish string coercion (true→"true") from
         // number coercion (true→1). Use strict Smi check: (v & 7) == 1 to avoid
@@ -6415,7 +6308,7 @@ let rec private genPrimopWithCallerSaved
         ]
 
     | LowJsOp(JsSub), [a; b] ->
-        let slowAddr = BuiltinRegistry.getAddress builtins "js_sub_slow"
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_sub_slow_runtime"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
@@ -6462,7 +6355,7 @@ let rec private genPrimopWithCallerSaved
         ]
 
     | LowJsOp(JsMul), [a; b] ->
-        let slowAddr = BuiltinRegistry.getAddress builtins "js_mul_slow"
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_mul_slow_runtime"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
@@ -6516,7 +6409,7 @@ let rec private genPrimopWithCallerSaved
         ]
 
     | LowJsOp(JsDiv), [a; b] ->
-        let slowAddr = BuiltinRegistry.getAddress builtins "js_div_slow"
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_div_slow_runtime"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
@@ -6621,7 +6514,7 @@ let rec private genPrimopWithCallerSaved
         ]
 
     | LowJsOp(JsMod), [a; b] ->
-        let slowAddr = BuiltinRegistry.getAddress builtins "js_mod_slow"
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_mod_slow_runtime"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
@@ -6688,12 +6581,15 @@ let rec private genPrimopWithCallerSaved
             ]
         ]
 
-    | LowJsOp(JsStrictEq), [a; b] ->
-        // Strict equality:
-        // 1. Bit-equal → true (handles null===null, undef===undef, same-ptr strings, same Smi)
-        // 2. (a|b) & 6 != 0 → false (at least one is null/undefined/bool, bit-equal failed)
-        // 3. Both Smi → false (bit-equal already failed)
-        // 4. At least one heap: check heap tags for string or number comparison
+    | LowJsOp((JsStrictEq | JsStrictNe) as op), [a; b] ->
+        // Strict equality. Inline: equal words that are an immediate (a small integer,
+        // null, undefined, a boolean, a symbol) or a heap value other than a number
+        // are equal; unequal words of which one is an immediate other than a small
+        // integer, or two small integers, are unequal. Everything else (a heap number,
+        // two strings, two BigInts, a number against a small integer) is the shared
+        // strictEqual of the baseline tier, in the JS-operator frame.
+        let slowAddr = BuiltinRegistry.getAddress builtins "strictEqual"
+        let yes, no = (match op with JsStrictNe -> 4u, 5u | _ -> 5u, 4u)
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
@@ -6702,411 +6598,46 @@ let rec private genPrimopWithCallerSaved
             Instr(X64.truncate32 Reg.RAX)
             Instr(X64.truncate32 Reg.RCX)
             LabelBlock [
-                // 1. Bit-equal fast path (must check for NaN: NaN === NaN should be false)
-                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "bit_eq_nan_chk", "not_bit_eq"))
-                // Bit-equal: check if it's a heap number (tag 0) that might be NaN
-                ("bit_eq_nan_chk", seqList [
+                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "same_tag", "differ"))
+                ("same_tag", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 1)
+                    Instr(andImmBest Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "true", "same_zero")
                 ])
-                // tag & 1 != 0 → Smi/bool/null/undef, safe to return true
-                ("bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "true", "bit_eq_small_imm_limit"))
-                ("bit_eq_small_imm_limit", seqList [
-                    Instr(X64.movImm64 Reg.RDX 8UL)
-                ])
-                ("bit_eq_small_imm", Br(Cond.CBelow(Reg.RAX, Reg.RDX), "true", "bit_eq_heap"))
-                // It's a heap object. Check heap tag byte for Number (0)
-                ("bit_eq_heap", seqList [
+                ("same_zero", Br(Cond.CZero(Reg.RAX), "true", "same_heap"))
+                ("same_heap", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Heap.addBase Reg.RDX
                     Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    // Heap tag 0 is a number (NaN is not equal to itself).
+                    Br(Cond.CNotZero(Reg.RDX), "true", "slow")
                 ])
-                // heapTag != 0 → not a number (string/object/etc), true
-                ("bit_eq_numchk", Br(Cond.CNotZero(Reg.RDX), "true", "bit_eq_nan"))
-                // It's a heap number. Load the float and check for NaN via ucomisd
-                ("bit_eq_nan", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RDX 4y)
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm0)  // NaN != NaN sets parity
-                    Instr(setnp Reg.RDX)
-                    Instr(movzxRegByte Reg.RDX Reg.RDX)
-                    Instr(X64.addImmBest Reg.RDX 4)  // 4=false (NaN), 5=true (normal)
-                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                    Goto "done"
-                ])
-                // 2. Type filter: (a | b) & 6 — if any bits 1-2 set, non-numeric singleton
-                ("not_bit_eq", seqList [
+                ("differ", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(orRegReg Reg.RDX Reg.RCX)
                     Instr(andImmBest Reg.RDX 6)
+                    Br(Cond.CNotZero(Reg.RDX), "false", "differ_smi")
                 ])
-                ("type_filter", Br(Cond.CNotZero(Reg.RDX), "false", "check_both_smi"))
-                // 3. Both tags are 0 or 1. If both Smi (both & 1 = 1), false
-                ("check_both_smi", seqList [
+                // Both tags are 0 or 1: two small integers are unequal.
+                ("differ_smi", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andRegReg Reg.RDX Reg.RCX)
                     Instr(andImmBest Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "false", "slow")
                 ])
-                ("both_smi", Br(Cond.CNotZero(Reg.RDX), "false", "heap_check"))
-                // 4. At least one is heap (tag 0). Check if it's a string.
-                //    We need to find a heap value to read its heap tag.
-                //    Check a first: if a is heap (tag & 1 = 0), read its heap tag.
-                ("heap_check", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 1)
-                ])
-                ("a_tag", Br(Cond.CNotZero(Reg.RDX), "a_smi_check_b", "a_is_heap"))
-                // a is Smi, b must be heap (tag 0). Check b's heap tag is Number (0).
-                ("a_smi_check_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                ])
-                ("a_smi_b_numchk", Br(Cond.CZero(Reg.RDX), "float", "false"))
-                // a is heap: read heap tag (byte 0 of header)
-                ("a_is_heap", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    // heap tag 1 = String
-                    Instr(X64.subImmBest Reg.RDX 1)
-                ])
-                // RDX = heapTag - 1. If string (1), RDX=0 → str_check_b
-                // If number (0), RDX=0xFFFFFFFF. If object/fn/array (2+), RDX=1+
-                ("a_str_chk", Br(Cond.CNotZero(Reg.RDX), "a_num_chk", "str_check_b"))
-                // Only boxed numbers go to float; objects/functions/arrays → false
-                ("a_num_chk", seqList [
-                    Instr(X64.addImmBest Reg.RDX 1)
-                ])
-                ("a_is_num", Br(Cond.CZero(Reg.RDX), "a_num_check_b", "false"))
-                // a is Number. b could be Smi (tag 1) → float, or heap → check heap tag
-                ("a_num_check_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 1)
-                ])
-                ("a_num_b_tag", Br(Cond.CNotZero(Reg.RDX), "float", "a_num_b_heap"))
-                // b is heap. Check b's heap tag is Number (0).
-                ("a_num_b_heap", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                ])
-                ("a_num_b_numchk", Br(Cond.CZero(Reg.RDX), "float", "false"))
-                // a is string. Check if b is also a string.
-                ("str_check_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 1)
-                ])
-                ("b_tag_str", Br(Cond.CNotZero(Reg.RDX), "false", "b_is_heap_str"))
-                ("b_is_heap_str", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(X64.subImmBest Reg.RDX 1)
-                ])
-                ("b_str_chk", Br(Cond.CNotZero(Reg.RDX), "false", "str_compare"))
-                // Both are strings. Compare content.
-                // RAX = offset a (tag 0), RCX = offset b (tag 0)
-                // Save allocatable registers used as scratch (R8, R9)
-                ("str_compare", seqList [
-                    Instr(X64.push Reg.R8)
-                    Instr(X64.push Reg.R9)
-                    Heap.addBase Reg.RAX  // abs ptr a
-                    Heap.addBase Reg.RCX  // abs ptr b
-                    // Read lengths from headers (bits 16-31 of 32-bit header)
-                    Instr(movReg32Mem Reg.RDX Reg.RAX)      // header a (32-bit load)
-                    Instr(X64.shrImm Reg.RDX 8)         // length a
-                    Instr(movReg32Mem Reg.R8 Reg.RCX)       // header b
-                    Instr(X64.shrImm Reg.R8 8)          // length b
-                    Instr(X64.cmpRegReg Reg.RDX Reg.R8)
-                ])
-                ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "str_exit_false", "str_loop_init"))
-                // Same length (RDX). Point to first char (offset 4).
-                ("str_loop_init", seqList [
-                    Instr(X64.addImmBest Reg.RAX 4)
-                    Instr(X64.addImmBest Reg.RCX 4)
-                ])
-                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "str_exit_true", "str_cmp_char"))
-                ("str_cmp_char", seqList [
-                    Instr(movzxRegMemWord Reg.R8 Reg.RAX)  // char a
-                    Instr(movzxRegMemWord Reg.R9 Reg.RCX)  // char b
-                    Instr(X64.cmpRegReg Reg.R8 Reg.R9)
-                ])
-                ("str_char_cmp", Br(Cond.CNotEqual(Reg.R8, Reg.R9), "str_exit_false", "str_next"))
-                ("str_next", seqList [
-                    Instr(X64.addImmBest Reg.RAX 2)
-                    Instr(X64.addImmBest Reg.RCX 2)
-                    Instr(X64.subImmBest Reg.RDX 1)
-                    Goto "str_loop_test"
-                ])
-                // String comparison exit paths (restore R8/R9 before shared labels)
-                ("str_exit_true", seqList [
-                    Instr(X64.pop Reg.R9)
-                    Instr(X64.pop Reg.R8)
-                    Goto "true"
-                ])
-                ("str_exit_false", seqList [
-                    Instr(X64.pop Reg.R9)
-                    Instr(X64.pop Reg.R8)
-                    Goto "false"
-                ])
-                // Numeric float comparison path
-                ("float", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.movsxd Reg.RAX)
-                    Instr(X64.sarImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Heap.addBase Reg.RAX
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.movsxd Reg.RCX)
-                    Instr(X64.sarImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Heap.addBase Reg.RCX
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(sete Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(setnp Reg.RDX)
-                    Instr(movzxRegByte Reg.RDX Reg.RDX)
-                    Instr(andRegReg Reg.RAX Reg.RDX)
-                    Instr(X64.addImmBest Reg.RAX 4)
+                ("slow", seqList [
+                    enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
+                    loadJsOpSlot Reg.RAX 0
+                    loadJsOpSlot Reg.RCX 1
+                    callInJsOpFrame slowAddr [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+                    leaveJsOpSlowPath 2
+                    (match op with
+                     | JsStrictNe -> seqList [ Instr(X64.movImm32 Reg.RDX 1u); Instr(xorRegReg Reg.RAX Reg.RDX) ]
+                     | _ -> Nil)
                     Goto "done"
                 ])
-                ("true", seqList [
-                    Instr(X64.movImm32 Reg.RAX 5u)  // JS true
-                    Goto "done"
-                ])
-                ("false", seqList [
-                    Instr(X64.movImm32 Reg.RAX 4u)  // JS false
-                    Goto "done"
-                ])
-                ("done", Nil)
-            ]
-        ]
-
-    | LowJsOp(JsStrictNe), [a; b] ->
-        // Strict not-equal: inverse of strict-eq with same type-aware logic.
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(X64.truncate32 Reg.RAX)
-            Instr(X64.truncate32 Reg.RCX)
-            LabelBlock [
-                // 1. Bit-equal → check for NaN (NaN !== NaN must be true)
-                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "bit_eq_nan_chk", "not_bit_eq"))
-                // Bit-equal: check if it's a heap number that might be NaN
-                ("bit_eq_nan_chk", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 1)
-                ])
-                // tag & 1 != 0 → Smi/bool/null/undef, not NaN → false
-                ("bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "false", "bit_eq_small_imm_limit"))
-                ("bit_eq_small_imm_limit", seqList [
-                    Instr(X64.movImm64 Reg.RDX 8UL)
-                ])
-                ("bit_eq_small_imm", Br(Cond.CBelow(Reg.RAX, Reg.RDX), "false", "bit_eq_heap"))
-                // It's a heap object. Check heap tag byte for Number (0)
-                ("bit_eq_heap", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                ])
-                // heapTag != 0 → not a number, bit-equal means false
-                ("bit_eq_numchk", Br(Cond.CNotZero(Reg.RDX), "false", "bit_eq_nan"))
-                // It's a heap number. Check for NaN
-                ("bit_eq_nan", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RDX 4y)
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm0)  // NaN sets parity
-                    Instr(setp Reg.RDX)   // 1 if NaN (parity set)
-                    Instr(movzxRegByte Reg.RDX Reg.RDX)
-                    Instr(X64.addImmBest Reg.RDX 4)  // 5=true (NaN), 4=false (normal)
-                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                    Goto "done"
-                ])
-                // 2. Type filter: (a | b) & 6 — non-numeric singleton → true
-                ("not_bit_eq", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(orRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 6)
-                ])
-                ("type_filter", Br(Cond.CNotZero(Reg.RDX), "true", "check_both_smi"))
-                // 3. Both Smi and bit-equal failed → true
-                ("check_both_smi", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 1)
-                ])
-                ("both_smi", Br(Cond.CNotZero(Reg.RDX), "true", "heap_check"))
-                // 4. Check heap tag of a
-                ("heap_check", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 1)
-                ])
-                ("a_tag", Br(Cond.CNotZero(Reg.RDX), "a_smi_check_b", "a_is_heap"))
-                // a is Smi, b must be heap. Check b's heap tag is Number (0).
-                ("a_smi_check_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                ])
-                ("a_smi_b_numchk", Br(Cond.CZero(Reg.RDX), "float", "true"))
-                ("a_is_heap", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(X64.subImmBest Reg.RDX 1)
-                ])
-                // RDX = heapTag - 1. String(1)→0, Number(0)→0xFFFFFFFF, Object+(2+)→1+
-                ("a_str_chk", Br(Cond.CNotZero(Reg.RDX), "a_num_chk", "str_check_b"))
-                ("a_num_chk", seqList [
-                    Instr(X64.addImmBest Reg.RDX 1)
-                ])
-                ("a_is_num", Br(Cond.CZero(Reg.RDX), "a_num_check_b", "true"))
-                // a is Number. b could be Smi (tag 1) → float, or heap → check heap tag
-                ("a_num_check_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 1)
-                ])
-                ("a_num_b_tag", Br(Cond.CNotZero(Reg.RDX), "float", "a_num_b_heap"))
-                // b is heap. Check b's heap tag is Number (0).
-                ("a_num_b_heap", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                ])
-                ("a_num_b_numchk", Br(Cond.CZero(Reg.RDX), "float", "true"))
-                ("str_check_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 1)
-                ])
-                ("b_tag_str", Br(Cond.CNotZero(Reg.RDX), "true", "b_is_heap_str"))
-                ("b_is_heap_str", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(X64.subImmBest Reg.RDX 1)
-                ])
-                ("b_str_chk", Br(Cond.CNotZero(Reg.RDX), "true", "str_compare"))
-                // String content comparison (inverted result)
-                // Save allocatable registers used as scratch (R8, R9)
-                ("str_compare", seqList [
-                    Instr(X64.push Reg.R8)
-                    Instr(X64.push Reg.R9)
-                    Heap.addBase Reg.RAX
-                    Heap.addBase Reg.RCX
-                    Instr(movReg32Mem Reg.RDX Reg.RAX)
-                    Instr(X64.shrImm Reg.RDX 8)
-                    Instr(movReg32Mem Reg.R8 Reg.RCX)
-                    Instr(X64.shrImm Reg.R8 8)
-                    Instr(X64.cmpRegReg Reg.RDX Reg.R8)
-                ])
-                ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "str_exit_true", "str_loop_init"))
-                ("str_loop_init", seqList [
-                    Instr(X64.addImmBest Reg.RAX 4)
-                    Instr(X64.addImmBest Reg.RCX 4)
-                ])
-                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "str_exit_false", "str_cmp_char"))
-                ("str_cmp_char", seqList [
-                    Instr(movzxRegMemWord Reg.R8 Reg.RAX)
-                    Instr(movzxRegMemWord Reg.R9 Reg.RCX)
-                    Instr(X64.cmpRegReg Reg.R8 Reg.R9)
-                ])
-                ("str_char_cmp", Br(Cond.CNotEqual(Reg.R8, Reg.R9), "str_exit_true", "str_next"))
-                ("str_next", seqList [
-                    Instr(X64.addImmBest Reg.RAX 2)
-                    Instr(X64.addImmBest Reg.RCX 2)
-                    Instr(X64.subImmBest Reg.RDX 1)
-                    Goto "str_loop_test"
-                ])
-                // String comparison exit paths (restore R8/R9 before shared labels)
-                ("str_exit_true", seqList [
-                    Instr(X64.pop Reg.R9)
-                    Instr(X64.pop Reg.R8)
-                    Goto "true"
-                ])
-                ("str_exit_false", seqList [
-                    Instr(X64.pop Reg.R9)
-                    Instr(X64.pop Reg.R8)
-                    Goto "false"
-                ])
-                // Numeric float comparison
-                ("float", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.movsxd Reg.RAX)
-                    Instr(X64.sarImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Heap.addBase Reg.RAX
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.movsxd Reg.RCX)
-                    Instr(X64.sarImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Heap.addBase Reg.RCX
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(sete Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(setnp Reg.RDX)
-                    Instr(movzxRegByte Reg.RDX Reg.RDX)
-                    Instr(andRegReg Reg.RAX Reg.RDX)
-                    // RAX = 1 if equal, 0 if not-equal. Invert: 5 - RAX
-                    Instr(X64.movImm64 Reg.RDX 5UL)
-                    Instr(subRegReg Reg.RDX Reg.RAX)
-                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                    Goto "done"
-                ])
-                ("true", seqList [
-                    Instr(X64.movImm32 Reg.RAX 5u)  // JS true
-                    Goto "done"
-                ])
-                ("false", seqList [
-                    Instr(X64.movImm32 Reg.RAX 4u)  // JS false
-                    Goto "done"
-                ])
+                ("true", seqList [ Instr(X64.movImm32 Reg.RAX yes); Goto "done" ])
+                ("false", seqList [ Instr(X64.movImm32 Reg.RAX no); Goto "done" ])
                 ("done", Nil)
             ]
         ]
@@ -7169,33 +6700,12 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.subImmBest Reg.RDX 2)
                 ])
                 ("eq_nul_b2", Br(Cond.CNotZero(Reg.RDX), "eq_false", "eq_true"))
-                // Slow path, in the JS-operator frame: an object compared with a
-                // primitive other than null / undefined is converted (ToPrimitive), then
-                // loose_eq(a, b).
+                // Slow path, in the JS-operator frame: the shared loose equality
+                // (ToPrimitive of an object against a primitive, BigInt, strings).
                 ("eq_pre_slow", seqList [
                     enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
-                    Goto "eq_ca"
+                    Goto "eq_slow"
                 ])
-                yield! jsOpIfObject "eq_ca" 0 "eq_ca_other" "eq_cb"
-                ("eq_ca_other", seqList [
-                    loadJsOpSlot Reg.RAX 1
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX -2)
-                    Instr(X64.subImmBest Reg.RDX 2)
-                    Br(Cond.CZero(Reg.RDX), "eq_slow", "eq_ca_other_obj")
-                ])
-                yield! jsOpIfObject "eq_ca_other_obj" 1 "eq_slow" "eq_ca_conv"
-                yield! jsOpToPrimitive "eq_ca_conv" 0 "eq_cb"
-                yield! jsOpIfObject "eq_cb" 1 "eq_cb_other" "eq_slow"
-                ("eq_cb_other", seqList [
-                    loadJsOpSlot Reg.RAX 0
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX -2)
-                    Instr(X64.subImmBest Reg.RDX 2)
-                    Br(Cond.CZero(Reg.RDX), "eq_slow", "eq_cb_other_obj")
-                ])
-                yield! jsOpIfObject "eq_cb_other_obj" 0 "eq_slow" "eq_cb_conv"
-                yield! jsOpToPrimitive "eq_cb_conv" 1 "eq_slow"
                 ("eq_slow", seqList [
                     loadJsOpSlot Reg.RAX 0
                     loadJsOpSlot Reg.RCX 1
@@ -7266,33 +6776,12 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.subImmBest Reg.RDX 2)
                 ])
                 ("ne_nul_b2", Br(Cond.CNotZero(Reg.RDX), "ne_true", "ne_false"))
-                // Slow path, in the JS-operator frame: an object compared with a
-                // primitive other than null / undefined is converted (ToPrimitive), then
-                // loose_eq(a, b).
+                // Slow path, in the JS-operator frame: the shared loose equality
+                // (ToPrimitive of an object against a primitive, BigInt, strings).
                 ("ne_pre_slow", seqList [
                     enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
-                    Goto "ne_ca"
+                    Goto "ne_slow"
                 ])
-                yield! jsOpIfObject "ne_ca" 0 "ne_ca_other" "ne_cb"
-                ("ne_ca_other", seqList [
-                    loadJsOpSlot Reg.RAX 1
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX -2)
-                    Instr(X64.subImmBest Reg.RDX 2)
-                    Br(Cond.CZero(Reg.RDX), "ne_slow", "ne_ca_other_obj")
-                ])
-                yield! jsOpIfObject "ne_ca_other_obj" 1 "ne_slow" "ne_ca_conv"
-                yield! jsOpToPrimitive "ne_ca_conv" 0 "ne_cb"
-                yield! jsOpIfObject "ne_cb" 1 "ne_cb_other" "ne_slow"
-                ("ne_cb_other", seqList [
-                    loadJsOpSlot Reg.RAX 0
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX -2)
-                    Instr(X64.subImmBest Reg.RDX 2)
-                    Br(Cond.CZero(Reg.RDX), "ne_slow", "ne_cb_other_obj")
-                ])
-                yield! jsOpIfObject "ne_cb_other_obj" 0 "ne_slow" "ne_cb_conv"
-                yield! jsOpToPrimitive "ne_cb_conv" 1 "ne_slow"
                 ("ne_slow", seqList [
                     loadJsOpSlot Reg.RAX 0
                     loadJsOpSlot Reg.RCX 1
@@ -7315,21 +6804,21 @@ let rec private genPrimopWithCallerSaved
             ]
         ]
 
-    | LowJsOp(JsLt), [a; b] -> jsRelational a b setl setb setb setb
+    | LowJsOp(JsLt), [a; b] -> jsRelational a b setl setb setb setb "jsLessThan" false
 
-    | LowJsOp(JsLe), [a; b] -> jsRelational a b setle setb setbe setbe
+    | LowJsOp(JsLe), [a; b] -> jsRelational a b setle setb setbe setbe "jsLessOrEqual" false
 
-    | LowJsOp(JsGt), [a; b] -> jsRelational a b setg seta seta seta
+    | LowJsOp(JsGt), [a; b] -> jsRelational a b setg seta seta seta "jsLessThan" true
 
-    | LowJsOp(JsGe), [a; b] -> jsRelational a b setge seta setae setae
+    | LowJsOp(JsGe), [a; b] -> jsRelational a b setge seta setae setae "jsLessOrEqual" true
 
     | LowJsOp(JsNeg), [a] ->
         // Negate. A small integer other than 0 and the smallest one: 2 - x (tagged).
-        // Everything else - -0, a heap number, a value to convert - is x * -1 by
-        // js_mul_slow after ToPrimitive, in the JS-operator frame (the result is
-        // allocated there, with the checked allocation of the builtin).
-        let slowAddr = BuiltinRegistry.getAddress builtins "js_mul_slow"
-        let smiMinusOne = uint32 ((-1 <<< 3) ||| 1)
+        // Everything else - -0, a heap number, a BigInt, a value to convert - is the
+        // shared unary minus of the baseline tier (ToNumeric, then the negation of its
+        // type), in the JS-operator frame (the result is allocated there, with the
+        // checked allocation of the builtin).
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_neg_runtime"
         let smiMin = 0x80000001u
         seqList [
             loadAtomTo ctx a Reg.RAX
@@ -7360,16 +6849,10 @@ let rec private genPrimopWithCallerSaved
                     Goto "done"
                 ])
                 ("slow", seqList [
-                    Instr(X64.movImm32 Reg.RCX smiMinusOne)
-                    enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
-                    Goto "neg_conv"
-                ])
-                yield! jsOpToPrimitive "neg_conv" 0 "neg_call"
-                ("neg_call", seqList [
+                    enterJsOpSlowPath [ Reg.RAX ]
                     loadJsOpSlot Reg.RAX 0
-                    loadJsOpSlot Reg.RCX 1
-                    callInJsOpFrame slowAddr [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
-                    leaveJsOpSlowPath 2
+                    callInJsOpFrame slowAddr [ Instr(X64.push Reg.RAX) ]
+                    leaveJsOpSlowPath 1
                     Goto "done"
                 ])
                 ("done", Nil)
@@ -7377,15 +6860,39 @@ let rec private genPrimopWithCallerSaved
         ]
 
     | LowJsOp(JsNot), [a] ->
-        // Logical not: returns true (5) if falsy, false (4) if truthy
-        // Falsy immediates: Smi 0 (1), null (2), undefined (3), false (4) = values 1-4
-        // value < 5 (signed) catches all four
+        // Logical not: true (5) if falsy, false (4) if truthy. An immediate is decided
+        // inline: Smi 0 (1), null (2), undefined (3), false (4) are the values below 5
+        // (unsigned: a negative Smi is a large word). A heap value (a string, a heap
+        // number, a BigInt can be falsy) is the shared ToBoolean (`!` of the baseline
+        // tier), in the JS-operator frame.
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_not"
         seqList [
             loadAtomTo ctx a Reg.RAX
-            Instr(X64.cmpImmBest Reg.RAX 5)
-            Instr(setl Reg.RAX)
-            Instr(movzxRegByte Reg.RAX Reg.RAX)
-            Instr(X64.addImmBest Reg.RAX 4)
+            Instr(X64.truncate32 Reg.RAX)
+            LabelBlock [
+                ("not_tag", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImmBest Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "not_imm", "not_zero")
+                ])
+                ("not_zero", Br(Cond.CZero(Reg.RAX), "not_imm", "not_heap"))
+                ("not_imm", seqList [
+                    Instr(X64.movImm32 Reg.RDX 5u)
+                    Instr(X64.cmpRegReg Reg.RAX Reg.RDX)
+                    Instr(setb Reg.RAX)
+                    Instr(movzxRegByte Reg.RAX Reg.RAX)
+                    Instr(X64.addImmBest Reg.RAX 4)
+                    Goto "done"
+                ])
+                ("not_heap", seqList [
+                    enterJsOpSlowPath [ Reg.RAX ]
+                    loadJsOpSlot Reg.RAX 0
+                    callInJsOpFrame slowAddr [ Instr(X64.push Reg.RAX) ]
+                    leaveJsOpSlowPath 1
+                    Goto "done"
+                ])
+                ("done", Nil)
+            ]
         ]
 
     | LowJsOp(JsAnd), [a; b] ->

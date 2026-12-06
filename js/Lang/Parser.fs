@@ -347,6 +347,28 @@ let private advance state =
 
 let private check state tok = peek state = tok
 
+let mutable private anonymousTemplateSites = 0
+
+/// The arguments array of a function whose parameters are mapped to it (injectArguments):
+/// a compiler name (`%` cannot appear in an identifier), so a nested function reaches the
+/// outer function's array, not its own `arguments`.
+let [<Literal>] private MappedArgumentsName = "%mappedArguments"
+
+/// parseDeferredBody, set once it is defined: the mapped-arguments rewrite materializes a
+/// deferred body that names a parameter.
+let private deferredBodyMaterializer : (DeferredBody -> Stmt list) ref = ref (fun _ -> invalidOp "deferred body materializer not set")
+
+/// The key of a tagged template's site (GetTemplateObject caches one template object per
+/// site): the source id and the offset of its first token, the same for every parse of
+/// the source (a deferred body is parsed again at each lowering). Each `eval` registers
+/// its source anew, so its sites are new ones.
+let private templateSiteKey state (tokenIndex: int) =
+    if state.OriginalInput.Length = 0 || tokenIndex >= state.Tokens.Length then
+        EString(sprintf "u%d" (System.Threading.Interlocked.Increment(&anonymousTemplateSites)))
+    else
+        if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
+        EString(sprintf "%d:%d" state.SourceId state.Tokens.[tokenIndex].Offset)
+
 /// Function metadata travels from the parser to the lowering as directive-like
 /// statements at the top level of the function body (Ast.FunctionInfo): the formal
 /// parameter count (`length`) and the source span (Function.prototype.toString).
@@ -789,7 +811,7 @@ let private syntheticName (prefix: string) (n: int) : string =
     "%" + prefix + string n
 
 /// Parser-time AST queries share an explicit expression/statement work stack.
-type private AstQuery = ArgumentsQuery | AwaitQuery | SuspendQuery
+type private AstQuery = ArgumentsQuery | AwaitQuery | SuspendQuery | DirectEvalQuery
 type private AstNode = ExprNode of Expr | StmtNode of Stmt
 type private AstQueryFrame =
     | QueryExpr of Expr
@@ -885,8 +907,8 @@ let private astContains query (root: AstQueryFrame) =
         | QueryExpr expr ->
             match expr with
             | EVar "arguments" when query = ArgumentsQuery -> found <- true
-            | ECall(EIntrinsic DirectEval, _) when query = ArgumentsQuery -> found <- true
-            | EAwait _ when query <> ArgumentsQuery -> found <- true
+            | ECall(EIntrinsic DirectEval, _) when query = ArgumentsQuery || query = DirectEvalQuery -> found <- true
+            | EAwait _ when query = AwaitQuery || query = SuspendQuery -> found <- true
             | EYield _ | EYieldStar _ when query = SuspendQuery -> found <- true
             | EBinary(_, a, b) | EIndex(a, b) | EAssign(a, b) | ECompoundAssign(_, a, b) ->
                 pushExpr b; pushExpr a
@@ -916,7 +938,11 @@ let private astContains query (root: AstQueryFrame) =
             | SExpr e | SThrow e | SExportDefault e -> pushExpr e
             | SReturn value -> Option.iter pushExpr value
             | SDeferredBody span ->
-                found <- if query <> ArgumentsQuery then span.HasAwait else span.UsesArguments
+                found <-
+                    match query with
+                    | ArgumentsQuery -> span.UsesArguments
+                    | DirectEvalQuery -> span.HasDirectEval
+                    | _ -> span.HasAwait
             | SBlock stmts | SSeq stmts | SIteratorGuard(stmts, _) -> pushStmts stmts
             | SWith(e, stmts) -> pushStmts stmts; pushExpr e
             | SIf(cond, yes, no) -> Option.iter pushStmt no; pushStmt yes; pushExpr cond
@@ -1642,7 +1668,8 @@ and private parseCallSuffix state baseExpr = parseProduction {
             expect state TRBracket
             expr <- buildAs state MemberShape (fun () -> EIndex(tree expr, tree index))
         | TTemplateHead _ ->
-            // Tagged template: tag`hello ${x} world` -> tag(templateObject(["hello"," world"], ["hello"," world"]), x)
+            // Tagged template: tag`hello ${x} world` -> tag(templateObject(["hello"," world"], ["hello"," world"], site), x)
+            let siteToken = state.Pos
             let headCooked, headRaw = match advance state with TTemplateHead(c, r) -> c, r | _ -> "", ""
             let cooked = if summarizing state then null else ResizeArray<string>()
             let raws = if summarizing state then null else ResizeArray<string>()
@@ -1659,13 +1686,14 @@ and private parseCallSuffix state baseExpr = parseProduction {
                 | _ -> failwith "Expected template middle or tail"
             expr <- buildExpr state (fun () ->
                 let strings xs = EArray(List.ofSeq (Seq.map EString xs))
-                let template = intrinsicCall TemplateObject [strings cooked; strings raws]
+                let template = intrinsicCall TemplateObject [strings cooked; strings raws; templateSiteKey state siteToken]
                 ECall(tree expr, template :: List.ofSeq exprs))
         | TTemplateNoSub _ ->
-            // Tagged template with no substitutions: tag`hello` -> tag(templateObject(["hello"], ["hello"]))
+            // Tagged template with no substitutions: tag`hello` -> tag(templateObject(["hello"], ["hello"], site))
+            let siteToken = state.Pos
             let text, rawText = match advance state with TTemplateNoSub(c, r) -> c, r | _ -> "", ""
             expr <- buildExpr state (fun () ->
-                let template = intrinsicCall TemplateObject [EArray [EString text]; EArray [EString rawText]]
+                let template = intrinsicCall TemplateObject [EArray [EString text]; EArray [EString rawText]; templateSiteKey state siteToken]
                 ECall(tree expr, [template]))
         | _ -> cont <- false
     return expr
@@ -2797,6 +2825,26 @@ and private injectArguments state start (parameters: string list) (body: Stmt li
         // shadowing declaration instead of the caller's argument area.
         && not (List.exists shadows body)
     if usesArguments then
+        // A sloppy function with a simple parameter list (no default, rest or pattern: the
+        // statements before the body are only the parser's function info) has a mapped
+        // arguments object: its parameters ARE the elements of the arguments array, so
+        // `a = 2` changes arguments[0] and the other way round. Not with a direct eval in
+        // the body (eval code names the parameters as bindings).
+        let isFunctionInfo = function SExpr(EString text) -> text.StartsWith "\u0001" | _ -> false
+        let strictBody = body |> List.exists (function SUseStrict -> true | SDeferredBody span -> span.IsStrict | _ -> false)
+        let mapped =
+            not state.Strict && not strictBody && not (List.isEmpty parameters)
+            && parameters |> List.forall (fun p -> not (p.StartsWith "...") && not (Ast.isSyntheticName p))
+            && List.distinct parameters = parameters
+            && not (body |> List.exists (function SExpr(EString text) -> text.StartsWith "\u0001fn-params-end" | _ -> false))
+            && not (astContains DirectEvalQuery (QueryStmts body))
+        if mapped then
+            let info, rest = body |> List.partition isFunctionInfo
+            let rewritten = Ast.mapParametersToArguments deferredBodyMaterializer.Value MappedArgumentsName parameters rest
+            // The array is the rest parameter `arguments` (what the tiers bind it to) and
+            // a compiler name a nested function can reach.
+            (["...arguments"], info @ [SSyntheticDecl(MappedArgumentsName, EVar "arguments")] @ rewritten)
+        else
         let aliases =
             parameters |> List.mapi (fun i p ->
                 let index = ENumber(float i)
@@ -3578,6 +3626,8 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
         ParserThreadState.PrivateScopeCounter <- saved
         ParserThreadState.PrivateSymbolMap <- names
         ParserThreadState.PrivateSymbolStack <- scopes
+deferredBodyMaterializer.Value <- parseDeferredBody
+
 /// The parameters of a dynamic function: names (each must lex as one identifier) or source
 /// text parsed as FormalParameters.
 type DynamicParameters =
