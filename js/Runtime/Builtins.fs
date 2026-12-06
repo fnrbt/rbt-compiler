@@ -1064,6 +1064,10 @@ let obj_create_default (dummy: int64) : Val = builtinStub "obj_create_default"
 /// ctxAddr is baked in as a constant
 /// Object layout: [shape:4][slot0:4][slot1:4]... (32-bit compressed slots)
 let hidden_slot_get (obj: Val) (slotId: int64) : Val = builtinStub "hidden_slot_get"
+/// Builtins.typedArrayKeyState as a builtin (compiled right after the hidden-slot
+/// builtins): the hot named-property paths call it only once their inline candidate
+/// test passes, so their own bodies stay small.
+let typed_array_key_state (obj: Val) (key: Val) : int64 = builtinStub "typed_array_key_state"
 let private arrayBufferDataHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
 let private arrayBufferHostChainHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostChain
 let private arrayBufferHostOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostOffset
@@ -1165,10 +1169,11 @@ let private typedArrayKeyState () =
                                     else -2L @>
 
 /// The cheap first test for typedArrayKeyState, written out inline at each hot
-/// named-property path: a plain object (heap tag 2) with hidden storage (its header's
-/// Hidden word, + 16, non-zero). A typed array has both; an ordinary object without hidden
-/// storage, or any other kind of value, costs a header load or two. A forwarded header
-/// (tag 7) passes; typedArrayKeyState follows it.
+/// named-property path: the header's Hidden word (+ 16) is non-zero (the object has hidden
+/// storage), then the heap tag is 2 (a plain object) or 7 (forwarded: typedArrayKeyState
+/// follows it). A typed array passes; an ordinary object without hidden storage costs one
+/// load. (For another kind of heap value the word at + 16 is not a Hidden word; the tag
+/// test rejects it.)
 /// `fun p.. -> if guard p.. then onTyped p.. else <inner's body>`, with guard and onTyped
 /// written as lambdas over the same parameters as inner: the ordinary path is inner's own
 /// body, inline (no call of a local function in front of it).
@@ -1184,6 +1189,9 @@ let private withTypedKeyGuard (inner: Expr) (guard: Expr) (onTyped: Expr) : Expr
         let m = List.zip ws vs |> dict
         body.Substitute(fun w -> match m.TryGetValue w with | true, v -> Some (Expr.Var v) | _ -> None)
     List.foldBack (fun v acc -> Expr.Lambda(v, acc)) vs (Expr.IfThenElse(subst guard, subst onTyped, innerBody))
+
+let createTypedArrayKeyStateBuiltin () : Builtin =
+    defineBuiltin "typed_array_key_state" (typedArrayKeyState ()).Raw
 
 let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     // Pre-compute field offsets for use in quotation
@@ -2040,7 +2048,6 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     @>
     // A typed array's canonical numeric key (the site's name) is an element read, never a
     // property lookup to cache: obj_get_by_val (through its cell) handles it.
-    let typedKeyQ = typedArrayKeyState ()
     let objGetByValCell = Js.QuoteLang.JsHeap.objGetByValCellAddress
     let siteNameQ = <@ fun (icDataAddr: int64) ->
         let icDataBase = load64i(ctxAddr + icDataBaseOffset)
@@ -2049,9 +2056,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             load32i(icDataAddr + icNameStrOffset)
         else Val 0 @>
     let guard = <@ fun (obj: Val) (propHash: int64) (icDataAddr: int64) ->
-        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L))
+        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && int64 (load32int (toAbsolute obj + 16L)) <> 0L && (load8i (toAbsolute obj) = 2L || load8i (toAbsolute obj) = 7L))
         && (let siteName = (%siteNameQ) icDataAddr
-            int32 siteName <> 0 && (%typedKeyQ) obj siteName <> -1L) @>
+            int32 siteName <> 0 && typed_array_key_state obj siteName <> -1L) @>
     let onTyped = <@ fun (obj: Val) (propHash: int64) (icDataAddr: int64) ->
         let siteName = (%siteNameQ) icDataAddr
         let r = callIndirect2 (load64i objGetByValCell) (int64 obj) (int64 siteName)
@@ -4758,10 +4765,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     @>
     // A typed array's canonical numeric key is an element write (or nothing), never an
     // ordinary property: obj_set_by_val handles it (through its cell).
-    let typedKeyQ = typedArrayKeyState ()
     let objSetByValCell = Js.QuoteLang.JsHeap.objSetByValCellAddress
     let guard = <@ fun (obj: Val) (nameStr: Val) (value: Val) ->
-        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L)) && (%typedKeyQ) obj nameStr <> -1L @>
+        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && int64 (load32int (toAbsolute obj + 16L)) <> 0L && (load8i (toAbsolute obj) = 2L || load8i (toAbsolute obj) = 7L)) && typed_array_key_state obj nameStr <> -1L @>
     let onTyped = <@ fun (obj: Val) (nameStr: Val) (value: Val) ->
         store64i computedFlagAddr 0L |> ignore
         callIndirect3 (load64i objSetByValCell) (int64 obj) (int64 nameStr) (int64 value) @>
@@ -4801,6 +4807,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ internal_prop_get @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ internal_prop_set @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ hidden_slot_get @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ typed_array_key_state @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ hidden_slot_get_ic @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ hidden_slot_set @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_get_proto @>)
@@ -9210,10 +9217,9 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     @>
     // A typed array's canonical numeric key is an element read (undefined when it is not a
     // valid index), never a property of the object or its prototype chain.
-    let typedKeyQ = typedArrayKeyState ()
     let objGetByValCell = Js.QuoteLang.JsHeap.objGetByValCellAddress
     let guard = <@ fun (obj: Val) (nameStr: Val) ->
-        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L)) && (%typedKeyQ) obj nameStr <> -1L @>
+        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && int64 (load32int (toAbsolute obj + 16L)) <> 0L && (load8i (toAbsolute obj) = 2L || load8i (toAbsolute obj) = 7L)) && typed_array_key_state obj nameStr <> -1L @>
     let onTyped = <@ fun (obj: Val) (nameStr: Val) ->
         store64i(ctxAddr + accessorGetterFnOffset) 0L |> ignore
         store64i(ctxAddr + accessorThisObjOffset) 0L |> ignore
@@ -14193,7 +14199,6 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let dynMapGetFlagsObjGetPropFlagsCounterAddr = dynMapGetFlagsObjGetPropFlagsAddr
     let objGetPropFlagsShapeScanStepsCounterAddr = objGetPropFlagsShapeScanStepsAddr
     let objGetPropFlagsShapeMissesCounterAddr = objGetPropFlagsShapeMissesAddr
-    let typedKeyQ = typedArrayKeyState ()
 
     let quot = <@
         fun (obj: Val) (nameStr: Val) ->
@@ -14266,8 +14271,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                     (int64 (load32int nameAbs) &&& 0xFFL) = 1L
             // A typed array's canonical numeric key: an own element (writable, enumerable,
             // configurable) when it is a valid index, else absent.
-            let typedKey = %typedKeyQ
-            let typedState = if keyIsSymbol || not validName || not (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L)) then -1L else typedKey obj liveNameStr
+            let typedState = if keyIsSymbol || not validName || not (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && int64 (load32int (toAbsolute obj + 16L)) <> 0L && (load8i (toAbsolute obj) = 2L || load8i (toAbsolute obj) = 7L)) then -1L else typed_array_key_state obj liveNameStr
             let shapeFlags =
                 if typedState >= 0L then int64 (mkSmi 7)
                 elif typedState = -2L then int64 (mkSmi (-1))
@@ -18205,7 +18209,6 @@ let createJsInBuiltin (ctxAddr: int64) : Builtin =
     let jsInStringKeyCounterAddr = jsInStringKeyAddr
     let jsInSymbolKeyCounterAddr = jsInSymbolKeyAddr
     let jsInOtherKeyCounterAddr = jsInOtherKeyAddr
-    let typedKeyQ = typedArrayKeyState ()
     let quot = <@
         fun (prop: Val) (obj: Val) ->
             let ctx = ptr<RuntimeContext> ctxAddr
@@ -18297,9 +18300,8 @@ let createJsInBuiltin (ctxAddr: int64) : Builtin =
                     if index >= 0L && index < Arr.length arrAbs && int64 (Arr.get arrAbs index) <> 7L then arrayAnswer <- 1L
                     else arrayAnswer <- 2L
             // A typed array's canonical numeric key: present exactly when it is a valid index.
-            if arrayAnswer = 0L && keyKind <> 3L && (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L)) then
-                let typedKey = %typedKeyQ
-                let state = typedKey obj keyName
+            if arrayAnswer = 0L && keyKind <> 3L && (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && int64 (load32int (toAbsolute obj + 16L)) <> 0L && (load8i (toAbsolute obj) = 2L || load8i (toAbsolute obj) = 7L)) then
+                let state = typed_array_key_state obj keyName
                 if state >= 0L then arrayAnswer <- 1L
                 elif state = -2L then arrayAnswer <- 2L
             if arrayAnswer <> 0L then

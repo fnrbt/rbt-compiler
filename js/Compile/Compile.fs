@@ -7386,6 +7386,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createHiddenSlotGetBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createHiddenSlotGetIcBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createHiddenSlotSetBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createTypedArrayKeyStateBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createArrGetProtoBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createSharedRecordAllocBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createSharedRecordLayoutRememberBuiltin ctxAddr) 3 |> ignore

@@ -67,6 +67,8 @@ let pack : Backend.LanguagePack =
               "bi_compare", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
               "js_bigint_lane", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "js_bigint_i64_from_lanes", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
+              // A typed array's canonical numeric keys (Builtins.typedArrayKeyState).
+              "typed_array_key_state", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
               // The RangeError throwers next to js_throw_range_error (TypedPtr.PrebuiltRangeError).
               "js_throw_dataview_range_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_buffer_type_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
