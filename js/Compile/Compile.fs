@@ -7548,7 +7548,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createICPopulateOwnDynMapKeyBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createICTrySetOwnDynMapKeyBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjSetByValBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createReflectSetBuiltin()) 3 |> ignore
     compileSingleBuiltin jit (createReflectSetPrototypeOfBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectIsExtensibleBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createReflectPreventExtensionsBuiltin()) 1 |> ignore
@@ -7691,6 +7690,9 @@ let initializeIC (jit: JitCompiler) =
             yield (b, List.length b.Parameters)
     ]
     compileSingleBuiltin jit (createReflectHasBuiltin()) 2 |> ignore
+    // Reflect.set stores through js_set_by_val (it runs an accessor's setter), which exists
+    // only from here on.
+    compileSingleBuiltin jit (createReflectSetBuiltin()) 3 |> ignore
     compileSingleBuiltin jit (createReflectGetBuiltin ctxAddr invokeAccessorGetterAddr (Js.Runtime.BuiltinRegistry.getAddress "obj_get_by_val")) 3 |> ignore
     // String(x) is ToString(x): compiled after the group so it reaches the coercing to_string.
     let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"
