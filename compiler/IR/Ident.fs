@@ -18,7 +18,12 @@ type Ident =
     val Ns: int
     /// What the binder holds (a variable) or returns (a function definition), when stated.
     val Kind: ValueKind voption
-    new(name, ns, kind) = { Name = name; Ns = ns; Kind = kind }
+    /// On a function definition's name: the function's JS-visible `name`, as the front-end
+    /// states it (null: none stated). Like Kind, it travels with the binder through renaming
+    /// (a pass that renames a function's identifier does not lose its name).
+    val FunctionName: string
+    new(name, ns, kind) = { Name = name; Ns = ns; Kind = kind; FunctionName = null }
+    new(name, ns, kind, functionName) = { Name = name; Ns = ns; Kind = kind; FunctionName = functionName }
     override this.Equals(other: obj) =
         match other with
         | :? Ident as v -> v.Ns = this.Ns && System.String.Equals(v.Name, this.Name)
@@ -56,9 +61,14 @@ let isSource (id: Ident) : bool = id.Ns = Source
 let toLabel (id: Ident) : string =
     if id.Ns = Source then id.Name else id.Name + "$" + string id.Ns
 /// `id` stating `kind`.
-let withKind (kind: ValueKind) (id: Ident) : Ident = Ident(id.Name, id.Ns, ValueSome kind)
+let withKind (kind: ValueKind) (id: Ident) : Ident = Ident(id.Name, id.Ns, ValueSome kind, id.FunctionName)
+/// `id` naming a function whose JS-visible name is `functionName`.
+let withFunctionName (functionName: string) (id: Ident) : Ident = Ident(id.Name, id.Ns, id.Kind, functionName)
+/// The JS-visible name stated on a function definition's identifier, if any.
+let functionName (id: Ident) : string voption =
+    if isNull id.FunctionName then ValueNone else ValueSome id.FunctionName
 /// A new identifier `(name, ns)` renaming `old`: its binder holds what `old`'s holds.
-let renamed (old: Ident) (name: string) (ns: int) : Ident = Ident(name, ns, old.Kind)
+let renamed (old: Ident) (name: string) (ns: int) : Ident = Ident(name, ns, old.Kind, old.FunctionName)
 
 /// The calling-convention roles of a function's leading parameters.
 ///

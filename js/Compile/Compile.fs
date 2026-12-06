@@ -98,15 +98,31 @@ let private measurePreparseTicks enabled (work: unit -> 'T) =
     else
         work(), 0L
 
+/// Errors of a page script name the URL the host is executing it under
+/// (FuncTable.currentSourceUrl): give it to the script's source.
+let private bindSourceUrl (program: Js.Lang.Ast.Program) =
+    let url = Js.Runtime.FuncTable.currentSourceUrl
+    if url <> "" then
+        program
+        |> List.tryPick (fun stmt ->
+            match Js.Lang.Ast.StatementPositions.tryFind stmt with
+            | null -> None
+            | position -> Some position.SourceId)
+        |> Option.iter (fun sourceId -> Js.Runtime.FuncTable.setSourceUrl sourceId url)
+
 let private parseWithPreparseCache (profileEnabled: bool) (source: string) =
-    match preparsedPageScripts.TryRemove source with
-    | true, task ->
-        measurePreparseTicks profileEnabled (fun () ->
-            match task.Result with
-            | Ok ast -> ast
-            | Error ex -> raise ex)
-    | false, _ ->
-        measurePreparseTicks profileEnabled (fun () -> parseForBaseline source)
+    let (program, ticks) as result =
+        match preparsedPageScripts.TryRemove source with
+        | true, task ->
+            measurePreparseTicks profileEnabled (fun () ->
+                match task.Result with
+                | Ok ast -> ast
+                | Error ex -> raise ex)
+        | false, _ ->
+            measurePreparseTicks profileEnabled (fun () -> parseForBaseline source)
+    ignore ticks
+    bindSourceUrl program
+    result
 
 // ============================================================================
 // Builtin Registry Bridge
@@ -411,6 +427,13 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
         let ctorSlotIdx = 1  // slot index (slot 0 = __proto__, slot 1 = constructor)
         let ctorFlags = 0x85  // 0x80 (flags-present) | 5 (writable+configurable, not enumerable)
         Marshal.WriteInt32(ctorSlotAddr, ctorSlotIdx ||| (ctorFlags <<< 16))
+    // Patch FuncProtoCompanionShape: a function's lazily made `prototype` is writable,
+    // not enumerable, not configurable (flags 1, raw 0x81); slot 0.
+    let funcProtoCompId = shapeRegistry.FuncProtoCompanionShape.Id
+    let funcProtoCompTableIndex = funcProtoCompId >>> 8
+    if funcProtoCompTableIndex >= int64 currentCount then
+        let descAddr = nativeint (shapeTableBase + funcProtoCompTableIndex * int64 ShapeDescriptorSize)
+        Marshal.WriteInt32(descAddr + 24n, 0 ||| (0x81 <<< 16))
 
     // Update ShapeTableBase and ShapeCount in context buffer.
     // ShapeCount must be at least nextCounter (highest managed index + 1) so JIT
@@ -3081,6 +3104,7 @@ let private compileBaselineV4
         measureCompileUnitTicks profileEnabled (fun () ->
             let codeBase = int64 addr
             registerCodeBlock codeBase result.Code.Length Map.empty
+            Js.Runtime.FuncTable.registerCodePositions codeBase result.Code.Length "" result.Positions
             registerExternalPerfMapCodeBlock
                 codeBase
                 result.Code.Length
@@ -3293,6 +3317,31 @@ let private dynamicFunctionProgram (scopeCount: int) : Js.Lang.Ast.Program =
                 [ Js.Lang.Ast.SReturn(Some named) ] scopes
         [ Js.Lang.Ast.SExpr(Js.Lang.Ast.EFunction(None, scopes, body)) ]
 
+/// Error stacks: `error_capture_stack` describes the JS frames that are running, as the
+/// lines of an Error's `stack` (FuncTable.describeStack), in a new string;
+/// `engine_error_frames` those described when a pre-built error was last thrown;
+/// `script_source_url` sets the URL errors of the next page script name.
+let private initErrorStacks (jit: JitCompiler) =
+    let newString (text: string) =
+        let heap = Js.Runtime.Heap.get()
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        try int64 (Js.Runtime.Heap.allocStringValue text).Bits
+        finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
+    registerManagedHostBuiltin jit "error_capture_stack" [] HostResult.Raw
+        (DomNullaryDelegate(fun () ->
+            let marker = NativeInterop.NativePtr.stackalloc<byte> 1
+            let low = NativeInterop.NativePtr.toNativeInt marker |> int64
+            newString (Js.Runtime.FuncTable.describeStackFrom low (readCtx64 (int ContextOffsets.EntryRBP)))))
+    registerManagedHostBuiltin jit "engine_error_frames" [] HostResult.Raw
+        (DomNullaryDelegate(fun () -> newString Js.Runtime.FuncTable.lastEngineErrorFrames))
+    // The throwers of the pre-built errors (snapshot code) reach their callback through
+    // an import slot of this process.
+    Js.Asm.Memory.ImportSlots.set Js.Runtime.FuncTable.engineErrorFramesImportKey (Js.Runtime.FuncTable.engineErrorFramesCallbackPtr ())
+    registerManagedHostBuiltin jit "script_source_url" [ HostArg.Ref ] HostResult.Smi
+        (DomUnaryDelegate(fun address ->
+            Js.Runtime.FuncTable.currentSourceUrl <- (if address = 0L then "" else readHeapString (nativeint address))
+            0L))
+
 let private initDynamicFunction (jit: JitCompiler) =
     // (kind, text): 0 starts a request, 1 the name, 2 a parameter name, 3 parameter text, 4 the body.
     registerManagedHostBuiltin jit "dynamic_function_part" [ HostArg.Smi; HostArg.Ref ] HostResult.Smi
@@ -3353,6 +3402,7 @@ let initDynCompile (jit: JitCompiler) =
         registerManagedHostBuiltinAddr jit "compile_eval_source" [HostArg.Ref; HostArg.Smi; HostArg.Smi] HostResult.Raw compile
     registerCompileAndRunStub jit "eval_compile" compileAddr
     initDynamicFunction jit
+    initErrorStacks jit
 
 // ============================================================================
 // Dynamic Import (import() expression support)
@@ -3368,6 +3418,20 @@ let initDynImport (jit: JitCompiler) =
 // ============================================================================
 // TypeError Throw (property access on null/undefined)
 // ============================================================================
+
+/// Call FuncTable's engine-error frame capture with the stack pointer (a native call on
+/// a 16-byte aligned stack). Clobbers the registers a native call may.
+let private emitCaptureEngineErrorFrames (buf: CodeBuffer) =
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RSP)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot
+                Js.Runtime.FuncTable.engineErrorFramesImportKey (Js.Runtime.FuncTable.engineErrorFramesCallbackPtr ()))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.pop Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RAX)
 
 /// Initialize TypeError throw infrastructure
 /// Creates a pure native JIT stub that selects a pre-built TypeError object
@@ -3407,6 +3471,9 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // lock inc qword [rcx]
     buf.Emit([| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
     buf.Emit(X64.pop Reg.RCX)
+
+    // The frames of the throw, for the pre-built error's `stack` (FuncTable.lastEngineErrorFrames).
+    emitCaptureEngineErrorFrames buf
 
     // --- Phase 1: Choose pre-built TypeError object by input tag ---
     let handlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
@@ -4207,6 +4274,14 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let linearProg = Linearity.linearizeProgram cpsProg
     let tLinear = sw.ElapsedMilliseconds
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
+    // Callers pass `paramCount` arguments and nothing else: an entry that was lowered with a
+    // closure environment or extra parameters would read every argument from the wrong slot
+    // (ic_populate_own_data did: its named-write inline caches were never populated).
+    match lowProg.Functions |> List.tryFind (fun f -> f.Name = Id.toLabel (Id.gen builtin.Name)) with
+    | Some entry when entry.Params.Length <> paramCount || entry.EnvParam || entry.ThisParam ->
+        failwithf "builtin %s: lowered entry takes %d parameters (env=%b this=%b), callers pass %d"
+            builtin.Name entry.Params.Length entry.EnvParam entry.ThisParam paramCount
+    | _ -> ()
     let tLower = sw.ElapsedMilliseconds
     let registry = getBuiltinRegistry()
     let (code, addrPatches, labels) = compileProgramToBytesWithLabels backend registry lowProg false
@@ -7068,6 +7143,8 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                 if reason = 11L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     eprintfn "  shape block 0x%X, name slot 0x%X holds 0x%X" obj slot value
+                    let tableBase = Js.Runtime.Context.readCtx64 (int ContextOffsets.ShapeTableBase)
+                    eprintfn "  block index %d, ShapeCount %d, scan mark %d (a block just below the mark: taken, then a collection, then the name written)" ((obj - tableBase) / int64 ShapeDescriptorSize) (Js.Runtime.Context.readCtx64 (int ContextOffsets.ShapeCount)) (Js.Runtime.Builtins.gcShapeScanMark ())
                 if reason = 6L || reason = 8L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     let hdr (a: int64) (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint a + nativeint (i * 4))
@@ -7458,6 +7535,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsThrowBufferTypeErrorBuiltin()) 0 |> ignore
     compileSingleBuiltin jit (createJsThrowBigIntToNumberBuiltin()) 0 |> ignore
     compileSingleBuiltin jit (createJsThrowBigIntTypeErrorBuiltin()) 0 |> ignore
+    compileSingleBuiltin jit (createJsThrowIntegrityErrorBuiltin()) 1 |> ignore
     for getter in createJsBufferDescriptorBuiltins () do
         compileSingleBuiltin jit getter 1 |> ignore
     compileSingleBuiltin jit (createObjGetByValBuiltin ctxAddr) 2 |> ignore
@@ -7544,6 +7622,10 @@ let initializeIC (jit: JitCompiler) =
             yield (b, List.length b.Parameters)
     ]
     let objGetPropFlagsAddr = compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2
+    // The raw [[GetPrototypeOf]]: the Proxy-following one replaces it below.
+    compileSingleBuiltin jit (createObjSetInheritedBuiltin ctxAddr (Js.Runtime.BuiltinRegistry.getAddress "js_object_get_prototype_static")) 3 |> ignore
+    compileSingleBuiltin jit (createFnMetaLiveBuiltin (Js.Runtime.BuiltinRegistry.getAddress "fn_meta")) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetStrictReasonBuiltin ctxAddr (Js.Runtime.BuiltinRegistry.getAddress "js_object_get_prototype_static")) 2 |> ignore
     compileSingleBuiltin jit (createReflectDeletePropertyBuiltin()) 2 |> ignore
     let descriptorBuiltins =
         createJsObjectDescriptorBuiltins ctxAddr objGetByNameAddr objSetPropAddr objSetPropFlagsAddr objGetPropFlagsAddr

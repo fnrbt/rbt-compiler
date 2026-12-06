@@ -206,6 +206,10 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             let mutable from = clampRelative (toIntegerOr 0L startArg) len
             let final = clampRelative (toIntegerOr len endArg) len
             let mutable count = if final - from < len - target then final - from else len - target
+            // A frozen array's elements are read-only (Object.freeze).
+            if count > 0L && JsHeap.obj_integrity_level obj >= 3L then
+                JsHeap.throwValue
+                    (typeError (JsHeap.stringLiteral "Cannot assign to read only element of a frozen array")) |> ignore
             if count > 0L then
                 if from < target && target < from + count then
                     // Overlapping, destination after source: copy backwards.
@@ -561,6 +565,93 @@ let specGapsQuotation : Expr<JsHeap.Value> =
 
         // ---- Object.assign: symbol keys, and enumerability checked when a key is copied ----
 
+        /// CopyDataProperties(target, source) for object spread `{...source}`: every own
+        /// enumerable property of source becomes an own data property of target
+        /// (CreateDataProperty: a setter or a read-only property up target's prototype
+        /// chain is never consulted). A source with no accessor (objectAssignSourcePlainFast)
+        /// runs no page code while it is read, so its string keys need no re-check.
+        and copyDataProperties (_thisArg: JsHeap.Value) (target: JsHeap.Value) (source: JsHeap.Value) =
+            // The usual pair: nothing up target's chain a store could run or be refused
+            // by, and a source with no accessor - plain stores are definitions then.
+            if JsHeap.objectAssignTargetPlainFast target && JsHeap.objectAssignSourcePlainFast source then
+                JsHeap.objectAssignNative target source |> ignore
+            elif isObjectLike source then
+                let sourcePlain = JsHeap.objectAssignSourcePlainFast source
+                let keys = JsHeap.ownEnumerableStringKeys source
+                let keyCount = JsHeap.arrayLength keys
+                let mutable k = 0L
+                while k < keyCount do
+                    let key = JsHeap.arrayGetIndex keys k
+                    // A getter run for an earlier key may have changed this one.
+                    if sourcePlain || k = 0L || JsHeap.call1 originalPropertyIsEnumerable source key = JsHeap.bool true then
+                        JsHeap.defineOwnDataByValue target key (JsHeap.getOwnValueByKey source key) |> ignore
+                    k <- k + 1L
+                // Read when called: Object.getOwnPropertySymbols is installed after this
+                // runtime (SymbolRuntime).
+                let getOwnPropertySymbols = JsHeap.get objectCtor (JsHeap.nameLiteral "getOwnPropertySymbols")
+                if JsHeap.kind getOwnPropertySymbols = JsHeap.ValueKind.function_ then
+                    let symbols = JsHeap.call1 getOwnPropertySymbols (JsHeap.undefined()) source
+                    if JsHeap.kind symbols = JsHeap.ValueKind.array then
+                        let symbolCount = JsHeap.arrayLength symbols
+                        let mutable j = 0L
+                        while j < symbolCount do
+                            let symbol = JsHeap.arrayGetIndex symbols j
+                            if JsHeap.call1 originalPropertyIsEnumerable source symbol = JsHeap.bool true then
+                                // Defined by its property key string ("@@s<id>").
+                                JsHeap.defineOwnDataByValue target (JsHeap.symbolKey symbol) (JsHeap.getByValue source symbol) |> ignore
+                            j <- j + 1L
+            elif JsHeap.kind source = JsHeap.ValueKind.string then
+                // A string's indices.
+                let len = JsHeap.stringLength source
+                let mutable i = 0L
+                while i < len do
+                    JsHeap.defineOwnDataByValue target (JsHeap.toString (JsHeap.int i)) (JsHeap.stringSlice source i 1L) |> ignore
+                    i <- i + 1L
+            target
+
+        /// An object literal's `__proto__: value` (B.3.1 __proto__ Property Names in Object
+        /// Initializers): an object or null becomes the literal's [[Prototype]].
+        and objectLiteralProto (_thisArg: JsHeap.Value) (target: JsHeap.Value) (value: JsHeap.Value) =
+            if isObjectLike value || JsHeap.kind value = JsHeap.ValueKind.null_ then
+                JsHeap.setPrototype target value |> ignore
+            target
+
+        /// The TypeError of a strict-mode assignment or delete the object refused: `this` is
+        /// the reason (obj_set_strict_reason: 2 an accessor without a setter, 3 a read-only
+        /// property, 4 a new property on an object that is not extensible, 5 a property
+        /// created on a primitive; 6 a delete of a non-configurable property).
+        and strictFailure (reason: JsHeap.Value) (key: JsHeap.Value) (obj: JsHeap.Value) =
+            let keyKind = JsHeap.kind key
+            let keyText =
+                if keyKind = JsHeap.ValueKind.string || keyKind = JsHeap.ValueKind.number then JsHeap.toString key
+                elif keyKind = JsHeap.ValueKind.undefined then JsHeap.stringLiteral "<computed>"
+                else JsHeap.stringLiteral "Symbol()"
+            let objKind = JsHeap.kind obj
+            let objText =
+                if objKind = JsHeap.ValueKind.array then JsHeap.stringLiteral "[object Array]"
+                elif objKind = JsHeap.ValueKind.function_ then JsHeap.stringLiteral "#<Function>"
+                else JsHeap.stringLiteral "#<Object>"
+            let primitiveType =
+                if objKind = JsHeap.ValueKind.number then JsHeap.stringLiteral "number"
+                elif objKind = JsHeap.ValueKind.string then JsHeap.stringLiteral "string"
+                elif objKind = JsHeap.ValueKind.true_ || objKind = JsHeap.ValueKind.false_ then JsHeap.stringLiteral "boolean"
+                elif objKind = JsHeap.ValueKind.bigint then JsHeap.stringLiteral "bigint"
+                else JsHeap.stringLiteral "symbol"
+            let primitiveText =
+                if objKind = JsHeap.ValueKind.other then JsHeap.stringLiteral "Symbol()" else JsHeap.toString obj
+            let message =
+                if reason = JsHeap.int 2L then
+                    JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "Cannot set property ") keyText) (JsHeap.stringLiteral " of ")) objText) (JsHeap.stringLiteral " which has only a getter")
+                elif reason = JsHeap.int 3L then
+                    JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "Cannot assign to read only property '") keyText) (JsHeap.stringLiteral "' of object '")) objText) (JsHeap.stringLiteral "'")
+                elif reason = JsHeap.int 4L then
+                    JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "Cannot add property ") keyText) (JsHeap.stringLiteral ", object is not extensible")
+                elif reason = JsHeap.int 5L then
+                    JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "Cannot create property '") keyText) (JsHeap.stringLiteral "' on ")) primitiveType) (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral " '") primitiveText) (JsHeap.stringLiteral "'"))
+                else
+                    JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "Cannot delete property '") keyText) (JsHeap.stringLiteral "' of ")) objText
+            JsHeap.throwValue (typeError message)
+
         and objectAssign (_thisArg: JsHeap.Value) (target: JsHeap.Value) (_firstSource: JsHeap.Value) =
             let args = JsArgs.current()
             let count = JsArgs.count args
@@ -801,6 +892,12 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.functionValue arrayConcat (JsHeap.nameLiteral "concat")) |> ignore
                 JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.arraySpeciesCreate
                     (JsHeap.functionValue arraySpeciesCreate (JsHeap.nameLiteral "arraySpeciesCreate")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.copyDataProperties
+                    (JsHeap.functionValue copyDataProperties (JsHeap.nameLiteral "copyDataProperties")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.strictFailure
+                    (JsHeap.functionValue strictFailure (JsHeap.nameLiteral "strictFailure")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.objectLiteralProto
+                    (JsHeap.functionValue objectLiteralProto (JsHeap.nameLiteral "objectLiteralProto")) |> ignore
         if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
             defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
                 (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))

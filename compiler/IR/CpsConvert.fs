@@ -260,11 +260,11 @@ let writePrettyExpr (writer: System.IO.TextWriter) indent (e: CpsExpr) =
         | CpsLetEnvGet(x, slot, body) -> p.Next(depth, body, sprintf "let %s = env[%d]" (label x) slot)
         | CpsAppFunIndirect(addr, args, k) ->
             p.Text(sprintf "call_indirect %s(%s) -> %s" (prettyValue addr) (values args) (label k))
-        | CpsAppJsFun(f, args, k) -> p.Text(sprintf "js_call %s(%s) -> %s" (label f) (values args) (label k))
+        | CpsAppJsFun(f, args, k) -> p.Text(sprintf "call[receiver] %s(%s) -> %s" (label f) (values args) (label k))
         | CpsAppJsFunIndirect(addr, args, k) ->
-            p.Text(sprintf "js_call_indirect %s(%s) -> %s" (prettyValue addr) (values args) (label k))
+            p.Text(sprintf "call_indirect[receiver] %s(%s) -> %s" (prettyValue addr) (values args) (label k))
         | CpsAppJsClosure(clo, args, k) ->
-            p.Text(sprintf "js_closure_call %s(%s) -> %s" (prettyValue clo) (values args) (label k))
+            p.Text(sprintf "closure_call[receiver] %s(%s) -> %s" (prettyValue clo) (values args) (label k))
         | CpsAppInternalClosure(clo, args, k) ->
             p.Text(sprintf "internal_closure_call %s(%s) -> %s" (prettyValue clo) (values args) (label k)))
 

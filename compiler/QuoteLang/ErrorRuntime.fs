@@ -79,7 +79,8 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet target JsHeap.HiddenSlot.errorData (JsHeap.int 1L) |> ignore
             if message <> JsHeap.undefined() then
                 defineHidden target (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "message") (messageText message) |> ignore
-            defineHidden target (JsHeap.nameLiteral "stack") (JsHeap.stringLiteral "stack") (errorStackText nameText message) |> ignore
+            let stack = JsHeap.concat (errorStackText nameText message) (JsHeap.captureStackFrames())
+            defineHidden target (JsHeap.nameLiteral "stack") (JsHeap.stringLiteral "stack") stack |> ignore
             target
 
         // The prebuilt ReferenceError the baseline tier throws for a missing global: it stores
@@ -91,7 +92,17 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             else JsHeap.stringLiteral "Unresolved binding"
 
         and referenceErrorStack (thisArg: JsHeap.Value) =
-            JsHeap.concat (JsHeap.stringLiteral "ReferenceError: ") (referenceErrorMessage thisArg)
+            JsHeap.concat
+                (JsHeap.concat (JsHeap.stringLiteral "ReferenceError: ") (referenceErrorMessage thisArg))
+                (JsHeap.engineErrorFrames())
+
+        // The `stack` of the pre-built TypeErrors of a property read of null / undefined:
+        // the frames of the last throw of one of them (FuncTable.lastEngineErrorFrames).
+        and typeErrorNullStack (_thisArg: JsHeap.Value) =
+            JsHeap.concat (JsHeap.stringLiteral "TypeError: Cannot read properties of null") (JsHeap.engineErrorFrames())
+
+        and typeErrorUndefinedStack (_thisArg: JsHeap.Value) =
+            JsHeap.concat (JsHeap.stringLiteral "TypeError: Cannot read properties of undefined") (JsHeap.engineErrorFrames())
 
         // Every error prototype has its own `name` and `message` ("") (the spec's
         // %Error.prototype%.name and %NativeError.prototype%.name), so an error the engine
@@ -258,6 +269,12 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                     obj
                     (JsHeap.stringLiteral "TypeError")
                     (JsHeap.stringLiteral "Cannot read properties of null")
+            |> fun obj ->
+                JsHeap.deleteOwn obj (JsHeap.nameLiteral "stack") |> ignore
+                JsObjectDef.ofValue<ErrorBrand> obj
+                |> JsObjectDef.defineGetter (JsHeap.nameLiteral "stack")
+                    (JsHeap.functionValue typeErrorNullStack (JsHeap.nameLiteral "TypeError.stack.get")) false true
+                |> JsObjectDef.value
         let typeErrorUndefinedObj =
             JsHeap.newObjectWithPrototype typeErrorPrototype
             |> fun obj ->
@@ -265,6 +282,12 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                     obj
                     (JsHeap.stringLiteral "TypeError")
                     (JsHeap.stringLiteral "Cannot read properties of undefined")
+            |> fun obj ->
+                JsHeap.deleteOwn obj (JsHeap.nameLiteral "stack") |> ignore
+                JsObjectDef.ofValue<ErrorBrand> obj
+                |> JsObjectDef.defineGetter (JsHeap.nameLiteral "stack")
+                    (JsHeap.functionValue typeErrorUndefinedStack (JsHeap.nameLiteral "TypeError.stack.get")) false true
+                |> JsObjectDef.value
         let referenceErrorObj =
             JsHeap.newObjectWithPrototype referenceErrorPrototype
             |> fun obj ->

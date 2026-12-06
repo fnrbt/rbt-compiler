@@ -27,6 +27,9 @@ type CompileResult = {
     WordCount: int
     UnsupportedCount: int
     Profile: CompileProfile
+    /// Where the code's statements start: (code offset, source id, line, column), for
+    /// FuncTable.registerCodePositions once the code is written.
+    Positions: struct(int * int * int * int) list
 }
 
 type private CompileProfileAccumulator = {
@@ -203,6 +206,9 @@ type private ThreadedEmitter = {
     StackCacheEnabled: bool
     mutable StackCacheDepth: int
     mutable StackCacheSuppression: int
+    /// Where the statements start in the code (Ast.StatementPositions): (code offset,
+    /// source id, line, column), in code order. Read only to describe an Error's stack.
+    Positions: ResizeArray<struct(int * int * int * int)>
 }
 
 and private BindingRef =
@@ -520,6 +526,11 @@ let mutable private wordSemanticWriteAddr = 0L
 let mutable private wordSemanticWriteICAddr = 0L
 let mutable private wordSemanticNamedReadICAddr = 0L
 let mutable private wordSemanticNamedWriteICAddr = 0L
+// The strict-mode variants of the three write words (their slow paths refuse a store
+// OrdinarySet would refuse with a TypeError: the `_strict` builtins).
+let mutable private wordSemanticWriteStrictAddr = 0L
+let mutable private wordSemanticWriteICStrictAddr = 0L
+let mutable private wordSemanticNamedWriteICStrictAddr = 0L
 let mutable private wordMethodNamedReadICAddr = 0L
 let mutable private wordMethodValueReadAddr = 0L
 let mutable private wordGlobalBindingReadICAddr = 0L
@@ -659,6 +670,14 @@ let private emitThreadedCallStackCacheAware (emitter: ThreadedEmitter) (target: 
 let private emitThreadedCall (emitter: ThreadedEmitter) (target: int64) =
     emitFlushStackCache emitter
     emitThreadedCallNoLiveCache emitter target
+
+/// Record that the code from here on is that of statement `stmt` (when it has a source
+/// position). Emits nothing.
+let private notePosition (emitter: ThreadedEmitter) (stmt: obj) =
+    match Js.Lang.Ast.StatementPositions.tryFind stmt with
+    | null -> ()
+    | position ->
+        emitter.Positions.Add(struct(emitter.Buffer.Position, position.SourceId, position.Line, position.Column))
 
 let private emitStoreCurrentBaselineFtIdxInline (emitter: ThreadedEmitter) (ftIdx: int) =
     emitter.Buffer.MovImm64(Reg.RAX, uint64 (int64 ftIdx))
@@ -1402,6 +1421,9 @@ let resetProcessLocalCachesForTesting () =
     wordSemanticWriteICAddr <- 0L
     wordSemanticNamedReadICAddr <- 0L
     wordSemanticNamedWriteICAddr <- 0L
+    wordSemanticWriteStrictAddr <- 0L
+    wordSemanticWriteICStrictAddr <- 0L
+    wordSemanticNamedWriteICStrictAddr <- 0L
     wordMethodNamedReadICAddr <- 0L
     wordMethodValueReadAddr <- 0L
     wordGlobalBindingReadICAddr <- 0L
@@ -4029,6 +4051,18 @@ let private emitReferenceErrorIfMissingGlobal (buf: CodeBuffer) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 0 3 "obj_set_prop"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    // The frames of the throw, for the pre-built error's `stack`
+    // (FuncTable.lastEngineErrorFrames): a native call on an aligned stack.
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RSP)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot
+                Js.Runtime.FuncTable.engineErrorFramesImportKey (Js.Runtime.FuncTable.engineErrorFramesCallbackPtr ()))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.pop Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RAX)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 runtimeScratchRoot4Disp)
     emitThrowValueInRaxForWord buf
 
@@ -4508,7 +4542,8 @@ let private compileGlobalLexicalInitWord (jit: JitCompiler) =
 /// setter left an own writable data property on the receiver.  Call-stream layout:
 ///   <symbol_idx: 4 bytes>
 ///   <ic_slot_addr: 8 bytes>
-let private compileNamedWriteICWord (jit: JitCompiler) =
+let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
+    let setBuiltin = if strict then "baseline_named_set_strict" else "baseline_named_set"
     let buf = CodeBuffer()
     let ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
     let emitClearComputedWriteState () =
@@ -4640,7 +4675,7 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 16 3 "baseline_named_set"
+    emitRootedRawBuiltinCall buf 16 3 setBuiltin
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitClearComputedWriteState()
 
@@ -5007,7 +5042,9 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     emitResultWithReceiver ()
     writePerfMappedBuffer jit "b4_compileMethodValueReadWord" buf
 
-let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: bool) =
+let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: bool) (strict: bool) =
+    let namedSetBuiltin = if strict then "baseline_named_set_strict" else "baseline_named_set"
+    let byValSetBuiltin = if strict then "obj_set_by_val_strict" else "obj_set_by_val"
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
@@ -5073,6 +5110,13 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(X64.jeRel32 0)
     let jeLargeWrite = buf.Position - 4
     // --- Small array write (elements @ +8). ---
+    // Only an array without a companion (+4 holds its Smi capacity): one with a
+    // companion may be frozen or not extensible (obj_integrity_level), which the
+    // slow path (arr_set) checks.
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 4)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    slowPatch ()
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)
     buf.Emit(X64.cmpImm32 Reg.RAX 0)
@@ -5091,6 +5135,10 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(X64.ret())
     // --- Large array inline write (struct-derived offsets). ---
     patchRel32 buf jeLargeWrite buf.Position
+    // As above: a large array with a map or a companion takes the slow path.
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef))
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    slowPatch ()
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength))
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)
@@ -5173,7 +5221,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
         buf.Emit(X64.movImm64 Reg.RCX 1UL)
         buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
         buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        emitRootedRawBuiltinCall buf 24 3 "baseline_named_set"
+        emitRootedRawBuiltinCall buf 24 3 namedSetBuiltin
         buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
         buf.Emit(movRegMem Reg.R9 Reg.RSP)
@@ -5191,7 +5239,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
         buf.Emit(X64.movImm64 Reg.RCX 1UL)
         buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
         buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        emitRootedRawBuiltinCall buf 24 3 "baseline_named_set"
+        emitRootedRawBuiltinCall buf 24 3 namedSetBuiltin
         buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
         buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
         buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -5204,7 +5252,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     // obj_set_by_val can collect (array growth, a new property): root the frame.
     // The expression's value is the assigned value, read back from its eval-stack
     // slot (a root, so current) rather than from the pushed argument.
-    emitRootedRawBuiltinCall buf 24 3 "obj_set_by_val"
+    emitRootedRawBuiltinCall buf 24 3 byValSetBuiltin
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -5235,11 +5283,11 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compilePropertyWriteWordCore" buf
 
-let private compilePropertyWriteWord (jit: JitCompiler) =
-    compilePropertyWriteWordCore jit false
+let private compilePropertyWriteWord (jit: JitCompiler) (strict: bool) =
+    compilePropertyWriteWordCore jit false strict
 
-let private compilePropertyWriteICWord (jit: JitCompiler) =
-    compilePropertyWriteWordCore jit true
+let private compilePropertyWriteICWord (jit: JitCompiler) (strict: bool) =
+    compilePropertyWriteWordCore jit true strict
 
 let private compileCreateObjectWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6591,8 +6639,18 @@ let private getBinaryBuiltinWordSwapped jit builtinName invertBool =
         binaryWordAddrCache.[key] <- addr
         addr
 
+/// Emit the Smi fast path of ToNumber (unary `+`, and so the old value of `x++` / `x--`): a Smi is its
+/// own number. Operand in RDI (left intact), result in RAX.
+let private emitSmiToNumberFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+
 let private unaryBuiltinSmiFastPath = function
     | "js_neg_runtime" -> Some emitSmiNegFastPath
+    | "to_number" | "to_number_runtime" -> Some emitSmiToNumberFastPath
     | _ -> None
 
 let private getUnaryBuiltinWord jit builtinName =
@@ -6885,12 +6943,20 @@ let private getSemanticReadWord jit =
     wordSemanticReadAddr
 
 let private getSemanticWriteWord jit =
-    if wordSemanticWriteAddr = 0L then wordSemanticWriteAddr <- compilePropertyWriteWord jit
+    if wordSemanticWriteAddr = 0L then wordSemanticWriteAddr <- compilePropertyWriteWord jit false
     wordSemanticWriteAddr
 
 let private getSemanticWriteICWord jit =
-    if wordSemanticWriteICAddr = 0L then wordSemanticWriteICAddr <- compilePropertyWriteICWord jit
+    if wordSemanticWriteICAddr = 0L then wordSemanticWriteICAddr <- compilePropertyWriteICWord jit false
     wordSemanticWriteICAddr
+
+let private getStrictWriteWord jit =
+    if wordSemanticWriteStrictAddr = 0L then wordSemanticWriteStrictAddr <- compilePropertyWriteWord jit true
+    wordSemanticWriteStrictAddr
+
+let private getStrictWriteICWord jit =
+    if wordSemanticWriteICStrictAddr = 0L then wordSemanticWriteICStrictAddr <- compilePropertyWriteICWord jit true
+    wordSemanticWriteICStrictAddr
 
 let private getSemanticNamedReadICWord jit =
     if wordSemanticNamedReadICAddr = 0L then wordSemanticNamedReadICAddr <- compileNamedReadICWord jit
@@ -6940,8 +7006,12 @@ let private getGlobalLexicalInitWord jit =
     wordGlobalLexicalInitAddr
 
 let private getSemanticNamedWriteICWord jit =
-    if wordSemanticNamedWriteICAddr = 0L then wordSemanticNamedWriteICAddr <- compileNamedWriteICWord jit
+    if wordSemanticNamedWriteICAddr = 0L then wordSemanticNamedWriteICAddr <- compileNamedWriteICWord jit false
     wordSemanticNamedWriteICAddr
+
+let private getStrictNamedWriteICWord jit =
+    if wordSemanticNamedWriteICStrictAddr = 0L then wordSemanticNamedWriteICStrictAddr <- compileNamedWriteICWord jit true
+    wordSemanticNamedWriteICStrictAddr
 
 let private getSemanticGlobalNamedWriteICWord jit =
     if wordSemanticGlobalNamedWriteICAddr = 0L then wordSemanticGlobalNamedWriteICAddr <- compileGlobalNamedWriteICWord jit
@@ -7457,6 +7527,12 @@ let private emitMethodNamedReadICInline emitter nameSymbol (icSlotAddr: int64) =
 
 let private emitMethodValueReadInline emitter =
     emitThreadedCall emitter (getMethodValueReadWord emitter.Jit)
+
+let private emitComputedWriteInlineStrictness jit emitter key strict =
+    let icSlotAddr = allocDynamicWriteICSlot()
+    emitThreadedCall emitter (if strict then getStrictWriteICWord jit else getSemanticWriteICWord jit)
+    emitI32 emitter (propertyKeyOperand key)
+    emitI64 emitter icSlotAddr
 
 let private emitComputedWriteInline jit emitter key =
     let icSlotAddr = allocDynamicWriteICSlot()
@@ -8447,6 +8523,7 @@ and private compileFunctionBodyIntoSlot
         StackCacheEnabled = baselineV4StackCacheEnabled()
         StackCacheDepth = 0
         StackCacheSuppression = 0
+        Positions = ResizeArray()
     }
     match lazyProfile with Some p -> p.Prepared <- Stopwatch.GetTimestamp() | None -> ()
     emitFramePrologue emitter funcIdx
@@ -8559,6 +8636,8 @@ and private compileFunctionBodyIntoSlot
     match recordCodeBlockForPerfMap with
     | Some sink -> sink addr code.Length (Map.ofList [ perfMapFunctionLabel funcIdx emitter.FunctionName, 0 ])
     | None -> ()
+    Js.Runtime.FuncTable.registerCodePositions
+        addr code.Length (Js.Compile.JsIR.jsVisibleName fn |> Option.defaultValue "") emitter.Positions
     profile
     |> Option.iter (fun p ->
         p.NestedFunctionCount <- p.NestedFunctionCount + 1
@@ -8585,7 +8664,12 @@ and private compileFunctionBodyIntoSlot
 
 and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) = Emission (seq {
     let funcIdx = Js.Runtime.FuncTable.allocSlot()
-    Js.Runtime.FuncTable.setMeta funcIdx fn.FormalLength fn.SourceId fn.SourceStart fn.SourceEnd
+    // The own properties the function object has besides name / length
+    // (FuncTable.metaNoPrototype / metaSloppyOrdinary, above the length's 16 bits).
+    let ownPropertyBits =
+        (if fn.Kind = FuncKind.Generator || (not fn.IsArrow && not fn.IsMethod && fn.Kind = FuncKind.Ordinary) then 0 else Js.Runtime.FuncTable.metaNoPrototype)
+        ||| (if not fn.IsArrow && not fn.IsMethod && fn.Kind = FuncKind.Ordinary && not fn.IsStrict then Js.Runtime.FuncTable.metaSloppyOrdinary else 0)
+    Js.Runtime.FuncTable.setMeta funcIdx (fn.FormalLength ||| ownPropertyBits) fn.SourceId fn.SourceStart fn.SourceEnd
     if emitter.DeferFunctionBodies && activationLazy then
         registerDeferredFunctionBody jit emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout
     else
@@ -8814,11 +8898,12 @@ and private emitObjectLiteral jit (emitter: ThreadedEmitter) props =
                 emitDupInline emitter
                 match key with
                 | Named name ->
-                    let icSlotAddr = allocNamedWriteICSlot name
+                    // A literal's member is defined, never set (no setter or read-only
+                    // property up the prototype chain is consulted).
+                    yield suppressedEmission emitter (emitExpr jit emitter (ELiteral(LString name)))
                     yield suppressedEmission emitter (emitExpr jit emitter value)
-                    emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
-                    emitI32 emitter (propertyKeyOperand key)
-                    emitI64 emitter icSlotAddr
+                    emitFlushStackCache emitter
+                    emitThreadedCall emitter (getMultiArgBuiltinWord jit "obj_define_own_data_by_name" 3)
                 | Computed((ELiteral(LString _)) as keyExpr) ->
                     yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
                     yield suppressedEmission emitter (emitExpr jit emitter value)
@@ -8875,7 +8960,7 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             | _ ->
                 withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
                 emitComputedReadInline jit emitter key
-    | EWrite(baseExpr, key, value, _isStrict) ->
+    | EWrite(baseExpr, key, value, isStrict) ->
         yield suppressedEmission emitter (emitExpr jit emitter baseExpr)
         match key with
         | Computed((ELiteral(LString _)) as keyExpr) -> yield suppressedEmission emitter (emitExpr jit emitter keyExpr)
@@ -8883,16 +8968,17 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         | Named _ -> ()
         | _ -> withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
         yield suppressedEmission emitter (emitExpr jit emitter value)
+        // Strict code: a store OrdinarySet refuses throws (the strict words' slow paths).
         match key with
         | Computed _ ->
-            emitComputedWriteInline jit emitter key
+            emitComputedWriteInlineStrictness jit emitter key isStrict
         | Named name ->
             let icSlotAddr = allocNamedWriteICSlot name
-            emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
+            emitThreadedCall emitter (if isStrict then getStrictNamedWriteICWord jit else getSemanticNamedWriteICWord jit)
             emitI32 emitter (propertyKeyOperand key)
             emitI64 emitter icSlotAddr
         | _ ->
-            emitThreadedCall emitter (getSemanticWriteWord jit)
+            emitThreadedCall emitter (if isStrict then getStrictWriteWord jit else getSemanticWriteWord jit)
             emitI32 emitter (propertyKeyOperand key)
     | EDelete(baseExpr, key) ->
         yield suppressedEmission emitter (emitExpr jit emitter baseExpr)
@@ -9510,6 +9596,7 @@ and private emitSwitchStatement jit emitter expr cases =
     })
 
 and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) = Emission (seq {
+    notePosition emitter stmt
     emitValueStackAtBaseCheck emitter.Buffer
     match stmt with
     | SExpr expr ->
@@ -9572,7 +9659,10 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             let iterTemp = sprintf "$b4$iter%d" suffix
             let lenTemp = sprintf "$b4$iterLen%d" suffix
             let idxTemp = sprintf "$b4$iterIdx%d" suffix
+            let sourceTemp = sprintf "$b4$iterSource%d" suffix
             yield emitExpr jit emitter source
+            emitDupInline emitter
+            emitStoreTopToTempInline emitter sourceTemp
             emitThreadedCall emitter (getForInKeysWord jit)
             emitStoreTopToTempInline emitter iterTemp
             emitArrayLenSmiToTempInline emitter iterTemp lenTemp
@@ -9587,10 +9677,17 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             emitter.Buffer.Emit(X64.cmpRegReg Reg.RCX Reg.RAX)
             emitter.Buffer.Emit(X64.jleRel32 0)
             let donePatch = emitter.Buffer.Position - 4
+            // A key deleted before it is reached is not visited ([[HasProperty]]).
+            emitArrayGetToStackInline emitter iterTemp idxTemp
+            emitPushTempInline emitter sourceTemp
+            emitBinaryBuiltinInline emitter "js_in" false false
+            let skipPatches = emitJumpIfFalseInline emitter
             emitArrayGetToStackInline emitter iterTemp idxTemp
             emitStoreLocalAndDropInline jit emitter targetName
             for stmt in body do yield emitStmt jit emitter stmt
+            emitFlushStackCache emitter
             let continuePos = emitter.Buffer.Position
+            patchRel32Operands emitter skipPatches continuePos
             patchJumpTarget emitter loopCtrl.ContinueTarget continuePos
             if loopNeedsCapturedLexicalClone emitter init then
                 emitCloneEnvInline emitter
@@ -9771,6 +9868,7 @@ let compileProgramWithOptions
         StackCacheEnabled = baselineV4StackCacheEnabled()
         StackCacheDepth = 0
         StackCacheSuppression = 0
+        Positions = ResizeArray()
     }
     let initTicks =
         measureUnitTicks profileEnabled (fun () ->
@@ -9863,7 +9961,9 @@ let compileProgramWithOptions
                 for stmt in leading do
                     emitStmt jit emitter stmt |> runEmission
                 match lastStmt with
-                | SExpr expr -> emitExpr jit emitter expr |> runEmission
+                | SExpr expr ->
+                    notePosition emitter lastStmt
+                    emitExpr jit emitter expr |> runEmission
                 | stmt ->
                     emitStmt jit emitter stmt |> runEmission
                     emitPushUndefinedInline emitter)
@@ -9910,6 +10010,7 @@ let compileProgramWithOptions
         WordCount = emitter.WordCount
         UnsupportedCount = emitter.UnsupportedCount
         Profile = profile
+        Positions = List.ofSeq emitter.Positions
     }
 
 type BaselineV4LazyCompileMetrics = {

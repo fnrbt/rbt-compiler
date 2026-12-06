@@ -242,22 +242,7 @@ type Program = {
     Main: Expr
 }
 
-/// The register a node binds (if it binds one) and the expressions control goes on with.
-let exprStep (e: Expr) : VReg voption * Expr list =
-    match e with
-    | LetAtom(v, _, b) | LetPrim(v, _, _, b) | LetLoad(v, _, _, b) | LetHeapLoad(v, _, _, _, b)
-    | LetPtrAdd(v, _, _, b) | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgsBase(v, b)
-    | LetArgCount(v, b) | LetICGet(v, _, _, _, b) | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
-    | Call(v, _, _, b) | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b) | JsCall(v, _, _, _, b)
-    | JsCallIndirect(v, _, _, _, b) -> ValueSome v, [b]
-    | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
-    | Label(_, b) -> ValueNone, [b]
-    | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b) | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) ->
-        ValueNone, [a; b]
-    | MultiLabel blocks -> ValueNone, blocks |> List.map (fun (_, _, b) -> b)
-    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ValueNone, []
-
-/// exprStep's binder alone, without allocating.
+/// The register a node binds, if it binds one.
 let exprBinder (e: Expr) : VReg voption =
     match e with
     | LetAtom(v, _, _) | LetPrim(v, _, _, _) | LetLoad(v, _, _, _) | LetHeapLoad(v, _, _, _, _)
@@ -288,18 +273,24 @@ let inline iterExprSteps ([<InlineIfLambda>] f: Expr -> unit) (e: Expr) =
             rest <- rest.Tail
     | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
 
+/// The register a node binds (if it binds one) and the expressions control goes on with.
+let exprStep (e: Expr) : VReg voption * Expr list =
+    let mutable steps = []
+    iterExprSteps (fun b -> steps <- b :: steps) e
+    exprBinder e, List.rev steps
+
 /// The only continuation of a node that has exactly one (exprStep's `[body]`), without allocating.
 let exprSingleStep (e: Expr) : Expr voption =
     match e with
-    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetHeapLoad(_, _, _, _, b)
-    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
-    | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
-    | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b) | JsCall(_, _, _, _, b)
-    | JsCallIndirect(_, _, _, _, b)
-    | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
-    | Label(_, b) -> ValueSome b
-    | MultiLabel [ (_, _, b) ] -> ValueSome b
-    | _ -> ValueNone
+    | CaseTaggedBool _ | CaseRawBool _ | PushCatchFrame _ | Loop _ | MultiLabel _
+    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+        match e with
+        | MultiLabel [ (_, _, b) ] -> ValueSome b
+        | _ -> ValueNone
+    | _ ->
+        let mutable step = ValueNone
+        iterExprSteps (fun b -> step <- ValueSome b) e
+        step
 
 let inline private mapNodeWith reg regs atom atoms child (e: Expr) =
     match e with
