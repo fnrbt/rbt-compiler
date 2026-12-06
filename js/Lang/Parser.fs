@@ -2345,8 +2345,12 @@ and private parseStmtNested state : Parse<Stmt option> = parseProduction {
         expect state TLParen
         let! expr = parseExpr state
         expect state TRParen
-        let! body = parseBlock state
-        return emitStmt state (fun () -> SWith(tree expr, body))
+        // The body is any Statement (`with (o) x = 1;`); a block keeps its statements.
+        let! body = parseStmt state
+        return emitStmt state (fun () ->
+            match body.Value with
+            | SBlock statements -> SWith(tree expr, statements)
+            | statement -> SWith(tree expr, [ statement ]))
     | TIdent _ when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TColon ->
         // Gather contiguous labels before parsing their shared statement.
         let labels = ResizeArray<string>()
@@ -3283,6 +3287,72 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
         ParserThreadState.PrivateScopeCounter <- saved
         ParserThreadState.PrivateSymbolMap <- names
         ParserThreadState.PrivateSymbolStack <- scopes
+/// The parameters of a dynamic function: names (each must lex as one identifier) or source
+/// text parsed as FormalParameters.
+type DynamicParameters =
+    | ParameterNames of string list
+    | ParameterText of string
+
+/// CreateDynamicFunction's parse (ECMA-262 CreateDynamicFunction): the parameters and the body
+/// are each lexed ALONE and parsed as FormalParameters and FunctionBody. They meet only as
+/// token arrays, between synthetic `(` `)` `{` `}` tokens at known indices, and each production
+/// must end exactly at its own synthetic token: a `)` or `}` in either text that would close
+/// the function early (`}); evil(); (function(){`) is a SyntaxError, and nothing in one text
+/// can reach the other. Positions in errors are those of the text they occur in (line 1 is its
+/// first line). The source text (Function.prototype.toString) is the spec's synthesized
+/// `function <name>(<parameters>\n) {\n<body>\n}`; it is never parsed. The result is an
+/// anonymous function expression (the caller gives it its name without a binding).
+let parseDynamicFunction (name: string) (parameters: DynamicParameters) (body: string) : Expr =
+    resetParserState ()
+    let lexAlone (text: string) = Lexer.tokenizeArray text |> Array.filter (fun t -> t.Token <> TEof)
+    let shift by (t: TokenInfo) = { t with Offset = t.Offset + by; EndOffset = t.EndOffset + by }
+    let parameterTokens, parameterText =
+        match parameters with
+        | ParameterText text -> lexAlone text, text
+        | ParameterNames names ->
+            let tokens = ResizeArray<TokenInfo>()
+            let mutable offset = 0
+            names |> List.iteri (fun i n ->
+                if i > 0 then
+                    tokens.Add { Token = TComma; Line = 1; Column = offset + 1; Offset = offset; EndOffset = offset + 1 }
+                    offset <- offset + 1
+                match lexAlone n with
+                | [| { Token = TIdent _ } as t |] when t.Offset = 0 && t.EndOffset = n.Length -> tokens.Add (shift offset t)
+                | _ -> failwithf "Invalid parameter name '%s'" n
+                offset <- offset + n.Length)
+            tokens.ToArray(), String.concat "," names
+    let bodyTokens = lexAlone body
+    let prefix = "function " + name + "("
+    let middle = "\n) {\n"
+    let source = prefix + parameterText + middle + body + "\n}"
+    let bodyStart = prefix.Length + parameterText.Length + middle.Length
+    let lastLine = if bodyTokens.Length = 0 then 1 else bodyTokens.[bodyTokens.Length - 1].Line
+    let synthetic token offset line = { Token = token; Line = line; Column = 0; Offset = offset; EndOffset = offset + 1 }
+    let tokens =
+        Array.concat [
+            [| { synthetic TLParen 0 1 with EndOffset = prefix.Length } |]
+            parameterTokens |> Array.map (shift prefix.Length)
+            [| synthetic TRParen (prefix.Length + parameterText.Length + 1) 1; synthetic TLBrace (bodyStart - 2) 1 |]
+            bodyTokens |> Array.map (shift bodyStart)
+            [| synthetic TRBrace (source.Length - 1) (lastLine + 1)
+               { synthetic TEof source.Length (lastLine + 1) with EndOffset = source.Length } |] ]
+    let closeParen = 1 + parameterTokens.Length
+    let closeBrace = closeParen + 2 + bodyTokens.Length
+    let state = createState tokens source false
+    let parsed =
+        parseRun (parseFunctionHeaderScope state None false (fun () -> parseTask {
+            let! parameterList, defaults = parseParametersWithDefaults state
+            if state.Pos <> closeParen + 1 then failAt state "Unexpected token in the parameters"
+            let! statements = parseFunctionBody state false
+            if state.Pos <> closeBrace + 1 then failAt state "Unexpected token in the function body"
+            return buildExpr state (fun () ->
+                let parameterList, statements =
+                    injectArguments state 0 parameterList (defaults @ withFunctionSpan state 0 statements)
+                EFunction(None, parameterList, statements))
+        }))
+    expect state TEof
+    tree parsed
+
 let private parseSource defaultDefer inheritedStrict moduleUrl (input: string) : Program =
     resetParserState ()
     let profile = System.Environment.GetEnvironmentVariable("JS_PARSER_PROFILE") = "1"

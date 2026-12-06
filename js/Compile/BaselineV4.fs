@@ -3896,9 +3896,15 @@ let private emitThrowValueInRaxForWord (buf: CodeBuffer) =
     buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillCountDisp Reg.R9)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)
+    // R13 / R15 as a baseline catch frame saved them. R14 (heap and context base, pinned) is
+    // the same in every frame of the chain and is NOT reloaded: the handler may be a LowCodeGen
+    // catch frame (an F# `try` around a call of JS code, QuoteLang), whose frame is three words
+    // and a bookmark (JitConvention.CatchFrame), with a root frame where this one has R14.
     buf.Emit(movRegMemDisp8 Reg.R13 Reg.RDX 32y)
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDX 40y)
     buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDX 48y)
+    // The thrown value also in the context: a LowCodeGen handler reads it from there (a
+    // baseline one takes RAX, and its restore stub clears the slot).
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)
     buf.Emit(jmpReg Reg.R8)
     let uncaughtPos = buf.Position
@@ -5607,9 +5613,15 @@ let private compileThrowWord (jit: JitCompiler) =
     buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillCountDisp Reg.R9)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)
+    // R13 / R15 as a baseline catch frame saved them. R14 (heap and context base, pinned) is
+    // the same in every frame of the chain and is NOT reloaded: the handler may be a LowCodeGen
+    // catch frame (an F# `try` around a call of JS code, QuoteLang), whose frame is three words
+    // and a bookmark (JitConvention.CatchFrame), with a root frame where this one has R14.
     buf.Emit(movRegMemDisp8 Reg.R13 Reg.RDX 32y)
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDX 40y)
     buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDX 48y)
+    // The thrown value also in the context: a LowCodeGen handler reads it from there (a
+    // baseline one takes RAX, and its restore stub clears the slot).
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)
     buf.Emit(jmpReg Reg.R8)
     let uncaughtPos = buf.Position

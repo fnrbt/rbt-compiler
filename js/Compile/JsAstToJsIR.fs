@@ -1111,9 +1111,14 @@ let private lowerStatement r scope stmt = seq {
         r.S <- JIR.SSwitch(value,List.ofSeq arms)
     | AST.SWith(x,b) ->
         let n = scope.Ids.Synthetic "with"
+        // The object comes first on the scope chain for every name the body does not declare
+        // lexically itself (desugarWithBody adds those), whatever binds it outside: a parameter,
+        // a local or a script-level var. Only the lowering's own synthetic names are not looked
+        // up on it.
         let visibleNames =
             Map.fold (fun names original _ -> Set.add original names)
                 (realizeBoundNames false scope.Bound) scope.Lexical
+            |> Set.filter AST.isSyntheticName
         let rewritten = AST.desugarWithBody Parser.parseDeferredBody n visibleNames b
         yield Value(scope,x)
         let decl = JIR.SVarDecl [{Name=n;Kind=JIR.BindingKind.Let;Value=Some r.V}]
