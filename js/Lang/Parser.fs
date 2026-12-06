@@ -876,7 +876,7 @@ let private astContains query (root: AstQueryFrame) =
         | QueryProps ((key, value) :: tail) ->
             if not tail.IsEmpty then pending.Push(QueryProps tail)
             pushExpr value
-            match key with PropExpr e -> pushExpr e | _ -> ()
+            match key with PropExpr e | PropComputedAccessor(_, e) -> pushExpr e | _ -> ()
         | QueryCases (c :: tail) ->
             if not tail.IsEmpty then pending.Push(QueryCases tail)
             pushStmts c.Body
@@ -963,7 +963,7 @@ let private rewriteAst (rewrite: AstNode -> AstNode -> AstNode) includeAsyncArro
             | ECall(fn, args) | ENew(fn, args) -> e fn :: es args
             | EObject props ->
                 [ for key, value in props do
-                    match key with PropExpr x -> yield e x | _ -> ()
+                    match key with PropExpr x | PropComputedAccessor(_, x) -> yield e x | _ -> ()
                     yield e value ]
             | EArray xs | EComma xs | EBuiltinCall(_, xs) | ETemplateLiteral(_, xs) -> es xs
             | ETernary(a, b, c) -> [e a; e b; e c]
@@ -1021,7 +1021,11 @@ let private rewriteAst (rewrite: AstNode -> AstNode -> AstNode) includeAsyncArro
                 | ENew(_, args) -> let ctor = ex() in ENew(ctor, es args)
                 | EObject props ->
                     EObject [ for key, _ in props do
-                                let key' = match key with PropExpr _ -> PropExpr(ex()) | _ -> key
+                                let key' =
+                                    match key with
+                                    | PropExpr _ -> PropExpr(ex())
+                                    | PropComputedAccessor(getter, _) -> PropComputedAccessor(getter, ex())
+                                    | _ -> key
                                 yield key', ex() ]
                 | EArray xs -> EArray(es xs)
                 | EComma xs -> EComma(es xs)
@@ -1263,6 +1267,11 @@ and private parseObjectLiteral state = parseProduction {
                 let key = consumeLiteralPropertyName state
                 let! value = parseMethodValue state propStart EFunction
                 add (fun () -> if name = "get" then PropGetter key else PropSetter key) value
+            elif isAccessorPrefix state.Tokens.[propStart] && matchTok state TLBracket then
+                let! key = parseAssignment state
+                expect state TRBracket
+                let! value = parseMethodValue state propStart EFunction
+                add (fun () -> PropComputedAccessor((name = "get"), tree key)) value
             elif matchTok state TColon then
                 let! value = parseLiteralElement state
                 add (fun () -> if name = "__proto__" then PropProto else PropName name) value
@@ -1965,7 +1974,7 @@ and private lowerPattern state (site: int) (targets: PatternTargets) (pattern: E
                         pending.Push(PutTarget(
                             target,
                             intrinsicCall CopyDataExcluding [EObject []; sourceExpr; EArray(List.rev keys)]))
-                    | PropGetter _ | PropSetter _ -> failAt state "Invalid assignment target"
+                    | PropGetter _ | PropSetter _ | PropComputedAccessor _ -> failAt state "Invalid assignment target"
             | ArrayEnd(record, isRecord, hasRest) ->
                 arrayDepth <- arrayDepth - 1
                 if not hasRest then

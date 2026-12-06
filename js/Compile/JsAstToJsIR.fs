@@ -164,7 +164,7 @@ let private bodyNeedsArrowThisCapture body =
         | Props(d,(k,v)::t) ->
             if not t.IsEmpty then push (Props(d,t))
             expr d v
-            match k with AST.PropExpr e -> expr d e | _ -> ()
+            match k with AST.PropExpr e | AST.PropComputedAccessor(_,e) -> expr d e | _ -> ()
         | Cases(d,c::t) ->
             if not t.IsEmpty then push (Cases(d,t))
             stmts d c.Body
@@ -184,7 +184,7 @@ let private bodyNeedsArrowThisCapture body =
                 let capture =
                     // A member lowerObject turns into an intrinsic call (isLiteralMember).
                     d || (props |> List.exists (function
-                        | (AST.PropSpread | AST.PropGetter _ | AST.PropSetter _ | AST.PropProto | AST.PropExpr _),_ -> true
+                        | (AST.PropSpread | AST.PropGetter _ | AST.PropSetter _ | AST.PropProto | AST.PropExpr _ | AST.PropComputedAccessor _),_ -> true
                         | _ -> false))
                 push (Props(capture,props))
             | AST.EArray xs -> exprs (d || spread xs) xs
@@ -538,6 +538,14 @@ let private lowerObject r scope props = seq {
             yield Named(scope,(if getter then "get " else "set ") + n,v)
             let a,b = if getter then r.V,undef else undef,r.V
             acc <- intrinsicCall AST.DefineAccessor [acc;JIR.ELiteral(JIR.LString n);a;b]
+            rest <- xs
+        | (AST.PropComputedAccessor(getter,key),v)::xs ->
+            yield Value(scope,key)
+            let key = r.V
+            yield Value(scope,v)
+            let a,b = if getter then r.V,undef else undef,r.V
+            // The fifth argument: name the function "get " / "set " + the key (SetFunctionName).
+            acc <- intrinsicCall AST.DefineAccessor [acc;key;a;b;JIR.ELiteral(JIR.LBool true)]
             rest <- xs
         | (AST.PropExpr key,v)::xs ->
             yield Value(scope,key)

@@ -173,6 +173,10 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
         /// SetFunctionName(fn, key): the `name` of an anonymous function defined under a
         /// computed key is the key, a symbol's as "[description]" ("" without one).
         and nameFunctionFromKey (fn: JsHeap.Value) (key: JsHeap.Value) =
+            nameFunctionFromKeyWithPrefix fn key (JsHeap.undefined())
+
+        /// The same with a prefix (`"get "` / `"set "`) before the name, or undefined for none.
+        and nameFunctionFromKeyWithPrefix (fn: JsHeap.Value) (key: JsHeap.Value) (prefix: JsHeap.Value) =
             let keyKind = JsHeap.kind key
             if JsHeap.kind fn = JsHeap.ValueKind.function_ then
                 let name =
@@ -191,6 +195,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                         if isUndefined description then JsHeap.stringLiteral ""
                         else JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "[") (JsHeap.toString description)) (JsHeap.stringLiteral "]")
                     else JsHeap.toString key
+                let name = if isUndefined prefix then name else JsHeap.concat prefix name
                 let descriptor = newDescriptor ()
                 JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") name |> ignore
                 JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool false) |> ignore
@@ -229,7 +234,12 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 i <- i + 4L
             JsHeap.undefined()
 
-        and defineAccessor (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (getter: JsHeap.Value) (setter: JsHeap.Value) =
+        /// `nameFromKey` true (a computed key, `get [k]() {}`): the getter is named
+        /// "get " + the key, the setter "set " + the key (SetFunctionName with a prefix).
+        and defineAccessor (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (getter: JsHeap.Value) (setter: JsHeap.Value) (nameFromKey: JsHeap.Value) =
+            if nameFromKey = JsHeap.bool true then
+                nameFunctionFromKeyWithPrefix getter key (JsHeap.stringLiteral "get ") |> ignore
+                nameFunctionFromKeyWithPrefix setter key (JsHeap.stringLiteral "set ") |> ignore
             defineAccessorOn target key getter setter true |> ignore
             target
 

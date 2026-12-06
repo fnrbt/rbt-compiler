@@ -171,7 +171,10 @@ type DeferredBody = {
 /// Property key for object literals
 /// PropProto: `__proto__: value` (identifier or string key, not computed, shorthand or
 /// method), which sets the literal's [[Prototype]] instead of defining a property.
-type PropKey = PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string | PropProto
+/// PropComputedAccessor: `get [key]() {}` (getter true) / `set [key](v) {}`.
+type PropKey =
+    | PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string | PropProto
+    | PropComputedAccessor of getter: bool * key: Expr
 
 /// Expression AST
 and Expr =
@@ -614,7 +617,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 | ECall(fn,args) | ENew(fn,args) -> ve fn; List.iter ve args
                 | EObject props ->
                     for k,v in props do
-                        match k with PropExpr a -> ve a | _ -> ()
+                        match k with PropExpr a | PropComputedAccessor(_,a) -> ve a | _ -> ()
                         ve v
                 | EArray xs | EComma xs | EBuiltinCall(_,xs) | ETemplateLiteral(_,xs) -> List.iter ve xs
                 | ETernary(c,t,f) -> ve c; ve t; ve f
@@ -664,7 +667,11 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 | EProperty(obj, name) -> EProperty(takeExpr obj, name)
                 | EIndex(obj, idx) -> EIndex(takeExpr obj, takeExpr idx)
                 | EObject props -> EObject(props |> List.map (fun (k, v) ->
-                    let k' = match k with PropExpr e -> PropExpr(takeExpr e) | other -> other
+                    let k' =
+                        match k with
+                        | PropExpr e -> PropExpr(takeExpr e)
+                        | PropComputedAccessor(g,e) -> PropComputedAccessor(g,takeExpr e)
+                        | other -> other
                     (k', takeExpr v)))
                 | EArray items -> EArray(items |> List.map takeExpr)
                 | EAssign(lhs, rhs) -> EAssign(takeExpr lhs, takeExpr rhs)
