@@ -202,21 +202,48 @@ let private isIdentPart c = isIdPart (int c)
 let private isHexDigit c =
     (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 
+/// Parse a hex digit character to its value (0-15), or -1 if not hex
+let private hexVal (c: char) =
+    if c >= '0' && c <= '9' then int c - int '0'
+    elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
+    elif c >= 'A' && c <= 'F' then int c - int 'A' + 10
+    else -1
+
+/// Digits of a radix, with numeric separators: a `_` only between two digits (`1_000`,
+/// not `1__0`, `_1`, `1_` or `0x_1`). Returns whether a separator occurred.
+let private readDigits state (isRadixDigit: char -> bool) =
+    let mutable separated = false
+    let mutable go = true
+    while go do
+        let c = peek state
+        if isRadixDigit c then advance state |> ignore
+        elif c = '_' && not (atEnd state) then
+            if not (state.Pos > 0 && isRadixDigit state.Input.[state.Pos - 1] && isRadixDigit (peekNext state)) then
+                failwith "Invalid numeric separator"
+            separated <- true
+            advance state |> ignore
+        else go <- false
+    separated
+
 /// Digits, then at most one '.' and its fraction digits. A second '.' is not part of the
 /// literal: `1..toString` is the number `1.` followed by a member access.
 let private readDecimalDigits state =
-    while isDigit (peek state) do
-        advance state |> ignore
+    let mutable separated = readDigits state isDigit
     if peek state = '.' then
         advance state |> ignore
-        while isDigit (peek state) do
-            advance state |> ignore
+        if peek state = '_' then failwith "Invalid numeric separator"
+        separated <- readDigits state isDigit || separated
+    separated
 
 let private readExponent state =
     if peek state = 'e' || peek state = 'E' then
         advance state |> ignore
         if peek state = '+' || peek state = '-' then advance state |> ignore
-        while isDigit (peek state) do advance state |> ignore
+        readDigits state isDigit
+    else false
+
+let private isOctalDigit c = c >= '0' && c <= '7'
+let private isBinaryDigit c = c = '0' || c = '1'
 
 /// Read a number without building an intermediate string character by character.
 let private readNumber state =
@@ -224,7 +251,7 @@ let private readNumber state =
     let finish number =
         if peek state <> 'n' then TNumber number
         else
-            let digits = state.Input.Substring(start, state.Pos - start)
+            let digits = state.Input.Substring(start, state.Pos - start).Replace("_", "")
             let prefixed = digits.Length >= 2 && digits.[0] = '0' && "xXoObB".Contains(digits.[1])
             if (prefixed && digits.Length = 2)
                || (not prefixed && ((digits.Length > 1 && digits.[0] = '0') || not (Seq.forall isDigit digits))) then
@@ -233,45 +260,35 @@ let private readNumber state =
             if isIdentPart (peek state) then failwith "Invalid character after BigInt literal"
             TBigInt digits
     let decimal () =
-        readDecimalDigits state
-        readExponent state
-        match Double.TryParse(state.Input.AsSpan(start, state.Pos - start)) with
+        let separatedDigits = readDecimalDigits state
+        let separatedExponent = readExponent state
+        let parsed =
+            if separatedDigits || separatedExponent then
+                Double.TryParse(state.Input.Substring(start, state.Pos - start).Replace("_", ""),
+                                Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture)
+            else Double.TryParse(state.Input.AsSpan(start, state.Pos - start))
+        match parsed with
         | true, n -> finish n
         | false, _ ->
             failwithf "Invalid number: %s" (state.Input.Substring(start, state.Pos - start))
+    /// A prefixed integer (`0x`, `0o`, `0b`): its digits after the prefix, separators allowed.
+    let radixInteger (radix: float) (isRadixDigit: char -> bool) =
+        advance state |> ignore  // the prefix letter
+        let digitsStart = state.Pos
+        readDigits state isRadixDigit |> ignore
+        let mutable value = 0.0
+        for i = digitsStart to state.Pos - 1 do
+            let c = state.Input.[i]
+            if c <> '_' then value <- value * radix + float (hexVal c)
+        finish value
     if peek state = '0' then
         advance state |> ignore
-        if peek state = 'x' || peek state = 'X' then
-            advance state |> ignore
-            let mutable hexVal = 0.0
-            while isHexDigit (peek state) do
-                let c = advance state
-                let d = if c >= '0' && c <= '9' then int c - int '0'
-                        elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
-                        else int c - int 'A' + 10
-                hexVal <- hexVal * 16.0 + float d
-            finish hexVal
-        elif peek state = 'o' || peek state = 'O' then
-            advance state |> ignore
-            let mutable octVal = 0.0
-            while peek state >= '0' && peek state <= '7' do
-                octVal <- octVal * 8.0 + float (int (advance state) - int '0')
-            finish octVal
-        elif peek state = 'b' || peek state = 'B' then
-            advance state |> ignore
-            let mutable binVal = 0.0
-            while peek state = '0' || peek state = '1' do
-                binVal <- binVal * 2.0 + float (int (advance state) - int '0')
-            finish binVal
+        if peek state = 'x' || peek state = 'X' then radixInteger 16.0 isHexDigit
+        elif peek state = 'o' || peek state = 'O' then radixInteger 8.0 isOctalDigit
+        elif peek state = 'b' || peek state = 'B' then radixInteger 2.0 isBinaryDigit
+        elif peek state = '_' then failwith "Invalid numeric separator after a leading 0"
         else decimal ()
     else decimal ()
-
-/// Parse a hex digit character to its value (0-15), or -1 if not hex
-let private hexVal (c: char) =
-    if c >= '0' && c <= '9' then int c - int '0'
-    elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
-    elif c >= 'A' && c <= 'F' then int c - int 'A' + 10
-    else -1
 
 /// Read exactly n hex digits from the input and return the value
 let private readHexDigits state n =
@@ -666,9 +683,11 @@ let private nextAfterTrivia state : TokenInfo =
                     advance state |> ignore; advance state |> ignore; TDotDotDot
                 elif not (atEnd state) && isDigit (peek state) then
                     // .1 style numeric literal
-                    while isDigit (peek state) do advance state |> ignore
-                    readExponent state
-                    match Double.TryParse(state.Input.AsSpan(offset, state.Pos - offset), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    let separated = readDigits state isDigit
+                    let separated = readExponent state || separated
+                    let text = state.Input.Substring(offset, state.Pos - offset)
+                    let text = if separated then text.Replace("_", "") else text
+                    match Double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                     | true, n -> TNumber n
                     | false, _ -> TNumber 0.0
                 else TDot
