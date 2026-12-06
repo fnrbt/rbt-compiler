@@ -31,9 +31,31 @@ let private turnQuotation
                     HostTimer.setMicrotaskTail tail
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.nativeMicrotaskDeferredHead empty |> ignore
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.nativeMicrotaskDeferredTail empty |> ignore
+        // A task's exception for the host's diagnostics: the same console-buffer line as an
+        // uncaught script error (ThinDomRuntime noteUncaught), with no script URL.
+        let noteUncaught (error: JsHeap.Value) =
+            let shown =
+                if JsHeap.kind error <> JsHeap.ValueKind.object then error
+                else
+                    let message = JsHeap.getByStringInvokingAccessors error (JsHeap.stringLiteral "message")
+                    if JsHeap.hasException() then
+                        JsHeap.takeException() |> ignore
+                        error
+                    elif JsHeap.kind message <> JsHeap.ValueKind.string then error
+                    else
+                        let name = JsHeap.getByStringInvokingAccessors error (JsHeap.stringLiteral "name")
+                        if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                        let label = if JsHeap.kind name = JsHeap.ValueKind.string then name else JsHeap.stringLiteral "Error"
+                        if JsHeap.stringLength message = 0L then label
+                        else JsHeap.concat (JsHeap.concat label (JsHeap.stringLiteral ": ")) message
+            JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001uncaught \u0001") |> ignore
+            JsHeap.consoleLogValue shown |> ignore
+            JsHeap.consoleLogNewline() |> ignore
+            JsHeap.undefined()
         let reportPendingError () =
             if JsHeap.hasException() then
                 let error = JsHeap.takeException()
+                noteUncaught error |> ignore
                 let globalObj = JsHeap.globalThis()
                 let reporter = JsHeap.get globalObj (JsHeap.nameLiteral "reportError")
                 if JsHeap.kind reporter = JsHeap.ValueKind.function_ then
