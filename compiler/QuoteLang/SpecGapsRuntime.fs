@@ -637,8 +637,12 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 elif objKind = JsHeap.ValueKind.true_ || objKind = JsHeap.ValueKind.false_ then JsHeap.stringLiteral "boolean"
                 elif objKind = JsHeap.ValueKind.bigint then JsHeap.stringLiteral "bigint"
                 else JsHeap.stringLiteral "symbol"
+            // Only reason 5 has a primitive base; converting an object here would run its
+            // toString (or a proxy's traps) while building the message.
             let primitiveText =
-                if objKind = JsHeap.ValueKind.other then JsHeap.stringLiteral "Symbol()" else JsHeap.toString obj
+                if objKind = JsHeap.ValueKind.other then JsHeap.stringLiteral "Symbol()"
+                elif reason = JsHeap.int 5L then JsHeap.toString obj
+                else JsHeap.stringLiteral ""
             let message =
                 if reason = JsHeap.int 2L then
                     JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "Cannot set property ") keyText) (JsHeap.stringLiteral " of ")) objText) (JsHeap.stringLiteral " which has only a getter")
