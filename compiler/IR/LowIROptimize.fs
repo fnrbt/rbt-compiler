@@ -2761,7 +2761,7 @@ type private BodyPassSwitches =
     { FoldBranches: bool
       PurePrimDce: bool
       PrimitiveCse: bool
-      ForwardFSharpAggregateFields: bool
+      ForwardPackedAggregateFields: bool
       FoldSignClean: bool
       BoolLabelParams: bool
       LiteralAtoms: bool
@@ -2772,7 +2772,7 @@ let private readBodyPassSwitches () =
     { FoldBranches = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FOLD_BRANCHES") <> "0"
       PurePrimDce = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_PRIM_DCE") <> "0"
       PrimitiveCse = primitiveCseEnabled()
-      ForwardFSharpAggregateFields = fsharpAggregateFieldForwardEnabled()
+      ForwardPackedAggregateFields = fsharpAggregateFieldForwardEnabled()
       FoldSignClean = signCleanFoldEnabled()
       BoolLabelParams = labelBoolParamSpecializationEnabled()
       LiteralAtoms = literalAtomForwardingEnabled()
@@ -2783,7 +2783,7 @@ let private optimizeBodyOnce (switches: BodyPassSwitches) body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
     let cseBody, cseStats =
         if switches.PrimitiveCse then
-            cseExpr switches.ForwardFSharpAggregateFields switches.FoldSignClean preCseBody
+            cseExpr switches.ForwardPackedAggregateFields switches.FoldSignClean preCseBody
         else
             preCseBody, emptyStats
     let postCseBody, postCseStats = runPackPasses packPassesAfterCse cseBody

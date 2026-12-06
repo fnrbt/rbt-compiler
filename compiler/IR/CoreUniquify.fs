@@ -67,14 +67,20 @@ module internal Walk =
         let ys = List.map f xs
         if sameElements xs ys then xs else ys
 
-    let operands = function
+    /// A node's operands, a call's target apart: (target, the other operands).
+    let targetAndOperands = function
         | C.EPrim(_, xs) | C.EJsPrim(_, xs) | C.EJsNewArray xs | C.EMakeClosure(_, xs)
-        | C.EBuiltin(_, xs) | C.ESemanticBuiltin(_, xs) | C.EIntrinsic(_, xs) -> xs
+        | C.EBuiltin(_, xs) | C.ESemanticBuiltin(_, xs) | C.EIntrinsic(_, xs) -> ValueNone, xs
         | C.ECall(f, xs) | C.ERuntimeCall(f, xs) | C.EJsCall(f, xs) | C.EJsClosureCall(f, xs)
-        | C.EInternalClosureCall(f, xs, _) | C.EPlainClosureCall(f, xs, _) -> f :: xs
-        | C.ELoad(_, _, x) | C.EAllocBox x | C.ELoadBox x | C.EJsPropGet(x, _) | C.EICGet(x, _, _) -> [x]
-        | C.EJsPropGetDyn(x, y) -> [x; y]
-        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> []
+        | C.EInternalClosureCall(f, xs, _) | C.EPlainClosureCall(f, xs, _) -> ValueSome f, xs
+        | C.ELoad(_, _, x) | C.EAllocBox x | C.ELoadBox x | C.EJsPropGet(x, _) | C.EICGet(x, _, _) -> ValueNone, [x]
+        | C.EJsPropGetDyn(x, y) -> ValueNone, [x; y]
+        | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> ValueNone, []
+
+    let operands e =
+        match targetAndOperands e with
+        | ValueSome f, xs -> f :: xs
+        | ValueNone, xs -> xs
 
     let pushList (work: Stack<'a>) xs =
         match xs with
@@ -302,17 +308,10 @@ let private maxNsExpr root =
         while work.Count > 0 do
             match work.Pop() with
             | C.EVar v | C.EFuncAddr v -> maximum <- max maximum (Ident.ns v)
-            | C.EPrim(_, xs) | C.EJsPrim(_, xs) | C.EJsNewArray xs
-            | C.EBuiltin(_, xs) | C.ESemanticBuiltin(_, xs) | C.EIntrinsic(_, xs)
-            | C.EMakeClosure(_, xs)
-            | C.ECall(_, xs) | C.ERuntimeCall(_, xs) | C.EJsCall(_, xs) | C.EJsClosureCall(_, xs)
-            | C.EInternalClosureCall(_, xs, _) | C.EPlainClosureCall(_, xs, _) ->
+            | node ->
                 // The original namespace scan reads arguments, not call targets.
+                let _, xs = Walk.targetAndOperands node
                 for x in xs do work.Push x
-            | C.ELoad(_, _, x) | C.EAllocBox x | C.ELoadBox x
-            | C.EJsPropGet(x, _) | C.EICGet(x, _, _) -> work.Push x
-            | C.EJsPropGetDyn(x, y) -> work.Push x; work.Push y
-            | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EEnvGet _ -> ()
         maximum
 
 let private maxNsStmt (s: C.Stmt) : int =
