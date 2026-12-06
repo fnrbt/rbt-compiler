@@ -1625,6 +1625,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     defineTypedArrayCtor "Int16Array" "js_int16_array_constructor"
     defineTypedArrayCtor "Float32Array" "js_float32_array_constructor"
     defineTypedArrayCtor "Float64Array" "js_float64_array_constructor"
+    defineTypedArrayCtor "BigInt64Array" "js_bigint64_array_constructor"
+    defineTypedArrayCtor "BigUint64Array" "js_biguint64_array_constructor"
 
     let dataViewClass =
         Js.Runtime.JsEntityDef.classDef
@@ -1654,6 +1656,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setInt32" PropertyFlags.method_ "js_dataview_set_int32")
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setFloat32" PropertyFlags.method_ "js_dataview_set_float32")
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setFloat64" PropertyFlags.method_ "js_dataview_set_float64")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getBigInt64" PropertyFlags.method_ "js_dataview_get_bigint64")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getBigUint64" PropertyFlags.method_ "js_dataview_get_biguint64")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setBigInt64" PropertyFlags.method_ "js_dataview_set_bigint64")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setBigUint64" PropertyFlags.method_ "js_dataview_set_biguint64")
     publishGlobal "DataView" dataViewCtor
 
     // Temporary bring-up override:

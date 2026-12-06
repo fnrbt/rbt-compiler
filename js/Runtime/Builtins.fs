@@ -1078,6 +1078,7 @@ let private typedArrayByteOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.type
 let private typedArrayByteLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayByteLength
 let private typedArrayCtorNameHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayCtorName
 let private typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
+let private typedArrayElementInfoHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayElementInfo
 
 // Integer-indexed exotic objects distinguish an ordinary property name (-1) from
 // a canonical numeric key that can never select an element (-2). Keep the common
@@ -4124,6 +4125,10 @@ let js_throw_range_error () : int64 = builtinStub "js_throw_range_error"
 let js_throw_dataview_range_error () : int64 = builtinStub "js_throw_dataview_range_error"
 let js_throw_invalid_string_length () : int64 = builtinStub "js_throw_invalid_string_length"
 let js_throw_buffer_type_error () : int64 = builtinStub "js_throw_buffer_type_error"
+let js_throw_bigint_to_number () : int64 = builtinStub "js_throw_bigint_to_number"
+let js_throw_bigint_type_error () : int64 = builtinStub "js_throw_bigint_type_error"
+let bi_from_i64 (bits: int64) : Val = builtinStub "bi_from_i64"
+let heap_bytes_alloc (count: int64) (width: int64) : Val = builtinStub "heap_bytes_alloc"
 let method_arr_push (arr: Val) (value: Val) : int64 = builtinStub "method_arr_push"
 let js_object_define_property (_this: Val) (obj: Val) (nameStr: Val) (desc: Val) : Val = builtinStub "js_object_define_property"
 let js_object_get_own_property_descriptor (_this: Val) (obj: Val) (nameStr: Val) : Val = builtinStub "js_object_get_own_property_descriptor"
@@ -4871,6 +4876,10 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_dataview_range_error @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_invalid_string_length @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_buffer_type_error @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_bigint_to_number @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_bigint_type_error @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ bi_from_i64 @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ heap_bytes_alloc @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectProp @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDictInsert @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGet @>)
@@ -4940,6 +4949,39 @@ let createJsThrowBufferTypeErrorBuiltin () : Builtin =
         Js.QuoteLang.JsHeap.throwValue error
     @>
     defineBuiltin "js_throw_buffer_type_error" quot.Raw
+
+/// ToBigInt for a BigInt64Array / BigUint64Array element write, for a string, a boolean or
+/// an object (the caller sorts out a BigInt and the TypeError cases): the global BigInt (a
+/// string that is no integer: SyntaxError; a boolean: 0n / 1n).
+let createJsToBigIntBuiltin () : Builtin =
+    let quot = <@
+        fun (value: Js.QuoteLang.JsHeap.Value) ->
+            let bigIntCtor = Js.QuoteLang.JsHeap.get (Js.QuoteLang.JsHeap.globalThis()) (Js.QuoteLang.JsHeap.nameLiteral "BigInt")
+            Js.QuoteLang.JsHeap.call1 bigIntCtor (Js.QuoteLang.JsHeap.undefined()) value
+    @>
+    defineBuiltin "js_to_bigint" quot.Raw
+
+/// ToBigInt of a number, undefined, null or a symbol: a TypeError.
+let createJsThrowBigIntTypeErrorBuiltin () : Builtin =
+    let quot = <@
+        let error = Js.QuoteLang.JsHeap.newObjectWithPrototype
+                        (Js.QuoteLang.JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+        Js.QuoteLang.JsHeap.defineOwnData error (Js.QuoteLang.JsHeap.nameLiteral "message")
+            (Js.QuoteLang.JsHeap.stringLiteral "Cannot convert the value to a BigInt") |> ignore
+        Js.QuoteLang.JsHeap.throwValue error
+    @>
+    defineBuiltin "js_throw_bigint_type_error" quot.Raw
+
+/// A BigInt written to a Number typed array: ToNumber(BigInt) is a TypeError.
+let createJsThrowBigIntToNumberBuiltin () : Builtin =
+    let quot = <@
+        let error = Js.QuoteLang.JsHeap.newObjectWithPrototype
+                        (Js.QuoteLang.JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+        Js.QuoteLang.JsHeap.defineOwnData error (Js.QuoteLang.JsHeap.nameLiteral "message")
+            (Js.QuoteLang.JsHeap.stringLiteral "Cannot convert a BigInt value to a number") |> ignore
+        Js.QuoteLang.JsHeap.throwValue error
+    @>
+    defineBuiltin "js_throw_bigint_to_number" quot.Raw
 
 let createJsBufferDescriptorBuiltins () : Builtin list =
     let logicalLengthSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength
@@ -10327,6 +10369,218 @@ let createObjSetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "obj_set_accessor_setter" quot.Raw
 
+/// A typed array's element kind, from its constructor name (the hidden slot the
+/// constructor sets): 0 unsigned integer (Uint8 / Uint16 / Uint32), 1 signed integer
+/// (Int8 / Int16 / Int32), 2 Uint8Clamped, 3 float (Float32 / Float64), 4 BigInt64,
+/// 5 BigUint64. The element width is the bytes-per-element slot.
+let private typedArrayElementKind () =
+    <@ fun (view: Val) ->
+        let name = hidden_slot_get view typedArrayCtorNameHiddenSlot
+        if ((int64 name) &&& 7L) <> 0L || (int64 name) = 0L then 0L
+        else
+            let mutable abs = toAbsolute name
+            while load8i abs = 7L do
+                abs <- toAbsolute (load32i (abs + 4L))
+            if load8i abs <> 1L then 0L
+            else
+                let s = Str.open_ (Val (int32 (heapRef abs)))
+                let c0 = Str.get s 0L
+                if c0 = 70L then 3L
+                elif c0 = 73L then 1L
+                elif c0 = 66L then (if Str.get s 3L = 73L then 4L else 5L)
+                elif Str.length s = 17L then 2L
+                else 0L @>
+
+/// Record a new view's element info (typedArrayElementInfo) once its width and constructor
+/// name are set.
+let private setTypedArrayElementInfo () =
+    <@ fun (view: Val) ->
+        let kind = (%(typedArrayElementKind ())) view
+        let width = (int64 (hidden_slot_get view typedArrayBytesPerElementHiddenSlot)) >>> 3
+        hidden_slot_set view typedArrayElementInfoHiddenSlot (Val (int32 (mkSmi (int32 (kind * 16L + width))))) |> ignore @>
+
+/// IEEE binary32 bits to binary64 bits (exact).
+let private floatBitsToDoubleBits = <@ fun (bits32: int64) ->
+    let sign = (bits32 >>> 31) &&& 1L
+    let exp = (bits32 >>> 23) &&& 0xFFL
+    let frac = bits32 &&& 0x7FFFFFL
+    if exp = 0L && frac = 0L then
+        sign <<< 63
+    elif exp = 0xFFL then
+        (sign <<< 63) ||| (0x7FFL <<< 52) ||| (if frac = 0L then 0L else frac <<< 29)
+    elif exp = 0L then
+        let mutable mant = frac
+        let mutable exponent = -126L
+        while (mant &&& 0x800000L) = 0L do
+            mant <- mant <<< 1
+            exponent <- exponent - 1L
+        mant <- mant &&& 0x7FFFFFL
+        (sign <<< 63) ||| ((exponent + 1023L) <<< 52) ||| (mant <<< 29)
+    else
+        (sign <<< 63) ||| ((exp - 127L + 1023L) <<< 52) ||| (frac <<< 29) @>
+
+/// IEEE binary64 bits to binary32 bits, rounding to nearest, ties to even (subnormal
+/// results included); a NaN becomes the quiet NaN, an overflow an infinity.
+let private doubleToFloatBits = <@ fun (bits: int64) ->
+    let sign = (bits >>> 63) &&& 1L
+    let exp = (bits >>> 52) &&& 0x7FFL
+    let mant = bits &&& 0x000FFFFFFFFFFFFFL
+    if exp = 0x7FFL then
+        (sign <<< 31) ||| 0x7F800000L ||| (if mant = 0L then 0L else 0x400000L)
+    elif exp = 0L then
+        sign <<< 31
+    else
+        let fExp = exp - 1023L + 127L
+        if fExp >= 255L then (sign <<< 31) ||| 0x7F800000L
+        else
+            // The binary32 significand in units of the result's last place: 29 bits
+            // dropped for a normal result, more for a subnormal one.
+            let shift = if fExp >= 1L then 29L else 30L - fExp
+            if shift >= 63L then sign <<< 31
+            else
+                let m = mant ||| (1L <<< 52)
+                let mutable frac = m >>> int shift
+                let rem = m &&& ((1L <<< int shift) - 1L)
+                let half = 1L <<< int (shift - 1L)
+                if rem > half || (rem = half && (frac &&& 1L) = 1L) then frac <- frac + 1L
+                // A normal significand carries its implicit bit: the biased exponent less
+                // one plus it gives the exponent field, and a carry moves it up.
+                let r = ((if fExp >= 1L then fExp - 1L else 0L) <<< 23) + frac
+                if r >= 0x7F800000L then (sign <<< 31) ||| 0x7F800000L
+                else (sign <<< 31) ||| r @>
+
+/// ToInt64 modulo 2^64 of a double (bits): NaN and the infinities give 0; the low bits
+/// are what ToInt8 / ToUint8 / ToInt16 / ToUint16 / ToInt32 / ToUint32 keep.
+let private doubleModuloBits = <@ fun (bits: int64) ->
+    let exp = (bits >>> 52) &&& 0x7FFL
+    if exp = 0x7FFL || exp < 1023L then 0L
+    else
+        let m = (bits &&& 0x000FFFFFFFFFFFFFL) ||| (1L <<< 52)
+        let e = exp - 1075L
+        let mag = if e >= 0L then (if e >= 64L then 0L else m <<< int e) else m >>> int (0L - e)
+        if bits < 0L then 0L - mag else mag @>
+
+/// ToUint8Clamp of a double (bits): NaN and anything at or below 0 give 0, 255 and up
+/// give 255, otherwise round to nearest, ties to even.
+let private doubleClampBits = <@ fun (bits: int64) ->
+    let exp = (bits >>> 52) &&& 0x7FFL
+    let mant = bits &&& 0x000FFFFFFFFFFFFFL
+    if bits < 0L || (exp = 0x7FFL && mant <> 0L) || exp = 0L then 0L
+    elif exp >= 1031L then 255L
+    else
+        let shift = 1075L - exp
+        if shift >= 63L then 0L
+        else
+            let m = mant ||| (1L <<< 52)
+            let i = m >>> int shift
+            let rem = m &&& ((1L <<< int shift) - 1L)
+            let half = 1L <<< int (shift - 1L)
+            let r = if rem > half || (rem = half && (i &&& 1L) = 1L) then i + 1L else i
+            if r > 255L then 255L else r @>
+
+/// The BigInt an 8-byte element holds (`kind` 1 signed, 2 unsigned).
+let private bigIntOfElementBits () =
+    <@ fun (bits: int64) (kind: int64) ->
+        if kind = 1L || bits >= 0L then int64 (bi_from_i64 bits)
+        else
+            // Unsigned 2^63 .. 2^64 - 1: two words, positive size (BigInt.fs layout).
+            let v = heap_bytes_alloc 3L 4L
+            let abs = toAbsolute v
+            store32i abs Js.Runtime.BigInt.Header |> ignore
+            store32i (abs + 8L) 2 |> ignore
+            store32i (abs + 12L) (int32 bits) |> ignore
+            store32i (abs + 16L) (int32 (bits >>> 32)) |> ignore
+            int64 v @>
+
+/// The low 64 bits (two's complement) of a BigInt value.
+let private bigIntLowBits () =
+    <@ fun (big: Val) ->
+        let mutable abs = toAbsolute big
+        while load8i abs = 7L do
+            abs <- toAbsolute (load32i (abs + 4L))
+        let size = signExtend32 (int64 (load32int (abs + 8L)))
+        let count = if size < 0L then ~~~size else size
+        let word (i: int64) =
+            if i < count then int64 (load32int (abs + 12L + i * 4L)) &&& 0xffffffffL
+            elif size < 0L then 0xffffffffL
+            else 0L
+        word 0L ||| (word 1L <<< 32) @>
+
+let private isBigIntValue () =
+    <@ fun (value: Val) ->
+        if ((int64 value) &&& 7L) <> 0L || (int64 value) = 0L then false
+        else
+            let mutable abs = toAbsolute value
+            while load8i abs = 7L do
+                abs <- toAbsolute (load32i (abs + 4L))
+            load32int abs = Js.Runtime.BigInt.Header @>
+
+/// The JS value of an element: `bits` are its `width` bytes (little-endian, zero-extended),
+/// `kind` as typedArrayElementKind gives it. An integral float in Smi range is a Smi
+/// (not -0).
+let private typedElementValue () =
+    <@ fun (bits: int64) (kind: int64) (width: int64) ->
+        if kind = 3L then
+            let d = if width = 8L then bits else (%floatBitsToDoubleBits) bits
+            let i = FloatI.toInt d
+            if i >= -268435456L && i <= 268435455L && FloatI.fromInt i = d then int64 (mkSmi (int32 i))
+            else int64 (Num.create d)
+        elif kind >= 4L then (%(bigIntOfElementBits ())) bits (kind - 3L)
+        else
+            let v =
+                if kind = 1L && width < 8L then
+                    let sh = 64L - width * 8L
+                    (bits <<< int sh) >>> int sh
+                else bits
+            if v >= -268435456L && v <= 268435455L then int64 (mkSmi (int32 v))
+            else int64 (Num.create (FloatI.fromInt v)) @>
+
+/// The bits an element write stores (the low `width` bytes count): ToNumber, then
+/// ToIntN / ToUint8Clamp / binary32 / binary64 for the number kinds; ToBigInt, then its
+/// low 64 bits, for the BigInt kinds. ToNumber runs user code (valueOf), ToBigInt the
+/// global BigInt; a BigInt is a TypeError for a number kind, a number for a BigInt kind.
+let private typedElementBits () =
+    let toNumberCell = Js.QuoteLang.JsHeap.toNumberCellAddress
+    <@ fun (value: Val) (kind: int64) (width: int64) ->
+        let isBigInt = %(isBigIntValue ())
+        let raw = int64 value
+        let rawTag = raw &&& 7L
+        if kind >= 4L then
+            let lowBits = %(bigIntLowBits ())
+            if isBigInt value then lowBits value
+            elif rawTag = 1L || rawTag = 6L || raw = int64 jsUndefined || raw = int64 jsNull
+                 || (rawTag = 0L && raw <> 0L && (load8i (toAbsolute value) = 0L || load8i (toAbsolute value) = 5L)) then
+                js_throw_bigint_type_error () |> ignore
+                0L
+            else
+                // js_to_bigint calls the global BigInt (fn_apply): compiled later,
+                // reached through its cell (JsHeap.toBigIntCellAddress).
+                lowBits (Val (int32 (callIndirect1 (load64i Js.QuoteLang.JsHeap.toBigIntCellAddress) raw)))
+        elif rawTag = 1L then
+            let n = raw >>> 3
+            if kind = 3L then
+                if width = 8L then FloatI.fromInt n else (%doubleToFloatBits) (FloatI.fromInt n)
+            elif kind = 2L then (if n < 0L then 0L elif n > 255L then 255L else n)
+            else n
+        else
+            let num =
+                if rawTag = 0L && raw <> 0L && load8i (toAbsolute value) = 0L then value
+                elif isBigInt value then
+                    js_throw_bigint_to_number () |> ignore
+                    value
+                else Val (int32 (callIndirect1 (load64i toNumberCell) raw))
+            let nraw = int64 num
+            if (nraw &&& 7L) = 1L then
+                let n = nraw >>> 3
+                if kind = 3L then
+                    if width = 8L then FloatI.fromInt n else (%doubleToFloatBits) (FloatI.fromInt n)
+                elif kind = 2L then (if n < 0L then 0L elif n > 255L then 255L else n)
+                else n
+            else
+                let d = if (nraw &&& 7L) = 0L && nraw <> 0L && load8i (toAbsolute num) = 0L then Num.bits (toAbsolute num) else 0x7FF8000000000000L
+                if kind = 3L then (if width = 8L then d else (%doubleToFloatBits) d)
+                elif kind = 2L then (%doubleClampBits) d
+                else (%doubleModuloBits) d @>
 
 let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
     let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
@@ -10567,21 +10821,24 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                     i <- i + 1L
                 if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
             let tryTypedArrayElement (objBits: Val) (idx: int64) (allowOrdinaryMissSkip: int64) =
-                let widthBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
-                if (int64 widthBits &&& 7L) <> 1L then
+                // The element info (kind * 16 + width) instead of the width: one lookup.
+                let infoBits = hidden_slot_get objBits typedArrayElementInfoHiddenSlot
+                if (int64 infoBits &&& 7L) <> 1L then
                     let skip = allowOrdinaryMissSkip <> 0L && ordinaryNumericMissCanSkipNamedLookup (int64 objBits) <> 0L
                     store64i (ctxAddr + propertyLookupFoundOffset) (if skip then 2L else 0L) |> ignore
                     int64 jsUndefined
                 else
                     // A typed index is handled even when out of bounds or detached. It never
                     // resolves to a property on the object or its prototype.
-                    let width = int64 widthBits >>> 3
+                    let width = (int64 infoBits >>> 3) &&& 15L
                     let byteLength = int64 (hidden_slot_get objBits typedArrayByteLengthHiddenSlot) >>> 3
                     let byteOffset = int64 (hidden_slot_get objBits typedArrayByteOffsetHiddenSlot) >>> 3
                     let buffer = hidden_slot_get objBits typedArrayBufferHiddenSlot
                     let data = hidden_slot_get buffer arrayBufferDataHiddenSlot
                     let relative = idx * width
                     let start = byteOffset + relative
+                    let kind = (int64 infoBits >>> 3) >>> 4
+                    let elementValue = %(typedElementValue ())
                     let result =
                         if data = Val jsNull || idx < 0L || width <= 0L || relative > byteLength - width || byteOffset < 0L then
                             int64 jsUndefined
@@ -10592,13 +10849,12 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                                 let readByte off =
                                     let raw = int64 (Arr.get arr off)
                                     if (raw &&& 7L) = 1L then (raw >>> 3) &&& 255L else 0L
-                                let value =
-                                    if width = 2L then readByte start ||| (readByte (start + 1L) <<< 8)
-                                    elif width = 4L then
-                                        readByte start ||| (readByte (start + 1L) <<< 8) |||
-                                        (readByte (start + 2L) <<< 16) ||| (readByte (start + 3L) <<< 24)
-                                    else readByte start
-                                if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
+                                let mutable bits = 0L
+                                let mutable b = width - 1L
+                                while b >= 0L do
+                                    bits <- (bits <<< 8) ||| readByte (start + b)
+                                    b <- b - 1L
+                                elementValue bits kind width
                         elif data = Val jsUndefined then
                             let chain = hidden_slot_get buffer arrayBufferHostChainHiddenSlot
                             let hostOffset = int64 (hidden_slot_get buffer arrayBufferHostOffsetHiddenSlot) >>> 3
@@ -10608,13 +10864,12 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                                     let raw = browser_buffer_u8 (int64 chain) (int64 (mkSmi (int32 (hostOffset + off))))
                                     if (raw &&& 7L) = 1L then (raw >>> 3) &&& 255L else 0L
                                 else 0L // a lazy chain may cover only a zero-filled buffer's prefix
-                            let value =
-                                if width = 2L then readByte start ||| (readByte (start + 1L) <<< 8)
-                                elif width = 4L then
-                                    readByte start ||| (readByte (start + 1L) <<< 8) |||
-                                    (readByte (start + 2L) <<< 16) ||| (readByte (start + 3L) <<< 24)
-                                else readByte start
-                            if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
+                            let mutable bits = 0L
+                            let mutable b = width - 1L
+                            while b >= 0L do
+                                bits <- (bits <<< 8) ||| readByte (start + b)
+                                b <- b - 1L
+                            elementValue bits kind width
                         else int64 jsUndefined
                     store64i (ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                     result
@@ -10887,10 +11142,14 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     i <- i + 1L
                 if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
             let tryTypedArraySetElement (objBits: Val) (idx: int64) (newValue: Val) =
-                let widthBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
-                if (int64 widthBits &&& 7L) <> 1L then 0L
+                let infoBits = hidden_slot_get objBits typedArrayElementInfoHiddenSlot
+                if (int64 infoBits &&& 7L) <> 1L then 0L
                 else
-                    let width = int64 widthBits >>> 3
+                    let width = (int64 infoBits >>> 3) &&& 15L
+                    // The value is converted before the index is checked (TypedArraySetElement):
+                    // ToBigInt for the BigInt kinds, ToNumber for the others.
+                    let kind = (int64 infoBits >>> 3) >>> 4
+                    let elementBits = (%(typedElementBits ())) newValue kind width
                     let byteLength = int64 (hidden_slot_get objBits typedArrayByteLengthHiddenSlot) >>> 3
                     let relative = idx * width
                     if idx >= 0L && width > 0L && relative <= byteLength - width then
@@ -10904,18 +11163,10 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                             let start = byteOffset + relative
                             let arr = Arr.open_ data
                             if byteOffset >= 0L && start <= Arr.length arr - width then
-                                let bits = int64 newValue
-                                let value =
-                                    if (bits &&& 7L) = 1L then bits >>> 3
-                                    elif objectHeapTag bits = 0L then FloatI.toInt (Num.bits (toAbsolute newValue))
-                                    elif bits = int64 jsTrue then 1L
-                                    else 0L
-                                let writeByte off b = Arr.set arr off (mkSmi (int32 (b &&& 255L)))
-                                writeByte start value
-                                if width = 2L || width = 4L then writeByte (start + 1L) (value >>> 8)
-                                if width = 4L then
-                                    writeByte (start + 2L) (value >>> 16)
-                                    writeByte (start + 3L) (value >>> 24)
+                                let mutable b = 0L
+                                while b < width do
+                                    Arr.set arr (start + b) (mkSmi (int32 ((elementBits >>> int (b * 8L)) &&& 255L)))
+                                    b <- b + 1L
                     1L
             let setArrayLength (objBits: Val) (newValue: Val) =
                 let newLen =
@@ -16237,6 +16488,7 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
             let initBounds = %initializeTypedArrayBounds
             initBounds viewBits sourceBuffer length byteOffset byteLength (Val (int32 elementBytesBits))
             hidden_slot_set viewBits typedArrayCtorNameSlot (Val (int32 ctorNameBits)) |> ignore
+            (%(setTypedArrayElementInfo ())) viewBits
             hidden_slot_set viewBits typedArrayToStringTagSlot (Val (int32 toStringTagBits)) |> ignore
             let proto = getGlobalPrototype (Val (int32 ctorNameBits))
             if (int64 proto) <> int64 jsUndefined then
@@ -16551,6 +16803,59 @@ let private dataViewCheckedIndex =
             js_throw_dataview_range_error () |> ignore
         baseOffset + index @>
 
+/// ToIndex of a DataView request index: undefined is 0; ToNumber (user code may run);
+/// a negative integer or one past 2^53 - 1 is a RangeError.
+let private dataViewToIndex =
+    let toNumberCell = Js.QuoteLang.JsHeap.toNumberCellAddress
+    <@ fun (value: Val) ->
+        let raw = int64 value
+        let num =
+            if (raw &&& 7L) = 1L || raw = int64 jsUndefined then value
+            else Val (int32 (callIndirect1 (load64i toNumberCell) raw))
+        let nraw = int64 num
+        let index =
+            if (nraw &&& 7L) = 1L then nraw >>> 3
+            elif nraw = int64 jsUndefined then 0L
+            elif (nraw &&& 7L) = 0L && nraw <> 0L && load8i (toAbsolute num) = 0L then
+                let bits = Num.bits (toAbsolute num)
+                let exp = (bits >>> 52) &&& 0x7FFL
+                if exp = 0x7FFL && (bits &&& 0x000FFFFFFFFFFFFFL) <> 0L then 0L
+                elif exp < 1023L then 0L
+                elif bits < 0L then -1L
+                elif exp >= 1023L + 53L then -1L
+                else FloatI.toInt bits
+            else 0L
+        if index < 0L || index > 9007199254740991L then js_throw_dataview_range_error () |> ignore
+        index @>
+
+/// ToBoolean.
+let private jsTruthy = <@ fun (value: Val) ->
+    let raw = int64 value
+    if raw = int64 jsUndefined || raw = int64 jsNull || raw = int64 jsFalse then false
+    elif raw = int64 jsTrue then true
+    elif (raw &&& 7L) = 1L then (raw >>> 3) <> 0L
+    elif (raw &&& 7L) = 0L && raw <> 0L then
+        let mutable abs = toAbsolute value
+        while load8i abs = 7L do
+            abs <- toAbsolute (load32i (abs + 4L))
+        let tag = load8i abs
+        if tag = 0L then
+            let bits = Num.bits abs
+            (bits &&& 0x7FFFFFFFFFFFFFFFL) <> 0L && (bits &&& 0x7FFFFFFFFFFFFFFFL) <= 0x7FF0000000000000L
+        elif tag = 1L then Str.length (Str.open_ (Val (int32 (heapRef abs)))) > 0L
+        elif load32int abs = Js.Runtime.BigInt.Header then load32int (abs + 8L) <> 0
+        else true
+    else true @>
+
+let private dataViewRequireBrand =
+    let brandSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBrand
+    <@ fun (view: Val) ->
+        if ((int64 view) &&& 7L) <> 0L || (int64 view) = 0L
+           || int32 (hidden_slot_get view brandSlot) <> int32 (mkSmi 1) then
+            js_throw_buffer_type_error () |> ignore @>
+
+/// GetViewValue: the brand, ToIndex, ToBoolean(littleEndian), then the attachment and
+/// bounds checks; the `width` bytes as an integer in host order.
 let private dataViewReadBits width trackUint8 =
     let bufferSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBuffer
     let perfEnabled = builtinPerfEnabledAddr
@@ -16559,10 +16864,14 @@ let private dataViewReadBits width trackUint8 =
     let lastIndex = dataViewGetUint8LastIndexAddr
     let lastByte = dataViewGetUint8LastByteIndexAddr
     let lastLength = dataViewGetUint8LastDataLengthAddr
-    <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
-        let toInteger = %dataViewInteger
+    <@ fun (view: Val) (offset: Val) (littleEndianValue: Val) ->
+        let requireBrand = %dataViewRequireBrand
+        let toIndex = %dataViewToIndex
+        let truthy = %jsTruthy
         let check = %dataViewCheckedIndex
-        let index = toInteger offset
+        requireBrand view
+        let index = toIndex offset
+        let littleEndian = truthy littleEndianValue
         let buffer = hidden_slot_get view bufferSlot
         let start = check view buffer index width
         let data = hidden_slot_get buffer arrayBufferDataHiddenSlot
@@ -16572,7 +16881,7 @@ let private dataViewReadBits width trackUint8 =
             let mutable i = 0L
             while i < width do
                 let b = (int64 (Arr.get arr (start + i)) >>> 3) &&& 255L
-                let shift = if int32 littleEndian = int32 jsTrue then i else width - 1L - i
+                let shift = if littleEndian then i else width - 1L - i
                 result <- result ||| (b <<< int (shift * 8L))
                 i <- i + 1L
         else
@@ -16583,7 +16892,7 @@ let private dataViewReadBits width trackUint8 =
             while i < width do
                 if start + i < prefix then
                     let byte = browser_buffer_u8 (int64 chain) (int64 (mkSmi (int32 (baseOffset + start + i))))
-                    let shift = if int32 littleEndian = int32 jsTrue then i else width - 1L - i
+                    let shift = if littleEndian then i else width - 1L - i
                     result <- result ||| (((byte >>> 3) &&& 255L) <<< int (shift * 8L))
                 i <- i + 1L
         if trackUint8 && load64i perfEnabled <> 0L then
@@ -16595,204 +16904,82 @@ let private dataViewReadBits width trackUint8 =
             store64i lastLength (bufferLength buffer) |> ignore
         result @>
 
-let private dataViewWriteBits width =
+/// SetViewValue: the brand, ToIndex, the value conversion of the element kind (as a typed
+/// array element write: ToNumber or ToBigInt), ToBoolean(littleEndian), then the
+/// attachment and bounds checks.
+let private dataViewWriteBits width kind =
     let bufferSlot = Js.QuoteLang.JsHeap.HiddenSlot.dataViewBuffer
-    <@ fun (view: Val) (offset: Val) (bits: int64) (littleEndian: Val) ->
-        let toInteger = %dataViewInteger
+    <@ fun (view: Val) (offset: Val) (value: Val) (littleEndianValue: Val) ->
+        let requireBrand = %dataViewRequireBrand
+        let toIndex = %dataViewToIndex
+        let truthy = %jsTruthy
         let check = %dataViewCheckedIndex
+        let elementBits = %(typedElementBits ())
+        requireBrand view
+        let index = toIndex offset
+        let bits = elementBits value kind width
+        let littleEndian = truthy littleEndianValue
         let buffer = hidden_slot_get view bufferSlot
-        let start = check view buffer (toInteger offset) width
+        let start = check view buffer index width
         let data = js_array_buffer_materialize_host_data buffer
         let arr = Arr.open_ data
         let mutable i = 0L
         while i < width do
-            let shift = if int32 littleEndian = int32 jsTrue then i else width - 1L - i
+            let shift = if littleEndian then i else width - 1L - i
             Arr.set arr (start + i) (mkSmi (int32 ((bits >>> int (shift * 8L)) &&& 255L)))
             i <- i + 1L
         int64 jsUndefined @>
 
-let private floatBitsToDoubleBits = <@ fun (bits32: int64) ->
-    let sign = (bits32 >>> 31) &&& 1L
-    let exp = (bits32 >>> 23) &&& 0xFFL
-    let frac = bits32 &&& 0x7FFFFFL
-    if exp = 0L && frac = 0L then
-        sign <<< 63
-    elif exp = 0xFFL then
-        (sign <<< 63) ||| (0x7FFL <<< 52) ||| (if frac = 0L then 0L else frac <<< 29)
-    elif exp = 0L then
-        let mutable mant = frac
-        let mutable exponent = -126L
-        while (mant &&& 0x800000L) = 0L do
-            mant <- mant <<< 1
-            exponent <- exponent - 1L
-        mant <- mant &&& 0x7FFFFFL
-        (sign <<< 63) ||| ((exponent + 1023L) <<< 52) ||| (mant <<< 29)
+/// A DataView getter of one element kind (typedArrayElementKind's codes).
+let private dataViewGetter name width kind =
+    let bitsExpr = dataViewReadBits width (name = "js_dataview_get_uint8")
+    if width = 1L then
+        let quot = <@ fun (view: Val) (offset: Val) ->
+            let readBits = %bitsExpr
+            let elementValue = %(typedElementValue ())
+            elementValue (readBits view offset (Val (int32 jsFalse))) kind width @>
+        defineBuiltin name quot.Raw
     else
-        (sign <<< 63) ||| ((exp - 127L + 1023L) <<< 52) ||| (frac <<< 29) @>
+        let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
+            let readBits = %bitsExpr
+            let elementValue = %(typedElementValue ())
+            elementValue (readBits view offset littleEndian) kind width @>
+        defineBuiltin name quot.Raw
 
-let private doubleToFloatBits = <@ fun (bits: int64) ->
-    let sign = (bits >>> 63) &&& 1L
-    let exp = (bits >>> 52) &&& 0x7FFL
-    let mant = bits &&& 0x000FFFFFFFFFFFFFL
-    if exp = 0L && mant = 0L then
-        sign <<< 31
-    elif exp = 0x7FFL then
-        (sign <<< 31) ||| 0x7F800000L ||| (if mant = 0L then 0L else 0x400000L)
+/// A DataView setter of one element kind.
+let private dataViewSetter name width kind =
+    let bitsExpr = dataViewWriteBits width kind
+    if width = 1L then
+        let quot = <@ fun (view: Val) (offset: Val) (value: Val) ->
+            let writeBits = %bitsExpr
+            writeBits view offset value (Val (int32 jsFalse)) @>
+        defineBuiltin name quot.Raw
     else
-        let mutable fExp = exp - 1023L + 127L
-        if fExp <= 0L then
-            sign <<< 31
-        elif fExp >= 255L then
-            (sign <<< 31) ||| 0x7F800000L
-        else
-            let mutable frac = mant >>> 29
-            let rem = mant &&& 0x1FFFFFFFL
-            let half = 0x10000000L
-            if rem > half || (rem = half && (frac &&& 1L) = 1L) then
-                frac <- frac + 1L
-                if frac = 0x800000L then
-                    frac <- 0L
-                    fExp <- fExp + 1L
-            if fExp >= 255L then
-                (sign <<< 31) ||| 0x7F800000L
-            else
-                (sign <<< 31) ||| (fExp <<< 23) ||| (frac &&& 0x7FFFFFL) @>
+        let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
+            let writeBits = %bitsExpr
+            writeBits view offset value littleEndian @>
+        defineBuiltin name quot.Raw
 
-let private dataViewDoubleBits = <@ fun (value: Val) ->
-    if (int32 value &&& 7) = 1 then FloatI.fromInt (int64 (decodeSmi value))
-    elif int32 value <> 0 && (int32 value &&& 7) = 0 && int64 (load8i (toAbsolute value)) = 0L then Num.bits (toAbsolute value)
-    elif int32 value = int32 jsTrue then FloatI.fromInt 1L else FloatI.fromInt 0L @>
-
-let createJsDataViewGetUint8Builtin () : Builtin =
-    let bitsExpr = dataViewReadBits 1L true
-    let quot = <@ fun (view: Val) (offset: Val) ->
-        let readBits = %bitsExpr
-        let bits = readBits view offset (Val (int32 jsFalse))
-        int64 (mkSmi (int32 bits)) @>
-    defineBuiltin "js_dataview_get_uint8" quot.Raw
-
-let createJsDataViewGetInt8Builtin () : Builtin =
-    let bitsExpr = dataViewReadBits 1L false
-    let quot = <@ fun (view: Val) (offset: Val) ->
-        let readBits = %bitsExpr
-        let bits = readBits view offset (Val (int32 jsFalse))
-        int64 (mkSmi (int32 (if bits >= 128L then bits - 256L else bits))) @>
-    defineBuiltin "js_dataview_get_int8" quot.Raw
-
-let createJsDataViewGetUint16Builtin () : Builtin =
-    let bitsExpr = dataViewReadBits 2L false
-    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
-        let readBits = %bitsExpr
-        let bits = readBits view offset littleEndian
-        int64 (mkSmi (int32 bits)) @>
-    defineBuiltin "js_dataview_get_uint16" quot.Raw
-
-let createJsDataViewGetInt16Builtin () : Builtin =
-    let bitsExpr = dataViewReadBits 2L false
-    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
-        let readBits = %bitsExpr
-        let bits = readBits view offset littleEndian
-        int64 (mkSmi (int32 (if bits >= 32768L then bits - 65536L else bits))) @>
-    defineBuiltin "js_dataview_get_int16" quot.Raw
-
-let createJsDataViewGetUint32Builtin () : Builtin =
-    let bitsExpr = dataViewReadBits 4L false
-    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
-        let readBits = %bitsExpr
-        let bits = readBits view offset littleEndian
-        if bits <= 268435455L then int64 (mkSmi (int32 bits)) else int64 (Num.create (FloatI.fromInt bits)) @>
-    defineBuiltin "js_dataview_get_uint32" quot.Raw
-
-let createJsDataViewGetInt32Builtin () : Builtin =
-    let bitsExpr = dataViewReadBits 4L false
-    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
-        let readBits = %bitsExpr
-        let bits = readBits view offset littleEndian
-        let signed = if bits >= 0x80000000L then bits - 0x100000000L else bits
-        if signed >= -268435456L && signed <= 268435455L then int64 (mkSmi (int32 signed)) else int64 (Num.create (FloatI.fromInt signed)) @>
-    defineBuiltin "js_dataview_get_int32" quot.Raw
-
-let createJsDataViewGetFloat32Builtin () : Builtin =
-    let bitsExpr = dataViewReadBits 4L false
-    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
-        let readBits = %bitsExpr
-        let bits = readBits view offset littleEndian
-        let toDouble = %floatBitsToDoubleBits
-        int64 (Num.create (toDouble bits)) @>
-    defineBuiltin "js_dataview_get_float32" quot.Raw
-
-let createJsDataViewGetFloat64Builtin () : Builtin =
-    let bitsExpr = dataViewReadBits 8L false
-    let quot = <@ fun (view: Val) (offset: Val) (littleEndian: Val) ->
-        let readBits = %bitsExpr
-        let bits = readBits view offset littleEndian
-        int64 (Num.create bits) @>
-    defineBuiltin "js_dataview_get_float64" quot.Raw
-
-let createJsDataViewSetUint8Builtin () : Builtin =
-    let bitsExpr = dataViewWriteBits 1L
-    let quot = <@ fun (view: Val) (offset: Val) (value: Val) ->
-        let writeBits = %bitsExpr
-        let toInteger = %dataViewInteger
-        writeBits view offset (toInteger value) (Val (int32 jsFalse)) @>
-    defineBuiltin "js_dataview_set_uint8" quot.Raw
-
-let createJsDataViewSetInt8Builtin () : Builtin =
-    let bitsExpr = dataViewWriteBits 1L
-    let quot = <@ fun (view: Val) (offset: Val) (value: Val) ->
-        let writeBits = %bitsExpr
-        let toInteger = %dataViewInteger
-        writeBits view offset (toInteger value) (Val (int32 jsFalse)) @>
-    defineBuiltin "js_dataview_set_int8" quot.Raw
-
-let createJsDataViewSetUint16Builtin () : Builtin =
-    let bitsExpr = dataViewWriteBits 2L
-    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
-        let writeBits = %bitsExpr
-        let toInteger = %dataViewInteger
-        writeBits view offset (toInteger value) littleEndian @>
-    defineBuiltin "js_dataview_set_uint16" quot.Raw
-
-let createJsDataViewSetInt16Builtin () : Builtin =
-    let bitsExpr = dataViewWriteBits 2L
-    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
-        let writeBits = %bitsExpr
-        let toInteger = %dataViewInteger
-        writeBits view offset (toInteger value) littleEndian @>
-    defineBuiltin "js_dataview_set_int16" quot.Raw
-
-let createJsDataViewSetUint32Builtin () : Builtin =
-    let bitsExpr = dataViewWriteBits 4L
-    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
-        let writeBits = %bitsExpr
-        let toInteger = %dataViewInteger
-        writeBits view offset (toInteger value) littleEndian @>
-    defineBuiltin "js_dataview_set_uint32" quot.Raw
-
-let createJsDataViewSetInt32Builtin () : Builtin =
-    let bitsExpr = dataViewWriteBits 4L
-    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
-        let writeBits = %bitsExpr
-        let toInteger = %dataViewInteger
-        writeBits view offset (toInteger value) littleEndian @>
-    defineBuiltin "js_dataview_set_int32" quot.Raw
-
-let createJsDataViewSetFloat32Builtin () : Builtin =
-    let bitsExpr = dataViewWriteBits 4L
-    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
-        let writeBits = %bitsExpr
-        let toDouble = %dataViewDoubleBits
-        let toSingle = %doubleToFloatBits
-        writeBits view offset (toSingle (toDouble value)) littleEndian @>
-    defineBuiltin "js_dataview_set_float32" quot.Raw
-
-let createJsDataViewSetFloat64Builtin () : Builtin =
-    let bitsExpr = dataViewWriteBits 8L
-    let quot = <@ fun (view: Val) (offset: Val) (value: Val) (littleEndian: Val) ->
-        let writeBits = %bitsExpr
-        let toDouble = %dataViewDoubleBits
-        writeBits view offset (toDouble value) littleEndian @>
-    defineBuiltin "js_dataview_set_float64" quot.Raw
+let createJsDataViewGetUint8Builtin () : Builtin = dataViewGetter "js_dataview_get_uint8" 1L 0L
+let createJsDataViewGetInt8Builtin () : Builtin = dataViewGetter "js_dataview_get_int8" 1L 1L
+let createJsDataViewGetUint16Builtin () : Builtin = dataViewGetter "js_dataview_get_uint16" 2L 0L
+let createJsDataViewGetInt16Builtin () : Builtin = dataViewGetter "js_dataview_get_int16" 2L 1L
+let createJsDataViewGetUint32Builtin () : Builtin = dataViewGetter "js_dataview_get_uint32" 4L 0L
+let createJsDataViewGetInt32Builtin () : Builtin = dataViewGetter "js_dataview_get_int32" 4L 1L
+let createJsDataViewGetFloat32Builtin () : Builtin = dataViewGetter "js_dataview_get_float32" 4L 3L
+let createJsDataViewGetFloat64Builtin () : Builtin = dataViewGetter "js_dataview_get_float64" 8L 3L
+let createJsDataViewGetBigInt64Builtin () : Builtin = dataViewGetter "js_dataview_get_bigint64" 8L 4L
+let createJsDataViewGetBigUint64Builtin () : Builtin = dataViewGetter "js_dataview_get_biguint64" 8L 5L
+let createJsDataViewSetUint8Builtin () : Builtin = dataViewSetter "js_dataview_set_uint8" 1L 0L
+let createJsDataViewSetInt8Builtin () : Builtin = dataViewSetter "js_dataview_set_int8" 1L 1L
+let createJsDataViewSetUint16Builtin () : Builtin = dataViewSetter "js_dataview_set_uint16" 2L 0L
+let createJsDataViewSetInt16Builtin () : Builtin = dataViewSetter "js_dataview_set_int16" 2L 1L
+let createJsDataViewSetUint32Builtin () : Builtin = dataViewSetter "js_dataview_set_uint32" 4L 0L
+let createJsDataViewSetInt32Builtin () : Builtin = dataViewSetter "js_dataview_set_int32" 4L 1L
+let createJsDataViewSetFloat32Builtin () : Builtin = dataViewSetter "js_dataview_set_float32" 4L 3L
+let createJsDataViewSetFloat64Builtin () : Builtin = dataViewSetter "js_dataview_set_float64" 8L 3L
+let createJsDataViewSetBigInt64Builtin () : Builtin = dataViewSetter "js_dataview_set_bigint64" 8L 4L
+let createJsDataViewSetBigUint64Builtin () : Builtin = dataViewSetter "js_dataview_set_biguint64" 8L 5L
 
 let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
     let typedArraySetFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySetFn"))
@@ -16864,6 +17051,7 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                     let initBounds = %initializeTypedArrayBounds
                     initBounds viewBits bufferBits newLength newByteOffset newByteLength elemBytesBits
                     hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
+                    (%(setTypedArrayElementInfo ())) viewBits
                     hidden_slot_set viewBits typedArrayToStringTagSlot sourceTagBits |> ignore
                     let proto = getGlobalPrototype ctorNameBits
                     if (int64 proto) <> int64 jsUndefined then
@@ -17000,6 +17188,7 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                 let initBounds = %initializeTypedArrayBounds
                 initBounds viewBits bufferBits newLength 0L newByteLength elemBytesBits
                 hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
+                (%(setTypedArrayElementInfo ())) viewBits
                 hidden_slot_set viewBits typedArrayToStringTagSlot sourceTagBits |> ignore
                 let proto = getGlobalPrototype ctorNameBits
                 if (int64 proto) <> int64 jsUndefined then

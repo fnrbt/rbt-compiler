@@ -7456,6 +7456,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createComputedStringDynMapGetICBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsThrowBufferTypeErrorBuiltin()) 0 |> ignore
+    compileSingleBuiltin jit (createJsThrowBigIntToNumberBuiltin()) 0 |> ignore
+    compileSingleBuiltin jit (createJsThrowBigIntTypeErrorBuiltin()) 0 |> ignore
     for getter in createJsBufferDescriptorBuiltins () do
         compileSingleBuiltin jit getter 1 |> ignore
     compileSingleBuiltin jit (createObjGetByValBuiltin ctxAddr) 2 |> ignore
@@ -7489,6 +7491,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "Int16Array" "js_int16_array_constructor" 2L) 3 |> ignore
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "Float32Array" "js_float32_array_constructor" 4L) 3 |> ignore
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "Float64Array" "js_float64_array_constructor" 8L) 3 |> ignore
+    compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "BigInt64Array" "js_bigint64_array_constructor" 8L) 3 |> ignore
+    compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "BigUint64Array" "js_biguint64_array_constructor" 8L) 3 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferConstructorBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferSliceBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferIsViewBuiltin()) 1 |> ignore
@@ -7509,6 +7513,10 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsDataViewSetInt32Builtin()) 4 |> ignore
     compileSingleBuiltin jit (createJsDataViewSetFloat32Builtin()) 4 |> ignore
     compileSingleBuiltin jit (createJsDataViewSetFloat64Builtin()) 4 |> ignore
+    compileSingleBuiltin jit (createJsDataViewGetBigInt64Builtin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsDataViewGetBigUint64Builtin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsDataViewSetBigInt64Builtin()) 4 |> ignore
+    compileSingleBuiltin jit (createJsDataViewSetBigUint64Builtin()) 4 |> ignore
     compileSingleBuiltin jit (createJsTypedArraySubarrayBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsTypedArraySliceBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsTypedArraySetBuiltin ctxAddr) 3 |> ignore
@@ -7558,6 +7566,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjPreventExtensionsBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore
     let fnApplyAddr = compileFnApply jit
+    compileSingleBuiltin jit (createJsToBigIntBuiltin()) 1 |> ignore
     compileFnApplyProtected jit fnApplyAddr |> ignore
     Js.IR.LowCodeGen.setFnApply fnApplyAddr
     let methodArrPushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"

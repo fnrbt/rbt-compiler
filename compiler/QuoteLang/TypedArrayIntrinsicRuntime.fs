@@ -41,6 +41,7 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
         let typedArraySet = JsHeap.get uint8Proto (JsHeap.nameLiteral "set")
         let typedArraySubarray = JsHeap.get uint8Proto (JsHeap.nameLiteral "subarray")
         let numberCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Number")
+        let bigIntCtor = JsHeap.get globalObj (JsHeap.nameLiteral "BigInt")
         let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
         let originalObjectDefineProperty = JsHeap.get objectCtor (JsHeap.nameLiteral "defineProperty")
         let originalObjectGetOwnPropertyDescriptor = JsHeap.get objectCtor (JsHeap.nameLiteral "getOwnPropertyDescriptor")
@@ -130,11 +131,8 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
             let len = JsHeap.arrayLength list
             let mutable i = 0L
             while i < len do
-                let value = JsHeap.arrayGetIndex list i
-                let kind = JsHeap.kind value
-                if kind = JsHeap.ValueKind.other || kind = JsHeap.ValueKind.bigint then
-                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot convert a Symbol or BigInt value to a number")) |> ignore
-                JsHeap.setByValue target (JsHeap.int i) value |> ignore
+                // The element write converts (ToNumber / ToBigInt) and throws on a mismatch.
+                JsHeap.setByValue target (JsHeap.int i) (JsHeap.arrayGetIndex list i) |> ignore
                 i <- i + 1L
             target
 
@@ -167,6 +165,21 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind (JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferData) = JsHeap.ValueKind.null_ then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "the typed array's buffer is detached")) |> ignore
 
+        and isBigIntArray (array: JsHeap.Value) =
+            let name = JsHeap.hiddenGet array JsHeap.HiddenSlot.typedArrayCtorName
+            JsHeap.kind name = JsHeap.ValueKind.string
+            && (isTrue (JsHeap.strictEquals name (JsHeap.stringLiteral "BigInt64Array"))
+                || isTrue (JsHeap.strictEquals name (JsHeap.stringLiteral "BigUint64Array")))
+
+        /// ToBigInt for fill: what an element write would do, once.
+        and toBigIntValue (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            if kind = JsHeap.ValueKind.bigint then value
+            elif kind = JsHeap.ValueKind.number || kind = JsHeap.ValueKind.undefined
+                 || kind = JsHeap.ValueKind.null_ || kind = JsHeap.ValueKind.other then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot convert the value to a BigInt"))
+            else JsHeap.call1 bigIntCtor (JsHeap.undefined()) value
+
         /// ToNumber, keeping undefined (an omitted argument) as it is.
         and toNumberOrUndefined (value: JsHeap.Value) =
             if isUndefined value then value else JsHeap.call1 numberCtor (JsHeap.undefined()) value
@@ -176,7 +189,7 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
         and typedArrayFill (thisArg: JsHeap.Value) (value: JsHeap.Value) (start: JsHeap.Value) (finish: JsHeap.Value) =
             let target = requireTypedArray thisArg
             requireAttached target
-            let numericValue = JsHeap.call1 numberCtor (JsHeap.undefined()) value
+            let numericValue = if isBigIntArray target then toBigIntValue value else JsHeap.call1 numberCtor (JsHeap.undefined()) value
             let startNumber = toNumberOrUndefined start
             let endNumber = toNumberOrUndefined finish
             requireAttached target
@@ -589,6 +602,10 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
             JsHeap.arrayPush kinds (JsHeap.stringLiteral "Float32Array") |> ignore
             JsHeap.arrayPush widths (JsHeap.int 4L) |> ignore
             JsHeap.arrayPush kinds (JsHeap.stringLiteral "Float64Array") |> ignore
+            JsHeap.arrayPush widths (JsHeap.int 8L) |> ignore
+            JsHeap.arrayPush kinds (JsHeap.stringLiteral "BigInt64Array") |> ignore
+            JsHeap.arrayPush widths (JsHeap.int 8L) |> ignore
+            JsHeap.arrayPush kinds (JsHeap.stringLiteral "BigUint64Array") |> ignore
             JsHeap.arrayPush widths (JsHeap.int 8L) |> ignore
             let kindCount = JsHeap.arrayLength kinds
             let mutable k = 0L
