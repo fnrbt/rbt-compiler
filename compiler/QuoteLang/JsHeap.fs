@@ -403,6 +403,14 @@ let dynamicFunctionPart (_kind: int64) (_text: Value) : int64 = failwith "QuoteL
 let compileDynamicFunction (_scopeCount: Value) (_syntaxThrower: Value) : Value = failwith "QuoteLang marker"
 /// The message of the last failed dynamic function compilation.
 let dynamicFunctionError () : Value = failwith "QuoteLang marker"
+/// The JS frames that are running, innermost first, as the lines that follow the first
+/// line of an Error's `stack` ("\n    at f (url:line:col)"...); "" when none is known.
+let captureStackFrames () : Value = failwith "QuoteLang marker"
+/// The frames of the place where the engine last threw one of its pre-built errors,
+/// in the form of captureStackFrames.
+let engineErrorFrames () : Value = failwith "QuoteLang marker"
+/// The URL the errors of the next page script name (a string; "" none).
+let setScriptUrl (_url: Value) : int64 = failwith "QuoteLang marker"
 /// Execute a classic script in the current JS world. The source is a consumed
 /// UTF-8 HostBuffer chain id, not a JS reference crossing the host boundary.
 /// Compilation failure calls errorFactory only on failure, storing its SyntaxError

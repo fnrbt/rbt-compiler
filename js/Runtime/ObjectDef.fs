@@ -1488,6 +1488,11 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         int64 (BridgeClass.createFunction (Compile.compileJsObjectGetOwnPropertyDescriptorMethodAdapter jit))
     let arrayOfFn =
         int64 (BridgeClass.createFunction (Compile.compileJsArrayOfAdapter jit))
+    let placeholder name =
+        Js.Runtime.JsEntityDef.valueMember
+            (Js.Runtime.JsEntityDef.StringKey name)
+            (int64 jsUndefined)
+            Js.Runtime.JsEntityDef.PropertyAttrs.method_
     let objectClass =
         Js.Runtime.JsEntityDef.classDef
             "Object"
@@ -1495,18 +1500,35 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "Object.prototype") (fun () -> int64 jsNull) (Some 64) [])
             [
-                Js.Runtime.JsEntityDef.methodBuiltin1 "keys" "obj_keys_enum"
-                Js.Runtime.JsEntityDef.methodBuiltin1 "values" "obj_values"
-                Js.Runtime.JsEntityDef.methodBuiltin1 "entries" "obj_entries"
+                // Node's order of Object's own properties. The statics installed later (the
+                // prototype directives below, the QuoteLang installers) take the place their
+                // placeholder holds here: a defined property keeps its position.
+                placeholder "assign"
                 Js.Runtime.JsEntityDef.valueMember
                     (Js.Runtime.JsEntityDef.StringKey "getOwnPropertyDescriptor")
                     objectGetOwnPropertyDescriptorFn
                     Js.Runtime.JsEntityDef.PropertyAttrs.method_
-                Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertySymbols" "js_object_get_own_property_symbols"
+                placeholder "getOwnPropertyDescriptors"
                 Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertyNames" "obj_keys"
+                Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertySymbols" "js_object_get_own_property_symbols"
+                placeholder "hasOwn"
+                placeholder "is"
+                placeholder "preventExtensions"
+                placeholder "seal"
+                Js.Runtime.JsEntityDef.methodBuiltin2 "create" "js_object_create_static_native"
+                placeholder "defineProperties"
+                placeholder "defineProperty"
+                placeholder "freeze"
                 Js.Runtime.JsEntityDef.methodBuiltin1 "getPrototypeOf" "js_object_get_prototype_static"
                 Js.Runtime.JsEntityDef.methodBuiltin2 "setPrototypeOf" "js_object_set_prototype_static"
-                Js.Runtime.JsEntityDef.methodBuiltin2 "create" "js_object_create_static_native"
+                placeholder "isExtensible"
+                placeholder "isFrozen"
+                placeholder "isSealed"
+                Js.Runtime.JsEntityDef.methodBuiltin1 "keys" "obj_keys_enum"
+                Js.Runtime.JsEntityDef.methodBuiltin1 "entries" "obj_entries"
+                placeholder "fromEntries"
+                Js.Runtime.JsEntityDef.methodBuiltin1 "values" "obj_values"
+                placeholder "groupBy"
             ]
     let objectCtor, _ = realizeClassDef jit objectClass
     // Keep the live Object constructor bound to the bootstrap Object.prototype

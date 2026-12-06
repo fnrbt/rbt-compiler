@@ -299,6 +299,27 @@ and ForVarDecl =
 /// Source type (script vs module)
 type SourceType = Script | Module
 
+/// Where a statement starts: its source (FuncTable.registerSource), line and column (from 1).
+[<AllowNullLiteral; Sealed>]
+type SourcePosition(sourceId: int, line: int, column: int) =
+    member _.SourceId = sourceId
+    member _.Line = line
+    member _.Column = column
+
+/// The source positions of statements, kept beside the syntax trees (the parser records
+/// those of the AST, the lowering copies them to the statements it makes, a tier reads
+/// them as it compiles): the trees keep their shape, and a statement without a position
+/// is compiled the same. Keyed by the statement object.
+module StatementPositions =
+    let private table = System.Runtime.CompilerServices.ConditionalWeakTable<obj, SourcePosition>()
+    let record (stmt: obj) (position: SourcePosition) =
+        if not (isNull position) then table.AddOrUpdate(stmt, position)
+    /// The position recorded for `stmt`, or null.
+    let tryFind (stmt: obj) : SourcePosition =
+        match table.TryGetValue stmt with
+        | true, position -> position
+        | false, _ -> null
+
 /// Program is a list of statements
 type Program = Stmt list
 

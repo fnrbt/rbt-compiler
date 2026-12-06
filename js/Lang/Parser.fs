@@ -2194,7 +2194,13 @@ and private parseStatementList state close trackDirectives =
                     strictDirective <- true
                     state.Strict <- true
             | _ -> directives <- false
-        match stmt with Some s -> statements.Add(if isStrict then SUseStrict else s) | None -> ()
+        match stmt with
+        | Some s ->
+            if isStrict then statements.Add SUseStrict
+            else
+                statements.Add s
+                recordStatementPosition state start s
+        | None -> ()
     let rec more () =
         let mutable pending = ValueNone
         while pending.IsNone && not (check state close) && not (atEnd state) do
@@ -2227,8 +2233,15 @@ and private parseFunctionBody state expressionBody = parseTask {
         let outer = state.Declarations
         state.Declarations <- DeclarationRegion(null,state.Header,false)
         if expressionBody then
+            let start = state.Pos
             let! expr = parseAssignment state
-            let body = match tryTree expr with Some e -> [SReturn(Some e)] | None -> []
+            let body =
+                match tryTree expr with
+                | Some e ->
+                    let stmt = SReturn(Some e)
+                    recordStatementPosition state start stmt
+                    [stmt]
+                | None -> []
             state.Declarations <- outer
             return struct(body,false)
         else
@@ -2297,6 +2310,15 @@ and private parseFunctionBody state expressionBody = parseTask {
                 traceDeferredBody "admitted" span
             return if outerSummary then [] else [SDeferredBody span]
 }
+/// Record where statement `stmt` starts: at token `start` (StatementPositions).
+and private recordStatementPosition state (start: int) (stmt: Stmt) =
+    match stmt with
+    | SEmpty | SUseStrict | SDeferredBody _ -> ()
+    | _ when start < 0 || start >= state.Tokens.Length -> ()
+    | _ ->
+        if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
+        let token = state.Tokens.[start]
+        StatementPositions.record stmt (SourcePosition(state.SourceId, token.Line, token.Column))
 and private emitStmt state build : Stmt option =
     if summarizing state then None else Some(build ())
 and private parseStmt state : Parse<Stmt option> =

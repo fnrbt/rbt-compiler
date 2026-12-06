@@ -442,7 +442,8 @@ let private registeredBuiltin name args =
     | Js.IR.SemanticDomains.UnknownSemantics ->
         failwithf "registered builtin marker has no semantic domain: %s" name
 
-/// The Smi of the integer `value`: a JS value.
+/// The Smi of the integer `value`: a JS value. obj_set_prop_flags takes its flags as one:
+/// it reads a raw argument whose low three bits are 1 (flags 1, writable only) as a Smi.
 let private mkSmiExpr (value: HL.Expr) =
     statedJsValue (HL.Op(IOr W64, [HL.Op(IShl W64, [value; intLit 3L]); intLit Tag.Smi]))
 
@@ -654,14 +655,14 @@ let private defineDataPropertyWithFlagsExpr target name value flags =
                         flags,
                         HL.Let(
                             [fusedOk],
-                            (jsBuiltin "objDefineOwnPropertyByNameFlags" [targetRef; nameRef; valueRef; HL.Lit HL.LUndefined; flagsRef]),
+                            (jsBuiltin "objDefineOwnPropertyByNameFlags" [targetRef; nameRef; valueRef; HL.Lit HL.LUndefined; mkSmiExpr flagsRef]),
                             HL.IfRawBool(
                                 HL.Op(ICmp(W64, Eq), [HL.Var fusedOk; intLit 5L]),
                                 valueRef,
                                 HL.Seq(
                                     statedJsValue (jsBuiltin "obj_define_own_data_by_name" [targetRef; nameRef; valueRef]),
                                     HL.Seq(
-                                        statedJsValue (jsBuiltin "obj_set_prop_flags" [targetRef; nameRef; flagsRef]),
+                                        statedJsValue (jsBuiltin "obj_set_prop_flags" [targetRef; nameRef; mkSmiExpr flagsRef]),
                                         valueRef))))))))
 
 let private definePropertyValueExpr
@@ -747,7 +748,7 @@ let private defineAccessorPropertyValueExpr
                 actions.Add(statedJsValue (jsBuiltin "obj_define_own_data_by_name" [target; nameRef; mainValue]))
                 if hasSetter then
                     actions.Add(statedJsValue (jsBuiltin "obj_set_accessor_setter" [target; nameRef; setterRef]))
-                actions.Add(statedJsValue (jsBuiltin "obj_set_prop_flags" [target; nameRef; flags]))
+                actions.Add(statedJsValue (jsBuiltin "obj_set_prop_flags" [target; nameRef; mkSmiExpr flags]))
                 HL.seqList (Seq.toList actions))))
 
 /// [[Set]]: obj_set_by_val answers 7 when the property is an accessor (own or up the
@@ -2869,6 +2870,13 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         return (jsBuiltin "dynamic_function_compile" [count; count; count; fail], TInt64, e2)
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "dynamicFunctionError" ->
         return (hostBuiltin "dynamic_function_error" [], TInt64, env)
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "captureStackFrames" ->
+        return (hostBuiltin "error_capture_stack" [], TInt64, env)
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "engineErrorFrames" ->
+        return (hostBuiltin "engine_error_frames" [], TInt64, env)
+    | Call(None, mi, [urlExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setScriptUrl" ->
+        let! (urlImp, _, env') = child env urlExpr
+        return (hostBuiltin "script_source_url" [urlImp] |> decodeSmiExpr, TInt64, env')
     | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executeClassicScript" ->
         let! (chainImp, _, env') = child env chainExpr
         let! (factoryImp, _, env'') = child env' factoryExpr
@@ -3066,7 +3074,7 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let body objRef =
             bindExpr "__js_prop_flags" flagsImp (fun flagsRef ->
                 bindExpr "__js_prop_flags_key" keyImp (fun keyRef ->
-                    statedJsValue (jsBuiltin "obj_set_prop_flags" [objRef; keyRef; flagsRef])))
+                    statedJsValue (jsBuiltin "obj_set_prop_flags" [objRef; keyRef; mkSmiExpr flagsRef])))
         return (bindExpr "__js_prop_flags_obj" objImp body, TInt64, env''')
 
     | Call(None, mi, [nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setGlobal" ->

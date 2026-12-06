@@ -182,11 +182,218 @@ let setMeta (idx: int) (formalLength: int) (sourceId: int) (startChar: int) (end
             Marshal.WriteInt32(p + 4n, 0)
             Marshal.WriteInt64(p + 8n, 0L)
 
+// ---------------------------------------------------------------------------
+// Source positions of compiled code (Error stacks)
+// ---------------------------------------------------------------------------
+//
+// A tier that compiles a function records, per position in its code where a statement
+// starts, the statement's source line and column. Nothing of it runs: the table is read
+// only when an Error is created (`describeStack`), by scanning the native stack for
+// return addresses into recorded code.
+
+/// The URL errors of the script being parsed are reported with ("" none). The host sets
+/// it around a script's execution; registerSource records it with the source.
+let mutable currentSourceUrl = ""
+
+let private sourceUrls = System.Collections.Generic.Dictionary<int, string>()
+
+/// Errors of source `sourceId` name `url`.
+let setSourceUrl (sourceId: int) (url: string) =
+    lock sourcesLock (fun () -> sourceUrls.[sourceId] <- url)
+
+/// The URL of source `sourceId` ("" none).
+let sourceUrl (sourceId: int) =
+    lock sourcesLock (fun () ->
+        match sourceUrls.TryGetValue sourceId with
+        | true, url -> url
+        | false, _ -> "")
+
+/// One block of compiled code and its position table: entry i says that from code offset
+/// Offsets.[i] on, the code is that of the statement at Lines.[i] / Columns.[i] of source
+/// Sources.[i].
+type private CodePositions =
+    { Start: int64
+      Length: int
+      Name: string
+      Offsets: int[]
+      Sources: int[]
+      Lines: int[]
+      Columns: int[] }
+
+let private codeBlocks = System.Collections.Generic.List<CodePositions>()
+let mutable private codeMin = System.Int64.MaxValue
+let mutable private codeMax = 0L
+
+/// Record the positions of the code at [start, start + length): `name` is the function's
+/// JS-visible name ("" for a script or an anonymous function); `entries` are
+/// (code offset, source id, line, column), in increasing code offset.
+let registerCodePositions (start: int64) (length: int) (name: string) (entries: struct(int * int * int * int) seq) =
+    let entries = Seq.toArray entries
+    let block =
+        { Start = start; Length = length; Name = name
+          Offsets = entries |> Array.map (fun struct(o, _, _, _) -> o)
+          Sources = entries |> Array.map (fun struct(_, s, _, _) -> s)
+          Lines = entries |> Array.map (fun struct(_, _, l, _) -> l)
+          Columns = entries |> Array.map (fun struct(_, _, _, c) -> c) }
+    lock codeBlocks (fun () ->
+        let mutable lo = 0
+        let mutable hi = codeBlocks.Count
+        while lo < hi do
+            let mid = (lo + hi) / 2
+            if codeBlocks.[mid].Start < start then lo <- mid + 1 else hi <- mid
+        codeBlocks.Insert(lo, block)
+        if start < codeMin then codeMin <- start
+        if start + int64 length > codeMax then codeMax <- start + int64 length)
+
+let private clearCodePositions () =
+    lock codeBlocks (fun () ->
+        codeBlocks.Clear()
+        codeMin <- System.Int64.MaxValue
+        codeMax <- 0L)
+
+let private blockAt (pc: int64) =
+    let mutable lo = 0
+    let mutable hi = codeBlocks.Count
+    while lo < hi do
+        let mid = (lo + hi) / 2
+        if codeBlocks.[mid].Start <= pc then lo <- mid + 1 else hi <- mid
+    if lo = 0 then ValueNone
+    else
+        let block = codeBlocks.[lo - 1]
+        if pc < block.Start + int64 block.Length then ValueSome block else ValueNone
+
+/// Whether `pc` is a return address into `block`: the bytes before it end in a call
+/// instruction (call rel32, call reg, call r8-r15, call [rip+disp32]), or - the baseline
+/// tier's words take their operands from the instruction stream and return past them -
+/// a `call r11` ends 4 to 16 bytes before it.
+let private followsCall (block: CodePositions) (pc: int64) =
+    let off = pc - block.Start
+    let b (k: int64) = Marshal.ReadByte(nativeint (pc - k))
+    let callR11At (k: int64) = off >= k + 3L && b (k + 3L) = 0x41uy && b (k + 2L) = 0xFFuy && b (k + 1L) = 0xD3uy
+    (off >= 5L && b 5L = 0xE8uy)
+    || (off >= 2L && b 2L = 0xFFuy && (b 1L &&& 0xF8uy) = 0xD0uy)
+    || (off >= 3L && b 3L = 0x41uy && b 2L = 0xFFuy && (b 1L &&& 0xF8uy) = 0xD0uy)
+    || (off >= 6L && b 6L = 0xFFuy && b 5L = 0x15uy)
+    || callR11At 4L || callR11At 8L || callR11At 12L || callR11At 16L
+
+/// The frames of the JS code that is running, innermost first, at most `limit`, as the
+/// lines of an Error's `stack` ("\n    at name (url:line:col)"): every return address into
+/// recorded code between `low` and `high` (8-byte aligned stack words, `low` the current
+/// stack pointer) is a frame. Code without a table entry (the runtime, the other tier)
+/// is left out.
+///
+/// A word that once held a return address keeps it after the call returned, so beyond
+/// the innermost frame a return address counts only while its call is running: a
+/// baseline call word (compileCallFromStackWord and its kin) publishes the caller's
+/// value-stack root frame right below the return address it keeps (the chain at the
+/// context's GcRootSpillBase, [prev, kind BaselineFrame.Kind, frame pointer, value-stack
+/// end], then the return address).
+let describeStack (low: int64) (high: int64) (limit: int) : string =
+    let text = System.Text.StringBuilder()
+    lock codeBlocks (fun () ->
+        if codeBlocks.Count > 0 && high > low then
+            // Return addresses into recorded code, innermost first: (slot, block, pc).
+            let candidates = System.Collections.Generic.List<struct(int64 * CodePositions * int64)>()
+            let mutable p = (low + 7L) &&& ~~~7L
+            while p + 8L <= high do
+                let pc = Marshal.ReadInt64(nativeint p)
+                if pc > codeMin && pc < codeMax then
+                    match blockAt pc with
+                    | ValueSome block when followsCall block pc -> candidates.Add(struct(p, block, pc))
+                    | _ -> ()
+                p <- p + 8L
+            let accepted = System.Collections.Generic.HashSet<int64>()
+            if candidates.Count > 0 then
+                let struct(first, _, _) = candidates.[0]
+                accepted.Add first |> ignore
+            let mutable d = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.GcRootSpillBase)
+            let mutable steps = 0
+            while d >= low && d + 32L <= high && steps < 100000 do
+                if Marshal.ReadInt64(nativeint (d + 8L)) = Js.Runtime.Context.BaselineFrame.Kind then
+                    accepted.Add(d + 32L) |> ignore
+                let prev = Marshal.ReadInt64(nativeint d)
+                d <- if prev > d then prev else 0L
+                steps <- steps + 1
+            let mutable found = 0
+            for struct(slot, block, pc) in candidates do
+                if found < limit && accepted.Contains slot then
+                        let off = int (pc - block.Start) - 1
+                        let mutable i = block.Offsets.Length - 1
+                        while i >= 0 && block.Offsets.[i] > off do i <- i - 1
+                        if i >= 0 then
+                            let url =
+                                match sourceUrl block.Sources.[i] with
+                                | "" -> "<anonymous>"
+                                | url -> url
+                            let place = sprintf "%s:%d:%d" url block.Lines.[i] block.Columns.[i]
+                            if block.Name = "" then text.Append("\n    at ").Append(place) |> ignore
+                            else text.Append("\n    at ").Append(block.Name).Append(" (").Append(place).Append(")") |> ignore
+                            found <- found + 1)
+    text.ToString()
+
+[<DllImport("libc")>]
+extern nativeint pthread_self()
+[<DllImport("libc")>]
+extern int pthread_getattr_np(nativeint thread, nativeint attr)
+[<DllImport("libc")>]
+extern int pthread_attr_getstack(nativeint attr, nativeint& stackAddr, unativeint& stackSize)
+[<DllImport("libc")>]
+extern int pthread_attr_destroy(nativeint attr)
+
+/// The highest address of the calling thread's stack (0 unknown).
+[<AbstractClass; Sealed>]
+type private StackTopThread =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private top: int64
+    static member Top
+        with get () =
+            if StackTopThread.top = 0L then
+                let attr = Marshal.AllocHGlobal 256
+                try
+                    if pthread_getattr_np(pthread_self(), attr) = 0 then
+                        let mutable addr = 0n
+                        let mutable size = 0un
+                        if pthread_attr_getstack(attr, &addr, &size) = 0 then
+                            StackTopThread.top <- int64 addr + int64 size
+                        pthread_attr_destroy attr |> ignore
+                finally Marshal.FreeHGlobal attr
+            StackTopThread.top
+
+/// The frames of the running JS code above stack address `low` (the caller's stack
+/// pointer), as describeStack gives them: up to the outermost entry into JIT code
+/// (`entryFramePointer`, the context's EntryRBP), within the thread's stack.
+let describeStackFrom (low: int64) (entryFramePointer: int64) =
+    let top = StackTopThread.Top
+    let high =
+        if entryFramePointer > low && (top = 0L || entryFramePointer < top) then entryFramePointer + 16L
+        else top
+    if high <= low || high - low > 512L * 1024L * 1024L then ""
+    else describeStack low high 10
+
+/// The frames described when the engine last threw one of its pre-built errors (a
+/// property read of null / undefined, a missing global): their `stack` getters read them.
+let mutable lastEngineErrorFrames = ""
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type EngineErrorFramesCallback = delegate of int64 -> int64
+
+/// Called by the throwers of the pre-built errors with their stack pointer, through
+/// the import slot `engineErrorFramesImportKey`.
+let private engineErrorFramesCallback =
+    EngineErrorFramesCallback(fun low ->
+        lastEngineErrorFrames <- describeStackFrom low (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.EntryRBP))
+        0L)
+let engineErrorFramesImportKey = "error:engine_error_frames"
+let engineErrorFramesCallbackPtr () =
+    int64 (Marshal.GetFunctionPointerForDelegate engineErrorFramesCallback)
+
 let private releaseSources () =
     lock sourcesLock (fun () ->
         for entry in sources do
             if entry.Native <> 0n then Marshal.FreeHGlobal entry.Native
-        sources.Clear())
+        sources.Clear()
+        sourceUrls.Clear())
+    clearCodePositions ()
 
 let snapshot () =
     let bytes = Array.zeroCreate<byte> (count * 8)

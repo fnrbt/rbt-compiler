@@ -98,15 +98,31 @@ let private measurePreparseTicks enabled (work: unit -> 'T) =
     else
         work(), 0L
 
+/// Errors of a page script name the URL the host is executing it under
+/// (FuncTable.currentSourceUrl): give it to the script's source.
+let private bindSourceUrl (program: Js.Lang.Ast.Program) =
+    let url = Js.Runtime.FuncTable.currentSourceUrl
+    if url <> "" then
+        program
+        |> List.tryPick (fun stmt ->
+            match Js.Lang.Ast.StatementPositions.tryFind stmt with
+            | null -> None
+            | position -> Some position.SourceId)
+        |> Option.iter (fun sourceId -> Js.Runtime.FuncTable.setSourceUrl sourceId url)
+
 let private parseWithPreparseCache (profileEnabled: bool) (source: string) =
-    match preparsedPageScripts.TryRemove source with
-    | true, task ->
-        measurePreparseTicks profileEnabled (fun () ->
-            match task.Result with
-            | Ok ast -> ast
-            | Error ex -> raise ex)
-    | false, _ ->
-        measurePreparseTicks profileEnabled (fun () -> parseForBaseline source)
+    let (program, ticks) as result =
+        match preparsedPageScripts.TryRemove source with
+        | true, task ->
+            measurePreparseTicks profileEnabled (fun () ->
+                match task.Result with
+                | Ok ast -> ast
+                | Error ex -> raise ex)
+        | false, _ ->
+            measurePreparseTicks profileEnabled (fun () -> parseForBaseline source)
+    ignore ticks
+    bindSourceUrl program
+    result
 
 // ============================================================================
 // Builtin Registry Bridge
@@ -3088,6 +3104,7 @@ let private compileBaselineV4
         measureCompileUnitTicks profileEnabled (fun () ->
             let codeBase = int64 addr
             registerCodeBlock codeBase result.Code.Length Map.empty
+            Js.Runtime.FuncTable.registerCodePositions codeBase result.Code.Length "" result.Positions
             registerExternalPerfMapCodeBlock
                 codeBase
                 result.Code.Length
@@ -3300,6 +3317,31 @@ let private dynamicFunctionProgram (scopeCount: int) : Js.Lang.Ast.Program =
                 [ Js.Lang.Ast.SReturn(Some named) ] scopes
         [ Js.Lang.Ast.SExpr(Js.Lang.Ast.EFunction(None, scopes, body)) ]
 
+/// Error stacks: `error_capture_stack` describes the JS frames that are running, as the
+/// lines of an Error's `stack` (FuncTable.describeStack), in a new string;
+/// `engine_error_frames` those described when a pre-built error was last thrown;
+/// `script_source_url` sets the URL errors of the next page script name.
+let private initErrorStacks (jit: JitCompiler) =
+    let newString (text: string) =
+        let heap = Js.Runtime.Heap.get()
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        try int64 (Js.Runtime.Heap.allocStringValue text).Bits
+        finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
+    registerManagedHostBuiltin jit "error_capture_stack" [] HostResult.Raw
+        (DomNullaryDelegate(fun () ->
+            let marker = NativeInterop.NativePtr.stackalloc<byte> 1
+            let low = NativeInterop.NativePtr.toNativeInt marker |> int64
+            newString (Js.Runtime.FuncTable.describeStackFrom low (readCtx64 (int ContextOffsets.EntryRBP)))))
+    registerManagedHostBuiltin jit "engine_error_frames" [] HostResult.Raw
+        (DomNullaryDelegate(fun () -> newString Js.Runtime.FuncTable.lastEngineErrorFrames))
+    // The throwers of the pre-built errors (snapshot code) reach their callback through
+    // an import slot of this process.
+    Js.Asm.Memory.ImportSlots.set Js.Runtime.FuncTable.engineErrorFramesImportKey (Js.Runtime.FuncTable.engineErrorFramesCallbackPtr ())
+    registerManagedHostBuiltin jit "script_source_url" [ HostArg.Ref ] HostResult.Smi
+        (DomUnaryDelegate(fun address ->
+            Js.Runtime.FuncTable.currentSourceUrl <- (if address = 0L then "" else readHeapString (nativeint address))
+            0L))
+
 let private initDynamicFunction (jit: JitCompiler) =
     // (kind, text): 0 starts a request, 1 the name, 2 a parameter name, 3 parameter text, 4 the body.
     registerManagedHostBuiltin jit "dynamic_function_part" [ HostArg.Smi; HostArg.Ref ] HostResult.Smi
@@ -3360,6 +3402,7 @@ let initDynCompile (jit: JitCompiler) =
         registerManagedHostBuiltinAddr jit "compile_eval_source" [HostArg.Ref; HostArg.Smi; HostArg.Smi] HostResult.Raw compile
     registerCompileAndRunStub jit "eval_compile" compileAddr
     initDynamicFunction jit
+    initErrorStacks jit
 
 // ============================================================================
 // Dynamic Import (import() expression support)
@@ -3375,6 +3418,20 @@ let initDynImport (jit: JitCompiler) =
 // ============================================================================
 // TypeError Throw (property access on null/undefined)
 // ============================================================================
+
+/// Call FuncTable's engine-error frame capture with the stack pointer (a native call on
+/// a 16-byte aligned stack). Clobbers the registers a native call may.
+let private emitCaptureEngineErrorFrames (buf: CodeBuffer) =
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RSP)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot
+                Js.Runtime.FuncTable.engineErrorFramesImportKey (Js.Runtime.FuncTable.engineErrorFramesCallbackPtr ()))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.pop Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RAX)
 
 /// Initialize TypeError throw infrastructure
 /// Creates a pure native JIT stub that selects a pre-built TypeError object
@@ -3414,6 +3471,9 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // lock inc qword [rcx]
     buf.Emit([| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
     buf.Emit(X64.pop Reg.RCX)
+
+    // The frames of the throw, for the pre-built error's `stack` (FuncTable.lastEngineErrorFrames).
+    emitCaptureEngineErrorFrames buf
 
     // --- Phase 1: Choose pre-built TypeError object by input tag ---
     let handlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize

@@ -442,6 +442,8 @@ type private LowerRequest =
     | FinishFunctionDecl of string
     | FinishExportDefault
     | FinishExpressionStatement
+    /// Give the statement just lowered (r.S) the source position of the one it lowers.
+    | FinishPosition of AST.SourcePosition
     | Resume of IEnumerator<LowerRequest>
 
 type private LowerResults = {
@@ -1301,6 +1303,11 @@ let rec private runLowering initial : LowerResults =
                 | AST.EProperty(_,n) -> r.V <- JIR.ERead(r.V,JIR.Named n,false)
                 | AST.EIndex(_,AST.EPrivateSymbol i) -> r.V <- privateRead sc r.V i
                 | _ -> invalidOp "expected operand parent"
+    let pushPositioned sc (stmt: AST.Stmt) =
+        match AST.StatementPositions.tryFind stmt with
+        | null -> ()
+        | position -> push (FinishPosition position)
+        push (Statement(sc,stmt))
     push initial
     while work.Count <> 0 do
         match work.Pop() with
@@ -1340,15 +1347,16 @@ let rec private runLowering initial : LowerResults =
                 match cursor.Next() with
                 | ValueSome next ->
                     push (ContinueStatements(sc,cursor,lowered))
-                    push (Statement(sc,next))
+                    pushPositioned sc next
                 | ValueNone -> r.Body <- []
         | ContinueStatements(sc,cursor,lowered) ->
             lowered.Add r.S
             match cursor.Next() with
             | ValueSome next ->
                 push (ContinueStatements(sc,cursor,lowered))
-                push (Statement(sc,next))
+                pushPositioned sc next
             | ValueNone -> r.Body <- List.ofSeq lowered
+        | FinishPosition position -> AST.StatementPositions.record r.S position
         | Statement(sc,AST.SBlock body) ->
             push FinishBlock
             push (Statements(withLexicalBindings (lexicalNamesInStmtList body) sc,body))

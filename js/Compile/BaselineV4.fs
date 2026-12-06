@@ -27,6 +27,9 @@ type CompileResult = {
     WordCount: int
     UnsupportedCount: int
     Profile: CompileProfile
+    /// Where the code's statements start: (code offset, source id, line, column), for
+    /// FuncTable.registerCodePositions once the code is written.
+    Positions: struct(int * int * int * int) list
 }
 
 type private CompileProfileAccumulator = {
@@ -203,6 +206,9 @@ type private ThreadedEmitter = {
     StackCacheEnabled: bool
     mutable StackCacheDepth: int
     mutable StackCacheSuppression: int
+    /// Where the statements start in the code (Ast.StatementPositions): (code offset,
+    /// source id, line, column), in code order. Read only to describe an Error's stack.
+    Positions: ResizeArray<struct(int * int * int * int)>
 }
 
 and private BindingRef =
@@ -664,6 +670,14 @@ let private emitThreadedCallStackCacheAware (emitter: ThreadedEmitter) (target: 
 let private emitThreadedCall (emitter: ThreadedEmitter) (target: int64) =
     emitFlushStackCache emitter
     emitThreadedCallNoLiveCache emitter target
+
+/// Record that the code from here on is that of statement `stmt` (when it has a source
+/// position). Emits nothing.
+let private notePosition (emitter: ThreadedEmitter) (stmt: obj) =
+    match Js.Lang.Ast.StatementPositions.tryFind stmt with
+    | null -> ()
+    | position ->
+        emitter.Positions.Add(struct(emitter.Buffer.Position, position.SourceId, position.Line, position.Column))
 
 let private emitStoreCurrentBaselineFtIdxInline (emitter: ThreadedEmitter) (ftIdx: int) =
     emitter.Buffer.MovImm64(Reg.RAX, uint64 (int64 ftIdx))
@@ -4037,6 +4051,18 @@ let private emitReferenceErrorIfMissingGlobal (buf: CodeBuffer) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 0 3 "obj_set_prop"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    // The frames of the throw, for the pre-built error's `stack`
+    // (FuncTable.lastEngineErrorFrames): a native call on an aligned stack.
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RSP)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(Js.Asm.Memory.ImportSlots.movRaxFromBoundSlot
+                Js.Runtime.FuncTable.engineErrorFramesImportKey (Js.Runtime.FuncTable.engineErrorFramesCallbackPtr ()))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.pop Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RAX)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 runtimeScratchRoot4Disp)
     emitThrowValueInRaxForWord buf
 
@@ -8497,6 +8523,7 @@ and private compileFunctionBodyIntoSlot
         StackCacheEnabled = baselineV4StackCacheEnabled()
         StackCacheDepth = 0
         StackCacheSuppression = 0
+        Positions = ResizeArray()
     }
     match lazyProfile with Some p -> p.Prepared <- Stopwatch.GetTimestamp() | None -> ()
     emitFramePrologue emitter funcIdx
@@ -8609,6 +8636,8 @@ and private compileFunctionBodyIntoSlot
     match recordCodeBlockForPerfMap with
     | Some sink -> sink addr code.Length (Map.ofList [ perfMapFunctionLabel funcIdx emitter.FunctionName, 0 ])
     | None -> ()
+    Js.Runtime.FuncTable.registerCodePositions
+        addr code.Length (Js.Compile.JsIR.jsVisibleName fn |> Option.defaultValue "") emitter.Positions
     profile
     |> Option.iter (fun p ->
         p.NestedFunctionCount <- p.NestedFunctionCount + 1
@@ -9567,6 +9596,7 @@ and private emitSwitchStatement jit emitter expr cases =
     })
 
 and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) = Emission (seq {
+    notePosition emitter stmt
     emitValueStackAtBaseCheck emitter.Buffer
     match stmt with
     | SExpr expr ->
@@ -9838,6 +9868,7 @@ let compileProgramWithOptions
         StackCacheEnabled = baselineV4StackCacheEnabled()
         StackCacheDepth = 0
         StackCacheSuppression = 0
+        Positions = ResizeArray()
     }
     let initTicks =
         measureUnitTicks profileEnabled (fun () ->
@@ -9930,7 +9961,9 @@ let compileProgramWithOptions
                 for stmt in leading do
                     emitStmt jit emitter stmt |> runEmission
                 match lastStmt with
-                | SExpr expr -> emitExpr jit emitter expr |> runEmission
+                | SExpr expr ->
+                    notePosition emitter lastStmt
+                    emitExpr jit emitter expr |> runEmission
                 | stmt ->
                     emitStmt jit emitter stmt |> runEmission
                     emitPushUndefinedInline emitter)
@@ -9977,6 +10010,7 @@ let compileProgramWithOptions
         WordCount = emitter.WordCount
         UnsupportedCount = emitter.UnsupportedCount
         Profile = profile
+        Positions = List.ofSeq emitter.Positions
     }
 
 type BaselineV4LazyCompileMetrics = {

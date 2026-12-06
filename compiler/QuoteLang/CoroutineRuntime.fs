@@ -306,13 +306,9 @@ let coroutineGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.setPrototype fn (JsHeap.runtimeContextGet Layout.ContextSlot.generatorFunctionPrototype) |> ignore
             let prototype =
                 JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.generatorPrototype)
+            define fn (JsHeap.nameLiteral "prototype") prototype |> ignore
             // Writable, not enumerable, not configurable.
-            let descriptor = JsHeap.newObjectWithPrototype (JsHeap.null_())
-            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") prototype |> ignore
-            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool true) |> ignore
-            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
-            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
-            JsHeap.defineProperty fn (JsHeap.stringLiteral "prototype") descriptor |> ignore
+            JsHeap.setOwnPropertyFlagsByValue fn (JsHeap.stringLiteral "prototype") 1L |> ignore
             fn
 
         /// Stage S4. Settle the result promise of an async function whose body has

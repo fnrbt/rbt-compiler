@@ -102,6 +102,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 if JsHeap.kind name = JsHeap.ValueKind.string then
                     JsHeap.concat (JsHeap.concat name (JsHeap.stringLiteral ": ")) message
                 else message
+            let stack = JsHeap.concat stack (JsHeap.captureStackFrames())
             JsHeap.defineOwnData error (JsHeap.nameLiteral "stack") stack |> ignore
             JsHeap.setOwnPropertyFlagsByValue error (JsHeap.stringLiteral "stack") 5L |> ignore
             error
