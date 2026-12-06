@@ -2992,8 +2992,12 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
 
     // The thin document overlays the legacy document object, so keep the common
     // document URL aliases wired to the already-published global Location object.
+    // document.location is the window's Location (HTML): window.location is an accessor,
+    // so read it through its getter (a plain get of an accessor property gives undefined).
     let documentLocationGetter (_thisArg: JsHeap.Value) =
-        JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "location")
+        let location = JsHeap.getByStringInvokingAccessors (JsHeap.globalThis()) (JsHeap.stringLiteral "location")
+        if JsHeap.hasException() then JsHeap.takeException() |> ignore
+        location
 
     let documentUrlGetter (_thisArg: JsHeap.Value) =
         locationComponent 1L
