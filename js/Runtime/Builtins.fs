@@ -14188,7 +14188,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 i0 <- i0 + 1L
 
             if found = 0L then
-                objDynMapSetFlags (Val (int32 (heapRef absPtr))) (Val (int32 liveNameStr)) desiredFlags |> ignore
+                objDynMapSetFlags (Val (int32 (heapRef absPtr))) (Val (int32 liveNameStr)) ((desiredFlags <<< 3) ||| 1L) |> ignore
                 3L
             elif foundEffectiveFlags = desiredFlags then
                 3L
@@ -14359,7 +14359,7 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                             if (descriptorFlags &&& 0x18L) = 0L then
                                 objDynMapSet (liveObjOff) (liveNameStr) (value) |> ignore
-                                objDynMapSetFlags (liveObjOff) (liveNameStr) descriptorFlags |> ignore
+                                objDynMapSetFlags (liveObjOff) (liveNameStr) ((descriptorFlags <<< 3) ||| 1L) |> ignore
                                 int64 jsTrue
                             else
                                 int64 jsFalse
@@ -14397,7 +14397,7 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                             else
                             if (descriptorFlags &&& 0x18L) = 0L && hasLiveDynMapEntriesAt rawAbsPtr then
                                 objDynMapSet (liveObjOff) (liveNameStr) (value) |> ignore
-                                objDynMapSetFlags (liveObjOff) (liveNameStr) descriptorFlags |> ignore
+                                objDynMapSetFlags (liveObjOff) (liveNameStr) ((descriptorFlags <<< 3) ||| 1L) |> ignore
                                 int64 jsTrue
                             else
                                 let mutable currentGlobalLiveOff = int64 (load32i(ctxAddr + globalThisOffset))
@@ -15540,7 +15540,7 @@ let createJsObjectDefinePropertyBuiltin
                 let isLarge = ((packedArr >>> 16) &&& 0xFFFFL) = 0xFFFFL
                 let companionRaw = int64 (load32i(arrAbs + (if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
                 if (companionRaw &&& 7L) = 0L && companionRaw <> 0L && load8i (companionRaw + QMarkers.heapBase()) = 2L then
-                    callIndirect3 objSetPropFlagsAddr companionRaw (load64i (ctxAddr + nameRootOffset)) arrayFlags |> ignore
+                    callIndirect3 objSetPropFlagsAddr companionRaw (load64i (ctxAddr + nameRootOffset)) ((arrayFlags <<< 3) ||| 1L) |> ignore
                 let arrayResult = load64i (ctxAddr + targetRootOffset)
                 store64i (ctxAddr + targetRootOffset) 0L |> ignore
                 store64i (ctxAddr + nameRootOffset) 0L |> ignore
@@ -15665,7 +15665,7 @@ let createJsObjectDefinePropertyBuiltin
                             objSetPropFlagsAddr
                             (load64i (ctxAddr + targetRootOffset))
                             (load64i (ctxAddr + nameRootOffset))
-                            flags
+                            ((flags <<< 3) ||| 1L)
                         |> ignore
                     let resultObj = load64i (ctxAddr + targetRootOffset)
                     store64i (ctxAddr + targetRootOffset) 0L |> ignore
@@ -15752,7 +15752,7 @@ let createJsObjectDefinePropertyBuiltin
                                         objSetPropFlagsAddr
                                         (int64 targetNow)
                                         (int64 nameNow)
-                                        (flags ||| 1L)
+                                        (((flags ||| 1L) <<< 3) ||| 1L)
                                     |> ignore
                                     objSetNamedObjectProp
                                         targetNow
@@ -15763,7 +15763,7 @@ let createJsObjectDefinePropertyBuiltin
                                         objSetPropFlagsAddr
                                         (int64 targetNow)
                                         (int64 nameNow)
-                                        flags
+                                        ((flags <<< 3) ||| 1L)
                                     |> ignore
                     let resultObj = load64i (ctxAddr + targetRootOffset)
                     store64i (ctxAddr + targetRootOffset) 0L |> ignore
@@ -16077,7 +16077,7 @@ let createJsObjectDescriptorBuiltins
                         dstBj <- dstBj + 1L
                     store32i(absPtr + 4L) (int32 newShapeId) |> ignore
                 else
-                    objDynMapSetFlags (Val (int32 (heapRef absPtr))) lookupName rawFlagsArg |> ignore
+                    objDynMapSetFlags (Val (int32 (heapRef absPtr))) lookupName ((rawFlagsArg <<< 3) ||| 1L) |> ignore
             (int64 targetObj)
 
         let patchLastPropertyFlagsRaw (targetObj: int64) (flags: int64) =
@@ -16408,7 +16408,7 @@ let createJsObjectDescriptorBuiltins
                     setOwnPropertyFlagsRaw
                         (Val (int32 (load64i (ctxAddr + targetRootOffset))))
                         (Val (int32 (load64i (ctxAddr + nameRootOffset))))
-                        flags
+                        ((flags <<< 3) ||| 1L)
                     |> ignore
                     let resultObj = load64i (ctxAddr + targetRootOffset)
                     store64i (ctxAddr + targetRootOffset) 0L |> ignore
@@ -16457,7 +16457,7 @@ let createJsObjectDescriptorBuiltins
                         setOwnPropertyFlagsRaw
                             (Val (int32 (load64i (ctxAddr + targetRootOffset))))
                             (Val (int32 (load64i (ctxAddr + nameRootOffset))))
-                            (flags ||| 1L)
+                            (((flags ||| 1L) <<< 3) ||| 1L)
                         |> ignore
                         objSetNamedObjectProp
                             (Val (int32 (load64i (ctxAddr + targetRootOffset))))
@@ -16467,7 +16467,7 @@ let createJsObjectDescriptorBuiltins
                         setOwnPropertyFlagsRaw
                             (Val (int32 (load64i (ctxAddr + targetRootOffset))))
                             (Val (int32 (load64i (ctxAddr + nameRootOffset))))
-                            flags
+                            ((flags <<< 3) ||| 1L)
                         |> ignore
                     let resultObj = load64i (ctxAddr + targetRootOffset)
                     store64i (ctxAddr + targetRootOffset) 0L |> ignore
