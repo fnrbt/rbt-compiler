@@ -11373,6 +11373,16 @@ let createBaselineNamedAccessBuiltins
                 internal_prop_set (map) (nameStr) (cellBits) |> ignore
             0L
 
+        /// CreateGlobalVarBinding (a script's `var` or function declaration): a global
+        /// object without the property gets it, undefined, writable, enumerable and not
+        /// configurable; an existing property is left as it is.
+        let baseline_global_var_create (nameStr: Val) =
+            let globalObj = load32i (contextBase() + globalThisOffset)
+            let flags = obj_get_prop_flags (globalObj) nameStr
+            if flags = int64 (mkSmi (-1)) then
+                objDefineOwnPropertyByNameFlags (globalObj) nameStr (Val jsUndefined) (Val jsUndefined) 3L |> ignore
+            0L
+
         // Return 0 for TDZ, 1 for const assignment, 2 for success.
         // Initialization is separate from assignment even for let without an
         // initializer; its value becomes undefined at its declaration.
@@ -11764,6 +11774,8 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let notAddr = origAddr "js_not"
     let realmIntrinsicsOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics * 8L
+    let toObjectIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.toObject
+    let sloppyGlobalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let functionHasInstanceIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.functionHasInstance
     let privateGetIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateGet
     let privateSetIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.privateSet
@@ -12066,6 +12078,46 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             let p = coerce_toNumeric a
             if coerce_isBigInt p then callIndirect1 bigNegate (int64 p)
             else callIndirect2 mulSlowOrig (int64 p) (int64 (mkSmi -1))
+
+        /// OrdinaryCallBindThis of a sloppy-mode function: undefined and null are the global
+        /// object, a primitive is ToObject of it (the realm's toObject), an object itself.
+        let js_sloppy_this (value: Val) =
+            let bits = int64 value
+            if bits = int64 jsUndefined || bits = int64 jsNull then int64 (load32i (contextBase() + sloppyGlobalThisOffset))
+            elif coerce_isObject (coerce_liveBits bits) then bits
+            else
+                // The argument list first: its allocation may collect, the realm is read after it.
+                let args = Arr.create 1L
+                Arr.set args 0L value
+                let array = Arr.finish args
+                let realm = coerce_liveBits (load64i (contextBase() + realmIntrinsicsOffset))
+                if coerce_heapTag realm <> 4L then int64 value
+                else
+                    let fn = coerce_liveBits (int64 (load32i (realm + QMarkers.heapBase() + 8L + toObjectIndex * 4L)))
+                    if (fn &&& 7L) <> 0L || fn = 0L then int64 value
+                    else callIndirect3 fnApplyAddr fn (int64 jsUndefined) (int64 array)
+
+        /// ToNumeric (the old value of a postfix `++` / `--`): a BigInt stays a BigInt,
+        /// anything else is ToNumber of its primitive.
+        let to_numeric (a: Val) =
+            if ((int64 a) &&& 7L) = 1L then int64 a
+            else
+                let p = coerce_toNumeric a
+                if coerce_isBigInt p then int64 p else callIndirect1 toNumberOrig (int64 p)
+
+        /// The value of `++x` / `x++`: ToNumeric(x) plus one of its own type (a BigInt
+        /// plus 1n: -(~x)). A Smi is done inline by the baseline word.
+        let js_increment (a: Val) =
+            let p = coerce_toNumeric a
+            if coerce_isBigInt p then callIndirect1 bigNegate (callIndirect1 bigNot (int64 p))
+            else callIndirect2 addSlowOrig (callIndirect1 toNumberOrig (int64 p)) (int64 (mkSmi 1))
+
+        /// The value of `--x` / `x--`: ToNumeric(x) minus one of its own type (a BigInt
+        /// minus 1n: ~(-x)).
+        let js_decrement (a: Val) =
+            let p = coerce_toNumeric a
+            if coerce_isBigInt p then callIndirect1 bigNot (callIndirect1 bigNegate (int64 p))
+            else callIndirect2 subSlowOrig (callIndirect1 toNumberOrig (int64 p)) (int64 (mkSmi 1))
 
         // ---- property keys ----
         /// A key that ToPropertyKey has to convert: an object, function, array or regexp

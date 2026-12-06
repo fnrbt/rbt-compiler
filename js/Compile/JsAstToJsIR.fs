@@ -61,6 +61,13 @@ type private LowerScope = {
     IsStrict: bool
     Ids: Identities
     Synthetics: ResizeArray<string>
+    /// The temporal dead zone, as far as it is static: the renamed `let` / `const`
+    /// bindings of this function whose declaration has not been lowered yet. A use
+    /// while lowering is textually before the declaration in the same activation of its
+    /// scope, so it throws (Intrinsic.TdzError). One set per function: a nested
+    /// function may run later and gets its own. Uses from closures and from later
+    /// `switch` cases are not checked.
+    Pending: System.Collections.Generic.HashSet<string>
 }
 
 let private sanitizeSyntheticPart (name: string) =
@@ -98,6 +105,20 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
         { scope with
             Bound = boundChild scope.Bound [] additional None ValueNone
             Lexical = lexical }
+
+/// Mark the block's own `let` / `const` declarations as in their dead zone (see Pending).
+let private markPending (body: AST.Stmt list) (scope: LowerScope) =
+    let rec visit stmts =
+        for stmt in stmts do
+            match stmt with
+            | AST.SLet(n,_) | AST.SConst(n,_) ->
+                match Map.tryFind n scope.Lexical with
+                | Some renamed -> scope.Pending.Add renamed |> ignore
+                | None -> ()
+            | AST.SSeq xs -> visit xs
+            | _ -> ()
+    visit body
+    scope
 
 let private freshSyntheticVar (scope: LowerScope) prefix =
     let name = scope.Ids.Synthetic prefix
@@ -365,6 +386,10 @@ let private intrinsicCall (intrinsic: AST.Intrinsic) (args: JIR.Expr list) : JIR
 /// the private-name intrinsics (never a property key: JIR.Private does not reach a tier).
 /// The runtime id of a private name is the value of the binding its class body declares
 /// (AST.privateNameBinding, allocated per class evaluation); `id` is only the parser's number.
+/// A use of a binding in its temporal dead zone (LowerScope.Pending).
+let private tdzError (name: string) =
+    intrinsicCall AST.TdzError [JIR.ELiteral(JIR.LString name)]
+
 let private privateId (scope: LowerScope) (id: int) = JIR.EVar(bindName scope (AST.privateNameBinding id))
 /// A read / write of a private member is one builtin call (Builtins js_private_get /
 /// js_private_set): a field is read or written in the object's hidden storage there, and
@@ -405,7 +430,10 @@ let private leaf sc = function
     | AST.EUndefined -> ValueSome(JIR.ELiteral JIR.LUndefined)
     | AST.EThis ->
         ValueSome(match sc.InArrow,sc.ThisAlias with true,Some n -> JIR.EVar n | _ -> JIR.EThis)
-    | AST.EVar n -> ValueSome(JIR.EVar(bindName sc n))
+    | AST.EVar n ->
+        let name = bindName sc n
+        if sc.Pending.Contains name then ValueSome(tdzError n)
+        else ValueSome(JIR.EVar name)
     | AST.EIntrinsic i -> ValueSome(JIR.EIntrinsic i)
     | AST.EPrivateSymbol i -> ValueSome(privateId sc i)
     | AST.ERegex(p,f) ->
@@ -438,7 +466,8 @@ type private LowerRequest =
     | FinishValues of LowerScope * int
     | FinishName of string
     | FinishVarAssignment of string * string
-    | FinishDeclaration of string * JIR.BindingKind * string voption
+    | FinishTdzAssignment of string
+    | FinishDeclaration of string * JIR.BindingKind * string voption * System.Collections.Generic.HashSet<string>
     | FinishSequence
     | FinishArray
     | FinishBuiltinCall of string
@@ -614,7 +643,9 @@ let private lowerAssignment r scope lhs rhs = seq {
     match lhs with
     | AST.EVar name ->
         yield Named(scope,name,rhs)
-        r.V <- JIR.EAssign(JIR.EVar(bindName scope name),r.V)
+        let target = bindName scope name
+        if scope.Pending.Contains target then r.V <- JIR.ESequence [r.V; tdzError name]
+        else r.V <- JIR.EAssign(JIR.EVar target,r.V)
     | AST.EProperty(obj,_) | AST.EIndex(obj,_) ->
         yield Value(scope,obj)
         let obj = r.V
@@ -658,17 +689,49 @@ let private lowerCompound r scope lhs op rhs = seq {
     | _ -> unsupported "unsupported compound assignment lhs: %A" lhs
 }
 
+/// `++x` / `--x`: the read, the update value (`EUnary(PreInc | PreDec, old)`: ToNumeric
+/// and one of the old value's own type, so `++s` of the string "5" is 6 and a BigInt
+/// stays one) and the write; the result is the new value.
+let private lowerPreUpdate r (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.Expr) = seq {
+    match inner with
+    | AST.EVar name ->
+        yield Value(scope,inner)
+        r.V <- JIR.EAssign(JIR.EVar(bindName scope name), JIR.EUnary(op, r.V))
+    | AST.EProperty(obj,_) | AST.EIndex(obj,_) ->
+        let objVar = JIR.EVar(freshSyntheticVar scope "compoundObj")
+        let keyVar =
+            match inner with
+            | AST.EIndex(_,AST.EPrivateSymbol _) -> None
+            | AST.EIndex _ -> Some(JIR.EVar(freshSyntheticVar scope "compoundKey"))
+            | _ -> None
+        yield Value(scope,obj)
+        let initObj = JIR.EAssign(objVar,r.V)
+        let mutable key = Unchecked.defaultof<JIR.PropertyKey>
+        let mutable initKey = None
+        match inner,keyVar with
+        | AST.EProperty(_,n),_ -> key <- JIR.Named n
+        | AST.EIndex(_,AST.EPrivateSymbol id),_ -> key <- JIR.Private id
+        | AST.EIndex(_,k),Some v ->
+            yield Value(scope,k)
+            initKey <- Some(JIR.EAssign(v,r.V)); key <- JIR.Computed v
+        | _ -> invalidOp "expected member"
+        let update = writeKey scope objVar key (JIR.EUnary(op,readKey scope objVar key))
+        r.V <- JIR.ESequence(match initKey with Some k -> [initObj;k;update] | None -> [initObj;update])
+    | _ -> unsupported "unsupported update lhs: %A" inner
+}
+
+/// `x++` / `x--`: the old value is ToNumeric of what was read, the new one its update
+/// value (see lowerPreUpdate); the result is the old value.
 let private lowerPostUpdate r (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.Expr) = seq {
     let oldName = freshSyntheticVar scope "postUpdateOld"
     let oldVar = JIR.EVar oldName
-    let one = JIR.ELiteral(JIR.LNumber 1.0)
-    let binOp =
+    let stepOp =
         match op with
-        | AST.PostInc -> AST.BinOp.Add
-        | AST.PostDec -> AST.BinOp.Sub
+        | AST.PostInc -> AST.PreInc
+        | AST.PostDec -> AST.PreDec
         | _ -> failwith "unreachable"
-    let numericOld value = JIR.EUnary(AST.Pos, value)
-    let updatedValue = JIR.EBinary(binOp, oldVar, one)
+    let numericOld value = JIR.EUnary(AST.ToNumeric, value)
+    let updatedValue = JIR.EUnary(stepOp, oldVar)
     match inner with
     | AST.EVar name ->
         let write = JIR.EAssign(JIR.EVar(bindName scope name), updatedValue)
@@ -874,8 +937,7 @@ let private leafCall scope callee args =
 
 let private lowerComplexValue r scope expr = seq {
     match expr with
-    | AST.EUnary(AST.PreInc,inner) -> yield! lowerCompound r scope inner AST.BinOp.Add (AST.ENumber 1.0)
-    | AST.EUnary(AST.PreDec,inner) -> yield! lowerCompound r scope inner AST.BinOp.Sub (AST.ENumber 1.0)
+    | AST.EUnary((AST.PreInc | AST.PreDec) as op,inner) -> yield! lowerPreUpdate r scope op inner
     | AST.EUnary((AST.PostInc | AST.PostDec) as op,inner) -> yield! lowerPostUpdate r scope op inner
     | AST.EUnary(AST.Delete,inner) ->
         // Strict code: a delete the object refuses (a non-configurable property) throws a
@@ -1004,8 +1066,10 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
             IsStrict = enclosingScope.IsStrict || hasUseStrict body
             Ids = enclosingScope.Ids
             Synthetics = syntheticVars
+            Pending = System.Collections.Generic.HashSet<string>()
         }
         |> withLexicalBindings directLexicalList
+        |> markPending body
     // A generator's parameter-binding statements are lowered on their own so that the
     // number of statements they become is known (FuncDef.PrologueLength).
     let splitPrologue = kind = JIR.FuncKind.Generator && prologueLength > 0 && prologueLength <= List.length body
@@ -1053,7 +1117,7 @@ let private lowerMany r scope stmt = seq {
 }
 
 let private lowerStatement r scope stmt = seq {
-    let blockScope b = withLexicalBindings (lexicalNamesInStmtList b) scope
+    let blockScope b = withLexicalBindings (lexicalNamesInStmtList b) scope |> markPending b
     match stmt with
     | AST.SVar _ | AST.SLet _ | AST.SConst _ | AST.SSyntheticDecl _ | AST.SExpr _ ->
         invalidOp "expected complex statement"
@@ -1134,6 +1198,7 @@ let private lowerStatement r scope stmt = seq {
                     Bound = boundChild scope.Bound [] [n] None ValueNone
                     Lexical = Map.add n name scope.Lexical }
                 |> withLexicalBindings (lexicalNamesInStmtList h)
+                |> markPending h
             yield Statements(hs,h)
             handler <- Some { Binding=Some name; Body=r.Body }
         yield Statements(sc,b)
@@ -1251,7 +1316,13 @@ let rec private runLowering initial : LowerResults =
                 | AST.EAssign(AST.EVar name,rhs) ->
                     let bound = bindName sc name
                     match leaf sc rhs with
+                    | ValueSome v when sc.Pending.Contains bound -> r.V <- JIR.ESequence [v; tdzError name]
                     | ValueSome v -> r.V <- JIR.EAssign(JIR.EVar bound,inferredName name v)
+                    | ValueNone when sc.Pending.Contains bound ->
+                        if spine.Count > boundary then push (FinishValues(sc,boundary))
+                        push (FinishTdzAssignment name)
+                        push (Value(sc,rhs))
+                        running <- false
                     | ValueNone ->
                         if spine.Count > boundary then push (FinishValues(sc,boundary))
                         push (FinishVarAssignment(name,bound))
@@ -1348,6 +1419,7 @@ let rec private runLowering initial : LowerResults =
         | FinishName n -> r.V <- inferredName n r.V
         | FinishVarAssignment(name,bound) ->
             r.V <- JIR.EAssign(JIR.EVar bound,inferredName name r.V)
+        | FinishTdzAssignment name -> r.V <- JIR.ESequence [r.V; tdzError name]
         | FinishSequence -> r.V <- JIR.ESequence r.Values
         | FinishArray -> r.V <- JIR.EArray r.Values
         | FinishBuiltinCall name -> r.V <- JIR.EBuiltinCall(name,r.Values)
@@ -1356,7 +1428,8 @@ let rec private runLowering initial : LowerResults =
         | FinishBlock -> r.S <- JIR.SBlock r.Body
         | FinishFunctionDecl name -> r.S <- JIR.SFunctionDecl(name,r.Fn)
         | FinishExportDefault -> r.S <- JIR.SExportDefault r.V
-        | FinishDeclaration(name,kind,infer) ->
+        | FinishDeclaration(name,kind,infer,pending) ->
+            pending.Remove name |> ignore
             let value = match infer with ValueSome n -> inferredName n r.V | ValueNone -> r.V
             r.S <- JIR.SVarDecl [{ Name=name; Kind=kind; Value=Some value }]
         | FinishExpressionStatement -> r.S <- JIR.SExpr r.V
@@ -1380,7 +1453,7 @@ let rec private runLowering initial : LowerResults =
         | FinishPosition position -> AST.StatementPositions.record r.S position
         | Statement(sc,AST.SBlock body) ->
             push FinishBlock
-            push (Statements(withLexicalBindings (lexicalNamesInStmtList body) sc,body))
+            push (Statements(withLexicalBindings (lexicalNamesInStmtList body) sc |> markPending body,body))
         | Statement(sc,AST.SSeq body) ->
             push FinishBlock
             push (Statements(sc,body))
@@ -1414,7 +1487,7 @@ let rec private runLowering initial : LowerResults =
                 match span.UsesThis, sc.ThisAlias with
                 | true, Some alias -> alias :: names
                 | _ -> names
-            let saved = { sc with Bound=bound; Synthetics=ResizeArray() }
+            let saved = { sc with Bound=bound; Synthetics=ResizeArray(); Pending=System.Collections.Generic.HashSet<string>() }
             let body = lazy (
                 let stmts = Parser.parseDeferredBody span
                 // Rebuilding class syntax can introduce hidden home-object
@@ -1422,7 +1495,7 @@ let rec private runLowering initial : LowerResults =
                 let newBindings =
                     syntheticNamesInStmtList stmts
                     |> Seq.filter (fun name -> not (List.contains name span.LexicalNames))
-                let concreteScope = withLexicalBindings newBindings saved
+                let concreteScope = withLexicalBindings newBindings saved |> markPending stmts
                 let lowered = (runLowering (Statements(concreteScope,stmts))).Body
                 prependSyntheticVarDecls saved.Synthetics lowered)
             r.S <- JIR.SDeferredBody(refs,body)
@@ -1447,14 +1520,16 @@ let rec private runLowering initial : LowerResults =
                 | _ -> JIR.BindingKind.Let,bindName sc n
             match init with
             | Some x ->
-                push (FinishDeclaration(name,kind,ValueSome n))
+                push (FinishDeclaration(name,kind,ValueSome n,sc.Pending))
                 values sc spine.Count (ValueSome x)
-            | None -> r.S <- JIR.SVarDecl [{ Name=name; Kind=kind; Value=None }]
+            | None ->
+                sc.Pending.Remove name |> ignore
+                r.S <- JIR.SVarDecl [{ Name=name; Kind=kind; Value=None }]
         | Statement(sc,AST.SConst(n,x)) ->
-            push (FinishDeclaration(bindName sc n,JIR.BindingKind.Const,ValueSome n))
+            push (FinishDeclaration(bindName sc n,JIR.BindingKind.Const,ValueSome n,sc.Pending))
             values sc spine.Count (ValueSome x)
         | Statement(sc,AST.SSyntheticDecl(n,x)) ->
-            push (FinishDeclaration(bindName sc n,JIR.BindingKind.Let,ValueNone))
+            push (FinishDeclaration(bindName sc n,JIR.BindingKind.Let,ValueNone,sc.Pending))
             values sc spine.Count (ValueSome x)
         | Statement(sc,AST.SExpr x) ->
             push FinishExpressionStatement
@@ -1485,6 +1560,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
             IsStrict = sourceType = AST.SourceType.Module || hasUseStrict program
             Ids = ids
             Synthetics = syntheticVars
+            Pending = System.Collections.Generic.HashSet<string>()
         }
         // Script lexical declarations live in the global declarative
         // environment, so their source names must survive lowering. Module and
