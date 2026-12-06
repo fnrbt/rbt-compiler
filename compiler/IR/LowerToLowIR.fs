@@ -881,8 +881,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
                     let setPrim = Low.javaScriptLowBuiltin "js_set_by_val"
+                    // A nullish receiver throws (PutValue's ToObject), as for a read.
+                    let coercible = coercibleReadWrapper ctx objAtom
                     // The set returns the value written (a JS value), which nothing reads.
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
+                    frames.Add(fun b -> coercible (Low.LetPrim(fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value), setPrim, [objAtom; keyAtom; valAtom], b))); cur <- body
                 | LLetJsNewArray(var, elems, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
@@ -1306,13 +1308,16 @@ let lowerProgramWithOptimizationContract
             match CoreToCFG.CaptureParamCounts.Current.TryGetValue(fLabel) with true, c -> c | _ -> 0
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0) - captureCount
         LoweringThread.FuncUserParamCounts.[f.Name] <- userParams
-        // Extract JS-visible name: source names keep their name, generated names
-        // (compiler-minted idents) have no JS-visible name.
+        // Extract JS-visible name: the one the front-end stated on the function's
+        // identifier (it survives renaming); otherwise source names keep their name and
+        // generated names (compiler-minted idents) have no JS-visible name.
         let jsName =
             match explicitFunctionNames.TryGetValue(fLabel) with
             | true, n -> n
             | false, _ ->
-                if Ident.isSource f.Name then Ident.name f.Name else ""
+                match Ident.functionName f.Name with
+                | ValueSome n -> n
+                | ValueNone -> if Ident.isSource f.Name then Ident.name f.Name else ""
         LoweringThread.FuncJsNames.[f.Name] <- jsName
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()

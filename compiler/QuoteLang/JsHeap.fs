@@ -51,6 +51,10 @@ let js_bigint_from_string (_text: Value) : Value = failwith "QuoteLang marker"
 let bi_string (_value: Value) (_radix: int64) : Value = failwith "QuoteLang marker"
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let bi_float_bits (_value: Value) : int64 = failwith "QuoteLang marker"
+/// 0 = extensible, 1 = not extensible, 2 = an array whose elements are sealed, 3 = an
+/// array whose elements are frozen (Object.preventExtensions / seal / freeze).
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let obj_integrity_level (_value: Value) : int64 = failwith "QuoteLang marker"
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let bi_truncate (_value: Value) (_width: int64) (_signed: bool) : Value = failwith "QuoteLang marker"
 
@@ -258,13 +262,27 @@ module IteratorIntrinsic =
     let createDynamicFunction = 38L
     /// Throws the SyntaxError of the last failed dynamic function compilation.
     let dynamicFunctionSyntaxThrower = 39L
+    /// definePropertyValidate(obj, key, desc, throwOnReject) (LangIntrinsicsRuntime): the
+    /// checks ValidateAndApplyPropertyDescriptor makes against an existing non-configurable
+    /// property. true: the definition may go ahead; false (or a TypeError) otherwise.
+    let definePropertyValidate = 40L
+    /// copyDataProperties(target, source) -> target: object spread `{...source}`
+    /// (CopyDataProperties: own enumerable keys defined on target, never set).
+    let copyDataProperties = 41L
+    /// objectLiteralProto(target, value) -> target: an object literal's `__proto__: value`
+    /// (an object or null becomes target's [[Prototype]], anything else is ignored).
+    let objectLiteralProto = 42L
+    /// strictFailure(this = reason, key, obj): throws the TypeError of a strict-mode
+    /// assignment or delete the object refused (reason: obj_set_strict_reason's, 6 a
+    /// delete of a non-configurable property).
+    let strictFailure = 43L
     /// Destructuring (ForOfRuntime / LangIntrinsicsRuntime; Ast.Intrinsic.DestructOpen ...).
-    let destructOpen = 40L
-    let destructStep = 41L
-    let destructRest = 42L
-    let destructClose = 43L
-    let copyDataExcluding = 44L
-    let count = 45L
+    let destructOpen = 44L
+    let destructStep = 45L
+    let destructRest = 46L
+    let destructClose = 47L
+    let copyDataExcluding = 48L
+    let count = 49L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -296,6 +314,9 @@ let symbolToKeyCellAddress = fnMetaCellAddress + 16L
 /// (0 until published).
 let arrayPrototypeCellAddress = fnMetaCellAddress + 24L
 let hiddenSlotSetCellAddress = fnMetaCellAddress + 32L
+/// + 40 holds that of `obj_set_inherited` (the prototype-chain part of [[Set]] for a
+/// function or an array receiver), which obj_set_prop, compiled before it, calls.
+let inheritedSetCellAddress = fnMetaCellAddress + 40L
 
 /// Fixed native address of the process-local number-formatting block (not heap, not part
 /// of a snapshot; allocated by Js.Runtime.NumberFormat, published by BuiltinRegistry):
@@ -388,6 +409,14 @@ let dynamicFunctionPart (_kind: int64) (_text: Value) : int64 = failwith "QuoteL
 let compileDynamicFunction (_scopeCount: Value) (_syntaxThrower: Value) : Value = failwith "QuoteLang marker"
 /// The message of the last failed dynamic function compilation.
 let dynamicFunctionError () : Value = failwith "QuoteLang marker"
+/// The JS frames that are running, innermost first, as the lines that follow the first
+/// line of an Error's `stack` ("\n    at f (url:line:col)"...); "" when none is known.
+let captureStackFrames () : Value = failwith "QuoteLang marker"
+/// The frames of the place where the engine last threw one of its pre-built errors,
+/// in the form of captureStackFrames.
+let engineErrorFrames () : Value = failwith "QuoteLang marker"
+/// The URL the errors of the next page script name (a string; "" none).
+let setScriptUrl (_url: Value) : int64 = failwith "QuoteLang marker"
 /// Execute a classic script in the current JS world. The source is a consumed
 /// UTF-8 HostBuffer chain id, not a JS reference crossing the host boundary.
 /// Compilation failure calls errorFactory only on failure, storing its SyntaxError
@@ -450,6 +479,10 @@ module HiddenSlot =
     /// subclass instance, Object.setPrototypeOf): in the hidden storage of the array's
     /// expando companion. Empty (undefined) means Array.prototype; null is stored as null.
     let arrayPrototype = 217L
+    /// A function whose intrinsic `name` (bit 1) / `length` (bit 2) was deleted: a Smi
+    /// in the hidden storage of its companion. The intrinsic value is then no own
+    /// property (fn_meta is not consulted for it).
+    let fnIntrinsicDeleted = 218L
     /// Private constructor implementation; not an observable function property.
     let constructImplementation = 208L
     /// Private [realm, instance] brand on an exported Wasm ArrayBuffer. The

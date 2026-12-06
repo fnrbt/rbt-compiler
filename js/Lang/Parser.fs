@@ -833,6 +833,15 @@ type private PatternLowering = {
     NeedsGuard: bool
 }
 
+/// IsAnonymousFunctionDefinition: a function, arrow or class expression without a name
+/// (a class expression without a name is the wrapper `classExpression` makes).
+let private isAnonymousFunctionDefinition (expr: Expr) =
+    match expr with
+    | EFunction(None,_,_) | EAsyncFunction(None,_,_) | EGeneratorFunction(None,_,_)
+    | EArrowFunction _ | EAsyncArrowFunction _ -> true
+    | ECall(EArrowFunction([p],_),[EString ""]) -> p = ClassExpressionName
+    | _ -> false
+
 /// A binding pattern being parsed (`parseBindingPattern`).
 type private BindingPatternFrame = {
     IsArray: bool
@@ -1256,7 +1265,7 @@ and private parseObjectLiteral state = parseProduction {
                 add (fun () -> if name = "get" then PropGetter key else PropSetter key) value
             elif matchTok state TColon then
                 let! value = parseLiteralElement state
-                add (fun () -> PropName name) value
+                add (fun () -> if name = "__proto__" then PropProto else PropName name) value
             elif check state TLParen then
                 let! value = parseMethodValue state propStart EFunction
                 add (fun () -> PropName name) value
@@ -1300,7 +1309,8 @@ and private parseArrayLiteral state = parseProduction {
 }
 
 and private parseMethodValue state start constructor =
-    parseFunctionValue state start None true constructor
+    // A method is no constructor: it has no own `prototype`, `arguments` or `caller`.
+    parseFunctionValue state start None true (fun (name, parameters, body) -> constructor(name, parameters, FunctionInfo.methodStmt :: body))
 
 and private parseFunctionValue state start name uniqueParameters constructor =
     parseFunctionHeaderScope state name false (fun () -> parseTask {
@@ -1869,6 +1879,13 @@ and private lowerPattern state (site: int) (targets: PatternTargets) (pattern: E
                 | EAssign(inner, defaultExpr) ->
                     // The read happens inside the target's assignment, after its reference.
                     if arrayDepth > 0 then needsGuard <- true
+                    // An anonymous function or class default of a name takes the name
+                    // (NamedEvaluation).
+                    let defaultExpr =
+                        match inner with
+                        | EVar name when isAnonymousFunctionDefinition defaultExpr ->
+                            intrinsicCall NamedEvaluation [EString name; defaultExpr]
+                        | _ -> defaultExpr
                     let valueTmp = fresh ()
                     pending.Push(PutTarget(
                         inner,
@@ -1932,6 +1949,9 @@ and private lowerPattern state (site: int) (targets: PatternTargets) (pattern: E
                     | PropName name ->
                         pending.Push(ObjectProps(sourceExpr, rest, EString name :: keys))
                         pending.Push(PutTarget(target, EProperty(sourceExpr, name)))
+                    | PropProto ->
+                        pending.Push(ObjectProps(sourceExpr, rest, EString "__proto__" :: keys))
+                        pending.Push(PutTarget(target, EProperty(sourceExpr, "__proto__")))
                     | PropExpr keyExpr ->
                         // The key is evaluated before the target's reference.
                         let keyTmp = fresh ()
@@ -2384,7 +2404,13 @@ and private parseStatementList state close trackDirectives =
                     strictDirective <- true
                     state.Strict <- true
             | _ -> directives <- false
-        match stmt with Some s -> statements.Add(if isStrict then SUseStrict else s) | None -> ()
+        match stmt with
+        | Some s ->
+            if isStrict then statements.Add SUseStrict
+            else
+                statements.Add s
+                recordStatementPosition state start s
+        | None -> ()
     let rec more () =
         let mutable pending = ValueNone
         while pending.IsNone && not (check state close) && not (atEnd state) do
@@ -2418,8 +2444,15 @@ and private parseFunctionBody state expressionBody = parseTask {
         state.Declarations <- DeclarationRegion(null,state.Header,false)
         if expressionBody then
             let mark = state.GuardRecords.Count
+            let start = state.Pos
             let! expr = parseAssignment state
-            let body = match tryTree expr with Some e -> [SReturn(Some e)] | None -> []
+            let body =
+                match tryTree expr with
+                | Some e ->
+                    let stmt = SReturn(Some e)
+                    recordStatementPosition state start stmt
+                    [stmt]
+                | None -> []
             let body = guardConciseBody state mark body
             state.Declarations <- outer
             return struct(body,false)
@@ -2489,6 +2522,15 @@ and private parseFunctionBody state expressionBody = parseTask {
                 traceDeferredBody "admitted" span
             return if outerSummary then [] else [SDeferredBody span]
 }
+/// Record where statement `stmt` starts: at token `start` (StatementPositions).
+and private recordStatementPosition state (start: int) (stmt: Stmt) =
+    match stmt with
+    | SEmpty | SUseStrict | SDeferredBody _ -> ()
+    | _ when start < 0 || start >= state.Tokens.Length -> ()
+    | _ ->
+        if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
+        let token = state.Tokens.[start]
+        StatementPositions.record stmt (SourcePosition(state.SourceId, token.Line, token.Column))
 and private emitStmt state build : Stmt option =
     if summarizing state then None else Some(build ())
 /// A statement; one whose expressions left iterator records to close on an abrupt
@@ -3249,13 +3291,13 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 let value = defaultArg value EUndefined
                 let init =
                     match privateSymId with
-                    | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); value])
+                    | Some id -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); value; EBool false])
                     | None -> fun (target: Expr) -> SExpr(EAssign(EProperty(target, actualName), value))
                 // A static field is defined on the constructor (CreateDataPropertyOrThrow), not
                 // assigned: it replaces the class's own non-writable `name` / `length`.
                 let init =
                     match privateSymId with
-                    | None when isStatic -> fun (target: Expr) -> SExpr(intrinsicCall DefineData [target; EString actualName; value])
+                    | None when isStatic -> fun (target: Expr) -> SExpr(intrinsicCall DefineData [target; EString actualName; value; EBool false])
                     | _ -> init
                 if isStatic then staticFields <- staticFields @ [init]
                 else instanceFields <- instanceFields @ [init]
@@ -3264,7 +3306,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             if eager then
                 // Class code is strict: a method called without a receiver sees `this`
                 // undefined, not the global object.
-                let body' = if actualName = "constructor" then body' else SUseStrict :: body'
+                let body' = if actualName = "constructor" then body' else SUseStrict :: FunctionInfo.methodStmt :: body'
                 if privateSymId.IsSome then
                     // Private method or accessor: kept in the object's (or for a static one,
                     // the class's) hidden storage, see Intrinsic.PrivateDefine.
@@ -3322,7 +3364,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             [ for id in ids do
                 let ofKind k = members |> List.tryPick (fun (i, kind, f) -> if i = id && kind = k then Some f else None)
                 match ofKind 0 with
-                | Some fn -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); fn])
+                | Some fn -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); fn; EBool true])
                 | None ->
                     let getter = defaultArg (ofKind 1) EUndefined
                     let setter = defaultArg (ofKind 2) EUndefined
@@ -3416,7 +3458,11 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 let funcExpr =
                     if generatorComputedMethods.Contains index then EGeneratorFunction(None, parameters, body')
                     else EFunction(None, parameters, body')
-                memberGroup inStatic false keyExpr funcExpr EUndefined)
+                // Bit 3 (MemberKind.nameFromKey): the method takes its `name` from the
+                // computed key at runtime (SetFunctionName).
+                match memberGroup inStatic false keyExpr funcExpr EUndefined with
+                | ENumber kind :: rest -> ENumber(float (int kind ||| 8)) :: rest
+                | group -> group)
             |> List.concat
 
         // Static members live on the constructor. `this` inside one is the constructor it
@@ -3630,7 +3676,7 @@ let private parseSource defaultDefer inheritedStrict moduleUrl (input: string) :
             input.Length state.DeferredBodies state.DeferredBodyUnits
     if not state.UsesImportMeta then program
     else
-        let metadata = intrinsicCall DefineData [EBuiltinCall("obj_create", [ENull]); EString "url"; EString moduleUrl.Value]
+        let metadata = intrinsicCall DefineData [EBuiltinCall("obj_create", [ENull]); EString "url"; EString moduleUrl.Value; EBool false]
         afterDirectives [SSyntheticDecl("%importMeta", metadata)] program
 
 let parsePage defaultDefer input = parseSource defaultDefer false ValueNone input

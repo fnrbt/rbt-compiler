@@ -284,14 +284,14 @@ let private lowerLiteral = function
 let private callThisArg = globalThis ()
 
 /// Keep the value, not an expression that the HL flattener can evaluate after
-/// subsequent operands' statements (e.g. `x + (x = 3)` or a computed setter).
-let private withOperand ctx value next =
+/// subsequent operands' statements (e.g. `x + (x = 3)`, a computed setter, or the
+/// read of `o.x += f()`, which throws for a nullish `o` before `f` runs).
+let private withOperand (_ctx: LowerCtx) value next =
     match value with
     | HL.Lit _ -> next value
-    | _ when ctx.FromBaseline ->
+    | _ ->
         let saved = fresh "operand"
         HL.Let([saved], value, next (HL.Var saved))
-    | _ -> next value
 
 let private arrayOfOperands ctx items =
     if not ctx.FromBaseline then HL.JsNewArray items else
@@ -409,13 +409,12 @@ let private optLower f = function
 
 // Allocate the temporary before visiting the next operand. Wrapping the
 // finished operation is independent of the number of children below it.
-let private saveOperand ctx value =
+let private saveOperand (_ctx: LowerCtx) value =
     match value with
     | HL.Lit _ -> value, (fun body -> body)
-    | _ when ctx.FromBaseline ->
+    | _ ->
         let temp = fresh "operand"
         HL.Var temp, (fun body -> HL.Let([temp], value, body))
-    | _ -> value, (fun body -> body)
 
 /// The JsIR API also accepts a separately built receiver equal to the read's
 /// base. Compare structurally, without asking generated equality to descend
@@ -514,6 +513,18 @@ let private sameReceiver (facts: System.Collections.Generic.Dictionary<ReceiverP
         else facts.[root] <- false
         equal
 
+/// The function's own body reads `this` (an arrow's `this` is an alias the
+/// enclosing function binds, so nested functions are not entered).
+let private readsOwnReceiver body =
+    let mutable reads = false
+    Walk.run (Walk.body body) (fun push node ->
+        match node with
+        | Walk.Expression EThis -> reads <- true
+        | Walk.Expression(EFunction _) | Walk.Statement(SFunctionDecl _) -> ()
+        | _ -> Walk.children push node
+        true) |> ignore
+    reads
+
 let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = lower {
     match expr with
     | ELiteral lit -> return lowerLiteral lit
@@ -533,7 +544,9 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
             | _ ->
                 let! value = lowerExpr ctx v
                 match k with
-                | Named name -> return HL.JsPropSet(obj,name,value)
+                // A literal's member is defined (CreateDataPropertyOrThrow), never set:
+                // a setter or a read-only property up the prototype chain plays no part.
+                | Named name -> return builtin "obj_define_own_data_by_name" [obj; HL.Lit(HL.LString name); value]
                 | Private pid -> return HL.JsPropSetDyn(obj,HL.Lit(HL.LFloat(float pid)),value)
                 | Computed _ -> return failwith "computed key handled above" })
         // An object literal's [[Prototype]] is %Object.prototype% (the context's, not a
@@ -552,7 +565,7 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
             let obj, wrap = saveOperand ctx obj
             let! value = lowerExpr ctx k
             return wrap (HL.JsPropGetDyn(obj,value))
-    | EWrite(baseExpr, key, value, _) ->
+    | EWrite(baseExpr, key, value, isStrict) ->
         let! obj = lowerExpr ctx baseExpr
         match key with
         | Private pid ->
@@ -561,22 +574,41 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
         | Named name ->
             let obj, wrap = saveOperand ctx obj
             let! v = lowerExpr ctx value
-            return wrap (withOperand ctx v (fun v -> HL.JsPropSet(obj,name,v)))
+            // Strict code: a store OrdinarySet would refuse throws, checked once the
+            // value is evaluated (Builtins js_strict_set_check).
+            let store v =
+                if isStrict then HL.Seq(builtin "js_strict_set_check" [obj; HL.Lit(HL.LString name)], HL.JsPropSet(obj,name,v))
+                else HL.JsPropSet(obj,name,v)
+            return wrap (withOperand ctx v store)
         | Computed k ->
             let obj, wrapObj = saveOperand ctx obj
             let! k = lowerExpr ctx k
             let k, wrapKey = saveOperand ctx k
             let! v = lowerExpr ctx value
-            return wrapObj (wrapKey (withOperand ctx v (fun v -> HL.JsPropSetDyn(obj,k,v))))
+            let store v =
+                if isStrict then HL.Seq(builtin "js_strict_set_check" [obj; k], HL.JsPropSetDyn(obj,k,v))
+                else HL.JsPropSetDyn(obj,k,v)
+            return wrapObj (wrapKey (withOperand ctx v store))
     | EDelete(baseExpr, key) ->
         let! obj = lowerExpr ctx baseExpr
+        // `delete` of a property of undefined / null is a TypeError (ToObject of the
+        // base), as on the baseline tier; a read of the nullish base throws it.
+        let requireObject (obj: HL.Expr) deletion =
+            HL.IfTaggedBool(
+                HL.JsOp(Js.IR.Types.JsEq, [obj; HL.Lit HL.LNull]),
+                HL.JsPropGet(obj, "delete"),
+                deletion)
         match key with
-        | Named name -> return builtin "obj_delete_by_name" [obj;HL.Lit(HL.LString name)]
+        // [[Delete]] as the baseline tier does it (configurability, global var records).
+        | Named name ->
+            let obj, wrap = saveOperand ctx obj
+            return wrap (requireObject obj (builtin "reflect_delete_property" [obj;HL.Lit(HL.LString name)]))
         | Private pid -> return builtin "obj_delete_by_key" [obj;HL.Lit(HL.LFloat(float pid))]
         | Computed k ->
             let obj, wrap = saveOperand ctx obj
             let! k = lowerExpr ctx k
-            return wrap (builtin "obj_delete_by_key" [obj;k])
+            let k, wrapKey = saveOperand ctx k
+            return wrap (wrapKey (requireObject obj (builtin "reflect_delete_property" [obj;k])))
     | ECall(target, receiver, args, kind, _) -> return! lowerCall ctx target receiver args kind
     | EBuiltinCall(name,args) ->
         let! args = mapLower (lowerExpr ctx) args
@@ -681,8 +713,9 @@ and private lowerCall ctx target thisArg args kind = lower {
                 match target, ctx.WithScopes with
                 | EVar name, _ :: _ when not (isLexical ctx name) ->
                     lower.Return(chooseWith ctx.WithScopes name HL.Var (fun () -> callThisArg))
-                | _ when ctx.FromBaseline -> lower.Return(HL.Lit HL.LUndefined)
-                | _ -> lower.Return callThisArg
+                // A plain call passes undefined; a sloppy-mode callee substitutes the
+                // global object at its entry (lowerFuncDef), a strict one keeps it.
+                | _ -> lower.Return(HL.Lit HL.LUndefined)
             | _, Some thisExpr -> lowerExpr ctx thisExpr
             | _ -> lower.Return callThisArg
         // Calls go through the runtime's generic fn_apply:
@@ -929,28 +962,36 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
         match fn.RestParameter with
         | Some rest -> HL.Let([id rest], restParameterArray fn.Parameters.Length, bodyExpr)
         | None -> bodyExpr
+    // OrdinaryCallBindThis: a sloppy-mode function sees the global object for an
+    // undefined or null receiver; a strict one (a "use strict" directive of its own or
+    // of an enclosing scope: fn.IsStrict) sees the receiver as passed.
+    let receiverParam, bodyExpr =
+        if not fn.IsStrict && readsOwnReceiver fn.Body then
+            let incoming = fresh "incomingThis"
+            let raw = HL.Var incoming
+            let actual =
+                HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), raw)
+            incoming, HL.Let([id "this"], actual, bodyExpr)
+        else id "this", bodyExpr
     // Every JS function takes a receiver; that is stated here, as data.
-    let paramIds = HL.Params.withThis (id "this") (fn.Parameters |> List.map id)
+    let paramIds = HL.Params.withThis receiverParam (fn.Parameters |> List.map id)
     let restId : Ident option = None
+    // The JS-visible name (the declared one, else the inferred one) is stated on the
+    // binder as data: a pass that renames the binder keeps it.
+    let visibleName = Js.Compile.JsIR.jsVisibleName fn |> Option.defaultValue ""
     match fn.Name with
     | Some name ->
-        return HL.LetRec([id name, paramIds, restId, bodyExpr], HL.Var(id name))
+        return HL.LetRec([withFunctionName visibleName (id name), paramIds, restId, bodyExpr], HL.Var(id name))
     | None ->
         // The anonymous-function label is the canonical JsIR name (FuncId based),
         // so the CPS tier names the same function the baseline does.
         //
-        // `fn.InferredName` is deliberately NOT consulted here. On this tier a
-        // function's JS-visible name IS its Ident — LowerToLowIR.funcJsNames reads
-        // the *source* namespace of the ident and nothing else — so honouring the
-        // inferred name would mean handing the function a source ident, which (this
-        // being a LetRec) would also bind that name recursively over its body.
-        // SetFunctionName does no such binding, so that would shadow a real variable
-        // to buy a name. It would buy nothing anyway: this pipeline currently drops
-        // every function name, `function decl() {}` included (measured: `fn.name` is
-        // undefined for declarations too under JS_JSIR_HL_FRONTEND=1). Giving the
-        // CPS tier working names is a separate fix, below HL, and when it lands the
-        // inferred name is already on the FuncDef node waiting for it.
-        let anonName = genStated (Js.Compile.JsIR.canonicalFunctionName fn) Js.IR.Types.ValueKind.Value
+        // The inferred name is stated on the generated binder (Ident.FunctionName), not
+        // made its identifier: a source identifier would also bind that name over the
+        // body (this being a LetRec) and shadow a real variable.
+        let anonName =
+            genStated (Js.Compile.JsIR.canonicalFunctionName fn) Js.IR.Types.ValueKind.Value
+            |> withFunctionName visibleName
         return HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
 }
 
@@ -1199,11 +1240,14 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
             let lenTmp = fresh "iterLen"
             let idxTmp = fresh "iterIdx"
             let valueTmp = fresh "iterValue"
+            let sourceTmp = fresh "iterSource"
             let! source = lowerExpr ctx sourceExpr
-            let keys = builtin "obj_keys_enum_proto" [source]
+            let keys = builtin "obj_keys_enum_proto" [HL.Var sourceTmp]
             let! assign = lowerAssignTargetValue ctx loopTarget (HL.Var valueTmp)
             let! iteration = iteration ()
+            // A key deleted before it is reached is not visited ([[HasProperty]]).
             return
+                HL.Let([sourceTmp], source,
                 HL.Let(
                     [itemsTmp],
                     keys,
@@ -1222,11 +1266,13 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
                                         HL.seqList [
                                             HL.Set(valueTmp, HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp))
                                             HL.Set(idxTmp, HL.JsOp(Js.IR.Types.JsAdd, [HL.Var idxTmp; one]))
-                                            assign
-                                            iteration
+                                            HL.IfTaggedBool(
+                                                builtin "js_in" [HL.Var valueTmp; HL.Var sourceTmp],
+                                                HL.seqList [assign; iteration],
+                                                HL.Lit HL.LUndefined)
                                             HL.Continue 0
                                         ],
-                                        HL.Break(0, [])))))))
+                                        HL.Break(0, []))))))))
         | IterationKind.ForOf, Some loopTarget, Some sourceExpr ->
             return! lowerForOf ctx labels loopTarget sourceExpr body
         | _ ->

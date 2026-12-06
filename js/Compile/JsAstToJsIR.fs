@@ -181,7 +181,11 @@ let private bodyNeedsArrowThisCapture body =
                 exprs capture args; expr capture fn
             | AST.ENew(fn,args) -> exprs (d || spread args) args; expr d fn
             | AST.EObject props ->
-                let capture = d || (props |> List.exists (function (AST.PropSpread | AST.PropGetter _ | AST.PropSetter _),_ -> true | _ -> false))
+                let capture =
+                    // A member lowerObject turns into an intrinsic call (isLiteralMember).
+                    d || (props |> List.exists (function
+                        | (AST.PropSpread | AST.PropGetter _ | AST.PropSetter _ | AST.PropProto | AST.PropExpr _),_ -> true
+                        | _ -> false))
                 push (Props(capture,props))
             | AST.EArray xs -> exprs (d || spread xs) xs
             | AST.EComma xs | AST.EBuiltinCall(_,xs) | AST.ETemplateLiteral(_,xs) -> exprs d xs
@@ -328,16 +332,21 @@ let private realizeBoundNames forEval source =
 let private hasSpreadArgs (args: AST.Expr list) =
     args |> List.exists (function | AST.ESpread _ -> true | _ -> false)
 
-let private hasObjectSpread (props: (AST.PropKey * AST.Expr) list) =
-    props |> List.exists (fun (k, _) -> match k with | AST.PropSpread -> true | _ -> false)
+/// An anonymous function definition: under a computed key it takes its `name` from the
+/// key at runtime (SetFunctionName; LangIntrinsicsRuntime.defineData).
+let private isAnonymousFunctionDefinition = function
+    | AST.EFunction(None,_,_) | AST.EAsyncFunction(None,_,_) | AST.EGeneratorFunction(None,_,_)
+    | AST.EArrowFunction _ | AST.EAsyncArrowFunction _ -> true
+    | _ -> false
 
-let private hasObjectAccessor (props: (AST.PropKey * AST.Expr) list) =
-    props
-    |> List.exists (fun (k, _) ->
-        match k with
-        | AST.PropGetter _
-        | AST.PropSetter _ -> true
-        | _ -> false)
+/// A member JIR.EObject holds: EObject's members are data properties defined under a
+/// literal name (never set: no setter or read-only property up the prototype chain is
+/// consulted). A computed key, a spread, an accessor and `__proto__: v` (the parser's
+/// PropProto) go through lowerObject.
+let private isLiteralMember (key: AST.PropKey) =
+    match key with
+    | AST.PropName _ -> true
+    | _ -> false
 
 /// A call of an engine intrinsic: the function in its runtime-context slot, called
 /// with `this` = undefined. Not a name lookup.
@@ -370,7 +379,7 @@ let private readKey scope (obj: JIR.Expr) (key: JIR.PropertyKey) =
 let private writeKey scope (obj: JIR.Expr) (key: JIR.PropertyKey) (value: JIR.Expr) =
     match key with
     | JIR.Private id -> privateWrite scope obj id value
-    | _ -> JIR.EWrite(obj,key,value,true)
+    | _ -> JIR.EWrite(obj,key,value,scope.IsStrict)
 
 /// [[Call]] with an argument array, by builtin address: the code `Reflect.apply`
 /// and `Function.prototype.apply` run.
@@ -439,6 +448,8 @@ type private LowerRequest =
     | FinishFunctionDecl of string
     | FinishExportDefault
     | FinishExpressionStatement
+    /// Give the statement just lowered (r.S) the source position of the one it lowers.
+    | FinishPosition of AST.SourcePosition
     | Resume of IEnumerator<LowerRequest>
 
 type private LowerResults = {
@@ -508,9 +519,9 @@ let private lowerMembers r scope props = seq {
 }
 
 let private lowerObject r scope props = seq {
-    let plain (k,_) = match k with AST.PropName _ | AST.PropExpr _ -> true | _ -> false
-    let named (k,_) = match k with AST.PropName _ -> true | _ -> false
-    let copy a b = JIR.EBuiltinCall("js_object_assign",[a;b])
+    let plain (k,_) = isLiteralMember k
+    let named (k,_) = isLiteralMember k
+    let copy a b = intrinsicCall AST.CopyDataProperties [a;b]
     let undef = JIR.ELiteral JIR.LUndefined
     let leading,tail = splitLeading plain props
     yield! lowerMembers r scope leading
@@ -532,7 +543,12 @@ let private lowerObject r scope props = seq {
             yield Value(scope,key)
             let key = r.V
             yield Value(scope,v)
-            acc <- intrinsicCall AST.DefineData [acc;key;r.V]
+            let nameFromKey = JIR.ELiteral(JIR.LBool(isAnonymousFunctionDefinition v))
+            acc <- intrinsicCall AST.DefineData [acc;key;r.V;nameFromKey]
+            rest <- xs
+        | (AST.PropProto,v)::xs ->
+            yield Value(scope,v)
+            acc <- intrinsicCall AST.ObjectLiteralProto [acc;r.V]
             rest <- xs
         | (AST.PropName _,_)::_ ->
             let run,xs = splitLeading named rest
@@ -669,7 +685,7 @@ let private lowerPostUpdate r (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.
         r.V <- JIR.ESequence [
             JIR.EAssign(objVar, r.V)
             JIR.EAssign(oldVar, numericOld (JIR.ERead(objVar, JIR.Named name, false)))
-            JIR.EWrite(objVar, JIR.Named name, updatedValue, true)
+            JIR.EWrite(objVar, JIR.Named name, updatedValue, scope.IsStrict)
             oldVar
         ]
     | AST.EIndex(obj, AST.EPrivateSymbol id) ->
@@ -694,7 +710,7 @@ let private lowerPostUpdate r (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.
             JIR.EAssign(objVar, obj)
             JIR.EAssign(keyVar, r.V)
             JIR.EAssign(oldVar, numericOld (JIR.ERead(objVar, JIR.Computed keyVar, false)))
-            JIR.EWrite(objVar, JIR.Computed keyVar, updatedValue, true)
+            JIR.EWrite(objVar, JIR.Computed keyVar, updatedValue, scope.IsStrict)
             oldVar
         ]
     | _ -> unsupported "unsupported post-update lhs: %A" inner
@@ -750,6 +766,9 @@ let private lowerCall r scope callee args = seq {
             yield CollectValues(scope,args)
             r.V <- JIR.ECall(fn,Some receiver,r.Values,JIR.CallKind.Plain,false)
     | AST.EIntrinsic AST.CallWithThis,_ -> unsupported "Intrinsic.CallWithThis needs a callee and a receiver"
+    | AST.EIntrinsic AST.NamedEvaluation,[AST.EString name;definition] ->
+        yield Named(scope,name,definition)
+    | AST.EIntrinsic AST.NamedEvaluation,_ -> unsupported "Intrinsic.NamedEvaluation needs a name and a definition"
     | AST.EIndex(obj,AST.EPrivateSymbol i),_ ->
         // obj.#m(args): the receiver is evaluated once, then the member read, then the
         // arguments.
@@ -859,17 +878,24 @@ let private lowerComplexValue r scope expr = seq {
     | AST.EUnary(AST.PreDec,inner) -> yield! lowerCompound r scope inner AST.BinOp.Sub (AST.ENumber 1.0)
     | AST.EUnary((AST.PostInc | AST.PostDec) as op,inner) -> yield! lowerPostUpdate r scope op inner
     | AST.EUnary(AST.Delete,inner) ->
+        // Strict code: a delete the object refuses (a non-configurable property) throws a
+        // TypeError (the realm's strictFailure, reason 6).
+        let strictDelete (deletion: JIR.Expr) (obj: JIR.Expr) (key: JIR.Expr) =
+            if not scope.IsStrict then deletion
+            else
+                let fail = JIR.ECall(intrinsicFunction AST.StrictFailure, Some(JIR.ELiteral(JIR.LNumber 6.0)), [key; obj], JIR.CallKind.Plain, false)
+                JIR.EConditional(deletion, JIR.ELiteral(JIR.LBool true), fail)
         match inner with
         | AST.EProperty(obj,n) ->
             yield Value(scope,obj)
-            r.V <- JIR.EDelete(r.V,JIR.Named n)
+            r.V <- strictDelete (JIR.EDelete(r.V,JIR.Named n)) r.V (JIR.ELiteral(JIR.LString n))
         | AST.EIndex(_,AST.EPrivateSymbol _) ->
             failwith "SyntaxError: Private fields can not be deleted"
         | AST.EIndex(obj,k) ->
             yield Value(scope,obj)
             let obj = r.V
             yield Value(scope,k)
-            r.V <- JIR.EDelete(obj,JIR.Computed r.V)
+            r.V <- strictDelete (JIR.EDelete(obj,JIR.Computed r.V)) obj r.V
         | AST.EVar n ->
             if scope.IsStrict then failwith "SyntaxError: deleting an unqualified identifier in strict mode"
             r.V <- JIR.EUnary(AST.Delete,JIR.EVar(bindName scope n))
@@ -933,6 +959,7 @@ let private lowerComplexValue r scope expr = seq {
 let private lowerFunction r enclosingScope kind isArrow name (selfBinding: string option) parameters body = seq {
     let funcId = enclosingScope.Ids.Function()
     let prologueLength = AST.FunctionInfo.parameterPrologueLength body
+    let isMethod = AST.FunctionInfo.isMethod body
     let (formalLength, sourceId, sourceStart, sourceEnd, body) = AST.FunctionInfo.extract body
     let positional, rest = splitParameters parameters
     let inheritedLexical = enclosingScope.Lexical
@@ -1008,6 +1035,8 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
         Body = loweredBody
         PrologueLength = loweredPrologueLength
         IsStrict = bodyScope.IsStrict
+        IsArrow = isArrow
+        IsMethod = isMethod
         FormalLength = (if formalLength >= 0 then formalLength else positional.Length)
         SourceId = sourceId
         SourceStart = sourceStart
@@ -1267,7 +1296,7 @@ let rec private runLowering initial : LowerResults =
                             match x with
                             | AST.EAssign(a,b) -> lowerAssignment r sc a b
                             | AST.ECompoundAssign(op,a,b) -> lowerCompound r sc a (compoundToBinary op) b
-                            | AST.EObject props when hasObjectSpread props || hasObjectAccessor props -> lowerObject r sc props
+                            | AST.EObject props when props |> List.exists (fun (k,_) -> not (isLiteralMember k)) -> lowerObject r sc props
                             | AST.EObject props -> lowerMembers r sc props
                             | _ -> lowerComplexValue r sc x
                         suspend steps
@@ -1295,6 +1324,11 @@ let rec private runLowering initial : LowerResults =
                 | AST.EProperty(_,n) -> r.V <- JIR.ERead(r.V,JIR.Named n,false)
                 | AST.EIndex(_,AST.EPrivateSymbol i) -> r.V <- privateRead sc r.V i
                 | _ -> invalidOp "expected operand parent"
+    let pushPositioned sc (stmt: AST.Stmt) =
+        match AST.StatementPositions.tryFind stmt with
+        | null -> ()
+        | position -> push (FinishPosition position)
+        push (Statement(sc,stmt))
     push initial
     while work.Count <> 0 do
         match work.Pop() with
@@ -1334,15 +1368,16 @@ let rec private runLowering initial : LowerResults =
                 match cursor.Next() with
                 | ValueSome next ->
                     push (ContinueStatements(sc,cursor,lowered))
-                    push (Statement(sc,next))
+                    pushPositioned sc next
                 | ValueNone -> r.Body <- []
         | ContinueStatements(sc,cursor,lowered) ->
             lowered.Add r.S
             match cursor.Next() with
             | ValueSome next ->
                 push (ContinueStatements(sc,cursor,lowered))
-                push (Statement(sc,next))
+                pushPositioned sc next
             | ValueNone -> r.Body <- List.ofSeq lowered
+        | FinishPosition position -> AST.StatementPositions.record r.S position
         | Statement(sc,AST.SBlock body) ->
             push FinishBlock
             push (Statements(withLexicalBindings (lexicalNamesInStmtList body) sc,body))

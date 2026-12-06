@@ -5068,7 +5068,10 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             if id > 0L && HostBuffer.retain (HostBuffer.ofInt id) = 0L then -1L else id
         else textChainId source
     let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
+        // Errors the script makes name its URL (their `stack`).
+        if JsHeap.kind url = JsHeap.ValueKind.string then JsHeap.setScriptUrl url |> ignore
         JsHeap.executePageScript (scriptChain source) classicSyntaxErrorFactory |> ignore
+        JsHeap.setScriptUrl (JsHeap.stringLiteral "") |> ignore
         if JsHeap.hasException() then
             let error = JsHeap.takeException()
             reportException error url |> ignore

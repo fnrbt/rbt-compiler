@@ -484,20 +484,13 @@ let private semanticChildren (labels: bool) (expr: Expr) : (string * Expr) list 
     | Break(_, values) | Return values ->
         values |> List.mapi (fun i value -> numbered "value" i, value)
     | Op(_, args)
-    | JsOp(_, args)
     | SemanticBuiltin(_, args)
     | Intrinsic(_, args) ->
         args |> List.mapi (fun i arg -> numbered "arg" i, arg)
     | Load(_, _, ptr) -> ["ptr", ptr]
     | Store(_, ptr, value) -> ["ptr", ptr; "value", value]
-    | JsPropGet(obj, _) | ICGet(obj, _, _) -> ["obj", obj]
-    | JsPropSet(obj, _, value) -> ["obj", obj; "value", value]
-    | JsPropGetDyn(obj, key) -> ["obj", obj; "key", key]
-    | JsPropSetDyn(obj, key, value) -> ["obj", obj; "key", key; "value", value]
-    | JsNewArray elems ->
-        elems |> List.mapi (fun i elem -> numbered "elem" i, elem)
+    | ICGet(obj, _, _) -> ["obj", obj]
     | RuntimeCall(func, args)
-    | JsCall(func, args)
     | PlainClosureCall(func, args)
     | WasmCall(func, args) ->
         ("func", func) :: (args |> List.mapi (fun i arg -> numbered "arg" i, arg))
@@ -509,6 +502,11 @@ let private semanticChildren (labels: bool) (expr: Expr) : (string * Expr) list 
         match catchAll with
         | Some handler -> ("body", body) :: catchChildren @ ["catchAll", handler]
         | None -> ("body", body) :: catchChildren
+    // A language's own nodes: their operands in source order, numbered.
+    | node ->
+        let mutable children = []
+        pushChildrenReverse (fun child -> children <- child :: children) node
+        children |> List.mapi (fun i child -> numbered "operand" i, child)
 
 let collectSemanticDomains (expr: Expr) =
     let mutable domains = Set.empty
@@ -630,15 +628,17 @@ let private validateSemanticsPass (options: SemanticValidationOptions) detailed 
             | children -> for child in List.rev children do push child
     found, List.ofSeq warnings
 
-let private semanticDomainBit = function
-    | SourceNeutralSemantics -> 1
-    | FSharpSemantics -> 2
-    | JavaScriptSemantics -> 4
-    | WasmSemantics -> 8
-    | SharedAbiSemantics -> 16
-    | RuntimeSemantics -> 32
-    | MachineSemantics -> 64
-    | UnknownSemantics -> 128
+/// One bit per domain: its case's tag (declaration order), read once per domain.
+let private semanticDomainBits =
+    let tag = typeof<SemanticDomain>.GetProperty("Tag")
+    let bits = Collections.Generic.Dictionary<SemanticDomain, int>(HashIdentity.Structural)
+    for property in typeof<SemanticDomain>.GetProperties(Reflection.BindingFlags.Public ||| Reflection.BindingFlags.Static) do
+        if property.PropertyType = typeof<SemanticDomain> then
+            let domain = property.GetValue(null) :?> SemanticDomain
+            bits.[domain] <- 1 <<< (tag.GetValue(domain) :?> int)
+    bits
+
+let private semanticDomainBit (domain: SemanticDomain) = semanticDomainBits.[domain]
 
 /// Whether validateSemanticsPass would report anything, without building any
 /// warning, path or child list: a bit mask for the allowed domains, children
@@ -657,12 +657,6 @@ let private semanticViolationExists (options: SemanticValidationOptions) (expr: 
             classified.[name] <- bit
             bit
     let work = System.Collections.Generic.Stack<Expr>()
-    let rec pushAll (xs: Expr list) =
-        match xs with
-        | [] -> ()
-        | x :: rest ->
-            work.Push x
-            pushAll rest
     work.Push expr
     let mutable found = false
     while not found && work.Count > 0 do
@@ -679,33 +673,7 @@ let private semanticViolationExists (options: SemanticValidationOptions) (expr: 
             | IfTaggedBool _ when options.WarnOnTaggedBoolIf -> found <- true
             | RuntimeCall _ when options.WarnOnRuntimeCall -> found <- true
             | _ -> ()
-        if not found then
-            match node with
-            | Lit _ | Var _ | Continue _ -> ()
-            | Let(_, a, b) | Seq(a, b) | Store(_, a, b)
-            | JsPropGetDyn(a, b) | JsPropSet(a, _, b) ->
-                work.Push b
-                work.Push a
-            | IfTaggedBool(a, b, c) | IfRawBool(a, b, c) | JsPropSetDyn(a, b, c) ->
-                work.Push c
-                work.Push b
-                work.Push a
-            | Set(_, a) | Lambda(_, _, a) | Block a | Loop a | Load(_, _, a)
-            | JsPropGet(a, _) | ICGet(a, _, _) -> work.Push a
-            | Op(_, xs) | JsOp(_, xs) | Intrinsic(_, xs) | SemanticBuiltin(_, xs)
-            | Break(_, xs) | Return xs | Throw(_, xs) | JsNewArray xs -> pushAll xs
-            | RuntimeCall(f, xs) | JsCall(f, xs) | PlainClosureCall(f, xs) | WasmCall(f, xs) ->
-                pushAll xs
-                work.Push f
-            | LetRec(defs, body) ->
-                work.Push body
-                for _, _, _, b in defs do work.Push b
-            | Try(b, catches, fallback) ->
-                match fallback with
-                | Some h -> work.Push h
-                | None -> ()
-                for _, _, h in catches do work.Push h
-                work.Push b
+        if not found then pushChildrenReverse work.Push node
     found
 
 let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
@@ -896,48 +864,6 @@ let freeVars (expr: Expr) : Set<Ident> =
             | Some r -> bodyBound <- Set.add r bodyBound
             | None -> ()
             work.Push(body, bodyBound)
-        | Seq(a, b) ->
-            work.Push(b, bound)
-            work.Push(a, bound)
-        | IfTaggedBool(c, t, e)
-        | IfRawBool(c, t, e) ->
-            work.Push(e, bound)
-            work.Push(t, bound)
-            work.Push(c, bound)
-        | Block body | Loop body ->
-            work.Push(body, bound)
-        | Break(_, vs) | Return vs ->
-            for v in vs do work.Push(v, bound)
-        | Continue _ -> ()
-        | Op(_, args) | JsOp(_, args) | SemanticBuiltin(_, args) | Intrinsic(_, args) ->
-            for a in args do work.Push(a, bound)
-        | Load(_, _, ptr) ->
-            work.Push(ptr, bound)
-        | Store(_, ptr, v) ->
-            work.Push(v, bound)
-            work.Push(ptr, bound)
-        | JsPropGet(obj, _) | ICGet(obj, _, _) ->
-            work.Push(obj, bound)
-        | JsPropSet(obj, _, v) ->
-            work.Push(v, bound)
-            work.Push(obj, bound)
-        | JsPropGetDyn(obj, key) ->
-            work.Push(key, bound)
-            work.Push(obj, bound)
-        | JsPropSetDyn(obj, key, v) ->
-            work.Push(v, bound)
-            work.Push(key, bound)
-            work.Push(obj, bound)
-        | JsNewArray elems ->
-            for e in elems do work.Push(e, bound)
-        | RuntimeCall(f, args)
-        | JsCall(f, args)
-        | PlainClosureCall(f, args)
-        | WasmCall(f, args) ->
-            for a in args do work.Push(a, bound)
-            work.Push(f, bound)
-        | Throw(_, payload) ->
-            for p in payload do work.Push(p, bound)
         | Try(body, catches, catchAll) ->
             work.Push(body, bound)
             for (_, bindings, h) in catches do
@@ -945,5 +871,7 @@ let freeVars (expr: Expr) : Set<Ident> =
             match catchAll with
             | Some h -> work.Push(h, bound)
             | None -> ()
+        // Every other node binds nothing: its children see the same bound set.
+        | _ -> pushChildrenReverse (fun child -> work.Push(child, bound)) cur
 
     free

@@ -32,6 +32,10 @@ type Intrinsic =
     /// `fn` with an explicit `this` (what `fn.call(thisArg, ...args)` was used for). The
     /// arguments may contain spreads.
     | CallWithThis
+    /// Not a function: `ECall(EIntrinsic NamedEvaluation, [EString name; definition])` is
+    /// `definition`, an anonymous function or class definition, evaluated as bound to
+    /// `name` (it gets that `name`): a destructuring default (`{ f = function () {} }`).
+    | NamedEvaluation
     /// A syntactically direct eval candidate, not a call of a statically known
     /// function. The lowered call compares the resolved value to the realm's eval.
     | DirectEval
@@ -81,6 +85,17 @@ type Intrinsic =
     /// that binding, so two evaluations of a class (or classes of two scripts whose
     /// parser numbers coincide) never share a private name.
     | PrivateNameAlloc
+    /// copyDataProperties(target, source) -> target; object spread `{...source}`:
+    /// source's own enumerable properties are defined on target, never set through
+    /// its prototype chain. A realm-intrinsics array entry.
+    | CopyDataProperties
+    /// objectLiteralProto(target, value) -> target; an object literal's `__proto__: value`
+    /// (B.3.1): an object or null becomes target's [[Prototype]], anything else is
+    /// ignored. A realm-intrinsics array entry.
+    | ObjectLiteralProto
+    /// strictFailure(this = reason, key, obj): throws the TypeError of a strict-mode
+    /// assignment or delete the object refused. A realm-intrinsics array entry.
+    | StrictFailure
     /// Array destructuring steps its source's iterator one element at a time
     /// (ForOfRuntime). destructOpen(source) -> the source itself when it is an array
     /// whose iteration cannot be observed (the pattern indexes it), otherwise an
@@ -154,7 +169,9 @@ type DeferredBody = {
     Children: DeferredBody list
 }
 /// Property key for object literals
-type PropKey = PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string
+/// PropProto: `__proto__: value` (identifier or string key, not computed, shorthand or
+/// method), which sets the literal's [[Prototype]] instead of defining a property.
+type PropKey = PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string | PropProto
 
 /// Expression AST
 and Expr =
@@ -310,6 +327,27 @@ and ForVarDecl =
 /// Source type (script vs module)
 type SourceType = Script | Module
 
+/// Where a statement starts: its source (FuncTable.registerSource), line and column (from 1).
+[<AllowNullLiteral; Sealed>]
+type SourcePosition(sourceId: int, line: int, column: int) =
+    member _.SourceId = sourceId
+    member _.Line = line
+    member _.Column = column
+
+/// The source positions of statements, kept beside the syntax trees (the parser records
+/// those of the AST, the lowering copies them to the statements it makes, a tier reads
+/// them as it compiles): the trees keep their shape, and a statement without a position
+/// is compiled the same. Keyed by the statement object.
+module StatementPositions =
+    let private table = System.Runtime.CompilerServices.ConditionalWeakTable<obj, SourcePosition>()
+    let record (stmt: obj) (position: SourcePosition) =
+        if not (isNull position) then table.AddOrUpdate(stmt, position)
+    /// The position recorded for `stmt`, or null.
+    let tryFind (stmt: obj) : SourcePosition =
+        match table.TryGetValue stmt with
+        | true, position -> position
+        | false, _ -> null
+
 /// Program is a list of statements
 type Program = Stmt list
 
@@ -331,6 +369,16 @@ module FunctionInfo =
 
     let private paramsEndText = "\u0001fn-params-end"
 
+    let private methodText = "\u0001fn-method"
+
+    /// The function is a method (object literal or class member, accessor included):
+    /// not a constructor, so it has no own `prototype`, `arguments` or `caller`.
+    let methodStmt : Stmt = SExpr(EString methodText)
+
+    /// Whether `body` (before `extract`) holds the method statement.
+    let isMethod (body: Stmt list) =
+        body |> List.exists (function SExpr(EString text) -> text = methodText | _ -> false)
+
     /// End of the statements that bind the parameters (defaults, destructuring): what
     /// precedes it in the body runs when the function is CALLED, also for a generator.
     let paramsEndStmt : Stmt = SExpr(EString paramsEndText)
@@ -342,7 +390,7 @@ module FunctionInfo =
 
     let private isInfo (stmt: Stmt) =
         match stmt with
-        | SExpr(EString text) -> text.Length > 4 && text.[0] = '\u0001' && (text.StartsWith(lengthPrefix, System.StringComparison.Ordinal) || text.StartsWith(spanPrefix, System.StringComparison.Ordinal) || text = paramsEndText)
+        | SExpr(EString text) -> text.Length > 4 && text.[0] = '\u0001' && (text.StartsWith(lengthPrefix, System.StringComparison.Ordinal) || text.StartsWith(spanPrefix, System.StringComparison.Ordinal) || text = paramsEndText || text = methodText)
         | _ -> false
 
     /// How many statements of `extract`'s result body bind the parameters (0 when the
