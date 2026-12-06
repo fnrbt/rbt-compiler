@@ -15920,13 +15920,10 @@ let private initializeTypedArrayBounds = <@
     fun (view: Val) (buffer: Val) (length: int64) (offset: int64) (size: int64) (width: Val) ->
         let offsetBits = mkSmi (int32 offset)
         let sizeBits = mkSmi (int32 size)
-        // Wasm-backed views inherit getters deriving bounds from the buffer, rather
-        // than keeping stale public data properties after a successful grow.
-        if hidden_slot_get buffer Js.QuoteLang.JsHeap.HiddenSlot.wasmMemoryOwner = Val jsUndefined then
-            objSetNamedObjectPropStruct view (Str.literal "length") (mkSmi (int32 length)) |> ignore
-            objSetNamedObjectPropStruct view (Str.literal "byteLength") sizeBits |> ignore
-            objSetNamedObjectPropStruct view (Str.literal "byteOffset") offsetBits |> ignore
-            objSetNamedObjectPropStruct view (Str.literal "buffer") buffer |> ignore
+        // A view has no own `length` / `byteLength` / `byteOffset` / `buffer`: it inherits the
+        // %TypedArray%.prototype getters, which derive them from these slots and the buffer
+        // (0 once the buffer is detached; a grown wasm memory's views follow the grow).
+        ignore length
         hidden_slot_set view typedArrayBufferHiddenSlot buffer |> ignore
         hidden_slot_set view typedArrayByteOffsetHiddenSlot offsetBits |> ignore
         hidden_slot_set view typedArrayByteLengthHiddenSlot sizeBits |> ignore
@@ -16120,21 +16117,7 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
             let proto = getGlobalPrototype (Val (int32 ctorNameBits))
             if (int64 proto) <> int64 jsUndefined then
                 objSetNamedObjectProp viewBits ((Str.literal "__proto__")) proto |> ignore
-            let subarrayFn = Val (int32 (load64i(ctxAddr + typedArraySubarrayFnOffset)))
-            if (int64 subarrayFn) <> 0L && (int64 subarrayFn) <> int64 jsUndefined then
-                let subarrayName = int64 (Str.literal "subarray")
-                objSetNamedObjectProp viewBits (Val (int32 subarrayName)) subarrayFn |> ignore
-                obj_set_prop_flags viewBits (Val (int32 subarrayName)) (int64 (mkSmi 5)) |> ignore
-            let sliceFn = Val (int32 (load64i(ctxAddr + typedArraySliceFnOffset)))
-            if (int64 sliceFn) <> 0L && (int64 sliceFn) <> int64 jsUndefined then
-                let sliceName = int64 (Str.literal "slice")
-                objSetNamedObjectProp viewBits (Val (int32 sliceName)) sliceFn |> ignore
-                obj_set_prop_flags viewBits (Val (int32 sliceName)) (int64 (mkSmi 5)) |> ignore
-            let setFn = Val (int32 (load64i(ctxAddr + typedArraySetFnOffset)))
-            if (int64 setFn) <> 0L && (int64 setFn) <> int64 jsUndefined then
-                let setName = int64 (Str.literal "set")
-                objSetNamedObjectProp viewBits (Val (int32 setName)) setFn |> ignore
-                obj_set_prop_flags viewBits (Val (int32 setName)) (int64 (mkSmi 5)) |> ignore
+            // set / subarray / slice are inherited from %TypedArray%.prototype.
             if (int64 copySource) <> 0L then
                 let mutable copied = false
                 if copyByteSlots then
@@ -16761,21 +16744,7 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                     let proto = getGlobalPrototype ctorNameBits
                     if (int64 proto) <> int64 jsUndefined then
                         objSetNamedObjectProp viewBits ((Str.literal "__proto__")) proto |> ignore
-                    let subarrayFn = Val (int32 (load64i(ctxAddr + typedArraySubarrayFnOffset)))
-                    if (int64 subarrayFn) <> 0L && (int64 subarrayFn) <> int64 jsUndefined then
-                        let subarrayName = int64 (Str.literal "subarray")
-                        objSetNamedObjectProp viewBits (Val (int32 subarrayName)) subarrayFn |> ignore
-                        obj_set_prop_flags viewBits (Val (int32 subarrayName)) (int64 (mkSmi 5)) |> ignore
-                    let sliceFn = Val (int32 (load64i(ctxAddr + typedArraySliceFnOffset)))
-                    if (int64 sliceFn) <> 0L && (int64 sliceFn) <> int64 jsUndefined then
-                        let sliceName = int64 (Str.literal "slice")
-                        objSetNamedObjectProp viewBits (Val (int32 sliceName)) sliceFn |> ignore
-                        obj_set_prop_flags viewBits (Val (int32 sliceName)) (int64 (mkSmi 5)) |> ignore
-                    let setFn = Val (int32 (load64i(ctxAddr + typedArraySetFnOffset)))
-                    if (int64 setFn) <> 0L && (int64 setFn) <> int64 jsUndefined then
-                        let setName = int64 (Str.literal "set")
-                        objSetNamedObjectProp viewBits (Val (int32 setName)) setFn |> ignore
-                        obj_set_prop_flags viewBits (Val (int32 setName)) (int64 (mkSmi 5)) |> ignore
+                    // set / subarray / slice are inherited from %TypedArray%.prototype.
                     (int64 viewBits)
     @>
     defineBuiltin "js_typed_array_subarray" quot.Raw
@@ -16911,21 +16880,7 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                 let proto = getGlobalPrototype ctorNameBits
                 if (int64 proto) <> int64 jsUndefined then
                     objSetNamedObjectProp viewBits ((Str.literal "__proto__")) proto |> ignore
-                let subarrayFn = Val (int32 (load64i(ctxAddr + typedArraySubarrayFnOffset)))
-                if (int64 subarrayFn) <> 0L && (int64 subarrayFn) <> int64 jsUndefined then
-                    let subarrayName = int64 (Str.literal "subarray")
-                    objSetNamedObjectProp viewBits (Val (int32 subarrayName)) subarrayFn |> ignore
-                    obj_set_prop_flags viewBits (Val (int32 subarrayName)) (int64 (mkSmi 5)) |> ignore
-                let sliceFn = Val (int32 (load64i(ctxAddr + typedArraySliceFnOffset)))
-                if (int64 sliceFn) <> 0L && (int64 sliceFn) <> int64 jsUndefined then
-                    let sliceName = int64 (Str.literal "slice")
-                    objSetNamedObjectProp viewBits (Val (int32 sliceName)) sliceFn |> ignore
-                    obj_set_prop_flags viewBits (Val (int32 sliceName)) (int64 (mkSmi 5)) |> ignore
-                let setFn = Val (int32 (load64i(ctxAddr + typedArraySetFnOffset)))
-                if (int64 setFn) <> 0L && (int64 setFn) <> int64 jsUndefined then
-                    let setName = int64 (Str.literal "set")
-                    objSetNamedObjectProp viewBits (Val (int32 setName)) setFn |> ignore
-                    obj_set_prop_flags viewBits (Val (int32 setName)) (int64 (mkSmi 5)) |> ignore
+                // set / subarray / slice are inherited from %TypedArray%.prototype.
                 if copiedByHost = 0L then
                     let mutable i = 0L
                     while i < newLength do

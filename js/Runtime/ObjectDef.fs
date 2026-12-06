@@ -833,6 +833,16 @@ let installSpecGapsRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-spec-gaps-install" func |> ignore
 
+/// %TypedArray% and ArrayBuffer detaching (TypedArrayIntrinsicRuntime). After SpecGaps:
+/// it copies Array.prototype methods (and Array.from) as they are by then.
+let installTypedArrayIntrinsicRuntime (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.TypedArrayIntrinsicRuntime.typedArrayIntrinsicQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-typed-array-intrinsic-install" func |> ignore
+
 /// Spec `name` / `length` for the built-in functions (Node-derived table). Runs last:
 /// every runtime module has installed its functions by then.
 let installFunctionMetaTable (jit: Js.Asm.Jit.JitCompiler) =
@@ -1007,6 +1017,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
     installSpecGapsRuntime jit
+    installTypedArrayIntrinsicRuntime jit
     installFunctionMetaTable jit
 
 let linkConstructorAndPrototype (ctorBits: int64) (protoBits: int64) =
