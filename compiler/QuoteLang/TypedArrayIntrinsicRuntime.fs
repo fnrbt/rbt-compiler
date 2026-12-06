@@ -41,6 +41,14 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
         let typedArraySet = JsHeap.get uint8Proto (JsHeap.nameLiteral "set")
         let typedArraySubarray = JsHeap.get uint8Proto (JsHeap.nameLiteral "subarray")
         let numberCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Number")
+        let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
+        let originalObjectDefineProperty = JsHeap.get objectCtor (JsHeap.nameLiteral "defineProperty")
+        let originalObjectGetOwnPropertyDescriptor = JsHeap.get objectCtor (JsHeap.nameLiteral "getOwnPropertyDescriptor")
+        let originalReflectDefineProperty = JsHeap.get reflectObj (JsHeap.nameLiteral "defineProperty")
+        let originalReflectGetOwnPropertyDescriptor = JsHeap.get reflectObj (JsHeap.nameLiteral "getOwnPropertyDescriptor")
+        let originalObjectKeys = JsHeap.get objectCtor (JsHeap.nameLiteral "keys")
+        let originalObjectGetOwnPropertyNames = JsHeap.get objectCtor (JsHeap.nameLiteral "getOwnPropertyNames")
+        let originalReflectOwnKeys = JsHeap.get reflectObj (JsHeap.nameLiteral "ownKeys")
         let speciesSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "species")
         let lengthDescriptor = JsHeap.getOwnPropertyDescriptor uint8Proto (JsHeap.stringLiteral "length")
         let lengthGetter = JsHeap.get lengthDescriptor (JsHeap.nameLiteral "get")
@@ -275,6 +283,140 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             constructWith (speciesConstructor source) kept
 
+        // ---- Integer-indexed exotic objects: canonical numeric string keys ----
+        // (The property builtins handle [[Get]], [[Set]], [[HasProperty]] and own flags:
+        // Builtins.typedArrayKeyState. [[GetOwnProperty]] and [[DefineOwnProperty]] are
+        // here, around Object / Reflect .getOwnPropertyDescriptor and .defineProperty.)
+
+        and isTypedArrayValue (value: JsHeap.Value) =
+            isObjectLike value
+            && JsHeap.kind (JsHeap.hiddenGet value JsHeap.HiddenSlot.typedArrayBuffer) = JsHeap.ValueKind.object
+
+        and isTrue (value: JsHeap.Value) = JsHeap.kind value = JsHeap.ValueKind.true_
+
+        /// ToPropertyKey, a symbol kept as it is.
+        and propertyKeyOf (key: JsHeap.Value) =
+            let kind = JsHeap.kind key
+            if kind = JsHeap.ValueKind.string || kind = JsHeap.ValueKind.other then key else JsHeap.toString key
+
+        /// -1: not a canonical numeric string (an ordinary key); -2: canonical, but not a
+        /// valid integer index of the typed array; else the index.
+        and canonicalKeyState (array: JsHeap.Value) (key: JsHeap.Value) =
+            if isTrue (JsHeap.strictEquals key (JsHeap.stringLiteral "-0")) then -2L
+            else
+                let number = JsHeap.call1 numberCtor (JsHeap.undefined()) key
+                if not (isTrue (JsHeap.strictEquals (JsHeap.toString number) key)) then -1L
+                else
+                    let bits = JsHeap.float64Bits number
+                    let whole = Float.toInt bits
+                    if Float.fromInt whole <> bits || whole < 0L then -2L
+                    elif whole < typedLength array then whole
+                    else -2L
+
+        and elementDescriptor (array: JsHeap.Value) (index: int64) =
+            let descriptor = JsHeap.newObject()
+            JsHeap.set descriptor (JsHeap.nameLiteral "value") (JsHeap.getByValue array (JsHeap.int index)) |> ignore
+            JsHeap.set descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool true) |> ignore
+            JsHeap.set descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool true) |> ignore
+            JsHeap.set descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+            descriptor
+
+        and getOwnPropertyDescriptorVia (original: JsHeap.Value) (thisValue: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) =
+            if not (isTypedArrayValue target) then JsHeap.call2 original thisValue target key
+            else
+                let propertyKey = propertyKeyOf key
+                if JsHeap.kind propertyKey <> JsHeap.ValueKind.string then JsHeap.call2 original thisValue target propertyKey
+                else
+                    let state = canonicalKeyState target propertyKey
+                    if state >= 0L then elementDescriptor target state
+                    elif state = -2L then JsHeap.undefined()
+                    else JsHeap.call2 original thisValue target propertyKey
+
+        and objectGetOwnPropertyDescriptor (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) =
+            getOwnPropertyDescriptorVia originalObjectGetOwnPropertyDescriptor objectCtor target key
+
+        and reflectGetOwnPropertyDescriptor (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) =
+            getOwnPropertyDescriptorVia originalReflectGetOwnPropertyDescriptor reflectObj target key
+
+        /// A descriptor field: absent (undefined, `present` false) or its value.
+        and descriptorHas (descriptor: JsHeap.Value) (field: JsHeap.Value) =
+            isTrue (JsHeap.hasByValue descriptor field)
+
+        /// [[DefineOwnProperty]] of a canonical numeric key: 1 defined, 0 refused.
+        and defineElement (array: JsHeap.Value) (state: int64) (descriptor: JsHeap.Value) =
+            if not (isObjectLike descriptor) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Property description must be an object")) |> ignore
+            // ToPropertyDescriptor, in its order, before the index is checked.
+            let hasEnumerable = descriptorHas descriptor (JsHeap.stringLiteral "enumerable")
+            let enumerable = if hasEnumerable then truthyValue (JsHeap.getByValue descriptor (JsHeap.stringLiteral "enumerable")) else true
+            let hasConfigurable = descriptorHas descriptor (JsHeap.stringLiteral "configurable")
+            let configurable = if hasConfigurable then truthyValue (JsHeap.getByValue descriptor (JsHeap.stringLiteral "configurable")) else true
+            let hasValue = descriptorHas descriptor (JsHeap.stringLiteral "value")
+            let value = if hasValue then JsHeap.getByValue descriptor (JsHeap.stringLiteral "value") else JsHeap.undefined()
+            let hasWritable = descriptorHas descriptor (JsHeap.stringLiteral "writable")
+            let writable = if hasWritable then truthyValue (JsHeap.getByValue descriptor (JsHeap.stringLiteral "writable")) else true
+            let hasGet = descriptorHas descriptor (JsHeap.stringLiteral "get")
+            let getter = if hasGet then JsHeap.getByValue descriptor (JsHeap.stringLiteral "get") else JsHeap.undefined()
+            if hasGet && not (isUndefined getter) && JsHeap.kind getter <> JsHeap.ValueKind.function_ then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Getter must be a function")) |> ignore
+            let hasSet = descriptorHas descriptor (JsHeap.stringLiteral "set")
+            let setter = if hasSet then JsHeap.getByValue descriptor (JsHeap.stringLiteral "set") else JsHeap.undefined()
+            if hasSet && not (isUndefined setter) && JsHeap.kind setter <> JsHeap.ValueKind.function_ then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Setter must be a function")) |> ignore
+            if (hasGet || hasSet) && (hasValue || hasWritable) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid property descriptor")) |> ignore
+            // The index is checked after the descriptor: a getter above may have detached it.
+            let index = if state >= 0L && state < typedLength array then state else -2L
+            if index < 0L || not configurable || not enumerable || hasGet || hasSet || not writable then 0L
+            else
+                if hasValue then JsHeap.setByValue array (JsHeap.int index) value |> ignore
+                1L
+
+        and definePropertyVia (original: JsHeap.Value) (thisValue: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (descriptor: JsHeap.Value) (reflect: bool) =
+            if not (isTypedArrayValue target) then JsHeap.call3 original thisValue target key descriptor
+            else
+                let propertyKey = propertyKeyOf key
+                if JsHeap.kind propertyKey <> JsHeap.ValueKind.string then JsHeap.call3 original thisValue target propertyKey descriptor
+                else
+                    let state = canonicalKeyState target propertyKey
+                    if state = -1L then JsHeap.call3 original thisValue target propertyKey descriptor
+                    else
+                        let defined = defineElement target state descriptor
+                        if reflect then JsHeap.bool (defined = 1L)
+                        elif defined = 1L then target
+                        else JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot redefine property of a typed array"))
+
+        and objectDefineProperty (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (descriptor: JsHeap.Value) =
+            definePropertyVia originalObjectDefineProperty objectCtor target key descriptor false
+
+        and reflectDefineProperty (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (descriptor: JsHeap.Value) =
+            definePropertyVia originalReflectDefineProperty reflectObj target key descriptor true
+
+        /// [[OwnPropertyKeys]]: a typed array's indices come first, as strings.
+        and ownKeysVia (original: JsHeap.Value) (thisValue: JsHeap.Value) (target: JsHeap.Value) =
+            let ordinary = JsHeap.call1 original thisValue target
+            if not (isTypedArrayValue target) || JsHeap.kind ordinary <> JsHeap.ValueKind.array then ordinary
+            else
+                let length = typedLength target
+                let keys = JsHeap.newArray 0L
+                let mutable i = 0L
+                while i < length do
+                    JsHeap.arrayPush keys (JsHeap.toString (JsHeap.int i)) |> ignore
+                    i <- i + 1L
+                let count = JsHeap.arrayLength ordinary
+                let mutable k = 0L
+                while k < count do
+                    JsHeap.arrayPush keys (JsHeap.arrayGetIndex ordinary k) |> ignore
+                    k <- k + 1L
+                keys
+
+        and objectKeys (_thisArg: JsHeap.Value) (target: JsHeap.Value) = ownKeysVia originalObjectKeys objectCtor target
+
+        and objectGetOwnPropertyNames (_thisArg: JsHeap.Value) (target: JsHeap.Value) =
+            ownKeysVia originalObjectGetOwnPropertyNames objectCtor target
+
+        and reflectOwnKeys (_thisArg: JsHeap.Value) (target: JsHeap.Value) = ownKeysVia originalReflectOwnKeys reflectObj target
+
         // ---- ArrayBuffer detaching ----
 
         /// The ArrayBuffer brand: a heap backing store, a host-backed lazy one, or null (detached).
@@ -467,6 +609,23 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
                     defineConstant ctor (JsHeap.nameLiteral "BYTES_PER_ELEMENT") (JsHeap.stringLiteral "BYTES_PER_ELEMENT") width
                     defineConstant proto (JsHeap.nameLiteral "BYTES_PER_ELEMENT") (JsHeap.stringLiteral "BYTES_PER_ELEMENT") width
                 k <- k + 1L
+
+            // [[GetOwnProperty]] / [[DefineOwnProperty]] of typed arrays' canonical numeric keys.
+            defineMethod objectCtor (JsHeap.nameLiteral "defineProperty") (JsHeap.stringLiteral "defineProperty")
+                (JsHeap.functionValue objectDefineProperty (JsHeap.nameLiteral "defineProperty"))
+            defineMethod objectCtor (JsHeap.nameLiteral "getOwnPropertyDescriptor") (JsHeap.stringLiteral "getOwnPropertyDescriptor")
+                (JsHeap.functionValue objectGetOwnPropertyDescriptor (JsHeap.nameLiteral "getOwnPropertyDescriptor"))
+            defineMethod reflectObj (JsHeap.nameLiteral "defineProperty") (JsHeap.stringLiteral "defineProperty")
+                (JsHeap.functionValue reflectDefineProperty (JsHeap.nameLiteral "defineProperty"))
+            defineMethod reflectObj (JsHeap.nameLiteral "getOwnPropertyDescriptor") (JsHeap.stringLiteral "getOwnPropertyDescriptor")
+                (JsHeap.functionValue reflectGetOwnPropertyDescriptor (JsHeap.nameLiteral "getOwnPropertyDescriptor"))
+
+            defineMethod objectCtor (JsHeap.nameLiteral "keys") (JsHeap.stringLiteral "keys")
+                (JsHeap.functionValue objectKeys (JsHeap.nameLiteral "keys"))
+            defineMethod objectCtor (JsHeap.nameLiteral "getOwnPropertyNames") (JsHeap.stringLiteral "getOwnPropertyNames")
+                (JsHeap.functionValue objectGetOwnPropertyNames (JsHeap.nameLiteral "getOwnPropertyNames"))
+            defineMethod reflectObj (JsHeap.nameLiteral "ownKeys") (JsHeap.stringLiteral "ownKeys")
+                (JsHeap.functionValue reflectOwnKeys (JsHeap.nameLiteral "ownKeys"))
 
             // ArrayBuffer.prototype: transfer, transferToFixedLength, detached.
             let arrayBufferProto = JsHeap.get arrayBufferCtor (JsHeap.nameLiteral "prototype")

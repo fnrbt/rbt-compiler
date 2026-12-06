@@ -291,6 +291,14 @@ let symbolToKeyCellAddress = fnMetaCellAddress + 16L
 let arrayPrototypeCellAddress = fnMetaCellAddress + 24L
 let hiddenSlotSetCellAddress = fnMetaCellAddress + 32L
 
+/// + 40 / + 48 / + 56 / + 64 hold the code addresses of `obj_get_by_val`, `obj_set_by_val`,
+/// `to_number` and `str_eq`: the named property builtins compiled before them (a typed
+/// array's canonical numeric keys) reach them here (0 until published).
+let objGetByValCellAddress = fnMetaCellAddress + 40L
+let objSetByValCellAddress = fnMetaCellAddress + 48L
+let toNumberCellAddress = fnMetaCellAddress + 56L
+let strEqCellAddress = fnMetaCellAddress + 64L
+
 /// Fixed native address of the process-local number-formatting block (not heap, not part
 /// of a snapshot; allocated by Js.Runtime.NumberFormat, published by BuiltinRegistry):
 /// cell 0 holds the code address of the managed formatting helper

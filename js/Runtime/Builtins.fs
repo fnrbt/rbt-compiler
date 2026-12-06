@@ -1063,6 +1063,128 @@ let obj_create_default (dummy: int64) : Val = builtinStub "obj_create_default"
 /// Parameters: obj, propHash, icDataAddr
 /// ctxAddr is baked in as a constant
 /// Object layout: [shape:4][slot0:4][slot1:4]... (32-bit compressed slots)
+let hidden_slot_get (obj: Val) (slotId: int64) : Val = builtinStub "hidden_slot_get"
+let private arrayBufferDataHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
+let private arrayBufferHostChainHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostChain
+let private arrayBufferHostOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostOffset
+let private arrayBufferHostLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
+let private typedArrayBytesPerElementHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
+let private typedArrayBufferHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBuffer
+let private typedArrayByteOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayByteOffset
+let private typedArrayByteLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayByteLength
+let private typedArrayCtorNameHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayCtorName
+let private typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
+
+// Integer-indexed exotic objects distinguish an ordinary property name (-1) from
+// a canonical numeric key that can never select an element (-2). Keep the common
+// case allocation-free; only unusual numeric-looking strings need the round trip.
+let private typedArrayStringIndex () =
+    // Through cells (JsHeap.toNumberCellAddress / strEqCellAddress): the named property
+    // builtins that use this are compiled before `to_number` and `str_eq`.
+    let toNumberCell = Js.QuoteLang.JsHeap.toNumberCellAddress
+    let strEqCell = Js.QuoteLang.JsHeap.strEqCellAddress
+    let formatCell = Js.QuoteLang.JsHeap.numFormatCellAddress + 8L
+    <@ fun (key: Val) (fromNumber: bool) ->
+        let s = Str.open_ key
+        let n = Str.length s
+        if n = 0L || n > 25L then -1L
+        else
+            let first = Str.get s 0L
+            let mutable index = 0L
+            let mutable digits = n <= 9L && (n = 1L || first <> 48L)
+            let mutable i = 0L
+            while digits && i < n do
+                let ch = Str.get s i
+                if ch < 48L || ch > 57L then digits <- false
+                else index <- index * 10L + ch - 48L
+                i <- i + 1L
+            if digits then index
+            elif fromNumber || (n = 2L && first = 45L && Str.get s 1L = 48L) then -2L
+            elif (first < 48L || first > 57L) && first <> 45L && first <> 73L && first <> 78L then -1L
+            else
+                // Number::toString emits at most three exponent digits. Don't pass
+                // an unbounded exponent to the primitive string-to-number parser.
+                let mutable validExponent = true
+                let mutable j = 0L
+                while validExponent && j < n do
+                    let ch = Str.get s j
+                    if ch = 101L || ch = 69L then
+                        validExponent <- j + 2L < n && n - j <= 5L && (Str.get s (j + 1L) = 43L || Str.get s (j + 1L) = 45L)
+                    j <- j + 1L
+                if not validExponent then -1L
+                else
+                    let num = Val (int32 (callIndirect1 (load64i toNumberCell) (int64 key)))
+                    let text = callIndirect3 (load64i formatCell) (int64 num) (int64 (mkSmi 0)) (int64 (mkSmi 0))
+                    if callIndirect2 (load64i strEqCell) (int64 key) text = int64 jsTrue then -2L else -1L @>
+
+/// A typed array's canonical numeric string keys (CanonicalNumericIndexString): -1 when
+/// `obj` is not a typed array or `key` is not such a string (an ordinary key), -2 for a
+/// canonical numeric key that is not a valid integer index of `obj` (`"1.1"`, `"-0"`,
+/// `"-1"`, `"Infinity"`, past the end, or a detached buffer), else the index. These keys
+/// never reach the prototype chain or ordinary properties ([[Get]], [[HasProperty]],
+/// [[Set]], [[DefineOwnProperty]], [[GetOwnProperty]] of integer-indexed exotic objects).
+/// Cheap for an ordinary object: one header word decides. A typed array is a plain object
+/// (heap tag 2) with hidden storage (the header's Hidden word, + 16); an object without
+/// hidden storage, or any other kind, is answered at once.
+let private typedArrayKeyState () =
+    let parseIndexQ = typedArrayStringIndex ()
+    <@ fun (obj: Val) (key: Val) ->
+        if ((int64 obj) &&& 7L) <> 0L || (int64 obj) = 0L then -1L
+        else
+            let mutable objAbs = toAbsolute obj
+            while load8i objAbs = 7L do
+                objAbs <- toAbsolute (load32i (objAbs + 4L))
+            if load8i objAbs <> 2L || int64 (load32int (objAbs + 16L)) = 0L then -1L
+            elif ((int64 key) &&& 7L) <> 0L || (int64 key) = 0L then -1L
+            else
+                let mutable keyAbs = toAbsolute key
+                while load8i keyAbs = 7L do
+                    keyAbs <- toAbsolute (load32i (keyAbs + 4L))
+                if load8i keyAbs <> 1L then -1L
+                else
+                    let liveKey = Val (int32 (heapRef keyAbs))
+                    let s = Str.open_ liveKey
+                    if Str.length s = 0L then -1L
+                    else
+                        let c0 = Str.get s 0L
+                        if not ((c0 >= 48L && c0 <= 57L) || c0 = 45L || c0 = 73L || c0 = 78L) then -1L
+                        else
+                            let width0 = hidden_slot_get obj typedArrayBytesPerElementHiddenSlot
+                            if ((int64 width0) &&& 7L) <> 1L then -1L
+                            else
+                                let parseIndex = %parseIndexQ
+                                let idx = parseIndex liveKey false
+                                if idx = -1L then -1L
+                                elif idx < 0L then -2L
+                                else
+                                    let width = (int64 (hidden_slot_get obj typedArrayBytesPerElementHiddenSlot)) >>> 3
+                                    let byteLength = (int64 (hidden_slot_get obj typedArrayByteLengthHiddenSlot)) >>> 3
+                                    let buffer = hidden_slot_get obj typedArrayBufferHiddenSlot
+                                    if hidden_slot_get buffer arrayBufferDataHiddenSlot = Val jsNull then -2L
+                                    elif width > 0L && idx < byteLength / width then idx
+                                    else -2L @>
+
+/// The cheap first test for typedArrayKeyState, written out inline at each hot
+/// named-property path: a plain object (heap tag 2) with hidden storage (its header's
+/// Hidden word, + 16, non-zero). A typed array has both; an ordinary object without hidden
+/// storage, or any other kind of value, costs a header load or two. A forwarded header
+/// (tag 7) passes; typedArrayKeyState follows it.
+/// `fun p.. -> if guard p.. then onTyped p.. else <inner's body>`, with guard and onTyped
+/// written as lambdas over the same parameters as inner: the ordinary path is inner's own
+/// body, inline (no call of a local function in front of it).
+let private withTypedKeyGuard (inner: Expr) (guard: Expr) (onTyped: Expr) : Expr =
+    let rec lambdas (e: Expr) =
+        match e with
+        | Patterns.Lambda(v, b) -> let vs, body = lambdas b in v :: vs, body
+        | _ -> [], e
+    let vs, innerBody = lambdas inner
+    let subst (lam: Expr) =
+        let ws, body = lambdas lam
+        if ws.Length <> vs.Length then failwithf "withTypedKeyGuard: %d parameters, expected %d" ws.Length vs.Length
+        let m = List.zip ws vs |> dict
+        body.Substitute(fun w -> match m.TryGetValue w with | true, v -> Some (Expr.Var v) | _ -> None)
+    List.foldBack (fun v acc -> Expr.Lambda(v, acc)) vs (Expr.IfThenElse(subst guard, subst onTyped, innerBody))
+
 let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     // Pre-compute field offsets for use in quotation
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
@@ -1157,7 +1279,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let maxTransitionsL1 = 0L
     let maxPropsForTransCacheL1 = -1L
 
-    let quot = <@
+    let quotInner = <@
         fun (obj: Val) (propHash: int64) (icDataAddr: int64) ->
             if load64i perfEnabledAddr <> 0L then
                 store64i icSlowCounterAddr (load64i icSlowCounterAddr + 1L) |> ignore
@@ -1916,7 +2038,26 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     bumpCounter icSlowMissingCounterAddr
                 int64 protoResult
     @>
-    defineBuiltin "ic_slow_get" quot.Raw
+    // A typed array's canonical numeric key (the site's name) is an element read, never a
+    // property lookup to cache: obj_get_by_val (through its cell) handles it.
+    let typedKeyQ = typedArrayKeyState ()
+    let objGetByValCell = Js.QuoteLang.JsHeap.objGetByValCellAddress
+    let siteNameQ = <@ fun (icDataAddr: int64) ->
+        let icDataBase = load64i(ctxAddr + icDataBaseOffset)
+        let icDataEnd = icDataBase + load64i(ctxAddr + icSlotCountOffset) * icDataSlotSize
+        if icDataAddr >= icDataBase && icDataAddr + icDataSlotSize <= icDataEnd then
+            load32i(icDataAddr + icNameStrOffset)
+        else Val 0 @>
+    let guard = <@ fun (obj: Val) (propHash: int64) (icDataAddr: int64) ->
+        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L))
+        && (let siteName = (%siteNameQ) icDataAddr
+            int32 siteName <> 0 && (%typedKeyQ) obj siteName <> -1L) @>
+    let onTyped = <@ fun (obj: Val) (propHash: int64) (icDataAddr: int64) ->
+        let siteName = (%siteNameQ) icDataAddr
+        let r = callIndirect2 (load64i objGetByValCell) (int64 obj) (int64 siteName)
+        store64i(ctxAddr + propertyLookupFoundOffsetIC) 1L |> ignore
+        r @>
+    defineBuiltin "ic_slow_get" (withTypedKeyGuard quotInner.Raw guard.Raw onTyped.Raw)
 
 /// Populate a BaselineV4 named IC slot after the semantic setter path has run.
 /// Only own, writable data properties are cacheable here; accessors, proxies,
@@ -3943,19 +4084,8 @@ let objSetNamedObjectPropAfterOwnMiss (obj: Val) (nameStr: Val) (value: Val) : i
 let name_symbol_try_find_by_string (nameStr: Val) : int64 = builtinStub "name_symbol_try_find_by_string"
 let internal_prop_get (obj: Val) (keyStr: Val) : Val = builtinStub "internal_prop_get"
 let internal_prop_set (obj: Val) (keyStr: Val) (value: Val) : Val = builtinStub "internal_prop_set"
-let hidden_slot_get (obj: Val) (slotId: int64) : Val = builtinStub "hidden_slot_get"
 let hidden_slot_get_ic (obj: Val) (slotId: int64) (cacheIndex: int64) : Val = builtinStub "hidden_slot_get_ic"
 let hidden_slot_set (obj: Val) (slotId: int64) (value: Val) : Val = builtinStub "hidden_slot_set"
-let private arrayBufferDataHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
-let private arrayBufferHostChainHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostChain
-let private arrayBufferHostOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostOffset
-let private arrayBufferHostLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
-let private typedArrayBytesPerElementHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
-let private typedArrayBufferHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBuffer
-let private typedArrayByteOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayByteOffset
-let private typedArrayByteLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayByteLength
-let private typedArrayCtorNameHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayCtorName
-let private typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
 let browser_buffer_u8 (chainId: int64) (offset: int64) : int64 = builtinStub "browser_buffer_u8"
 let browser_buffer_slice (chainId: int64) (offset: int64) (length: int64) : int64 = builtinStub "browser_buffer_slice"
 let browser_buffer_append (leftChainId: int64) (rightChainId: int64) : int64 = builtinStub "browser_buffer_append"
@@ -4056,7 +4186,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
     let largeArrayMapRefOffset = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("MapRef"))
 
-    let quot = <@
+    let quotInner = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
             let perfEnabled = load64i perfEnabledAddr <> 0L
             if perfEnabled then
@@ -4626,7 +4756,16 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             else
                 int64 (objSetNamedObjectProp liveObjOff liveNameStr value)
     @>
-    defineBuiltin "obj_set_prop" quot.Raw
+    // A typed array's canonical numeric key is an element write (or nothing), never an
+    // ordinary property: obj_set_by_val handles it (through its cell).
+    let typedKeyQ = typedArrayKeyState ()
+    let objSetByValCell = Js.QuoteLang.JsHeap.objSetByValCellAddress
+    let guard = <@ fun (obj: Val) (nameStr: Val) (value: Val) ->
+        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L)) && (%typedKeyQ) obj nameStr <> -1L @>
+    let onTyped = <@ fun (obj: Val) (nameStr: Val) (value: Val) ->
+        store64i computedFlagAddr 0L |> ignore
+        callIndirect3 (load64i objSetByValCell) (int64 obj) (int64 nameStr) (int64 value) @>
+    defineBuiltin "obj_set_prop" (withTypedKeyGuard quotInner.Raw guard.Raw onTyped.Raw)
 
 /// Marker for shared object/prototype-chain named lookup.
 let objGetShapeChain (startAbs: int64) (nameHash: int64) (receiver: Val) (nameStr: Val) : Val = builtinStub "objGetShapeChain"
@@ -8773,7 +8912,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let getReflectCounterAddr = builtinPerfAddr 16
     let perfEnabledAddr = builtinPerfEnabledAddr
 
-    let quot = <@
+    let quotInner = <@
         fun (obj: Val) (nameStr: Val) ->
             let perfEnabled = load64i perfEnabledAddr <> 0L
             if perfEnabled then
@@ -9069,7 +9208,20 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                     else Val 3  // not object/function/array
             else Val 3  // not heap pointer
     @>
-    defineBuiltin "obj_get_by_name" quot.Raw
+    // A typed array's canonical numeric key is an element read (undefined when it is not a
+    // valid index), never a property of the object or its prototype chain.
+    let typedKeyQ = typedArrayKeyState ()
+    let objGetByValCell = Js.QuoteLang.JsHeap.objGetByValCellAddress
+    let guard = <@ fun (obj: Val) (nameStr: Val) ->
+        (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L)) && (%typedKeyQ) obj nameStr <> -1L @>
+    let onTyped = <@ fun (obj: Val) (nameStr: Val) ->
+        store64i(ctxAddr + accessorGetterFnOffset) 0L |> ignore
+        store64i(ctxAddr + accessorThisObjOffset) 0L |> ignore
+        store64i(ctxAddr + proxyTargetOffset) 0L |> ignore
+        let r = callIndirect2 (load64i objGetByValCell) (int64 obj) (int64 nameStr)
+        store64i(ctxAddr + propertyLookupFoundOffset3) 1L |> ignore
+        Val (int32 r) @>
+    defineBuiltin "obj_get_by_name" (withTypedKeyGuard quotInner.Raw guard.Raw onTyped.Raw)
 
 let createNameSymbolTryFindByStringBuiltin (ctxAddr: int64) : Builtin =
     let nameTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameTableBase"))
@@ -10169,45 +10321,6 @@ let createObjSetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "obj_set_accessor_setter" quot.Raw
 
-// Integer-indexed exotic objects distinguish an ordinary property name (-1) from
-// a canonical numeric key that can never select an element (-2). Keep the common
-// case allocation-free; only unusual numeric-looking strings need the round trip.
-let private typedArrayStringIndex () =
-    let toNumber = Js.Runtime.BuiltinRegistry.getAddress "to_number"
-    let strEq = Js.Runtime.BuiltinRegistry.getAddress "str_eq"
-    let formatCell = Js.QuoteLang.JsHeap.numFormatCellAddress + 8L
-    <@ fun (key: Val) (fromNumber: bool) ->
-        let s = Str.open_ key
-        let n = Str.length s
-        if n = 0L || n > 25L then -1L
-        else
-            let first = Str.get s 0L
-            let mutable index = 0L
-            let mutable digits = n <= 9L && (n = 1L || first <> 48L)
-            let mutable i = 0L
-            while digits && i < n do
-                let ch = Str.get s i
-                if ch < 48L || ch > 57L then digits <- false
-                else index <- index * 10L + ch - 48L
-                i <- i + 1L
-            if digits then index
-            elif fromNumber || (n = 2L && first = 45L && Str.get s 1L = 48L) then -2L
-            elif (first < 48L || first > 57L) && first <> 45L && first <> 73L && first <> 78L then -1L
-            else
-                // Number::toString emits at most three exponent digits. Don't pass
-                // an unbounded exponent to the primitive string-to-number parser.
-                let mutable validExponent = true
-                let mutable j = 0L
-                while validExponent && j < n do
-                    let ch = Str.get s j
-                    if ch = 101L || ch = 69L then
-                        validExponent <- j + 2L < n && n - j <= 5L && (Str.get s (j + 1L) = 43L || Str.get s (j + 1L) = 45L)
-                    j <- j + 1L
-                if not validExponent then -1L
-                else
-                    let num = Val (int32 (callIndirect1 toNumber (int64 key)))
-                    let text = callIndirect3 (load64i formatCell) (int64 num) (int64 (mkSmi 0)) (int64 (mkSmi 0))
-                    if callIndirect2 strEq (int64 key) text = int64 jsTrue then -2L else -1L @>
 
 let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
     let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
@@ -14080,6 +14193,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let dynMapGetFlagsObjGetPropFlagsCounterAddr = dynMapGetFlagsObjGetPropFlagsAddr
     let objGetPropFlagsShapeScanStepsCounterAddr = objGetPropFlagsShapeScanStepsAddr
     let objGetPropFlagsShapeMissesCounterAddr = objGetPropFlagsShapeMissesAddr
+    let typedKeyQ = typedArrayKeyState ()
 
     let quot = <@
         fun (obj: Val) (nameStr: Val) ->
@@ -14150,8 +14264,14 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 else
                     let nameAbs = (int64 liveNameStr) + QMarkers.heapBase()
                     (int64 (load32int nameAbs) &&& 0xFFL) = 1L
+            // A typed array's canonical numeric key: an own element (writable, enumerable,
+            // configurable) when it is a valid index, else absent.
+            let typedKey = %typedKeyQ
+            let typedState = if keyIsSymbol || not validName || not (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L)) then -1L else typedKey obj liveNameStr
             let shapeFlags =
-                if tag = 0L && (int64 obj) <> 0L && validName then
+                if typedState >= 0L then int64 (mkSmi 7)
+                elif typedState = -2L then int64 (mkSmi (-1))
+                elif tag = 0L && (int64 obj) <> 0L && validName then
                     let s = Str.open_ (liveNameStr)
                     let strLen = Str.length s
                     let isFunctionInternalProtoName =
@@ -18085,6 +18205,7 @@ let createJsInBuiltin (ctxAddr: int64) : Builtin =
     let jsInStringKeyCounterAddr = jsInStringKeyAddr
     let jsInSymbolKeyCounterAddr = jsInSymbolKeyAddr
     let jsInOtherKeyCounterAddr = jsInOtherKeyAddr
+    let typedKeyQ = typedArrayKeyState ()
     let quot = <@
         fun (prop: Val) (obj: Val) ->
             let ctx = ptr<RuntimeContext> ctxAddr
@@ -18175,6 +18296,12 @@ let createJsInBuiltin (ctxAddr: int64) : Builtin =
                     let index = (int64 prop) >>> 3
                     if index >= 0L && index < Arr.length arrAbs && int64 (Arr.get arrAbs index) <> 7L then arrayAnswer <- 1L
                     else arrayAnswer <- 2L
+            // A typed array's canonical numeric key: present exactly when it is a valid index.
+            if arrayAnswer = 0L && keyKind <> 3L && (((int64 obj) &&& 7L) = 0L && (int64 obj) <> 0L && ((load8i (toAbsolute obj) = 2L && int64 (load32int (toAbsolute obj + 16L)) <> 0L) || load8i (toAbsolute obj) = 7L)) then
+                let typedKey = %typedKeyQ
+                let state = typedKey obj keyName
+                if state >= 0L then arrayAnswer <- 1L
+                elif state = -2L then arrayAnswer <- 2L
             if arrayAnswer <> 0L then
                 (if arrayAnswer = 1L then int64 jsTrue else int64 jsFalse)
             elif (int64 obj) <> 0L && (int64 obj) <> 2L && (int64 obj) <> 3L && ((int64 obj) &&& 7L) = 0L then
