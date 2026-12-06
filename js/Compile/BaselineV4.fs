@@ -941,6 +941,10 @@ let private computeRestFrameReadNames (fn: FuncDef) =
             Walk.run (Walk.body fn.Body) (fun push node ->
                 match node with
                 | Walk.Expression e when isAllowedRestRead e -> true
+                // `r[0](x)` calls with the rest array as `this`: the array escapes,
+                // so it must exist (the method-call emission reads the receiver).
+                | Walk.Expression(ECall(ERead(EVar name, _, _), Some _, _, _, _)) when Set.contains name candidates ->
+                    false
                 | Walk.VariableRead name | Walk.Statement(SFunctionDecl(name, _)) ->
                     not (Set.contains name candidates)
                 | Walk.Expression(EAssign(target, value)) ->
