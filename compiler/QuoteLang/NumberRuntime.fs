@@ -509,6 +509,8 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "valueOf")
             (JsHeap.nameLiteral "BigInt.prototype.valueOf")
             bigIntValueOf
+        // BigInt.prototype[@@toStringTag]: "BigInt", configurable.
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "BigInt") false false true
         |> JsObjectDef.value
         |> ignore
 
