@@ -529,13 +529,15 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             JsHeap.bool found
 
-        /// True when ToString of the value cannot run user code (it is not an object).
+        /// True when the fast join stringifies the value itself: it is not an object (whose
+        /// ToString can run page code) and not a BigInt (the fast join has no BigInt digits).
         and isPrimitiveForJoin (value: JsHeap.Value) =
             let kind = JsHeap.kind value
             kind <> JsHeap.ValueKind.object
             && kind <> JsHeap.ValueKind.array
             && kind <> JsHeap.ValueKind.function_
             && kind <> JsHeap.ValueKind.other
+            && kind <> JsHeap.ValueKind.bigint
 
         and arrayJoin (thisArg: JsHeap.Value) (separator: JsHeap.Value) =
             if JsHeap.kind thisArg = JsHeap.ValueKind.array then
