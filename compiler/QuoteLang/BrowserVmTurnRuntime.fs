@@ -55,16 +55,26 @@ let private turnQuotation
         let reportPendingError () =
             if JsHeap.hasException() then
                 let error = JsHeap.takeException()
-                noteUncaught error |> ignore
-                let globalObj = JsHeap.globalThis()
-                let reporter = JsHeap.get globalObj (JsHeap.nameLiteral "reportError")
+                // HTML "report an exception" on the F# window (VmEntry's reportException): the
+                // ErrorEvent first, the host's report when not canceled.
+                let reporter =
+                    let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
+                    if JsHeap.kind operations = JsHeap.ValueKind.object then
+                        JsHeap.get operations (JsHeap.nameLiteral "reportException")
+                    else JsHeap.undefined()
                 if JsHeap.kind reporter = JsHeap.ValueKind.function_ then
-                    JsHeap.call1Protected reporter globalObj error |> ignore
+                    JsHeap.call2Protected reporter (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState) error (JsHeap.undefined()) |> ignore
                 else
-                    let console = JsHeap.get globalObj (JsHeap.nameLiteral "console")
-                    let logError = JsHeap.get console (JsHeap.nameLiteral "error")
-                    if JsHeap.kind logError = JsHeap.ValueKind.function_ then
-                        JsHeap.call1Protected logError console error |> ignore
+                    noteUncaught error |> ignore
+                    let globalObj = JsHeap.globalThis()
+                    let pageReporter = JsHeap.get globalObj (JsHeap.nameLiteral "reportError")
+                    if JsHeap.kind pageReporter = JsHeap.ValueKind.function_ then
+                        JsHeap.call1Protected pageReporter globalObj error |> ignore
+                    else
+                        let console = JsHeap.get globalObj (JsHeap.nameLiteral "console")
+                        let logError = JsHeap.get console (JsHeap.nameLiteral "error")
+                        if JsHeap.kind logError = JsHeap.ValueKind.function_ then
+                            JsHeap.call1Protected logError console error |> ignore
                 if JsHeap.hasException() then JsHeap.takeException() |> ignore
         let drainEvents () =
             let swept = HostTimer.vmSweepAsync() <> 0L

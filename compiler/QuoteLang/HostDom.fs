@@ -38,6 +38,9 @@ let scrollBy (_xBits: int64) (_yBits: int64) : int64 = failwith "QuoteLang marke
 /// password, host, hostname, port, pathname, search, hash and origin, each followed by "\n",
 /// or an empty chain when it does not parse.
 let urlParse (_mode: int64) (_input: HostBuffer.Chain) (_baseUrl: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
+/// The resolved-module-set entries of the module scripts the host resolved since the last call
+/// (engine/ImportMap.fs serializeRecords): a UTF-8 chain of a JSON array.
+let takeResolvedModules () : int64 = failwith "QuoteLang marker"
 /// Consumes the supplied UTF-8 buffer chain for the media query string.
 let matchMedia (_query: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
 /// Consumes the supplied UTF-8 buffer chain for URL-bearing actions.

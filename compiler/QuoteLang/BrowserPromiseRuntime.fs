@@ -107,9 +107,21 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and makePromise (state: int64) (value: JsHeap.Value) =
             initPromise (JsHeap.newObjectWithPrototype (promisePrototypeValue())) state value
 
+        /// HostPromiseRejectionTracker "handle": a promise whose unhandledrejection was fired and
+        /// not handled since (its handled slot holds 2: HTML's "outstanding rejected promises
+        /// weak set") gets a rejectionhandled event in a later turn.
         and markPromiseHandled (promise: JsHeap.Value) =
             if isPromise promise then
+                let outstanding = JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseHandled = JsHeap.int 2L
                 JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandled (JsHeap.bool true) |> ignore
+                if outstanding then
+                    let pending = JsHeap.newArray 1L
+                    JsHeap.arraySet pending 0L promise |> ignore
+                    let fire (_thisArg: JsHeap.Value) =
+                        let handled = JsHeap.arrayGetIndex pending 0L
+                        dispatchRejectionEvent (JsHeap.stringLiteral "rejectionhandled") handled (valueOf handled) |> ignore
+                        JsHeap.undefined()
+                    HostTimer.enqueueMicrotask (JsHeap.functionValue fire (JsHeap.nameLiteral "Promise.rejectionhandled")) |> ignore
             JsHeap.undefined()
 
         and promiseHandled (promise: JsHeap.Value) =
@@ -121,16 +133,16 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         /// The page's PromiseRejectionEvent when it has one (on the VM an F# Event, which is
         /// all dispatchEvent accepts); otherwise an object that looks like one.
-        and makeUnhandledRejectionEvent (promise: JsHeap.Value) (reason: JsHeap.Value) =
+        and makeRejectionEvent (eventType: JsHeap.Value) (cancelable: bool) (promise: JsHeap.Value) (reason: JsHeap.Value) =
             let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "PromiseRejectionEvent")
             let constructed =
                 if isFunction ctor then
                     let init = JsHeap.newObject()
                     JsHeap.set init (JsHeap.nameLiteral "promise") promise |> ignore
                     JsHeap.set init (JsHeap.nameLiteral "reason") reason |> ignore
-                    JsHeap.set init (JsHeap.nameLiteral "cancelable") (JsHeap.bool true) |> ignore
+                    JsHeap.set init (JsHeap.nameLiteral "cancelable") (JsHeap.bool cancelable) |> ignore
                     let target = JsHeap.newObjectWithPrototype (JsHeap.get ctor (JsHeap.nameLiteral "prototype"))
-                    let result = JsHeap.call2Protected ctor target (JsHeap.stringLiteral "unhandledrejection") init
+                    let result = JsHeap.call2Protected ctor target eventType init
                     if JsHeap.hasException() then
                         JsHeap.takeException() |> ignore
                         JsHeap.undefined()
@@ -140,42 +152,87 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind constructed = JsHeap.ValueKind.object then constructed
             else
                 JsObjectDef.defineDefault<PromiseRejectionEventBrand> [
-                    JsObjectDef.data (JsHeap.nameLiteral "type") (JsHeap.stringLiteral "unhandledrejection")
+                    JsObjectDef.data (JsHeap.nameLiteral "type") eventType
+                    JsObjectDef.data (JsHeap.nameLiteral "promise") promise
                     JsObjectDef.data (JsHeap.nameLiteral "reason") reason
                     JsObjectDef.data (JsHeap.nameLiteral "bubbles") (JsHeap.bool false)
-                    JsObjectDef.data (JsHeap.nameLiteral "cancelable") (JsHeap.bool true)
+                    JsObjectDef.data (JsHeap.nameLiteral "cancelable") (JsHeap.bool cancelable)
                     JsObjectDef.data (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool false)
                     JsObjectDef.data (JsHeap.nameLiteral "preventDefault") (JsHeap.functionValue unhandledEventPreventDefault (JsHeap.nameLiteral "PromiseRejectionEvent.preventDefault"))
                 ]
                 |> JsObjectDef.value
 
+        /// Fires the event at the window; true when it was not canceled.
+        and dispatchRejectionEvent (eventType: JsHeap.Value) (promise: JsHeap.Value) (reason: JsHeap.Value) =
+            let globalObj = ensureGlobalAliases()
+            let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
+            if JsHeap.kind dispatch = JsHeap.ValueKind.function_ then
+                let event = makeRejectionEvent eventType false promise reason
+                let result = JsHeap.call1Protected dispatch globalObj event
+                if JsHeap.hasException() then
+                    JsHeap.takeException() |> ignore
+                    true
+                else result <> JsHeap.bool false
+            else true
+
+        /// HTML "notify about rejected promises", for one promise of the list: unhandledrejection
+        /// (cancelable); not canceled, the reason is reported like an uncaught exception (on the
+        /// VM the host's report, ThinDomRuntime noteUncaught: "Uncaught (in promise) ...").
+        /// Still not handled, it joins the outstanding rejected promises (handled slot 2).
         and dispatchUnhandledRejection (promise: JsHeap.Value) =
             if stateOf promise = 2L && not (promiseHandled promise) then
+                let reason = valueOf promise
                 let globalObj = ensureGlobalAliases()
                 let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
+                let mutable notCanceled = true
                 if JsHeap.kind dispatch = JsHeap.ValueKind.function_ then
-                    JsHeap.call1Protected dispatch globalObj (makeUnhandledRejectionEvent promise (valueOf promise)) |> ignore
-                    if JsHeap.hasException() then
-                        JsHeap.takeException() |> ignore
+                    let event = makeRejectionEvent (JsHeap.stringLiteral "unhandledrejection") true promise reason
+                    let result = JsHeap.call1Protected dispatch globalObj event
+                    if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                    elif result = JsHeap.bool false then notCanceled <- false
+                if notCanceled then
+                    let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
+                    if JsHeap.kind operations = JsHeap.ValueKind.object then
+                        let note = JsHeap.get operations (JsHeap.nameLiteral "noteUncaught")
+                        if isFunction note then
+                            JsHeap.call3Protected note operations reason (JsHeap.undefined()) (JsHeap.stringLiteral "(in promise) ") |> ignore
+                            if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                if not (promiseHandled promise) then
+                    JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandled (JsHeap.int 2L) |> ignore
             JsHeap.undefined()
 
+        /// Runs once the microtask queue holds nothing else (HTML notifies about rejected
+        /// promises at the end of a microtask checkpoint): it moves itself to the back while
+        /// other microtasks are queued, so a handler attached by any of them still counts.
         and drainUnhandledRejections (_thisArg: JsHeap.Value) =
-            let queue = unhandledQueue()
-            let len = JsHeap.arrayLength queue
-            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseUnhandledQueue (JsHeap.newArray 0L) |> ignore
-            let mutable i = 0L
-            while i < len do
-                dispatchUnhandledRejection (JsHeap.arrayGetIndex queue i) |> ignore
-                i <- i + 1L
+            let empty = HostTimer.microtaskEmpty()
+            let vmMode = JsHeap.kind (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState) = JsHeap.ValueKind.object
+            if vmMode && HostTimer.microtaskHead() <> empty then
+                HostTimer.enqueueMicrotask
+                    (JsHeap.functionValue drainUnhandledRejections (JsHeap.nameLiteral "Promise.drainUnhandledRejections"))
+                |> ignore
+            else
+                let queue = unhandledQueue()
+                let len = JsHeap.arrayLength queue
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseUnhandledQueue (JsHeap.newArray 0L) |> ignore
+                let mutable i = 0L
+                while i < len do
+                    dispatchUnhandledRejection (JsHeap.arrayGetIndex queue i) |> ignore
+                    i <- i + 1L
             JsHeap.undefined()
 
+        /// HostPromiseRejectionTracker "reject": the about-to-be-notified list, drained by one
+        /// pending microtask.
         and scheduleUnhandledRejection (promise: JsHeap.Value) =
-            JsHeap.arrayPush (unhandledQueue()) promise |> ignore
-            HostTimer.enqueueMicrotask
-                (JsHeap.functionValue
-                    drainUnhandledRejections
-                    (JsHeap.nameLiteral "Promise.drainUnhandledRejections"))
-            |> ignore
+            let queue = unhandledQueue()
+            let first = JsHeap.arrayLength queue = 0L
+            JsHeap.arrayPush queue promise |> ignore
+            if first then
+                HostTimer.enqueueMicrotask
+                    (JsHeap.functionValue
+                        drainUnhandledRejections
+                        (JsHeap.nameLiteral "Promise.drainUnhandledRejections"))
+                |> ignore
             JsHeap.undefined()
 
         and reactionDrainCallback () =

@@ -1794,7 +1794,8 @@ and private desugarDestructuringAssignment state site pattern rhs =
             sourceTmp + "_" + string ordinal
         let stmts = ResizeArray<Stmt>()
 
-        stmts.Add(SVar(sourceTmp, Some rhs))
+        // The right-hand side is evaluated outside the invoked arrow and passed to it: an
+        // `await` or `yield` in it belongs to the enclosing async function or generator.
         let pending = System.Collections.Generic.Stack<DestructAssignTask>()
         pending.Push(AssignTarget(pattern, EVar sourceTmp))
         while pending.Count > 0 do
@@ -1851,7 +1852,7 @@ and private desugarDestructuringAssignment state site pattern rhs =
             | DeleteExtracted(restName, key) ->
                 stmts.Add(SExpr(EUnary(Delete, EProperty(EVar restName, key))))
         stmts.Add(SReturn(Some (EVar sourceTmp)))
-        ECall(EArrowFunction([], List.ofSeq stmts), [])
+        ECall(EArrowFunction([sourceTmp], List.ofSeq stmts), [rhs])
 
 and private hasAssignmentToken state =
     let token = peek state
