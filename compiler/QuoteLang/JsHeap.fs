@@ -258,7 +258,13 @@ module IteratorIntrinsic =
     let createDynamicFunction = 38L
     /// Throws the SyntaxError of the last failed dynamic function compilation.
     let dynamicFunctionSyntaxThrower = 39L
-    let count = 40L
+    /// Destructuring (ForOfRuntime / LangIntrinsicsRuntime; Ast.Intrinsic.DestructOpen ...).
+    let destructOpen = 40L
+    let destructStep = 41L
+    let destructRest = 42L
+    let destructClose = 43L
+    let copyDataExcluding = 44L
+    let count = 45L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -655,6 +661,9 @@ let arraySetHole (_array: Value) (_index: int64) : Value = failwith "QuoteLang m
 let arraySet (_array: Value) (_index: int64) (_value: Value) : Value = failwith "QuoteLang marker"
 let ownEnumerableStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
+/// The property key strings of an object's own symbol-keyed properties ("@@N" for a
+/// well-known symbol, "@@s<id>" for a heap symbol: `symbolKey`), in creation order.
+let ownSymbolKeyStrings (_obj: Value) : Value = failwith "QuoteLang marker"
 let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 
 /// Only JS-visible capture arrays need an expando for these properties.
