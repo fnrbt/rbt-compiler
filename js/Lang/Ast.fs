@@ -126,6 +126,17 @@ type Intrinsic =
     /// initialization" (a `let` / `const` used before its declaration ran). A
     /// realm-intrinsics array entry.
     | TdzError
+    /// makeArguments(array, callee, strict) -> undefined; turns the arguments array of a
+    /// function (its `...arguments` rest parameter) into its Arguments object in place:
+    /// [[Prototype]] %Object.prototype%, `[object Arguments]`, not an Array, own
+    /// `callee` (the function; for a strict function an accessor that throws) and own
+    /// @@iterator %Array.prototype.values%. A realm-intrinsics array entry.
+    | MakeArguments
+
+/// The binding of the function object being called (FuncDef.CalleeBinding): the
+/// `callee` the parser passes to makeArguments. A compiler-internal marker, not a
+/// name: `%` cannot appear in an identifier.
+let [<Literal>] CalleeBindingName = "%callee"
 
 /// The rest parameter of the constructor the compiler writes for a derived class that
 /// has none (`constructor(...args) { super(...args) }`). A compiler-internal marker,
@@ -751,6 +762,17 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                     | EArrowFunction _ | EAsyncArrowFunction _ -> EProperty(EObject [ PropName n, e ], n)
                     | _ -> e
                 push (VisitStmt(scope, SSeq [ SVar(n, None); SExpr(EAssign(EVar n, named)) ]))
+            // `for (a in o)` / `for (var a of xs)` with a mapped parameter `a`: the loop
+            // binds a fresh name and assigns it to `a` (which the rewrite then maps).
+            | (SForIn((ForExisting n | ForVar n) as head, source, body) | SForOf((ForExisting n | ForVar n) as head, source, body)), MappedArguments _ when free scope n ->
+                let fresh = n + "%forTarget"
+                let assignBody = SBlock [ SExpr(EAssign(EVar n, EVar fresh)); body ]
+                let loop =
+                    match x with
+                    | SForIn _ -> SForIn(ForLet fresh, source, assignBody)
+                    | _ -> SForOf(ForLet fresh, source, assignBody)
+                let declare = match head with ForVar _ -> [ SVar(n, None) ] | _ -> []
+                push (VisitStmt(scope, SSeq(declare @ [ loop ])))
             | SDeferredBody span, Builtins materialize -> push (VisitStmt(scope,SSeq(materialize span)))
             | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize) | MappedArguments(_,_,materialize))
                 when span.HasDirectEval || List.exists (free scope) span.References ->

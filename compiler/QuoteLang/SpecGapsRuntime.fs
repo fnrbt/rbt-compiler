@@ -452,6 +452,10 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         let booleanPrototype = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Boolean")) (JsHeap.nameLiteral "prototype")
         let symbolPrototype =
             if isObjectLike symbolCtor then JsHeap.get symbolCtor (JsHeap.nameLiteral "prototype") else JsHeap.undefined()
+        let objectPrototype = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
+        // %Array.prototype.values%: an Arguments object's own @@iterator.
+        let arrayValuesIntrinsic = JsHeap.get arrayProto (JsHeap.nameLiteral "values")
+        let iteratorSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "iterator")
 
         let rec truthyValue (value: JsHeap.Value) =
             let kind = JsHeap.kind value
@@ -495,7 +499,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         and isConcatSpreadable (value: JsHeap.Value) =
             if isObjectLike value then
                 let spreadable = JsHeap.getByValue value spreadableSymbol
-                if isUndefined spreadable then JsHeap.kind value = JsHeap.ValueKind.array else truthyValue spreadable
+                if isUndefined spreadable then isArrayValue value else truthyValue spreadable
             else
                 false
 
@@ -516,7 +520,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
 
         /// ArraySpeciesCreate(original, 0).
         and concatTarget (original: JsHeap.Value) =
-            if JsHeap.kind original = JsHeap.ValueKind.array then
+            if isArrayValue original then
                 let ctor = JsHeap.getInvokingAccessors original (JsHeap.nameLiteral "constructor")
                 if ctor = arrayCtor || not (isObjectLike ctor) then
                     JsHeap.newArray 0L
@@ -526,6 +530,41 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     else JsHeap.newArray 0L
             else
                 JsHeap.newArray 0L
+
+        /// IsArray: an array that is not an Arguments object (makeArguments).
+        and isArrayValue (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.array
+            && not (JsHeap.hiddenGet value JsHeap.HiddenSlot.argumentsObject = JsHeap.int 1L)
+
+        /// The Arguments object of a function call, made in place from its arguments
+        /// array (Ast.Intrinsic.MakeArguments): [[Prototype]] %Object.prototype%, no
+        /// Array (HiddenSlot.argumentsObject), own @@iterator %Array.prototype.values%
+        /// and own `callee`: the function (writable, configurable, not enumerable), or for
+        /// a strict function an accessor whose getter and setter are %ThrowTypeError%.
+        and makeArguments (_thisArg: JsHeap.Value) (array: JsHeap.Value) (callee: JsHeap.Value) (strict: JsHeap.Value) =
+            if JsHeap.kind array = JsHeap.ValueKind.array then
+                JsHeap.setPrototype array objectPrototype |> ignore
+                JsHeap.hiddenSet array JsHeap.HiddenSlot.argumentsObject (JsHeap.int 1L) |> ignore
+                // An array's own non-index properties live on its companion, which the
+                // hidden-slot write above created. Writable, configurable, not
+                // enumerable (5): shared transitions, no shape per call.
+                JsHeap.defineOwnDataWithFlags array iteratorSymbol arrayValuesIntrinsic 5L |> ignore
+                if strict = JsHeap.bool true then
+                    let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+                    let thrower = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.throwTypeError
+                    let descriptor = JsHeap.newObjectWithPrototype (JsHeap.null_())
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "get") thrower |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "set") thrower |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
+                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
+                    JsHeap.defineProperty array (JsHeap.stringLiteral "callee") descriptor |> ignore
+                else
+                    JsHeap.defineOwnDataWithFlags array (JsHeap.stringLiteral "callee") callee 5L |> ignore
+            JsHeap.undefined()
+
+        /// %ThrowTypeError%.
+        and throwTypeErrorIntrinsic (_thisArg: JsHeap.Value) =
+            JsHeap.throwValue (typeError (JsHeap.stringLiteral "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
 
         and concatAppend (target: JsHeap.Value) (next: int64) (item: JsHeap.Value) =
             if isConcatSpreadable item then
@@ -1009,6 +1048,10 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.functionValue toObject (JsHeap.nameLiteral "toObject")) |> ignore
                 JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.objectFreeze
                     (JsHeap.get objectCtor (JsHeap.nameLiteral "freeze")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.makeArguments
+                    (JsHeap.functionValue makeArguments (JsHeap.nameLiteral "makeArguments")) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.throwTypeError
+                    (JsHeap.functionValue throwTypeErrorIntrinsic (JsHeap.nameLiteral "")) |> ignore
         if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
             defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
                 (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))

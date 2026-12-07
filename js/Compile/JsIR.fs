@@ -92,6 +92,10 @@ and FuncDef = {
     /// a binding: it never enters the function's scope and never names its label.
     InferredName: string option
     SelfBinding: string option
+    /// A binding of the function object itself, set at entry like SelfBinding, for
+    /// the compiler's own use (Ast.CalleeBindingName: the `callee` of the function's
+    /// Arguments object). Never a source name.
+    CalleeBinding: string option
     Kind: FuncKind
     Parameters: string list
     RestParameter: string option
@@ -201,7 +205,16 @@ let realmIntrinsicIndex (intrinsic: Ast.Intrinsic) : int64 voption =
     | Ast.CopyDataExcluding -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataExcluding
     | Ast.WithHasBinding -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.withHasBinding
     | Ast.TdzError -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.tdzError
+    | Ast.MakeArguments -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments
     | _ -> ValueNone
+
+/// The arguments of `expr` when it is a call of the realm-intrinsics entry of
+/// `intrinsic` (the form JsAstToJsIR gives such a call).
+let (|RealmIntrinsicCall|_|) (intrinsic: Ast.Intrinsic) (expr: Expr) : Expr list option =
+    match realmIntrinsicIndex intrinsic, expr with
+    | ValueSome index, ECall(ERead(EIntrinsic Ast.DirectEval, Computed(ELiteral(LNumber n)), false), Some _, args, Plain, false)
+        when n = float index -> Some args
+    | _ -> None
 
 let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     match intrinsic with
@@ -219,7 +232,7 @@ let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     | Ast.PrivateGet | Ast.PrivateSet | Ast.PrivateDefine | Ast.PrivateDefineAccessor | Ast.PrivateHas
     | Ast.PrivateNameAlloc | Ast.DerivedConstructorReturn | Ast.CopyDataProperties | Ast.ObjectLiteralProto | Ast.StrictFailure
     | Ast.DestructOpen | Ast.DestructStep | Ast.DestructRest | Ast.DestructClose | Ast.CopyDataExcluding
-    | Ast.WithHasBinding | Ast.TdzError ->
+    | Ast.WithHasBinding | Ast.TdzError | Ast.MakeArguments ->
         failwith "private-name and derived-constructor-return intrinsics are realm-intrinsics array entries: JsAstToJsIR reads them from there (realmIntrinsicIndex)"
     | Ast.NamedEvaluation -> failwith "Intrinsic.NamedEvaluation is a naming form, not a function: JsAstToJsIR lowers its definition under the name"
     | Ast.CallWithThis -> failwith "Intrinsic.CallWithThis is a call form, not a function: JsAstToJsIR lowers it to a call with an explicit this"

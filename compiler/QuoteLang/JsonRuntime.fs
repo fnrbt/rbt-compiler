@@ -530,9 +530,11 @@ let objectQuotation : Expr<JsHeap.Value> =
                     JsHeap.toString value
             elif kind = JsHeap.ValueKind.string then
                 quoteString value
-            elif kind = JsHeap.ValueKind.array then
+            elif kind = JsHeap.ValueKind.array
+                 && not (JsHeap.hiddenGet value JsHeap.HiddenSlot.argumentsObject = JsHeap.int 1L) then
                 stringifyArray value state indent
-            elif kind = JsHeap.ValueKind.object then
+            elif kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array then
+                // (an array here is an Arguments object: IsArray is false for it)
                 stringifyObject value state indent
             else
                 JsHeap.undefined()

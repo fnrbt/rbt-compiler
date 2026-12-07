@@ -14820,6 +14820,25 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 let fwd = int64 (load32i(rawAbsPtr + 4L))
                                 rawAbsPtr <- fwd + QMarkers.heapBase()
                                 headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
+                    elif headerTag = 4L then
+                        // An array's own non-index properties live on its expando
+                        // companion. Only an existing one is used (a hidden-slot write
+                        // creates it); without one the caller takes the general path.
+                        let packedArr = int64 (load32i rawAbsPtr)
+                        let isLarge = ((packedArr >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                        let mutable companionRaw =
+                            int64 (load32i(rawAbsPtr + (if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
+                        headerTag <- 0L
+                        if companionRaw <> 0L && (companionRaw &&& 7L) = 0L then
+                            let mutable companionAbs = companionRaw + QMarkers.heapBase()
+                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
+                            while companionTag = 7L do
+                                companionRaw <- int64 (load32i(companionAbs + 4L))
+                                companionAbs <- companionRaw + QMarkers.heapBase()
+                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
+                            if companionTag = 2L then
+                                rawAbsPtr <- companionAbs
+                                headerTag <- 2L
                     if headerTag <> 2L then
                         int64 jsFalse
                     else
@@ -15991,7 +16010,29 @@ let createJsObjectDefinePropertyBuiltin
             let keyTag = (int64 nameStr) &&& 7L
             let descTag = (int64 desc) &&& 7L
             let wellFormed = objTag = 0L && (int64 obj) <> 0L && keyTag = 0L && (int64 nameStr) <> 0L && descTag = 0L && (int64 desc) <> 0L
-            if wellFormed && arr_is_array (obj) = int64 jsTrue then
+            // An accessor on a non-index key of an array that has an expando companion (an
+            // ordinary object, where the array's other non-index keys live) is defined on
+            // the companion (an Arguments object's strict `callee`, makeArguments).
+            let accessorHolder =
+                if wellFormed && arr_is_array (obj) = int64 jsTrue then
+                    let keyRef = Str.open_ nameStr
+                    let first = if Str.length keyRef > 0L then Str.get keyRef 0L else 48L
+                    let missingAccessor = int64 (mkSmi (-1))
+                    let isAccessor =
+                        callIndirect2 objGetPropFlagsAddr (int64 desc) (int64 (Str.literal "get")) <> missingAccessor
+                        || callIndirect2 objGetPropFlagsAddr (int64 desc) (int64 (Str.literal "set")) <> missingAccessor
+                    if isAccessor && (first < 48L || first > 57L) then
+                        let mutable holderAbs = int64 obj + QMarkers.heapBase()
+                        while load8i holderAbs = 7L do
+                            holderAbs <- int64 (load32i(holderAbs + 4L)) + QMarkers.heapBase()
+                        let holderPacked = int64 (load32i holderAbs)
+                        let holderLarge = ((holderPacked >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                        let companion = int64 (load32i(holderAbs + (if holderLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
+                        if (companion &&& 7L) = 0L && companion <> 0L && load8i (companion + QMarkers.heapBase()) = 2L then companion else 0L
+                    else 0L
+                else 0L
+            let obj = if accessorHolder <> 0L then Val (int32 accessorHolder) else obj
+            if wellFormed && accessorHolder = 0L && arr_is_array (obj) = int64 jsTrue then
                 // An array is not an ordinary object: an index is an element and any other
                 // key lives in the array's expando store. The value goes through the same
                 // setter a computed write uses; a non-index key then gets its attributes.

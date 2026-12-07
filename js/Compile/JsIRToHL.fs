@@ -843,6 +843,10 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
             match fn.Name with
             | Some name -> Set.add name names
             | None -> names
+        |> fun names ->
+            match fn.CalleeBinding with
+            | Some callee -> Set.add callee names
+            | None -> names
     // Names this function binds (parameters, declarations, catch parameters) that a
     // nested function mentions are held in cells; names it binds hide outer cells.
     let boundNames =
@@ -918,9 +922,14 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     // on the binder too: the lowering hands it to FuncTable with the closure's slot.
     let withFunctionName name ident =
         withFunctionName name ident |> Js.IR.Ident.withFunctionMeta (Js.Compile.JsIR.functionMeta fn)
+    // The callee binding (FuncDef.CalleeBinding) is the function itself: its binder.
+    let withCallee (binder: Ident) body =
+        match fn.CalleeBinding with
+        | Some callee -> HL.Let([id callee], HL.Var binder, body)
+        | None -> body
     match fn.Name with
     | Some name ->
-        return HL.LetRec([withFunctionName visibleName (id name), paramIds, restId, bodyExpr], HL.Var(id name))
+        return HL.LetRec([withFunctionName visibleName (id name), paramIds, restId, withCallee (id name) bodyExpr], HL.Var(id name))
     | None ->
         // The anonymous-function label is the canonical JsIR name (FuncId based),
         // so the CPS tier names the same function the baseline does.
@@ -931,7 +940,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
         let anonName =
             genStated (Js.Compile.JsIR.canonicalFunctionName fn) Js.IR.Types.ValueKind.Value
             |> withFunctionName visibleName
-        return HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
+        return HL.LetRec([anonName, paramIds, restId, withCallee anonName bodyExpr], HL.Var anonName)
 }
 
 and private lowerStmtListWithFallthrough (ctx: LowerCtx) (fallthrough: HL.Expr) (stmts: Stmt list) =
@@ -1577,6 +1586,7 @@ let tryCompileTierFunction (fn: FuncDef) =
         match fn.SelfBinding with
         | Some name when Set.contains name (mentionedNames fn.Body) -> unsupported "callee self binding"
         | _ -> ()
+        if fn.CalleeBinding.IsSome then unsupported "callee binding (an Arguments object)"
         sprintf "tier_call_%d" fn.FuncId, fn.Parameters,
         Set.difference declared (Set.ofList fn.Parameters), fn.Body, true)
 

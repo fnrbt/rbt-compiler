@@ -941,6 +941,9 @@ let private computeRestFrameReadNames (fn: FuncDef) =
             Walk.run (Walk.body fn.Body) (fun push node ->
                 match node with
                 | Walk.Expression e when isAllowedRestRead e -> true
+                // Making the Arguments object of an array that is never made.
+                | Walk.Statement(SExpr(RealmIntrinsicCall Js.Lang.Ast.MakeArguments (EVar name :: _))) when Set.contains name candidates ->
+                    true
                 // `r[0](x)` calls with the rest array as `this`: the array escapes,
                 // so it must exist (the method-call emission reads the receiver).
                 | Walk.Expression(ECall(ERead(EVar name, _, _), Some _, _, _, _)) when Set.contains name candidates ->
@@ -1106,6 +1109,7 @@ let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<
                 | None -> locals
                 | Some fn ->
                     Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.SelfBinding
+                    Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.CalleeBinding
                     for name in fn.Parameters do bodyDecls.Add name |> ignore
                     Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.RestParameter
                     bodyDecls
@@ -8568,6 +8572,10 @@ and private compileFunctionBodyIntoSlot
     |> Option.iter (fun name ->
         emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 32y)
         emitStoreRaxToBinding emitter name)
+    fn.CalleeBinding
+    |> Option.iter (fun name ->
+        emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 32y)
+        emitStoreRaxToBinding emitter name)
 
     fn.Parameters
     |> List.iteri (fun i name ->
@@ -9635,6 +9643,10 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
     notePosition emitter stmt
     emitValueStackAtBaseCheck emitter.Buffer
     match stmt with
+    | SExpr(RealmIntrinsicCall Js.Lang.Ast.MakeArguments (EVar name :: _)) when Set.contains name emitter.RestFrameReadNames ->
+        // The rest array is never made (only its elements and length are read, from
+        // the caller's argument area): neither is its Arguments object.
+        ()
     | SExpr expr ->
         yield emitExpr jit emitter expr
         emitDropInline emitter

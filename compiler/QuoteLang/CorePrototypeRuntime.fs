@@ -35,7 +35,16 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
         /// inherited) is a string reports that; everything else its built-in tag.
         and objectToString (thisArg: JsHeap.Value) =
             // (ValueKind.other: a symbol, whose tag comes from Symbol.prototype.)
-            if JsHeap.kind thisArg = JsHeap.ValueKind.object || JsHeap.kind thisArg = JsHeap.ValueKind.other then
+            // An Arguments object (an array marked by makeArguments) reports "Arguments".
+            let isArguments =
+                JsHeap.kind thisArg = JsHeap.ValueKind.array
+                && JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.argumentsObject = JsHeap.int 1L
+            if isArguments then
+                let tag = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "@@3")
+                if JsHeap.kind tag = JsHeap.ValueKind.string then
+                    JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "[object ") tag) (JsHeap.stringLiteral "]")
+                else JsHeap.stringLiteral "[object Arguments]"
+            elif JsHeap.kind thisArg = JsHeap.ValueKind.object || JsHeap.kind thisArg = JsHeap.ValueKind.other then
                 let tag = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "@@3")
                 if JsHeap.kind tag = JsHeap.ValueKind.string then
                     JsHeap.concat

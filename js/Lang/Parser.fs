@@ -2840,6 +2840,155 @@ and private parseConstDecl state = parseDeclarations state TConst
 
 /// Rewrite function when `arguments` is used: replace named params with rest param,
 /// alias named params from the rest array. Returns (newParams, newBody).
+/// True when mapping the parameters of a sloppy function to its arguments object
+/// (Ast.mapParametersToArguments) could not be observed: no parameter is ever written
+/// (in this function or a nested one) and `arguments` is only read, as `arguments[i]`
+/// or `arguments.length`, so a parameter and its element hold the same value throughout.
+/// Conservative: a bare `arguments`, a nested function's own `arguments`, a `with`, or a
+/// deferred body that uses `arguments` or names a parameter counts as observable.
+/// True when the parameters are written but the function's own body reads its
+/// arguments only as `arguments[k]` (k a literal index) and `arguments.length`, outside
+/// any nested function, and declares no block binding, catch binding or loop head
+/// with a parameter's name. Then `arguments[k]` for a parameter k is that parameter
+/// when k < arguments.length (the mapping), undefined otherwise (argumentsIndexRead), and
+/// the parameters stay ordinary locals: nothing is mapped and the arguments need not
+/// exist as an object.
+and private argumentsReadByLiteralIndexOnly (parameters: string list) (body: Stmt list) =
+    let ps = Set.ofList parameters
+    let isParam n = Set.contains n ps
+    let isIndex (k: float) = k >= 0.0 && k = floor k && k < 4294967295.0
+    let pending = System.Collections.Generic.Stack<struct(bool * AstNode)>()
+    let pushE nested e = pending.Push(struct(nested, ExprNode e))
+    let pushS nested s = pending.Push(struct(nested, StmtNode s))
+    for stmt in body do pushS false stmt
+    let mutable ok = true
+    while ok && pending.Count > 0 do
+        let struct(nested, node) = pending.Pop()
+        match node with
+        | ExprNode expr ->
+            match expr with
+            | EAssign(EIndex(EVar "arguments", _), _) | ECompoundAssign(_, EIndex(EVar "arguments", _), _)
+            | EUnary((PreInc | PreDec | PostInc | PostDec | Delete), EIndex(EVar "arguments", _))
+            | ECall(EIndex(EVar "arguments", _), _) | ECall(EProperty(EVar "arguments", _), _) -> ok <- false
+            | EIndex(EVar "arguments", ENumber k) when not nested && isIndex k -> ()
+            | EProperty(EVar "arguments", "length") when not nested -> ()
+            | EVar "arguments" -> ok <- false
+            // (a pattern the parser has not lowered yet)
+            | EAssign((EArray _ | EObject _), _) -> ok <- false
+            | EBinary(_, a, b) | EIndex(a, b) | EAssign(a, b) | ECompoundAssign(_, a, b) -> pushE nested a; pushE nested b
+            | EUnary(_, a) | EProperty(a, _) | EAwait a | EYield a | EYieldStar a | ESpread a | ETemps(_, a) -> pushE nested a
+            | ECall(fn, args) | ENew(fn, args) -> pushE nested fn; List.iter (pushE nested) args
+            | EObject props ->
+                for key, value in props do
+                    match key with PropExpr k -> pushE nested k | _ -> ()
+                    pushE nested value
+            | EArray xs | EComma xs | EBuiltinCall(_, xs) | ETemplateLiteral(_, xs) -> List.iter (pushE nested) xs
+            | ETernary(a, b, c) -> pushE nested a; pushE nested b; pushE nested c
+            | EFunction(_, _, b) | EAsyncFunction(_, _, b) | EGeneratorFunction(_, _, b)
+            | EArrowFunction(_, b) | EAsyncArrowFunction(_, b) -> List.iter (pushS true) b
+            | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _
+            | EPrivateSymbol _ | EIntrinsic _ -> ()
+        | StmtNode stmt ->
+            match stmt with
+            | SLet(n, _) | SConst(n, _) when isParam n -> ok <- false
+            | SForIn((ForLet n | ForConst n), _, _) | SForOf((ForLet n | ForConst n), _, _) when isParam n -> ok <- false
+            | STry(_, n, _, _) when isParam n -> ok <- false
+            | SDeferredBody span ->
+                if span.UsesArguments || span.HasDirectEval || List.exists isParam span.LexicalNames then ok <- false
+            | SWith _ -> ok <- false
+            | SVar(_, v) | SLet(_, v) | SReturn v -> Option.iter (pushE nested) v
+            | SConst(_, v) | SSyntheticDecl(_, v) | SExpr v | SThrow v | SExportDefault v -> pushE nested v
+            | SBlock b | SSeq b | SIteratorGuard(b, _) -> List.iter (pushS nested) b
+            | SIf(c, t, f) -> pushE nested c; pushS nested t; Option.iter (pushS nested) f
+            | SWhile(c, b) -> pushE nested c; pushS nested b
+            | SDoWhile(b, c) -> pushS nested b; pushE nested c
+            | SFor(i, c, st, b) -> Option.iter (pushS nested) i; Option.iter (pushE nested) c; Option.iter (pushE nested) st; pushS nested b
+            | SForIn(_, x, b) | SForOf(_, x, b) -> pushE nested x; pushS nested b
+            | SFunction(_, _, b) | SAsyncFunction(_, _, b) | SGeneratorFunction(_, _, b) -> List.iter (pushS true) b
+            | SLabel(_, b) | SExport(ExportDecl b) -> pushS nested b
+            | STry(b, _, h, f) -> List.iter (pushS nested) b; List.iter (pushS nested) h; Option.iter (List.iter (pushS nested)) f
+            | SSwitch(x, cases) ->
+                pushE nested x
+                for c in cases do
+                    Option.iter (pushE nested) c.Test
+                    List.iter (pushS nested) c.Body
+            | SUseStrict | SBreak _ | SContinue _ | SEmpty | SImport _ | SExport _ -> ()
+    ok
+
+/// `arguments[k]` of parameter k (argumentsReadByLiteralIndexOnly):
+/// `k < arguments.length ? parameter : undefined`.
+and private argumentsIndexRead (parameters: string list) (body: Stmt list) =
+    let ps = Array.ofList parameters
+    rewriteStmts (fun _ node ->
+        match node with
+        | ExprNode(EIndex(EVar "arguments", ENumber k)) when k >= 0.0 && k = floor k && k < float ps.Length ->
+            ExprNode(ETernary(EBinary(Lt, ENumber k, EProperty(EVar "arguments", "length")), EVar ps.[int k], EUndefined))
+        | node -> node) false body
+
+and private argumentsMappingUnobservable (parameters: string list) (body: Stmt list) =
+    let ps = Set.ofList parameters
+    let isParam n = Set.contains n ps
+    let pending = System.Collections.Generic.Stack<AstNode>()
+    let pushE e = pending.Push(ExprNode e)
+    let pushS s = pending.Push(StmtNode s)
+    for stmt in body do pushS stmt
+    let mutable observable = false
+    while not observable && pending.Count > 0 do
+        match pending.Pop() with
+        | ExprNode expr ->
+            match expr with
+            | EIndex(EVar "arguments", i) -> pushE i
+            | EProperty(EVar "arguments", "length") -> ()
+            | EVar "arguments" -> observable <- true
+            | EAssign(EVar n, _) | ECompoundAssign(_, EVar n, _) when isParam n -> observable <- true
+            // (a pattern the parser has not lowered yet)
+            | EAssign((EArray _ | EObject _), _) -> observable <- true
+            | EUnary((PreInc | PreDec | PostInc | PostDec | Delete), EVar n) when isParam n -> observable <- true
+            | EAssign(EIndex(EVar "arguments", _), _) | ECompoundAssign(_, EIndex(EVar "arguments", _), _)
+            | EUnary((PreInc | PreDec | PostInc | PostDec | Delete), EIndex(EVar "arguments", _))
+            | ECall(EIndex(EVar "arguments", _), _) | ECall(EProperty(EVar "arguments", _), _) ->
+                observable <- true
+            | EBinary(_, a, b) | EIndex(a, b) | EAssign(a, b) | ECompoundAssign(_, a, b) -> pushE a; pushE b
+            | EUnary(_, a) | EProperty(a, _) | EAwait a | EYield a | EYieldStar a | ESpread a | ETemps(_, a) -> pushE a
+            | ECall(fn, args) | ENew(fn, args) -> pushE fn; List.iter pushE args
+            | EObject props ->
+                for key, value in props do
+                    match key with PropExpr k -> pushE k | _ -> ()
+                    pushE value
+            | EArray xs | EComma xs | EBuiltinCall(_, xs) | ETemplateLiteral(_, xs) -> List.iter pushE xs
+            | ETernary(a, b, c) -> pushE a; pushE b; pushE c
+            | EFunction(_, _, b) | EAsyncFunction(_, _, b) | EGeneratorFunction(_, _, b)
+            | EArrowFunction(_, b) | EAsyncArrowFunction(_, b) -> List.iter pushS b
+            | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _
+            | EPrivateSymbol _ | EIntrinsic _ -> ()
+        | StmtNode stmt ->
+            match stmt with
+            | SVar(n, Some _) when isParam n -> observable <- true
+            | SForIn((ForVar n | ForExisting n), _, _) | SForOf((ForVar n | ForExisting n), _, _) when isParam n ->
+                observable <- true
+            | SDeferredBody span ->
+                if span.UsesArguments || span.HasDirectEval || List.exists isParam span.References then
+                    observable <- true
+            | SWith _ -> observable <- true
+            | SVar(_, v) | SLet(_, v) | SReturn v -> Option.iter pushE v
+            | SConst(_, v) | SSyntheticDecl(_, v) | SExpr v | SThrow v | SExportDefault v -> pushE v
+            | SBlock b | SSeq b | SIteratorGuard(b, _) -> List.iter pushS b
+            | SIf(c, t, f) -> pushE c; pushS t; Option.iter pushS f
+            | SWhile(c, b) -> pushE c; pushS b
+            | SDoWhile(b, c) -> pushS b; pushE c
+            | SFor(i, c, st, b) -> Option.iter pushS i; Option.iter pushE c; Option.iter pushE st; pushS b
+            | SForIn(_, x, b) | SForOf(_, x, b) -> pushE x; pushS b
+            | SFunction(_, _, b) | SAsyncFunction(_, _, b) | SGeneratorFunction(_, _, b) -> List.iter pushS b
+            | SLabel(_, b) | SExport(ExportDecl b) -> pushS b
+            | STry(b, _, h, f) -> List.iter pushS b; List.iter pushS h; Option.iter (List.iter pushS) f
+            | SSwitch(x, cases) ->
+                pushE x
+                for c in cases do
+                    Option.iter pushE c.Test
+                    List.iter pushS c.Body
+            | SUseStrict | SBreak _ | SContinue _ | SEmpty | SImport _ | SExport _ -> ()
+    not observable
+
 and private injectArguments state start (parameters: string list) (body: Stmt list) : string list * Stmt list =
     let rec shadows = function
         | SLet("arguments",_) | SConst("arguments",_)
@@ -2863,18 +3012,31 @@ and private injectArguments state start (parameters: string list) (body: Stmt li
         // the body (eval code names the parameters as bindings).
         let isFunctionInfo = function SExpr(EString text) -> text.StartsWith "\u0001" | _ -> false
         let strictBody = body |> List.exists (function SUseStrict -> true | SDeferredBody span -> span.IsStrict | _ -> false)
+        let strictFunction = state.Strict || strictBody
+        // The rest array becomes the function's Arguments object, in place, before
+        // anything reads it: callee is the function itself (Ast.CalleeBindingName, which
+        // JsAstToJsIR binds to it), or for a strict function the %ThrowTypeError% pair.
+        let makeArguments =
+            SExpr(intrinsicCall MakeArguments
+                [ EVar "arguments"
+                  (if strictFunction then EUndefined else EVar CalleeBindingName)
+                  EBool strictFunction ])
         let mapped =
             not state.Strict && not strictBody && not (List.isEmpty parameters)
             && parameters |> List.forall (fun p -> not (p.StartsWith "...") && not (Ast.isSyntheticName p))
             && List.distinct parameters = parameters
             && not (body |> List.exists (function SExpr(EString text) -> text.StartsWith "\u0001fn-params-end" | _ -> false))
             && not (astContains DirectEvalQuery (QueryStmts body))
+            && not (argumentsMappingUnobservable parameters body)
+        let indexReadsOnly = mapped && argumentsReadByLiteralIndexOnly parameters body
+        let mapped = mapped && not indexReadsOnly
+        let body = if indexReadsOnly then argumentsIndexRead parameters body else body
         if mapped then
             let info, rest = body |> List.partition isFunctionInfo
             let rewritten = Ast.mapParametersToArguments deferredBodyMaterializer.Value MappedArgumentsName parameters rest
             // The array is the rest parameter `arguments` (what the tiers bind it to) and
             // a compiler name a nested function can reach.
-            (["...arguments"], info @ [SSyntheticDecl(MappedArgumentsName, EVar "arguments")] @ rewritten)
+            (["...arguments"], info @ [SSyntheticDecl(MappedArgumentsName, EVar "arguments"); makeArguments] @ rewritten)
         else
         let aliases =
             parameters |> List.mapi (fun i p ->
@@ -2882,7 +3044,7 @@ and private injectArguments state start (parameters: string list) (body: Stmt li
                 if p.StartsWith("...") then
                     SVar(p.Substring 3, Some(intrinsicCall ArrayRest [EVar "arguments"; index]))
                 else SVar(p, Some(EIndex(EVar "arguments", index))))
-        (["...arguments"], afterDirectives aliases body)
+        (["...arguments"], afterDirectives (makeArguments :: aliases) body)
     else (parameters, body)
 
 and private parseDeclaredFunction state asyncFn = parseProduction {
