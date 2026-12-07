@@ -455,7 +455,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         let objectPrototype = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
         // %Array.prototype.values%: an Arguments object's own @@iterator.
         let arrayValuesIntrinsic = JsHeap.get arrayProto (JsHeap.nameLiteral "values")
-        let iteratorSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "iterator")
+        let iteratorKey = JsHeap.symbolKey (JsHeap.get symbolCtor (JsHeap.nameLiteral "iterator"))
 
         let rec truthyValue (value: JsHeap.Value) =
             let kind = JsHeap.kind value
@@ -548,7 +548,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 // An array's own non-index properties live on its companion, which the
                 // hidden-slot write above created. Writable, configurable, not
                 // enumerable (5): shared transitions, no shape per call.
-                JsHeap.defineOwnDataWithFlags array iteratorSymbol arrayValuesIntrinsic 5L |> ignore
+                JsHeap.defineOwnDataWithFlags array iteratorKey arrayValuesIntrinsic 5L |> ignore
                 if strict = JsHeap.bool true then
                     let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
                     let thrower = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.throwTypeError
