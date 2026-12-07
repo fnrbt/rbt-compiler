@@ -3077,6 +3077,19 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
                     statedJsValue (jsBuiltin "obj_set_prop_flags" [objRef; keyRef; mkSmiExpr flagsRef])))
         return (bindExpr "__js_prop_flags_obj" objImp body, TInt64, env''')
 
+    | Call(None, mi, [objExpr; keyExpr; valueExpr; flagsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "defineOwnDataWithFlags" ->
+        let! (objImp, _, env1) = child env objExpr
+        let! (keyImp, _, env2) = child env1 keyExpr
+        let! (valueImp, _, env3) = child env2 valueExpr
+        let! (flagsImp, _, env4) = child env3 flagsExpr
+        let body =
+            bindExpr "__js_define_flags_obj" objImp (fun objRef ->
+                bindExpr "__js_define_flags_key" keyImp (fun keyRef ->
+                    bindExpr "__js_define_flags_value" valueImp (fun valueRef ->
+                        bindExpr "__js_define_flags_bits" flagsImp (fun flagsRef ->
+                            defineDataPropertyWithFlagsExpr objRef keyRef valueRef flagsRef))))
+        return (body, TInt64, env4)
+
     | Call(None, mi, [nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setGlobal" ->
         let! (nameImp, _, env') = child env nameExpr
         let! (valueImp, _, env'') = child env' valueExpr

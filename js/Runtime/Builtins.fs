@@ -14422,6 +14422,25 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 let fwd = int64 (load32i(rawAbsPtr + 4L))
                                 rawAbsPtr <- fwd + QMarkers.heapBase()
                                 headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
+                    elif headerTag = 4L then
+                        // An array's own non-index properties live on its expando
+                        // companion. Only an existing one is used (a hidden-slot write
+                        // creates it); without one the caller takes the general path.
+                        let packedArr = int64 (load32i rawAbsPtr)
+                        let isLarge = ((packedArr >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                        let mutable companionRaw =
+                            int64 (load32i(rawAbsPtr + (if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)))
+                        headerTag <- 0L
+                        if companionRaw <> 0L && (companionRaw &&& 7L) = 0L then
+                            let mutable companionAbs = companionRaw + QMarkers.heapBase()
+                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
+                            while companionTag = 7L do
+                                companionRaw <- int64 (load32i(companionAbs + 4L))
+                                companionAbs <- companionRaw + QMarkers.heapBase()
+                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
+                            if companionTag = 2L then
+                                rawAbsPtr <- companionAbs
+                                headerTag <- 2L
                     if headerTag <> 2L then
                         int64 jsFalse
                     else

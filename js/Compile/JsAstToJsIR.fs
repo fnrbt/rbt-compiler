@@ -83,12 +83,26 @@ type private LowerScope = {
     /// The Dynamic bindings this block declares, put at its start by the first
     /// Statements that lowers it.
     Holes: string list ref
+    /// Inside the body of a loop of the function being lowered: a `let` / `const` a
+    /// block declares here is a new binding every iteration.
+    InLoop: bool
+    /// The per-iteration bindings (renamed) a closure may capture by value: a function
+    /// created while one is in scope gets it as a parameter of an arrow wrapper called on
+    /// the spot (byValueCaptures), so every iteration's closures keep their own value
+    /// whatever the tier does with the loop's environment. Only bindings nothing
+    /// assigns after their declaration (the step of a `for` aside, which runs on the next
+    /// iteration's copy) are listed: for those a copy is the binding.
+    PerIteration: Set<string>
 }
 
 let private sanitizeSyntheticPart (name: string) =
     name
     |> Seq.map (fun ch -> if System.Char.IsLetterOrDigit ch || ch = '_' then ch else '_')
     |> System.String.Concat
+
+/// The prefix of a by-value capture wrapper's parameters (byValueWrap).
+let private byValueParameterPrefix = "byValue_"
+let private isByValueParameter (name: string) = name.StartsWith("$bc$" + byValueParameterPrefix)
 
 let private freshLexicalName (ids: Identities) name =
     ids.Synthetic ("lex_" + sanitizeSyntheticPart name + "_")
@@ -181,6 +195,81 @@ let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
                     List.iter vs c.Body
             | AST.SUseStrict | AST.SBreak _ | AST.SContinue _ | AST.SEmpty | AST.SImport _ | AST.SExport _ -> ()
     names
+
+/// The names a statement assigns after their declaration (`=`, compound assignment,
+/// `++` / `--`, a `for (x in / of ...)` head), including inside the functions it creates;
+/// None when it has an assignment pattern (any name may be assigned). Over-approximated:
+/// shadowing is ignored.
+let private assignedNames (root: AST.Stmt) : System.Collections.Generic.HashSet<string> option =
+    let names = System.Collections.Generic.HashSet<string>()
+    let mutable pattern = false
+    let pending = Stack<Choice<AST.Stmt, AST.Expr>>()
+    let pushS s = pending.Push(Choice1Of2 s)
+    let pushE e = pending.Push(Choice2Of2 e)
+    pushS root
+    while not pattern && pending.Count > 0 do
+        match pending.Pop() with
+        | Choice2Of2 expr ->
+            match expr with
+            | AST.EAssign(AST.EVar n, b) | AST.ECompoundAssign(_, AST.EVar n, b) -> names.Add n |> ignore; pushE b
+            | AST.EAssign((AST.EArray _ | AST.EObject _), _) -> pattern <- true
+            | AST.EUnary((AST.PreInc | AST.PreDec | AST.PostInc | AST.PostDec), AST.EVar n) -> names.Add n |> ignore
+            | AST.EBinary(_, a, b) | AST.EIndex(a, b) | AST.EAssign(a, b) | AST.ECompoundAssign(_, a, b) -> pushE a; pushE b
+            | AST.EUnary(_, a) | AST.EProperty(a, _) | AST.EAwait a | AST.EYield a | AST.EYieldStar a
+            | AST.ESpread a | AST.ETemps(_, a) -> pushE a
+            | AST.ECall(fn, args) | AST.ENew(fn, args) -> pushE fn; for a in args do pushE a
+            | AST.EObject props ->
+                for key, value in props do
+                    match key with AST.PropExpr k -> pushE k | _ -> ()
+                    pushE value
+            | AST.EArray xs | AST.EComma xs | AST.EBuiltinCall(_, xs) | AST.ETemplateLiteral(_, xs) -> for x in xs do pushE x
+            | AST.ETernary(a, b, c) -> pushE a; pushE b; pushE c
+            | AST.EFunction(_, _, b) | AST.EAsyncFunction(_, _, b) | AST.EGeneratorFunction(_, _, b)
+            | AST.EArrowFunction(_, b) | AST.EAsyncArrowFunction(_, b) -> for x in b do pushS x
+            | AST.ENumber _ | AST.EString _ | AST.EBool _ | AST.ENull | AST.EUndefined | AST.EThis | AST.EVar _
+            | AST.ERegex _ | AST.EPrivateSymbol _ | AST.EIntrinsic _ -> ()
+        | Choice1Of2 stmt ->
+            match stmt with
+            // A deferred body is not parsed: it may assign any name it references.
+            | AST.SDeferredBody span -> for n in span.References do names.Add n |> ignore
+            | AST.SVar(_, v) | AST.SLet(_, v) | AST.SReturn v -> Option.iter pushE v
+            | AST.SConst(_, v) | AST.SSyntheticDecl(_, v) | AST.SExpr v | AST.SThrow v | AST.SExportDefault v -> pushE v
+            | AST.SBlock b | AST.SSeq b | AST.SIteratorGuard(b, _) -> List.iter pushS b
+            | AST.SWith _ -> pattern <- true
+            | AST.SIf(c, t, f) -> pushE c; pushS t; Option.iter pushS f
+            | AST.SWhile(c, b) | AST.SDoWhile(b, c) -> pushE c; pushS b
+            | AST.SFor(i, c, st, b) -> Option.iter pushS i; Option.iter pushE c; Option.iter pushE st; pushS b
+            | AST.SForIn(d, x, b) | AST.SForOf(d, x, b) ->
+                match d with
+                | AST.ForExisting n | AST.ForVar n -> names.Add n |> ignore
+                | _ -> ()
+                pushE x; pushS b
+            | AST.SFunction(_, _, b) | AST.SAsyncFunction(_, _, b) | AST.SGeneratorFunction(_, _, b) -> List.iter pushS b
+            | AST.SLabel(_, b) -> pushS b
+            | AST.SExport(AST.ExportDecl b) -> pushS b
+            | AST.STry(b, _, h, f) -> List.iter pushS b; List.iter pushS h; Option.iter (List.iter pushS) f
+            | AST.SSwitch(x, cases) ->
+                pushE x
+                for c in cases do
+                    Option.iter pushE c.Test
+                    List.iter pushS c.Body
+            | AST.SUseStrict | AST.SBreak _ | AST.SContinue _ | AST.SEmpty | AST.SImport _ | AST.SExport _ -> ()
+    if pattern then None else Some names
+
+/// Add the per-iteration bindings `names` (source names) to the scope's PerIteration
+/// when `body` (where they live) assigns none of them.
+let private withPerIteration (names: string list) (body: AST.Stmt) (scope: LowerScope) =
+    if List.isEmpty names then scope
+    else
+        match assignedNames body with
+        | None -> scope
+        | Some assigned ->
+            let safe =
+                names
+                |> List.filter (fun n -> not (assigned.Contains n))
+                |> List.choose (fun n -> Map.tryFind n scope.Lexical)
+            if List.isEmpty safe then scope
+            else { scope with PerIteration = Set.union scope.PerIteration (Set.ofList safe) }
 
 /// Mark the `let` / `const` declarations of a block, or of the cases of a `switch`
 /// (one scope, `blocks` one statement list per case, `caseKeys` theirs), as in their
@@ -643,10 +732,67 @@ type private LowerResults = {
     mutable Key: JIR.PropertyKey
 }
 
-let private inferredName name expr =
+/// The per-iteration bindings (LowerScope.PerIteration) a function expression
+/// mentions and can capture by value now: (source name, binding, wrapper parameter).
+let private byValueCaptures (scope: LowerScope) (expr: AST.Expr) =
+    if scope.PerIteration.IsEmpty then []
+    else
+        [ for n in mentionedNames true (AST.SExpr expr) do
+            match Map.tryFind n scope.Lexical with
+            | Some bound when scope.PerIteration.Contains bound
+                              && not (scope.Pending.Contains bound)
+                              && not (scope.Dynamic.ContainsKey bound) ->
+                yield n, bound, scope.Ids.Synthetic(byValueParameterPrefix + sanitizeSyntheticPart n + "_")
+            | _ -> () ]
+        |> List.sortBy (fun (_, bound, _) -> bound)
+
+/// The scope a function expression is lowered in: its by-value captures name the
+/// wrapper's parameters.
+let private byValueScope (scope: LowerScope) captures =
+    if List.isEmpty captures then scope
+    else { scope with Lexical = captures |> List.fold (fun lexical (n, _, param) -> Map.add n param lexical) scope.Lexical }
+
+/// `((p1, ..) => function ...)(b1, ..)`: the function sees this iteration's values.
+let private byValueWrap (scope: LowerScope) captures (fnExpr: JIR.Expr) =
+    match captures, fnExpr with
+    | [], _ -> fnExpr
+    | _, JIR.EFunction inner ->
+        let parameters = captures |> List.map (fun (_, _, param) -> param)
+        let wrapper : JIR.FuncDef = {
+            FuncId = scope.Ids.Function()
+            Name = None
+            InferredName = None
+            SelfBinding = None
+            CalleeBinding = None
+            Kind = JIR.FuncKind.Ordinary
+            Parameters = parameters
+            RestParameter = None
+            Body = [ JIR.SReturn(Some fnExpr) ]
+            PrologueLength = 0
+            IsStrict = scope.IsStrict
+            IsArrow = true
+            IsMethod = false
+            FormalLength = parameters.Length
+            SourceId = inner.SourceId
+            SourceStart = inner.SourceStart
+            SourceEnd = inner.SourceEnd
+        }
+        let args = captures |> List.map (fun (_, bound, _) -> JIR.EVar bound)
+        JIR.ECall(JIR.EFunction wrapper, Some(JIR.ELiteral JIR.LUndefined), args, JIR.CallKind.Plain, false)
+    | _ -> fnExpr
+
+let rec private inferredName name expr =
     match expr with
     | JIR.EFunction fn when fn.Name.IsNone && fn.InferredName.IsNone ->
         JIR.EFunction { fn with InferredName = Some name }
+    // A by-value capture wrapper (byValueWrap): the name is the inner function's.
+    | JIR.ECall(JIR.EFunction wrapper, receiver, args, kind, optional)
+        when wrapper.IsArrow && not wrapper.Parameters.IsEmpty
+             && wrapper.Parameters |> List.forall isByValueParameter ->
+        match wrapper.Body with
+        | [ JIR.SReturn(Some inner) ] ->
+            JIR.ECall(JIR.EFunction { wrapper with Body = [ JIR.SReturn(Some(inferredName name inner)) ] }, receiver, args, kind, optional)
+        | _ -> expr
     // A class expression without a name: the wrapper's one argument is the class's
     // `name` (AST.ClassExpressionName).
     | JIR.ECall(JIR.EFunction wrapper, receiver, [JIR.ELiteral(JIR.LString "")], kind, optional)
@@ -1140,12 +1286,14 @@ let private lowerComplexValue r scope expr = seq {
         r.V <- JIR.EConditional(c,t,r.V)
     | AST.EFunction(n,p,b) | AST.EAsyncFunction(n,p,b) | AST.EGeneratorFunction(n,p,b) ->
         let kind = match expr with AST.EFunction _ -> JIR.FuncKind.Ordinary | AST.EAsyncFunction _ -> JIR.FuncKind.Async | _ -> JIR.FuncKind.Generator
-        yield Function(scope,kind,false,n,n,p,b)
-        r.V <- JIR.EFunction r.Fn
+        let captures = byValueCaptures scope expr
+        yield Function(byValueScope scope captures,kind,false,n,n,p,b)
+        r.V <- byValueWrap scope captures (JIR.EFunction r.Fn)
     | AST.EArrowFunction(p,b) | AST.EAsyncArrowFunction(p,b) ->
         let kind = match expr with AST.EArrowFunction _ -> JIR.FuncKind.Ordinary | _ -> JIR.FuncKind.Async
-        yield Function(scope,kind,true,None,None,p,b)
-        r.V <- JIR.EFunction r.Fn
+        let captures = byValueCaptures scope expr
+        yield Function(byValueScope scope captures,kind,true,None,None,p,b)
+        r.V <- byValueWrap scope captures (JIR.EFunction r.Fn)
     | AST.ETemps(names,x) ->
         // Locals of the function being lowered (declared in front of its body), like the
         // temporaries this lowering makes itself.
@@ -1232,6 +1380,8 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
             FunctionId = obj()
             CaseKey = null
             Holes = ref []
+            InLoop = false
+            PerIteration = Set.empty
         }
         |> withLexicalBindings directLexicalList
         |> markPending body
@@ -1304,7 +1454,7 @@ let private lowerStatement r scope stmt = seq {
         let site = scope.Ids.Site()
         yield Value(scope,c)
         let cond = r.V
-        yield! lowerMany r scope b
+        yield! lowerMany r { scope with InLoop = true } b
         r.S <- JIR.SLoop(site,kind,None,Some cond,None,r.Body)
     | AST.SFor(init,cond,step,b) ->
         let names = match init with Some(AST.SLet(n,_)) | Some(AST.SConst(n,_)) -> [n] | Some(AST.SSeq xs) -> lexicalNamesInStmtList xs | _ -> []
@@ -1328,7 +1478,7 @@ let private lowerStatement r scope stmt = seq {
             yield Value(sc,x)
             step' <- Some r.V
         | None -> ()
-        yield! lowerMany r sc b
+        yield! lowerMany r ({ sc with InLoop = true } |> withPerIteration names b) b
         r.S <- JIR.SLoop(site,JIR.IterationKind.For,init',cond',step',r.Body)
     | AST.SForIn(d,obj,b) | AST.SForOf(d,obj,b) ->
         let sc = match d with AST.ForLet n | AST.ForConst n -> withLexicalBindings [n] scope | _ -> scope
@@ -1337,7 +1487,8 @@ let private lowerStatement r scope stmt = seq {
         let decl = lowerForDecl sc d
         yield Value(scope,obj)
         let obj = r.V
-        yield! lowerMany r sc b
+        let headNames = match d with AST.ForLet n | AST.ForConst n -> [n] | _ -> []
+        yield! lowerMany r ({ sc with InLoop = true } |> withPerIteration headNames b) b
         r.S <- JIR.SLoop(site,kind,Some decl,Some obj,None,r.Body)
     | AST.SLabel(n,b) ->
         yield! lowerMany r scope b
@@ -1632,7 +1783,20 @@ let rec private runLowering initial : LowerResults =
         | FinishPosition position -> AST.StatementPositions.record r.S position
         | Statement(sc,AST.SBlock body) ->
             push FinishBlock
-            push (Statements(withLexicalBindings (lexicalNamesInStmtList body) sc |> markPending body,body))
+            let blockScope = withLexicalBindings (lexicalNamesInStmtList body) sc |> markPending body
+            let blockScope =
+                if not sc.InLoop then blockScope
+                else
+                    let declared =
+                        declarationLeaves body
+                        |> Seq.choose (function AST.SLet(n,_) | AST.SConst(n,_) -> Some n | _ -> None)
+                        |> Seq.filter (fun n ->
+                            match Map.tryFind n blockScope.Lexical with
+                            | Some renamed -> not (blockScope.Dynamic.ContainsKey renamed)
+                            | None -> false)
+                        |> List.ofSeq
+                    withPerIteration declared (AST.SBlock body) blockScope
+            push (Statements(blockScope,body))
         | Statement(sc,AST.SSeq body) ->
             push FinishBlock
             push (Statements(sc,body))
@@ -1666,7 +1830,7 @@ let rec private runLowering initial : LowerResults =
                 match span.UsesThis, sc.ThisAlias with
                 | true, Some alias -> alias :: names
                 | _ -> names
-            let saved = { sc with Bound=bound; Synthetics=ResizeArray(); Pending=System.Collections.Generic.HashSet<string>(); FunctionId=obj(); CaseKey=null; Holes=ref [] }
+            let saved = { sc with Bound=bound; Synthetics=ResizeArray(); Pending=System.Collections.Generic.HashSet<string>(); FunctionId=obj(); CaseKey=null; Holes=ref []; InLoop=false; PerIteration=Set.empty }
             let body = lazy (
                 let stmts = Parser.parseDeferredBody span
                 // Rebuilding class syntax can introduce hidden home-object
@@ -1746,6 +1910,8 @@ let compileProgram (program: AST.Program) : JIR.Program =
             FunctionId = obj()
             CaseKey = null
             Holes = ref []
+            InLoop = false
+            PerIteration = Set.empty
         }
         // Script lexical declarations live in the global declarative
         // environment, so their source names must survive lowering. Module and

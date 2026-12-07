@@ -706,6 +706,10 @@ let deleteOwn (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
 let defineProperty (_obj: Value) (_key: Value) (_descriptor: Value) : Value = failwith "QuoteLang marker"
 let setAccessorSetter (_obj: Value) (_key: Value) (_setter: Value) : Value = failwith "QuoteLang marker"
 let setOwnPropertyFlagsByValue (_obj: Value) (_key: Value) (_flags: int64) : Value = failwith "QuoteLang marker"
+/// Define a new own data property with its attributes (flags: 1 writable, 2 enumerable,
+/// 4 configurable) through the shared flag-aware transitions; on an array, on its
+/// existing expando companion. Returns the value.
+let defineOwnDataWithFlags (_obj: Value) (_key: Value) (_value: Value) (_flags: int64) : Value = failwith "QuoteLang marker"
 let setGlobal (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
 
 let newArray (_length: int64) : Value = failwith "QuoteLang marker"

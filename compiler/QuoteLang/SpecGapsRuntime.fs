@@ -544,16 +544,10 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind array = JsHeap.ValueKind.array then
                 JsHeap.setPrototype array objectPrototype |> ignore
                 JsHeap.hiddenSet array JsHeap.HiddenSlot.argumentsObject (JsHeap.int 1L) |> ignore
-                // (An array's own non-index properties live on its companion:
-                // [[DefineOwnProperty]] with a descriptor puts them there.)
-                let dataDescriptor (value: JsHeap.Value) =
-                    let descriptor = JsHeap.newObjectWithPrototype (JsHeap.null_())
-                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") value |> ignore
-                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool true) |> ignore
-                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
-                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
-                    descriptor
-                JsHeap.defineProperty array iteratorSymbol (dataDescriptor arrayValuesIntrinsic) |> ignore
+                // An array's own non-index properties live on its companion, which the
+                // hidden-slot write above created. Writable, configurable, not
+                // enumerable (5): shared transitions, no shape per call.
+                JsHeap.defineOwnDataWithFlags array iteratorSymbol arrayValuesIntrinsic 5L |> ignore
                 if strict = JsHeap.bool true then
                     let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
                     let thrower = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.throwTypeError
@@ -564,7 +558,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
                     JsHeap.defineProperty array (JsHeap.stringLiteral "callee") descriptor |> ignore
                 else
-                    JsHeap.defineProperty array (JsHeap.stringLiteral "callee") (dataDescriptor callee) |> ignore
+                    JsHeap.defineOwnDataWithFlags array (JsHeap.stringLiteral "callee") callee 5L |> ignore
             JsHeap.undefined()
 
         /// %ThrowTypeError%.
