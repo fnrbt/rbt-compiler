@@ -92,34 +92,13 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.consoleLogValue shown |> ignore
         JsHeap.consoleLogNewline() |> ignore
         JsHeap.undefined()
-    let reportToPage (error: JsHeap.Value) =
-        let globalObj = JsHeap.globalThis()
-        let reporter = JsHeap.get globalObj (JsHeap.nameLiteral "reportError")
-        if JsHeap.kind reporter = JsHeap.ValueKind.function_ then
-            JsHeap.call1Protected reporter globalObj error |> ignore
-            if JsHeap.hasException() then JsHeap.takeException() |> ignore
-        else
-            let console = JsHeap.get globalObj (JsHeap.nameLiteral "console")
-            let errorMethod = JsHeap.get console (JsHeap.nameLiteral "error")
-            if JsHeap.kind errorMethod = JsHeap.ValueKind.function_ then
-                JsHeap.call1Protected errorMethod console error |> ignore
-                if JsHeap.hasException() then JsHeap.takeException() |> ignore
-        JsHeap.undefined()
-    let noteUncaught (error: JsHeap.Value) (source: JsHeap.Value) =
-        noteUncaughtWith error source (JsHeap.undefined())
-    /// An exception no script caught (a script's, a callback's), with the script's URL when known.
-    /// VM: HTML "report an exception" on the F# window (VmEntry's reportException: the ErrorEvent
-    /// and window.onerror first; the host's report only when they do not cancel it).
+    /// Report an uncaught exception on the VM window, including the script URL when known.
+    /// The VM reports it to the host only if the ErrorEvent is not canceled.
     let reportException (error: JsHeap.Value) (source: JsHeap.Value) =
-        let reporter =
-            JsHeap.get vmOperations (JsHeap.nameLiteral "reportException")
-        if JsHeap.kind reporter = JsHeap.ValueKind.function_ then
-            JsHeap.call2Protected reporter vmOperations error source |> ignore
-            if JsHeap.hasException() then JsHeap.takeException() |> ignore
-            JsHeap.undefined()
-        else
-            noteUncaught error source |> ignore
-            reportToPage error
+        let reporter = JsHeap.get vmOperations (JsHeap.nameLiteral "reportException")
+        JsHeap.call2Protected reporter vmOperations error source |> ignore
+        if JsHeap.hasException() then JsHeap.takeException() |> ignore
+        JsHeap.undefined()
     let reportDomError (error: JsHeap.Value) =
         reportException error (JsHeap.undefined())
     // Executed only if native compilation fails. Keep the factory in this realm,

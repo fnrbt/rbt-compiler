@@ -1341,11 +1341,8 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             if ok <> 0L then ok <- writeMessageField builder methodText
             if ok <> 0L then
                 let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
-                let target =
-                    if JsHeap.kind operations = JsHeap.ValueKind.object then
-                        let resolve = JsHeap.get operations (JsHeap.nameLiteral "resolveUrl")
-                        JsHeap.call1 resolve operations url
-                    else url
+                let resolve = JsHeap.get operations (JsHeap.nameLiteral "resolveUrl")
+                let target = JsHeap.call1 resolve operations url
                 ok <- writeMessageField builder target
             let headers = collectHeaderPairs headerInit
             let count = JsHeap.arrayLength headers / 2L
@@ -2167,11 +2164,8 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             if ok <> 0L then ok <- writeMessageField builder methodText
             if ok <> 0L then
                 let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
-                let target =
-                    if JsHeap.kind operations = JsHeap.ValueKind.object then
-                        let resolve = JsHeap.get operations (JsHeap.nameLiteral "resolveUrl")
-                        JsHeap.call1 resolve operations url
-                    else url
+                let resolve = JsHeap.get operations (JsHeap.nameLiteral "resolveUrl")
+                let target = JsHeap.call1 resolve operations url
                 ok <- writeMessageField builder target
             let headers = collectHeaderPairs headerInit
             let count = JsHeap.arrayLength headers / 2L

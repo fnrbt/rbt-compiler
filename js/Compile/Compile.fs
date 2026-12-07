@@ -7500,8 +7500,7 @@ let initializeIC (jit: JitCompiler) =
     // objSetComputedKey routes computed writes through the semantic front path,
     // then maps ordinary new own data properties.
     compileSingleBuiltin jit (createObjSetComputedKeyBuiltin ctxAddr) 3 |> ignore
-    // DOM command-ring native enqueue builtins (called from the GC DOM shell via
-    // DomRing.* markers; raw store64i into the shared ring, no managed crossing).
+    // Legacy DOM builtins remain registered until the weak-table collector pass is removed.
     compileSingleBuiltin jit (createDomRingCreateBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createDomRingPush2Builtin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createDomRingPush3Builtin ctxAddr) 3 |> ignore

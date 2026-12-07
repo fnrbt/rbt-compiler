@@ -44,10 +44,8 @@
     <!-- QuoteLang: F# quotations support -->
     <Compile Include="QuoteLang\QuoteLang.fs" />
     <Compile Include="QuoteLang\Float.fs" />
-    <Compile Include="QuoteLang\DomRingLayout.fs" />
     <Compile Include="QuoteLang\JsHeap.fs" />
     <Compile Include="QuoteLang\CoroutineLayout.fs" />
-    <Compile Include="QuoteLang\DomRing.fs" />
     <Compile Include="QuoteLang\JsArgs.fs" />
     <Compile Include="QuoteLang\HostBuffer.fs" />
     <Compile Include="QuoteLang\HostFetch.fs" />
@@ -55,7 +53,6 @@
     <Compile Include="QuoteLang\HostWebRtc.fs" />
     <Compile Include="QuoteLang\HostEvent.fs" />
     <Compile Include="QuoteLang\HostDom.fs" />
-    <Compile Include="QuoteLang\HostCanvas.fs" />
     <Compile Include="QuoteLang\HostTimer.fs" />
     <Compile Include="QuoteLang\HostClock.fs" />
     <Compile Include="QuoteLang\HostDate.fs" />

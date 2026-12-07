@@ -653,31 +653,42 @@ let youngAllocLimit (allocPtr: nativeint) (spaceEnd: nativeint) : nativeint =
 
 /// Stable address of the computed-key-write signal flag (see slot comment above).
 let computedKeyWriteFlagAddr = builtinPerfAddr computedKeyWriteFlagSlot
-// DOM thin-surface shared memory: command-ring header+buffer, weak wrapper
-// table, drop ring (see Js.QuoteLang.DomRingLayout and
-// docs/DOM-BATCHED-BOUNDARY-DESIGN.md). Allocated HERE — beside the collector
-// and the enqueue builtins that bake these addresses — so every process with
-// the collector has them mapped, app or standalone js alike.
+// Only the legacy JS builtins and collector still refer to this memory. Their
+// addresses must remain stable until those builtins and the weak-table pass retire together.
+module private DomRingLayout =
+    let HeaderBase = 0x500130000000L
+    let RingBase = 0x500140000000L
+    let RingBytes = 134217728
+    let WeakTableBase = 0x500132000000L
+    let WeakTableCapacity = 65536L
+    let DropRingBase = 0x500133000000L
+    let DropRingCapacity = 1048576L
+    let dropWriteAddr = HeaderBase + 56L
+    let weakActiveAddr = HeaderBase + 72L
+    let dirtyAddr = HeaderBase + 24L
+    let jsIdCounterAddr = HeaderBase + 16L
+    let overflowAddr = HeaderBase + 80L
+    let JsIdBit = 0x8000000L
 let private domRingHeaderAddr =
-    int64 (Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.DomRingLayout.HeaderBase (64 * 8))
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed DomRingLayout.HeaderBase (64 * 8))
 let private domRingBufferAddr =
     int64 (Js.Asm.Memory.StableAlloc.allocFixed
-        Js.QuoteLang.DomRingLayout.RingBase Js.QuoteLang.DomRingLayout.RingBytes)
+        DomRingLayout.RingBase DomRingLayout.RingBytes)
 let private domWeakTableAddr =
     int64 (Js.Asm.Memory.StableAlloc.allocFixed
-        Js.QuoteLang.DomRingLayout.WeakTableBase
-        (int Js.QuoteLang.DomRingLayout.WeakTableCapacity * 16))
+        DomRingLayout.WeakTableBase
+        (int DomRingLayout.WeakTableCapacity * 16))
 let private domDropRingAddr =
     int64 (Js.Asm.Memory.StableAlloc.allocFixed
-        Js.QuoteLang.DomRingLayout.DropRingBase
-        (int Js.QuoteLang.DomRingLayout.DropRingCapacity * 8))
+        DomRingLayout.DropRingBase
+        (int DomRingLayout.DropRingCapacity * 8))
 
 /// True when all DOM-ring fixed regions landed at their baked addresses.
 let domRingMemoryOk () =
-    domRingHeaderAddr = Js.QuoteLang.DomRingLayout.HeaderBase
-    && domRingBufferAddr = Js.QuoteLang.DomRingLayout.RingBase
-    && domWeakTableAddr = Js.QuoteLang.DomRingLayout.WeakTableBase
-    && domDropRingAddr = Js.QuoteLang.DomRingLayout.DropRingBase
+    domRingHeaderAddr = DomRingLayout.HeaderBase
+    && domRingBufferAddr = DomRingLayout.RingBase
+    && domWeakTableAddr = DomRingLayout.WeakTableBase
+    && domDropRingAddr = DomRingLayout.DropRingBase
 let private shapeAllocBuiltinAddr = builtinPerfAddr shapeAllocBuiltinSlot
 let private shapeAllocCatchupAddr = builtinPerfAddr shapeAllocCatchupSlot
 let private shapeAllocNamedNewAddr = builtinPerfAddr shapeAllocNamedNewSlot
@@ -2964,12 +2975,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let dynMapSize = (Js.QuoteLang.TypedPtr.Offsets.DynMapSize + 7L) &&& ~~~7L
     let dynMapFlagsOff = Js.QuoteLang.TypedPtr.Offsets.DynMapFlags
     // Thin-DOM weak wrapper table + drop ring (cleaner pass; DomRingLayout).
-    let domWeakActiveAddr = Js.QuoteLang.DomRingLayout.weakActiveAddr
-    let domWeakBase = Js.QuoteLang.DomRingLayout.WeakTableBase
-    let domWeakCap = Js.QuoteLang.DomRingLayout.WeakTableCapacity
-    let domDropBase = Js.QuoteLang.DomRingLayout.DropRingBase
-    let domDropCap = Js.QuoteLang.DomRingLayout.DropRingCapacity
-    let domDropWriteAddr = Js.QuoteLang.DomRingLayout.dropWriteAddr
+    let domWeakActiveAddr = DomRingLayout.weakActiveAddr
+    let domWeakBase = DomRingLayout.WeakTableBase
+    let domWeakCap = DomRingLayout.WeakTableCapacity
+    let domDropBase = DomRingLayout.DropRingBase
+    let domDropCap = DomRingLayout.DropRingCapacity
+    let domDropWriteAddr = DomRingLayout.dropWriteAddr
     let gcCountAddr = builtinPerfAddr gcMinorCountSlot
     let gcStressAddr = builtinPerfAddr gcStressIntervalSlot
     let gcPoisonAddr = builtinPerfAddr gcPoisonFlagSlot
@@ -8734,22 +8745,15 @@ let createObjDynMapEntryAtBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "objDynMapEntryAt" quot.Raw
 
-// --- DOM command-ring native enqueue builtins (raw-mode; no managed crossing) ---
-// The GC-mode DOM shell (ThinDomRuntime) calls these via DomRing.* markers to
-// store64i mutation commands into the shared ring, with no crossing to managed.
-// Records: create=[op,id,chain] (mints the id); push3=[op,a,b]; push4=[op,a,b,c].
-// Addresses/opcodes are owned by Js.QuoteLang.DomRingLayout (the single source of
-// truth shared with the managed applier Browser.DomCommandRing). All args/results
-// are raw int64 (the builtin calling convention), never Smi-tagged.
-// See docs/DOM-BATCHED-BOUNDARY-DESIGN.md.
+// Legacy command-ring builtins. Arguments and results are raw int64, never Smi-tagged.
 let createDomRingCreateBuiltin (_ctxAddr: int64) : Builtin =
-    let ringBase = Js.QuoteLang.DomRingLayout.ringBaseAddr
-    let wcAddr = Js.QuoteLang.DomRingLayout.writeCursorAddr
-    let dirtyAddr = Js.QuoteLang.DomRingLayout.dirtyAddr
-    let counterAddr = Js.QuoteLang.DomRingLayout.jsIdCounterAddr
-    let jsIdBit = Js.QuoteLang.DomRingLayout.JsIdBit
-    let overflowAddr = Js.QuoteLang.DomRingLayout.overflowAddr
-    let ringCap = int64 Js.QuoteLang.DomRingLayout.RingBytes
+    let ringBase = DomRingLayout.RingBase
+    let wcAddr = DomRingLayout.HeaderBase
+    let dirtyAddr = DomRingLayout.dirtyAddr
+    let counterAddr = DomRingLayout.jsIdCounterAddr
+    let jsIdBit = DomRingLayout.JsIdBit
+    let overflowAddr = DomRingLayout.overflowAddr
+    let ringCap = int64 DomRingLayout.RingBytes
     let quot = <@
         fun (op: int64) (chain: int64) ->
             let n = load64i counterAddr
@@ -8770,11 +8774,11 @@ let createDomRingCreateBuiltin (_ctxAddr: int64) : Builtin =
     defineBuiltin "dom_ring_create" quot.Raw
 
 let createDomRingPush2Builtin (_ctxAddr: int64) : Builtin =
-    let ringBase = Js.QuoteLang.DomRingLayout.ringBaseAddr
-    let wcAddr = Js.QuoteLang.DomRingLayout.writeCursorAddr
-    let dirtyAddr = Js.QuoteLang.DomRingLayout.dirtyAddr
-    let overflowAddr = Js.QuoteLang.DomRingLayout.overflowAddr
-    let ringCap = int64 Js.QuoteLang.DomRingLayout.RingBytes
+    let ringBase = DomRingLayout.RingBase
+    let wcAddr = DomRingLayout.HeaderBase
+    let dirtyAddr = DomRingLayout.dirtyAddr
+    let overflowAddr = DomRingLayout.overflowAddr
+    let ringCap = int64 DomRingLayout.RingBytes
     let quot = <@
         fun (op: int64) (a: int64) ->
             let w = load64i wcAddr
@@ -8791,11 +8795,11 @@ let createDomRingPush2Builtin (_ctxAddr: int64) : Builtin =
     defineBuiltin "dom_ring_push2" quot.Raw
 
 let createDomRingPush3Builtin (_ctxAddr: int64) : Builtin =
-    let ringBase = Js.QuoteLang.DomRingLayout.ringBaseAddr
-    let wcAddr = Js.QuoteLang.DomRingLayout.writeCursorAddr
-    let dirtyAddr = Js.QuoteLang.DomRingLayout.dirtyAddr
-    let overflowAddr = Js.QuoteLang.DomRingLayout.overflowAddr
-    let ringCap = int64 Js.QuoteLang.DomRingLayout.RingBytes
+    let ringBase = DomRingLayout.RingBase
+    let wcAddr = DomRingLayout.HeaderBase
+    let dirtyAddr = DomRingLayout.dirtyAddr
+    let overflowAddr = DomRingLayout.overflowAddr
+    let ringCap = int64 DomRingLayout.RingBytes
     let quot = <@
         fun (op: int64) (a: int64) (b: int64) ->
             let w = load64i wcAddr
@@ -8813,11 +8817,11 @@ let createDomRingPush3Builtin (_ctxAddr: int64) : Builtin =
     defineBuiltin "dom_ring_push3" quot.Raw
 
 let createDomRingPush4Builtin (_ctxAddr: int64) : Builtin =
-    let ringBase = Js.QuoteLang.DomRingLayout.ringBaseAddr
-    let wcAddr = Js.QuoteLang.DomRingLayout.writeCursorAddr
-    let dirtyAddr = Js.QuoteLang.DomRingLayout.dirtyAddr
-    let overflowAddr = Js.QuoteLang.DomRingLayout.overflowAddr
-    let ringCap = int64 Js.QuoteLang.DomRingLayout.RingBytes
+    let ringBase = DomRingLayout.RingBase
+    let wcAddr = DomRingLayout.HeaderBase
+    let dirtyAddr = DomRingLayout.dirtyAddr
+    let overflowAddr = DomRingLayout.overflowAddr
+    let ringCap = int64 DomRingLayout.RingBytes
     let quot = <@
         fun (op: int64) (a: int64) (b: int64) (c: int64) ->
             let w = load64i wcAddr
@@ -8836,7 +8840,7 @@ let createDomRingPush4Builtin (_ctxAddr: int64) : Builtin =
     defineBuiltin "dom_ring_push4" quot.Raw
 
 let createDomRingReadBuiltin (_ctxAddr: int64) : Builtin =
-    let headerBase = Js.QuoteLang.DomRingLayout.HeaderBase
+    let headerBase = DomRingLayout.HeaderBase
     let quot = <@
         fun (slot: int64) ->
             load64i (headerBase + slot * 8L)
@@ -8849,8 +8853,8 @@ let createDomRingReadBuiltin (_ctxAddr: int64) : Builtin =
 // Open addressing, linear probe; on probe exhaustion `set` overwrites the home
 // slot — losing an entry only costs identity/reclaim for that id, never safety.
 let createDomWeakGetBuiltin (_ctxAddr: int64) : Builtin =
-    let tableBase = Js.QuoteLang.DomRingLayout.WeakTableBase
-    let mask = Js.QuoteLang.DomRingLayout.WeakTableCapacity - 1L
+    let tableBase = DomRingLayout.WeakTableBase
+    let mask = DomRingLayout.WeakTableCapacity - 1L
     let undef = int64 jsUndefined
     let quot = <@
         fun (id: int64) ->
@@ -8874,8 +8878,8 @@ let createDomWeakGetBuiltin (_ctxAddr: int64) : Builtin =
     defineBuiltin "dom_weak_get" quot.Raw
 
 let createDomWeakSetBuiltin (_ctxAddr: int64) : Builtin =
-    let tableBase = Js.QuoteLang.DomRingLayout.WeakTableBase
-    let mask = Js.QuoteLang.DomRingLayout.WeakTableCapacity - 1L
+    let tableBase = DomRingLayout.WeakTableBase
+    let mask = DomRingLayout.WeakTableCapacity - 1L
     let quot = <@
         fun (id: int64) (wrapper: int64) ->
             let home = (id * 0x9E3779B97F4A7C15L >>> 40) &&& mask
