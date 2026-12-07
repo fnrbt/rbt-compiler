@@ -3041,7 +3041,7 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
             textContentSetter title value |> ignore
         else
             // No <title> yet: the setter appends one to <head> (HTML, "document.title").
-            let head = JsHeap.get thisArg (JsHeap.nameLiteral "head")
+            let head = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "head")
             if usable head then
                 let created =
                     JsHeap.call1 (JsHeap.get thisArg (JsHeap.nameLiteral "createElement")) thisArg (JsHeap.stringLiteral "title")
