@@ -7,10 +7,10 @@ module Js.QuoteLang.BrowserNetworkRuntime
 
 open Microsoft.FSharp.Quotations
 module HostBuffer = Js.QuoteLang.HostBuffer
-module HostDom = Js.QuoteLang.HostDom
 module HostEvent = Js.QuoteLang.HostEvent
 module HostFetch = Js.QuoteLang.HostFetch
 module HostWebSocket = Js.QuoteLang.HostWebSocket
+module HostWebRtc = Js.QuoteLang.HostWebRtc
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
 
@@ -2868,29 +2868,16 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "WebSocket")
     @>
 
+/// Transport completions only. DOM events use the VM document's event dispatch.
 let ringEventDispatchQuotation : Expr<JsHeap.Value> =
     <@
-        let rec isUndefinedOrNull (value: JsHeap.Value) =
-            let kind = JsHeap.kind value
-            kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
-
-        and usable (value: JsHeap.Value) =
-            not (isUndefinedOrNull value)
-
-        and isFunction (value: JsHeap.Value) =
+        let isFunction (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
 
-        and isObjectLike (value: JsHeap.Value) =
-            let kind = JsHeap.kind value
-            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_
-
-        and fromCodeUnit (codeUnit: int64) =
+        let fromCodeUnit (codeUnit: int64) =
             JsHeap.stringFromCodeUnit codeUnit
 
-        and globalGet (name: JsHeap.Name) =
-            JsHeap.get (JsHeap.globalThis()) name
-
-        and payloadUtf8 (offset: int64) =
+        let payloadUtf8 (offset: int64) =
             let len = HostEvent.u16 offset
             let mutable out = JsHeap.stringLiteral ""
             let mutable i = 0L
@@ -2926,155 +2913,8 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
                     out <- JsHeap.concat out (fromCodeUnit cp)
             out
 
-        and construct2 (ctor: JsHeap.Value) (arg0: JsHeap.Value) (arg1: JsHeap.Value) =
-            let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
-            let obj = if isObjectLike proto then JsHeap.newObjectWithPrototype proto else JsHeap.newObject()
-            let result = JsHeap.call2 ctor obj arg0 arg1
-            if isObjectLike result then result else obj
-
-        and eventInit (bubbles: bool) (cancelable: bool) =
-            let init = JsHeap.newObject()
-            JsHeap.set init (JsHeap.nameLiteral "bubbles") (JsHeap.bool bubbles) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "cancelable") (JsHeap.bool cancelable) |> ignore
-            init
-
-        and wrapHandle (handle: int64) =
-            let modernWrap = HostDom.nodeForHandleCallback()
-            if isFunction modernWrap then
-                JsHeap.call1 modernWrap (JsHeap.globalThis()) (JsHeap.int handle)
-            else
-                JsHeap.null_()
-
-        and makeEvent (ctorName: JsHeap.Name) (eventType: JsHeap.Value) (init: JsHeap.Value) =
-            let ctor = globalGet ctorName
-            if isFunction ctor then
-                construct2 ctor eventType init
-            else
-                JsHeap.set init (JsHeap.nameLiteral "type") eventType |> ignore
-                init
-
-        and dispatch (target: JsHeap.Value) (ev: JsHeap.Value) =
-            let dispatchFn = JsHeap.get target (JsHeap.nameLiteral "dispatchEvent")
-            let mutable cancelled = false
-            if isFunction dispatchFn && usable target && usable ev then
-                cancelled <- JsHeap.call1 dispatchFn target ev = JsHeap.bool false
-            HostEvent.defaultPrevented (if cancelled then 1L else 0L) |> ignore
-            JsHeap.bool cancelled
-
-        and modsAt (offset: int64) =
-            let m = HostEvent.u16 offset
-            let init = JsHeap.newObject()
-            JsHeap.set init (JsHeap.nameLiteral "ctrlKey") (JsHeap.bool ((m &&& 1L) <> 0L)) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "shiftKey") (JsHeap.bool ((m &&& 2L) <> 0L)) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "altKey") (JsHeap.bool ((m &&& 4L) <> 0L)) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "metaKey") (JsHeap.bool ((m &&& 8L) <> 0L)) |> ignore
-            init
-
         let typ = HostEvent.currentType()
-        if typ = 16L then
-            let st = HostEvent.u16 0L
-            let eventType =
-                if st = 1L then JsHeap.stringLiteral "mousedown"
-                elif st = 2L then JsHeap.stringLiteral "mouseup"
-                elif st = 3L then JsHeap.stringLiteral "mousemove"
-                elif st = 5L then JsHeap.stringLiteral "dblclick"
-                else JsHeap.stringLiteral "click"
-            let target = wrapHandle (HostEvent.i32 6L)
-            let init = modsAt 24L
-            JsHeap.set init (JsHeap.nameLiteral "bubbles") (JsHeap.bool true) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "cancelable") (JsHeap.bool true) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "clientX") (JsHeap.int (HostEvent.f32i 14L)) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "clientY") (JsHeap.int (HostEvent.f32i 18L)) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "button") (JsHeap.int (HostEvent.u16 22L)) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "buttons") (JsHeap.int (if st = 2L then 0L else 1L)) |> ignore
-            dispatch target (makeEvent (JsHeap.nameLiteral "MouseEvent") eventType init) |> ignore
-        elif typ = 17L then
-            let kt = HostEvent.u16 0L
-            let eventType =
-                if kt = 2L then JsHeap.stringLiteral "keyup"
-                elif kt = 3L then JsHeap.stringLiteral "keypress"
-                else JsHeap.stringLiteral "keydown"
-            let key = payloadUtf8 18L
-            let init = modsAt 16L
-            JsHeap.set init (JsHeap.nameLiteral "bubbles") (JsHeap.bool true) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "cancelable") (JsHeap.bool true) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "key") key |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "code") key |> ignore
-            // The focused element is the target (handle at 6); 0 or a released handle means the document.
-            let h = HostEvent.i32 6L
-            let focused = if h = 0L then JsHeap.null_() else wrapHandle h
-            let target = if usable focused then focused else globalGet (JsHeap.nameLiteral "document")
-            dispatch target (makeEvent (JsHeap.nameLiteral "KeyboardEvent") eventType init) |> ignore
-        elif typ = 18L then
-            let fs = HostEvent.u16 0L
-            let h = HostEvent.i32 6L
-            let target = wrapHandle h
-            if usable target then
-                if fs = 1L then
-                    let document = globalGet (JsHeap.nameLiteral "document")
-                    if usable document then
-                        JsHeap.set document (JsHeap.nameLiteral "activeElement") target |> ignore
-                    dispatch target (makeEvent (JsHeap.nameLiteral "Event") (JsHeap.stringLiteral "focusin") (eventInit true false)) |> ignore
-                    dispatch target (makeEvent (JsHeap.nameLiteral "Event") (JsHeap.stringLiteral "focus") (eventInit false false)) |> ignore
-                else
-                    let document = globalGet (JsHeap.nameLiteral "document")
-                    let hostHandleOf = HostDom.hostHandleOfCallback()
-                    if usable document && isFunction hostHandleOf then
-                        let active = JsHeap.get document (JsHeap.nameLiteral "activeElement")
-                        let activeHandle = JsHeap.call1 hostHandleOf (JsHeap.globalThis()) active
-                        if JsHeap.kind activeHandle = JsHeap.ValueKind.number && JsHeap.intValue activeHandle = h then
-                            JsHeap.set document (JsHeap.nameLiteral "activeElement") (JsHeap.null_()) |> ignore
-                    dispatch target (makeEvent (JsHeap.nameLiteral "Event") (JsHeap.stringLiteral "focusout") (eventInit true false)) |> ignore
-                    dispatch target (makeEvent (JsHeap.nameLiteral "Event") (JsHeap.stringLiteral "blur") (eventInit false false)) |> ignore
-        elif typ = 19L then
-            let target = wrapHandle (HostEvent.i32 4L)
-            let init = eventInit true false
-            JsHeap.set init (JsHeap.nameLiteral "data") (payloadUtf8 12L) |> ignore
-            dispatch target (makeEvent (JsHeap.nameLiteral "InputEvent") (JsHeap.stringLiteral "input") init) |> ignore
-        elif typ = 20L then
-            let target = wrapHandle (HostEvent.i32 4L)
-            let init = eventInit true true
-            JsHeap.set init (JsHeap.nameLiteral "deltaX") (JsHeap.int (HostEvent.f32i 12L)) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "deltaY") (JsHeap.int (HostEvent.f32i 16L)) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "deltaZ") (JsHeap.int (HostEvent.f32i 20L)) |> ignore
-            dispatch target (makeEvent (JsHeap.nameLiteral "WheelEvent") (JsHeap.stringLiteral "wheel") init) |> ignore
-        elif typ = 21L then
-            let init = eventInit false false
-            let ev = makeEvent (JsHeap.nameLiteral "Event") (JsHeap.stringLiteral "resize") init
-            JsHeap.set ev (JsHeap.nameLiteral "width") (JsHeap.int (HostEvent.i32 4L)) |> ignore
-            JsHeap.set ev (JsHeap.nameLiteral "height") (JsHeap.int (HostEvent.i32 8L)) |> ignore
-            dispatch (JsHeap.globalThis()) ev |> ignore
-        elif typ = 22L then
-            let target = wrapHandle (HostEvent.i32 4L)
-            let init = eventInit false false
-            let ev = makeEvent (JsHeap.nameLiteral "Event") (JsHeap.stringLiteral "scroll") init
-            JsHeap.set ev (JsHeap.nameLiteral "scrollX") (JsHeap.int (HostEvent.f32i 12L)) |> ignore
-            JsHeap.set ev (JsHeap.nameLiteral "scrollY") (JsHeap.int (HostEvent.f32i 16L)) |> ignore
-            dispatch target ev |> ignore
-        elif typ = 24L then
-            // Handle 0 is the window (popstate / hashchange of a fragment navigation).
-            let h = HostEvent.i32 4L
-            let target = if h = 0L then JsHeap.globalThis() else wrapHandle h
-            let flags = HostEvent.u16 12L
-            let eventType = payloadUtf8 14L
-            let nameLen = HostEvent.u16 14L
-            let init = eventInit ((flags &&& 1L) <> 0L) ((flags &&& 2L) <> 0L)
-            JsHeap.set init (JsHeap.nameLiteral "detail") (payloadUtf8 (16L + nameLen)) |> ignore
-            dispatch target (makeEvent (JsHeap.nameLiteral "CustomEvent") eventType init) |> ignore
-        elif typ = 25L then
-            let targetKind = HostEvent.u16 0L
-            let eventCode = HostEvent.u16 2L
-            let flags = HostEvent.u16 4L
-            let target =
-                if targetKind = 1L then globalGet (JsHeap.nameLiteral "document")
-                else JsHeap.globalThis()
-            let eventType =
-                if eventCode = 1L then JsHeap.stringLiteral "script-load-dpj"
-                elif eventCode = 2L then JsHeap.stringLiteral "readystatechange"
-                elif eventCode = 3L then JsHeap.stringLiteral "DOMContentLoaded"
-                else JsHeap.stringLiteral "load"
-            dispatch target (makeEvent (JsHeap.nameLiteral "Event") eventType (eventInit ((flags &&& 1L) <> 0L) ((flags &&& 2L) <> 0L))) |> ignore
-        elif typ = 96L then
+        if typ = 96L then
             let fetchId = HostEvent.i32 0L
             let status = HostEvent.i32 4L
             let bodyChainId = HostEvent.i32 8L
@@ -3101,54 +2941,9 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
             let wsDispatch = HostWebSocket.dispatchHandler()
             if isFunction wsDispatch then
                 JsHeap.call5 wsDispatch (JsHeap.undefined()) (JsHeap.int wsId) (JsHeap.int wsSubtype) (JsHeap.int wsOpcode) (JsHeap.int wsCode) (JsHeap.int wsChain) |> ignore
-        elif typ = 100L && HostEvent.u16 4L >= 8L then
-            // An <img> load ended: 8 = load, 9 = error (non-bubbling, not cancelable).
-            // complete / naturalWidth / naturalHeight read the host state directly.
-            let target = wrapHandle (HostEvent.i32 0L)
-            if usable target then
-                let eventType =
-                    if HostEvent.u16 4L = 8L then JsHeap.stringLiteral "load"
-                    else JsHeap.stringLiteral "error"
-                dispatch target (makeEvent (JsHeap.nameLiteral "Event") eventType (eventInit false false)) |> ignore
-        elif typ = 100L then
-            let target = wrapHandle (HostEvent.i32 0L)
-            if usable target then
-                let eventCode = HostEvent.u16 4L
-                let readyState = HostEvent.i32 6L
-                let networkState = HostEvent.i32 10L
-                let errorCode = HostEvent.i32 14L
-                let message = payloadUtf8 18L
-                if readyState >= 0L then
-                    JsHeap.defineOwnData target (JsHeap.nameLiteral "readyState") (JsHeap.int readyState) |> ignore
-                if networkState >= 0L then
-                    JsHeap.set target (JsHeap.nameLiteral "networkState") (JsHeap.int networkState) |> ignore
-                if errorCode > 0L then
-                    // A MediaError (code, message; the MEDIA_ERR_* constants come from its prototype).
-                    let mediaErrorCtor = globalGet (JsHeap.nameLiteral "MediaError")
-                    let mediaErrorProto =
-                        if isFunction mediaErrorCtor then JsHeap.get mediaErrorCtor (JsHeap.nameLiteral "prototype")
-                        else JsHeap.null_()
-                    let errorObj =
-                        if isObjectLike mediaErrorProto then JsHeap.newObjectWithPrototype mediaErrorProto
-                        else JsHeap.newObject()
-                    JsHeap.defineOwnData errorObj (JsHeap.nameLiteral "code") (JsHeap.int errorCode) |> ignore
-                    JsHeap.defineOwnData errorObj (JsHeap.nameLiteral "message") message |> ignore
-                    if not (isObjectLike mediaErrorProto) then
-                        JsHeap.set errorObj (JsHeap.nameLiteral "MEDIA_ERR_ABORTED") (JsHeap.int 1L) |> ignore
-                        JsHeap.set errorObj (JsHeap.nameLiteral "MEDIA_ERR_NETWORK") (JsHeap.int 2L) |> ignore
-                        JsHeap.set errorObj (JsHeap.nameLiteral "MEDIA_ERR_DECODE") (JsHeap.int 3L) |> ignore
-                        JsHeap.set errorObj (JsHeap.nameLiteral "MEDIA_ERR_SRC_NOT_SUPPORTED") (JsHeap.int 4L) |> ignore
-                    JsHeap.defineOwnData target (JsHeap.nameLiteral "error") errorObj |> ignore
-                elif eventCode = 2L then
-                    JsHeap.defineOwnData target (JsHeap.nameLiteral "error") (JsHeap.null_()) |> ignore
-                let eventType =
-                    if eventCode = 2L then JsHeap.stringLiteral "loadstart"
-                    elif eventCode = 3L then JsHeap.stringLiteral "loadedmetadata"
-                    elif eventCode = 4L then JsHeap.stringLiteral "loadeddata"
-                    elif eventCode = 5L then JsHeap.stringLiteral "canplay"
-                    elif eventCode = 6L then JsHeap.stringLiteral "playing"
-                    elif eventCode = 7L then JsHeap.stringLiteral "stalled"
-                    else JsHeap.stringLiteral "error"
-                dispatch target (makeEvent (JsHeap.nameLiteral "Event") eventType (eventInit false false)) |> ignore
+        elif typ = 99L then
+            let rtcDispatch = HostWebRtc.dispatchHandler()
+            if isFunction rtcDispatch then
+                JsHeap.call2 rtcDispatch (JsHeap.undefined()) (JsHeap.int (HostEvent.i32 0L)) (JsHeap.int (HostEvent.i32 4L)) |> ignore
         JsHeap.undefined()
     @>

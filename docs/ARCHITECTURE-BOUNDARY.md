@@ -62,9 +62,9 @@ from the source build's) and warns when it does; the engine corpus no longer tri
 
 ## Where this stands
 
-The destination is not reached. The default browser still runs the .NET build of `engine/`,
-while `--engine=vm` runs the FCS-compiled document engine with shared JS/DOM objects and
-VM-owned scheduling. The .NET build remains the correctness oracle pending verified cutover.
+Browser pages run on the FCS-compiled document engine with shared JS/DOM objects and VM-owned
+scheduling. There is no managed page engine or DOM command-ring applier in the app. The .NET
+build of `engine/` remains the correctness oracle.
 
 ## FCS and JS share only the backend and the collector
 
@@ -148,8 +148,7 @@ Risk taken on knowingly: a JIT or collector bug takes rendering down with the pa
 ## Plan for item 5: the engine in the VM
 
 The target is the document world of `experiments/fcs-renderer/DOCUMENT-WORLD-DESIGN.md` and the one-object DOM node of
-`SHARED-HEAP-DOM.md`. This section is the route there, in steps that each ship behind `--engine=vm` while the .NET build
-of `engine/` stays the default and the oracle.
+`SHARED-HEAP-DOM.md`. The following steps describe the migration from the .NET page path. The .NET build of `engine/` stays as the oracle.
 
 ### The seam
 
@@ -351,7 +350,7 @@ The engine runs from compiled code in the runtime snapshot, as the JS runtime an
   prototypes) and the browser installers.
 - Its key is the app directory's assemblies, as now, plus the FCS compiler's own assemblies. The key function takes the
   directory instead of `AppContext.BaseDirectory`, because the writer is a different executable.
-- Missing or stale: `--engine=vm` falls back to the .NET engine and warns, rather than compiling at start-up.
+- Missing or stale: page commands fail and request a rebuild; there is no fallback or runtime engine compilation.
 - The FCS layout compiler gets its own build step for its harness runs, the same mechanism.
 
 - Build-time publication is one transaction across initialization, installers, and any engine entry compilation
