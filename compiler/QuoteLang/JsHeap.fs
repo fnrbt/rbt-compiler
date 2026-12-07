@@ -334,6 +334,16 @@ let hiddenSlotSetCellAddress = fnMetaCellAddress + 32L
 /// function or an array receiver), which obj_set_prop, compiled before it, calls.
 let inheritedSetCellAddress = fnMetaCellAddress + 40L
 
+/// + 48 / + 56 / + 64 / + 72 hold the code addresses of `obj_get_by_val`, `obj_set_by_val`,
+/// `to_number` and `str_eq`: the named property builtins compiled before them (a typed
+/// array's canonical numeric keys) reach them here (0 until published).
+let objGetByValCellAddress = fnMetaCellAddress + 48L
+let objSetByValCellAddress = fnMetaCellAddress + 56L
+let toNumberCellAddress = fnMetaCellAddress + 64L
+let strEqCellAddress = fnMetaCellAddress + 72L
+/// + 80: `js_to_bigint` (a BigInt64Array element write; it calls the global BigInt).
+let toBigIntCellAddress = fnMetaCellAddress + 80L
+
 /// Fixed native address of the process-local number-formatting block (not heap, not part
 /// of a snapshot; allocated by Js.Runtime.NumberFormat, published by BuiltinRegistry):
 /// cell 0 holds the code address of the managed formatting helper
@@ -628,6 +638,10 @@ module HiddenSlot =
     let typedArrayBytesPerElement = 130L
     let typedArrayCtorName = 131L
     let typedArrayToStringTag = 132L
+    /// A typed array's element kind and width in one Smi (kind * 16 + width; the kinds are
+    /// Builtins.typedArrayElementKind's), set with the constructor name: the element reads
+    /// and writes look this up instead of the width.
+    let typedArrayElementInfo = 136L
     // Thin-DOM wrapper node id (registry id minted JS- or managed-side; see
     // docs/DOM-BATCHED-BOUNDARY-DESIGN.md). Distinct from hostHandle (=2L,
     // the legacy QuoteLang-DOM handle) so the two surfaces can coexist.

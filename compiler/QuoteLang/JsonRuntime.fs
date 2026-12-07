@@ -422,7 +422,9 @@ let objectQuotation : Expr<JsHeap.Value> =
             let mutable i = 0L
             let mutable cyclic = false
             while i < depth do
-                if JsHeap.arrayGetIndex stack i = value then
+                // Identity through strictEquals: an array that grew may be reached both
+                // through its forwarded old reference and its new one.
+                if JsHeap.strictEquals (JsHeap.arrayGetIndex stack i) value = JsHeap.bool true then
                     cyclic <- true
                 i <- i + 1L
             if cyclic then

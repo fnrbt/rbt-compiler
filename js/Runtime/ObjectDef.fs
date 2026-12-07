@@ -833,6 +833,16 @@ let installSpecGapsRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-spec-gaps-install" func |> ignore
 
+/// %TypedArray% and ArrayBuffer detaching (TypedArrayIntrinsicRuntime). After SpecGaps:
+/// it copies Array.prototype methods (and Array.from) as they are by then.
+let installTypedArrayIntrinsicRuntime (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.TypedArrayIntrinsicRuntime.typedArrayIntrinsicQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-typed-array-intrinsic-install" func |> ignore
+
 /// Spec `name` / `length` for the built-in functions (Node-derived table). Runs last:
 /// every runtime module has installed its functions by then.
 let installFunctionMetaTable (jit: Js.Asm.Jit.JitCompiler) =
@@ -1007,6 +1017,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
     installSpecGapsRuntime jit
+    installTypedArrayIntrinsicRuntime jit
     installFunctionMetaTable jit
 
 let linkConstructorAndPrototype (ctorBits: int64) (protoBits: int64) =
@@ -1636,6 +1647,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     defineTypedArrayCtor "Int16Array" "js_int16_array_constructor"
     defineTypedArrayCtor "Float32Array" "js_float32_array_constructor"
     defineTypedArrayCtor "Float64Array" "js_float64_array_constructor"
+    defineTypedArrayCtor "BigInt64Array" "js_bigint64_array_constructor"
+    defineTypedArrayCtor "BigUint64Array" "js_biguint64_array_constructor"
 
     let dataViewClass =
         Js.Runtime.JsEntityDef.classDef
@@ -1665,6 +1678,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setInt32" PropertyFlags.method_ "js_dataview_set_int32")
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setFloat32" PropertyFlags.method_ "js_dataview_set_float32")
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setFloat64" PropertyFlags.method_ "js_dataview_set_float64")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getBigInt64" PropertyFlags.method_ "js_dataview_get_bigint64")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getBigUint64" PropertyFlags.method_ "js_dataview_get_biguint64")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setBigInt64" PropertyFlags.method_ "js_dataview_set_bigint64")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setBigUint64" PropertyFlags.method_ "js_dataview_set_biguint64")
     publishGlobal "DataView" dataViewCtor
 
     // Temporary bring-up override:

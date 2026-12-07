@@ -185,7 +185,7 @@ let private bodyNeedsArrowThisCapture body =
         | Props(d,(k,v)::t) ->
             if not t.IsEmpty then push (Props(d,t))
             expr d v
-            match k with AST.PropExpr e -> expr d e | _ -> ()
+            match k with AST.PropExpr e | AST.PropComputedAccessor(_,e) -> expr d e | _ -> ()
         | Cases(d,c::t) ->
             if not t.IsEmpty then push (Cases(d,t))
             stmts d c.Body
@@ -205,7 +205,7 @@ let private bodyNeedsArrowThisCapture body =
                 let capture =
                     // A member lowerObject turns into an intrinsic call (isLiteralMember).
                     d || (props |> List.exists (function
-                        | (AST.PropSpread | AST.PropGetter _ | AST.PropSetter _ | AST.PropProto | AST.PropExpr _),_ -> true
+                        | (AST.PropSpread | AST.PropGetter _ | AST.PropSetter _ | AST.PropProto | AST.PropExpr _ | AST.PropComputedAccessor _),_ -> true
                         | _ -> false))
                 push (Props(capture,props))
             | AST.EArray xs -> exprs (d || spread xs) xs
@@ -568,6 +568,14 @@ let private lowerObject r scope props = seq {
             let a,b = if getter then r.V,undef else undef,r.V
             acc <- intrinsicCall AST.DefineAccessor [acc;JIR.ELiteral(JIR.LString n);a;b]
             rest <- xs
+        | (AST.PropComputedAccessor(getter,key),v)::xs ->
+            yield Value(scope,key)
+            let key = r.V
+            yield Value(scope,v)
+            let a,b = if getter then r.V,undef else undef,r.V
+            // The fifth argument: name the function "get " / "set " + the key (SetFunctionName).
+            acc <- intrinsicCall AST.DefineAccessor [acc;key;a;b;JIR.ELiteral(JIR.LBool true)]
+            rest <- xs
         | (AST.PropExpr key,v)::xs ->
             yield Value(scope,key)
             let key = r.V
@@ -662,6 +670,12 @@ let private lowerAssignment r scope lhs rhs = seq {
     | _ -> unsupported "unsupported assignment lhs: %A" lhs
 }
 
+/// `&&=`, `||=`, `??=`: the operator of a logical assignment.
+let private isLogicalOp op =
+    match op with
+    | AST.BinOp.And | AST.BinOp.Or | AST.BinOp.NullCoalesce -> true
+    | _ -> false
+
 let private lowerCompound r scope lhs op rhs = seq {
     match lhs with
     | AST.EProperty(obj,_) | AST.EIndex(obj,_) ->
@@ -683,8 +697,13 @@ let private lowerCompound r scope lhs op rhs = seq {
             initKey <- Some(JIR.EAssign(v,r.V)); key <- JIR.Computed v
         | _ -> invalidOp "expected member"
         yield Value(scope,rhs)
-        let update = writeKey scope objVar key (JIR.EBinary(op,readKey scope objVar key,r.V))
+        let update =
+            if isLogicalOp op then
+                // `a.k ||= v`: the write happens only when the operator does not short-circuit.
+                JIR.EBinary(op,readKey scope objVar key,writeKey scope objVar key r.V)
+            else writeKey scope objVar key (JIR.EBinary(op,readKey scope objVar key,r.V))
         r.V <- JIR.ESequence(match initKey with Some k -> [initObj;k;update] | None -> [initObj;update])
+    | AST.EVar _ when isLogicalOp op -> yield Value(scope,AST.EBinary(op,lhs,AST.EAssign(lhs,rhs)))
     | AST.EVar _ -> yield! lowerAssignment r scope lhs (AST.EBinary(op,lhs,rhs))
     | _ -> unsupported "unsupported compound assignment lhs: %A" lhs
 }

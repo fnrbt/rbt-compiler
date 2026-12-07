@@ -41,6 +41,10 @@ let functionMetaQuotation : Expr<JsHeap.Value> =
                 addRoot roots (JsHeap.stringLiteral "%SetIteratorPrototype%") (JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.setIteratorPrototype)
                 addRoot roots (JsHeap.stringLiteral "%StringIteratorPrototype%") (JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.stringIteratorPrototype)
                 addRoot roots (JsHeap.stringLiteral "%RegExpStringIteratorPrototype%") (JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.regExpStringIteratorPrototype)
+            // %TypedArray%: the [[Prototype]] of the typed-array constructors (TypedArrayIntrinsicRuntime).
+            let uint8Ctor = JsHeap.get globalObj (JsHeap.nameLiteral "Uint8Array")
+            if JsHeap.kind uint8Ctor = JsHeap.ValueKind.function_ then
+                addRoot roots (JsHeap.stringLiteral "%TypedArray%") (JsHeap.prototypeOf uint8Ctor)
             let n = JsHeap.stringLength table
             let mutable pos = 0L
             while pos < n do

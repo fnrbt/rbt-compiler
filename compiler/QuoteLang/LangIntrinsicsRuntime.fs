@@ -16,6 +16,7 @@ module Js.QuoteLang.LangIntrinsicsRuntime
 
 open Microsoft.FSharp.Quotations
 module JsHeap = Js.QuoteLang.JsHeap
+module Float = Js.QuoteLang.Float
 module Layout = Js.QuoteLang.CoroutineLayout
 
 /// Runtime-context heap slots (JsHeap.RuntimeContextSlot numbering; 0..45 are taken,
@@ -69,7 +70,8 @@ module MemberKind =
     /// non-writable, non-enumerable, configurable data property.
     let className = 4
     /// Bit 3, with a method kind: a computed key; the method's `name` is the key
-    /// (SetFunctionName: a symbol gives "[description]").
+    /// (SetFunctionName: a symbol gives "[description]"). With an accessor kind: the
+    /// getter's is "get " + the key, the setter's "set " + the key.
     let nameFromKey = 8
     let groupSize = 4
 
@@ -169,10 +171,26 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                     JsHeap.setPrototype ctor parent |> ignore
                     JsHeap.undefined()
 
+        /// ToPropertyKey, once per definition (SetFunctionName and the definition share
+        /// it): ToPrimitive with hint string, then a string or a symbol as it is, anything
+        /// else through ToString.
+        and propertyKey (key: JsHeap.Value) =
+            let kind = JsHeap.kind key
+            if kind = JsHeap.ValueKind.string || kind = JsHeap.ValueKind.other then key
+            else
+                let primitive = JsHeap.coerce_toPrimitive key 2L
+                let primitiveKind = JsHeap.kind primitive
+                if primitiveKind = JsHeap.ValueKind.string || primitiveKind = JsHeap.ValueKind.other then primitive
+                else JsHeap.toString primitive
+
         /// Every method and accessor of a class body, in one call.
         /// SetFunctionName(fn, key): the `name` of an anonymous function defined under a
         /// computed key is the key, a symbol's as "[description]" ("" without one).
         and nameFunctionFromKey (fn: JsHeap.Value) (key: JsHeap.Value) =
+            nameFunctionFromKeyWithPrefix fn key (JsHeap.undefined())
+
+        /// The same with a prefix (`"get "` / `"set "`) before the name, or undefined for none.
+        and nameFunctionFromKeyWithPrefix (fn: JsHeap.Value) (key: JsHeap.Value) (prefix: JsHeap.Value) =
             let keyKind = JsHeap.kind key
             if JsHeap.kind fn = JsHeap.ValueKind.function_ then
                 let name =
@@ -191,6 +209,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                         if isUndefined description then JsHeap.stringLiteral ""
                         else JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "[") (JsHeap.toString description)) (JsHeap.stringLiteral "]")
                     else JsHeap.toString key
+                let name = if isUndefined prefix then name else JsHeap.concat prefix name
                 let descriptor = newDescriptor ()
                 JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") name |> ignore
                 JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool false) |> ignore
@@ -209,7 +228,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             while i < count do
                 let rawKind = JsHeap.intValue (JsHeap.arrayGetIndex members i)
                 let kind = rawKind &&& 7L
-                let key = JsHeap.arrayGetIndex members (i + 1L)
+                let key = propertyKey (JsHeap.arrayGetIndex members (i + 1L))
                 let first = JsHeap.arrayGetIndex members (i + 2L)
                 let second = JsHeap.arrayGetIndex members (i + 3L)
                 let target = if (kind &&& 1L) <> 0L then ctor else prototype
@@ -221,6 +240,9 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                     JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
                     JsHeap.defineProperty ctor key descriptor |> ignore
                 elif (kind &&& 2L) <> 0L then
+                    if (rawKind &&& 8L) <> 0L then
+                        nameFunctionFromKeyWithPrefix first key (JsHeap.stringLiteral "get ") |> ignore
+                        nameFunctionFromKeyWithPrefix second key (JsHeap.stringLiteral "set ") |> ignore
                     defineAccessorOn target key first second false |> ignore
                 else
                     let method = if (rawKind &&& 8L) <> 0L then nameFunctionFromKey first key else first
@@ -229,13 +251,20 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 i <- i + 4L
             JsHeap.undefined()
 
-        and defineAccessor (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (getter: JsHeap.Value) (setter: JsHeap.Value) =
+        /// `nameFromKey` true (a computed key, `get [k]() {}`): the getter is named
+        /// "get " + the key, the setter "set " + the key (SetFunctionName with a prefix).
+        and defineAccessor (_thisArg: JsHeap.Value) (target: JsHeap.Value) (rawKey: JsHeap.Value) (getter: JsHeap.Value) (setter: JsHeap.Value) (nameFromKey: JsHeap.Value) =
+            let key = propertyKey rawKey
+            if nameFromKey = JsHeap.bool true then
+                nameFunctionFromKeyWithPrefix getter key (JsHeap.stringLiteral "get ") |> ignore
+                nameFunctionFromKeyWithPrefix setter key (JsHeap.stringLiteral "set ") |> ignore
             defineAccessorOn target key getter setter true |> ignore
             target
 
         /// `nameFromKey` true: `value` is an anonymous function definition and takes its
         /// name from the key (an object-literal member under a computed key).
-        and defineData (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) (nameFromKey: JsHeap.Value) =
+        and defineData (_thisArg: JsHeap.Value) (target: JsHeap.Value) (rawKey: JsHeap.Value) (value: JsHeap.Value) (nameFromKey: JsHeap.Value) =
+            let key = propertyKey rawKey
             let descriptor = newDescriptor ()
             let value = if nameFromKey = JsHeap.bool true then nameFunctionFromKey value key else value
             JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") value |> ignore
@@ -561,6 +590,14 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                             not (has (JsHeap.stringLiteral "writable") && descriptorFlag (field (JsHeap.stringLiteral "writable")))
                             && not (has (JsHeap.stringLiteral "value") && JsHeap.sameValue (field (JsHeap.stringLiteral "value")) (currentField (JsHeap.stringLiteral "value")) <> JsHeap.bool true)
             if allowed then JsHeap.bool true
+            elif JsHeap.kind obj = JsHeap.ValueKind.array
+                 && JsHeap.strictEquals key (JsHeap.stringLiteral "length") = JsHeap.bool true
+                 && JsHeap.hasByValue desc (JsHeap.stringLiteral "value") = JsHeap.bool true
+                 && not (validArrayLength (JsHeap.getByStringInvokingAccessors desc (JsHeap.stringLiteral "value"))) then
+                // ArraySetLength converts the new length before the property is validated:
+                // a length that is no array length is a RangeError first.
+                let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+                JsHeap.throwValue (JsHeap.call1 ctor (JsHeap.undefined()) (JsHeap.stringLiteral "Invalid array length"))
             elif throwOnReject = JsHeap.bool true then
                 let message =
                     if JsHeap.kind key = JsHeap.ValueKind.string then
@@ -568,6 +605,13 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                     else JsHeap.stringLiteral "Cannot redefine property"
                 JsHeap.throwValue (typeError message)
             else JsHeap.bool false
+
+        /// ToUint32(v) = ToNumber(v): an integral number from 0 to 2^32 - 1.
+        and validArrayLength (value: JsHeap.Value) =
+            let number = JsHeap.call1 (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Number")) (JsHeap.undefined()) value
+            let bits = JsHeap.float64Bits number
+            let whole = Float.toInt bits
+            bits = -9223372036854775808L || (Float.fromInt whole = bits && whole >= 0L && whole <= 4294967295L)
 
         and invalidEval (_thisArg: JsHeap.Value) =
             let prototype = JsHeap.arrayGet (realm()) JsHeap.IteratorIntrinsic.errorSyntaxPrototype

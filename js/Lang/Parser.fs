@@ -399,6 +399,9 @@ let private expect state tok =
 // IdentifierReference/BindingIdentifier and IdentifierName are different
 // productions: `break` names a property, not a variable in a shorthand.
 let private tryIdent = function
+    // A name with a leading backslash is a reserved word spelled with an escape (or an
+    // escape of no identifier character): no identifier (Lexer.readIdent).
+    | TIdent n when n.Length > 0 && n.[0] = '\\' -> ValueNone
     | TIdent n -> ValueSome n
     | TFrom -> ValueSome "from" | TAs -> ValueSome "as" | TOf -> ValueSome "of"
     | TStatic -> ValueSome "static" | TUndefined -> ValueSome "undefined"
@@ -423,6 +426,7 @@ let private tryIdentifierName = function
     | TDefault -> ValueSome "default" | TFinally -> ValueSome "finally" | TClass -> ValueSome "class"
     | TExtends -> ValueSome "extends" | TSuper -> ValueSome "super" | TInstanceOf -> ValueSome "instanceof"
     | TDelete -> ValueSome "delete" | TImport -> ValueSome "import" | TExport -> ValueSome "export"
+    | TIdent n when n.Length > 1 && n.[0] = '\\' -> ValueSome(n.Substring 1)
     | tok -> tryIdent tok
 
 let private consumeIdentifierName state =
@@ -465,6 +469,7 @@ let private tryPrimaryAtom = function
     | TFalse -> ValueSome(BoolAtom false)
     | TNull -> ValueSome NullAtom
     | TUndefined -> ValueSome UndefinedAtom
+    | TIdent name when name.Length > 0 && name.[0] = '\\' -> ValueNone
     | TIdent name -> ValueSome(IdentifierAtom name)
     | _ -> ValueNone
 
@@ -811,7 +816,9 @@ let private syntheticName (prefix: string) (n: int) : string =
     "%" + prefix + string n
 
 /// Parser-time AST queries share an explicit expression/statement work stack.
-type private AstQuery = ArgumentsQuery | AwaitQuery | SuspendQuery | DirectEvalQuery
+/// ArgumentsQuery: a use of `arguments` or a direct eval (which may use it); ArgumentsNameQuery:
+/// a use of `arguments` itself (the early error of class field initializers and static blocks).
+type private AstQuery = ArgumentsQuery | ArgumentsNameQuery | AwaitQuery | SuspendQuery | DirectEvalQuery
 type private AstNode = ExprNode of Expr | StmtNode of Stmt
 type private AstQueryFrame =
     | QueryExpr of Expr
@@ -880,6 +887,7 @@ type private AssignmentOperator =
 
 
 let private astContains query (root: AstQueryFrame) =
+    let isArgs = query = ArgumentsQuery || query = ArgumentsNameQuery
     let pending = System.Collections.Generic.Stack<AstQueryFrame>()
     let pushExpr e = pending.Push(QueryExpr e)
     let pushStmt s = pending.Push(QueryStmt s)
@@ -898,7 +906,7 @@ let private astContains query (root: AstQueryFrame) =
         | QueryProps ((key, value) :: tail) ->
             if not tail.IsEmpty then pending.Push(QueryProps tail)
             pushExpr value
-            match key with PropExpr e -> pushExpr e | _ -> ()
+            match key with PropExpr e | PropComputedAccessor(_, e) -> pushExpr e | _ -> ()
         | QueryCases (c :: tail) ->
             if not tail.IsEmpty then pending.Push(QueryCases tail)
             pushStmts c.Body
@@ -906,7 +914,7 @@ let private astContains query (root: AstQueryFrame) =
         | QueryExprs [] | QueryStmts [] | QueryProps [] | QueryCases [] -> ()
         | QueryExpr expr ->
             match expr with
-            | EVar "arguments" when query = ArgumentsQuery -> found <- true
+            | EVar "arguments" when isArgs -> found <- true
             | ECall(EIntrinsic DirectEval, _) when query = ArgumentsQuery || query = DirectEvalQuery -> found <- true
             | EAwait _ when query = AwaitQuery || query = SuspendQuery -> found <- true
             | EYield _ | EYieldStar _ when query = SuspendQuery -> found <- true
@@ -922,9 +930,9 @@ let private astContains query (root: AstQueryFrame) =
             | ETernary(cond, yes, no) ->
                 pushExpr no; pushExpr yes; pushExpr cond
             | EArrowFunction(parameters, body) ->
-                if query <> ArgumentsQuery || not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters) then
+                if not isArgs || not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters) then
                     pushStmts body
-            | EAsyncArrowFunction(parameters, body) when query = ArgumentsQuery ->
+            | EAsyncArrowFunction(parameters, body) when isArgs ->
                 if not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters) then
                     pushStmts body
             | _ -> ()
@@ -932,15 +940,15 @@ let private astContains query (root: AstQueryFrame) =
             match stmt with
             | SVar(_, value) -> Option.iter pushExpr value
             | SLet(name, value) ->
-                if query <> ArgumentsQuery || name <> "arguments" then Option.iter pushExpr value
+                if not isArgs || name <> "arguments" then Option.iter pushExpr value
             | SConst(name, value) | SSyntheticDecl(name, value) ->
-                if query <> ArgumentsQuery || name <> "arguments" then pushExpr value
+                if not isArgs || name <> "arguments" then pushExpr value
             | SExpr e | SThrow e | SExportDefault e -> pushExpr e
             | SReturn value -> Option.iter pushExpr value
             | SDeferredBody span ->
                 found <-
                     match query with
-                    | ArgumentsQuery -> span.UsesArguments
+                    | ArgumentsQuery | ArgumentsNameQuery -> span.UsesArguments
                     | DirectEvalQuery -> span.HasDirectEval
                     | _ -> span.HasAwait
             | SBlock stmts | SSeq stmts | SIteratorGuard(stmts, _) -> pushStmts stmts
@@ -951,14 +959,14 @@ let private astContains query (root: AstQueryFrame) =
             | SFor(init, cond, step, body) ->
                 pushStmt body; Option.iter pushExpr step; Option.iter pushExpr cond; Option.iter pushStmt init
             | SForIn(decl, source, body) | SForOf(decl, source, body) ->
-                if query <> ArgumentsQuery
+                if not isArgs
                     || (match decl with ForLet n | ForConst n -> n <> "arguments" | _ -> true) then
                     pushStmt body
                 pushExpr source
             | SLabel(_, inner) -> pushStmt inner
             | STry(body, exnVar, handler, cleanup) ->
                 Option.iter pushStmts cleanup
-                if query <> ArgumentsQuery || exnVar <> "arguments" then pushStmts handler
+                if not isArgs || exnVar <> "arguments" then pushStmts handler
                 pushStmts body
             | SSwitch(expr, cases) ->
                 pending.Push(QueryCases cases)
@@ -989,7 +997,7 @@ let private rewriteAst (rewrite: AstNode -> AstNode -> AstNode) includeAsyncArro
             | ECall(fn, args) | ENew(fn, args) -> e fn :: es args
             | EObject props ->
                 [ for key, value in props do
-                    match key with PropExpr x -> yield e x | _ -> ()
+                    match key with PropExpr x | PropComputedAccessor(_, x) -> yield e x | _ -> ()
                     yield e value ]
             | EArray xs | EComma xs | EBuiltinCall(_, xs) | ETemplateLiteral(_, xs) -> es xs
             | ETernary(a, b, c) -> [e a; e b; e c]
@@ -1047,7 +1055,11 @@ let private rewriteAst (rewrite: AstNode -> AstNode -> AstNode) includeAsyncArro
                 | ENew(_, args) -> let ctor = ex() in ENew(ctor, es args)
                 | EObject props ->
                     EObject [ for key, _ in props do
-                                let key' = match key with PropExpr _ -> PropExpr(ex()) | _ -> key
+                                let key' =
+                                    match key with
+                                    | PropExpr _ -> PropExpr(ex())
+                                    | PropComputedAccessor(getter, _) -> PropComputedAccessor(getter, ex())
+                                    | _ -> key
                                 yield key', ex() ]
                 | EArray xs -> EArray(es xs)
                 | EComma xs -> EComma(es xs)
@@ -1289,6 +1301,11 @@ and private parseObjectLiteral state = parseProduction {
                 let key = consumeLiteralPropertyName state
                 let! value = parseMethodValue state propStart EFunction
                 add (fun () -> if name = "get" then PropGetter key else PropSetter key) value
+            elif isAccessorPrefix state.Tokens.[propStart] && matchTok state TLBracket then
+                let! key = parseAssignment state
+                expect state TRBracket
+                let! value = parseMethodValue state propStart EFunction
+                add (fun () -> PropComputedAccessor((name = "get"), tree key)) value
             elif matchTok state TColon then
                 let! value = parseLiteralElement state
                 add (fun () -> if name = "__proto__" then PropProto else PropName name) value
@@ -1758,7 +1775,10 @@ and private finishPostfix state expr =
         checkUnaryTarget state op expr
         advance state |> ignore
         buildExpr state (fun () -> EUnary(op, tree expr))
+    // No line terminator between the operand and a postfix `++` / `--` (a restricted
+    // production): `x <newline> ++y` is `x; ++y`.
     match peek state with
+    | TPlusPlus | TMinusMinus when (currentTokenInfo state).Line > state.Tokens.[state.Pos - 1].Line -> expr
     | TPlusPlus -> update PostInc
     | TMinusMinus -> update PostDec
     | _ -> expr
@@ -1993,7 +2013,7 @@ and private lowerPattern state (site: int) (targets: PatternTargets) (pattern: E
                         pending.Push(PutTarget(
                             target,
                             intrinsicCall CopyDataExcluding [EObject []; sourceExpr; EArray(List.rev keys)]))
-                    | PropGetter _ | PropSetter _ -> failAt state "Invalid assignment target"
+                    | PropGetter _ | PropSetter _ | PropComputedAccessor _ -> failAt state "Invalid assignment target"
             | ArrayEnd(record, isRecord, hasRest) ->
                 arrayDepth <- arrayDepth - 1
                 if not hasRest then
@@ -2093,8 +2113,15 @@ and private parseAssignment state =
     state.CoverAllowed <- false
     let coverBefore = state.CoverPending
     let finish (expr: ParsedExpr) =
-        if not coverAllowed && state.CoverPending > coverBefore then
-            failAt state "SyntaxError: Invalid shorthand property initializer"
+        if state.CoverPending > coverBefore then
+            // A literal element keeps its shorthand initializers only while it may still
+            // become a pattern: `[{a = 0}] = x`, not `[{a = 0}.x] = x` or `[b = {a = 0}] = x`.
+            let mayBePattern =
+                match expr with
+                | Tree(EArray _ | EObject _) | Shape(PatternShape _) -> true
+                | _ -> false
+            if not coverAllowed || not mayBePattern then
+                failAt state "SyntaxError: Invalid shorthand property initializer"
         expr
     let afterLeft expr =
         if hasAssignmentToken state then
@@ -2641,7 +2668,11 @@ and private parseStmtNested state : Parse<Stmt option> = parseProduction {
         while (match peek state with
                | TIdent _ when checkAt state 1 TColon -> true
                | _ -> false) do
-            let label = match advance state with TIdent n -> n | _ -> failwith "unreachable"
+            let label =
+                match advance state with
+                | TIdent n when n.Length > 0 && n.[0] = '\\' -> failAt state "A reserved word cannot be a label"
+                | TIdent n -> n
+                | _ -> failwith "unreachable"
             expect state TColon
             labels.Add label
         let! innerStmt = parseStmt state
@@ -3085,6 +3116,10 @@ and private forTargetHead state =
     let mutable depth = 0
     let mutable i = state.Pos
     let mutable result = ValueNone
+    // Open `?` of conditionals at depth 0: an `in` between `?` and its `:` is allowed in
+    // a classic init (`a ? b in c : d`); one after the `:` is not (`a ? b : c in d`),
+    // and takes the for-in path, which rejects the conditional as a target.
+    let mutable openConditionals = 0
     while result.IsNone && i < state.Tokens.Length do
         match state.Tokens.[i].Token with
         | TLBracket | TLBrace | TLParen -> depth <- depth + 1
@@ -3092,6 +3127,9 @@ and private forTargetHead state =
             depth <- depth - 1
             if depth < 0 then result <- ValueSome false
         | TSemi when depth = 0 -> result <- ValueSome false
+        | TQuestion when depth = 0 -> openConditionals <- openConditionals + 1
+        | TColon when depth = 0 && openConditionals > 0 -> openConditionals <- openConditionals - 1
+        | TIn when depth = 0 && openConditionals > 0 -> ()
         | TOf | TIn when depth = 0 -> result <- ValueSome(i > state.Pos)
         | _ -> ()
         i <- i + 1
@@ -3202,6 +3240,12 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
         let! stmts = parseFunctionBody state false
         return if eager then injectArguments state memberStart ps (defaults @ withFunctionSpan state memberStart stmts) else [],[]
     })
+    // A static block's body (`static { ... }`): a method body without parameters.
+    let staticBlockBody memberStart = parseFunctionHeaderScope state None false (fun () -> parseTask {
+        bindName state "super"
+        let! stmts = parseFunctionBody state false
+        return if eager then injectArguments state memberStart [] (withFunctionSpan state memberStart stmts) else [],[]
+    })
     // The class text starts at the `class` keyword, consumed just before (optionally
     // followed by the name).
     let classStart =
@@ -3257,6 +3301,11 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
     let mutable staticFields: (Expr -> Stmt) list = []
     let mutable instanceFields: (Expr -> Stmt) list = []
     let mutable computedMethods: (Expr * string list * Stmt list) list = []
+    // Computed accessors (`get [expr]() {}`): (key, getter, static, parameters, body).
+    let mutable computedAccessors: (Expr * bool * bool * string list * Stmt list) list = []
+    // Computed field keys (`[expr] = value;`): (synthetic binding, key), evaluated once
+    // when the class is defined.
+    let mutable computedFieldKeys: (string * Expr) list = []
     // Generator methods (`*name() {}`, `static *name() {}`, `*[expr]() {}`): which of
     // the entries above are generators.
     let mutable generatorMethods: Set<string> = Set.empty
@@ -3280,6 +3329,22 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             (match state.Tokens.[state.Pos + 1].Token with
              | TPrivateIdent _ | TLBracket | TStar -> true
              | tok -> isLiteralPropertyName tok)
+        // `static { ... }`: a static initialization block, run with `this` the class.
+        if check state TStatic && isUnescapedWord 6 (currentTokenInfo state) &&
+           state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLBrace then
+            advance state |> ignore
+            let blockStart = state.Pos
+            let! parameters, body = staticBlockBody blockStart
+            if eager then
+                if astContains ArgumentsNameQuery (QueryStmts body) then
+                    failAt state "'arguments' is not allowed in a class static block"
+                let body = SUseStrict :: FunctionInfo.methodStmt :: body
+                let body =
+                    if parentClass.IsSome then rewriteClassSuper (syntheticName "classHome" state.Tokens.[classStart].Offset) true 0 body
+                    else body
+                let init (target: Expr) = SExpr(callWithThis (EFunction(None, parameters, body)) target [])
+                staticFields <- staticFields @ [init]
+        else
         let isStatic =
             check state TStatic && isUnescapedWord 6 (currentTokenInfo state) &&
             startsModifiedMember () && matchTok state TStatic
@@ -3289,21 +3354,52 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             check state TAsync && isUnescapedWord 5 (currentTokenInfo state) && startsModifiedMember () &&
             state.Tokens.[state.Pos].Line = state.Tokens.[state.Pos + 1].Line && matchTok state TAsync
         let isGenerator = matchTok state TStar
-        // Async generator methods are stage S6; private generator methods are not
-        // wired up. Reject both rather than silently compiling something else.
+        // Async generator methods are stage S6. Reject them rather than silently compiling
+        // something else.
         if isGenerator && isAsync then failwith "async generator methods are not supported in class bodies"
-        if isGenerator && (match peek state with TPrivateIdent _ -> true | _ -> false) then
-            failwith "private generator methods are not supported in class bodies"
         // Handle computed method names: [expr]() { ... }
         if peek state = TLBracket then
+            let keyOffset = (currentTokenInfo state).Offset
             advance state |> ignore  // consume [
             let! keyExpr = parseAssignment state
             expect state TRBracket
+            if not isAsync && not isGenerator &&
+               (check state TAssign || check state TSemi || check state TRBrace ||
+                (not (check state TLParen) && state.Tokens.[state.Pos - 1].Line < (currentTokenInfo state).Line)) then
+                // A field with a computed name: the key is evaluated once, when the class is
+                // defined; each initialization defines the property (CreateDataPropertyOrThrow).
+                let mutable value = None
+                if matchTok state TAssign then
+                    let! expr = parseExpr state
+                    value <- tryTree expr
+                    // A field initializer cannot contain `arguments` (early error).
+                    if eager && astContains ArgumentsNameQuery (QueryExpr (tree expr)) then
+                        failAt state "'arguments' is not allowed in class field initializer"
+                ignore (matchTok state TSemi)
+                if eager then
+                    let keyName = syntheticName "classFieldKey" keyOffset
+                    computedFieldKeys <- computedFieldKeys @ [(keyName, tree keyExpr)]
+                    let value = defaultArg value EUndefined
+                    let init (target: Expr) = SExpr(intrinsicCall DefineData [target; EVar keyName; value; EBool false])
+                    if isStatic then staticFields <- staticFields @ [init]
+                    else instanceFields <- instanceFields @ [init]
+            else
             let! parameters, body = methodBody memberStart
             if eager then
                 if isGenerator then generatorComputedMethods <- Set.add computedMethods.Length generatorComputedMethods
                 if isStatic then staticComputedMethods <- Set.add computedMethods.Length staticComputedMethods
                 computedMethods <- computedMethods @ [(tree keyExpr, parameters, body)]
+        elif not isAsync && not isGenerator && isAccessorPrefix (currentTokenInfo state) &&
+             state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLBracket then
+            // `get [expr]() {}` / `set [expr](v) {}`
+            let isGetter = isUnescapedWord 3 (currentTokenInfo state) && (peek state = TIdent "get")
+            advance state |> ignore  // get / set
+            advance state |> ignore  // [
+            let! keyExpr = parseAssignment state
+            expect state TRBracket
+            let! parameters, body = methodBody memberStart
+            if eager then
+                computedAccessors <- computedAccessors @ [(tree keyExpr, isGetter, isStatic, parameters, body)]
         else
         // Check for private field/method
         let nameInfo = currentTokenInfo state
@@ -3333,6 +3429,9 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 let! expr = parseExpr state
                 ignore (matchTok state TSemi) // optional semicolon
                 value <- tryTree expr
+                // A field initializer cannot contain `arguments` (early error).
+                if eager && astContains ArgumentsNameQuery (QueryExpr (tree expr)) then
+                    failAt state "'arguments' is not allowed in class field initializer"
             else
                 ignore (matchTok state TSemi) // optional semicolon
             if eager then
@@ -3359,7 +3458,10 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                     // Private method or accessor: kept in the object's (or for a static one,
                     // the class's) hidden storage, see Intrinsic.PrivateDefine.
                     let id = privateSymId.Value
-                    let funcExpr = if isAsync then EAsyncFunction(None, parameters', body') else EFunction(None, parameters', body')
+                    let funcExpr =
+                        if isGenerator then EGeneratorFunction(None, parameters', body')
+                        elif isAsync then EAsyncFunction(None, parameters', body')
+                        else EFunction(None, parameters', body')
                     let kind = if isGetter then 1 elif isSetter then 2 else 0
                     if isStatic then privateStaticMethods <- privateStaticMethods @ [(id, kind, funcExpr)]
                     else privateInstanceMethods <- privateInstanceMethods @ [(id, kind, funcExpr)]
@@ -3512,6 +3614,16 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 | ENumber kind :: rest -> ENumber(float (int kind ||| 8)) :: rest
                 | group -> group)
             |> List.concat
+        // Accessor groups with bit 3: the function is named "get " / "set " + the key.
+        let computedAccessorGroups =
+            computedAccessors
+            |> List.collect (fun (keyExpr, isGetter, inStatic, parameters, body) ->
+                let body' = rewriteSuperInBodyWith inStatic (SUseStrict :: FunctionInfo.methodStmt :: body)
+                let fn = EFunction(None, parameters, body')
+                let getter, setter = if isGetter then fn, EUndefined else EUndefined, fn
+                match memberGroup inStatic true keyExpr getter setter with
+                | ENumber kind :: rest -> ENumber(float (int kind ||| 8)) :: rest
+                | group -> group)
 
         // Static members live on the constructor. `this` inside one is the constructor it
         // was called on, and a subclass finds them through its [[Prototype]] (set by
@@ -3523,6 +3635,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             @ methodGroups false methods generatorMethods
             @ accessorGroups false methods
             @ computedGroups
+            @ computedAccessorGroups
             @ methodGroups true staticMethods generatorStaticMethods
             @ accessorGroups true staticMethods
         let memberStmts = [ SExpr(intrinsicCall ClassDefineMembers [classHome; EArray memberGroups]) ]
@@ -3550,6 +3663,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             privateSymbolDecls
             @ [SFunction(className, constructorParams, fullBody); SSyntheticDecl(homeName, EVar className)]
             @ inheritStmts
+            @ (computedFieldKeys |> List.map (fun (name, key) -> SSyntheticDecl(name, key)))
             @ memberStmts
             @ staticFieldStmts
 

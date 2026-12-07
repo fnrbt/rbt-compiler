@@ -261,6 +261,18 @@ let pack : Backend.LanguagePack =
               "bi_compare", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
               "js_bigint_lane", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "js_bigint_i64_from_lanes", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
+              // BigInt64Array / BigUint64Array element writes (Builtins.createJsToBigIntBuiltin).
+              "js_to_bigint", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              // A typed array's canonical numeric keys (Builtins.typedArrayKeyState).
+              "typed_array_key_state", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
+              "js_throw_bigint_to_number", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
+              "js_throw_bigint_type_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
+              "js_bigint64_array_constructor", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "js_biguint64_array_constructor", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "js_dataview_get_bigint64", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "js_dataview_get_biguint64", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "js_dataview_set_bigint64", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
+              "js_dataview_set_biguint64", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
               // The RangeError throwers next to js_throw_range_error (TypedPtr.PrebuiltRangeError).
               "js_throw_dataview_range_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_buffer_type_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
