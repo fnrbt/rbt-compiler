@@ -3039,6 +3039,15 @@ let private domGlobalsQuotation (operationsExpr: Expr<JsHeap.Value>) : Expr<JsHe
         let title = documentTitleElement thisArg
         if usable title then
             textContentSetter title value |> ignore
+        else
+            // No <title> yet: the setter appends one to <head> (HTML, "document.title").
+            let head = JsHeap.get thisArg (JsHeap.nameLiteral "head")
+            if usable head then
+                let created =
+                    JsHeap.call1 (JsHeap.get thisArg (JsHeap.nameLiteral "createElement")) thisArg (JsHeap.stringLiteral "title")
+                if usable created then
+                    textContentSetter created value |> ignore
+                    JsHeap.call1 (JsHeap.get head (JsHeap.nameLiteral "appendChild")) head created |> ignore
         JsHeap.undefined()
 
     // An inert document on the DOM ring: a detached <html> with <head> and <body>, whose
