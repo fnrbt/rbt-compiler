@@ -16,6 +16,7 @@ type FuncKind =
     | Ordinary
     | Async
     | Generator
+    | AsyncGenerator
 
 type CallKind =
     /// fn(args...)
@@ -202,10 +203,16 @@ let realmIntrinsicIndex (intrinsic: Ast.Intrinsic) : int64 voption =
     | Ast.DestructStep -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.destructStep
     | Ast.DestructRest -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.destructRest
     | Ast.DestructClose -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.destructClose
+    | Ast.ForAwaitOpen -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.forAwaitOpen
+    | Ast.ForAwaitNext -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.forAwaitNext
+    | Ast.ForAwaitReturn -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.forAwaitReturn
+    | Ast.ForAwaitResult -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.forAwaitResult
     | Ast.CopyDataExcluding -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataExcluding
     | Ast.WithHasBinding -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.withHasBinding
     | Ast.TdzError -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.tdzError
     | Ast.MakeArguments -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments
+    | Ast.DynamicImport -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.dynamicImport
+    | Ast.EvaluateModule -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.evaluateModule
     | _ -> ValueNone
 
 /// The arguments of `expr` when it is a call of the realm-intrinsics entry of
@@ -232,6 +239,7 @@ let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     | Ast.PrivateGet | Ast.PrivateSet | Ast.PrivateDefine | Ast.PrivateDefineAccessor | Ast.PrivateHas
     | Ast.PrivateNameAlloc | Ast.DerivedConstructorReturn | Ast.CopyDataProperties | Ast.ObjectLiteralProto | Ast.StrictFailure
     | Ast.DestructOpen | Ast.DestructStep | Ast.DestructRest | Ast.DestructClose | Ast.CopyDataExcluding
+    | Ast.ForAwaitOpen | Ast.ForAwaitNext | Ast.ForAwaitReturn | Ast.ForAwaitResult
     | Ast.WithHasBinding | Ast.TdzError | Ast.MakeArguments ->
         failwith "private-name and derived-constructor-return intrinsics are realm-intrinsics array entries: JsAstToJsIR reads them from there (realmIntrinsicIndex)"
     | Ast.NamedEvaluation -> failwith "Intrinsic.NamedEvaluation is a naming form, not a function: JsAstToJsIR lowers its definition under the name"
@@ -263,7 +271,7 @@ let jsVisibleName (fn: FuncDef) : string option =
 let functionMeta (fn: FuncDef) : int64[] =
     let ordinary = not fn.IsArrow && not fn.IsMethod && fn.Kind = FuncKind.Ordinary
     let ownPropertyBits =
-        (if fn.Kind = FuncKind.Generator || ordinary then 0 else Js.Runtime.FuncTable.metaNoPrototype)
+        (if fn.Kind = FuncKind.Generator || fn.Kind = FuncKind.AsyncGenerator || ordinary then 0 else Js.Runtime.FuncTable.metaNoPrototype)
         ||| (if ordinary && not fn.IsStrict then Js.Runtime.FuncTable.metaSloppyOrdinary else 0)
     [| int64 (fn.FormalLength ||| ownPropertyBits ||| Js.Runtime.FuncTable.metaPresent); int64 fn.SourceId; int64 fn.SourceStart; int64 fn.SourceEnd |]
 

@@ -135,6 +135,7 @@ Two opt-in controls promote eligible ordinary functions from canonical JsIR thro
 - [x] import (named, default, namespace, side-effect)
 - [x] export (declaration, named, default, re-export, export *)
 - [x] Module graph compilation (topological sort)
+- [x] Browser `import()` with module namespaces and per-document evaluation
 
 ### Built-in Objects
 - [x] Math: abs, max, min, floor, ceil, round, trunc, sign, pow, sqrt, cbrt, log, log2, log10, exp, sin, cos, tan, atan2, hypot, random, PI, E, LN2, LN10, LOG2E, LOG10E, SQRT2, SQRT1_2
@@ -169,4 +170,3 @@ Two opt-in controls promote eligible ordinary functions from canonical JsIR thro
 - [ ] True weak reference semantics for WeakMap/WeakSet (GC integration)
 - [ ] WeakRef / FinalizationRegistry
 - [ ] SharedArrayBuffer / Atomics
-- [ ] import() dynamic imports

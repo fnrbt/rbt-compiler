@@ -3,7 +3,7 @@ module Js.IR.RuntimeContextLayout
 open Js.IR.Types
 
 [<Literal>]
-let ContextSize = 1488
+let ContextSize = 1568
 
 [<Literal>]
 let MicrotaskQueueHead = 120L
@@ -142,6 +142,11 @@ let EmbedderStateRoot = 1472L
 /// from the runtime image starts without it, and checkpoints carry it with the context bytes.
 [<Literal>]
 let EmbedderModuleRoot = 1480L
+
+/// Untraced RegExp legacy capture count followed by nine UTF-16 start/end pairs.
+/// As context bytes, these follow a JS world through checkpoint and restoration.
+[<Literal>]
+let RegexLegacyCaptures = 1488L
 
 // ---------------------------------------------------------------------------
 // Field kinds. The runtime declares which 64-bit context fields hold a JS value

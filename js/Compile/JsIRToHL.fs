@@ -829,6 +829,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     | Ordinary -> ()
     | Async -> unsupportedSuspension (sprintf "async function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
     | Generator -> unsupportedSuspension (sprintf "generator function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
+    | AsyncGenerator -> unsupportedSuspension (sprintf "async generator function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
     let declared = collectDeclaredNames fn.Body
     let localScope =
         declared

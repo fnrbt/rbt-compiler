@@ -74,6 +74,15 @@ let strictEquals (_left: Value) (_right: Value) : Value = failwith "QuoteLang ma
 let sameValue (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker"
 let kind (_value: Value) : int64 = failwith "QuoteLang marker"
 let stringLength (_value: Value) : int64 = failwith "QuoteLang marker"
+/// Collates two already-coerced strings using the runtime's default locale.
+let stringCollate (_left: Value) (_right: Value) : int64 = failwith "QuoteLang marker"
+/// Validate a locale tag and map UTF-16 case through the host's Unicode data.
+let localeTagIsValid (_locale: Value) : int64 = failwith "QuoteLang marker"
+/// An undefined destination queries the output length. A supplied string receives the result.
+let stringLocaleUpper (_source: Value) (_locale: Value) (_destination: Value) : int64 = failwith "QuoteLang marker"
+let stringLocaleLower (_source: Value) (_locale: Value) (_destination: Value) : int64 = failwith "QuoteLang marker"
+/// Allocate a string whose UTF-16 payload the caller fills before any JS code can read it.
+let stringAllocate (_length: int64) : Value = failwith "QuoteLang marker"
 let stringCharCodeAt (_value: Value) (_index: int64) : int64 = failwith "QuoteLang marker"
 let stringSlice (_value: Value) (_start: int64) (_length: int64) : Value = failwith "QuoteLang marker"
 let stringFromCodeUnit (_codeUnit: int64) : Value = failwith "QuoteLang marker"
@@ -92,9 +101,12 @@ let regexSetLastIndex (_value: Value) (_index: Value) : Value = failwith "QuoteL
 let regexGetSource (_value: Value) : Value = failwith "QuoteLang marker"
 let regexGetFlagsBits (_value: Value) : Value = failwith "QuoteLang marker"
 let regexExecFrom (_regex: Value) (_str: Value) (_start: Value) : Value = failwith "QuoteLang marker"
+let regexExecForSplit (_regex: Value) (_str: Value) (_start: Value) : Value = failwith "QuoteLang marker"
 /// Code-unit index from the most recent successful regexExecFrom, before any JS callback.
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let regex_exec_index () : int64 = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let regex_legacy_capture (_group: int64) : Value = failwith "QuoteLang marker"
 let regexTest (_regex: Value) (_str: Value) : Value = failwith "QuoteLang marker"
 let strSearchRegex (_str: Value) (_regex: Value) : Value = failwith "QuoteLang marker"
 let strMatchRegex (_str: Value) (_regex: Value) : Value = failwith "QuoteLang marker"
@@ -303,7 +315,23 @@ module IteratorIntrinsic =
     let makeArguments = 55L
     /// %ThrowTypeError%: getter and setter of a strict Arguments object's `callee`.
     let throwTypeError = 56L
-    let count = 57L
+    let dynamicImport = 57L
+    let evaluateModule = 58L
+    let moduleCache = 59L
+    let loadModule = 60L
+    let asyncIteratorSymbol = 61L
+    let forAwaitOpen = 62L
+    let forAwaitNext = 63L
+    let forAwaitReturn = 64L
+    let forAwaitResult = 65L
+    let asyncGeneratorStart = 66L
+    let asyncGeneratorInitFunction = 67L
+    let asyncGeneratorPrototype = 68L
+    let asyncGeneratorFunctionPrototype = 69L
+    let asyncDelegateBegin = 70L
+    let asyncDelegateStep = 71L
+    let asyncDelegateFinish = 72L
+    let count = 73L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -447,7 +475,7 @@ let captureStackFrames () : Value = failwith "QuoteLang marker"
 /// in the form of captureStackFrames.
 let engineErrorFrames () : Value = failwith "QuoteLang marker"
 /// The URL the errors of the next page script name (a string; "" none).
-let setScriptUrl (_url: Value) : int64 = failwith "QuoteLang marker"
+let setScriptUrl (_url: Value) (_importBase: Value) : int64 = failwith "QuoteLang marker"
 /// Execute a classic script in the current JS world. The source is a consumed
 /// UTF-8 HostBuffer chain id, not a JS reference crossing the host boundary.
 /// Compilation failure calls errorFactory only on failure, storing its SyntaxError
@@ -458,6 +486,9 @@ let executeClassicScript (_sourceChainId: int64) (_errorFactory: Value) : Value 
 let executePageScript (_sourceChainId: int64) (_errorFactory: Value) : Value = failwith "QuoteLang marker"
 /// Resolves a module request before entering its compile/execution/checkpoint deadline scope.
 let executeModuleScript (_requestChainId: int64) (_errorFactory: Value) : Value = failwith "QuoteLang marker"
+
+/// Execute a dynamically loaded module without starting a nested checkpoint.
+let executeDynamicModuleScript (_requestChainId: int64) (_errorFactory: Value) : Value = failwith "QuoteLang marker"
 let throwValue (_value: Value) : Value = failwith "QuoteLang marker"
 
 let globalThis () : Value = failwith "QuoteLang marker"

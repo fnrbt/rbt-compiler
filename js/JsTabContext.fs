@@ -102,8 +102,6 @@ type JsTabContext(heapSize: int) =
         Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
         Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
         Js.Runtime.ObjectDef.installRegisteredPrototypes jit
-        // Callback-bearing Array methods must execute on the JIT side.
-        Js.Runtime.ObjectDef.installArrayPushOverride jit
         Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
         Js.Runtime.Roots.publishNativeRootTableToContext()
         Js.Compile.Compile.dumpShapeTableSnapshot "post-bootstrap"

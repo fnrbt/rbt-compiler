@@ -95,6 +95,8 @@ let regexVmRun (bcBase: int64) (bcLen: int64) (strOff: Val) (flags: int64) (sp: 
 /// Regex exec helper implemented in JIT-compiled QuoteLang, not managed code.
 [<QuoteBuiltin>]
 let regex_exec_from (reOff: Val) (strOff: Val) (fromPos: int32) : Val = Val 0
+[<QuoteBuiltin>]
+let regex_exec_with_mode (reOff: Val) (strOff: Val) (fromPos: int32) (statefulMatch: int64) : Val = Val 0
 
 /// Managed linear regex fast path for regular-subset patterns.
 [<QuoteBuiltin>]

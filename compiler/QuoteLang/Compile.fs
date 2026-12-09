@@ -977,10 +977,10 @@ let private tryApplyQuotationFunctionArgs promote (outer: Literals) (funcExpr: E
     | _ -> None
 
 let private callFunctionExpr fn thisArg argsArray =
-    jsBuiltin "fn_apply" [fn; thisArg; argsArray]
+    statedJsValue (jsBuiltin "fn_apply" [fn; thisArg; argsArray])
 
 let private callProtectedFunctionExpr fn thisArg argsArray =
-    jsBuiltin "fn_apply_protected" [fn; thisArg; argsArray]
+    statedJsValue (jsBuiltin "fn_apply_protected" [fn; thisArg; argsArray])
 
 let private callFunctionWithArgListExpr fn thisArg args =
     let argsId = freshIdent "__js_call_args"
@@ -2525,6 +2525,28 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (valueImp, _, env') = child env valueExpr
         return (jsBuiltin "js_string_length_value" [valueImp], TInt64, env')
 
+    | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringCollate" ->
+        let! (leftImp, _, env') = child env leftExpr
+        let! (rightImp, _, env'') = child env' rightExpr
+        return (sharedAbiBuiltin "runtime_host_collate" [leftImp; rightImp], TInt64, env'')
+
+    | Call(None, mi, [localeExpr]) when isModuleCall "JsHeap" mi && mi.Name = "localeTagIsValid" ->
+        let! (localeImp, _, env') = child env localeExpr
+        return (sharedAbiBuiltin "runtime_host_locale_tag_valid" [localeImp], TInt64, env')
+
+    | Call(None, mi, [sourceExpr; localeExpr; destinationExpr])
+        when isModuleCall "JsHeap" mi && (mi.Name = "stringLocaleUpper" || mi.Name = "stringLocaleLower") ->
+        let! (sourceImp, _, env') = child env sourceExpr
+        let! (localeImp, _, env'') = child env' localeExpr
+        let! (destinationImp, _, env''') = child env'' destinationExpr
+        let name =
+            if mi.Name = "stringLocaleUpper" then "runtime_host_locale_upper" else "runtime_host_locale_lower"
+        return (sharedAbiBuiltin name [sourceImp; localeImp; destinationImp], TInt64, env''')
+
+    | Call(None, mi, [lenExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringAllocate" ->
+        let! (lenImp, _, env') = child env lenExpr
+        return (jsBuiltin "str_alloc_uninitialized" [mkSmiExpr lenImp], TInt64, env')
+
     | Call(None, mi, [valueExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringCharCodeAt" ->
         let! (valueImp, _, env') = child env valueExpr
         let! (indexImp, _, env'') = child env' indexExpr
@@ -2588,6 +2610,12 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (strImp, _, env'') = child env' strExpr
         let! (startImp, _, env''') = child env'' startExpr
         return (jsBuiltin "regex_exec_from" [regexImp; strImp; startImp], TInt64, env''')
+
+    | Call(None, mi, [regexExpr; strExpr; startExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexExecForSplit" ->
+        let! (regexImp, _, env') = child env regexExpr
+        let! (strImp, _, env'') = child env' strExpr
+        let! (startImp, _, env''') = child env'' startExpr
+        return (jsBuiltin "regex_exec_with_mode" [regexImp; strImp; startImp; intLit 0L], TInt64, env''')
 
     | Call(None, mi, [regexExpr; strExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexTest" ->
         let! (regexImp, _, env') = child env regexExpr
@@ -2874,9 +2902,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         return (hostBuiltin "error_capture_stack" [], TInt64, env)
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "engineErrorFrames" ->
         return (hostBuiltin "engine_error_frames" [], TInt64, env)
-    | Call(None, mi, [urlExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setScriptUrl" ->
+    | Call(None, mi, [urlExpr; baseExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setScriptUrl" ->
         let! (urlImp, _, env') = child env urlExpr
-        return (hostBuiltin "script_source_url" [urlImp] |> decodeSmiExpr, TInt64, env')
+        let! (baseImp, _, env'') = child env' baseExpr
+        return (hostBuiltin "script_source_url" [urlImp; baseImp] |> decodeSmiExpr, TInt64, env'')
     | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executeClassicScript" ->
         let! (chainImp, _, env') = child env chainExpr
         let! (factoryImp, _, env'') = child env' factoryExpr
@@ -2886,6 +2915,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (chainImp, _, env') = child env chainExpr
         let! (factoryImp, _, env'') = child env' factoryExpr
         return (jsBuiltin "browser_execute_module_script" [mkSmiExpr chainImp; factoryImp], TInt64, env'')
+    | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executeDynamicModuleScript" ->
+        let! (chainImp, _, env') = child env chainExpr
+        let! (factoryImp, _, env'') = child env' factoryExpr
+        return (jsBuiltin "browser_execute_dynamic_module_script" [mkSmiExpr chainImp; factoryImp], TInt64, env'')
 
     | Call(None, mi, [chainExpr; factoryExpr]) when isModuleCall "JsHeap" mi && mi.Name = "executePageScript" ->
         let! (chainImp, _, env') = child env chainExpr

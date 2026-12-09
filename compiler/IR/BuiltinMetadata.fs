@@ -366,7 +366,11 @@ let private knownSharedAbiBuiltinNames =
         "program_result_begin"
         "program_result_code_unit"
         "program_result_commit"
+        "runtime_host_collate"
         "runtime_host_date_now_ms"
+        "runtime_host_locale_tag_valid"
+        "runtime_host_locale_upper"
+        "runtime_host_locale_lower"
         "runtime_host_now_ms"
     ]
 
@@ -419,6 +423,7 @@ let private javaScriptBuiltinRootArgs =
     let entries =
         List.concat [
             // String methods
+            at [] [ "str_alloc_uninitialized" ]
             at [0] [
                 "method_str_at"; "method_str_charAt"; "method_str_charCodeAt"; "method_str_codePointAt"
                 "method_str_substring"; "method_str_substr"; "method_str_slice"; "method_str_toString"
@@ -439,10 +444,10 @@ let private javaScriptBuiltinRootArgs =
             // Promise
             at [0] [ "promise_get_state_any"; "promise_get_value_any" ]
             // RegExp
-            at [] [ "regexVmRun" ]
+            at [] [ "regexVmRun"; "regex_legacy_capture" ]
             at [0] [ "regex_is_global"; "regex_get_last_index"; "regex_get_source"; "regex_get_flags_bits" ]
             at [0; 1] [
-                "regex_set_last_index"; "regex_compile"; "regex_exec_from"; "regex_linear_exec"; "regex_test"
+                "regex_set_last_index"; "regex_compile"; "regex_exec_from"; "regex_exec_with_mode"; "regex_linear_exec"; "regex_test"
                 "regex_match_all"; "regex_find_all_pos"
               ]
             // Object
@@ -631,8 +636,11 @@ let builtinRootArgMask (name: string) (argCount: int) =
         | "json_buffer_retain_slice"
         | "stringEqual" ->
             Some(none())
-        | "str_concat" ->
-            Some(all())
+        | "str_concat"
+        | "runtime_host_collate"
+        | "runtime_host_locale_tag_valid"
+        | "runtime_host_locale_upper"
+        | "runtime_host_locale_lower" -> Some(all())
         | "debug_arr_raw_len" ->
             Some(only [0])
         | _ ->
@@ -688,6 +696,10 @@ let resultRootKind (name: string) =
     | "gc_prefetch_range"
     | "gc_release_range"
     | "gc_heap_exhausted"
+    | "runtime_host_collate"
+    | "runtime_host_locale_tag_valid"
+    | "runtime_host_locale_upper"
+    | "runtime_host_locale_lower"
     // The new slot index: an integer held across the collecting property-array growth.
     // As a root, a multiple of 8 reads as a heap offset and the collector rewrites it.
     | "objSetNamedObjectPropFillNewShape"

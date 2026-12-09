@@ -1,8 +1,8 @@
 /// GC-mode QuoteLang natives that feature-detecting polyfills (core-js) look for and
 /// found missing or deviating: well-known symbols, `Symbol.prototype.description`,
 /// `@@species` getters, `Object.getOwnPropertyDescriptors`, `Array.prototype.at` /
-/// `copyWithin` / `lastIndexOf`, `String.fromCodePoint` / `String.raw`, and argument
-/// validation for `Reflect.apply` / `Reflect.construct`.
+/// `copyWithin` / `lastIndexOf`, `String.fromCodePoint` / `String.raw`, and
+/// array-like argument lists and mutators.
 ///
 /// Installed after the other runtime modules and before the name/length table
 /// (FunctionMetaRuntime), which gives every function here its spec name and length.
@@ -57,12 +57,23 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 else
                     Float.toInt bits
 
+        and arrayLikeLength (obj: JsHeap.Value) =
+            let len = toIntegerOr 0L (JsHeap.getInvokingAccessors obj (JsHeap.nameLiteral "length"))
+            if len < 0L then 0L
+            elif len > 9007199254740991L then 9007199254740991L
+            else len
+
         and lengthOf (obj: JsHeap.Value) =
-            if JsHeap.kind obj = JsHeap.ValueKind.array then
-                JsHeap.arrayLength obj
-            else
-                let len = toIntegerOr 0L (JsHeap.getInvokingAccessors obj (JsHeap.nameLiteral "length"))
-                if len < 0L then 0L else len
+            if JsHeap.kind obj = JsHeap.ValueKind.array then JsHeap.arrayLength obj
+            else arrayLikeLength obj
+
+        and ordinaryArray (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.array
+            && JsHeap.hiddenGet value JsHeap.HiddenSlot.argumentsObject <> JsHeap.int 1L
+
+        and indexNumber (index: int64) =
+            if index <= 268435455L then JsHeap.int index
+            else JsHeap.numberFromFloat64Bits (Float.fromInt index)
 
         and requireObjectCoercible (value: JsHeap.Value) =
             if usable value then value
@@ -281,34 +292,45 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         let arrayCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Array")
         let stringCtor = JsHeap.get globalObj (JsHeap.nameLiteral "String")
         let reflectObj = JsHeap.get globalObj (JsHeap.nameLiteral "Reflect")
-        let originalReflectApply =
-            if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "apply") else JsHeap.undefined()
         let originalReflectConstruct =
             if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "construct") else JsHeap.undefined()
 
-        // ---- Reflect.apply / Reflect.construct: argument validation ----
+        // ---- Function.prototype.apply / Reflect.apply / Reflect.construct ----
 
-        /// CreateListFromArrayLike.
         let originalGetOwnPropertySymbols = JsHeap.get objectCtor (JsHeap.nameLiteral "getOwnPropertySymbols")
 
+        /// The usual Array path passes its rooted storage straight to the JS call adapter.
+        /// Other objects need indexed Gets, not array-header decoding or the iterator protocol.
         let rec listFromArrayLike (argumentsList: JsHeap.Value) =
-            if JsHeap.kind argumentsList = JsHeap.ValueKind.array then argumentsList
+            if ordinaryArray argumentsList then argumentsList
             else
-                let len = lengthOf argumentsList
-                let list = JsHeap.newArray 0L
-                let mutable i = 0L
-                while i < len do
-                    JsHeap.arrayPush list (JsHeap.getByValue argumentsList (JsHeap.int i)) |> ignore
-                    i <- i + 1L
-                list
+                let len = arrayLikeLength argumentsList
+                if len >= Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel then
+                    JsHeap.throwValue (rangeError (JsHeap.stringLiteral "Maximum call argument count exceeded"))
+                else
+                    let list = JsHeap.newArray len
+                    let mutable i = 0L
+                    while i < len do
+                        let key = JsHeap.toString (JsHeap.int i)
+                        JsHeap.arraySet list i (JsHeap.getByStringInvokingAccessors argumentsList key) |> ignore
+                        i <- i + 1L
+                    list
 
-        and reflectApply (_thisArg: JsHeap.Value) (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) =
+        and applyTo (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) allowEmpty =
             if JsHeap.kind target <> JsHeap.ValueKind.function_ then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Function.prototype.apply was called on a value that is not a function"))
+            elif allowEmpty && not (usable argumentsList) then
+                JsHeap.call target thisArgument (JsHeap.undefined())
             elif not (isObjectLike argumentsList) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "CreateListFromArrayLike called on non-object"))
             else
-                JsHeap.call3 originalReflectApply (JsHeap.undefined()) target thisArgument (listFromArrayLike argumentsList)
+                JsHeap.call target thisArgument (listFromArrayLike argumentsList)
+
+        and functionApply (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) =
+            applyTo target thisArgument argumentsList true
+
+        and reflectApply (_thisArg: JsHeap.Value) (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) =
+            applyTo target thisArgument argumentsList false
 
         /// Reflect.ownKeys: the own string keys (integer keys ascending, then strings in
         /// creation order), then the own symbols in creation order.
@@ -413,9 +435,8 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         defineMethodByValue stringCtor (JsHeap.nameLiteral "raw") (JsHeap.stringLiteral "raw")
             (JsHeap.functionValue stringRaw (JsHeap.nameLiteral "raw"))
 
-        if JsHeap.kind originalReflectApply = JsHeap.ValueKind.function_ then
-            defineMethodByValue reflectObj (JsHeap.nameLiteral "apply") (JsHeap.stringLiteral "apply")
-                (JsHeap.functionValue reflectApply (JsHeap.nameLiteral "apply"))
+        defineMethodByValue reflectObj (JsHeap.nameLiteral "apply") (JsHeap.stringLiteral "apply")
+            (JsHeap.functionValue reflectApply (JsHeap.nameLiteral "apply"))
         if isObjectLike reflectObj then
             defineMethodByValue reflectObj (JsHeap.nameLiteral "ownKeys") (JsHeap.stringLiteral "ownKeys")
                 (JsHeap.functionValue reflectOwnKeys (JsHeap.nameLiteral "ownKeys"))
@@ -721,6 +742,36 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
                     JsHeap.defineProperty wrapper (JsHeap.stringLiteral "length") descriptor |> ignore
                 wrapper
+
+        /// The indexed storage primitive accepts only Arrays. Array.prototype.push
+        /// also accepts objects with ordinary indexed properties and a length.
+        and arrayPush (receiver: JsHeap.Value) =
+            let args = JsArgs.current()
+            let count = JsArgs.count args
+            if ordinaryArray receiver && count > 0L then
+                let mutable result = JsHeap.undefined()
+                let mutable i = 0L
+                while i < count do
+                    result <- JsHeap.arrayPush receiver (JsArgs.at args i)
+                    i <- i + 1L
+                result
+            else
+                let target = toObject (JsHeap.undefined()) (requireObjectCoercible receiver)
+                let len = arrayLikeLength target
+                let nextLength = len + count
+                if nextLength > 9007199254740991L then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Array.prototype.push exceeds the maximum length"))
+                else
+                    let mutable i = 0L
+                    while i < count do
+                        let key = JsHeap.toString (indexNumber (len + i))
+                        if JsHeap.call3 originalReflectSet (JsHeap.undefined()) target key (JsArgs.at args i) <> JsHeap.bool true then
+                            JsHeap.throwValue (typeError (JsHeap.stringLiteral "Array.prototype.push could not set an item")) |> ignore
+                        i <- i + 1L
+                    let result = indexNumber nextLength
+                    if JsHeap.call3 originalReflectSet (JsHeap.undefined()) target (JsHeap.stringLiteral "length") result <> JsHeap.bool true then
+                        JsHeap.throwValue (typeError (JsHeap.stringLiteral "Array.prototype.push could not set length"))
+                    else result
 
         /// The TypeError of a strict-mode assignment or delete the object refused: `this` is
         /// the reason (obj_set_strict_reason: 2 an accessor without a setter, 3 a read-only
@@ -1061,12 +1112,16 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             defineMethodByValue reflectObj (JsHeap.nameLiteral "set") (JsHeap.stringLiteral "set")
                 (JsHeap.functionValue reflectSet (JsHeap.nameLiteral "set"))
         if isObjectLike functionProto then
+            defineMethodByValue functionProto (JsHeap.nameLiteral "apply") (JsHeap.stringLiteral "apply")
+                (JsHeap.functionValue functionApply (JsHeap.nameLiteral "apply"))
             // Not writable, not enumerable, not configurable.
             let hasInstance = JsHeap.functionValue functionHasInstance (JsHeap.nameLiteral "[Symbol.hasInstance]")
             JsHeap.defineOwnData functionProto (JsHeap.nameLiteral "@@4") hasInstance |> ignore
             JsHeap.arraySet (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics)
                 JsHeap.IteratorIntrinsic.functionHasInstance hasInstance |> ignore
             JsHeap.setOwnPropertyFlagsByValue functionProto (JsHeap.stringLiteral "@@4") 0L |> ignore
+        defineMethodByValue arrayProto (JsHeap.nameLiteral "push") (JsHeap.stringLiteral "push")
+            (JsHeap.functionValue arrayPush (JsHeap.nameLiteral "push"))
         if isObjectLike promiseCtor then
             defineMethodByValue promiseCtor (JsHeap.nameLiteral "try") (JsHeap.stringLiteral "try")
                 (JsHeap.functionValue promiseTry (JsHeap.nameLiteral "try"))

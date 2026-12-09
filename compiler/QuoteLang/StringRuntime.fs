@@ -88,6 +88,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             else
                 regexCompile (stringOf pattern) (emptyString())
 
+        and regexIsSticky (regex: JsHeap.Value) =
+            JsHeap.intValue (JsHeap.regexGetFlagsBits regex) &&& 16L <> 0L
+
         and regexIsGlobal (regex: JsHeap.Value) =
             truthy (JsHeap.regexIsGlobal regex)
 
@@ -102,7 +105,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and regexMatch (str: JsHeap.Value) (regex: JsHeap.Value) =
             if regexIsGlobal regex then JsHeap.strMatchRegex str regex
-            else (%JsHeap.regexExecResultQuotation) regex str (JsHeap.int 0L)
+            else
+                let sticky = regexIsSticky regex
+                let start = if sticky then JsHeap.regexGetLastIndex regex else JsHeap.int 0L
+                let result = (%JsHeap.regexExecResultQuotation) regex str start
+                if sticky && result = JsHeap.null_() then regexSetLastIndex regex 0L
+                result
 
         and equalAt (haystack: JsHeap.Value) (needle: JsHeap.Value) (start: int64) =
             let needleLen = JsHeap.stringLength needle
@@ -433,6 +441,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and replaceIn (str: JsHeap.Value) (searchArg: JsHeap.Value) (replacementArg: JsHeap.Value) =
             if isRegex searchArg then
                 let isGlobalRegex = regexIsGlobal searchArg
+                let isStickyRegex = regexIsSticky searchArg
                 if isGlobalRegex then
                     regexSetLastIndex searchArg 0L
                 let strLen = JsHeap.stringLength str
@@ -440,11 +449,15 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 // copied it at every match (quadratic in the result).
                 let parts = JsHeap.newArray 0L
                 let mutable searchStart = 0L
+                if isStickyRegex && not isGlobalRegex then
+                    let index = JsHeap.intValue (JsHeap.regexGetLastIndex searchArg)
+                    if index > 0L then searchStart <- index
                 let mutable appendStart = 0L
                 let mutable doneReplacing = false
                 while not doneReplacing && searchStart <= strLen do
                     let matchArr = regexExecFrom searchArg str searchStart
                     if matchArr = JsHeap.null_() then
+                        if isStickyRegex && not isGlobalRegex then regexSetLastIndex searchArg 0L
                         doneReplacing <- true
                     else
                         let fullMatch = JsHeap.arrayGetIndex matchArr 0L
@@ -463,7 +476,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                                     searchStart <- searchStart + 1L
                             else
                                 doneReplacing <- true
-                if isGlobalRegex then
+                if isGlobalRegex || (isStickyRegex && searchStart > strLen) then
                     regexSetLastIndex searchArg 0L
                 JsHeap.arrayPush parts (sliceByLength str appendStart (strLen - appendStart)) |> ignore
                 joinParts parts
@@ -513,13 +526,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 let separator = JsArgs.at args 0L
                 let strLen = JsHeap.stringLength str
                 if isRegex separator then
-                    let separatorIsGlobal = regexIsGlobal separator
-                    if separatorIsGlobal then
-                        regexSetLastIndex separator 0L
                     let mutable pos = 0L
                     let mutable doneSplitting = false
                     while not doneSplitting && pos <= strLen && JsHeap.arrayLength result < limit do
-                        let matchArr = regexExecFrom separator str pos
+                        let matchArr = JsHeap.regexExecForSplit separator str (JsHeap.int pos)
                         if matchArr = JsHeap.null_() then
                             doneSplitting <- true
                         else
@@ -539,8 +549,6 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                                 pos <- matchPos + matchLen
                                 if matchLen = 0L then
                                     pos <- pos + 1L
-                    if separatorIsGlobal then
-                        regexSetLastIndex separator 0L
                     if JsHeap.arrayLength result < limit then
                         let suffixStart = if pos > strLen then strLen else pos
                         pushSplit result limit (sliceByLength str suffixStart (strLen - suffixStart))
@@ -627,6 +635,86 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
             error
+
+        and validateLocaleTag (locale: JsHeap.Value) =
+            let kind = JsHeap.kind locale
+            if kind <> JsHeap.ValueKind.string && kind <> JsHeap.ValueKind.object
+               && kind <> JsHeap.ValueKind.array && kind <> JsHeap.ValueKind.function_ && not (isRegex locale) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Locale must be a string or an object"))
+            else
+                let text = stringOf locale
+                if JsHeap.localeTagIsValid text <> 0L then text
+                else
+                    let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+                    JsHeap.throwValue (JsHeap.call1 ctor (JsHeap.undefined()) (JsHeap.stringLiteral "Invalid language tag"))
+
+        and firstCaseLocale (locales: JsHeap.Value) =
+            if isUndefined locales then JsHeap.undefined()
+            elif not (usable locales) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Locales cannot be null"))
+            elif JsHeap.kind locales = JsHeap.ValueKind.string then validateLocaleTag locales
+            else
+                let lengthValue = JsHeap.getInvokingAccessors locales (JsHeap.nameLiteral "length")
+                let bits = JsHeap.float64Bits lengthValue
+                let exponent = (bits &&& 9218868437227405312L) >>> 52
+                let limit = 9007199254740991L
+                let length =
+                    if bits < 0L || (exponent = 2047L && (bits &&& 4503599627370495L) <> 0L) then 0L
+                    elif exponent >= 1076L then limit
+                    else Float.toInt bits
+                let array = JsHeap.kind locales = JsHeap.ValueKind.array
+                let mutable first = JsHeap.undefined()
+                let mutable i = 0L
+                while i < length do
+                    if array && JsHeap.arrayHasIndex locales i then
+                        let tag = validateLocaleTag (JsHeap.arrayGetIndex locales i)
+                        if isUndefined first then first <- tag
+                    else
+                        let index =
+                            if i <= 268435455L then JsHeap.int i
+                            else JsHeap.numberFromFloat64Bits (Float.fromInt i)
+                        let key = stringOf index
+                        let holder = if array then JsHeap.prototypeOf locales else locales
+                        if usable holder && JsHeap.hasByValue holder key = JsHeap.bool true then
+                            let item =
+                                if array then JsHeap.getFromPrototypeByString holder locales key
+                                else JsHeap.getByStringInvokingAccessors locales key
+                            let tag = validateLocaleTag item
+                            if isUndefined first then first <- tag
+                    i <- i + 1L
+                first
+
+        and stringLocaleCase (thisArg: JsHeap.Value) (locales: JsHeap.Value) (upper: bool) =
+            if not (usable thisArg) || (JsHeap.kind thisArg = JsHeap.ValueKind.other && not (isRegex thisArg)) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "String casing requires a string-coercible receiver"))
+            else
+                let source = stringOf thisArg
+                let locale = firstCaseLocale locales
+                let len =
+                    if upper then JsHeap.stringLocaleUpper source locale (JsHeap.undefined())
+                    else JsHeap.stringLocaleLower source locale (JsHeap.undefined())
+                if len < 0L || len > maxStringLength() then throwInvalidStringLength()
+                elif len = 0L then emptyString()
+                else
+                    let result = JsHeap.stringAllocate len
+                    let written =
+                        if upper then JsHeap.stringLocaleUpper source locale result
+                        else JsHeap.stringLocaleLower source locale result
+                    if written = len then result else throwInvalidStringLength()
+
+        and stringToLocaleUpperCase (thisArg: JsHeap.Value) (locales: JsHeap.Value) =
+            stringLocaleCase thisArg locales true
+
+        and stringToLocaleLowerCase (thisArg: JsHeap.Value) (locales: JsHeap.Value) =
+            stringLocaleCase thisArg locales false
+
+        and stringLocaleCompare (thisArg: JsHeap.Value) (other: JsHeap.Value) =
+            if not (usable thisArg) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "String.prototype.localeCompare called on null or undefined"))
+            else
+                let left = stringOf thisArg
+                let right = stringOf other
+                JsHeap.int (JsHeap.stringCollate left right)
 
         /// thisStringValue: a string, or a String wrapper's [[StringData]]. The native
         /// toString read any receiver as a string's bytes.
@@ -854,6 +942,18 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "toLowerCase")
                     (JsHeap.nameLiteral "String.prototype.toLowerCase")
                     stringToLowerCase
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toLocaleUpperCase")
+                    (JsHeap.nameLiteral "String.prototype.toLocaleUpperCase")
+                    stringToLocaleUpperCase
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toLocaleLowerCase")
+                    (JsHeap.nameLiteral "String.prototype.toLocaleLowerCase")
+                    stringToLocaleLowerCase
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "localeCompare")
+                    (JsHeap.nameLiteral "String.prototype.localeCompare")
+                    stringLocaleCompare
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "trim")
                     (JsHeap.nameLiteral "String.prototype.trim")

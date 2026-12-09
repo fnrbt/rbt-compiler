@@ -63,6 +63,8 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 text <- JsHeap.concat text (JsHeap.stringLiteral "m")
             if flags &&& 8L <> 0L then
                 text <- JsHeap.concat text (JsHeap.stringLiteral "s")
+            if flags &&& 16L <> 0L then
+                text <- JsHeap.concat text (JsHeap.stringLiteral "y")
             text
 
         and regexFlagsText (thisArg: JsHeap.Value) =
@@ -97,10 +99,12 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                     (JsHeap.stringLiteral "/"))
                 (regexFlagsText thisArg)
 
-        /// A global RegExp writes lastIndex on every exec / test: a frozen one (lastIndex
-        /// read-only) throws, as Set(R, "lastIndex", e, true) does.
+        and regexIsStateful (regex: JsHeap.Value) =
+            JsHeap.intValue (regexFlagsValue regex) &&& 17L <> 0L
+
+        /// Both global and sticky regexps write lastIndex on every exec / test.
         and requireWritableLastIndex (thisArg: JsHeap.Value) =
-            if truthy (JsHeap.regexIsGlobal thisArg) && JsHeap.obj_integrity_level thisArg >= 3L then
+            if regexIsStateful thisArg && JsHeap.obj_integrity_level thisArg >= 3L then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot assign to read only property 'lastIndex' of object")) |> ignore
 
         and regexTest (thisArg: JsHeap.Value) (input: JsHeap.Value) =
@@ -110,16 +114,33 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
         and regexExec (thisArg: JsHeap.Value) (input: JsHeap.Value) =
             requireWritableLastIndex thisArg
             let str = JsHeap.toString input
-            let isGlobal = JsHeap.regexIsGlobal thisArg
-            let start =
-                if truthy isGlobal then
-                    JsHeap.regexGetLastIndex thisArg
-                else
-                    JsHeap.int 0L
+            let stateful = regexIsStateful thisArg
+            let start = if stateful then JsHeap.regexGetLastIndex thisArg else JsHeap.int 0L
             let result = (%JsHeap.regexExecResultQuotation) thisArg str start
-            if result = JsHeap.null_() && truthy isGlobal then
+            if result = JsHeap.null_() && stateful then
                 JsHeap.regexSetLastIndex thisArg (JsHeap.int 0L) |> ignore
             result
+
+        and installLegacyCapture (ctor: JsHeap.Value) (group: JsHeap.Value) =
+            let getCapture (_receiver: JsHeap.Value) =
+                let value = JsHeap.regex_legacy_capture (JsHeap.intValue group)
+                if value = JsHeap.undefined() then JsHeap.stringLiteral "" else value
+            // Assigning a numbered legacy capture has no effect, even in strict code.
+            let setCapture (_receiver: JsHeap.Value) (_value: JsHeap.Value) = JsHeap.undefined()
+            let key = JsHeap.concat (JsHeap.stringLiteral "$") (JsHeap.toString group)
+            let getter = JsHeap.functionValue getCapture (JsHeap.nameLiteral "RegExp.legacyCapture.get")
+            let setter = JsHeap.functionValue setCapture (JsHeap.nameLiteral "RegExp.legacyCapture.set")
+            JsObjectDef.ofValue<RegExpConstructorBrand> getter
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "name") (JsHeap.concat (JsHeap.stringLiteral "get ") key) false false true
+            |> JsObjectDef.value |> ignore
+            JsObjectDef.ofValue<RegExpConstructorBrand> setter
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "name") (JsHeap.concat (JsHeap.stringLiteral "set ") key) false false true
+            |> JsObjectDef.value |> ignore
+            let desc = JsHeap.newObject()
+            JsHeap.defineOwnData desc (JsHeap.nameLiteral "get") getter |> ignore
+            JsHeap.defineOwnData desc (JsHeap.nameLiteral "set") setter |> ignore
+            JsHeap.defineOwnData desc (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+            JsHeap.defineProperty ctor key desc |> ignore
 
         and typeError (message: JsHeap.Value) =
             let error =
@@ -228,6 +249,10 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 false
             |> JsObjectDef.value
             |> ignore
+            let mutable capture = 1L
+            while capture <= 9L do
+                installLegacyCapture regExpCtor (JsHeap.int capture)
+                capture <- capture + 1L
 
             JsObjectDef.ofValue<RegExpPrototypeBrand> regExpProto
             |> JsObjectDef.defineProperty
@@ -244,6 +269,11 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
 
             let sourceGetter = JsHeap.functionValue regexSource (JsHeap.nameLiteral "RegExp.prototype.source.get")
             let flagsGetter = JsHeap.functionValue regexFlagsText (JsHeap.nameLiteral "RegExp.prototype.flags.get")
+            let regexSticky (receiver: JsHeap.Value) =
+                if receiver = regExpProto then JsHeap.undefined()
+                elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 16L <> 0L)
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.sticky called on incompatible receiver"))
+            let stickyGetter = JsHeap.functionValue regexSticky (JsHeap.nameLiteral "RegExp.prototype.sticky.get")
             JsObjectDef.ofValue<RegExpPrototypeBrand> regExpProto
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "toString")
@@ -266,6 +296,12 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineAccessor
                 (JsHeap.nameLiteral "flags")
                 flagsGetter
+                (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "sticky")
+                stickyGetter
                 (JsHeap.undefined())
                 false
                 true

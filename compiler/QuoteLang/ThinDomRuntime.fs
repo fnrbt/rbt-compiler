@@ -53,11 +53,9 @@ type ThinUserActivationBrand = ThinUserActivationBrand
 type ThinStorageBrand = ThinStorageBrand
 type ThinCacheStorageBrand = ThinCacheStorageBrand
 type ThinCacheBrand = ThinCacheBrand
-type ThinCryptoBrand = ThinCryptoBrand
 type ThinTrustedTypesBrand = ThinTrustedTypesBrand
 type ThinTrustedTypePolicyBrand = ThinTrustedTypePolicyBrand
 type ThinMediaQueryListBrand = ThinMediaQueryListBrand
-type ThinFontFaceSetBrand = ThinFontFaceSetBrand
 type ThinYtcsiBrand = ThinYtcsiBrand
 type ThinDOMParserBrand = ThinDOMParserBrand
 type ThinImageDataBrand = ThinImageDataBrand
@@ -797,15 +795,13 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             |> JsObjectDef.defineData (JsHeap.nameLiteral "ended") (JsHeap.bool false)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "networkState") (JsHeap.int 0L)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "seeking") (JsHeap.bool false)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "muted") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "muted") (JsHeap.bool (usable (attributeValueOrNullNode element (JsHeap.stringLiteral "muted"))))
             |> JsObjectDef.defineData (JsHeap.nameLiteral "volume") (JsHeap.int 1L)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "playbackRate") (JsHeap.int 1L)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "defaultPlaybackRate") (JsHeap.int 1L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "loop") (JsHeap.bool false)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "autoplay") (JsHeap.bool false)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "controls") (JsHeap.bool false)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "preload") (JsHeap.stringLiteral "metadata")
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "playsInline") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "playsInline") (JsHeap.bool (usable (attributeValueOrNullNode element (JsHeap.stringLiteral "playsinline"))))
             |> JsObjectDef.defineData (JsHeap.nameLiteral "webkitPlaysInline") (JsHeap.bool false)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "crossOrigin") (JsHeap.null_())
             |> JsObjectDef.defineData (JsHeap.nameLiteral "currentSrc") (JsHeap.stringLiteral "")
@@ -1286,11 +1282,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 HostTimer.enqueueMicrotask (JsHeap.functionValue drainSourceBufferUpdateQueue (JsHeap.nameLiteral "SourceBuffer.drainUpdateQueue")) |> ignore
         JsHeap.undefined()
 
-    // There is no video or audio decoder, so no media type is supported: canPlayType
-    // answers "", MediaSource.isTypeSupported false, addSourceBuffer throws
-    // NotSupportedError, decodingInfo reports supported: false, and a src load ends
-    // in MEDIA_ERR_SRC_NOT_SUPPORTED, reported by the VM document. A decoder
-    // would answer per type.
+    // The video decoder only handles direct resources; there is no MSE codec support.
     let mediaTypeSupported (_mediaType: JsHeap.Value) = false
 
     let mediaSourceIsTypeSupported (_thisArg: JsHeap.Value) (mimeType: JsHeap.Value) =
@@ -1493,57 +1485,122 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         else
             JsHeap.undefined()
 
-    let mediaElementSourceText (thisArg: JsHeap.Value) =
-        let currentSrc = JsHeap.get thisArg (JsHeap.nameLiteral "currentSrc")
-        let currentText = if usable currentSrc then JsHeap.toString currentSrc else JsHeap.stringLiteral ""
-        if JsHeap.stringLength currentText > 0L then
-            currentText
-        else
-            resolveUrlAttributeValue (reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src"))
+    let mediaElementLoopGet (thisArg: JsHeap.Value) =
+        JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "loop")))
 
-    let mediaElementMediaSourceTarget (thisArg: JsHeap.Value) =
-        let raw = reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src")
-        let rawTarget = objectUrlTarget raw
-        if isMediaSource rawTarget then rawTarget else objectUrlTarget (mediaElementSourceText thisArg)
+    let mediaElementLoopSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if truthyValue value then elementSetAttribute thisArg (JsHeap.stringLiteral "loop") (JsHeap.stringLiteral "")
+        else elementRemoveAttribute thisArg (JsHeap.stringLiteral "loop")
+
+    let mediaElementAutoplayGet (thisArg: JsHeap.Value) =
+        JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "autoplay")))
+
+    let mediaElementAutoplaySet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if truthyValue value then elementSetAttribute thisArg (JsHeap.stringLiteral "autoplay") (JsHeap.stringLiteral "")
+        else elementRemoveAttribute thisArg (JsHeap.stringLiteral "autoplay")
+
+    let mediaNotSupported () =
+        notSupportedErrorValue (JsHeap.stringLiteral "The element has no supported sources.")
+
+    let pendingMediaPlay (thisArg: JsHeap.Value) =
+        JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaPendingPlay
+
+    let takeMediaPlay (thisArg: JsHeap.Value) =
+        let pending = pendingMediaPlay thisArg
+        if isObjectLike pending then
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay (JsHeap.undefined()) |> ignore
+        pending
+
+    let settleMediaPlay (pending: JsHeap.Value) (succeeded: bool) (reason: JsHeap.Value) =
+        let callback = JsHeap.get pending (if succeeded then JsHeap.nameLiteral "resolve" else JsHeap.nameLiteral "reject")
+        JsHeap.call1 callback (JsHeap.undefined()) reason |> ignore
+
+    let abortMediaPlay (thisArg: JsHeap.Value) =
+        let pending = takeMediaPlay thisArg
+        if isObjectLike pending then
+            settleMediaPlay pending false
+                (domExceptionValue (JsHeap.stringLiteral "AbortError") 20L (JsHeap.stringLiteral "Playback was interrupted."))
+
+    let resetMediaElement (thisArg: JsHeap.Value) (source: JsHeap.Value) (networkState: int64) =
+        abortMediaPlay thisArg
+        JsHeap.set thisArg (JsHeap.nameLiteral "currentSrc") source |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int networkState) |> ignore
+        JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+        JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "error") (JsHeap.null_()) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "paused") (JsHeap.bool true) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "ended") (JsHeap.bool false) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "duration") (JsHeap.int 0L) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "videoWidth") (JsHeap.int 0L) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "videoHeight") (JsHeap.int 0L) |> ignore
+
+    let loadDirectMedia (thisArg: JsHeap.Value) (source: JsHeap.Value) =
+        resetMediaElement thisArg source 2L
+        vmCall3 (JsHeap.nameLiteral "mediaLoadSrc") thisArg source (mediaElementLoopGet thisArg) |> ignore
 
     let mediaElementLoad (thisArg: JsHeap.Value) =
-        let sourceText = mediaElementSourceText thisArg
-        let linkedMediaSource = mediaElementMediaSourceTarget thisArg
-        if JsHeap.stringLength sourceText = 0L then
-            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 0L) |> ignore
-            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "emptied")
-        elif isMediaSource linkedMediaSource then
-            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
-            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadstart")
+        let raw = reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src")
+        if isMediaSource (objectUrlTarget raw) then
+            resetMediaElement thisArg (resolveUrlAttributeValue raw) 2L
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadstart") |> ignore
         else
-            // Resource load: the host queues loadstart, then (no decoder) the error
-            // event with MEDIA_ERR_SRC_NOT_SUPPORTED, networkState NETWORK_NO_SOURCE.
-            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
-            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
-            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "error") (JsHeap.null_()) |> ignore
-            vmCall2 (JsHeap.nameLiteral "mediaLoadSrc") thisArg sourceText |> ignore
-            JsHeap.undefined()
+            let selection = vmCall1 (JsHeap.nameLiteral "mediaSelectSource") thisArg
+            if isObjectLike selection then loadDirectMedia thisArg (JsHeap.arrayGetIndex selection 0L)
+            else
+                let hadResource = JsHeap.get thisArg (JsHeap.nameLiteral "networkState") <> JsHeap.int 0L
+                resetMediaElement thisArg (JsHeap.stringLiteral "") 0L
+                if hadResource then vmCall1 (JsHeap.nameLiteral "mediaUnload") thisArg |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "emptied") |> ignore
+        JsHeap.undefined()
 
-    let mediaElementPlay (_thisArg: JsHeap.Value) =
-        // There is no decoder. Do not claim playback has started without frames.
-        rejectedPromise (notSupportedErrorValue (JsHeap.stringLiteral "The element has no supported sources."))
+    let mediaElementPlay (thisArg: JsHeap.Value) =
+        let pending = pendingMediaPlay thisArg
+        if isObjectLike pending then JsHeap.get pending (JsHeap.nameLiteral "promise")
+        elif JsHeap.get thisArg (JsHeap.nameLiteral "paused") = JsHeap.bool false then resolvedPromise (JsHeap.undefined())
+        elif isMediaSource (objectUrlTarget (reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src"))) then
+            rejectedPromise (mediaNotSupported())
+        else
+            let selection = vmCall1 (JsHeap.nameLiteral "mediaSelectSource") thisArg
+            if not (isObjectLike selection) then rejectedPromise (mediaNotSupported())
+            else
+                let source = JsHeap.arrayGetIndex selection 0L
+                if not (stringValueEquals source (JsHeap.get thisArg (JsHeap.nameLiteral "currentSrc")))
+                   || JsHeap.get thisArg (JsHeap.nameLiteral "networkState") = JsHeap.int 0L then
+                    loadDirectMedia thisArg source
+                if JsHeap.arrayGetIndex selection 1L <> JsHeap.bool true || usable (JsHeap.get thisArg (JsHeap.nameLiteral "error")) then
+                    rejectedPromise (mediaNotSupported())
+                else
+                    let promiseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
+                    let resolvers = JsHeap.call0 (JsHeap.get promiseCtor (JsHeap.nameLiteral "withResolvers")) promiseCtor
+                    JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay resolvers |> ignore
+                    vmCall1 (JsHeap.nameLiteral "mediaPlay") thisArg |> ignore
+                    JsHeap.get resolvers (JsHeap.nameLiteral "promise")
+
+    let suppressAutoplayRejection (_thisArg: JsHeap.Value) (_reason: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let autoplayMedia (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
+        if mediaElementAutoplayGet node = JsHeap.bool true
+           && truthyValue (JsHeap.get node (JsHeap.nameLiteral "muted"))
+           && JsHeap.get node (JsHeap.nameLiteral "paused") = JsHeap.bool true then
+            let promise = mediaElementPlay node
+            // The browser, not page script, initiated this play request.
+            JsHeap.call1 (JsHeap.get promise (JsHeap.nameLiteral "catch")) promise
+                (JsHeap.functionValue suppressAutoplayRejection (JsHeap.nameLiteral "BrowserDom.autoplayRejection")) |> ignore
+        JsHeap.undefined()
 
     let mediaElementPause (thisArg: JsHeap.Value) =
-        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay (JsHeap.bool false) |> ignore
-        vmCall1 (JsHeap.nameLiteral "mediaPause") thisArg |> ignore
-        if JsHeap.get thisArg (JsHeap.nameLiteral "paused") = JsHeap.bool true then
-            JsHeap.undefined()
-        else
-            JsHeap.set thisArg (JsHeap.nameLiteral "paused") (JsHeap.bool true) |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "pause")
+        let wasPlaying = JsHeap.get thisArg (JsHeap.nameLiteral "paused") = JsHeap.bool false
+        if wasPlaying || isObjectLike (pendingMediaPlay thisArg) then
+            abortMediaPlay thisArg
+            vmCall1 (JsHeap.nameLiteral "mediaPause") thisArg |> ignore
+            if wasPlaying then
+                JsHeap.set thisArg (JsHeap.nameLiteral "paused") (JsHeap.bool true) |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "pause") |> ignore
+        JsHeap.undefined()
 
     let mediaElementCanPlayType (_thisArg: JsHeap.Value) (mediaType: JsHeap.Value) =
-        if mediaTypeSupported mediaType then
-            JsHeap.stringLiteral "maybe"
-        else
-            JsHeap.stringLiteral ""
+        vmCall1 (JsHeap.nameLiteral "mediaCanPlayType") (domStringValue mediaType)
 
     let mediaElementNoop0 (_thisArg: JsHeap.Value) =
         JsHeap.throwValue (notSupportedErrorValue (JsHeap.stringLiteral "Wireless playback is not supported."))
@@ -1563,38 +1620,29 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         // A missing attribute reflects as ""; a present empty attribute still resolves.
         if usable raw then resolveUrlAttributeValue raw else JsHeap.stringLiteral ""
 
-    let elementSrcSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-        let previousText = reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src")
-        let previousLinked = objectUrlTarget previousText
-        let rawText = domStringValue value
-        let text = resolveUrlAttributeValue rawText
-        reflectedStringAttributeSetter thisArg (JsHeap.stringLiteral "src") rawText |> ignore
-        JsHeap.set thisArg (JsHeap.nameLiteral "currentSrc") text |> ignore
-        let linked = objectUrlTarget rawText
-        if isMediaSource previousLinked && previousLinked <> linked then
-            JsHeap.hiddenSet previousLinked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool true) |> ignore
-            JsHeap.set previousLinked (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "closed") |> ignore
-            dispatchSimpleEvent previousLinked (JsHeap.stringLiteral "sourceclose") |> ignore
-        if isMediaSource linked then
-            JsHeap.hiddenSet linked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool false) |> ignore
-            let mseId = JsHeap.hiddenGet linked JsHeap.HiddenSlot.mediaSourceId
-            if JsHeap.kind mseId = JsHeap.ValueKind.number then
-                vmCall2 (JsHeap.nameLiteral "mediaMseAttach") thisArg mseId |> ignore
-                if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaPendingPlay = JsHeap.bool true then
-                    vmCall1 (JsHeap.nameLiteral "mediaPlay") thisArg |> ignore
-            queueMediaSourceOpen linked |> ignore
-        elif tagNameIsMedia (nodeTagLowerValue thisArg) then
-            if JsHeap.stringLength text > 0L then
-                JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
-                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
-                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "error") (JsHeap.null_()) |> ignore
-            vmCall2 (JsHeap.nameLiteral "mediaLoadSrc") thisArg text |> ignore
-        text
-
     let srcGetter (thisArg: JsHeap.Value) =
         elementSrcGetter thisArg
+
     let srcSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-        elementSrcSetter thisArg value |> ignore
+        let isMedia = tagNameIsMedia (nodeTagLowerValue thisArg)
+        let previousLinked =
+            if isMedia then objectUrlTarget (reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src"))
+            else JsHeap.undefined()
+        let rawText = reflectedStringAttributeSetter thisArg (JsHeap.stringLiteral "src") value
+        if isMedia then
+            let linked = objectUrlTarget rawText
+            if isMediaSource previousLinked && previousLinked <> linked then
+                JsHeap.hiddenSet previousLinked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool true) |> ignore
+                JsHeap.set previousLinked (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "closed") |> ignore
+                dispatchSimpleEvent previousLinked (JsHeap.stringLiteral "sourceclose") |> ignore
+            if isMediaSource linked then
+                resetMediaElement thisArg (resolveUrlAttributeValue rawText) 2L
+                JsHeap.hiddenSet linked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool false) |> ignore
+                let mseId = JsHeap.hiddenGet linked JsHeap.HiddenSlot.mediaSourceId
+                if JsHeap.kind mseId = JsHeap.ValueKind.number then
+                    vmCall2 (JsHeap.nameLiteral "mediaMseAttach") thisArg mseId |> ignore
+                queueMediaSourceOpen linked |> ignore
+            else mediaElementLoad thisArg |> ignore
         JsHeap.undefined()
 
     // A method read from a style Proxy receives the wrapper as `this`; private
@@ -1833,9 +1881,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let isConnectedGetter (thisArg: JsHeap.Value) =
         vmCall1 (JsHeap.nameLiteral "isConnected") thisArg
 
-    let templateContentGetter (thisArg: JsHeap.Value) =
-        vmCall1 (JsHeap.nameLiteral "templateContent") thisArg
-
     let elementRect (thisArg: JsHeap.Value) =
         vmCall1 (JsHeap.nameLiteral "layout") thisArg
     let elementClientRects (thisArg: JsHeap.Value) =
@@ -1921,12 +1966,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "oMatchesSelector") (JsHeap.nameLiteral "Element.oMatchesSelector") elementMatches
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByTagName") (JsHeap.nameLiteral "Element.getElementsByTagName") elementGetElementsByTagName
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByClassName") (JsHeap.nameLiteral "Element.getElementsByClassName") elementGetElementsByClassName
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "load") (JsHeap.nameLiteral "HTMLMediaElement.load") mediaElementLoad
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "play") (JsHeap.nameLiteral "HTMLMediaElement.play") mediaElementPlay
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "pause") (JsHeap.nameLiteral "HTMLMediaElement.pause") mediaElementPause
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "canPlayType") (JsHeap.nameLiteral "HTMLMediaElement.canPlayType") mediaElementCanPlayType
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitShowPlaybackTargetPicker") (JsHeap.nameLiteral "HTMLMediaElement.webkitShowPlaybackTargetPicker") mediaElementNoop0
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitSetPresentationMode") (JsHeap.nameLiteral "HTMLMediaElement.webkitSetPresentationMode") mediaElementNoop1
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "children") (JsHeap.functionValue childrenGetter (JsHeap.nameLiteral "Element.children.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "childElementCount") (JsHeap.functionValue childElementCountGetter (JsHeap.nameLiteral "Element.childElementCount.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "firstElementChild") (JsHeap.functionValue firstElementChildGetter (JsHeap.nameLiteral "Element.firstElementChild.get")) true true
@@ -2018,7 +2057,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "dataset") (JsHeap.functionValue datasetGetter (JsHeap.nameLiteral "HTMLElement.dataset.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState") (JsHeap.functionValue elementReadyStateGetter (JsHeap.nameLiteral "Element.readyState.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "shadowRoot") (JsHeap.functionValue elementShadowRootGetter (JsHeap.nameLiteral "Element.shadowRoot.get")) true true
-    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "content") (JsHeap.functionValue templateContentGetter (JsHeap.nameLiteral "HTMLTemplateElement.content.get")) true true
     |> JsObjectDef.value
     |> ignore
     JsObjectDef.ofValue<ThinElementBrand> elementProtoChainValue
@@ -2036,12 +2074,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.value
     |> ignore
 
-    let elementGetContext (_thisArg: JsHeap.Value) (_kind: JsHeap.Value) =
-        JsHeap.throwValue (notSupportedErrorValue (JsHeap.stringLiteral "Canvas rendering is not available in this VM."))
-
     JsObjectDef.ofValue<ThinHTMLElementBrand> htmlElementProtoValue
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "style") (JsHeap.functionValue styleGetter (JsHeap.nameLiteral "HTMLElement.style.get")) true true
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getContext") (JsHeap.nameLiteral "HTMLCanvasElement.getContext") elementGetContext
     |> JsObjectDef.value
     |> ignore
     JsObjectDef.ofValue<ThinElementBrand> elementProtoChainValue
@@ -2049,6 +2083,23 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.value
     |> ignore
 
+    JsObjectDef.ofValue<ThinHTMLMediaElementBrand> htmlMediaElementProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "load") (JsHeap.nameLiteral "HTMLMediaElement.load") mediaElementLoad
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "play") (JsHeap.nameLiteral "HTMLMediaElement.play") mediaElementPlay
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "pause") (JsHeap.nameLiteral "HTMLMediaElement.pause") mediaElementPause
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "canPlayType") (JsHeap.nameLiteral "HTMLMediaElement.canPlayType") mediaElementCanPlayType
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitShowPlaybackTargetPicker") (JsHeap.nameLiteral "HTMLMediaElement.webkitShowPlaybackTargetPicker") mediaElementNoop0
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitSetPresentationMode") (JsHeap.nameLiteral "HTMLMediaElement.webkitSetPresentationMode") mediaElementNoop1
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "loop")
+        (JsHeap.functionValue mediaElementLoopGet (JsHeap.nameLiteral "HTMLMediaElement.loop.get"))
+        (JsHeap.functionValue mediaElementLoopSet (JsHeap.nameLiteral "HTMLMediaElement.loop.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "autoplay")
+        (JsHeap.functionValue mediaElementAutoplayGet (JsHeap.nameLiteral "HTMLMediaElement.autoplay.get"))
+        (JsHeap.functionValue mediaElementAutoplaySet (JsHeap.nameLiteral "HTMLMediaElement.autoplay.set"))
+        true true
+    |> JsObjectDef.value
+    |> ignore
 
     JsObjectDef.ofValue<ThinHTMLVideoElementBrand> htmlVideoElementProtoValue
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getVideoPlaybackQuality") (JsHeap.nameLiteral "HTMLVideoElement.getVideoPlaybackQuality") mediaElementGetVideoPlaybackQuality
@@ -3557,24 +3608,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.hiddenSet cacheStorage JsHeap.HiddenSlot.cacheStorageEntries (JsHeap.newObject()) |> ignore
         cacheStorage
 
-    let cryptoGetRandomValues (_thisArg: JsHeap.Value) (arrayValue: JsHeap.Value) =
-        let len = numericInt (JsHeap.get arrayValue (JsHeap.nameLiteral "length"))
-        let mutable i = 0L
-        while i < len do
-            let byteValue = ((i * 1103515245L) + 12345L) &&& 255L
-            JsHeap.setByValue arrayValue (JsHeap.int i) (JsHeap.int byteValue) |> ignore
-            i <- i + 1L
-        arrayValue
-
-    let cryptoRandomUuid (_thisArg: JsHeap.Value) =
-        JsHeap.stringLiteral "00000000-0000-4000-8000-000000000000"
-
-    let createCryptoObject () =
-        JsObjectDef.defineDefault<ThinCryptoBrand> [
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "getRandomValues") (JsHeap.nameLiteral "crypto.getRandomValues") cryptoGetRandomValues
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "randomUUID") (JsHeap.nameLiteral "crypto.randomUUID") cryptoRandomUuid
-        ]
-        |> JsObjectDef.value
 
     let trustedResourceWrappedValue (value: JsHeap.Value) =
         if isObjectLike value then
@@ -3667,21 +3700,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.hiddenSet list JsHeap.HiddenSlot.mediaQueryListeners (JsHeap.newArray 0L) |> ignore
         list
 
-    let fontsLoad (_thisArg: JsHeap.Value) (_query: JsHeap.Value) =
-        resolvedPromise (JsHeap.newArray 0L)
-
-    let createFontsObject () =
-        let ready = resolvedPromise (JsHeap.newArray 0L)
-        JsObjectDef.defineDefault<ThinFontFaceSetBrand> [
-            JsObjectDef.data (JsHeap.nameLiteral "ready") ready
-            JsObjectDef.data (JsHeap.nameLiteral "status") (JsHeap.stringLiteral "loaded")
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "FontFaceSet.addEventListener") noop2
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "FontFaceSet.removeEventListener") noop2
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "FontFaceSet.dispatchEvent") returnFalse0
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "check") (JsHeap.nameLiteral "FontFaceSet.check") returnTrue0
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "load") (JsHeap.nameLiteral "FontFaceSet.load") fontsLoad
-        ]
-        |> JsObjectDef.value
 
     let ytcsiNamespace () =
         JsObjectDef.defineDefault<ThinYtcsiBrand> [
@@ -3742,9 +3760,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             JsObjectDef.namedMethod (JsHeap.nameLiteral "infoGel") (JsHeap.nameLiteral "ytcsi.infoGel") ytcsiInfoGel
         ]
         |> JsObjectDef.value
-
-    let dynamicImportStub (_thisArg: JsHeap.Value) (_specifier: JsHeap.Value) =
-        resolvedPromise (JsHeap.undefined())
 
     let locationToString (_thisArg: JsHeap.Value) =
         locationComponent 1L
@@ -4005,19 +4020,49 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let globalObj = repairGlobalAliases()
     JsHeap.setGlobal (JsHeap.nameLiteral "document") documentObj |> ignore
     JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "document") documentObj |> ignore
-    let applyMediaState (_thisArg: JsHeap.Value) (node: JsHeap.Value) (readyState: JsHeap.Value)
-                        (networkState: JsHeap.Value) (errorCode: JsHeap.Value) (message: JsHeap.Value) =
-        JsHeap.defineOwnData node (JsHeap.nameLiteral "readyState") readyState |> ignore
-        JsHeap.set node (JsHeap.nameLiteral "networkState") networkState |> ignore
-        let error =
-            if JsHeap.kind errorCode = JsHeap.ValueKind.number && JsHeap.intValue errorCode <> 0L then
-                let value = JsHeap.newObject()
-                JsHeap.defineOwnData value (JsHeap.nameLiteral "code") errorCode |> ignore
-                JsHeap.defineOwnData value (JsHeap.nameLiteral "message") message |> ignore
-                value
-            else JsHeap.null_()
-        JsHeap.defineOwnData node (JsHeap.nameLiteral "error") error |> ignore
+    let applyMediaProgress (_thisArg: JsHeap.Value) (node: JsHeap.Value) (progress: JsHeap.Value) =
+        JsHeap.set node (JsHeap.nameLiteral "videoWidth") (JsHeap.arrayGetIndex progress 0L) |> ignore
+        JsHeap.set node (JsHeap.nameLiteral "videoHeight") (JsHeap.arrayGetIndex progress 1L) |> ignore
+        JsHeap.set node (JsHeap.nameLiteral "currentTime") (JsHeap.arrayGetIndex progress 2L) |> ignore
+        JsHeap.set node (JsHeap.nameLiteral "duration") (JsHeap.arrayGetIndex progress 3L) |> ignore
         JsHeap.undefined()
+
+    let applyMediaState (_thisArg: JsHeap.Value) (node: JsHeap.Value) (eventType: JsHeap.Value) (state: JsHeap.Value) =
+        JsHeap.defineOwnData node (JsHeap.nameLiteral "readyState") (JsHeap.arrayGetIndex state 0L) |> ignore
+        JsHeap.set node (JsHeap.nameLiteral "networkState") (JsHeap.arrayGetIndex state 1L) |> ignore
+        if stringValueEquals eventType (JsHeap.stringLiteral "error") then
+            let proto = mediaErrorClass |> JsClass.classPrototype |> JsClass.prototypeValue
+            let error = JsHeap.newObjectWithPrototype proto
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "code") (JsHeap.arrayGetIndex state 2L) |> ignore
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.arrayGetIndex state 3L) |> ignore
+            JsHeap.defineOwnData node (JsHeap.nameLiteral "error") error |> ignore
+            JsHeap.set node (JsHeap.nameLiteral "paused") (JsHeap.bool true) |> ignore
+            let pending = takeMediaPlay node
+            if isObjectLike pending then pending else JsHeap.bool true
+        elif stringValueEquals eventType (JsHeap.stringLiteral "playing") then
+            let pending = pendingMediaPlay node
+            if isObjectLike pending then
+                JsHeap.set node (JsHeap.nameLiteral "ended") (JsHeap.bool false) |> ignore
+                JsHeap.set node (JsHeap.nameLiteral "paused") (JsHeap.bool false) |> ignore
+                dispatchSimpleEvent node (JsHeap.stringLiteral "play") |> ignore
+                // A play listener may have paused or replaced this resource.
+                if pendingMediaPlay node = pending then takeMediaPlay node
+                else JsHeap.bool false
+            else JsHeap.bool false
+        elif stringValueEquals eventType (JsHeap.stringLiteral "pause") then
+            // pause() has already performed the DOM transition.
+            JsHeap.bool false
+        else
+            if stringValueEquals eventType (JsHeap.stringLiteral "ended") then
+                JsHeap.set node (JsHeap.nameLiteral "ended") (JsHeap.bool true) |> ignore
+                JsHeap.set node (JsHeap.nameLiteral "paused") (JsHeap.bool true) |> ignore
+            JsHeap.bool true
+
+    let completeMediaPlay (_thisArg: JsHeap.Value) (pending: JsHeap.Value) (succeeded: JsHeap.Value) =
+        if succeeded = JsHeap.bool true then settleMediaPlay pending true (JsHeap.undefined())
+        else settleMediaPlay pending false (mediaNotSupported())
+        JsHeap.undefined()
+
     let executeScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
         JsHeap.executeClassicScript (textChainId source) classicSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
@@ -4032,23 +4077,23 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             let id = JsHeap.intValue source
             if id > 0L && HostBuffer.retain (HostBuffer.ofInt id) = 0L then -1L else id
         else textChainId source
-    let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) =
-        // Errors the script makes name its URL (their `stack`).
-        if JsHeap.kind url = JsHeap.ValueKind.string then JsHeap.setScriptUrl url |> ignore
+    let executePageScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) (importBase: JsHeap.Value) =
+        // The parser records both the diagnostic URL and the lexical referrer.
+        JsHeap.setScriptUrl url importBase |> ignore
         JsHeap.executePageScript (scriptChain source) classicSyntaxErrorFactory |> ignore
-        JsHeap.setScriptUrl (JsHeap.stringLiteral "") |> ignore
+        let empty = JsHeap.stringLiteral ""
+        JsHeap.setScriptUrl empty empty |> ignore
         if JsHeap.hasException() then
             let error = JsHeap.takeException()
             reportException error url |> ignore
             JsHeap.bool false
         else JsHeap.bool true
-    // The host's module loader reads three header lines: the module's URL, the base URL of its
-    // imports and the import map (the resolution context the VM document passes).
+    // The static request prefix contains the URL, base URL, import map and entry kind.
     let executeModuleScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) (url: JsHeap.Value) (resolution: JsHeap.Value) =
         let prefix =
             JsHeap.concat
                 (JsHeap.concat (JsHeap.toString url) (JsHeap.stringLiteral "\n"))
-                (JsHeap.concat (JsHeap.toString resolution) (JsHeap.stringLiteral "\n"))
+                resolution
         let tailId = scriptChain source
         let header = HostBuffer.fromString prefix
         // Append makes a new view retaining its components, not a VM string the size of the module.
@@ -4063,6 +4108,25 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             reportException error url |> ignore
             JsHeap.bool false
         else JsHeap.bool true
+    let loadDynamicModule (_thisArg: JsHeap.Value) (specifier: JsHeap.Value) (sourceId: JsHeap.Value) =
+        let resolution = vmCall0 (JsHeap.nameLiteral "moduleResolution")
+        let newline = JsHeap.stringLiteral "\n"
+        let payload =
+            JsHeap.concat
+                (JsHeap.concat resolution newline)
+                (JsHeap.concat (JsHeap.concat (JsHeap.toString sourceId) newline) specifier)
+        let failure (_receiver: JsHeap.Value) =
+            let prototype = JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype
+            let error = JsHeap.newObjectWithPrototype prototype
+            let message = JsHeap.concat (JsHeap.stringLiteral "Failed to load module: ") specifier
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            error
+        let result =
+            JsHeap.executeDynamicModuleScript
+                (textChainId payload)
+                (JsHeap.functionValue failure (JsHeap.nameLiteral "BrowserDom.moduleLoadError"))
+        if JsHeap.hasException() then JsHeap.throwValue (JsHeap.takeException())
+        else result
     let noteUncaughtOperation (_thisArg: JsHeap.Value) (error: JsHeap.Value) (source: JsHeap.Value) (prefix: JsHeap.Value) =
         noteUncaughtWith error source prefix
     // The resolved-module-set entries of the module scripts run since the last call, as JSON.
@@ -4072,6 +4136,9 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.bool (HostTimer.vmHasNavigation() <> 0L)
 
     JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.domState vmOperations |> ignore
+    let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+    JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.loadModule
+        (JsHeap.functionValue loadDynamicModule (JsHeap.nameLiteral "BrowserDom.loadModule")) |> ignore
     JsHeap.set (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.browserTimerState)
         (JsHeap.nameLiteral "__vmTurn") (JsHeap.bool true) |> ignore
     JsHeap.set vmOperations (JsHeap.nameLiteral "initializeNode")
@@ -4086,6 +4153,12 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         (JsHeap.functionValue mutationTeardown (JsHeap.nameLiteral "BrowserDom.mutationTeardown")) |> ignore
     JsHeap.set vmOperations (JsHeap.nameLiteral "applyMediaState")
         (JsHeap.functionValue applyMediaState (JsHeap.nameLiteral "BrowserDom.applyMediaState")) |> ignore
+    JsHeap.set vmOperations (JsHeap.nameLiteral "completeMediaPlay")
+        (JsHeap.functionValue completeMediaPlay (JsHeap.nameLiteral "BrowserDom.completeMediaPlay")) |> ignore
+    JsHeap.set vmOperations (JsHeap.nameLiteral "applyMediaProgress")
+        (JsHeap.functionValue applyMediaProgress (JsHeap.nameLiteral "BrowserDom.applyMediaProgress")) |> ignore
+    JsHeap.set vmOperations (JsHeap.nameLiteral "autoplayMedia")
+        (JsHeap.functionValue autoplayMedia (JsHeap.nameLiteral "BrowserDom.autoplayMedia")) |> ignore
     JsHeap.set vmOperations (JsHeap.nameLiteral "executeScript")
         (JsHeap.functionValue executeScript (JsHeap.nameLiteral "BrowserDom.executeScript")) |> ignore
     JsHeap.set vmOperations (JsHeap.nameLiteral "executePageScript")
@@ -4206,22 +4279,21 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     publish (JsHeap.nameLiteral "atob") (JsHeap.functionValue windowAtob (JsHeap.nameLiteral "window.atob")) |> ignore
     publish (JsHeap.nameLiteral "btoa") (JsHeap.functionValue windowBtoa (JsHeap.nameLiteral "window.btoa")) |> ignore
     publish (JsHeap.nameLiteral "structuredClone") (JsHeap.functionValue identity1 (JsHeap.nameLiteral "window.structuredClone")) |> ignore
-    publish (JsHeap.nameLiteral "crypto") (createCryptoObject()) |> ignore
     publish (JsHeap.nameLiteral "trustedTypes") (createTrustedTypesObject()) |> ignore
     publish (JsHeap.nameLiteral "matchMedia") (JsHeap.functionValue windowMatchMedia (JsHeap.nameLiteral "window.matchMedia")) |> ignore
     let widthGetter (_thisArg: JsHeap.Value) = vmCall0 (JsHeap.nameLiteral "viewportWidth")
     let heightGetter (_thisArg: JsHeap.Value) = vmCall0 (JsHeap.nameLiteral "viewportHeight")
+    let pixelRatioGetter (_thisArg: JsHeap.Value) = vmCall0 (JsHeap.nameLiteral "devicePixelRatio")
     JsObjectDef.ofValue<ThinLocationBrand> globalObj
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "innerWidth") (JsHeap.functionValue widthGetter (JsHeap.nameLiteral "Window.innerWidth.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "innerHeight") (JsHeap.functionValue heightGetter (JsHeap.nameLiteral "Window.innerHeight.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "devicePixelRatio") (JsHeap.functionValue pixelRatioGetter (JsHeap.nameLiteral "Window.devicePixelRatio.get")) true true
     |> JsObjectDef.value |> ignore
     publish (JsHeap.nameLiteral "scrollTo") (JsHeap.functionValue windowScrollTo (JsHeap.nameLiteral "window.scrollTo")) |> ignore
     publish (JsHeap.nameLiteral "scroll") (JsHeap.functionValue windowScrollTo (JsHeap.nameLiteral "window.scroll")) |> ignore
     publish (JsHeap.nameLiteral "scrollBy") (JsHeap.functionValue windowScrollBy (JsHeap.nameLiteral "window.scrollBy")) |> ignore
     publish (JsHeap.nameLiteral "ytcsi") (createYtcsiObject()) |> ignore
-    publish (JsHeap.nameLiteral "dynamicImportImpl") (JsHeap.functionValue dynamicImportStub (JsHeap.nameLiteral "dynamicImportImpl")) |> ignore
     publish (JsHeap.nameLiteral "jsInstanceOfOp") (JsHeap.functionValue quoteLangInstanceOf (JsHeap.nameLiteral "jsInstanceOfOp")) |> ignore
-    JsHeap.defineOwnData documentObj (JsHeap.nameLiteral "fonts") (createFontsObject()) |> ignore
 
     // Publish constructors on the same prototype chain shared nodes use.
     let publishCtor (name: JsHeap.Name) (ctor: JsHeap.Value) =
@@ -4490,6 +4562,7 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let htmlScript = JsHeap.functionValue ctorScript (JsHeap.nameLiteral "HTMLScriptElement")
     let protoScript = linkInterface htmlScript
     let hasAttr = JsHeap.get htmlElementProto (JsHeap.nameLiteral "hasAttribute")
+    let getAttr = JsHeap.get htmlElementProto (JsHeap.nameLiteral "getAttribute")
     let setAttr = JsHeap.get htmlElementProto (JsHeap.nameLiteral "setAttribute")
     let removeAttr = JsHeap.get htmlElementProto (JsHeap.nameLiteral "removeAttribute")
     let booleanCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Boolean")
@@ -4519,6 +4592,16 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let ctorMeta (thisArg: JsHeap.Value) = thisArg
     let htmlMeta = JsHeap.functionValue ctorMeta (JsHeap.nameLiteral "HTMLMetaElement")
     let protoMeta = linkInterface htmlMeta
+    let metaContentGet (thisArg: JsHeap.Value) =
+        let value = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "content")
+        if value = JsHeap.null_() then JsHeap.stringLiteral "" else value
+    let metaContentSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        JsHeap.call2 setAttr thisArg (JsHeap.stringLiteral "content") value
+    JsObjectDef.ofValue<ThinHTMLElementBrand> protoMeta
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "content")
+        (JsHeap.functionValue metaContentGet (JsHeap.nameLiteral "HTMLMetaElement.content.get"))
+        (JsHeap.functionValue metaContentSet (JsHeap.nameLiteral "HTMLMetaElement.content.set")) true true
+    |> JsObjectDef.value |> ignore
     publishInterface (JsHeap.nameLiteral "HTMLMetaElement") htmlMeta
     JsHeap.defineOwnData table (JsHeap.nameLiteral "meta") protoMeta |> ignore
     let ctorHead (thisArg: JsHeap.Value) = thisArg
@@ -4616,6 +4699,12 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let ctorTemplate (thisArg: JsHeap.Value) = thisArg
     let htmlTemplate = JsHeap.functionValue ctorTemplate (JsHeap.nameLiteral "HTMLTemplateElement")
     let protoTemplate = linkInterface htmlTemplate
+    let templateContent = JsHeap.get vmOperations (JsHeap.nameLiteral "templateContent")
+    let templateContentGet (thisArg: JsHeap.Value) = JsHeap.call1 templateContent vmOperations thisArg
+    JsObjectDef.ofValue<ThinHTMLElementBrand> protoTemplate
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "content")
+        (JsHeap.functionValue templateContentGet (JsHeap.nameLiteral "HTMLTemplateElement.content.get")) true true
+    |> JsObjectDef.value |> ignore
     publishInterface (JsHeap.nameLiteral "HTMLTemplateElement") htmlTemplate
     JsHeap.defineOwnData table (JsHeap.nameLiteral "template") protoTemplate |> ignore
     publishInterface (JsHeap.nameLiteral "Image") htmlImage

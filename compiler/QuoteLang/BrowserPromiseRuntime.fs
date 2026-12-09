@@ -11,6 +11,7 @@ module JsClass = Js.QuoteLang.JsClass
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
 module Layout = Js.QuoteLang.CoroutineLayout
+module AsyncGen = Js.QuoteLang.CoroutineLayout.AsyncGenerator
 
 type PromiseBrand = PromiseBrand
 type PromiseReactionBrand = PromiseReactionBrand
@@ -20,6 +21,34 @@ type PromiseRejectionEventBrand = PromiseRejectionEventBrand
 
 let promiseGlobalsQuotation : Expr<JsHeap.Value> =
     <@
+        let globalObj = JsHeap.globalThis()
+        let speciesKey = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Symbol")) (JsHeap.nameLiteral "species")
+        let reflectConstruct = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Reflect")) (JsHeap.nameLiteral "construct")
+        let moduleTag = JsHeap.symbolKey (JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Symbol")) (JsHeap.nameLiteral "toStringTag"))
+
+        let typeError (message: JsHeap.Value) =
+            let error = JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            JsHeap.throwValue error
+
+        let getThen (target: JsHeap.Value) =
+            let thenFn = JsHeap.getInvokingAccessors target (JsHeap.nameLiteral "then")
+            if JsHeap.kind thenFn = JsHeap.ValueKind.function_ then thenFn
+            else typeError (JsHeap.stringLiteral "then is not a function")
+
+        let finallySpecies (receiver: JsHeap.Value) (intrinsic: JsHeap.Value) =
+            let constructor = JsHeap.getInvokingAccessors receiver (JsHeap.nameLiteral "constructor")
+            let kind = JsHeap.kind constructor
+            if kind = JsHeap.ValueKind.undefined then intrinsic
+            elif kind <> JsHeap.ValueKind.object && kind <> JsHeap.ValueKind.function_ && kind <> JsHeap.ValueKind.array then
+                typeError (JsHeap.stringLiteral "Promise constructor is not an object")
+            else
+                let species = JsHeap.getByStringInvokingAccessors constructor speciesKey
+                let speciesKind = JsHeap.kind species
+                if speciesKind = JsHeap.ValueKind.undefined || speciesKind = JsHeap.ValueKind.null_ then intrinsic
+                elif speciesKind = JsHeap.ValueKind.function_ then species
+                else typeError (JsHeap.stringLiteral "Promise species is not a constructor")
+
         let rec isUndefinedOrNull (value: JsHeap.Value) =
             let kind = JsHeap.kind value
             kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
@@ -274,7 +303,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 // value (Next) or raise the reason at the await (Throw).
                 let mode = if state = 2L then Layout.modeThrow else Layout.modeNext
                 JsHeap.call3
-                    (JsHeap.runtimeContextGet Layout.ContextSlot.asyncStep)
+                    (JsHeap.get reaction (JsHeap.nameLiteral "resume"))
                     (JsHeap.undefined())
                     act
                     (JsHeap.int mode)
@@ -450,9 +479,13 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         /// PerformPromiseThen of the spec, with the activation in place of the two
         /// closures. Never calls the page-visible `then` of an engine promise.
         and promiseAwaitIntrinsic (_thisArg: JsHeap.Value) (value: JsHeap.Value) (act: JsHeap.Value) =
+            awaitContinuation value act (JsHeap.runtimeContextGet Layout.ContextSlot.asyncStep)
+
+        and awaitContinuation (value: JsHeap.Value) (act: JsHeap.Value) (resume: JsHeap.Value) =
             let awaited = promiseResolveIntrinsic value
             let reaction = makeReaction (JsHeap.undefined()) (JsHeap.undefined()) (JsHeap.null_())
             JsHeap.set reaction (JsHeap.nameLiteral "activation") act |> ignore
+            JsHeap.set reaction (JsHeap.nameLiteral "resume") resume |> ignore
             markPromiseHandled awaited |> ignore
             let state = stateOf awaited
             if state = 0L then
@@ -520,7 +553,324 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
+        and forAwaitResult (_thisArg: JsHeap.Value) (result: JsHeap.Value) =
+            if isObjectLike result then result
+            else typeError (JsHeap.stringLiteral "Iterator result is not an object")
+
+        and iteratorDone (result: JsHeap.Value) =
+            let value = JsHeap.getInvokingAccessors result (JsHeap.nameLiteral "done")
+            let kind = JsHeap.kind value
+            if isUndefinedOrNull value || value = JsHeap.bool false then false
+            elif kind = JsHeap.ValueKind.string then JsHeap.stringLength value <> 0L
+            elif kind = JsHeap.ValueKind.number then
+                let bits = JsHeap.float64Bits value &&& 9223372036854775807L
+                bits <> 0L && bits <= 9218868437227405312L
+            else true
+
+        and iteratorResult (value: JsHeap.Value) (doneValue: JsHeap.Value) =
+            let result = JsHeap.newObject()
+            JsHeap.defineOwnData result (JsHeap.nameLiteral "value") value |> ignore
+            JsHeap.defineOwnData result (JsHeap.nameLiteral "done") doneValue |> ignore
+            result
+
+        and iteratorMethod (fn: JsHeap.Value) =
+            if isFunction fn || isUndefinedOrNull fn then fn
+            else typeError (JsHeap.stringLiteral "Iterator method is not callable")
+
+        /// GetIterator(value, async). Capture next once and remember whether the
+        /// internal iterator record needs the asynchronous adapter for a sync iterator.
+        and forAwaitOpen (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
+            let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            let symbol = JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.asyncIteratorSymbol
+            let asyncMethod = iteratorMethod (JsHeap.getByStringInvokingAccessors iterable (JsHeap.symbolKey symbol))
+            let sync = isUndefinedOrNull asyncMethod
+            let fn =
+                if sync then iteratorMethod (JsHeap.getInvokingAccessors iterable (JsHeap.nameLiteral "@@1"))
+                else asyncMethod
+            if isUndefinedOrNull fn then typeError (JsHeap.stringLiteral "Object is not async iterable")
+            else
+                let iterator = forAwaitResult (JsHeap.undefined()) (JsHeap.call0 fn iterable)
+                let next = JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "next")
+                let record = JsHeap.newArray 3L
+                JsHeap.arraySet record 0L iterator |> ignore
+                JsHeap.arraySet record 1L next |> ignore
+                JsHeap.arraySet record 2L (JsHeap.bool sync) |> ignore
+                record
+
+        and asyncFromSyncResult (iterator: JsHeap.Value) (result: JsHeap.Value) (closing: bool) =
+            let result = forAwaitResult (JsHeap.undefined()) result
+            let doneValue = JsHeap.bool (iteratorDone result)
+            let value = JsHeap.getInvokingAccessors result (JsHeap.nameLiteral "value")
+            let awaited = promiseResolveIntrinsic value
+            let complete (_this: JsHeap.Value) (value: JsHeap.Value) =
+                iteratorResult value doneValue
+            let close (_this: JsHeap.Value) (reason: JsHeap.Value) =
+                let returnIterator (_this: JsHeap.Value) =
+                    let fn = iteratorMethod (JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "return"))
+                    if not (isUndefinedOrNull fn) then JsHeap.call0 fn iterator |> ignore
+                    JsHeap.undefined()
+                JsHeap.call0Protected (JsHeap.functionValue returnIterator (JsHeap.nameLiteral "asyncIteratorClose")) (JsHeap.undefined()) |> ignore
+                if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                JsHeap.throwValue reason
+            let onRejected =
+                if not closing && doneValue = JsHeap.bool false then
+                    JsHeap.functionValue close (JsHeap.nameLiteral "asyncIteratorReject")
+                else JsHeap.undefined()
+            chainReactions awaited (JsHeap.functionValue complete (JsHeap.nameLiteral "asyncIteratorFulfill")) onRejected
+
+        and iteratorPromiseOrRejection (promise: JsHeap.Value) =
+            if JsHeap.hasException() then
+                let reason = JsHeap.takeException()
+                rejectPromise (makePromise 0L (JsHeap.undefined())) reason
+            else promise
+
+        and forAwaitSyncStep (iterator: JsHeap.Value) (methodArg: JsHeap.Value) (closing: JsHeap.Value) =
+            let read (_this: JsHeap.Value) (iterator: JsHeap.Value) (methodArg: JsHeap.Value) (closing: JsHeap.Value) =
+                if closing = JsHeap.bool true then
+                    let fn = iteratorMethod (JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "return"))
+                    if isUndefinedOrNull fn then
+                        resolvePromiseSpec (makePromise 0L (JsHeap.undefined()))
+                            (iteratorResult (JsHeap.undefined()) (JsHeap.bool true))
+                    else asyncFromSyncResult iterator (JsHeap.call0 fn iterator) true
+                else asyncFromSyncResult iterator (JsHeap.call0 methodArg iterator) false
+            JsHeap.call3Protected (JsHeap.functionValue read (JsHeap.nameLiteral "asyncFromSyncStep"))
+                (JsHeap.undefined()) iterator methodArg closing
+            |> iteratorPromiseOrRejection
+
+        and forAwaitNext (_thisArg: JsHeap.Value) (record: JsHeap.Value) =
+            let iterator = JsHeap.arrayGetIndex record 0L
+            let fn = JsHeap.arrayGetIndex record 1L
+            if JsHeap.arrayGetIndex record 2L = JsHeap.bool true then
+                forAwaitSyncStep iterator fn (JsHeap.bool false)
+            else JsHeap.call0 fn iterator
+
+        /// A singleton keeps an actual undefined return value distinct from an absent method.
+        and forAwaitReturn (_thisArg: JsHeap.Value) (record: JsHeap.Value) =
+            let iterator = JsHeap.arrayGetIndex record 0L
+            let wrap value =
+                let pending = JsHeap.newArray 1L
+                JsHeap.arraySet pending 0L value |> ignore
+                pending
+            if JsHeap.arrayGetIndex record 2L = JsHeap.bool true then
+                wrap (forAwaitSyncStep iterator (JsHeap.undefined()) (JsHeap.bool true))
+            else
+                let fn = iteratorMethod (JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "return"))
+                if isUndefinedOrNull fn then JsHeap.undefined()
+                else wrap (JsHeap.call0 fn iterator)
+
+        and asyncDelegateBegin (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
+            let iterator = forAwaitOpen (JsHeap.undefined()) iterable
+            let record = JsHeap.newArray Layout.Delegate.slotCount
+            JsHeap.arraySet record Layout.Delegate.iterator iterator |> ignore
+            JsHeap.arraySet record Layout.Delegate.started (JsHeap.bool false) |> ignore
+            record
+
+        and asyncDelegateMethod (iterator: JsHeap.Value) (next: JsHeap.Value) (mode: int64) =
+            if mode = Layout.modeReturn then
+                iteratorMethod (JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "return"))
+            elif mode = Layout.modeThrow then
+                iteratorMethod (JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "throw"))
+            else next
+
+        and asyncDelegateMissingThrow () =
+            typeError (JsHeap.stringLiteral "The iterator has no throw method")
+
+        and asyncDelegateSyncStep (iterator: JsHeap.Value) (next: JsHeap.Value) (value: JsHeap.Value) (mode: JsHeap.Value) =
+            let step (_thisArg: JsHeap.Value) (iterator: JsHeap.Value) (next: JsHeap.Value)
+                     (value: JsHeap.Value) (mode: JsHeap.Value) =
+                let mode = JsHeap.intValue mode
+                let fn = asyncDelegateMethod iterator next mode
+                if mode <> Layout.modeNext && isUndefinedOrNull fn then
+                    if mode = Layout.modeReturn then
+                        resolvePromiseSpec (makePromise 0L (JsHeap.undefined())) (iteratorResult value (JsHeap.bool true))
+                    else
+                        let close = asyncDelegateMethod iterator next Layout.modeReturn
+                        if usable close then forAwaitResult (JsHeap.undefined()) (JsHeap.call0 close iterator) |> ignore
+                        asyncDelegateMissingThrow ()
+                else asyncFromSyncResult iterator (JsHeap.call1 fn iterator value) (mode = Layout.modeReturn)
+            JsHeap.call4Protected (JsHeap.functionValue step (JsHeap.nameLiteral "asyncDelegateSyncStep"))
+                (JsHeap.undefined()) iterator next value mode
+            |> iteratorPromiseOrRejection
+
+        and asyncDelegateStep (_thisArg: JsHeap.Value) (record: JsHeap.Value) (act: JsHeap.Value) =
+            let started = JsHeap.arrayGetIndex record Layout.Delegate.started = JsHeap.bool true
+            JsHeap.arraySet record Layout.Delegate.started (JsHeap.bool true) |> ignore
+            let mode =
+                if started then JsHeap.arrayGetIndex act Layout.resumeMode
+                else JsHeap.int Layout.modeNext
+            let value =
+                if started then JsHeap.arrayGetIndex act Layout.resumeValue else JsHeap.undefined()
+            JsHeap.arraySet record Layout.Delegate.asyncMode mode |> ignore
+            let source = JsHeap.arrayGetIndex record Layout.Delegate.iterator
+            let iterator = JsHeap.arrayGetIndex source 0L
+            let next = JsHeap.arrayGetIndex source 1L
+            if JsHeap.arrayGetIndex source 2L = JsHeap.bool true then
+                asyncDelegateSyncStep iterator next value mode
+            else
+                let mode = JsHeap.intValue mode
+                let fn = asyncDelegateMethod iterator next mode
+                if mode <> Layout.modeNext && isUndefinedOrNull fn then
+                    if mode = Layout.modeReturn then iteratorResult value (JsHeap.bool true)
+                    else
+                        let close = asyncDelegateMethod iterator next Layout.modeReturn
+                        if isUndefinedOrNull close then asyncDelegateMissingThrow ()
+                        else
+                            JsHeap.arraySet record Layout.Delegate.asyncMode (JsHeap.int Layout.Delegate.asyncCloseForMissingThrow) |> ignore
+                            JsHeap.call0 close iterator
+                else JsHeap.call1 fn iterator value
+
+        and asyncDelegateFinish (_thisArg: JsHeap.Value) (record: JsHeap.Value) (result: JsHeap.Value) =
+            let result = forAwaitResult (JsHeap.undefined()) result
+            let mode = JsHeap.intValue (JsHeap.arrayGetIndex record Layout.Delegate.asyncMode)
+            if mode = Layout.Delegate.asyncCloseForMissingThrow then asyncDelegateMissingThrow ()
+            else
+                let status =
+                    if not (iteratorDone result) then Layout.Delegate.statusYield
+                    elif mode = Layout.modeReturn then Layout.Delegate.statusReturn
+                    else Layout.Delegate.statusDone
+                JsHeap.arraySet record Layout.Delegate.status (JsHeap.int status) |> ignore
+                JsHeap.getInvokingAccessors result (JsHeap.nameLiteral "value")
+
+        and asyncGeneratorQueue (act: JsHeap.Value) =
+            JsHeap.arrayGetIndex act Layout.driver
+
+        and asyncGeneratorComplete (act: JsHeap.Value) =
+            JsHeap.arraySet act Layout.state (JsHeap.int Layout.stateCompleted) |> ignore
+            JsHeap.arraySet act Layout.frame (JsHeap.undefined()) |> ignore
+            JsHeap.arraySet act Layout.resumeValue (JsHeap.undefined()) |> ignore
+            JsHeap.undefined()
+
+        /// Remove the head before settling its promise, which can run a then getter.
+        /// Keep the queue busy until settlement returns to protect against reentry.
+        and asyncGeneratorSettle (act: JsHeap.Value) (value: JsHeap.Value) (done_: bool) (reject: bool) =
+            let queue = asyncGeneratorQueue act
+            let head = JsHeap.arrayGetIndex queue AsyncGen.head
+            let next = JsHeap.arrayGetIndex head AsyncGen.next
+            JsHeap.arraySet queue AsyncGen.head next |> ignore
+            if not (usable next) then JsHeap.arraySet queue AsyncGen.tail (JsHeap.undefined()) |> ignore
+            let promise = JsHeap.arrayGetIndex head AsyncGen.promise
+            if reject then rejectPromise promise value |> ignore
+            else resolvePromiseSpec promise (iteratorResult value (JsHeap.bool done_)) |> ignore
+            JsHeap.arraySet queue AsyncGen.processing (JsHeap.bool false) |> ignore
+            JsHeap.undefined()
+
+        and asyncGeneratorResume (act: JsHeap.Value) (mode: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.arraySet act Layout.resumeMode mode |> ignore
+            JsHeap.arraySet act Layout.resumeValue value |> ignore
+            let result =
+                JsHeap.call1Protected (JsHeap.arrayGetIndex act Layout.resumeFn) (JsHeap.arrayGetIndex act Layout.thisVal) act
+            if JsHeap.hasException() then
+                let reason = JsHeap.takeException()
+                asyncGeneratorComplete act |> ignore
+                asyncGeneratorSettle act reason true true
+            elif JsHeap.intValue (JsHeap.arrayGetIndex act Layout.state) = Layout.stateExecuting then
+                asyncGeneratorComplete act |> ignore
+                asyncGeneratorSettle act result true false
+            elif JsHeap.intValue (JsHeap.arrayGetIndex act Layout.suspendKind) = Layout.kindAwait then
+                JsHeap.arraySet act Layout.resumeValue (JsHeap.undefined()) |> ignore
+                awaitContinuation result act (JsHeap.functionValue asyncGeneratorAfterAwait (JsHeap.nameLiteral "asyncGeneratorAfterAwait"))
+            else
+                JsHeap.arraySet act Layout.resumeValue (JsHeap.undefined()) |> ignore
+                asyncGeneratorSettle act result false false
+
+        and asyncGeneratorAfterAwait (_thisArg: JsHeap.Value) (act: JsHeap.Value) (mode: JsHeap.Value) (value: JsHeap.Value) =
+            asyncGeneratorResume act mode value |> ignore
+            asyncGeneratorDrain act
+
+        and asyncGeneratorAfterReturn (_thisArg: JsHeap.Value) (act: JsHeap.Value) (mode: JsHeap.Value) (value: JsHeap.Value) =
+            let reject = JsHeap.intValue mode = Layout.modeThrow
+            if JsHeap.intValue (JsHeap.arrayGetIndex act Layout.state) = Layout.stateCompleted then
+                asyncGeneratorSettle act value true reject |> ignore
+            else
+                let delivered = if reject then mode else JsHeap.int Layout.modeReturn
+                asyncGeneratorResume act delivered value |> ignore
+            asyncGeneratorDrain act
+
+        and asyncGeneratorDrain (act: JsHeap.Value) =
+            let queue = asyncGeneratorQueue act
+            while JsHeap.arrayGetIndex queue AsyncGen.processing = JsHeap.bool false &&
+                  usable (JsHeap.arrayGetIndex queue AsyncGen.head) do
+                JsHeap.arraySet queue AsyncGen.processing (JsHeap.bool true) |> ignore
+                let request = JsHeap.arrayGetIndex queue AsyncGen.head
+                let mode = JsHeap.arrayGetIndex request AsyncGen.mode
+                let value = JsHeap.arrayGetIndex request AsyncGen.value
+                let state = JsHeap.intValue (JsHeap.arrayGetIndex act Layout.state)
+                let requestMode = JsHeap.intValue mode
+                if state = 0L && requestMode <> Layout.modeNext then asyncGeneratorComplete act |> ignore
+                if requestMode = Layout.modeReturn then
+                    awaitContinuation value act (JsHeap.functionValue asyncGeneratorAfterReturn (JsHeap.nameLiteral "asyncGeneratorAfterReturn")) |> ignore
+                elif JsHeap.intValue (JsHeap.arrayGetIndex act Layout.state) = Layout.stateCompleted then
+                    let reject = requestMode = Layout.modeThrow
+                    asyncGeneratorSettle act (if reject then value else JsHeap.undefined()) true reject |> ignore
+                else
+                    asyncGeneratorResume act mode value |> ignore
+            JsHeap.undefined()
+
+        and asyncGeneratorEnqueue (receiver: JsHeap.Value) (value: JsHeap.Value) (mode: int64) =
+            let promise = makePromise 0L (JsHeap.undefined())
+            let act =
+                if isObjectLike receiver then JsHeap.hiddenGet receiver Layout.hiddenAsyncActivation
+                else JsHeap.undefined()
+            if JsHeap.kind act <> JsHeap.ValueKind.array then
+                let error = JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
+                JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "Receiver is not an async generator") |> ignore
+                rejectPromise promise error
+            else
+                let queue = asyncGeneratorQueue act
+                let request = JsHeap.newArray AsyncGen.requestSlots
+                JsHeap.arraySet request AsyncGen.mode (JsHeap.int mode) |> ignore
+                JsHeap.arraySet request AsyncGen.value value |> ignore
+                JsHeap.arraySet request AsyncGen.promise promise |> ignore
+                JsHeap.arraySet request AsyncGen.next (JsHeap.undefined()) |> ignore
+                let tail = JsHeap.arrayGetIndex queue AsyncGen.tail
+                if usable tail then JsHeap.arraySet tail AsyncGen.next request |> ignore
+                else JsHeap.arraySet queue AsyncGen.head request |> ignore
+                JsHeap.arraySet queue AsyncGen.tail request |> ignore
+                asyncGeneratorDrain act |> ignore
+                promise
+
+        and asyncGeneratorNext (receiver: JsHeap.Value) (value: JsHeap.Value) =
+            asyncGeneratorEnqueue receiver value Layout.modeNext
+
+        and asyncGeneratorReturn (receiver: JsHeap.Value) (value: JsHeap.Value) =
+            asyncGeneratorEnqueue receiver value Layout.modeReturn
+
+        and asyncGeneratorThrow (receiver: JsHeap.Value) (value: JsHeap.Value) =
+            asyncGeneratorEnqueue receiver value Layout.modeThrow
+
+        and asyncIteratorIdentity (receiver: JsHeap.Value) = receiver
+
+        and asyncGeneratorStart (_thisArg: JsHeap.Value) (act: JsHeap.Value) =
+            let callee = JsHeap.arrayGetIndex act Layout.driver
+            let ownPrototype = JsHeap.getInvokingAccessors callee (JsHeap.nameLiteral "prototype")
+            let prototype =
+                if isObjectLike ownPrototype then ownPrototype
+                else
+                    let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+                    JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.asyncGeneratorPrototype
+            let queue = JsHeap.newArray AsyncGen.queueSlots
+            JsHeap.arraySet queue AsyncGen.head (JsHeap.undefined()) |> ignore
+            JsHeap.arraySet queue AsyncGen.tail (JsHeap.undefined()) |> ignore
+            JsHeap.arraySet queue AsyncGen.processing (JsHeap.bool false) |> ignore
+            JsHeap.arraySet act Layout.driver queue |> ignore
+            let generator = JsHeap.newObjectWithPrototype prototype
+            JsHeap.hiddenSet generator Layout.hiddenAsyncActivation act |> ignore
+            generator
+
+        and asyncGeneratorInitFunction (_thisArg: JsHeap.Value) (fn: JsHeap.Value) =
+            let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            JsHeap.setPrototype fn (JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.asyncGeneratorFunctionPrototype) |> ignore
+            let prototype = JsHeap.newObjectWithPrototype (JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.asyncGeneratorPrototype)
+            JsHeap.set fn (JsHeap.nameLiteral "prototype") prototype |> ignore
+            JsHeap.defineOwnData fn (JsHeap.nameLiteral "prototype") prototype |> ignore
+            JsHeap.setOwnPropertyFlagsByValue fn (JsHeap.stringLiteral "prototype") 1L |> ignore
+            fn
+
         and promiseThen (thisArg: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
+            speciesDerived thisArg (chainReactions thisArg onFulfilled onRejected)
+
+        /// PerformPromiseThen with an intrinsic result promise, without consulting @@species.
+        and chainReactions (thisArg: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
             let child = makePromise 0L (JsHeap.undefined())
             let reaction = makeReaction onFulfilled onRejected child
             let state = stateOf thisArg
@@ -530,7 +880,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.arrayPush (handlersOf thisArg) reaction |> ignore
             elif state = 1L || state = 2L then
                 queueReaction reaction state (valueOf thisArg) |> ignore
-            speciesDerived thisArg child
+            child
 
         /// SpeciesConstructor(promise, %Promise%) for `then`: when `promise.constructor[@@species]`
         /// names another constructor, the promise `then` returns is built by it, with an
@@ -556,8 +906,55 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and promiseCatch (thisArg: JsHeap.Value) (onRejected: JsHeap.Value) =
             promiseThen thisArg (JsHeap.undefined()) onRejected
 
+        and resolveFinallyResult (constructor: JsHeap.Value) (value: JsHeap.Value) =
+            if constructor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
+                promiseResolveIntrinsic value
+            elif isPromise value && JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "constructor") = constructor then
+                value
+            else
+                let mutable resolve = JsHeap.undefined()
+                let mutable reject = JsHeap.undefined()
+                let executor (_thisArg: JsHeap.Value) (resolveArg: JsHeap.Value) (rejectArg: JsHeap.Value) =
+                    if resolve <> JsHeap.undefined() || reject <> JsHeap.undefined() then
+                        typeError (JsHeap.stringLiteral "Promise executor was called more than once")
+                    else
+                        resolve <- resolveArg
+                        reject <- rejectArg
+                        JsHeap.undefined()
+                let args = JsHeap.newArray 0L
+                JsHeap.arrayPush args (JsHeap.functionValue executor (JsHeap.nameLiteral "Promise.finallyExecutor")) |> ignore
+                let promise = JsHeap.call2 reflectConstruct (JsHeap.undefined()) constructor args
+                if isFunction resolve && isFunction reject then
+                    JsHeap.call1 resolve (JsHeap.undefined()) value |> ignore
+                    promise
+                else
+                    typeError (JsHeap.stringLiteral "Promise constructor did not supply resolving functions")
+
+        and finallyContinuation (constructor: JsHeap.Value) (onFinally: JsHeap.Value) (value: JsHeap.Value) (rejected: JsHeap.Value) =
+            // The cleanup can replace either outcome by throwing or rejecting.
+            // A successful cleanup forwards the original value/rejection without any arguments to onFinally.
+            let cleanup = resolveFinallyResult constructor (JsHeap.call0 onFinally (JsHeap.undefined()))
+            let restore (_thisArg: JsHeap.Value) =
+                if rejected = JsHeap.bool true then JsHeap.throwValue value else value
+            JsHeap.call1 (getThen cleanup) cleanup (JsHeap.functionValue restore (JsHeap.nameLiteral "Promise.finallyRestore"))
+
         and promiseFinally (thisArg: JsHeap.Value) (onFinally: JsHeap.Value) =
-            promiseThen thisArg onFinally onFinally
+            if not (isObjectLike thisArg) then
+                typeError (JsHeap.stringLiteral "Promise.prototype.finally called on non-object")
+            else
+                let constructor = finallySpecies thisArg (JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor)
+                if isFunction onFinally then
+                    let fulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                        finallyContinuation constructor onFinally value (JsHeap.bool false)
+                    let rejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+                        finallyContinuation constructor onFinally reason (JsHeap.bool true)
+                    JsHeap.call2
+                        (getThen thisArg)
+                        thisArg
+                        (JsHeap.functionValue fulfilled (JsHeap.nameLiteral "Promise.finallyFulfilled"))
+                        (JsHeap.functionValue rejected (JsHeap.nameLiteral "Promise.finallyRejected"))
+                else
+                    JsHeap.call2 (getThen thisArg) thisArg onFinally onFinally
 
         and promiseCtor (thisArg: JsHeap.Value) (executor: JsHeap.Value) =
             let promise = thisArg
@@ -614,8 +1011,66 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             rejectPromise promise reason |> ignore
             promise
 
-        and dynamicImportImpl (_thisArg: JsHeap.Value) (_specifier: JsHeap.Value) =
-            promiseResolve (JsHeap.undefined()) (JsHeap.undefined())
+        and importSpecifierString (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.toString value
+
+        and dynamicImportImpl (_thisArg: JsHeap.Value) (specifier: JsHeap.Value) (sourceId: JsHeap.Value) =
+            let promise = makePromise 0L (JsHeap.undefined())
+            let text =
+                JsHeap.call1Protected
+                    (JsHeap.functionValue importSpecifierString (JsHeap.nameLiteral "import.specifier"))
+                    (JsHeap.undefined()) specifier
+            if JsHeap.hasException() then
+                rejectPromise promise (JsHeap.takeException()) |> ignore
+            else
+                let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+                let load = JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.loadModule
+                if not (isFunction load) then
+                    let error = JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
+                    JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "No module loader is installed") |> ignore
+                    rejectPromise promise error |> ignore
+                else
+                    let run (_receiver: JsHeap.Value) =
+                        let result = JsHeap.call2Protected load (JsHeap.undefined()) text sourceId
+                        if JsHeap.hasException() then
+                            rejectPromise promise (JsHeap.takeException())
+                        else resolvePromiseSpec promise result
+                    HostTimer.enqueueMicrotask (JsHeap.functionValue run (JsHeap.nameLiteral "import.load")) |> ignore
+            promise
+
+        and evaluateModule (_thisArg: JsHeap.Value) (url: JsHeap.Value) (evaluate: JsHeap.Value) =
+            let realm = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            let cache =
+                if JsHeap.kind url = JsHeap.ValueKind.undefined then JsHeap.undefined()
+                else
+                    let existing = JsHeap.arrayGetIndex realm JsHeap.IteratorIntrinsic.moduleCache
+                    if JsHeap.kind existing = JsHeap.ValueKind.object then existing
+                    else
+                        let fresh = JsHeap.newObjectWithPrototype (JsHeap.null_())
+                        JsHeap.arraySet realm JsHeap.IteratorIntrinsic.moduleCache fresh |> ignore
+                        fresh
+            let cached =
+                if JsHeap.kind cache = JsHeap.ValueKind.object then JsHeap.getByValue cache url
+                else JsHeap.undefined()
+            if JsHeap.kind cached = JsHeap.ValueKind.array then
+                let value = JsHeap.arrayGetIndex cached 1L
+                if JsHeap.arrayGetIndex cached 0L = JsHeap.bool true then value
+                else JsHeap.throwValue value
+            else
+                let namespaceObject = JsHeap.call0Protected evaluate (JsHeap.undefined())
+                let succeeded = not (JsHeap.hasException())
+                let value =
+                    if succeeded then
+                        JsHeap.defineOwnDataWithFlags namespaceObject moduleTag (JsHeap.stringLiteral "Module") 0L |> ignore
+                        let freeze = JsHeap.arrayGetIndex realm JsHeap.IteratorIntrinsic.objectFreeze
+                        JsHeap.call1 freeze (JsHeap.undefined()) namespaceObject
+                    else JsHeap.takeException()
+                if JsHeap.kind cache = JsHeap.ValueKind.object then
+                    let completion = JsHeap.newArray 2L
+                    JsHeap.arraySet completion 0L (JsHeap.bool succeeded) |> ignore
+                    JsHeap.arraySet completion 1L value |> ignore
+                    JsHeap.defineOwnDataByValue cache url completion |> ignore
+                if succeeded then value else JsHeap.throwValue value
 
         and subscribeMemberThen (target: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
             // Subscribe a static combinator (all/race/allSettled/any) to one of its
@@ -794,7 +1249,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
             result
 
-        let globalObj = ensureGlobalAliases()
         let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
         let objectProtoCandidate = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
         let objectPrototype = if usable objectProtoCandidate then objectProtoCandidate else JsHeap.null_()
@@ -851,6 +1305,47 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         if JsHeap.kind intrinsics = JsHeap.ValueKind.array then
             JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.promiseThenReader
                 (JsHeap.functionValue thenReader (JsHeap.nameLiteral "thenReader")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.dynamicImport
+                (JsHeap.functionValue dynamicImportImpl (JsHeap.nameLiteral "import")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.evaluateModule
+                (JsHeap.functionValue evaluateModule (JsHeap.nameLiteral "module.evaluate")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.forAwaitOpen
+                (JsHeap.functionValue forAwaitOpen (JsHeap.nameLiteral "forAwaitOpen")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.forAwaitNext
+                (JsHeap.functionValue forAwaitNext (JsHeap.nameLiteral "forAwaitNext")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.forAwaitReturn
+                (JsHeap.functionValue forAwaitReturn (JsHeap.nameLiteral "forAwaitReturn")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.forAwaitResult
+                (JsHeap.functionValue forAwaitResult (JsHeap.nameLiteral "forAwaitResult")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncDelegateBegin
+                (JsHeap.functionValue asyncDelegateBegin (JsHeap.nameLiteral "asyncDelegateBegin")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncDelegateStep
+                (JsHeap.functionValue asyncDelegateStep (JsHeap.nameLiteral "asyncDelegateStep")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncDelegateFinish
+                (JsHeap.functionValue asyncDelegateFinish (JsHeap.nameLiteral "asyncDelegateFinish")) |> ignore
+            let asyncIterator = JsHeap.newObject()
+            let key = JsHeap.symbolKey (JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.asyncIteratorSymbol)
+            JsHeap.defineOwnDataWithFlags asyncIterator key
+                (JsHeap.functionValue asyncIteratorIdentity (JsHeap.nameLiteral "[Symbol.asyncIterator]")) 5L |> ignore
+            let generator = JsHeap.newObjectWithPrototype asyncIterator
+            JsHeap.defineOwnDataWithFlags generator (JsHeap.stringLiteral "next")
+                (JsHeap.functionValue asyncGeneratorNext (JsHeap.nameLiteral "next")) 5L |> ignore
+            JsHeap.defineOwnDataWithFlags generator (JsHeap.stringLiteral "return")
+                (JsHeap.functionValue asyncGeneratorReturn (JsHeap.nameLiteral "return")) 5L |> ignore
+            JsHeap.defineOwnDataWithFlags generator (JsHeap.stringLiteral "throw")
+                (JsHeap.functionValue asyncGeneratorThrow (JsHeap.nameLiteral "throw")) 5L |> ignore
+            JsHeap.defineOwnDataWithFlags generator (JsHeap.stringLiteral "@@3") (JsHeap.stringLiteral "AsyncGenerator") 4L |> ignore
+            let functionProto = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Function")) (JsHeap.nameLiteral "prototype")
+            let generatorFunction = JsHeap.newObjectWithPrototype functionProto
+            JsHeap.defineOwnDataWithFlags generatorFunction (JsHeap.stringLiteral "prototype") generator 4L |> ignore
+            JsHeap.defineOwnDataWithFlags generatorFunction (JsHeap.stringLiteral "@@3") (JsHeap.stringLiteral "AsyncGeneratorFunction") 4L |> ignore
+            JsHeap.defineOwnDataWithFlags generator (JsHeap.stringLiteral "constructor") generatorFunction 4L |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncGeneratorPrototype generator |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncGeneratorFunctionPrototype generatorFunction |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncGeneratorStart
+                (JsHeap.functionValue asyncGeneratorStart (JsHeap.nameLiteral "asyncGeneratorStart")) |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncGeneratorInitFunction
+                (JsHeap.functionValue asyncGeneratorInitFunction (JsHeap.nameLiteral "asyncGeneratorInitFunction")) |> ignore
         JsHeap.runtimeContextSet Layout.ContextSlot.promisePrototype promisePrototype |> ignore
         JsHeap.runtimeContextSet Layout.ContextSlot.promiseConstructor (JsClass.classConstructor promiseClass) |> ignore
         JsHeap.runtimeContextSet
@@ -863,10 +1358,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             Layout.ContextSlot.promiseAwait
             (JsHeap.functionValue promiseAwaitIntrinsic (JsHeap.nameLiteral "promiseAwait")) |> ignore
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionDrain (reactionDrainCallback()) |> ignore
-        publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass) |> ignore
-        publish
-            (JsHeap.nameLiteral "dynamicImportImpl")
-            (JsHeap.functionValue dynamicImportImpl (JsHeap.nameLiteral "dynamicImportImpl"))
+        publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass)
     @>
 
 let promiseDeferTimerReactionsQuotation : Expr<JsHeap.Value> =

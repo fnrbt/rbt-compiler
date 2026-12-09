@@ -233,6 +233,10 @@ let pack : Backend.LanguagePack =
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
                   Result = BuiltinMetadata.ResultIsRoot }
+              "browser_execute_dynamic_module_script",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
               "browser_execute_classic_script",
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
@@ -286,4 +290,5 @@ let pack : Backend.LanguagePack =
               "obj_set_inherited", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsNonRoot
               "fn_meta_live", bigIntBuiltin [0;2] BuiltinMetadata.ResultIsRoot
               "js_throw_invalid_string_length", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
-              "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics ] }
+              "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
+              "js_throw_stack_overflow", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics ] }

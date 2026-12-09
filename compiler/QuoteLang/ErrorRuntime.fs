@@ -306,7 +306,7 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                     |> JsObjectDef.value
         // The pre-built RangeErrors of the no-argument throwers, in the order of
         // TypedPtr.PrebuiltRangeError (InvalidArrayLength, DataViewBounds,
-        // InvalidStringLength, OutOfMemory). The three added ones carry `name` (one shared
+        // InvalidStringLength, OutOfMemory, StackOverflow). The four added ones carry `name` (one shared
         // string) and `message`, no `stack`: the runtime initialization runs in a
         // no-collection scope that a 4 MB heap's nursery (tools/gc-small-heap-gate.sh)
         // only just holds.
@@ -326,11 +326,16 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.defineOwnData rangeErrorOutOfMemory (JsHeap.nameLiteral "name") rangeErrorName |> ignore
         JsHeap.defineOwnData rangeErrorOutOfMemory (JsHeap.nameLiteral "message")
             (JsHeap.stringLiteral "Out of memory") |> ignore
-        let rangeErrors = JsHeap.newArray 4L
+        let rangeErrorStackOverflow = JsHeap.newObjectWithPrototype rangeErrorPrototype
+        JsHeap.defineOwnData rangeErrorStackOverflow (JsHeap.nameLiteral "name") rangeErrorName |> ignore
+        JsHeap.defineOwnData rangeErrorStackOverflow (JsHeap.nameLiteral "message")
+            (JsHeap.stringLiteral "Maximum call stack size exceeded") |> ignore
+        let rangeErrors = JsHeap.newArray 5L
         JsHeap.arraySet rangeErrors 0L rangeErrorObj |> ignore
         JsHeap.arraySet rangeErrors 1L rangeErrorDataView |> ignore
         JsHeap.arraySet rangeErrors 2L rangeErrorStringLength |> ignore
         JsHeap.arraySet rangeErrors 3L rangeErrorOutOfMemory |> ignore
+        JsHeap.arraySet rangeErrors 4L rangeErrorStackOverflow |> ignore
 
         publish (JsHeap.nameLiteral "typeErrorNullObj") typeErrorNullObj |> ignore
         publish (JsHeap.nameLiteral "typeErrorUndefinedObj") typeErrorUndefinedObj |> ignore

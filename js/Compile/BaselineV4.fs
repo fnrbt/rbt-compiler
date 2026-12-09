@@ -143,7 +143,7 @@ type private SuspendState = {
     /// activation to the async driver (`asyncStart`), which settles a promise,
     /// instead of the generator driver. Completion is the same for both: the driver
     /// calls the resume entry protected.
-    IsAsync: bool
+    Kind: FuncKind
 }
 
 type TieringOptions = {
@@ -460,6 +460,7 @@ let private youngSizeDisp = int32 (Js.Runtime.Context.ContextOffsets.YoungSize -
 let private exceptionValueDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionValue - int64 contextSize)
 let private entryRBPDisp = int32 (Js.Runtime.Context.ContextOffsets.EntryRBP - int64 contextSize)
 let private exceptionHandlerChainDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionHandlerChain - int64 contextSize)
+let private stackLimitDisp = int32 (Js.Runtime.Context.ContextOffsets.StackLimit - int64 contextSize)
 let private gcRootSpillBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.GcRootSpillBase - int64 contextSize)
 let private gcRootSpillCountDisp = int32 (Js.Runtime.Context.ContextOffsets.GcRootSpillCount - int64 contextSize)
 let private nameTableBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.NameTableBase - int64 contextSize)
@@ -8183,6 +8184,13 @@ let private emitPushRuntimeContextSlotInline (emitter: ThreadedEmitter) (slot: i
     emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 (runtimeContextSlotDisp slot))
     emitPushRaxMemoryInline emitter
 
+let private emitPushRealmIntrinsicInline (emitter: ThreadedEmitter) (index: int64) =
+    emitFlushStackCache emitter
+    emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 (runtimeContextSlotDisp Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics))
+    emitter.Buffer.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX (coroSlotDisp index))
+    emitPushRaxMemoryInline emitter
+
 let private emitForceMinorGcForStress (jit: JitCompiler) (emitter: ThreadedEmitter) =
     if suspendGcStressLazy.Value then
         emitThreadedCall emitter (getForceMinorGcWord jit)
@@ -8201,6 +8209,18 @@ let private emitSuspendInvariantCheck (emitter: ThreadedEmitter) =
         emitter.Buffer.Emit(X64.cmpRegReg Reg.R11 Reg.R9)
         emitter.Buffer.Emit([| 0x74uy; 0x02uy |])  // je +2
         emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+
+/// A JS function entered with RSP below Context.StackLimit throws RangeError "Maximum call
+/// stack size exceeded" (the pre-built one: no allocation). The frame is complete here, so the
+/// throw unwinds like any other from the body. A limit of 0 (no entry set one) never fires.
+let private emitStackLimitCheck (emitter: ThreadedEmitter) =
+    let buf = emitter.Buffer
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 stackLimitDisp)
+    buf.Emit(X64.cmpRegReg Reg.RSP Reg.R11)
+    let jaePatch = buf.Position
+    buf.Emit(X64.jaeRel32 0)
+    emitNullaryBuiltinInline emitter "js_throw_stack_overflow"
+    patchRel32 buf (jaePatch + 2) buf.Position
 
 /// The frame prologue shared by the normal entry and the resume entry.
 let private emitFramePrologue (emitter: ThreadedEmitter) (funcIdx: int) =
@@ -8477,8 +8497,8 @@ and private compileFunctionBodyIntoSlot
     // A generator is suspendable: one code blob, a normal entry and a resume entry
     // (its own FuncTable slot), a frame that can be saved into an activation.
     let suspend =
-        if fn.Kind = Generator || fn.Kind = Async then
-            Some { ResumeFuncIdx = Js.Runtime.FuncTable.allocSlot(); Sites = ResizeArray(); HandlerStack = []; IsAsync = (fn.Kind = Async) }
+        if fn.Kind <> Ordinary then
+            Some { ResumeFuncIdx = Js.Runtime.FuncTable.allocSlot(); Sites = ResizeArray(); HandlerStack = []; Kind = fn.Kind }
         else
             None
     // The start site and the generator-function wiring use a few eval slots themselves.
@@ -8539,6 +8559,7 @@ and private compileFunctionBodyIntoSlot
     }
     match lazyProfile with Some p -> p.Prepared <- Stopwatch.GetTimestamp() | None -> ()
     emitFramePrologue emitter funcIdx
+    emitStackLimitCheck emitter
 
     if not fn.IsStrict then
         emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
@@ -8727,11 +8748,14 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
         |> Option.map getInternedStringBits
         |> Option.defaultValue (int64 Js.Value.Tagged.jsUndefined)
     emitPushFunctionObjectInline emitter funcIdx nameBits
-    if fn.Kind = Generator then
+    if fn.Kind = Generator || fn.Kind = AsyncGenerator then
         // coroInitFunction(fn) returns fn with [[Prototype]] %GeneratorFunction.prototype%
         // and a fresh `prototype` object inheriting from %GeneratorPrototype%.
         emitStoreTopToTempInline emitter coroFunctionTemp
-        emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroInitFunction
+        if fn.Kind = AsyncGenerator then
+            emitPushRealmIntrinsicInline emitter Js.QuoteLang.JsHeap.IteratorIntrinsic.asyncGeneratorInitFunction
+        else
+            emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroInitFunction
         emitPushUndefinedInline emitter
         emitPushTempInline emitter coroFunctionTemp
         emitCallFromStackInline emitter 1
@@ -8776,8 +8800,10 @@ and private emitSuspendStartSite (jit: JitCompiler) (emitter: ThreadedEmitter) (
     emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi 0)))
     emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
     emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "coro_save_frame")
-    emitPushRuntimeContextSlotInline emitter
-        (if suspend.IsAsync then CoroLayout.ContextSlot.asyncStart else CoroLayout.ContextSlot.coroStart)
+    match suspend.Kind with
+    | Async -> emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.asyncStart
+    | AsyncGenerator -> emitPushRealmIntrinsicInline emitter Js.QuoteLang.JsHeap.IteratorIntrinsic.asyncGeneratorStart
+    | _ -> emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroStart
     emitPushUndefinedInline emitter
     emitPushTempInline emitter coroActTemp
     emitCallFromStackInline emitter 1
@@ -8877,21 +8903,32 @@ and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (kind
 ///           from here, through the enclosing finally blocks.
 /// What forwarding means for each request is entirely the runtime's business.
 and private emitYieldDelegate (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) =
+    let isAsync = suspend.Kind = AsyncGenerator
     let recordTemp = sprintf "$b4$delegate%d" emitter.Buffer.Position
     let argTemp = sprintf "$b4$delegateArg%d" emitter.Buffer.Position
     emitStoreTopToTempInline emitter argTemp
-    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.delegateBegin
+    if isAsync then emitPushRealmIntrinsicInline emitter Js.QuoteLang.JsHeap.IteratorIntrinsic.asyncDelegateBegin
+    else emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.delegateBegin
     emitPushUndefinedInline emitter
     emitPushTempInline emitter argTemp
     emitCallFromStackInline emitter 1
     emitStoreTopToTempInline emitter recordTemp
     emitFlushStackCache emitter
     let loopPos = emitter.Buffer.Position
-    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.delegateStep
+    if isAsync then emitPushRealmIntrinsicInline emitter Js.QuoteLang.JsHeap.IteratorIntrinsic.asyncDelegateStep
+    else emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.delegateStep
     emitPushUndefinedInline emitter
     emitPushTempInline emitter recordTemp
     emitPushTempInline emitter coroActTemp
     emitCallFromStackInline emitter 2
+    if isAsync then
+        emitSuspendYield jit emitter CoroLayout.kindAwait suspend
+        emitStoreTopToTempInline emitter argTemp
+        emitPushRealmIntrinsicInline emitter Js.QuoteLang.JsHeap.IteratorIntrinsic.asyncDelegateFinish
+        emitPushUndefinedInline emitter
+        emitPushTempInline emitter recordTemp
+        emitPushTempInline emitter argTemp
+        emitCallFromStackInline emitter 2
     emitFlushStackCache emitter
     let emitLoadStatusToRcx () =
         emitLoadTempToRegInline emitter recordTemp Reg.RCX
@@ -9213,7 +9250,7 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         emitI32 emitter 0
     | EAwait(_, inner) ->
         match emitter.Suspend with
-        | Some suspend when suspend.IsAsync ->
+        | Some suspend when suspend.Kind = Async || suspend.Kind = AsyncGenerator ->
             yield emitExpr jit emitter inner
             emitSuspendYield jit emitter CoroLayout.kindAwait suspend
         | _ ->
@@ -9224,7 +9261,11 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         | None -> emitPushUndefinedInline emitter
         // Outside a suspendable function (which the parser does not produce) a
         // yield is just its operand, as before.
-        emitter.Suspend |> Option.iter (emitSuspendYield jit emitter CoroLayout.kindYield)
+        match emitter.Suspend with
+        | Some suspend ->
+            if suspend.Kind = AsyncGenerator then emitSuspendYield jit emitter CoroLayout.kindAwait suspend
+            emitSuspendYield jit emitter CoroLayout.kindYield suspend
+        | None -> ()
     | EYieldStar(_, inner) ->
         yield emitExpr jit emitter inner
         // Outside a suspendable function (which the parser does not produce) there
@@ -9674,7 +9715,11 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         emitter.NextChildIndex <- emitter.NextChildIndex + 1
     | SReturn value ->
         match value with
-        | Some expr -> yield emitExpr jit emitter expr
+        | Some expr ->
+            yield emitExpr jit emitter expr
+            match emitter.Suspend with
+            | Some suspend when suspend.Kind = AsyncGenerator -> emitSuspendYield jit emitter CoroLayout.kindAwait suspend
+            | _ -> ()
         | None -> emitPushUndefinedInline emitter
         emitReturnTopValue jit emitter
     | SDeferredBody _ -> invalidOp "deferred body reached baseline emission"

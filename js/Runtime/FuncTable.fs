@@ -201,6 +201,17 @@ let setMeta (idx: int) (formalLength: int) (sourceId: int) (startChar: int) (end
 let mutable currentSourceUrl = ""
 
 let private sourceUrls = System.Collections.Generic.Dictionary<int, string>()
+let mutable currentSourceImportBase = ""
+let private sourceImportBases = System.Collections.Generic.Dictionary<int, string>()
+
+let setSourceImportBase sourceId baseUrl =
+    lock sourcesLock (fun () -> sourceImportBases.[sourceId] <- baseUrl)
+
+let sourceImportBase sourceId =
+    lock sourcesLock (fun () ->
+        match sourceImportBases.TryGetValue sourceId with
+        | true, url -> url
+        | false, _ -> "")
 
 /// Errors of source `sourceId` name `url`.
 let setSourceUrl (sourceId: int) (url: string) =
@@ -397,7 +408,8 @@ let private releaseSources () =
         for entry in sources do
             if entry.Native <> 0n then Marshal.FreeHGlobal entry.Native
         sources.Clear()
-        sourceUrls.Clear())
+        sourceUrls.Clear()
+        sourceImportBases.Clear())
     clearCodePositions ()
 
 let snapshot () =

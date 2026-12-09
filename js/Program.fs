@@ -637,6 +637,8 @@ let restoreWorldCheckpoint (checkpoint: WorldCheckpoint) =
 
 let newWorldFromRuntimeImage () =
     cloneRuntimeImage ()
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
+    Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
 
 /// Entry counts of the native side tables (hidden shapes, hidden-shape transitions,
 /// shape transitions, accessor-setter overflow): in the runtime image and
@@ -885,8 +887,6 @@ let ensureJitInitialized() =
         if not useLoadedRuntimeExtension then
             // Initialize lazy compilation (stubs + compiledCountNative builtin)
             Js.Compile.Compile.initLazyCompilation jit
-            // Initialize dynamic import (import() expression support)
-            Js.Compile.Compile.initDynImport jit
         else
             // Runtime-extension snapshots skip the core QuoteLang prelude, so
             // Refresh process-local primitive callback stubs used by the restored
@@ -924,9 +924,6 @@ let ensureJitInitialized() =
             Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
             Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
             Js.Runtime.ObjectDef.installRegisteredPrototypes jit
-            // Callback-bearing Array methods must execute on the JIT side;
-            // managed callback re-entry for these methods is gone.
-            Js.Runtime.ObjectDef.installArrayPushOverride jit
             syncCoreGlobalsToGlobalThis ()
             Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
         // Publish native root-table context fields for temporary/persistent roots.
@@ -1583,13 +1580,16 @@ let compilePageScriptForNativeExecution (jit: JitCompiler) (source: string) : na
     entry
 
 /// Prepare a resolved module graph for a protected current-JIT-stack entry.
-let compileModuleGraphForNativeExecution
-    (jit: JitCompiler)
+let compileModuleGraphEntryForNativeExecution
+    (jit: JitCompiler) cacheEntry
     (modules: Js.Compile.ModuleLoader.ResolvedModule list) : nativeint =
-    let entry = Js.Compile.Compile.compileModuleGraphAddress jit modules
+    let entry = Js.Compile.Compile.compileModuleGraphEntryAddress jit cacheEntry modules
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     entry
+
+let compileModuleGraphForNativeExecution jit modules =
+    compileModuleGraphEntryForNativeExecution jit true modules
 
 let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     withSerializedJsExecution (fun () ->

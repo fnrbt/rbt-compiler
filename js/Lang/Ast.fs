@@ -114,6 +114,11 @@ type Intrinsic =
     /// destructClose(record, isThrow) -> undefined; IteratorClose of a record that is not
     /// done (quietly for a throw completion); nothing for an array or undefined
     | DestructClose
+    /// Async iterator record operations used by for-await-of.
+    | ForAwaitOpen
+    | ForAwaitNext
+    | ForAwaitReturn
+    | ForAwaitResult
     /// copyDataExcluding(target, source, excludedKeys) -> target; CopyDataProperties: the
     /// source's own enumerable properties except the excluded keys, each read once, in
     /// key order. RequireObjectCoercible(source) first; an undefined target only checks.
@@ -132,6 +137,10 @@ type Intrinsic =
     /// `callee` (the function; for a strict function an accessor that throws) and own
     /// @@iterator %Array.prototype.values%. A realm-intrinsics array entry.
     | MakeArguments
+    /// Dynamic import(specifier, sourceId); the source identifies its lexically enclosing script.
+    | DynamicImport
+    /// Evaluate a module body once per URL in this realm, returning its namespace.
+    | EvaluateModule
 
 /// The binding of the function object being called (FuncDef.CalleeBinding): the
 /// `callee` the parser passes to makeArguments. A compiler-internal marker, not a
@@ -243,6 +252,7 @@ and Expr =
     | EYield of Expr                     // yield expr
     | EYieldStar of Expr                 // yield* expr
     | EGeneratorFunction of string option * string list * Stmt list  // function* name(params) { body }
+    | EAsyncGeneratorFunction of string option * string list * Stmt list
     // Template literal
     | ETemplateLiteral of string list * Expr list  // `hello ${expr} world` -> (["hello "; " world"], [expr])
     // Spread expression (in array literals and call arguments)
@@ -303,6 +313,7 @@ and Stmt =
     | SAsyncFunction of string * string list * Stmt list  // async function name(params) { body }
     // Generator function declaration
     | SGeneratorFunction of string * string list * Stmt list  // function* name(params) { body }
+    | SAsyncGeneratorFunction of string * string list * Stmt list
     // Return
     | SReturn of Expr option             // return [expr];
     | SDeferredBody of DeferredBody
@@ -516,7 +527,8 @@ and private collectDeclaredNames includeVar includeLexical (stmts: Stmt list) : 
         match pending.Pop() with
         | SLet(n, _) | SConst(n, _) | SSyntheticDecl(n, _) when includeLexical -> names <- Set.add n names
         | SVar(n, _) when includeVar -> names <- Set.add n names
-        | SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) -> names <- Set.add n names
+        | SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _)
+        | SAsyncGeneratorFunction(n, _, _) -> names <- Set.add n names
         | SDeferredBody span ->
             if includeVar then names <- Set.union names (Set.ofList span.VarNames)
             if includeLexical then names <- Set.union names (Set.ofList span.LexicalNames)
@@ -662,7 +674,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 | EArray xs | EComma xs | EBuiltinCall(_,xs) | ETemplateLiteral(_,xs) -> List.iter ve xs
                 | ETernary(c,t,f) -> ve c; ve t; ve f
                 | ETemps(_,a) -> ve a
-                | EFunction(n,ps,b) | EAsyncFunction(n,ps,b) | EGeneratorFunction(n,ps,b) ->
+                | EFunction(n,ps,b) | EAsyncFunction(n,ps,b) | EGeneratorFunction(n,ps,b) | EAsyncGeneratorFunction(n,ps,b) ->
                     let sc = functionScope scope n ps b
                     for stmt in b do push (VisitStmt(sc,stmt))
                 | EArrowFunction(ps,b) | EAsyncArrowFunction(ps,b) ->
@@ -726,6 +738,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, takeBody body)
                 | EAsyncArrowFunction(parms, body) -> EAsyncArrowFunction(parms, takeBody body)
                 | EGeneratorFunction(name, parms, body) -> EGeneratorFunction(name, parms, takeBody body)
+                | EAsyncGeneratorFunction(name, parms, body) -> EAsyncGeneratorFunction(name, parms, takeBody body)
                 | EAwait e -> EAwait(takeExpr e)
                 | EYield e -> EYield(takeExpr e)
                 | EYieldStar e -> EYieldStar(takeExpr e)
@@ -758,7 +771,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
             | SVar(n, Some e), (WithObject _ | MappedArguments _) when free scope n ->
                 let named =
                     match e with
-                    | EFunction(None,_,_) | EAsyncFunction(None,_,_) | EGeneratorFunction(None,_,_)
+                    | EFunction(None,_,_) | EAsyncFunction(None,_,_) | EGeneratorFunction(None,_,_) | EAsyncGeneratorFunction(None,_,_)
                     | EArrowFunction _ | EAsyncArrowFunction _ -> EProperty(EObject [ PropName n, e ], n)
                     | _ -> e
                 push (VisitStmt(scope, SSeq [ SVar(n, None); SExpr(EAssign(EVar n, named)) ]))
@@ -804,7 +817,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                     Option.iter (fun e -> push (VisitExpr(sc,e))) c
                     Option.iter (fun e -> push (VisitExpr(sc,e))) p
                     push (VisitStmt(sc,b))
-                | SFunction(n,p,b) | SAsyncFunction(n,p,b) | SGeneratorFunction(n,p,b) ->
+                | SFunction(n,p,b) | SAsyncFunction(n,p,b) | SGeneratorFunction(n,p,b) | SAsyncGeneratorFunction(n,p,b) ->
                     let sc = functionScope scope (Some n) p b
                     for stmt in b do push (VisitStmt(sc,stmt))
                 | SLabel(_,b) | SExport(ExportDecl b) -> vs b
@@ -850,6 +863,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 | SFunction(name, parms, body) -> SFunction(name, parms, takeBody body)
                 | SAsyncFunction(name, parms, body) -> SAsyncFunction(name, parms, takeBody body)
                 | SGeneratorFunction(name, parms, body) -> SGeneratorFunction(name, parms, takeBody body)
+                | SAsyncGeneratorFunction(name, parms, body) -> SAsyncGeneratorFunction(name, parms, takeBody body)
                 | SReturn(Some e) -> SReturn(Some(takeExpr e))
                 | SThrow e -> SThrow(takeExpr e)
                 | SLabel(lbl, s) -> SLabel(lbl, takeStmt s)
@@ -930,7 +944,8 @@ let prepareEvalProgram materialize direct inheritedStrict (program: Program) : P
                     // binding when present, rather than shadowing parameters
                     // (including the implicit arguments binding).
                     SSeq [SVar(n,None); SExpr(EAssign(EVar n,e))]
-                | SFunction(n,_,_) | SGeneratorFunction(n,_,_) | SAsyncFunction(n,_,_) when shareVars ->
+                | SFunction(n,_,_) | SGeneratorFunction(n,_,_) | SAsyncFunction(n,_,_)
+                | SAsyncGeneratorFunction(n,_,_) when shareVars ->
                     functions.Add n
                     s
                 | SUseStrict -> SExpr(EAssign(slot,EString "use strict"))

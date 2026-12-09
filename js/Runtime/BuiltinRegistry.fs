@@ -2526,7 +2526,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else Val 3
         @>
 
-        // Get regex flags byte as SMI (bit 0=g, 1=i, 2=m, 3=s)
+        // Get regex flags byte as SMI (bit 0=g, 1=i, 2=m, 3=s, 4=y)
         define "regex_get_flags_bits" <@ fun (value: Val) ->
             let tag = int32 value &&& 7
             if tag = 0 && int32 value <> 0 then
@@ -2908,6 +2908,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
+        define "str_alloc_uninitialized" <@ fun (len: Val) ->
+            let allocated = Str.create (int64 (decodeSmi len))
+            Str.finish allocated
+        @>
+
         define "method_str_trim" <@ fun (str: Val) ->
             let s = Str.open_ str
             let len = Str.length s
@@ -3088,7 +3093,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable matchesDone = 0L
                 let mutable searching1 = 1L
                 while searching1 = 1L && (maxMatches < 0L || matchesDone < maxMatches) do
-                    let result = regex_exec_from reOff (Val (int32 str)) (int32 (pos <<< 3))
+                    let result = regex_exec_with_mode reOff (Val (int32 str)) (int32 (pos <<< 3)) 0L
                     if int32 result = 2 then searching1 <- 0L
                     else
                         totalElems <- totalElems + 1L + int64 numGroups
@@ -3110,7 +3115,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 matchesDone <- 0L
                 let mutable searching2 = 1L
                 while searching2 = 1L && (maxMatches < 0L || matchesDone < maxMatches) do
-                    let result = regex_exec_from reOff (Val (int32 str)) (int32 (pos <<< 3))
+                    let result = regex_exec_with_mode reOff (Val (int32 str)) (int32 (pos <<< 3)) 0L
                     if int32 result = 2 then searching2 <- 0L
                     else
                         let matchArr = Arr.open_ result
@@ -4922,6 +4927,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif fc = 105L then flagBits <- flagBits ||| 2L  // 'i' = 0x02
                 elif fc = 109L then flagBits <- flagBits ||| 4L  // 'm' = 0x04
                 elif fc = 115L then flagBits <- flagBits ||| 8L  // 's' = 0x08
+                elif fc = 121L then flagBits <- flagBits ||| 16L // 'y' = 0x10
                 fi <- fi + 1L
             let mutable regexTraceHash = 1125899906842597L
             let mutable regexTracePipeCount = 0L
@@ -6027,6 +6033,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 | _ -> 8192L
         let regexScratchBaseOffset = Js.Runtime.Context.ContextOffsets.RegexScratchBase
         let regexScratchSizeOffset = Js.Runtime.Context.ContextOffsets.RegexScratchSize
+        let regexLegacyInput = Js.Runtime.Context.ContextOffsets.RegexLegacyInput
+        let regexLegacyCaptures = Js.IR.RuntimeContextLayout.RegexLegacyCaptures
 
         // Shared regex VM: runs bytecode, returns 1L on match, 0L on no-match.
         // On match, capsBase[0] = group 0 start, capsBase[4] = group 0 end, etc.
@@ -6333,19 +6341,44 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else
                         running <- 0L
 
+            if matched = 1L then
+                let ctx = contextBase()
+                let legacy = ctx + regexLegacyCaptures
+                let count = (numSlots >>> 1) - 1L
+                let groups = if count > 9L then 9L else count
+                store64i legacy groups |> ignore
+                store64i (ctx + regexLegacyInput) (if groups = 0L then 0L else int64 strOff) |> ignore
+                let mutable i = 1L
+                while i <= groups do
+                    store64i (legacy + i * 8L) (load64i (capsBase + i * 8L)) |> ignore
+                    i <- i + 1L
             matched
         @>
 
-        // __regex_exec_from: RegExp offset -> string offset -> startBytePos -> result array or null
-        // Tries matching starting at startBytePos, then at each subsequent position.
-        // Returns match array or null (2L).
+        define "regex_legacy_capture" <@ fun (group: int64) ->
+            let ctx = contextBase()
+            let legacy = ctx + regexLegacyCaptures
+            if group > load64i legacy then Val 3
+            else
+                let capture = ptr<RegexCapture> (legacy + group * 8L)
+                let first = int64 ((capture .*-> fun c -> c.Start) |> deref)
+                let last = int64 ((capture .*-> fun c -> c.End) |> deref)
+                if first < 0L || last < first then Val 3
+                else
+                    let input = Val (int32 (load64i (ctx + regexLegacyInput)))
+                    Str.sub (Str.open_ input) first (last - first)
+        @>
+
+        // Match at the supplied UTF-16 position. A sticky regexp does not search past it,
+        // except for the split scanner, which needs the next separator anywhere in the suffix.
         // Capture positions (-1 = unset) are read from the scratch area through its layout
         // (RegexCapture): integers, never roots.
-        define "regex_exec_from" <@ fun (reOff: Val) (strOff: Val) (fromPos: int32) ->
+        define "regex_exec_with_mode" <@ fun (reOff: Val) (strOff: Val) (fromPos: int32) (statefulMatch: int64) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
             let re = toAbsolute reOff
-            let flags = load8i (re + 1L) &&& 127L
+            let flags = load8i (re + 1L)
+            let sticky = statefulMatch <> 0L && flags &&& 16L <> 0L
             if flags &&& 128L <> 0L then
                 Val 2
             else
@@ -6356,7 +6389,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let entrySize = 8L + numSlots * 4L
 
                 let mutable resultVal = Val 2  // null
-                let mutable tryPos = int64 (fromPos >>> 3)  // untag SMI
+                let mutable tryPos = if fromPos < 0 then 0L else int64 (fromPos >>> 3)
                 let mutable searching = 1L
                 let maxDepth = regexMaxDepth
                 let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
@@ -6388,7 +6421,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             else
                                 Arr.set resultArr gi (Val 3)  // undefined
                             gi <- gi + 1L
-                        if flags &&& 1L <> 0L then
+                        if statefulMatch <> 0L && flags &&& 17L <> 0L then
                             let endPos = load32int (capsBase + 4L)
                             store32i (re + 4L) endPos |> ignore
                         // The backtracking stack is dead. Publish the start for the caller
@@ -6396,10 +6429,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         store32i scratchBase (int32 tryPos) |> ignore
                         resultVal <- toOffset resultArr
                         searching <- 0L
+                    elif sticky then
+                        searching <- 0L
                     else
                         tryPos <- tryPos + 1L
 
                 if neededScratch > scratchSize then Val 2 else resultVal
+        @>
+
+        define "regex_exec_from" <@ fun (reOff: Val) (strOff: Val) (fromPos: int32) ->
+            regex_exec_with_mode reOff strOff fromPos 1L
         @>
 
         // Read immediately after a successful regex_exec_from, before any other regexp.
@@ -6412,7 +6451,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "regex_test" <@ fun (reOff: Val) (strOff: Val) ->
             let sLen = Str.length (Str.open_ strOff)
             let re = toAbsolute reOff
-            let flags = load8i (re + 1L) &&& 127L
+            let flags = load8i (re + 1L)
+            let sticky = flags &&& 16L <> 0L
+            let stateful = flags &&& 17L <> 0L
             if flags &&& 128L <> 0L then
                 4
             else
@@ -6423,8 +6464,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let entrySize = 8L + numSlots * 4L
 
                 let mutable startPos = 0L
-                if flags &&& 1L <> 0L then
-                    startPos <- int64 (load32i (re + 4L))
+                if stateful then
+                    let index = int64 (load32int (re + 4L))
+                    if index > 0L then startPos <- index
 
                 let mutable found = 0L
                 let mutable tryPos = startPos
@@ -6447,12 +6489,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
                     if matched = 1L then
                         found <- 1L
-                        if flags &&& 1L <> 0L then
+                        if stateful then
                             let endPos = load32int (capsBase + 4L)
                             store32i (re + 4L) endPos |> ignore
-                    if found = 0L then tryPos <- tryPos + 1L
+                    elif sticky then tryPos <- sLen + 1L
+                    else tryPos <- tryPos + 1L
 
-                if found = 0L && flags &&& 1L <> 0L then
+                if found = 0L && stateful then
                     store32i (re + 4L) 0 |> ignore
                 if found = 1L then 5 else 4
         @>
@@ -6488,7 +6531,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
 
                 if matched = 1L then foundAt <- tryPos
-                if foundAt = -1L then tryPos <- tryPos + 1L
+                elif flags &&& 16L <> 0L then tryPos <- sLen + 1L
+                else tryPos <- tryPos + 1L
 
             mkSmi (int32 foundAt)
         @>
@@ -6512,7 +6556,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             if isGlobal = 0L then
-                regex_exec_from reOff strOff 0
+                let sticky = flags &&& 16L <> 0L
+                let start = if sticky then int32 (load32int (re + 4L) <<< 3) else 0
+                let result = regex_exec_from reOff strOff start
+                if sticky && int32 result = 2 then store32i (re + 4L) 0 |> ignore
+                result
             else
                 // Global: collect all group-0 match strings into result array
                 let mutable matchCount = 0L
@@ -6540,7 +6588,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         // Advance past match; if zero-length, advance by 1 byte
                         if me > ms then tryPos <- me
                         else tryPos <- me + 1L
+                    elif flags &&& 16L <> 0L then tryPos <- sLen + 1L
                     else tryPos <- tryPos + 1L
+
+                if flags &&& 16L <> 0L then store32i (re + 4L) 0 |> ignore
 
                 if matchCount = 0L then Val 2  // null
                 else
@@ -7355,9 +7406,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let absB = toAbsolute b
                     if load8i absB = 0L then int32 (FloatI.toInt (Num.bits absB)) else 0
                 else 0
-            // 32-bit multiply (overflow wraps naturally in int32)
-            let result = aVal * bVal
-            mkSmi result
+            // Sign-extend the low 32 bits before choosing the JS number representation.
+            let result = ((int64 aVal * int64 bVal) <<< 32) >>> 32
+            if result >= -268435456L && result <= 268435455L then
+                mkSmi (int32 result)
+            else
+                Num.create (FloatI.fromInt result)
         @>
 
         // =========================================================================
@@ -7754,6 +7808,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             Str.literal "[object DataView]"
                         elif hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.errorData = mkSmi 1 then
                             Str.literal "[object Error]"
+                        elif int32 (hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.dateMs) <> Js.Value.Tagged.jsUndefined then
+                            Str.literal "[object Date]"
                         else Str.literal "[object Object]"
                 elif heapTag = 3L then Str.literal "[object Function]" // Function
                 elif heapTag = 4L then Str.literal "[object Array]"   // Array

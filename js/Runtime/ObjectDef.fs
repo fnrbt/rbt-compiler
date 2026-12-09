@@ -427,10 +427,6 @@ let private defineNativeMethodCode2 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: 
 let private defineNativeMethodCode3 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
     Compile.compileJsMethodBuiltinAdapter3 jit builtinAddr
 
-let private defineNativeMethodCodeVarargsPush (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
-    let lenAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_len_smi"
-    Compile.compileJsMethodBuiltinVarargsPushAdapter jit builtinAddr lenAddr
-
 let private defineNativeFunctionCode0 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
     Compile.compileJsBuiltinAdapter0 jit builtinAddr
 
@@ -592,18 +588,6 @@ let defineNativeBuiltinMethodProperty3
     (builtinName: string)
     =
     defineNativeMethodProperty3 jit targetBits name flags (builtinAddress builtinName)
-
-let defineNativeBuiltinMethodPropertyPushVarArgs
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    (name: string)
-    (flags: PropertyFlags)
-    (builtinName: string)
-    =
-    let codeAddr = defineNativeMethodCodeVarargsPush jit (builtinAddress builtinName)
-    let methodBits = int64 (BridgeClass.createFunction codeAddr)
-    defineProperty targetBits { Name = name; Value = methodBits; Flags = flags }
-    methodBits
 
 let defineNativeBuiltinFoldMethodProperty1
     (jit: Js.Asm.Jit.JitCompiler)
@@ -791,7 +775,101 @@ let installArrayRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-array-install" func |> ignore
 
+let private registerRuntimeHostCollationPrimitive (jit: Js.Asm.Jit.JitCompiler) =
+    let compareInfo = Globalization.CultureInfo.GetCultureInfo("en-US").CompareInfo
+    Compile.registerManagedHostBuiltin jit "runtime_host_collate"
+        [Compile.HostArg.Ref; Compile.HostArg.Ref] Compile.HostResult.Raw
+        (Compile.DomBinaryDelegate(fun left right ->
+            // Borrow the immutable UTF-16 payloads. The comparison does not enter the VM.
+            let l = nativeint left
+            let r = nativeint right
+            let ll = int (uint32 (Marshal.ReadInt32 l) >>> 8)
+            let rl = int (uint32 (Marshal.ReadInt32 r) >>> 8)
+            let lspan = ReadOnlySpan<char>(NativeInterop.NativePtr.toVoidPtr (NativeInterop.NativePtr.ofNativeInt<char> (l + 4n)), ll)
+            let rspan = ReadOnlySpan<char>(NativeInterop.NativePtr.toVoidPtr (NativeInterop.NativePtr.ofNativeInt<char> (r + 4n)), rl)
+            int64 (Math.Sign(compareInfo.Compare(lspan, rspan, Globalization.CompareOptions.None)))))
+
+// Reuse the CLR's ICU discovery for whole-string casing. TextInfo only exposes
+// simple mappings, not expansions or context-sensitive rules such as final sigma.
+[<DllImport("System.Globalization.Native", EntryPoint = "GlobalizationNative_GetICUVersion")>]
+extern int private getIcuVersion()
+
+[<DllImport("System.Globalization.Native", EntryPoint = "GlobalizationNative_LoadICU")>]
+extern int private loadIcu()
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private LocaleCaseMap = delegate of nativeint * int * nativeint * int * nativeint * byref<int> -> int
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private LocaleFromTag = delegate of nativeint * nativeint * int * byref<int> * byref<int> -> int
+
+let private icuCasing = lazy (
+    if getIcuVersion() = 0 && loadIcu() = 0 then
+        invalidOp "Locale-sensitive string casing requires ICU"
+    let version = getIcuVersion() >>> 24
+    let library = NativeLibrary.Load($"libicuuc.so.{version}")
+    let entry name = NativeLibrary.GetExport(library, $"{name}_{version}")
+    let upper = Marshal.GetDelegateForFunctionPointer<LocaleCaseMap>(entry "u_strToUpper")
+    let lower = Marshal.GetDelegateForFunctionPointer<LocaleCaseMap>(entry "u_strToLower")
+    let fromTag = Marshal.GetDelegateForFunctionPointer<LocaleFromTag>(entry "uloc_forLanguageTag")
+    upper, lower, fromTag)
+
+let private rootLocale = [| 0uy |]
+
+// Unicode language IDs exclude BCP 47's extlangs and grandfathered aliases.
+// ICU checks complete consumption and duplicate subtags after this grammar check.
+let private localeTagPattern =
+    Text.RegularExpressions.Regex(
+        @"\A(?:[A-Za-z]{2,3}|[A-Za-z]{5,8})(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?(?:-(?:[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*(?:-[0-9A-WY-Za-wy-z](?:-[A-Za-z0-9]{2,8})+)*(?:-[Xx](?:-[A-Za-z0-9]{1,8})+)?\z",
+        Text.RegularExpressions.RegexOptions.NonBacktracking)
+
+let private localeTagBytes (ptr: nativeint) =
+    let length = int (uint32 (Marshal.ReadInt32 ptr) >>> 8)
+    let tag = Array.zeroCreate<byte> (length + 1)
+    for i = 0 to length - 1 do
+        let code = uint16 (Marshal.ReadInt16(ptr, 4 + 2 * i))
+        tag.[i] <- if code <= 127us then byte code else 255uy
+    tag
+
+let private registerRuntimeHostLocalePrimitives (jit: Js.Asm.Jit.JitCompiler) =
+    let bufferOverflow = 15
+    let lengthOf ptr = int (uint32 (Marshal.ReadInt32 ptr) >>> 8)
+    let tagValid (locale: int64) =
+        let ptr = nativeint locale
+        let payload = NativeInterop.NativePtr.ofNativeInt<char> (ptr + 4n) |> NativeInterop.NativePtr.toVoidPtr
+        if not (localeTagPattern.IsMatch(ReadOnlySpan<char>(payload, lengthOf ptr))) then 0L
+        else
+            let _, _, fromTag = icuCasing.Value
+            let tag = localeTagBytes ptr
+            use bytes = fixed tag
+            let mutable parsed = 0
+            let mutable status = 0
+            fromTag.Invoke(NativeInterop.NativePtr.toNativeInt bytes, 0n, 0, &parsed, &status) |> ignore
+            if parsed = tag.Length - 1 && (status <= 0 || status = bufferOverflow) then 1L else 0L
+    let caseMap upper source locale destination =
+        let up, down, _ = icuCasing.Value
+        let convert = if upper then up else down
+        let src = nativeint source
+        let dst = nativeint destination
+        let tag = if locale = 0L then rootLocale else localeTagBytes (nativeint locale)
+        use bytes = fixed tag
+        let mutable status = 0
+        let data, capacity = if dst = 0n then 0n, 0 else dst + 4n, lengthOf dst
+        let length =
+            convert.Invoke(data, capacity, src + 4n, lengthOf src, NativeInterop.NativePtr.toNativeInt bytes, &status)
+        if status <= 0 || (dst = 0n && status = bufferOverflow) then int64 length else -1L
+    Compile.registerManagedHostBuiltin jit "runtime_host_locale_tag_valid"
+        [Compile.HostArg.Ref] Compile.HostResult.Raw (Compile.DomUnaryDelegate tagValid)
+    let registerMap name upper =
+        Compile.registerManagedHostBuiltin jit name
+            [Compile.HostArg.Ref; Compile.HostArg.Ref; Compile.HostArg.Ref] Compile.HostResult.Raw
+            (Compile.DomTernaryDelegate(fun source locale destination -> caseMap upper source locale destination))
+    registerMap "runtime_host_locale_upper" true
+    registerMap "runtime_host_locale_lower" false
+
 let installStringRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    registerRuntimeHostCollationPrimitive jit
+    registerRuntimeHostLocalePrimitives jit
     let quotation = Js.QuoteLang.StringRuntime.prototypeMethodsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
     let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
@@ -944,6 +1022,8 @@ let registerProcessLocalRuntimePrimitives (jit: Js.Asm.Jit.JitCompiler) =
     setActiveObjectDefJit jit
     registerRuntimeHostClockPrimitive jit
     registerRuntimeHostDatePrimitive jit
+    registerRuntimeHostCollationPrimitive jit
+    registerRuntimeHostLocalePrimitives jit
 
 let installDateRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     registerRuntimeHostDatePrimitive jit
@@ -1158,15 +1238,6 @@ type PrototypeDefiner internal (jit: Js.Asm.Jit.JitCompiler, targetBits: int64) 
             builtinName
         |> ignore
 
-    member _.NativeBuiltinMethodPushVarArgs(name: string, builtinName: string, ?flags: PropertyFlags) =
-        defineNativeBuiltinMethodPropertyPushVarArgs
-            jit
-            targetBits
-            name
-            (defaultArg flags PropertyFlags.method_)
-            builtinName
-        |> ignore
-
     member _.NativeBuiltinFoldMethod1(name: string, builtinName: string, ?flags: PropertyFlags) =
         defineNativeBuiltinFoldMethodProperty1
             jit
@@ -1187,9 +1258,6 @@ type PrototypeDefiner internal (jit: Js.Asm.Jit.JitCompiler, targetBits: int64) 
 
     member this.ArrayNativeBuiltinMethod3(name: string, builtinName: string, ?flags: PropertyFlags) =
         this.NativeBuiltinMethod3(name, builtinName, ?flags = flags)
-
-    member this.ArrayNativeBuiltinMethodPushVarArgs(name: string, builtinName: string, ?flags: PropertyFlags) =
-        this.NativeBuiltinMethodPushVarArgs(name, builtinName, ?flags = flags)
 
     member this.ArrayNativeBuiltinMethod(methodSpec: NativeBuiltinMethodSpec, ?flags: PropertyFlags) =
         this.NativeBuiltinMethod(methodSpec, ?flags = flags)
@@ -1691,7 +1759,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     // surface by replacing the live Array.prototype entries with JIT builtins
     // that use the shared dense array get/set/length primitives.
     if not (baselineV4Enabled ()) then
-        ignore (defineNativeBuiltinMethodPropertyPushVarArgs jit arrayProto "push" PropertyFlags.method_ "method_arr_push")
         ignore (defineNativeBuiltinMethodProperty0 jit arrayProto "pop" PropertyFlags.method_ "method_arr_pop")
         ignore (defineNativeBuiltinMethodProperty0 jit arrayProto "shift" PropertyFlags.method_ "method_arr_shift")
     if dbg then eprintfn "[objectdef-bootstrap] after-array-overrides"
@@ -1842,7 +1909,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "has" PropertyFlags.method_ "reflect_has")
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "deleteProperty" PropertyFlags.method_ "reflect_delete_property")
     ignore (defineBuiltinFunctionProperty1 jit reflectObj "ownKeys" PropertyFlags.method_ "reflect_own_keys")
-    ignore (defineBuiltinFunctionProperty3 jit reflectObj "apply" PropertyFlags.method_ "fn_apply")
     ignore (defineBuiltinFunctionProperty3 jit reflectObj "construct" PropertyFlags.method_ "reflect_construct")
     ignore (defineBuiltinFunctionProperty1 jit reflectObj "getPrototypeOf" PropertyFlags.method_ "js_object_get_prototype_static")
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "setPrototypeOf" PropertyFlags.method_ "reflect_set_prototype_of")
@@ -1863,15 +1929,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
 
     publishGlobal "forInKeysIter" (defineBuiltinFunctionValue1 jit "obj_keys_enum_proto")
 
-    let esmCacheObj =
-        defineObjectRaw {
-            DebugName = Some "esmCache"
-            Prototype = Some objectProto
-            SlotCapacity = Some 8
-            Properties = []
-        }
-    publishGlobal "esmCache" esmCacheObj
-
     // Browser frame/idle timers are installed by the QuoteLang browser timer
     // runtime. Do not publish managed callback wrappers here.
 
@@ -1887,17 +1944,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "NaN" (bootstrapNumberConstant Double.NaN)
     publishGlobal "Infinity" (bootstrapNumberConstant Double.PositiveInfinity)
 
-
-let installArrayPushOverride (jit: Js.Asm.Jit.JitCompiler) =
-    setActiveObjectDefJit jit
-    let arrayProtoBits = readCtx64 (int ContextOffsets.ArrayProtoAddr)
-    defineNativeBuiltinMethodPropertyPushVarArgs
-        jit
-        arrayProtoBits
-        "push"
-        PropertyFlags.method_
-        "method_arr_push"
-    |> ignore
 
 let mutable private corePrototypeOverridesRegistered = false
 
@@ -1919,11 +1965,7 @@ let registerCorePrototypeOverrides () =
 
         definePrototype ArrayPrototype <|
             fun p ->
-                // Keep the public mutators on the shared builtin ABI rather than
-                // source-method or JS-call trampoline wrappers. Temporary bring-up
-                // note: the old trampoline path was still double-invoking mutators
-                // under baseline runtime-exec.
-                p.ArrayNativeBuiltinMethodPushVarArgs("push", "method_arr_push")
+                // These mutators operate on the shared dense-array storage.
                 p.ArrayNativeBuiltinMethod0("pop", "method_arr_pop")
                 p.ArrayNativeBuiltinMethod0("shift", "method_arr_shift")
 
@@ -1934,7 +1976,6 @@ let registerCorePrototypeOverrides () =
         definePrototype FunctionPrototype <|
             fun p ->
                 p.JsMethodCode("call", Compile.compileJsFunctionCallMethodAdapter)
-                p.NativeBuiltinMethod2("apply", "fn_apply")
                 p.JsMethodCode("bind", Compile.compileJsBindAdapter)
 
         definePrototype StringPrototype <|

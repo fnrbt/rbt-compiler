@@ -533,11 +533,13 @@ module PrebuiltRangeError =
     let DataViewBounds = 1L
     let InvalidStringLength = 2L
     let OutOfMemory = 3L
-    let Count = 4L
+    /// "Maximum call stack size exceeded": a JS function entered below Context.StackLimit.
+    let StackOverflow = 4L
+    let Count = 5L
     /// The thrower of each, by index (registered by initRangeErrorThrow).
     let throwerNames =
         [| "js_throw_range_error"; "js_throw_dataview_range_error"
-           "js_throw_invalid_string_length"; "js_throw_out_of_memory" |]
+           "js_throw_invalid_string_length"; "js_throw_out_of_memory"; "js_throw_stack_overflow" |]
     /// What an AllocBytes with no second operand throws when the heap has no room.
     let AllocBytesDefault = OutOfMemory
     /// The longest string: its length is the 24 bits above the tag byte of the header.

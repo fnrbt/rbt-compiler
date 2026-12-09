@@ -102,13 +102,16 @@ let private measurePreparseTicks enabled (work: unit -> 'T) =
 /// (FuncTable.currentSourceUrl): give it to the script's source.
 let private bindSourceUrl (program: Js.Lang.Ast.Program) =
     let url = Js.Runtime.FuncTable.currentSourceUrl
-    if url <> "" then
+    let importBase = Js.Runtime.FuncTable.currentSourceImportBase
+    if url <> "" || importBase <> "" then
         program
         |> List.tryPick (fun stmt ->
             match Js.Lang.Ast.StatementPositions.tryFind stmt with
             | null -> None
             | position -> Some position.SourceId)
-        |> Option.iter (fun sourceId -> Js.Runtime.FuncTable.setSourceUrl sourceId url)
+        |> Option.iter (fun sourceId ->
+            Js.Runtime.FuncTable.setSourceUrl sourceId url
+            Js.Runtime.FuncTable.setSourceImportBase sourceId importBase)
 
 let private parseWithPreparseCache (profileEnabled: bool) (source: string) =
     let (program, ticks) as result =
@@ -466,6 +469,51 @@ type GcTrampolineFunc = delegate of int64 * int64 -> int64
 /// JIT-executed browser scripts can generate multi-megabyte frames in large real-world bundles.
 /// Give those worker threads more headroom than the old 64 MB default.
 let private jitExecutionThreadStackSize = 256 * 1024 * 1024
+
+[<DllImport("libc", EntryPoint = "pthread_self")>]
+extern unativeint private stackGuardPthreadSelf()
+
+[<DllImport("libc", EntryPoint = "pthread_getattr_np")>]
+extern int private stackGuardGetAttr(unativeint thread, nativeint attr)
+
+[<DllImport("libc", EntryPoint = "pthread_attr_getstack")>]
+extern int private stackGuardAttrGetStack(nativeint attr, nativeint& stackAddr, unativeint& stackSize)
+
+[<DllImport("libc", EntryPoint = "pthread_attr_destroy")>]
+extern int private stackGuardAttrDestroy(nativeint attr)
+
+/// JS stack depth (Context.StackLimit; BaselineV4 emitStackLimitCheck). A JS function entered
+/// with RSP below the limit throws RangeError instead of running into the thread's guard page,
+/// which .NET turns into a process abort. JS gets at most `jsStackBudget` below the outermost
+/// entry and never the last `jsStackReserve` of the thread's stack: what runs below the last
+/// checked JS frame (its own frame, which can be megabytes, builtins, managed callbacks) needs
+/// that room.
+let private jsStackBudget = 128L * 1024L * 1024L
+let private jsStackReserve = 32L * 1024L * 1024L
+
+/// The stack limit for JS entered on the current thread at about `entrySp`; 0 (no check) when
+/// the thread's stack bounds are unknown or too small to leave the reserve. `current`, the limit
+/// in force, stays when it lies in this thread's stack below the entry (an entry nested in JS
+/// on the same thread).
+let private stackLimitForCurrentThread (current: int64) (entrySp: int64) : int64 =
+    if not (OperatingSystem.IsLinux()) || Environment.GetEnvironmentVariable "JS_STACK_LIMIT" = "0" then 0L
+    else
+        let attr = Marshal.AllocHGlobal 128
+        try
+            if stackGuardGetAttr(stackGuardPthreadSelf(), attr) <> 0 then 0L
+            else
+                try
+                    let mutable low = 0n
+                    let mutable size = 0un
+                    if stackGuardAttrGetStack(attr, &low, &size) <> 0 then 0L
+                    else
+                        let floor = int64 low + jsStackReserve
+                        if current >= floor && current < entrySp then current
+                        else
+                            let limit = max floor (entrySp - jsStackBudget)
+                            if limit >= entrySp then 0L else limit
+                finally stackGuardAttrDestroy attr |> ignore
+        finally Marshal.FreeHGlobal attr
 
 /// Compile HL.Module through pipeline to CpsProgram
 let private compileModuleToCps (prog: HL.Module) : CpsConvert.CpsProgram =
@@ -3342,9 +3390,10 @@ let private initErrorStacks (jit: JitCompiler) =
     // The throwers of the pre-built errors (snapshot code) reach their callback through
     // an import slot of this process.
     Js.Asm.Memory.ImportSlots.set Js.Runtime.FuncTable.engineErrorFramesImportKey (Js.Runtime.FuncTable.engineErrorFramesCallbackPtr ())
-    registerManagedHostBuiltin jit "script_source_url" [ HostArg.Ref ] HostResult.Smi
-        (DomUnaryDelegate(fun address ->
-            Js.Runtime.FuncTable.currentSourceUrl <- (if address = 0L then "" else readHeapString (nativeint address))
+    registerManagedHostBuiltin jit "script_source_url" [ HostArg.Ref; HostArg.Ref ] HostResult.Smi
+        (DomBinaryDelegate(fun url importBase ->
+            Js.Runtime.FuncTable.currentSourceUrl <- readHeapString (nativeint url)
+            Js.Runtime.FuncTable.currentSourceImportBase <- readHeapString (nativeint importBase)
             0L))
 
 let private initDynamicFunction (jit: JitCompiler) =
@@ -3408,17 +3457,6 @@ let initDynCompile (jit: JitCompiler) =
     registerCompileAndRunStub jit "eval_compile" compileAddr
     initDynamicFunction jit
     initErrorStacks jit
-
-// ============================================================================
-// Dynamic Import (import() expression support)
-// ============================================================================
-
-/// Module fetcher callback retained for static module resolution setup;
-/// runtime import() is disabled until specifiers cross as primitive buffers.
-let mutable dynamicImportFetcher: (string -> string) option = None
-
-let initDynImport (jit: JitCompiler) =
-    registerNativeUndefinedBuiltin jit "dynamic_import" 1 |> ignore
 
 // ============================================================================
 // TypeError Throw (property access on null/undefined)
@@ -4050,8 +4088,10 @@ let registerClassicScriptSourceProvider
 
 /// Resolve the graph outside the module deadline; compile it inside that scope.
 /// The provider retains the resolved graph by id until compileGraph consumes it.
-let registerModuleGraphProvider
+let private registerModuleGraphEntry
     (jit: JitCompiler)
+    (builtinName: string)
+    (checkpoint: bool)
     (resolveGraph: int -> int option)
     (compileGraph: int -> nativeint)
     (beginExecution: unit -> int64)
@@ -4075,100 +4115,89 @@ let registerModuleGraphProvider
         with ex ->
             eprintfn "[module-script] compilation failed: %s" ex.Message
             0L)
-    registerCurrentStackScriptEntry jit "browser_execute_module_script"
-        "browser_begin_module_script_execution" "browser_end_module_script_execution" "browser_compile_module_script"
-        (Some resolveCallback) compileCallback true beginExecution endExecution
+    registerCurrentStackScriptEntry jit builtinName
+        (builtinName + "_begin") (builtinName + "_end") (builtinName + "_compile")
+        (Some resolveCallback) compileCallback checkpoint beginExecution endExecution
+
+let registerModuleGraphProvider jit resolveGraph compileGraph beginExecution endExecution =
+    registerModuleGraphEntry jit "browser_execute_module_script" true resolveGraph compileGraph beginExecution endExecution
+
+let registerDynamicModuleGraphProvider jit resolveGraph compileGraph beginExecution endExecution =
+    registerModuleGraphEntry jit "browser_execute_dynamic_module_script" false resolveGraph compileGraph beginExecution endExecution
 
 
-let private buildDirectBaselineModuleProgram (modules: Js.Compile.ModuleLoader.ResolvedModule list) : Js.Lang.Ast.Program =
-    let moduleIndex = modules |> List.mapi (fun i m -> (m.Path, i)) |> Map.ofList
-    let modVar (idx: int) = sprintf "__mod%d" idx
-
-    let resolvedExportNames = Array.create modules.Length Set.empty<string>
-    for i in 0 .. modules.Length - 1 do
-        let m = modules.[i]
-        let mutable names = m.Exports |> Map.toList |> List.map fst |> Set.ofList
-        for (_, specs) in m.ReExportFrom do
-            for (_, exported) in specs do
-                names <- Set.add exported names
-        for depPath in m.ReExportStar do
-            if moduleIndex.ContainsKey(depPath) then
-                let depIdx = moduleIndex.[depPath]
-                for name in resolvedExportNames.[depIdx] do
-                    if name <> "default" then
-                        names <- Set.add name names
-        resolvedExportNames.[i] <- names
-
-    let buildExportProps (m: Js.Compile.ModuleLoader.ResolvedModule) =
-        let mutable props =
-            m.Exports
-            |> Map.toList
-            |> List.map (fun (exported, internalName) ->
-                let varName = if exported = "default" && internalName = "default" then "__default" else internalName
-                (Js.Lang.Ast.PropName exported, Js.Lang.Ast.EVar varName))
-        for (depPath, names) in m.ReExportFrom do
-            if moduleIndex.ContainsKey(depPath) then
-                let depIdx = moduleIndex.[depPath]
-                let depVar = modVar depIdx
-                for (local, exported) in names do
-                    props <- (Js.Lang.Ast.PropName exported, Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar depVar, local)) :: props
-        for depPath in m.ReExportStar do
-            if moduleIndex.ContainsKey(depPath) then
-                let depIdx = moduleIndex.[depPath]
-                let depVar = modVar depIdx
-                for name in resolvedExportNames.[depIdx] do
-                    if name <> "default" then
-                        props <- (Js.Lang.Ast.PropName name, Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar depVar, name)) :: props
-        props
-
-    let synthBody =
-        modules
-        |> List.collect (fun m ->
-            let idx = moduleIndex.[m.Path]
-            let isEntry = idx = modules.Length - 1
-            let importBindings =
-                m.Imports
-                |> List.collect (fun (depPath, clause) ->
-                    let depIdx = moduleIndex.[depPath]
-                    let depVar = modVar depIdx
+let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.ModuleLoader.ResolvedModule list) : Js.Lang.Ast.Program =
+    let openModule = Js.Lang.Ast.EIntrinsic Js.Lang.Ast.EvaluateModule
+    let modVar idx = sprintf "%%module_%d" idx
+    let defaultVar = "%module_default"
+    let moduleIndex = modules |> List.mapi (fun i m -> m.Path, i) |> Map.ofList
+    let exported = Array.create modules.Length Map.empty<string, Js.Lang.Ast.Expr>
+    let depRef path = Js.Lang.Ast.EVar(modVar moduleIndex.[path])
+    let importName path name =
+        if not (Map.containsKey name exported.[moduleIndex.[path]]) then
+            failwithf "Module '%s' does not provide an export named '%s'" path name
+        Js.Lang.Ast.EProperty(depRef path, name)
+    let entryIndex = modules.Length - 1
+    let definitions =
+        modules |> List.mapi (fun idx m ->
+            let namedImports =
+                m.Imports |> List.collect (fun (path, clause) ->
                     match clause with
-                    | Js.Lang.Ast.ImportNamed specs ->
-                        specs |> List.map (fun (imported, local) -> Js.Lang.Ast.SVar(local, Some(Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar depVar, imported))))
-                    | Js.Lang.Ast.ImportDefault local ->
-                        [Js.Lang.Ast.SVar(local, Some(Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar depVar, "default")))]
-                    | Js.Lang.Ast.ImportNamespace local ->
-                        [Js.Lang.Ast.SVar(local, Some(Js.Lang.Ast.EVar depVar))]
+                    | Js.Lang.Ast.ImportNamed specs -> specs |> List.map (fun (name, local) -> local, importName path name)
+                    | Js.Lang.Ast.ImportDefault local -> [local, importName path "default"]
+                    | Js.Lang.Ast.ImportNamespace local -> [local, depRef path]
                     | Js.Lang.Ast.ImportSideEffect -> [])
-
-            let bodyStmts =
-                m.Ast
-                |> List.choose (fun stmt ->
-                    match stmt with
+            let importValues = Map.ofList namedImports
+            let mutable props =
+                m.Exports |> Map.map (fun name binding ->
+                    if name = "default" && binding = "default" then Js.Lang.Ast.EVar defaultVar
+                    else
+                        match importValues.TryFind binding with
+                        | Some expr -> expr
+                        | None -> Js.Lang.Ast.EVar binding)
+            for path, names in m.ReExportFrom do
+                for local, name in names do
+                    props <- Map.add name (importName path local) props
+            let explicit = props
+            let mutable ambiguous = Set.empty
+            for path in m.ReExportStar do
+                for KeyValue(name, _) in exported.[moduleIndex.[path]] do
+                    if name <> "default" && not (Map.containsKey name explicit) && not (Set.contains name ambiguous) then
+                        let value = importName path name
+                        match Map.tryFind name props with
+                        | None -> props <- Map.add name value props
+                        | Some previous when previous = value -> ()
+                        | Some _ ->
+                            props <- Map.remove name props
+                            ambiguous <- Set.add name ambiguous
+            exported.[idx] <- props
+            let body =
+                m.Ast |> List.choose (function
                     | Js.Lang.Ast.SImport _ -> None
                     | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> Some decl
-                    | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportNames _) -> None
-                    | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportFrom _) -> None
-                    | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportAllFrom _) -> None
-                    | Js.Lang.Ast.SExportDefault expr -> Some(Js.Lang.Ast.SVar("__default", Some expr))
-                    | other -> Some other)
-
-            if isEntry then
-                let exportProps = buildExportProps m
-                let namespaceReturn =
-                    if exportProps.IsEmpty then []
-                    else [Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.EObject exportProps))]
-                importBindings @ bodyStmts @ namespaceReturn
-            else
-                let exportProps = buildExportProps m
-                let returnStmt = Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.EObject exportProps))
-                let iifeBody = importBindings @ bodyStmts @ [returnStmt]
-                let iife = Js.Lang.Ast.ECall(Js.Lang.Ast.EFunction(None, [], iifeBody), [])
-                let cacheKey = Js.Lang.Ast.EString m.Path
-                let cacheRead = Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar "esmCache", cacheKey)
-                let cacheWrite = Js.Lang.Ast.EAssign(Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar "esmCache", cacheKey), iife)
-                [Js.Lang.Ast.SVar(modVar idx, Some(Js.Lang.Ast.EBinary(Js.Lang.Ast.BinOp.Or, cacheRead, cacheWrite)))]
-        )
-    synthBody
+                    | Js.Lang.Ast.SExport _ -> None
+                    | Js.Lang.Ast.SExportDefault expr -> Some(Js.Lang.Ast.SSyntheticDecl(defaultVar, expr))
+                    | stmt -> Some stmt)
+            let importBindings =
+                namedImports |> List.map (fun (name, expr) -> Js.Lang.Ast.SConst(name, expr))
+            let getters =
+                props |> Map.toList |> List.map (fun (name, value) ->
+                    Js.Lang.Ast.PropGetter name, Js.Lang.Ast.EFunction(None, [], [Js.Lang.Ast.SReturn(Some value)]))
+            let namespaceObject = Js.Lang.Ast.EObject((Js.Lang.Ast.PropProto, Js.Lang.Ast.ENull) :: getters)
+            let evaluateBody =
+                Js.Lang.Ast.SUseStrict ::
+                (importBindings @ body @ [Js.Lang.Ast.SReturn(Some namespaceObject)])
+            let evaluate = Js.Lang.Ast.EFunction(None, [], evaluateBody)
+            let cacheKey =
+                if idx = entryIndex && not cacheEntry then Js.Lang.Ast.EUndefined
+                else Js.Lang.Ast.EString m.Path
+            let evalModule = Js.Lang.Ast.ECall(openModule, [cacheKey; evaluate])
+            if idx = entryIndex then Js.Lang.Ast.SReturn(Some evalModule)
+            else Js.Lang.Ast.SSyntheticDecl(modVar idx, evalModule))
+    // The graph's temporary namespace bindings belong to this evaluation, not to
+    // the document's global environment or another later compiled graph.
+    let runGraph = Js.Lang.Ast.EFunction(None, [], Js.Lang.Ast.SUseStrict :: definitions)
+    [Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.ECall(runGraph, [])))]
 
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
@@ -4178,22 +4207,24 @@ let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithH
     try
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
-        let program = buildDirectBaselineModuleProgram modules
+        let program = buildDirectBaselineModuleProgram true modules
         compileBaselineAstOrHl true jit compileShapes false (pageTiering jit) program
     finally
         useBaselineJIT <- prev
 
 /// Compile a pre-resolved module graph (from URL-based resolution)
-let compileModuleGraphAddress (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : nativeint =
+let compileModuleGraphEntryAddress (jit: JitCompiler) cacheEntry (modules: Js.Compile.ModuleLoader.ResolvedModule list) : nativeint =
     let prev = useBaselineJIT
     useBaselineJIT <- true
     try
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
-        let program = buildDirectBaselineModuleProgram modules
+        let program = buildDirectBaselineModuleProgram cacheEntry modules
         compileBaselineV4 jit compileShapes false (pageTiering jit) program
     finally
         useBaselineJIT <- prev
+
+let compileModuleGraphAddress jit modules = compileModuleGraphEntryAddress jit true modules
 
 let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : CompiledFuncWithHeap =
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(compileModuleGraphAddress jit modules)
@@ -5361,69 +5392,6 @@ let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) :
     buf.PatchInt32(jmpDoneNoTargetPos + 1, donePos - (jmpDoneNoTargetPos + 5))
     emitAdapterPopRootFramesAndReturn buf
     writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinFoldAdapter1" buf
-
-let compileJsMethodBuiltinVarargsPushAdapter (jit: JitCompiler) (pushAddr: int64) (lenAddr: int64) : int64 =
-    let buf = CodeBuffer()
-    // Scratch (raw integers): index [rbp-56], argument count [rbp-64], result [rbp-72].
-    let indexDisp, countDisp, resultDisp = -56y, -64y, -72y
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)          // RBP = method frame ptr
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R15)
-    emitAdapterPushRootFrames buf 0
-    buf.Emit(X64.subImm32 Reg.RSP 24)
-
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)     // RCX = user arg count
-    buf.Emit(movMemDisp8Reg Reg.RBP countDisp Reg.RCX)
-    buf.Emit(X64.cmpImm32 Reg.RCX 0)
-    let jgHasArgsPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_args
-
-    // push() with no user args returns current length.
-    buf.Emit(movRegMemDisp8 Reg.R13 Reg.RBP 16y)     // R13 = thisArg
-    emitAdapterSaveR13BeforeRawArgs buf 1
-    buf.Emit(X64.push Reg.R13)
-    emitAdapterRawCallAfterArgs buf lenAddr 1
-    buf.Emit(movMemDisp8Reg Reg.RBP resultDisp Reg.RAX)
-    let jmpDoneNoArgsPos = buf.Position
-    buf.Emit(X64.jmpRel32 0)
-
-    let hasArgsPos = buf.Position
-    buf.PatchInt32(jgHasArgsPos + 2, hasArgsPos - (jgHasArgsPos + 6))
-    buf.Emit(X64.movImm64 Reg.R10 0UL)               // first user arg index
-    buf.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.R10)
-
-    let loopPos = buf.Position
-    buf.Emit(movRegMemDisp8 Reg.R10 Reg.RBP indexDisp)
-    buf.Emit(movRegMemDisp8 Reg.R11 Reg.RBP countDisp)
-    buf.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
-    let jgeDoneLoopPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // jge .done
-
-    // The receiver and the argument, from the frame: the previous push may have collected.
-    buf.Emit(leaRegSib Reg.RDI Reg.RBP Reg.R10 8)
-    buf.Emit(X64.addImm32 Reg.RDI 32)
-    buf.Emit(movRegMem Reg.RDX Reg.RDI)              // RDX = current arg
-    buf.Emit(movRegMemDisp8 Reg.R13 Reg.RBP 16y)     // R13 = thisArg
-
-    emitAdapterSaveR13BeforeRawArgs buf 2
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.R13)
-    emitAdapterRawCallAfterArgs buf pushAddr 2
-    buf.Emit(movMemDisp8Reg Reg.RBP resultDisp Reg.RAX)
-
-    buf.Emit(movRegMemDisp8 Reg.R10 Reg.RBP indexDisp)
-    buf.Emit(X64.addImm32 Reg.R10 1)
-    buf.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.R10)
-    buf.Emit(X64.jmpRel32 (loopPos - (buf.Position + 5)))
-
-    let donePos = buf.Position
-    buf.PatchInt32(jgeDoneLoopPos + 2, donePos - (jgeDoneLoopPos + 6))
-    buf.PatchInt32(jmpDoneNoArgsPos + 1, donePos - (jmpDoneNoArgsPos + 5))
-
-    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP resultDisp)
-    emitAdapterPopRootFramesAndReturn buf
-    writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinVarargsPushAdapter" buf
 
 /// Hand-assembled JS-call adapter for Array.of-style varargs packaging.
 /// Preserves current engine behavior by returning a fresh array containing all
@@ -7989,7 +7957,14 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
     let mutable jitException : exn = null
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let body () =
-        (fun () ->
+        // The outermost entry on this thread sets the JS stack limit; a nested entry (on this
+        // thread or one of its own) keeps or replaces it for its duration.
+        let savedStackLimit = readCtx64 (int ContextOffsets.StackLimit)
+        let mutable spProbe = 0L
+        let entrySp = NativeInterop.NativePtr.toNativeInt &&spProbe |> int64
+        writeCtx64 (int ContextOffsets.StackLimit) (stackLimitForCurrentThread savedStackLimit entrySp)
+        try
+          (fun () ->
             try
                 jitThreadProbe 1
                 result <- func.Invoke(contextPtr)
@@ -8032,6 +8007,7 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
                 eprintfn "[JIT-CRASH] Exception in JIT thread: %s (%s)" ex.Message (ex.GetType().Name)
                 eprintfn "[JIT-CRASH] %s" ex.StackTrace
                 jitException <- ex) ()
+        finally writeCtx64 (int ContextOffsets.StackLimit) savedStackLimit
     // A document entry (no microtask drain: VmEntry's dispatcher) runs on the persistent JIT
     // thread; everything else, and an entry nested in one, on a thread of its own.
     if not drainMicrotasks && documentEntryDepth = 0

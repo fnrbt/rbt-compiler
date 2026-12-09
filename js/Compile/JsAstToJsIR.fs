@@ -163,7 +163,7 @@ let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
             | AST.EArray xs | AST.EComma xs | AST.EBuiltinCall(_, xs) | AST.ETemplateLiteral(_, xs) ->
                 for x in xs do pushE inFn x
             | AST.ETernary(a, b, c) -> pushE inFn a; pushE inFn b; pushE inFn c
-            | AST.EFunction(_, _, b) | AST.EAsyncFunction(_, _, b) | AST.EGeneratorFunction(_, _, b)
+            | AST.EFunction(_, _, b) | AST.EAsyncFunction(_, _, b) | AST.EGeneratorFunction(_, _, b) | AST.EAsyncGeneratorFunction(_, _, b)
             | AST.EArrowFunction(_, b) | AST.EAsyncArrowFunction(_, b) -> fnBody b
             | AST.ENumber _ | AST.EString _ | AST.EBool _ | AST.ENull | AST.EUndefined | AST.EThis
             | AST.ERegex _ | AST.EPrivateSymbol _ | AST.EIntrinsic _ -> ()
@@ -184,7 +184,8 @@ let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
                 | AST.ForExisting n when inFn -> names.Add n |> ignore
                 | _ -> ()
                 ve x; vs b
-            | AST.SFunction(_, _, b) | AST.SAsyncFunction(_, _, b) | AST.SGeneratorFunction(_, _, b) -> fnBody b
+            | AST.SFunction(_, _, b) | AST.SAsyncFunction(_, _, b) | AST.SGeneratorFunction(_, _, b)
+            | AST.SAsyncGeneratorFunction(_, _, b) -> fnBody b
             | AST.SLabel(_, b) -> vs b
             | AST.SExport(AST.ExportDecl b) -> vs b
             | AST.STry(b, _, h, f) -> List.iter vs b; List.iter vs h; Option.iter (List.iter vs) f
@@ -224,7 +225,7 @@ let private assignedNames (root: AST.Stmt) : System.Collections.Generic.HashSet<
                     pushE value
             | AST.EArray xs | AST.EComma xs | AST.EBuiltinCall(_, xs) | AST.ETemplateLiteral(_, xs) -> for x in xs do pushE x
             | AST.ETernary(a, b, c) -> pushE a; pushE b; pushE c
-            | AST.EFunction(_, _, b) | AST.EAsyncFunction(_, _, b) | AST.EGeneratorFunction(_, _, b)
+            | AST.EFunction(_, _, b) | AST.EAsyncFunction(_, _, b) | AST.EGeneratorFunction(_, _, b) | AST.EAsyncGeneratorFunction(_, _, b)
             | AST.EArrowFunction(_, b) | AST.EAsyncArrowFunction(_, b) -> for x in b do pushS x
             | AST.ENumber _ | AST.EString _ | AST.EBool _ | AST.ENull | AST.EUndefined | AST.EThis | AST.EVar _
             | AST.ERegex _ | AST.EPrivateSymbol _ | AST.EIntrinsic _ -> ()
@@ -244,7 +245,8 @@ let private assignedNames (root: AST.Stmt) : System.Collections.Generic.HashSet<
                 | AST.ForExisting n | AST.ForVar n -> names.Add n |> ignore
                 | _ -> ()
                 pushE x; pushS b
-            | AST.SFunction(_, _, b) | AST.SAsyncFunction(_, _, b) | AST.SGeneratorFunction(_, _, b) -> List.iter pushS b
+            | AST.SFunction(_, _, b) | AST.SAsyncFunction(_, _, b) | AST.SGeneratorFunction(_, _, b)
+            | AST.SAsyncGeneratorFunction(_, _, b) -> List.iter pushS b
             | AST.SLabel(_, b) -> pushS b
             | AST.SExport(AST.ExportDecl b) -> pushS b
             | AST.STry(b, _, h, f) -> List.iter pushS b; List.iter pushS h; Option.iter (List.iter pushS) f
@@ -303,7 +305,7 @@ let private markPendingCases (blocks: AST.Stmt list list) (caseKeys: obj list) (
             for stmt in stmts do
                 match stmt with
                 | AST.SSeq xs -> scan xs
-                | AST.SFunction _ | AST.SAsyncFunction _ | AST.SGeneratorFunction _ ->
+                | AST.SFunction _ | AST.SAsyncFunction _ | AST.SGeneratorFunction _ | AST.SAsyncGeneratorFunction _ ->
                     for n in mentionedNames true stmt do
                         if all.Contains n then dynamic.Add n |> ignore
                 | _ ->
@@ -372,7 +374,7 @@ let private bodyNeedsArrowThisCapture body =
     let irrelevant = function
         | AST.ENumber _ | AST.EString _ | AST.EBool _ | AST.ENull | AST.EUndefined | AST.EVar _
         | AST.ERegex _ | AST.EPrivateSymbol _ | AST.EIntrinsic _
-        | AST.EFunction _ | AST.EAsyncFunction _ | AST.EGeneratorFunction _ -> true
+        | AST.EFunction _ | AST.EAsyncFunction _ | AST.EGeneratorFunction _ | AST.EAsyncGeneratorFunction _ -> true
         | _ -> false
     let expr d x =
         let mutable current = x
@@ -513,7 +515,7 @@ let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string
         | AST.SVar(name, _) -> add name
         | AST.SFunction(name, _, _)
         | AST.SAsyncFunction(name, _, _)
-        | AST.SGeneratorFunction(name, _, _) -> add name
+        | AST.SGeneratorFunction(name, _, _) | AST.SAsyncGeneratorFunction(name, _, _) -> add name
         | AST.SBlock stmts
         | AST.SSeq stmts
         | AST.SIteratorGuard(stmts, _) -> stmts |> List.iter walkStmt
@@ -571,7 +573,7 @@ let private hasSpreadArgs (args: AST.Expr list) =
 /// An anonymous function definition: under a computed key it takes its `name` from the
 /// key at runtime (SetFunctionName; LangIntrinsicsRuntime.defineData).
 let private isAnonymousFunctionDefinition = function
-    | AST.EFunction(None,_,_) | AST.EAsyncFunction(None,_,_) | AST.EGeneratorFunction(None,_,_)
+    | AST.EFunction(None,_,_) | AST.EAsyncFunction(None,_,_) | AST.EGeneratorFunction(None,_,_) | AST.EAsyncGeneratorFunction(None,_,_)
     | AST.EArrowFunction _ | AST.EAsyncArrowFunction _ -> true
     | _ -> false
 
@@ -1303,8 +1305,13 @@ let private lowerComplexValue r scope expr = seq {
         let t = r.V
         yield Value(scope,f)
         r.V <- JIR.EConditional(c,t,r.V)
-    | AST.EFunction(n,p,b) | AST.EAsyncFunction(n,p,b) | AST.EGeneratorFunction(n,p,b) ->
-        let kind = match expr with AST.EFunction _ -> JIR.FuncKind.Ordinary | AST.EAsyncFunction _ -> JIR.FuncKind.Async | _ -> JIR.FuncKind.Generator
+    | AST.EFunction(n,p,b) | AST.EAsyncFunction(n,p,b) | AST.EGeneratorFunction(n,p,b) | AST.EAsyncGeneratorFunction(n,p,b) ->
+        let kind =
+            match expr with
+            | AST.EFunction _ -> JIR.FuncKind.Ordinary
+            | AST.EAsyncFunction _ -> JIR.FuncKind.Async
+            | AST.EAsyncGeneratorFunction _ -> JIR.FuncKind.AsyncGenerator
+            | _ -> JIR.FuncKind.Generator
         let captures = byValueCaptures scope expr
         yield Function(byValueScope scope captures,kind,false,n,n,p,b)
         r.V <- byValueWrap scope captures (JIR.EFunction r.Fn)
@@ -1406,7 +1413,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
         |> markPending body
     // A generator's parameter-binding statements are lowered on their own so that the
     // number of statements they become is known (FuncDef.PrologueLength).
-    let splitPrologue = kind = JIR.FuncKind.Generator && prologueLength > 0 && prologueLength <= List.length body
+    let splitPrologue = (kind = JIR.FuncKind.Generator || kind = JIR.FuncKind.AsyncGenerator) && prologueLength > 0 && prologueLength <= List.length body
     let mutable loweredPrologue = []
     if splitPrologue then
         yield Statements(bodyScope,List.take prologueLength body)
@@ -1819,8 +1826,13 @@ let rec private runLowering initial : LowerResults =
         | Statement(sc,AST.SSeq body) ->
             push FinishBlock
             push (Statements(sc,body))
-        | Statement(sc,((AST.SFunction(n,p,b) | AST.SAsyncFunction(n,p,b) | AST.SGeneratorFunction(n,p,b)) as stmt)) ->
-            let kind = match stmt with AST.SFunction _ -> JIR.FuncKind.Ordinary | AST.SAsyncFunction _ -> JIR.FuncKind.Async | _ -> JIR.FuncKind.Generator
+        | Statement(sc,((AST.SFunction(n,p,b) | AST.SAsyncFunction(n,p,b) | AST.SGeneratorFunction(n,p,b) | AST.SAsyncGeneratorFunction(n,p,b)) as stmt)) ->
+            let kind =
+                match stmt with
+                | AST.SFunction _ -> JIR.FuncKind.Ordinary
+                | AST.SAsyncFunction _ -> JIR.FuncKind.Async
+                | AST.SAsyncGeneratorFunction _ -> JIR.FuncKind.AsyncGenerator
+                | _ -> JIR.FuncKind.Generator
             push (FinishFunctionDecl n)
             push (Function(sc,kind,false,Some n,None,p,b))
         | Statement(_,AST.SReturn None) -> r.S <- JIR.SReturn None

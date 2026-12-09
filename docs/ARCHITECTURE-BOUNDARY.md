@@ -15,15 +15,15 @@ The purpose is to avoid data transfer: what shares object graphs goes in the VM,
 Crossing the boundary: byte buffers (by handle) and input events in; one flat display list per frame out, plus requests
 such as fetches. Font tables are read-only buffers.
 
-### Codecs: no foreign binaries
+### Codecs: still images and video
 
-Outside the VM does not mean foreign code. Decoders are F# we own: images come from `Rbt.Image` (PNG, JPEG, GIF, BMP,
-ICO, WebP; repo rbt-image), shared with rbt-pdf. The Zig helpers (stb_image, libwebp, libavif/dav1d; and ffmpeg for
-video), their prebuilt binary and their memfd/socket protocol are removed (decided 2026-11-02). A format we don't decode
-is unsupported, as in a browser without that codec: AVIF images fall back through `<picture>`/srcset or show as broken;
-`<video>` reports MEDIA_ERR_SRC_NOT_SUPPORTED. The ways back, in order: hardware video decode through VA-API; codecs too
-large to rewrite (dav1d for AVIF, later JPEG XL) compiled to wasm and run in our own wasm runtime, which sandboxes them by
-construction.
+Still images use `Rbt.Image` (PNG, JPEG, GIF, BMP, ICO, WebP), shared with rbt-pdf. Do not restore the old image
+helper. Unsupported image formats such as AVIF fall back through `<picture>` or show as broken.
+
+For video, a software decoder helper is allowed. The browser owns fetching and passes media bytes, not a URL, to
+the helper. Decoded frames stay on the host; VM paint refers to them by handle. CPU presentation must not require a
+GPU device. Unsupported sources must report a media error rather than playing a poster. A shared-memory frame pool
+or VA-API can replace the transport or decoder later without changing that boundary.
 
 ## The split in `engine/`
 

@@ -114,6 +114,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                 JsObjectDef.data (JsHeap.nameLiteral "minAny") (JsHeap.int -1L)
                 JsObjectDef.data (JsHeap.nameLiteral "minBrowserTask") (JsHeap.int -1L)
                 JsObjectDef.data (JsHeap.nameLiteral "cursor") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "preferNonRaf") (JsHeap.bool false)
                 JsObjectDef.data (JsHeap.nameLiteral "nextId") (JsHeap.int 1L)
             ]
             |> JsObjectDef.value
@@ -267,11 +268,11 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                 publishHints()
 
         and selectDueTimer (preferredKind: int64) (now: int64) =
+            // -1 accepts any task; -2 accepts all task sources except rAF.
             let minDeadline =
-                if preferredKind < 0L then stateTime (JsHeap.nameLiteral "minAny")
-                elif preferredKind = 3L then stateTime (JsHeap.nameLiteral "minBrowserTask")
-                else -1L
-            if (preferredKind < 0L || preferredKind = 3L) && (minDeadline < 0L || minDeadline > now) then
+                if preferredKind = 3L then stateTime (JsHeap.nameLiteral "minBrowserTask")
+                else stateTime (JsHeap.nameLiteral "minAny")
+            if minDeadline < 0L || minDeadline > now then
                 0L
             else
                 let ids = activeIds()
@@ -285,7 +286,9 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                     let id = JsHeap.intValue (JsHeap.arrayGetIndex ids i)
                     let deadline = milliseconds (getById (times()) id)
                     if deadline <= now &&
-                       (preferredKind < 0L || numberOrZero (getById (kinds()) id) = preferredKind) then
+                       (preferredKind = -1L ||
+                        (let kind = numberOrZero (getById (kinds()) id)
+                         if preferredKind = -2L then kind <> 1L else kind = preferredKind)) then
                         if earliest < 0L || deadline < earliest then
                             earliest <- deadline
                             firstId <- id
@@ -541,28 +544,25 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                     elif preferredKind < 0L && HostTimer.asyncReady() > 0L then
                         keepGoing <- false
                     else
-                        let mutable didRun = false
-                        if preferredKind >= 0L then
-                            let preferredId = selectDueTimer preferredKind (%clockExpr)
-                            if preferredId > 0L then
-                                let ranNow = runDueTimer preferredId
-                                if ranNow > 0L then
-                                    ran <- ran + ranNow
-                                    didRun <- true
-                        else
-                            let rafId = selectDueTimer 1L (%clockExpr)
-                            if rafId > 0L then
-                                let ranNow = runDueTimer rafId
-                                if ranNow > 0L then
-                                    ran <- ran + ranNow
-                                    didRun <- true
-                        if preferredKind < 0L && ran < maxTasks && withinBudget() && not (navigationPending()) && HostTimer.asyncReady() = 0L then
-                            let anyId = selectDueTimer -1L (%clockExpr)
-                            if anyId > 0L then
-                                let ranNow = runDueTimer anyId
-                                if ranNow > 0L then
-                                    ran <- ran + ranNow
-                                    didRun <- true
+                        let now = (%clockExpr)
+                        let id =
+                            if preferredKind >= 0L then selectDueTimer preferredKind now
+                            else
+                                // Alternate the first opportunity across turns too: a single
+                                // callback can consume the entire turn, in either task source.
+                                let nonRafFirst =
+                                    JsHeap.get (timerState()) (JsHeap.nameLiteral "preferNonRaf") = JsHeap.bool true
+                                let first = selectDueTimer (if nonRafFirst then -2L else 1L) now
+                                if first > 0L then first else selectDueTimer -1L now
+                        let ranNow =
+                            if id <= 0L then 0L
+                            else
+                                if preferredKind < 0L then
+                                    let ranRaf = numberOrZero (getById (kinds()) id) = 1L
+                                    JsHeap.set (timerState()) (JsHeap.nameLiteral "preferNonRaf") (JsHeap.bool ranRaf) |> ignore
+                                runDueTimer id
+                        ran <- ran + ranNow
+                        let didRun = ranNow > 0L
 
                         if ran >= maxTasks || not (withinBudget()) then
                             keepGoing <- false

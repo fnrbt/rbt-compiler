@@ -34,7 +34,7 @@ let private extractExports (stmts: Stmt list) : Map<string, string> * Expr optio
                 exports <- Map.add exported local exports
         | SExport(ExportDecl decl) ->
             match decl with
-            | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) ->
+            | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) | SAsyncGeneratorFunction(name, _, _) ->
                 exports <- Map.add name name exports
             | SVar(name, _) | SLet(name, _) ->
                 exports <- Map.add name name exports
@@ -87,76 +87,50 @@ let private resolvePath (importerPath: string) (specifier: string) : string =
         // Bare specifier (e.g. "react") — not supported yet
         failwithf "Bare module specifier '%s' not supported (no node_modules resolution)" specifier
 
-// Store the edge cursor with the unpublished module. Resolve a specifier only
-// when reaching its edge: resolution (and not just fetching) can fail.
 type private ModuleFrame = {
     Module: ResolvedModule
     mutable Edges: string list
 }
 
-let private resolveGraph resolve parseUrl load onCycle onFailure entryPath entrySource =
+let private resolveGraph resolve parse load entryPath entrySource =
     let published = System.Collections.Generic.HashSet<string>()
     let visiting = System.Collections.Generic.HashSet<string>()
     let order = ResizeArray<ResolvedModule>()
     let stack = System.Collections.Generic.Stack<ModuleFrame>()
     let enter path source =
-        if not (visiting.Add path) then onCycle path
-        else
-            let ast = Js.Lang.Parser.parseModule (parseUrl path) source
-            let imports = extractImports ast
-            let exports, defaultExport = extractExports ast
-            let named, stars = extractReExports ast
-            let m = {
-                Path = path; Source = classifySource ast; Ast = ast
-                Imports = imports; Exports = exports; DefaultExport = defaultExport
-                ReExportFrom = named; ReExportStar = stars
-            }
-            stack.Push { Module = m; Edges = (List.map fst imports) @ (List.map fst named) @ stars }
+        visiting.Add path |> ignore
+        let ast = parse path source
+        let resolveEdge = resolve path
+        let exports, defaultExport = extractExports ast
+        let named, stars = extractReExports ast
+        let m = {
+            Path = path; Source = classifySource ast; Ast = ast
+            Imports = extractImports ast |> List.map (fun (s,c) -> resolveEdge s, c)
+            Exports = exports; DefaultExport = defaultExport
+            ReExportFrom = named |> List.map (fun (s,n) -> resolveEdge s, n)
+            ReExportStar = stars |> List.map resolveEdge
+        }
+        stack.Push { Module = m; Edges = (List.map fst m.Imports) @ (List.map fst m.ReExportFrom) @ m.ReExportStar }
     enter entryPath entrySource
     while stack.Count > 0 do
         let frame = stack.Peek()
-        let m = frame.Module
-        let resolveEdge = resolve m.Path
-        try
-            match frame.Edges with
-            | spec :: rest ->
-                frame.Edges <- rest
-                let path = resolveEdge spec
-                if not (published.Contains path) then
-                    try
-                        // The URL loader fetches even a back-edge before
-                        // reporting its cycle. The file loader rejects it first.
-                        load visiting path |> enter path
-                    with ex -> onFailure path ex
-            | [] ->
-                let finished =
-                    { m with
-                        Imports = m.Imports |> List.map (fun (s,c) -> resolveEdge s, c)
-                        ReExportFrom = m.ReExportFrom |> List.map (fun (s,n) -> resolveEdge s, n)
-                        ReExportStar = m.ReExportStar |> List.map resolveEdge }
-                order.Add finished
-                published.Add m.Path |> ignore
-                visiting.Remove m.Path |> ignore
-                stack.Pop() |> ignore
-        with ex ->
-            // A dependency visit was inside the importing edge's handler.
-            // Entry errors escape; failed dependencies remain in visiting,
-            // as they did in the recursive loader.
+        match frame.Edges with
+        | path :: rest ->
+            frame.Edges <- rest
+            if visiting.Contains path then failwithf "Circular module dependency detected: %s" path
+            if not (published.Contains path) then enter path (load path)
+        | [] ->
+            order.Add frame.Module
+            published.Add frame.Module.Path |> ignore
+            visiting.Remove frame.Module.Path |> ignore
             stack.Pop() |> ignore
-            if stack.Count = 0 then reraise()
-            onFailure m.Path ex
     List.ofSeq order
 
 /// Resolve module graph starting from entry point (dependencies first).
 let resolveModules (entryPath: string) : ResolvedModule list =
     let path = System.IO.Path.GetFullPath entryPath
-    let cycle p = failwithf "Circular module dependency detected: %s" p
-    let load (visiting: System.Collections.Generic.HashSet<string>) p =
-        if visiting.Contains p then cycle p
-        System.IO.File.ReadAllText p
-    resolveGraph resolvePath (fun p -> System.Uri(p).AbsoluteUri) load cycle
-        (fun _ ex -> System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex)
-        path (System.IO.File.ReadAllText path)
+    let parse p = Js.Lang.Parser.parseModule (System.Uri(p).AbsoluteUri)
+    resolveGraph resolvePath parse System.IO.File.ReadAllText path (System.IO.File.ReadAllText path)
 
 /// Resolve a module graph from a URL entry point. The host resolves specifiers:
 /// `resolveSpecifier baseUrl specifier` returns the module's URL or throws (for a web page, HTML
@@ -167,9 +141,7 @@ let resolveModulesFromUrl
     (resolveSpecifier: string -> string -> string)
     (entryUrl: string) (entryBaseUrl: string) (entrySource: string)
     (fetchSource: string -> string) : ResolvedModule list =
-    let resolve importer specifier =
-        resolveSpecifier (if importer = entryUrl then entryBaseUrl else importer) specifier
-    resolveGraph resolve id (fun _ url -> fetchSource url)
-        (eprintfn "[module] Circular dependency: %s")
-        (fun url ex -> eprintfn "[module] Failed to fetch %s: %s" url ex.Message)
-        entryUrl entrySource
+    let importBase url = if url = entryUrl then entryBaseUrl else url
+    let resolve url = resolveSpecifier (importBase url)
+    let parse url = Js.Lang.Parser.parseModuleWithImportBase url (importBase url)
+    resolveGraph resolve parse fetchSource entryUrl entrySource

@@ -103,6 +103,19 @@ module ContextSlot =
 
 /// Hidden slot of a generator object holding its activation.
 let hiddenActivation = 136L
+let hiddenAsyncActivation = 173L
+
+/// The queue (in the activation's driver slot) and its linked requests.
+module AsyncGenerator =
+    let head = 0L
+    let tail = 1L
+    let processing = 2L
+    let queueSlots = 3L
+    let mode = 0L
+    let value = 1L
+    let promise = 2L
+    let next = 3L
+    let requestSlots = 4L
 
 /// Iterator record of the lazy iteration protocol: an ordinary object (so emitted
 /// code can tell it from an array by its heap tag) with three hidden slots.
@@ -116,6 +129,9 @@ let hiddenIterDone = 139L
 module Delegate =
     let iterator = 0L
     let nextMethod = 1L
+    // The async driver keeps its request mode across Await(innerResult).
+    let asyncMode = 1L
+    let asyncCloseForMissingThrow = 3L
     /// Smi written by `delegateStep`, read by emitted code.
     let status = 2L
     /// false until the first step, which always delivers `next(undefined)`.

@@ -3555,6 +3555,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 scratchIdx <- scratchIdx + 1L
 
             gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + rangeErrorValueOffset)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + Js.Runtime.Context.ContextOffsets.RegexLegacyInput)
             gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySetFnOffset)
             gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySubarrayFnOffset)
             gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySliceFnOffset)
@@ -6202,6 +6203,31 @@ let createObjGetFunctionByNameBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "objGetFunctionByName" quot.Raw
 
+let private regexFlagsTextQ = <@ fun (flags: int64) ->
+    let mutable count = 0L
+    if flags &&& 1L <> 0L then count <- count + 1L
+    if flags &&& 2L <> 0L then count <- count + 1L
+    if flags &&& 4L <> 0L then count <- count + 1L
+    if flags &&& 8L <> 0L then count <- count + 1L
+    if flags &&& 16L <> 0L then count <- count + 1L
+    let out = Str.create count
+    let mutable i = 0L
+    if flags &&& 1L <> 0L then
+        Str.set out i 103L
+        i <- i + 1L
+    if flags &&& 2L <> 0L then
+        Str.set out i 105L
+        i <- i + 1L
+    if flags &&& 4L <> 0L then
+        Str.set out i 109L
+        i <- i + 1L
+    if flags &&& 8L <> 0L then
+        Str.set out i 115L
+        i <- i + 1L
+    if flags &&& 16L <> 0L then Str.set out i 121L
+    Str.finish out
+@>
+
 let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
@@ -6304,26 +6330,7 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
                     if nameHash = sourceHash then
                         load32i(absPtr + 12L)
                     elif nameHash = flagsHash then
-                        let flags = load8i(absPtr + 1L)
-                        let mutable count = 0L
-                        if flags &&& 1L <> 0L then count <- count + 1L
-                        if flags &&& 2L <> 0L then count <- count + 1L
-                        if flags &&& 4L <> 0L then count <- count + 1L
-                        if flags &&& 8L <> 0L then count <- count + 1L
-                        let out = Str.create count
-                        let mutable wi = 0L
-                        if flags &&& 1L <> 0L then
-                            Str.set out wi 103L
-                            wi <- wi + 1L
-                        if flags &&& 2L <> 0L then
-                            Str.set out wi 105L
-                            wi <- wi + 1L
-                        if flags &&& 4L <> 0L then
-                            Str.set out wi 109L
-                            wi <- wi + 1L
-                        if flags &&& 8L <> 0L then
-                            Str.set out wi 115L
-                        Str.finish out
+                        (%regexFlagsTextQ) (load8i(absPtr + 1L))
                     elif nameHash = lastIndexHash then
                         mkSmi (int32 (load32i(absPtr + 4L)))
                     else
@@ -9232,26 +9239,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                          && Str.get sRe 3L = 103L
                          && Str.get sRe 4L = 115L then
                         store64i(ctxAddr + propertyLookupFoundOffset3) 1L |> ignore
-                        let flags = load8i(absPtr + 1L)
-                        let mutable count = 0L
-                        if flags &&& 1L <> 0L then count <- count + 1L
-                        if flags &&& 2L <> 0L then count <- count + 1L
-                        if flags &&& 4L <> 0L then count <- count + 1L
-                        if flags &&& 8L <> 0L then count <- count + 1L
-                        let out = Str.create count
-                        let mutable wi = 0L
-                        if flags &&& 1L <> 0L then
-                            Str.set out wi 103L
-                            wi <- wi + 1L
-                        if flags &&& 2L <> 0L then
-                            Str.set out wi 105L
-                            wi <- wi + 1L
-                        if flags &&& 4L <> 0L then
-                            Str.set out wi 109L
-                            wi <- wi + 1L
-                        if flags &&& 8L <> 0L then
-                            Str.set out wi 115L
-                        Str.finish out
+                        (%regexFlagsTextQ) (load8i(absPtr + 1L))
                     elif nRe = 9L
                          && Str.get sRe 0L = 108L
                          && Str.get sRe 1L = 97L

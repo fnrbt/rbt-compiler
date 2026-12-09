@@ -414,6 +414,12 @@ let private tryConsumeIdent state =
     | ValueSome name -> advance state |> ignore; Some name
     | ValueNone -> None
 
+// Class definitions are strict, including their binding identifier.
+let private tryConsumeClassName state =
+    match peek state with
+    | TStatic | TLet | TYield | TAwait -> None
+    | _ -> tryConsumeIdent state
+
 let private tryIdentifierName = function
     | TVar -> ValueSome "var" | TConst -> ValueSome "const" | TFunction -> ValueSome "function"
     | TReturn -> ValueSome "return" | TIf -> ValueSome "if" | TElse -> ValueSome "else"
@@ -866,7 +872,7 @@ type private PatternLowering = {
 /// (a class expression without a name is the wrapper `classExpression` makes).
 let private isAnonymousFunctionDefinition (expr: Expr) =
     match expr with
-    | EFunction(None,_,_) | EAsyncFunction(None,_,_) | EGeneratorFunction(None,_,_)
+    | EFunction(None,_,_) | EAsyncFunction(None,_,_) | EGeneratorFunction(None,_,_) | EAsyncGeneratorFunction(None,_,_)
     | EArrowFunction _ | EAsyncArrowFunction _ -> true
     | ECall(EArrowFunction([p],_),[EString ""]) -> p = ClassExpressionName
     | _ -> false
@@ -1184,8 +1190,8 @@ and private parsePrimaryNested state = parseProduction {
             expect state TLParen
             let! specifier = parseExpr state
             expect state TRParen
-            noteReference state "dynamicImportImpl"
-            return buildExpr state (fun () -> ECall(EVar "dynamicImportImpl", [tree specifier]))
+            if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
+            return buildExpr state (fun () -> intrinsicCall DynamicImport [tree specifier; ENumber(float state.SourceId)])
         | TNew when checkAt state 1 TDot && checkAt state 2 (TIdent "target") ->
             advance state |> ignore
             advance state |> ignore
@@ -1287,15 +1293,16 @@ and private parseObjectLiteral state = parseProduction {
             let name = consumeLiteralPropertyName state
             if token = TAsync && isUnescapedWord 5 state.Tokens.[propStart] &&
                state.Tokens.[propStart].Line = (currentTokenInfo state).Line &&
-               (check state TLBracket || isLiteralPropertyName (peek state)) then
+               (check state TStar || check state TLBracket || isLiteralPropertyName (peek state)) then
+                let constructor = if matchTok state TStar then EAsyncGeneratorFunction else EAsyncFunction
                 if matchTok state TLBracket then
                     let! key = parseAssignment state
                     expect state TRBracket
-                    let! value = parseMethodValue state propStart EAsyncFunction
+                    let! value = parseMethodValue state propStart constructor
                     add (fun () -> PropExpr(tree key)) value
                 else
                     let key = consumeLiteralPropertyName state
-                    let! value = parseMethodValue state propStart EAsyncFunction
+                    let! value = parseMethodValue state propStart constructor
                     add (fun () -> PropName key) value
             elif isAccessorPrefix state.Tokens.[propStart] && isLiteralPropertyName (peek state) then
                 let key = consumeLiteralPropertyName state
@@ -1379,7 +1386,8 @@ and private parseAsyncFunctionExpr state = parseProduction {
     // it is an ordinary identifier (`if (async)`, `async(x)`, `cond ? async : y`).
     let sameLine = state.Pos < state.Tokens.Length && state.Tokens.[state.Pos].Line = state.Tokens.[start].Line
     if sameLine && matchTok state TFunction then
-        return! parseFunctionValue state start (tryConsumeIdent state) false EAsyncFunction
+        let constructor = if matchTok state TStar then EAsyncGeneratorFunction else EAsyncFunction
+        return! parseFunctionValue state start (tryConsumeIdent state) false constructor
     else
         match! tryParseArrowFunction state true start with
         | Some expr -> return expr
@@ -2619,7 +2627,7 @@ and private parseStmtInner state : Parse<Stmt option> =
     | TIf -> parseIf state
     | TWhile -> parseWhile state
     | TDo -> parseDoWhile state
-    | TFor -> scopedBlock state (fun () -> parseFor state)
+    | TFor -> scopedBlock state (fun () -> parseFor state [])
     | TSwitch -> scopedBlock state (fun () -> parseSwitch state)
     | TReturn -> parseReturn state
     | TThrow -> parseThrow state
@@ -2675,11 +2683,11 @@ and private parseStmtNested state : Parse<Stmt option> = parseProduction {
                 | _ -> failwith "unreachable"
             expect state TColon
             labels.Add label
-        let! innerStmt = parseStmt state
-        return Option.map (fun inner ->
-            let mutable body = inner
-            for i = labels.Count - 1 downto 0 do body <- SLabel(labels.[i], body)
-            body) innerStmt
+        if check state TFor && checkAt state 1 TAwait then
+            return! scopedBlock state (fun () -> parseFor state (List.ofSeq labels))
+        else
+            let! innerStmt = parseStmt state
+            return Option.map (fun inner -> List.foldBack (fun name body -> SLabel(name, body)) (List.ofSeq labels) inner) innerStmt
     | _ -> return failwith "Unexpected nested statement"
 }
 /// A binding pattern (`[a, {b = 1}]`, after `let`, in a parameter list, a catch clause
@@ -2884,7 +2892,7 @@ and private argumentsReadByLiteralIndexOnly (parameters: string list) (body: Stm
                     pushE nested value
             | EArray xs | EComma xs | EBuiltinCall(_, xs) | ETemplateLiteral(_, xs) -> List.iter (pushE nested) xs
             | ETernary(a, b, c) -> pushE nested a; pushE nested b; pushE nested c
-            | EFunction(_, _, b) | EAsyncFunction(_, _, b) | EGeneratorFunction(_, _, b)
+            | EFunction(_, _, b) | EAsyncFunction(_, _, b) | EGeneratorFunction(_, _, b) | EAsyncGeneratorFunction(_, _, b)
             | EArrowFunction(_, b) | EAsyncArrowFunction(_, b) -> List.iter (pushS true) b
             | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _
             | EPrivateSymbol _ | EIntrinsic _ -> ()
@@ -2904,7 +2912,8 @@ and private argumentsReadByLiteralIndexOnly (parameters: string list) (body: Stm
             | SDoWhile(b, c) -> pushS nested b; pushE nested c
             | SFor(i, c, st, b) -> Option.iter (pushS nested) i; Option.iter (pushE nested) c; Option.iter (pushE nested) st; pushS nested b
             | SForIn(_, x, b) | SForOf(_, x, b) -> pushE nested x; pushS nested b
-            | SFunction(_, _, b) | SAsyncFunction(_, _, b) | SGeneratorFunction(_, _, b) -> List.iter (pushS true) b
+            | SFunction(_, _, b) | SAsyncFunction(_, _, b) | SGeneratorFunction(_, _, b)
+            | SAsyncGeneratorFunction(_, _, b) -> List.iter (pushS true) b
             | SLabel(_, b) | SExport(ExportDecl b) -> pushS nested b
             | STry(b, _, h, f) -> List.iter (pushS nested) b; List.iter (pushS nested) h; Option.iter (List.iter (pushS nested)) f
             | SSwitch(x, cases) ->
@@ -2957,7 +2966,7 @@ and private argumentsMappingUnobservable (parameters: string list) (body: Stmt l
                     pushE value
             | EArray xs | EComma xs | EBuiltinCall(_, xs) | ETemplateLiteral(_, xs) -> List.iter pushE xs
             | ETernary(a, b, c) -> pushE a; pushE b; pushE c
-            | EFunction(_, _, b) | EAsyncFunction(_, _, b) | EGeneratorFunction(_, _, b)
+            | EFunction(_, _, b) | EAsyncFunction(_, _, b) | EGeneratorFunction(_, _, b) | EAsyncGeneratorFunction(_, _, b)
             | EArrowFunction(_, b) | EAsyncArrowFunction(_, b) -> List.iter pushS b
             | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _
             | EPrivateSymbol _ | EIntrinsic _ -> ()
@@ -2978,7 +2987,8 @@ and private argumentsMappingUnobservable (parameters: string list) (body: Stmt l
             | SDoWhile(b, c) -> pushS b; pushE c
             | SFor(i, c, st, b) -> Option.iter pushS i; Option.iter pushE c; Option.iter pushE st; pushS b
             | SForIn(_, x, b) | SForOf(_, x, b) -> pushE x; pushS b
-            | SFunction(_, _, b) | SAsyncFunction(_, _, b) | SGeneratorFunction(_, _, b) -> List.iter pushS b
+            | SFunction(_, _, b) | SAsyncFunction(_, _, b) | SGeneratorFunction(_, _, b)
+            | SAsyncGeneratorFunction(_, _, b) -> List.iter pushS b
             | SLabel(_, b) | SExport(ExportDecl b) -> pushS b
             | STry(b, _, h, f) -> List.iter pushS b; List.iter pushS h; Option.iter (List.iter pushS) f
             | SSwitch(x, cases) ->
@@ -2993,6 +3003,7 @@ and private injectArguments state start (parameters: string list) (body: Stmt li
     let rec shadows = function
         | SLet("arguments",_) | SConst("arguments",_)
         | SFunction("arguments",_,_) | SAsyncFunction("arguments",_,_)
+        | SAsyncGeneratorFunction("arguments",_,_)
         | SGeneratorFunction("arguments",_,_) -> true
         | SSeq stmts -> List.exists shadows stmts
         | _ -> false
@@ -3051,7 +3062,7 @@ and private parseDeclaredFunction state asyncFn = parseProduction {
     let start = state.Pos
     if asyncFn then expect state TAsync
     expect state TFunction
-    let generator = not asyncFn && matchTok state TStar
+    let generator = matchTok state TStar
     let name = match tryConsumeIdent state with Some n -> n | None -> failAt state "Expected function name"
     let region = state.Declarations
     if isNull region.Parent && not region.ModuleCode then registerVar state name
@@ -3069,7 +3080,8 @@ and private parseDeclaredFunction state asyncFn = parseProduction {
         let! body = parseFunctionBody state false
         return emitStmt state (fun () ->
             let ps, stmts = injectArguments state start parameters (defaults @ withFunctionSpan state start body)
-            if generator then SGeneratorFunction(name,ps,stmts)
+            if generator && asyncFn then SAsyncGeneratorFunction(name,ps,stmts)
+            elif generator then SGeneratorFunction(name,ps,stmts)
             elif asyncFn then SAsyncFunction(name,ps,stmts)
             else SFunction(name,ps,stmts))
     })
@@ -3177,22 +3189,87 @@ and private parseForTail state init = parseTask {
     return emitStmt state (fun () -> SFor(init,cond,step,body.Value))
 }
 
-and private parseFor state = parseProduction {
+/// Lower through the ordinary await and try/finally machinery, so an abrupt
+/// completion can suspend while awaiting the iterator's return method.
+and private forAwaitStatement site labels names source bind body =
+    let record = syntheticName "forAwaitRecord" site
+    let active = syntheticName "forAwaitActive" site
+    let result = syntheticName "forAwaitResult" site
+    let value = syntheticName "forAwaitValue" site
+    let pending = syntheticName "forAwaitPending" site
+    let caught = syntheticName "forAwaitCaught" site
+    let ignored = syntheticName "forAwaitIgnored" site
+    let set name expr = SExpr(EAssign(EVar name, expr))
+    let checkResult expr = intrinsicCall ForAwaitResult [EAwait expr]
+    let close = [
+        SSyntheticDecl(pending, intrinsicCall ForAwaitReturn [EVar record])
+        SIf(EVar pending, SExpr(checkResult (EIndex(EVar pending, ENumber 0.0))), None)
+    ]
+    let loopBody = SBlock [
+        set active (EBool false)
+        SSyntheticDecl(result, checkResult (intrinsicCall ForAwaitNext [EVar record]))
+        SIf(EProperty(EVar result, "done"), SBreak None, None)
+        SSyntheticDecl(value, EProperty(EVar result, "value"))
+        set active (EBool true)
+        SBlock(bind (EVar value) @ [body])
+    ]
+    let loop = List.foldBack (fun name body -> SLabel(name, body)) labels (SWhile(EBool true, loopBody))
+    let openIterator = intrinsicCall ForAwaitOpen [source]
+    let opening =
+        match names with
+        | [] -> [SSyntheticDecl(record, openIterator)]
+        | _ ->
+            // The RHS sees the lexical head bindings in their TDZ. Leave this scope
+            // without initializing them; each iteration has its own fresh bindings.
+            let leave = syntheticName "forAwaitSource" site
+            let decls = names |> List.map (fun name -> SLet(name, None))
+            [SSyntheticDecl(record, EUndefined)
+             SLabel(leave, SBlock(set record openIterator :: SBreak(Some leave) :: decls))]
+    let handler = [
+        SIf(EVar active, SBlock [set active (EBool false); STry(close, ignored, [], None)], None)
+        SThrow(EVar caught)
+    ]
+    SBlock(opening @ [
+        SSyntheticDecl(active, EBool false)
+        STry([loop], caught, handler, Some [SIf(EVar active, SBlock close, None)])
+    ])
+
+and private parseFor state labels = parseProduction {
+    let forSite = (currentTokenInfo state).Offset
     expect state TFor
+    let isAwait = matchTok state TAwait
+    if isAwait && summarizing state then state.HasAwait <- true
     expect state TLParen
+    let readIterationOperator () =
+        if isAwait then
+            expect state TOf
+            true
+        else advance state = TOf
+    let rejectClassic () =
+        if isAwait then failAt state "Expected 'of' in for-await-of"
     let iteration decl = parseTask {
-        let isOf = advance state = TOf
+        let isOf = readIterationOperator ()
         let! source = parseExpr state
         expect state TRParen
         let! body = parseStmt state
         return emitStmt state (fun () ->
-            if isOf then SForOf(decl,tree source,body.Value) else SForIn(decl,tree source,body.Value))
+            if isAwait then
+                let names, bind =
+                    match decl with
+                    | ForLet name -> [name], (fun value -> [SLet(name, Some value)])
+                    | ForConst name -> [name], (fun value -> [SConst(name, value)])
+                    | ForVar name -> [], (fun value -> [SVar(name, Some value)])
+                    | ForExisting name -> [], (fun value -> [SExpr(EAssign(EVar name, value))])
+                forAwaitStatement forSite labels names (tree source) bind body.Value
+            elif isOf then SForOf(decl,tree source,body.Value)
+            else SForIn(decl,tree source,body.Value))
     }
     match peek state with
     | TVar | TLet | TConst ->
         let kind = advance state
         let bind = declarationBinder state kind
         let finishClassic first = parseTask {
+            rejectClassic ()
             let mutable init = first
             if check state TComma then
                 let decls = ResizeArray()
@@ -3207,22 +3284,31 @@ and private parseFor state = parseProduction {
         if check state TLBrace || check state TLBracket then
             let site = (currentTokenInfo state).Offset
             let tmp = syntheticName "forOfValueTmp" site
-            bind tmp
+            if not isAwait then bind tmp
             let makeDecl n e = declaration kind n (Some e)
-            let! pattern = parseBindingPattern state bind
+            let names = ResizeArray<string>()
+            let! pattern = parseBindingPattern state (fun name ->
+                bind name
+                if isAwait && kind <> TVar && not (summarizing state) then names.Add name)
             if matchTok state TAssign then
+                rejectClassic ()
                 let! init = parseAssignment state
                 let decl = emitStmt state (fun () -> SSeq(bindingStatements state site makeDecl pattern (tree init)))
                 return! finishClassic decl
             else
-                let isOf = check state TOf
-                if not isOf then expect state TIn else advance state |> ignore
+                let isOf =
+                    if isAwait then readIterationOperator ()
+                    elif matchTok state TOf then true
+                    else expect state TIn; false
                 let! iterable = parseExpr state
                 expect state TRParen
                 let! body = parseStmt state
                 return emitStmt state (fun () ->
-                    let body = SBlock(bindingStatements state site makeDecl pattern (EVar tmp) @ [body.Value])
-                    if isOf then SForOf(ForVar tmp,tree iterable,body) else SForIn(ForVar tmp,tree iterable,body))
+                    let binding = bindingStatements state site makeDecl pattern
+                    if isAwait then forAwaitStatement forSite labels (List.ofSeq names) (tree iterable) binding body.Value
+                    else
+                        let body = SBlock(binding (EVar tmp) @ [body.Value])
+                        if isOf then SForOf(ForVar tmp,tree iterable,body) else SForIn(ForVar tmp,tree iterable,body))
         else
             let name = match tryConsumeIdent state with Some n -> n | None -> failAt state "Expected loop binding"
             bind name
@@ -3230,10 +3316,12 @@ and private parseFor state = parseProduction {
                 let decl = match kind with TVar -> ForVar name | TLet -> ForLet name | _ -> ForConst name
                 return! iteration decl
             else
+                rejectClassic ()
                 if kind = TConst && not (check state TAssign) then failAt state "const requires initializer"
                 let! init = parseOptionalAssignment state
                 return! finishClassic (emitStmt state (fun () -> declaration kind name init))
     | TSemi ->
+        rejectClassic ()
         advance state |> ignore
         return! parseForTail state None
     | TIdent name when checkAt state 1 TIn || checkAt state 1 TOf ->
@@ -3254,19 +3342,22 @@ and private parseFor state = parseProduction {
         | Shape(NameShape | MemberShape) -> ()
         | _ -> failAt state "Invalid left-hand side in for-in/for-of"
         let tmp = syntheticName "forHeadTmp" site
-        declareLexical state tmp
-        let isOf = advance state = TOf
+        if not isAwait then declareLexical state tmp
+        let isOf = readIterationOperator ()
         let! source = parseExpr state
         expect state TRParen
         let! body = parseStmt state
         return emitStmt state (fun () ->
-            let assign =
+            let assign value =
                 match tree target with
-                | EArray _ | EObject _ as pattern -> SSeq(assignmentStatements state site pattern (EVar tmp))
-                | node -> SExpr(EAssign(node, EVar tmp))
-            let body = SBlock [assign; body.Value]
-            if isOf then SForOf(ForLet tmp,tree source,body) else SForIn(ForLet tmp,tree source,body))
+                | EArray _ | EObject _ as pattern -> assignmentStatements state site pattern value
+                | node -> [SExpr(EAssign(node, value))]
+            if isAwait then forAwaitStatement forSite labels [] (tree source) assign body.Value
+            else
+                let body = SBlock(assign (EVar tmp) @ [body.Value])
+                if isOf then SForOf(ForLet tmp,tree source,body) else SForIn(ForLet tmp,tree source,body))
     | _ ->
+        rejectClassic ()
         let! init = parseExpr state
         expect state TSemi
         return! parseForTail state (Option.map (expressionStatement state) (tryTree init))
@@ -3361,9 +3452,9 @@ and private parseTryCatch state = parseTask {
 and private parseClassExpr state = parseTask {
     expect state TClass
     let name, anonymous =
-        match peek state with
-        | TIdent n -> advance state |> ignore; n, false
-        | _ -> syntheticName "classExprTmp" state.Tokens.[state.Pos-1].Offset, true
+        match tryConsumeClassName state with
+        | Some n -> n, false
+        | None -> syntheticName "classExprTmp" state.Tokens.[state.Pos-1].Offset, true
     let scoped = summarizing state
     if scoped then pushScope state false
     bindName state name
@@ -3382,7 +3473,7 @@ and private parseClassExpr state = parseTask {
 }
 and private parseClassDecl state = parseTask {
     expect state TClass
-    let name = match advance state with TIdent n -> n | _ -> failAt state "Expected class name"
+    let name = match tryConsumeClassName state with Some n -> n | None -> failAt state "Expected class name"
     registerLexical state name LexicalBinding
     bindVar state name
     let! stmts = parseClassBody state name (EString name)
@@ -3473,6 +3564,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
     let mutable generatorMethods: Set<string> = Set.empty
     let mutable generatorStaticMethods: Set<string> = Set.empty
     let mutable generatorComputedMethods: Set<int> = Set.empty
+    let mutable asyncComputedMethods: Set<int> = Set.empty
     // Which computed members are `static [expr]() {}`.
     let mutable staticComputedMethods: Set<int> = Set.empty
     // `constructor() {}` was written (an empty body is still an explicit constructor).
@@ -3516,9 +3608,6 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             check state TAsync && isUnescapedWord 5 (currentTokenInfo state) && startsModifiedMember () &&
             state.Tokens.[state.Pos].Line = state.Tokens.[state.Pos + 1].Line && matchTok state TAsync
         let isGenerator = matchTok state TStar
-        // Async generator methods are stage S6. Reject them rather than silently compiling
-        // something else.
-        if isGenerator && isAsync then failwith "async generator methods are not supported in class bodies"
         // Handle computed method names: [expr]() { ... }
         if peek state = TLBracket then
             let keyOffset = (currentTokenInfo state).Offset
@@ -3549,6 +3638,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
             let! parameters, body = methodBody memberStart
             if eager then
                 if isGenerator then generatorComputedMethods <- Set.add computedMethods.Length generatorComputedMethods
+                if isAsync then asyncComputedMethods <- Set.add computedMethods.Length asyncComputedMethods
                 if isStatic then staticComputedMethods <- Set.add computedMethods.Length staticComputedMethods
                 computedMethods <- computedMethods @ [(tree keyExpr, parameters, body)]
         elif not isAsync && not isGenerator && isAccessorPrefix (currentTokenInfo state) &&
@@ -3621,13 +3711,15 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                     // the class's) hidden storage, see Intrinsic.PrivateDefine.
                     let id = privateSymId.Value
                     let funcExpr =
-                        if isGenerator then EGeneratorFunction(None, parameters', body')
+                        if isGenerator && isAsync then EAsyncGeneratorFunction(None, parameters', body')
+                        elif isGenerator then EGeneratorFunction(None, parameters', body')
                         elif isAsync then EAsyncFunction(None, parameters', body')
                         else EFunction(None, parameters', body')
                     let kind = if isGetter then 1 elif isSetter then 2 else 0
                     if isStatic then privateStaticMethods <- privateStaticMethods @ [(id, kind, funcExpr)]
                     else privateInstanceMethods <- privateInstanceMethods @ [(id, kind, funcExpr)]
                 elif actualName = "constructor" then
+                    if isGenerator || isAsync then failAt state "A class constructor cannot be async or a generator"
                     constructorParams <- parameters'
                     constructorBody <- body'
                     hasExplicitConstructor <- true
@@ -3733,7 +3825,8 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 if not isGetter && not isSetter then
                     let body' = rewriteSuperInBodyWith inStatic body
                     let funcExpr =
-                        if generators.Contains name then EGeneratorFunction(None, parameters, body')
+                        if isAsyncMethod && generators.Contains name then EAsyncGeneratorFunction(None, parameters, body')
+                        elif generators.Contains name then EGeneratorFunction(None, parameters, body')
                         elif isAsyncMethod then EAsyncFunction(None, parameters, body')
                         else EFunction(None, parameters, body')
                     yield! memberGroup inStatic false (EString name) funcExpr EUndefined ]
@@ -3768,7 +3861,9 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 let inStatic = staticComputedMethods.Contains index
                 let body' = rewriteSuperInBodyWith inStatic body
                 let funcExpr =
-                    if generatorComputedMethods.Contains index then EGeneratorFunction(None, parameters, body')
+                    if generatorComputedMethods.Contains index && asyncComputedMethods.Contains index then EAsyncGeneratorFunction(None, parameters, body')
+                    elif generatorComputedMethods.Contains index then EGeneratorFunction(None, parameters, body')
+                    elif asyncComputedMethods.Contains index then EAsyncFunction(None, parameters, body')
                     else EFunction(None, parameters, body')
                 // Bit 3 (MemberKind.nameFromKey): the method takes its `name` from the
                 // computed key at runtime (SetFunctionName).
@@ -3970,7 +4065,7 @@ let parseDynamicFunction (name: string) (parameters: DynamicParameters) (body: s
     expect state TEof
     tree parsed
 
-let private parseSource defaultDefer inheritedStrict moduleUrl (input: string) : Program =
+let private parseSource defaultDefer inheritedStrict moduleUrl importBaseUrl (input: string) : Program =
     resetParserState ()
     let profile = System.Environment.GetEnvironmentVariable("JS_PARSER_PROFILE") = "1"
     let start = if profile then Stopwatch.GetTimestamp() else 0L
@@ -3986,6 +4081,9 @@ let private parseSource defaultDefer inheritedStrict moduleUrl (input: string) :
     if moduleUrl.IsSome then state.Declarations <- DeclarationRegion(null,null,true)
     state.Strict <- inheritedStrict || moduleUrl.IsSome
     let struct(program,_) = parseRun (parseStatementList state TEof true)
+    if moduleUrl.IsSome && state.SourceId >= 0 then
+        Js.Runtime.FuncTable.setSourceUrl state.SourceId moduleUrl.Value
+        Js.Runtime.FuncTable.setSourceImportBase state.SourceId importBaseUrl
     if profile then
         let parseDone = Stopwatch.GetTimestamp()
         let toUs ticks = ticks * 1000000L / Stopwatch.Frequency
@@ -4005,11 +4103,13 @@ let private parseSource defaultDefer inheritedStrict moduleUrl (input: string) :
         let metadata = intrinsicCall DefineData [EBuiltinCall("obj_create", [ENull]); EString "url"; EString moduleUrl.Value; EBool false]
         afterDirectives [SSyntheticDecl("%importMeta", metadata)] program
 
-let parsePage defaultDefer input = parseSource defaultDefer false ValueNone input
+let parsePage defaultDefer input = parseSource defaultDefer false ValueNone "" input
 
 let parse input = parsePage false input
 
-let parseEval inheritedStrict input = parseSource false inheritedStrict ValueNone input
+let parseEval inheritedStrict input = parseSource false inheritedStrict ValueNone "" input
 
-/// Import metadata is scoped to the source module, including inside nested functions.
-let parseModule url input = parseSource false true (ValueSome url) input
+/// Import metadata names the module, but an inline module resolves against the document base.
+let parseModuleWithImportBase url baseUrl input = parseSource false true (ValueSome url) baseUrl input
+
+let parseModule url input = parseModuleWithImportBase url url input

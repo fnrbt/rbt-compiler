@@ -23,6 +23,7 @@
 module Js.QuoteLang.ForOfRuntime
 
 open Microsoft.FSharp.Quotations
+module Float = Js.QuoteLang.Float
 module JsHeap = Js.QuoteLang.JsHeap
 module Layout = Js.QuoteLang.CoroutineLayout
 
@@ -61,16 +62,16 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     true
 
-        and intOrZero (value: JsHeap.Value) =
-            if JsHeap.kind value = JsHeap.ValueKind.number then
-                JsHeap.intValue value
-            else
-                0L
-
         and lengthOf (value: JsHeap.Value) =
-            let lengthValue = JsHeap.get value (JsHeap.nameLiteral "length")
-            let length = intOrZero lengthValue
-            if length > 0L then length else 0L
+            let lengthValue = JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "length")
+            if JsHeap.kind lengthValue <> JsHeap.ValueKind.number then 0L
+            else
+                let bits = JsHeap.float64Bits lengthValue
+                let exponent = (bits &&& 9218868437227405312L) >>> 52
+                if bits < 0L then 0L
+                elif exponent = 2047L && (bits &&& 4503599627370495L) <> 0L then 0L
+                elif exponent >= 1076L then 9007199254740991L
+                else Float.toInt bits
 
         and itemAt (arrayLike: JsHeap.Value) (index: int64) =
             JsHeap.getByValue arrayLike (JsHeap.int index)
@@ -489,6 +490,9 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                                 index <- index + 1L
                     else
                         let len = lengthOf source
+                        if len > 268435455L then
+                            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+                            JsHeap.throwValue (JsHeap.call1 ctor (JsHeap.undefined()) (JsHeap.stringLiteral "Invalid array length")) |> ignore
                         while index < len do
                             let value = itemAt source index
                             let mapped =

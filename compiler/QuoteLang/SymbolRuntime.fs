@@ -175,6 +175,14 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
         let toPrimitive = JsHeap.wellKnownSymbol 2L
         let toStringTag = JsHeap.wellKnownSymbol 3L
         let hasInstance = JsHeap.wellKnownSymbol 4L
+        let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+        let asyncIterator =
+            // The bootstrap installs Symbol again after the iterator intrinsics exist.
+            if JsHeap.kind intrinsics = JsHeap.ValueKind.array then
+                let symbol = createSymbolWithDescription (JsHeap.stringLiteral "Symbol.asyncIterator")
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncIteratorSymbol symbol |> ignore
+                symbol
+            else JsHeap.undefined()
 
         let symbolClass =
             JsClass.defineNamedClass<SymbolBrand, _>
@@ -191,6 +199,7 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "Symbol.prototype.valueOf")
                 symbolValueOf
             |> JsClass.defineStaticValue (JsHeap.nameLiteral "iterator") iterator
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "asyncIterator") asyncIterator
             |> JsClass.defineStaticValue (JsHeap.nameLiteral "toPrimitive") toPrimitive
             |> JsClass.defineStaticValue (JsHeap.nameLiteral "toStringTag") toStringTag
             |> JsClass.defineStaticValue (JsHeap.nameLiteral "hasInstance") hasInstance
@@ -210,6 +219,7 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue symbolToString (JsHeap.nameLiteral "Symbol.prototype.toString")) |> ignore
         // The well-known symbols are constants of Symbol: not writable, enumerable or configurable.
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "iterator") 0L |> ignore
+        JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "asyncIterator") 0L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "toPrimitive") 0L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "toStringTag") 0L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "hasInstance") 0L |> ignore

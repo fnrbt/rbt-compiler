@@ -236,8 +236,8 @@ type RuntimeContext =
     val mutable NameMapCapacity: int64           // [544:8] Native name interning map capacity
     val mutable CurrentNameSymbol: int64         // [552:8] Last named-property symbol operand
     val mutable ValidityCellLimit: int64          // [560:8] Byte size of the validity cell array (allocation limit)
-    val mutable Unused568: int64                  // [568:8] unused
-    val mutable Unused576: int64                  // [576:8] unused
+    [<Js.IR.StructLayout.TaggedValue>] val mutable RegexLegacyInput: int64 // [568:8] subject of RegExp.$1…$9
+    val mutable StackLimit: int64                 // [576:8] lowest RSP JS function entry may run at (0: no check)
     val mutable Unused584: int64                  // [584:8] unused
     val mutable Unused592: int64                  // [592:8] unused
     val mutable JsonParseNext: int64              // [600:8] next input offset from JSON parser helpers
@@ -415,6 +415,9 @@ module ContextOffsets =
     let NameMapCapacity = 544L
     let CurrentNameSymbol = 552L
     let ValidityCellLimit = 560L
+    let RegexLegacyInput = 568L
+    /// The baseline prologue throws RangeError below it (StackGuard, Compile.runWithHeapNamedCore).
+    let StackLimit = 576L
     let JsonParseNext = 600L
     let JsonParseSourceSlot = 608L
     let FetchResponseFactory = 616L
