@@ -4187,16 +4187,23 @@ let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.Mod
             let evaluateBody =
                 Js.Lang.Ast.SUseStrict ::
                 (importBindings @ body @ [Js.Lang.Ast.SReturn(Some namespaceObject)])
-            let evaluate = Js.Lang.Ast.EFunction(None, [], evaluateBody)
+            // Top-level await: the body is an async function, its namespace the promise's value.
+            let evaluate =
+                if m.HasTopLevelAwait then Js.Lang.Ast.EAsyncFunction(None, [], evaluateBody)
+                else Js.Lang.Ast.EFunction(None, [], evaluateBody)
             let cacheKey =
                 if idx = entryIndex && not cacheEntry then Js.Lang.Ast.EUndefined
                 else Js.Lang.Ast.EString m.Path
             let evalModule = Js.Lang.Ast.ECall(openModule, [cacheKey; evaluate])
+            let evalModule = if m.HasTopLevelAwait then Js.Lang.Ast.EAwait evalModule else evalModule
             if idx = entryIndex then Js.Lang.Ast.SReturn(Some evalModule)
             else Js.Lang.Ast.SSyntheticDecl(modVar idx, evalModule))
     // The graph's temporary namespace bindings belong to this evaluation, not to
     // the document's global environment or another later compiled graph.
-    let runGraph = Js.Lang.Ast.EFunction(None, [], Js.Lang.Ast.SUseStrict :: definitions)
+    let runGraph =
+        if modules |> List.exists (fun m -> m.HasTopLevelAwait) then
+            Js.Lang.Ast.EAsyncFunction(None, [], Js.Lang.Ast.SUseStrict :: definitions)
+        else Js.Lang.Ast.EFunction(None, [], Js.Lang.Ast.SUseStrict :: definitions)
     [Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.ECall(runGraph, [])))]
 
 /// Compile an ES module file (with import/export) through the module graph

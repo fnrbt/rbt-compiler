@@ -14,6 +14,8 @@ type ResolvedModule = {
     DefaultExport: Expr option                  // export default expr
     ReExportFrom: (string * (string * string) list) list  // (resolvedPath, [(localName, exportedName)])
     ReExportStar: string list                              // resolved paths for export * from
+    /// An `await` outside every function: the module body is evaluated as an async function.
+    HasTopLevelAwait: bool
 }
 
 /// Extract import metadata from a parsed module
@@ -100,6 +102,7 @@ let private resolveGraph resolve parse load entryPath entrySource =
     let enter path source =
         visiting.Add path |> ignore
         let ast = parse path source
+        let hasTopLevelAwait = Js.Lang.Parser.lastModuleHasTopLevelAwait
         let resolveEdge = resolve path
         let exports, defaultExport = extractExports ast
         let named, stars = extractReExports ast
@@ -109,6 +112,7 @@ let private resolveGraph resolve parse load entryPath entrySource =
             Exports = exports; DefaultExport = defaultExport
             ReExportFrom = named |> List.map (fun (s,n) -> resolveEdge s, n)
             ReExportStar = stars |> List.map resolveEdge
+            HasTopLevelAwait = hasTopLevelAwait
         }
         stack.Push { Module = m; Edges = (List.map fst m.Imports) @ (List.map fst m.ReExportFrom) @ m.ReExportStar }
     enter entryPath entrySource

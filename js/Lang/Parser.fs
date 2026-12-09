@@ -90,6 +90,11 @@ type ParserState = {
     mutable HasDirectEval: bool
     mutable UsesThis: bool
     mutable HasAwait: bool
+    /// Functions (of any kind) being parsed around the current token: 0 at the top level.
+    mutable FunctionDepth: int
+    /// Module code has an `await` (or `for await`) outside every function: the module is
+    /// evaluated as an async function (ModuleLoader, top-level await).
+    mutable TopLevelAwait: bool
     mutable DeferredBodies: int
     mutable DeferredBodyUnits: int
     mutable Strict: bool
@@ -229,7 +234,7 @@ let private createState tokens input lazyPreparse =
       ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null
       LazyPreparse = lazyPreparse; Scope = null; Header = null; Children = ResizeArray(); SavedChildren = Map.empty
       Declarations = DeclarationRegion(null,null,false)
-      Strict = false; HasDirectEval = false; UsesThis = false; HasAwait = false; DeferredBodies = 0; DeferredBodyUnits = 0
+      Strict = false; HasDirectEval = false; UsesThis = false; HasAwait = false; FunctionDepth = 0; TopLevelAwait = false; DeferredBodies = 0; DeferredBodyUnits = 0
       CoverPending = 0; CoverAllowed = false; GuardRecords = ResizeArray() }
 let create (tokens: TokenInfo list) = createState (Array.ofList tokens) "" false
 
@@ -575,6 +580,13 @@ let private validateParameterHeader state hasStrictDirective =
 
 /// Defaults and body share a parameter environment. A nested ordinary function
 /// owns its `arguments` and receiver; arrows inherit both from their creator.
+/// An `await` of module code outside every function makes the module async.
+let private noteAwait state =
+    if state.FunctionDepth = 0 && state.ModuleUrl.IsSome then state.TopLevelAwait <- true
+
+/// Whether the module the last parseModule call parsed has top-level await.
+let mutable lastModuleHasTopLevelAwait = false
+
 let private parseFunctionHeaderScope state name isArrow parse = parseTask {
     let outerHeader = state.Header
     state.Header <- ParameterHeader(name, isArrow)
@@ -586,7 +598,9 @@ let private parseFunctionHeaderScope state name isArrow parse = parseTask {
         if not isArrow then bindName state "arguments"
         state.UsesThis <- false
         state.HasAwait <- false
+    state.FunctionDepth <- state.FunctionDepth + 1
     let! result = parse()
+    state.FunctionDepth <- state.FunctionDepth - 1
     state.Header <- outerHeader
     if lightweight then
         popScope state |> List.iter (noteReference state)
@@ -1828,7 +1842,7 @@ and private parseUnaryPrefixed state = parseProduction {
         | TBitNot -> unary BitNot
         | TPlusPlus -> unary PreInc
         | TMinusMinus -> unary PreDec
-        | TAwait -> advance state |> ignore; add PrefixAwait
+        | TAwait -> advance state |> ignore; noteAwait state; add PrefixAwait
         | TDelete -> unary Delete
         | _ -> more <- false
     let! baseExpr =
@@ -3318,6 +3332,7 @@ and private parseFor state labels = parseProduction {
     let forSite = (currentTokenInfo state).Offset
     expect state TFor
     let isAwait = matchTok state TAwait
+    if isAwait then noteAwait state
     if isAwait && summarizing state then state.HasAwait <- true
     expect state TLParen
     let readIterationOperator () =
@@ -4172,6 +4187,7 @@ let private parseSource defaultDefer inheritedStrict moduleUrl importBaseUrl (in
     if moduleUrl.IsSome then state.Declarations <- DeclarationRegion(null,null,true)
     state.Strict <- inheritedStrict || moduleUrl.IsSome
     let struct(program,_) = parseRun (parseStatementList state TEof true)
+    lastModuleHasTopLevelAwait <- state.TopLevelAwait
     if moduleUrl.IsSome && state.SourceId >= 0 then
         Js.Runtime.FuncTable.setSourceUrl state.SourceId moduleUrl.Value
         Js.Runtime.FuncTable.setSourceImportBase state.SourceId importBaseUrl
