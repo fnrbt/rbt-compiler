@@ -96,6 +96,15 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if JsHeap.kind prefix = JsHeap.ValueKind.string then JsHeap.consoleLogValue prefix |> ignore
         JsHeap.consoleLogValue shown |> ignore
         JsHeap.consoleLogNewline() |> ignore
+        // Its stack, if it has one, on a line of its own the host keeps out of the page's
+        // console (`\u0001stack <stack>`, EngineVm.classifyConsoleLine).
+        if JsHeap.kind error = JsHeap.ValueKind.object then
+            let stack = JsHeap.getByStringInvokingAccessors error (JsHeap.stringLiteral "stack")
+            if JsHeap.hasException() then JsHeap.takeException() |> ignore
+            elif JsHeap.kind stack = JsHeap.ValueKind.string then
+                JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001stack ") |> ignore
+                JsHeap.consoleLogValue (if JsHeap.stringLength stack > 1000L then JsHeap.stringSlice stack 0L 1000L else stack) |> ignore
+                JsHeap.consoleLogNewline() |> ignore
         JsHeap.undefined()
     /// Report an uncaught exception on the VM window, including the script URL when known.
     /// The VM reports it to the host only if the ErrorEvent is not canceled.

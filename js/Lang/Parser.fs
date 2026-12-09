@@ -824,7 +824,8 @@ let private syntheticName (prefix: string) (n: int) : string =
 /// Parser-time AST queries share an explicit expression/statement work stack.
 /// ArgumentsQuery: a use of `arguments` or a direct eval (which may use it); ArgumentsNameQuery:
 /// a use of `arguments` itself (the early error of class field initializers and static blocks).
-type private AstQuery = ArgumentsQuery | ArgumentsNameQuery | AwaitQuery | SuspendQuery | DirectEvalQuery
+/// SuperQuery: a use of `super` (an arrow's included); SuperThisQuery: of `super` or `this`.
+type private AstQuery = ArgumentsQuery | ArgumentsNameQuery | AwaitQuery | SuspendQuery | DirectEvalQuery | SuperQuery | SuperThisQuery
 type private AstNode = ExprNode of Expr | StmtNode of Stmt
 type private AstQueryFrame =
     | QueryExpr of Expr
@@ -921,6 +922,9 @@ let private astContains query (root: AstQueryFrame) =
         | QueryExpr expr ->
             match expr with
             | EVar "arguments" when isArgs -> found <- true
+            | EVar "super" when query = SuperQuery || query = SuperThisQuery -> found <- true
+            | EThis when query = SuperThisQuery -> found <- true
+            | EAsyncArrowFunction(_, body) when query = SuperQuery || query = SuperThisQuery -> pushStmts body
             | ECall(EIntrinsic DirectEval, _) when query = ArgumentsQuery || query = DirectEvalQuery -> found <- true
             | EAwait _ when query = AwaitQuery || query = SuspendQuery -> found <- true
             | EYield _ | EYieldStar _ when query = SuspendQuery -> found <- true
@@ -956,6 +960,8 @@ let private astContains query (root: AstQueryFrame) =
                     match query with
                     | ArgumentsQuery | ArgumentsNameQuery -> span.UsesArguments
                     | DirectEvalQuery -> span.HasDirectEval
+                    | SuperQuery -> List.contains "super" span.References
+                    | SuperThisQuery -> List.contains "super" span.References || span.UsesThis
                     | _ -> span.HasAwait
             | SBlock stmts | SSeq stmts | SIteratorGuard(stmts, _) -> pushStmts stmts
             | SWith(e, stmts) -> pushStmts stmts; pushExpr e
@@ -1264,6 +1270,7 @@ and private parseTemplateLiteral state = parseTask {
 }
 
 and private parseObjectLiteral state = parseProduction {
+    let literalStart = state.Pos
     expect state TLBrace
     let properties = if summarizing state then null else ResizeArray<PropKey * Expr>()
     let mutable validPattern = true
@@ -1335,8 +1342,39 @@ and private parseObjectLiteral state = parseProduction {
         do! parseItem()
         if not (check state TRBrace) then expect state TComma
     expect state TRBrace
-    return buildAs state (PatternShape validPattern) (fun () -> EObject(List.ofSeq properties))
+    return buildAs state (PatternShape validPattern) (fun () ->
+        objectLiteralWithHome (syntheticName "objectHome" state.Tokens.[literalStart].Offset) (List.ofSeq properties))
 }
+
+/// An object literal whose methods use `super`: their [[HomeObject]] is the object. The literal
+/// becomes `((home) => home = { ... })()`, a binding of its own for each evaluation, and
+/// `super.x` in the methods reads from the home's prototype (rewriteClassSuper, as for a static
+/// class member). A literal with an `await` or `yield` outside its methods is left as it is (the
+/// arrow would take them from the function they belong to).
+and private objectLiteralWithHome (home: string) (props: (PropKey * Expr) list) : Expr =
+    let methodBody (value: Expr) =
+        match value with
+        | EFunction(_, _, (marker :: _ as body)) | EAsyncFunction(_, _, (marker :: _ as body))
+        | EGeneratorFunction(_, _, (marker :: _ as body)) | EAsyncGeneratorFunction(_, _, (marker :: _ as body))
+            when marker = FunctionInfo.methodStmt -> Some body
+        | _ -> None
+    let usesSuper =
+        props |> List.exists (fun (_, value) ->
+            match methodBody value with
+            | Some body -> astContains SuperQuery (QueryStmts body)
+            | None -> false)
+    if not usesSuper || astContains SuspendQuery (QueryProps props) then EObject props
+    else
+        let rewrite value =
+            let body () = rewriteClassSuper home true 0 (methodBody value).Value
+            match value with
+            | EFunction(name, parameters, _) when (methodBody value).IsSome -> EFunction(name, parameters, body ())
+            | EAsyncFunction(name, parameters, _) when (methodBody value).IsSome -> EAsyncFunction(name, parameters, body ())
+            | EGeneratorFunction(name, parameters, _) when (methodBody value).IsSome -> EGeneratorFunction(name, parameters, body ())
+            | EAsyncGeneratorFunction(name, parameters, _) when (methodBody value).IsSome -> EAsyncGeneratorFunction(name, parameters, body ())
+            | other -> other
+        let props = props |> List.map (fun (key, value) -> key, rewrite value)
+        ECall(EArrowFunction([home], [SReturn(Some(EAssign(EVar home, EObject props)))]), [])
 
 and private parseArrayLiteral state = parseProduction {
     expect state TLBracket
@@ -3552,6 +3590,16 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
     // Field initializers in declaration order, public and private: (target -> statement),
     // the target being `this` (instance) or the class (static).
     let mutable staticFields: (Expr -> Stmt) list = []
+    // A static field's value with `this` or `super` in it is evaluated as a static block is,
+    // in a function called with the class as `this` (`super` its parent's members).
+    let staticFieldValue (value: Expr) (target: Expr) =
+        if astContains SuperThisQuery (QueryExpr value) then
+            let body = [ SUseStrict; FunctionInfo.methodStmt; SReturn(Some value) ]
+            let body =
+                if parentClass.IsSome then rewriteClassSuper (syntheticName "classHome" state.Tokens.[classStart].Offset) true 0 body
+                else body
+            callWithThis (EFunction(None, [], body)) target []
+        else value
     let mutable instanceFields: (Expr -> Stmt) list = []
     let mutable computedMethods: (Expr * string list * Stmt list) list = []
     // Computed accessors (`get [expr]() {}`): (key, getter, static, parameters, body).
@@ -3696,7 +3744,8 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 // assigned: it replaces the class's own non-writable `name` / `length`.
                 let init =
                     match privateSymId with
-                    | None when isStatic -> fun (target: Expr) -> SExpr(intrinsicCall DefineData [target; EString actualName; value; EBool false])
+                    | None when isStatic -> fun (target: Expr) -> SExpr(intrinsicCall DefineData [target; EString actualName; staticFieldValue value target; EBool false])
+                    | Some id when isStatic -> fun (target: Expr) -> SExpr(intrinsicCall PrivateDefine [target; EVar(privateNameBinding id); staticFieldValue value target; EBool false])
                     | _ -> init
                 if isStatic then staticFields <- staticFields @ [init]
                 else instanceFields <- instanceFields @ [init]

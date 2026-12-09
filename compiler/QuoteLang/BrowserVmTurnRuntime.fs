@@ -51,6 +51,14 @@ let private turnQuotation
             JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001uncaught \u0001") |> ignore
             JsHeap.consoleLogValue shown |> ignore
             JsHeap.consoleLogNewline() |> ignore
+            // Its stack, as ThinDomRuntime noteUncaughtWith writes it.
+            if JsHeap.kind error = JsHeap.ValueKind.object then
+                let stack = JsHeap.getByStringInvokingAccessors error (JsHeap.stringLiteral "stack")
+                if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                elif JsHeap.kind stack = JsHeap.ValueKind.string then
+                    JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001stack ") |> ignore
+                    JsHeap.consoleLogValue (if JsHeap.stringLength stack > 1000L then JsHeap.stringSlice stack 0L 1000L else stack) |> ignore
+                    JsHeap.consoleLogNewline() |> ignore
             JsHeap.undefined()
         let reportPendingError () =
             if JsHeap.hasException() then
