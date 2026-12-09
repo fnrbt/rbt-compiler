@@ -200,6 +200,33 @@ let uriGlobalsQuotation : Expr<JsHeap.Value> =
         and unescapeFn (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             unescapeString (JsHeap.toString value)
 
+        /// Annex B escape: A-Z a-z 0-9 and @*_+-./ stay; a code unit below 256 becomes %XX,
+        /// any other %uXXXX (upper-case hex).
+        and escapeString (str: JsHeap.Value) =
+            let len = JsHeap.stringLength str
+            let mutable out = emptyString()
+            let mutable i = 0L
+            while i < len do
+                let code = JsHeap.stringCharCodeAt str i
+                if isAlphaNum code || code = 64L || code = 42L || code = 95L || code = 43L
+                   || code = 45L || code = 46L || code = 47L then
+                    out <- appendCodeUnit out code
+                elif code < 256L then
+                    out <- JsHeap.concat out (byteToPercent code)
+                else
+                    out <-
+                        JsHeap.concat
+                            (JsHeap.concat (JsHeap.concat out (JsHeap.stringLiteral "%u")) (byteToHex ((code >>> 8) &&& 255L)))
+                            (byteToHex (code &&& 255L))
+                i <- i + 1L
+            out
+
+        and byteToHex (b: int64) =
+            JsHeap.concat (hexDigit ((b >>> 4) &&& 15L)) (hexDigit (b &&& 15L))
+
+        and escapeFn (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            escapeString (JsHeap.toString value)
+
         defineGlobal
             (JsHeap.nameLiteral "encodeURIComponent")
             (JsHeap.functionValue encodeURIComponentFn (JsHeap.nameLiteral "encodeURIComponent"))
@@ -219,6 +246,10 @@ let uriGlobalsQuotation : Expr<JsHeap.Value> =
         defineGlobal
             (JsHeap.nameLiteral "unescape")
             (JsHeap.functionValue unescapeFn (JsHeap.nameLiteral "unescape"))
+        |> ignore
+        defineGlobal
+            (JsHeap.nameLiteral "escape")
+            (JsHeap.functionValue escapeFn (JsHeap.nameLiteral "escape"))
         |> ignore
         JsHeap.int 0L
     @>
