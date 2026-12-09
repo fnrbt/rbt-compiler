@@ -3376,6 +3376,22 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             else
                 JsHeap.stringLiteral "allowed-muted"
 
+    /// navigator.sendBeacon: a keepalive POST through fetch whose outcome nobody sees; true
+    /// means "queued" (analytics scripts call it on unload and on every event batch).
+    let navigatorSendBeacon (_thisArg: JsHeap.Value) (url: JsHeap.Value) (data: JsHeap.Value) =
+        let fetchFn = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "fetch")
+        if isFunction fetchFn then
+            let init = JsHeap.newObject()
+            JsHeap.set init (JsHeap.nameLiteral "method") (JsHeap.stringLiteral "POST") |> ignore
+            JsHeap.set init (JsHeap.nameLiteral "keepalive") (JsHeap.bool true) |> ignore
+            if usable data then JsHeap.set init (JsHeap.nameLiteral "body") data |> ignore
+            let pending = JsHeap.call2 fetchFn (JsHeap.globalThis()) (JsHeap.toString url) init
+            if isObjectLike pending then
+                let catchFn = JsHeap.get pending (JsHeap.nameLiteral "catch")
+                if isFunction catchFn then
+                    JsHeap.call1 catchFn pending (JsHeap.functionValue noop1 (JsHeap.nameLiteral "sendBeacon.ignore")) |> ignore
+        JsHeap.bool true
+
     let mediaCapabilitiesDecodingInfo (_thisArg: JsHeap.Value) (config: JsHeap.Value) =
         let supportedTrack (track: JsHeap.Value) =
             if isObjectLike track then
@@ -4301,6 +4317,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             JsObjectDef.data (JsHeap.nameLiteral "mediaCapabilities") mediaCapabilitiesObj
             JsObjectDef.namedMethod (JsHeap.nameLiteral "getBattery") (JsHeap.nameLiteral "Navigator.getBattery") navigatorGetBattery
             JsObjectDef.namedMethod (JsHeap.nameLiteral "getAutoplayPolicy") (JsHeap.nameLiteral "Navigator.getAutoplayPolicy") navigatorGetAutoplayPolicy
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "sendBeacon") (JsHeap.nameLiteral "Navigator.sendBeacon") navigatorSendBeacon
         ]
         |> JsObjectDef.value
     publish (JsHeap.nameLiteral "navigator") navigatorObj |> ignore
