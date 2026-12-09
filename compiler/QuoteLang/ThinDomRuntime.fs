@@ -2239,6 +2239,17 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentAnchorsGetter (thisArg: JsHeap.Value) =
         documentTagCollection thisArg (JsHeap.stringLiteral "a")
 
+    let documentElementFromPoint (_thisArg: JsHeap.Value) (x: JsHeap.Value) (y: JsHeap.Value) =
+        vmCall2 (JsHeap.nameLiteral "elementFromPoint") x y
+    /// The hit element and its ancestors, innermost first (CSSOM View elementsFromPoint, without
+    /// the other boxes painted under the point).
+    let documentElementsFromPoint (thisArg: JsHeap.Value) (x: JsHeap.Value) (y: JsHeap.Value) =
+        let result = JsHeap.newArray 0L
+        let mutable current = documentElementFromPoint thisArg x y
+        while isObjectLike current && nodeKindValue current = 1L do
+            JsHeap.arrayPush result current |> ignore
+            current <- parentNodeGetter current
+        result
     let documentHasFocus (_thisArg: JsHeap.Value) =
         JsHeap.bool false
 
@@ -2324,6 +2335,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "Document.contains") documentContains
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasFocus") (JsHeap.nameLiteral "Document.hasFocus") documentHasFocus
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "elementFromPoint") (JsHeap.nameLiteral "Document.elementFromPoint") documentElementFromPoint
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "elementsFromPoint") (JsHeap.nameLiteral "Document.elementsFromPoint") documentElementsFromPoint
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState") (JsHeap.functionValue documentReadyStateGetter (JsHeap.nameLiteral "Document.readyState.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hidden") (JsHeap.functionValue documentHiddenGetter (JsHeap.nameLiteral "Document.hidden.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "visibilityState") (JsHeap.functionValue documentVisibilityStateGetter (JsHeap.nameLiteral "Document.visibilityState.get")) true true
