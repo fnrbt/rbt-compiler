@@ -15496,7 +15496,10 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                                     if mapTag = dynMapTag then
                                         if load64i perfEnabledAddr <> 0L then
                                             store64i dynMapGetFlagsObjGetPropFlagsCounterAddr (load64i dynMapGetFlagsObjGetPropFlagsCounterAddr + 1L) |> ignore
-                                        let mapFlags = objDynMapGetFlags obj liveNameStr
+                                        // The map belongs to absPtr: the object itself, or the
+                                        // companion of a function / array (objDynMapGetFlags
+                                        // reads only an object's or a large array's map).
+                                        let mapFlags = objDynMapGetFlags (Val (int32 (absPtr - QMarkers.heapBase()))) liveNameStr
                                         if mapFlags >= 0L then int64 (mkSmi (int32 mapFlags))
                                         else int64 (mkSmi (-1))
                                     else

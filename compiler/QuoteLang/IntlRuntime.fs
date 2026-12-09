@@ -301,7 +301,32 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             storeLocale target locales |> ignore
             JsHeap.set target (JsHeap.nameLiteral "__numeric")
                 (optionString options (JsHeap.nameLiteral "numeric") (JsHeap.stringLiteral "always")) |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__style")
+                (optionString options (JsHeap.nameLiteral "style") (JsHeap.stringLiteral "long")) |> ignore
             target
+
+        // English short / narrow unit labels (CLDR): "13 hr. ago", "13h ago". Undefined for a
+        // unit without one (the long form is used).
+        and relativeUnitShort (unit: JsHeap.Value) (plural: bool) =
+            if sameString unit (JsHeap.stringLiteral "year") then JsHeap.stringLiteral "yr."
+            elif sameString unit (JsHeap.stringLiteral "quarter") then (if plural then JsHeap.stringLiteral "qtrs." else JsHeap.stringLiteral "qtr.")
+            elif sameString unit (JsHeap.stringLiteral "month") then JsHeap.stringLiteral "mo."
+            elif sameString unit (JsHeap.stringLiteral "week") then JsHeap.stringLiteral "wk."
+            elif sameString unit (JsHeap.stringLiteral "hour") then JsHeap.stringLiteral "hr."
+            elif sameString unit (JsHeap.stringLiteral "minute") then JsHeap.stringLiteral "min."
+            elif sameString unit (JsHeap.stringLiteral "second") then JsHeap.stringLiteral "sec."
+            else JsHeap.undefined()
+
+        and relativeUnitNarrow (unit: JsHeap.Value) =
+            if sameString unit (JsHeap.stringLiteral "year") then JsHeap.stringLiteral "y"
+            elif sameString unit (JsHeap.stringLiteral "quarter") then JsHeap.stringLiteral "q"
+            elif sameString unit (JsHeap.stringLiteral "month") then JsHeap.stringLiteral "mo"
+            elif sameString unit (JsHeap.stringLiteral "week") then JsHeap.stringLiteral "w"
+            elif sameString unit (JsHeap.stringLiteral "day") then JsHeap.stringLiteral "d"
+            elif sameString unit (JsHeap.stringLiteral "hour") then JsHeap.stringLiteral "h"
+            elif sameString unit (JsHeap.stringLiteral "minute") then JsHeap.stringLiteral "m"
+            elif sameString unit (JsHeap.stringLiteral "second") then JsHeap.stringLiteral "s"
+            else JsHeap.undefined()
 
         // The unit without a plural "s" ("days" -> "day").
         and singularUnit (unit: JsHeap.Value) =
@@ -341,10 +366,17 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 let magnitude = if past then Float.sub zero bits else bits
                 let amount = JsHeap.numberFromFloat64Bits magnitude
                 let count = JsHeap.toString amount
-                let unitText =
-                    if sameString (pluralCategory false amount) (JsHeap.stringLiteral "one") then unit
-                    else JsHeap.concat unit (JsHeap.stringLiteral "s")
-                let phrase = JsHeap.concat (JsHeap.concat count (JsHeap.stringLiteral " ")) unitText
+                let plural = not (sameString (pluralCategory false amount) (JsHeap.stringLiteral "one"))
+                let style = JsHeap.get thisArg (JsHeap.nameLiteral "__style")
+                let narrow = if sameString style (JsHeap.stringLiteral "narrow") then relativeUnitNarrow unit else JsHeap.undefined()
+                let short =
+                    if sameString style (JsHeap.stringLiteral "short") || sameString style (JsHeap.stringLiteral "narrow") then relativeUnitShort unit plural
+                    else JsHeap.undefined()
+                let unitText = if plural then JsHeap.concat unit (JsHeap.stringLiteral "s") else unit
+                let phrase =
+                    if usable narrow then JsHeap.concat count narrow
+                    elif usable short then JsHeap.concat (JsHeap.concat count (JsHeap.stringLiteral " ")) short
+                    else JsHeap.concat (JsHeap.concat count (JsHeap.stringLiteral " ")) unitText
                 if past then JsHeap.concat phrase (JsHeap.stringLiteral " ago")
                 else JsHeap.concat (JsHeap.stringLiteral "in ") phrase
 

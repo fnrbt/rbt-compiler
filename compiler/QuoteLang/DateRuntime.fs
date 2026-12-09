@@ -185,6 +185,9 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             if a < 0L || b < 0L || c < 0L || d < 0L then invalidDateSentinel()
             else ((a * 10L + b) * 10L + c) * 10L + d
 
+        and fractionDigitsEnd (text: JsHeap.Value) (index: int64) =
+            if index < JsHeap.stringLength text && digitAt text index >= 0L then fractionDigitsEnd text (index + 1L) else index
+
         and parseTimezoneOffsetMs (text: JsHeap.Value) (index: int64) =
             let len = JsHeap.stringLength text
             if index >= len then
@@ -193,11 +196,13 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
                 let marker = codeAtOr text index 0L
                 if marker = 90L then
                     0L
-                elif (marker = 43L || marker = 45L)
-                     && index + 5L < len
-                     && codeAtOr text (index + 3L) 0L = 58L then
+                elif (marker = 43L || marker = 45L) && index + 2L < len then
+                    // +HH:MM, +HHMM or +HH
                     let hours = parse2 text (index + 1L)
-                    let minutes = parse2 text (index + 4L)
+                    let minutes =
+                        if index + 3L >= len then 0L
+                        elif codeAtOr text (index + 3L) 0L = 58L then parse2 text (index + 4L)
+                        else parse2 text (index + 3L)
                     if hours = invalidDateSentinel() || minutes = invalidDateSentinel()
                        || hours > 23L || minutes > 59L then
                         invalidDateSentinel()
@@ -219,22 +224,29 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
                 if year = invalidDateSentinel() || month = invalidDateSentinel() || day = invalidDateSentinel() then
                     invalidDateSentinel()
                 else
-                    let hasTime = len >= 19L && (codeAtOr text 10L 0L = 84L || codeAtOr text 10L 0L = 32L)
+                    // THH:MM, then :SS, then a fraction of any length (milliseconds from its first
+                    // three digits), then the zone.
+                    let hasTime = len >= 16L && (codeAtOr text 10L 0L = 84L || codeAtOr text 10L 0L = 32L)
+                                  && codeAtOr text 13L 0L = 58L
+                    let hasSeconds = hasTime && len >= 19L && codeAtOr text 16L 0L = 58L
                     let hour = if hasTime then parse2 text 11L else 0L
                     let minute = if hasTime then parse2 text 14L else 0L
-                    let second = if hasTime then parse2 text 17L else 0L
+                    let second = if hasSeconds then parse2 text 17L else 0L
+                    let hasFraction = hasSeconds && len >= 21L && codeAtOr text 19L 0L = 46L && digitAt text 20L >= 0L
+                    let fractionEnd = if hasFraction then fractionDigitsEnd text 20L else 0L
                     let millis =
-                        if hasTime && len >= 23L && codeAtOr text 19L 0L = 46L then
-                            parse3 text 20L
+                        if hasFraction then
+                            let d1 = digitAt text 20L
+                            let d2 = if fractionEnd > 21L then digitAt text 21L else 0L
+                            let d3 = if fractionEnd > 22L then digitAt text 22L else 0L
+                            d1 * 100L + d2 * 10L + d3
                         else
                             0L
                     let zoneIndex =
-                        if hasTime && len >= 23L && codeAtOr text 19L 0L = 46L then
-                            23L
-                        elif hasTime then
-                            19L
-                        else
-                            10L
+                        if hasFraction then fractionEnd
+                        elif hasSeconds then 19L
+                        elif hasTime then 16L
+                        else 10L
                     let zoneOffset = parseTimezoneOffsetMs text zoneIndex
                     if month < 1L || month > 12L || day < 1L || day > 31L
                        || hour = invalidDateSentinel() || minute = invalidDateSentinel()
