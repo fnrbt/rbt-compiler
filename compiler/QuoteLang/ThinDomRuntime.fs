@@ -1850,9 +1850,38 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let elementHasAttributeNS (thisArg: JsHeap.Value) (_ns: JsHeap.Value) (localName: JsHeap.Value) =
         elementHasAttribute thisArg (localNameFromQualifiedName localName)
 
+    /// Give a host's shadow root node its JS face: prototype, host and mode.
+    let adoptShadowRoot (host: JsHeap.Value) (shadowRoot: JsHeap.Value) (normalizedMode: JsHeap.Value) =
+        if isObjectLike shadowRoot then JsHeap.setPrototype shadowRoot shadowRootProtoValue |> ignore
+        JsHeap.hiddenSet host JsHeap.HiddenSlot.shadowRoot shadowRoot |> ignore
+        JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowHost host |> ignore
+        JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowMode normalizedMode |> ignore
+        JsObjectDef.ofValue<ThinShadowRootBrand> shadowRoot
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "host") host false true true
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "mode") normalizedMode false true true
+        |> JsObjectDef.value
+        |> ignore
+
+    /// The host's shadow root as the JS layer knows it; a root the parser attached
+    /// (declarative shadow DOM) is adopted on first sight.
+    let knownShadowRoot (host: JsHeap.Value) =
+        let known = JsHeap.hiddenGet host JsHeap.HiddenSlot.shadowRoot
+        if usable known then known
+        else
+            let parsed = vmNode (vmCall1 (JsHeap.nameLiteral "shadowRootOf") host)
+            if usable parsed then
+                let mode = vmCall1 (JsHeap.nameLiteral "shadowRootMode") parsed
+                let normalizedMode =
+                    if stringValueEquals mode (JsHeap.stringLiteral "closed") then mode else JsHeap.stringLiteral "open"
+                adoptShadowRoot host parsed normalizedMode
+                parsed
+            else known
+
     let elementAttachShadow (thisArg: JsHeap.Value) (init: JsHeap.Value) =
-        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowRoot
+        let existing = knownShadowRoot thisArg
         if usable existing then
+            // A declarative root is handed over emptied (HTML: attachShadow on its host).
+            vmCall1 (JsHeap.nameLiteral "takeOverDeclarativeShadow") thisArg |> ignore
             existing
         else
             let rawMode =
@@ -1864,19 +1893,11 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 if stringValueEquals mode (JsHeap.stringLiteral "closed") then mode else JsHeap.stringLiteral "open"
             let shadowRoot =
                 vmNode (vmCall2 (JsHeap.nameLiteral "attachShadow") thisArg normalizedMode)
-            if isObjectLike shadowRoot then JsHeap.setPrototype shadowRoot shadowRootProtoValue |> ignore
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.shadowRoot shadowRoot |> ignore
-            JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowHost thisArg |> ignore
-            JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowMode normalizedMode |> ignore
-            JsObjectDef.ofValue<ThinShadowRootBrand> shadowRoot
-            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "host") thisArg false true true
-            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "mode") normalizedMode false true true
-            |> JsObjectDef.value
-            |> ignore
+            adoptShadowRoot thisArg shadowRoot normalizedMode
             shadowRoot
 
     let elementShadowRootGetter (thisArg: JsHeap.Value) =
-        let root = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowRoot
+        let root = knownShadowRoot thisArg
         if usable root then
             let mode = JsHeap.hiddenGet root JsHeap.HiddenSlot.shadowMode
             if stringValueEquals mode (JsHeap.stringLiteral "closed") then JsHeap.null_() else root
