@@ -3732,6 +3732,14 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             JsObjectDef.namedMethod (JsHeap.nameLiteral "isScriptURL") (JsHeap.nameLiteral "trustedTypes.isScriptURL") trustedTypesIsTypedValue
         ]
         |> JsObjectDef.value
+        |> fun factory ->
+            // The policies here give plain strings, so the empty TrustedHTML / TrustedScript are "".
+            // Lit sets boolean attributes to trustedTypes.emptyScript when trustedTypes exists:
+            // without it they read "undefined" (reddit's search box).
+            JsHeap.defineOwnData factory (JsHeap.nameLiteral "emptyHTML") (JsHeap.stringLiteral "") |> ignore
+            JsHeap.defineOwnData factory (JsHeap.nameLiteral "emptyScript") (JsHeap.stringLiteral "") |> ignore
+            JsHeap.defineOwnData factory (JsHeap.nameLiteral "defaultPolicy") (JsHeap.null_()) |> ignore
+            factory
 
     let mediaQueryAddListener (thisArg: JsHeap.Value) (listener: JsHeap.Value) =
         let listeners = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaQueryListeners
