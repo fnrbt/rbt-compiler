@@ -1333,7 +1333,36 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                             i <- i + 1L
             pairs
 
-        and writeFetchMessage (requestId: int64) (url: JsHeap.Value) (methodText: JsHeap.Value) (headerInit: JsHeap.Value) (bodyText: JsHeap.Value) =
+        /// Fetch "extract a body": [the body to send, its Content-Type ("" for none)]. A string
+        /// is text/plain, URLSearchParams its serialization; a Blob or FormData is turned into
+        /// bytes by the DOM (extractBody); buffers are sent as they are.
+        and extractRequestBody (bodyValue: JsHeap.Value) =
+            let result = JsHeap.newArray 0L
+            if JsHeap.kind bodyValue = JsHeap.ValueKind.string then
+                JsHeap.arrayPush result bodyValue |> ignore
+                JsHeap.arrayPush result (JsHeap.stringLiteral "text/plain;charset=UTF-8") |> ignore
+                result
+            elif not (isObjectLike bodyValue) then
+                JsHeap.arrayPush result bodyValue |> ignore
+                JsHeap.arrayPush result (JsHeap.stringLiteral "") |> ignore
+                result
+            elif JsHeap.kind (JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.urlSearchParamsEntries) = JsHeap.ValueKind.array then
+                JsHeap.arrayPush result (JsHeap.toString bodyValue) |> ignore
+                JsHeap.arrayPush result (JsHeap.stringLiteral "application/x-www-form-urlencoded;charset=UTF-8") |> ignore
+                result
+            else
+                let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
+                let extract =
+                    if JsHeap.kind operations = JsHeap.ValueKind.object then JsHeap.get operations (JsHeap.nameLiteral "extractBody")
+                    else JsHeap.undefined()
+                let extracted = if isFunction extract then JsHeap.call1 extract operations bodyValue else JsHeap.null_()
+                if JsHeap.kind extracted = JsHeap.ValueKind.array then extracted
+                else
+                    JsHeap.arrayPush result bodyValue |> ignore
+                    JsHeap.arrayPush result (JsHeap.stringLiteral "") |> ignore
+                    result
+
+        and writeFetchMessage (requestId: int64) (url: JsHeap.Value) (methodText: JsHeap.Value) (headerInit: JsHeap.Value) (bodyText: JsHeap.Value) (implicitType: JsHeap.Value) =
             let request = HostFetch.requestId requestId
             let builder = HostBuffer.beginBuilder()
             let mutable bodyChainId = 0L
@@ -1345,6 +1374,16 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 let target = JsHeap.call1 resolve operations url
                 ok <- writeMessageField builder target
             let headers = collectHeaderPairs headerInit
+            if JsHeap.kind implicitType = JsHeap.ValueKind.string && JsHeap.stringLength implicitType > 0L then
+                let contentTypeName = JsHeap.stringLiteral "content-type"
+                let mutable present = false
+                let mutable j = 0L
+                while j < JsHeap.arrayLength headers do
+                    if JsHeap.strictEquals (lowerName (JsHeap.arrayGetIndex headers j)) contentTypeName = JsHeap.bool true then present <- true
+                    j <- j + 2L
+                if not present then
+                    JsHeap.arrayPush headers contentTypeName |> ignore
+                    JsHeap.arrayPush headers implicitType |> ignore
             let count = JsHeap.arrayLength headers / 2L
             if ok <> 0L then ok <- writeMessageLine builder (JsHeap.toString (JsHeap.int count))
             let mutable i = 0L
@@ -1433,7 +1472,10 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let id = nextFetchId()
             JsHeap.set entry (JsHeap.nameLiteral "url") url |> ignore
             JsHeap.setByValue (fetchPending()) (JsHeap.int id) entry |> ignore
-            if writeFetchMessage id url methodText headerInit bodyText then
+            let extracted = if isUndefinedOrNull bodyText then JsHeap.null_() else extractRequestBody bodyText
+            let sendBody = if isUndefinedOrNull bodyText then bodyText else JsHeap.arrayGetIndex extracted 0L
+            let implicitType = if isUndefinedOrNull bodyText then JsHeap.stringLiteral "" else JsHeap.arrayGetIndex extracted 1L
+            if writeFetchMessage id url methodText headerInit sendBody implicitType then
                 JsHeap.null_()
             else
                 JsHeap.setByValue (fetchPending()) (JsHeap.int id) (JsHeap.undefined()) |> ignore
@@ -2156,7 +2198,36 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                             i <- i + 1L
             pairs
 
-        and writeFetchMessage (requestId: int64) (url: JsHeap.Value) (methodText: JsHeap.Value) (headerInit: JsHeap.Value) (bodyText: JsHeap.Value) =
+        /// Fetch "extract a body": [the body to send, its Content-Type ("" for none)]. A string
+        /// is text/plain, URLSearchParams its serialization; a Blob or FormData is turned into
+        /// bytes by the DOM (extractBody); buffers are sent as they are.
+        and extractRequestBody (bodyValue: JsHeap.Value) =
+            let result = JsHeap.newArray 0L
+            if JsHeap.kind bodyValue = JsHeap.ValueKind.string then
+                JsHeap.arrayPush result bodyValue |> ignore
+                JsHeap.arrayPush result (JsHeap.stringLiteral "text/plain;charset=UTF-8") |> ignore
+                result
+            elif not (isObjectLike bodyValue) then
+                JsHeap.arrayPush result bodyValue |> ignore
+                JsHeap.arrayPush result (JsHeap.stringLiteral "") |> ignore
+                result
+            elif JsHeap.kind (JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.urlSearchParamsEntries) = JsHeap.ValueKind.array then
+                JsHeap.arrayPush result (JsHeap.toString bodyValue) |> ignore
+                JsHeap.arrayPush result (JsHeap.stringLiteral "application/x-www-form-urlencoded;charset=UTF-8") |> ignore
+                result
+            else
+                let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
+                let extract =
+                    if JsHeap.kind operations = JsHeap.ValueKind.object then JsHeap.get operations (JsHeap.nameLiteral "extractBody")
+                    else JsHeap.undefined()
+                let extracted = if isFunction extract then JsHeap.call1 extract operations bodyValue else JsHeap.null_()
+                if JsHeap.kind extracted = JsHeap.ValueKind.array then extracted
+                else
+                    JsHeap.arrayPush result bodyValue |> ignore
+                    JsHeap.arrayPush result (JsHeap.stringLiteral "") |> ignore
+                    result
+
+        and writeFetchMessage (requestId: int64) (url: JsHeap.Value) (methodText: JsHeap.Value) (headerInit: JsHeap.Value) (bodyText: JsHeap.Value) (implicitType: JsHeap.Value) =
             let request = HostFetch.requestId requestId
             let builder = HostBuffer.beginBuilder()
             let mutable bodyChainId = 0L
@@ -2168,6 +2239,16 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 let target = JsHeap.call1 resolve operations url
                 ok <- writeMessageField builder target
             let headers = collectHeaderPairs headerInit
+            if JsHeap.kind implicitType = JsHeap.ValueKind.string && JsHeap.stringLength implicitType > 0L then
+                let contentTypeName = JsHeap.stringLiteral "content-type"
+                let mutable present = false
+                let mutable j = 0L
+                while j < JsHeap.arrayLength headers do
+                    if JsHeap.strictEquals (lowerName (JsHeap.arrayGetIndex headers j)) contentTypeName = JsHeap.bool true then present <- true
+                    j <- j + 2L
+                if not present then
+                    JsHeap.arrayPush headers contentTypeName |> ignore
+                    JsHeap.arrayPush headers implicitType |> ignore
             let count = JsHeap.arrayLength headers / 2L
             if ok <> 0L then ok <- writeMessageLine builder (JsHeap.toString (JsHeap.int count))
             let mutable i = 0L
@@ -2266,7 +2347,10 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let id = nextFetchId()
             JsHeap.set entry (JsHeap.nameLiteral "url") url |> ignore
             JsHeap.setByValue (fetchPending()) (JsHeap.int id) entry |> ignore
-            if writeFetchMessage id url methodText headerInit bodyText then
+            let extracted = if isUndefinedOrNull bodyText then JsHeap.null_() else extractRequestBody bodyText
+            let sendBody = if isUndefinedOrNull bodyText then bodyText else JsHeap.arrayGetIndex extracted 0L
+            let implicitType = if isUndefinedOrNull bodyText then JsHeap.stringLiteral "" else JsHeap.arrayGetIndex extracted 1L
+            if writeFetchMessage id url methodText headerInit sendBody implicitType then
                 JsHeap.null_()
             else
                 JsHeap.setByValue (fetchPending()) (JsHeap.int id) (JsHeap.undefined()) |> ignore
@@ -2385,7 +2469,12 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set init (JsHeap.nameLiteral "statusText") (if status >= 200L && status < 300L then JsHeap.stringLiteral "OK" else JsHeap.stringLiteral "Error") |> ignore
             JsHeap.set init (JsHeap.nameLiteral "url") url |> ignore
             JsHeap.set init (JsHeap.nameLiteral "headers") headers |> ignore
-            let responseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")
+            // The intrinsic Response (captured at install), not window.Response: a page may
+            // replace that (reddit wraps it in a Proxy), and fetch never calls it.
+            let intrinsicCtor = JsHeap.get (fetchRoot()) (JsHeap.nameLiteral "intrinsicResponse")
+            let responseCtor =
+                if isFunction intrinsicCtor then intrinsicCtor
+                else JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")
             let response =
                 if isFunction responseCtor then
                     construct2 responseCtor (JsHeap.stringLiteral "") init
@@ -2519,6 +2608,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 typeErrorText (JsHeap.stringLiteral "Promise is unavailable")
 
         let state = ensureFetchState()
+        JsHeap.set state (JsHeap.nameLiteral "intrinsicResponse") (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")) |> ignore
         let fetchValue = JsHeap.functionValue fetchEntrypoint (JsHeap.nameLiteral "fetch")
         publishReplace (JsHeap.nameLiteral "fetch") fetchValue |> ignore
         HostFetch.setCompleteHandler (JsHeap.functionValue browserFetchComplete (JsHeap.nameLiteral "__browserFetchComplete")) |> ignore

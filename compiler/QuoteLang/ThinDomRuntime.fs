@@ -4266,17 +4266,25 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.value
     |> ignore
 
-    let historyObj =
-        JsObjectDef.defineDefault<ThinHistoryBrand> [
-            JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 1L)
-            JsObjectDef.data (JsHeap.nameLiteral "state") (JsHeap.null_())
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "back") (JsHeap.nameLiteral "History.back") historyBack
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "forward") (JsHeap.nameLiteral "History.forward") historyForward
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "go") (JsHeap.nameLiteral "History.go") historyGo
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "pushState") (JsHeap.nameLiteral "History.pushState") historyPushState
-            JsObjectDef.namedMethod (JsHeap.nameLiteral "replaceState") (JsHeap.nameLiteral "History.replaceState") historyReplaceState
-        ]
-        |> JsObjectDef.value
+    // History: the methods live on History.prototype, not on the instance, so a script that
+    // patches Object.getPrototypeOf(history).pushState patches History.prototype (it used to
+    // be Object.prototype, which put pushState on every object).
+    let historyCtor (_thisArg: JsHeap.Value) =
+        JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Illegal constructor"))
+    let historyClass =
+        JsClass.defineClass<ThinHistoryBrand, _> (JsHeap.nameLiteral "History") historyCtor objectPrototype
+    let historyPrototypeValue = historyClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinHistoryBrand> historyPrototypeValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "back") (JsHeap.nameLiteral "History.back") historyBack
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "forward") (JsHeap.nameLiteral "History.forward") historyForward
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "go") (JsHeap.nameLiteral "History.go") historyGo
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "pushState") (JsHeap.nameLiteral "History.pushState") historyPushState
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "replaceState") (JsHeap.nameLiteral "History.replaceState") historyReplaceState
+    |> JsObjectDef.value
+    |> ignore
+    let historyObj = JsHeap.newObjectWithPrototype historyPrototypeValue
+    JsHeap.set historyObj (JsHeap.nameLiteral "length") (JsHeap.int 1L) |> ignore
+    JsHeap.set historyObj (JsHeap.nameLiteral "state") (JsHeap.null_()) |> ignore
     publish (JsHeap.nameLiteral "history") historyObj |> ignore
 
     let screenObj =
@@ -4446,6 +4454,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     publishCtor (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass)
     publishCtor (JsHeap.nameLiteral "URL") (JsClass.classConstructor urlClass)
     publishCtor (JsHeap.nameLiteral "URLSearchParams") (JsClass.classConstructor urlSearchParamsClass)
+    publishCtor (JsHeap.nameLiteral "History") (JsClass.classConstructor historyClass)
     publishCtor (JsHeap.nameLiteral "CustomElementRegistry") (JsClass.classConstructor customElementRegistryClass)
     publishCtor (JsHeap.nameLiteral "MutationObserver") (JsClass.classConstructor mutationObserverClass)
     publishCtor (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass)
