@@ -4727,6 +4727,167 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.value |> ignore
     publishInterface (JsHeap.nameLiteral "HTMLTemplateElement") htmlTemplate
     JsHeap.defineOwnData table (JsHeap.nameLiteral "template") protoTemplate |> ignore
+    // Interfaces with no members of their own here yet: `instanceof`, `extends` and the
+    // prototype by tag (reddit extends HTMLDataElement).
+    let ctorData (thisArg: JsHeap.Value) = thisArg
+    let htmlData = JsHeap.functionValue ctorData (JsHeap.nameLiteral "HTMLDataElement")
+    let protoData = linkInterface htmlData
+    publishInterface (JsHeap.nameLiteral "HTMLDataElement") htmlData
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "data") protoData |> ignore
+    let ctorTime (thisArg: JsHeap.Value) = thisArg
+    let htmlTime = JsHeap.functionValue ctorTime (JsHeap.nameLiteral "HTMLTimeElement")
+    let protoTime = linkInterface htmlTime
+    publishInterface (JsHeap.nameLiteral "HTMLTimeElement") htmlTime
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "time") protoTime |> ignore
+    let ctorSlot (thisArg: JsHeap.Value) = thisArg
+    let htmlSlot = JsHeap.functionValue ctorSlot (JsHeap.nameLiteral "HTMLSlotElement")
+    let protoSlot = linkInterface htmlSlot
+    publishInterface (JsHeap.nameLiteral "HTMLSlotElement") htmlSlot
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "slot") protoSlot |> ignore
+    let ctorDialog (thisArg: JsHeap.Value) = thisArg
+    let htmlDialog = JsHeap.functionValue ctorDialog (JsHeap.nameLiteral "HTMLDialogElement")
+    let protoDialog = linkInterface htmlDialog
+    publishInterface (JsHeap.nameLiteral "HTMLDialogElement") htmlDialog
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "dialog") protoDialog |> ignore
+    let ctorDetails (thisArg: JsHeap.Value) = thisArg
+    let htmlDetails = JsHeap.functionValue ctorDetails (JsHeap.nameLiteral "HTMLDetailsElement")
+    let protoDetails = linkInterface htmlDetails
+    publishInterface (JsHeap.nameLiteral "HTMLDetailsElement") htmlDetails
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "details") protoDetails |> ignore
+    let ctorTableSection (thisArg: JsHeap.Value) = thisArg
+    let htmlTableSection = JsHeap.functionValue ctorTableSection (JsHeap.nameLiteral "HTMLTableSectionElement")
+    let protoTableSection = linkInterface htmlTableSection
+    publishInterface (JsHeap.nameLiteral "HTMLTableSectionElement") htmlTableSection
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "thead") protoTableSection |> ignore
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "tbody") protoTableSection |> ignore
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "tfoot") protoTableSection |> ignore
+    let ctorTableCaption (thisArg: JsHeap.Value) = thisArg
+    let htmlTableCaption = JsHeap.functionValue ctorTableCaption (JsHeap.nameLiteral "HTMLTableCaptionElement")
+    let protoTableCaption = linkInterface htmlTableCaption
+    publishInterface (JsHeap.nameLiteral "HTMLTableCaptionElement") htmlTableCaption
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "caption") protoTableCaption |> ignore
+    let ctorTableCol (thisArg: JsHeap.Value) = thisArg
+    let htmlTableCol = JsHeap.functionValue ctorTableCol (JsHeap.nameLiteral "HTMLTableColElement")
+    let protoTableCol = linkInterface htmlTableCol
+    publishInterface (JsHeap.nameLiteral "HTMLTableColElement") htmlTableCol
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "col") protoTableCol |> ignore
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "colgroup") protoTableCol |> ignore
+    let ctorFieldSet (thisArg: JsHeap.Value) = thisArg
+    let htmlFieldSet = JsHeap.functionValue ctorFieldSet (JsHeap.nameLiteral "HTMLFieldSetElement")
+    let protoFieldSet = linkInterface htmlFieldSet
+    publishInterface (JsHeap.nameLiteral "HTMLFieldSetElement") htmlFieldSet
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "fieldset") protoFieldSet |> ignore
+    let ctorLegend (thisArg: JsHeap.Value) = thisArg
+    let htmlLegend = JsHeap.functionValue ctorLegend (JsHeap.nameLiteral "HTMLLegendElement")
+    let protoLegend = linkInterface htmlLegend
+    publishInterface (JsHeap.nameLiteral "HTMLLegendElement") htmlLegend
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "legend") protoLegend |> ignore
+    let ctorOutput (thisArg: JsHeap.Value) = thisArg
+    let htmlOutput = JsHeap.functionValue ctorOutput (JsHeap.nameLiteral "HTMLOutputElement")
+    let protoOutput = linkInterface htmlOutput
+    publishInterface (JsHeap.nameLiteral "HTMLOutputElement") htmlOutput
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "output") protoOutput |> ignore
+    let ctorProgress (thisArg: JsHeap.Value) = thisArg
+    let htmlProgress = JsHeap.functionValue ctorProgress (JsHeap.nameLiteral "HTMLProgressElement")
+    let protoProgress = linkInterface htmlProgress
+    publishInterface (JsHeap.nameLiteral "HTMLProgressElement") htmlProgress
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "progress") protoProgress |> ignore
+    let ctorMeter (thisArg: JsHeap.Value) = thisArg
+    let htmlMeter = JsHeap.functionValue ctorMeter (JsHeap.nameLiteral "HTMLMeterElement")
+    let protoMeter = linkInterface htmlMeter
+    publishInterface (JsHeap.nameLiteral "HTMLMeterElement") htmlMeter
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "meter") protoMeter |> ignore
+    let ctorMap (thisArg: JsHeap.Value) = thisArg
+    let htmlMap = JsHeap.functionValue ctorMap (JsHeap.nameLiteral "HTMLMapElement")
+    let protoMap = linkInterface htmlMap
+    publishInterface (JsHeap.nameLiteral "HTMLMapElement") htmlMap
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "map") protoMap |> ignore
+    let ctorArea (thisArg: JsHeap.Value) = thisArg
+    let htmlArea = JsHeap.functionValue ctorArea (JsHeap.nameLiteral "HTMLAreaElement")
+    let protoArea = linkInterface htmlArea
+    publishInterface (JsHeap.nameLiteral "HTMLAreaElement") htmlArea
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "area") protoArea |> ignore
+    let ctorObject (thisArg: JsHeap.Value) = thisArg
+    let htmlObject = JsHeap.functionValue ctorObject (JsHeap.nameLiteral "HTMLObjectElement")
+    let protoObject = linkInterface htmlObject
+    publishInterface (JsHeap.nameLiteral "HTMLObjectElement") htmlObject
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "object") protoObject |> ignore
+    let ctorEmbed (thisArg: JsHeap.Value) = thisArg
+    let htmlEmbed = JsHeap.functionValue ctorEmbed (JsHeap.nameLiteral "HTMLEmbedElement")
+    let protoEmbed = linkInterface htmlEmbed
+    publishInterface (JsHeap.nameLiteral "HTMLEmbedElement") htmlEmbed
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "embed") protoEmbed |> ignore
+    let ctorPicture (thisArg: JsHeap.Value) = thisArg
+    let htmlPicture = JsHeap.functionValue ctorPicture (JsHeap.nameLiteral "HTMLPictureElement")
+    let protoPicture = linkInterface htmlPicture
+    publishInterface (JsHeap.nameLiteral "HTMLPictureElement") htmlPicture
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "picture") protoPicture |> ignore
+    let ctorTrack (thisArg: JsHeap.Value) = thisArg
+    let htmlTrack = JsHeap.functionValue ctorTrack (JsHeap.nameLiteral "HTMLTrackElement")
+    let protoTrack = linkInterface htmlTrack
+    publishInterface (JsHeap.nameLiteral "HTMLTrackElement") htmlTrack
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "track") protoTrack |> ignore
+    let ctorMenu (thisArg: JsHeap.Value) = thisArg
+    let htmlMenu = JsHeap.functionValue ctorMenu (JsHeap.nameLiteral "HTMLMenuElement")
+    let protoMenu = linkInterface htmlMenu
+    publishInterface (JsHeap.nameLiteral "HTMLMenuElement") htmlMenu
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "menu") protoMenu |> ignore
+    let ctorDList (thisArg: JsHeap.Value) = thisArg
+    let htmlDList = JsHeap.functionValue ctorDList (JsHeap.nameLiteral "HTMLDListElement")
+    let protoDList = linkInterface htmlDList
+    publishInterface (JsHeap.nameLiteral "HTMLDListElement") htmlDList
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "dl") protoDList |> ignore
+    let ctorMod (thisArg: JsHeap.Value) = thisArg
+    let htmlMod = JsHeap.functionValue ctorMod (JsHeap.nameLiteral "HTMLModElement")
+    let protoMod = linkInterface htmlMod
+    publishInterface (JsHeap.nameLiteral "HTMLModElement") htmlMod
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "ins") protoMod |> ignore
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "del") protoMod |> ignore
+    let ctorTitle (thisArg: JsHeap.Value) = thisArg
+    let htmlTitle = JsHeap.functionValue ctorTitle (JsHeap.nameLiteral "HTMLTitleElement")
+    let protoTitle = linkInterface htmlTitle
+    publishInterface (JsHeap.nameLiteral "HTMLTitleElement") htmlTitle
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "title") protoTitle |> ignore
+    let ctorBase (thisArg: JsHeap.Value) = thisArg
+    let htmlBase = JsHeap.functionValue ctorBase (JsHeap.nameLiteral "HTMLBaseElement")
+    let protoBase = linkInterface htmlBase
+    publishInterface (JsHeap.nameLiteral "HTMLBaseElement") htmlBase
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "base") protoBase |> ignore
+    let ctorOptGroup (thisArg: JsHeap.Value) = thisArg
+    let htmlOptGroup = JsHeap.functionValue ctorOptGroup (JsHeap.nameLiteral "HTMLOptGroupElement")
+    let protoOptGroup = linkInterface htmlOptGroup
+    publishInterface (JsHeap.nameLiteral "HTMLOptGroupElement") htmlOptGroup
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "optgroup") protoOptGroup |> ignore
+    let ctorDataList (thisArg: JsHeap.Value) = thisArg
+    let htmlDataList = JsHeap.functionValue ctorDataList (JsHeap.nameLiteral "HTMLDataListElement")
+    let protoDataList = linkInterface htmlDataList
+    publishInterface (JsHeap.nameLiteral "HTMLDataListElement") htmlDataList
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "datalist") protoDataList |> ignore
+    let ctorParam (thisArg: JsHeap.Value) = thisArg
+    let htmlParam = JsHeap.functionValue ctorParam (JsHeap.nameLiteral "HTMLParamElement")
+    let protoParam = linkInterface htmlParam
+    publishInterface (JsHeap.nameLiteral "HTMLParamElement") htmlParam
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "param") protoParam |> ignore
+    let ctorDirectory (thisArg: JsHeap.Value) = thisArg
+    let htmlDirectory = JsHeap.functionValue ctorDirectory (JsHeap.nameLiteral "HTMLDirectoryElement")
+    let protoDirectory = linkInterface htmlDirectory
+    publishInterface (JsHeap.nameLiteral "HTMLDirectoryElement") htmlDirectory
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "dir") protoDirectory |> ignore
+    let ctorFont (thisArg: JsHeap.Value) = thisArg
+    let htmlFont = JsHeap.functionValue ctorFont (JsHeap.nameLiteral "HTMLFontElement")
+    let protoFont = linkInterface htmlFont
+    publishInterface (JsHeap.nameLiteral "HTMLFontElement") htmlFont
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "font") protoFont |> ignore
+    let ctorFrame (thisArg: JsHeap.Value) = thisArg
+    let htmlFrame = JsHeap.functionValue ctorFrame (JsHeap.nameLiteral "HTMLFrameElement")
+    let protoFrame = linkInterface htmlFrame
+    publishInterface (JsHeap.nameLiteral "HTMLFrameElement") htmlFrame
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "frame") protoFrame |> ignore
+    let ctorFrameSet (thisArg: JsHeap.Value) = thisArg
+    let htmlFrameSet = JsHeap.functionValue ctorFrameSet (JsHeap.nameLiteral "HTMLFrameSetElement")
+    let protoFrameSet = linkInterface htmlFrameSet
+    publishInterface (JsHeap.nameLiteral "HTMLFrameSetElement") htmlFrameSet
+    JsHeap.defineOwnData table (JsHeap.nameLiteral "frameset") protoFrameSet |> ignore
     publishInterface (JsHeap.nameLiteral "Image") htmlImage
     JsHeap.setGlobal (JsHeap.nameLiteral "__browserElementPrototypes") table |> ignore
     JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__browserElementPrototypes") table |> ignore

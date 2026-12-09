@@ -153,6 +153,55 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "port2") port2 |> ignore
             thisArg
 
+        // window.postMessage: the messages wait in a queue (context slot postMessageQueue) for a
+        // task that dispatches a MessageEvent on the window for each (origin: this document's,
+        // source: the window). The target origin is not checked (one document per realm).
+        and windowMessageQueue () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.postMessageQueue
+            if JsHeap.kind existing = JsHeap.ValueKind.array then existing
+            else
+                let queue = JsHeap.newArray 0L
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.postMessageQueue queue |> ignore
+                queue
+
+        and drainWindowMessages (_thisArg: JsHeap.Value) =
+            let globalObj = ensureGlobalAliases()
+            let queue = windowMessageQueue()
+            let len = JsHeap.arrayLength queue
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.postMessageQueue (JsHeap.newArray 0L) |> ignore
+            let ctor = JsHeap.get globalObj (JsHeap.nameLiteral "MessageEvent")
+            let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
+            let location = JsHeap.get globalObj (JsHeap.nameLiteral "location")
+            let origin = if usable location then JsHeap.get location (JsHeap.nameLiteral "origin") else JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < len do
+                if isFunction ctor && isFunction dispatch then
+                    let init = JsHeap.newObject()
+                    JsHeap.set init (JsHeap.nameLiteral "data") (JsHeap.arrayGetIndex queue i) |> ignore
+                    JsHeap.set init (JsHeap.nameLiteral "origin") (if usable origin then origin else JsHeap.stringLiteral "") |> ignore
+                    JsHeap.set init (JsHeap.nameLiteral "source") globalObj |> ignore
+                    let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+                    let event = JsHeap.call2Protected ctor (JsHeap.newObjectWithPrototype proto) (JsHeap.stringLiteral "message") init
+                    if JsHeap.hasException() then reportError globalObj (JsHeap.takeException()) |> ignore
+                    else
+                        JsHeap.call1Protected dispatch globalObj event |> ignore
+                        if JsHeap.hasException() then reportError globalObj (JsHeap.takeException()) |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and windowPostMessage (_thisArg: JsHeap.Value) (data: JsHeap.Value) (_targetOrigin: JsHeap.Value) =
+            let queue = windowMessageQueue()
+            let first = JsHeap.arrayLength queue = 0L
+            JsHeap.arrayPush queue data |> ignore
+            if first then
+                let drain = JsHeap.functionValue drainWindowMessages (JsHeap.nameLiteral "window.postMessage.deliver")
+                let setTimeoutFn = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "setTimeout")
+                if isFunction setTimeoutFn then
+                    JsHeap.call2 setTimeoutFn (ensureGlobalAliases()) drain (JsHeap.int 0L) |> ignore
+                else
+                    HostTimer.enqueueMicrotask drain |> ignore
+            JsHeap.undefined()
+
         ensureGlobalAliases() |> ignore
         messageQueue() |> ignore
 
@@ -164,5 +213,6 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
                 (objectPrototypeValue())
 
         publish (JsHeap.nameLiteral "reportError") (JsHeap.functionValue reportError (JsHeap.nameLiteral "reportError")) |> ignore
+        publish (JsHeap.nameLiteral "postMessage") (JsHeap.functionValue windowPostMessage (JsHeap.nameLiteral "postMessage")) |> ignore
         publish (JsHeap.nameLiteral "MessageChannel") (JsClass.classConstructor channelClass)
     @>
