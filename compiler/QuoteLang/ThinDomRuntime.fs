@@ -84,7 +84,14 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                     if JsHeap.stringLength message = 0L then label
                     else JsHeap.concat (JsHeap.concat label (JsHeap.stringLiteral ": ")) message
         JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001uncaught ") |> ignore
-        if JsHeap.kind source = JsHeap.ValueKind.string then JsHeap.consoleLogValue source |> ignore
+        // The URL only labels the report: a long one (reddit's 38 KB data: module) filled the
+        // console buffer before the separator and the error, and the host showed the URL as
+        // the error.
+        if JsHeap.kind source = JsHeap.ValueKind.string then
+            if JsHeap.stringLength source > 200L then
+                JsHeap.consoleLogValue (JsHeap.stringSlice source 0L 200L) |> ignore
+                JsHeap.consoleLogValue (JsHeap.stringLiteral "...") |> ignore
+            else JsHeap.consoleLogValue source |> ignore
         JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001") |> ignore
         if JsHeap.kind prefix = JsHeap.ValueKind.string then JsHeap.consoleLogValue prefix |> ignore
         JsHeap.consoleLogValue shown |> ignore
