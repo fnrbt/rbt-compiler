@@ -4032,6 +4032,12 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
 
         return allStmts
 }
+/// The reference a rewritten super member read stands for: `home.p` / `home[k]`.
+and private homeReference target =
+    match target with
+    | EBuiltinCall(_, [home; EString p; _]) -> EProperty(home,p)
+    | EBuiltinCall(_, [home; key; _]) -> EIndex(home,key)
+    | other -> other
 and private rewriteClassSuper homeName inStatic (derived: int) body =
     let derivedCtor = derived > 0
     let classHome = EVar homeName
@@ -4056,8 +4062,17 @@ and private rewriteClassSuper homeName inStatic (derived: int) body =
             ExprNode(callWithThis (EProperty(home,m)) thisExpr args)
         | ExprNode(ECall(EIndex(EVar "super",_),_)), ExprNode(ECall(EIndex(_,key),args)) ->
             ExprNode(callWithThis (EIndex(home,key)) thisExpr args)
-        | ExprNode(EProperty(EVar "super",p)), _ -> ExprNode(EProperty(home,p))
-        | ExprNode(EIndex(EVar "super",_)), ExprNode(EIndex(_,key)) -> ExprNode(EIndex(home,key))
+        // A super property read runs a getter with `this` as its receiver (Reflect.get), not
+        // the home object. Assignment and update targets stay references to the home object.
+        | ExprNode(EAssign((EProperty(EVar "super",_) | EIndex(EVar "super",_)),_)), ExprNode(EAssign(target,rhs)) ->
+            ExprNode(EAssign(homeReference target,rhs))
+        | ExprNode(ECompoundAssign(_,(EProperty(EVar "super",_) | EIndex(EVar "super",_)),_)), ExprNode(ECompoundAssign(op,target,rhs)) ->
+            ExprNode(ECompoundAssign(op,homeReference target,rhs))
+        | ExprNode(EUnary((PreInc | PostInc | PreDec | PostDec | Delete),(EProperty(EVar "super",_) | EIndex(EVar "super",_)))),
+          ExprNode(EUnary(op,target)) ->
+            ExprNode(EUnary(op,homeReference target))
+        | ExprNode(EProperty(EVar "super",p)), _ -> ExprNode(EBuiltinCall("reflect_get", [home; EString p; thisExpr]))
+        | ExprNode(EIndex(EVar "super",_)), ExprNode(EIndex(_,key)) -> ExprNode(EBuiltinCall("reflect_get", [home; key; thisExpr]))
         | _ -> rebuilt
     rewriteStmts rewrite true body
 /// A derived constructor's own statements: `super` and `this` rewritten, and its
