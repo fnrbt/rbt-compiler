@@ -12298,7 +12298,25 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             let text =
                 if ((int64 value) &&& 7L) = 0L && (int64 value) <> 0L then callIndirect3 (load64i fnMetaCellAddr) (int64 value) 2L 0L
                 else 3L
+            // A Proxy whose target is callable is a function too: its source is not available,
+            // so (as V8 does) a NativeFunction string. A Proxy of a plain object stays a TypeError.
+            let proxyText =
+                if text <> 3L || ((int64 value) &&& 7L) <> 0L || (int64 value) = 0L then 3L
+                else
+                    let mutable target = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 value)))
+                    let mutable depth = 0
+                    while int64 target <> 3L && ((int64 target) &&& 7L) = 0L && int32 target <> 0 && depth < 10000 do
+                        let next = Val (int32 (callIndirect1 proxyGetTargetAddr (int64 target)))
+                        if int64 next = 3L then depth <- 10000
+                        else
+                            target <- next
+                            depth <- depth + 1
+                    if int64 target = 3L || ((int64 target) &&& 7L) <> 0L || int32 target = 0 then 3L
+                    elif callIndirect3 (load64i fnMetaCellAddr) (int64 target) 2L 0L <> 3L then
+                        int64 (Str.literal "function () { [native code] }")
+                    else 3L
             if text <> 3L then text
+            elif proxyText <> 3L then proxyText
             else
                 // Not a function: a TypeError (the runtime's thrower, reason 2).
                 let thrower = load64i (contextBase() + symbolCoercionThrowerOffset)
