@@ -57,7 +57,7 @@ let private turnQuotation
                 if JsHeap.hasException() then JsHeap.takeException() |> ignore
                 elif JsHeap.kind stack = JsHeap.ValueKind.string then
                     JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001stack ") |> ignore
-                    JsHeap.consoleLogValue (if JsHeap.stringLength stack > 1000L then JsHeap.stringSlice stack 0L 1000L else stack) |> ignore
+                    JsHeap.consoleLogValue (if JsHeap.stringLength stack > 4000L then JsHeap.stringSlice stack 0L 4000L else stack) |> ignore
                     JsHeap.consoleLogNewline() |> ignore
             JsHeap.undefined()
         let reportPendingError () =

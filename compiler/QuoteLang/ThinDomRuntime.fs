@@ -103,7 +103,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             if JsHeap.hasException() then JsHeap.takeException() |> ignore
             elif JsHeap.kind stack = JsHeap.ValueKind.string then
                 JsHeap.consoleLogValue (JsHeap.stringLiteral "\u0001stack ") |> ignore
-                JsHeap.consoleLogValue (if JsHeap.stringLength stack > 1000L then JsHeap.stringSlice stack 0L 1000L else stack) |> ignore
+                JsHeap.consoleLogValue (if JsHeap.stringLength stack > 4000L then JsHeap.stringSlice stack 0L 4000L else stack) |> ignore
                 JsHeap.consoleLogNewline() |> ignore
         JsHeap.undefined()
     /// Report an uncaught exception on the VM window, including the script URL when known.
@@ -3878,14 +3878,16 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.defineData (JsHeap.nameLiteral "SHOW_DOCUMENT_FRAGMENT") (JsHeap.int 1024L)
         |> JsObjectDef.value
 
-    let walkerShowAll (thisArg: JsHeap.Value) =
-        JsHeap.intValue (JsHeap.get thisArg (JsHeap.nameLiteral "whatToShow")) <> 1L
+    // whatToShow is a bit mask: bit (nodeType - 1) shows nodes of that type (DOM §6.2).
+    let walkerShows (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+        let mask = JsHeap.intValue (JsHeap.get thisArg (JsHeap.nameLiteral "whatToShow"))
+        ((mask >>> int (nodeKindValue node - 1L)) &&& 1L) = 1L
 
     let walkerCurrent (thisArg: JsHeap.Value) =
         JsHeap.get thisArg (JsHeap.nameLiteral "currentNode")
 
     let walkerAccept (thisArg: JsHeap.Value) (node: JsHeap.Value) =
-        isObjectLike node && (walkerShowAll thisArg || nodeKindValue node = 1L)
+        isObjectLike node && walkerShows thisArg node
 
     let walkerMove (thisArg: JsHeap.Value) (result: JsHeap.Value) =
         if isObjectLike result then
@@ -3967,7 +3969,9 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             else
                 let mutable next = nextSiblingGetter current
                 let mutable ancestor = current
-                while not (isObjectLike next) && ancestor <> root do
+                // Up to the root, or to the top of the tree when the current node was set
+                // outside the root (lit sets it to a fragment of a walker over the document).
+                while not (isObjectLike next) && isObjectLike ancestor && ancestor <> root do
                     ancestor <- parentNodeGetter ancestor
                     if isObjectLike ancestor && ancestor <> root then next <- nextSiblingGetter ancestor
                     else next <- JsHeap.null_()

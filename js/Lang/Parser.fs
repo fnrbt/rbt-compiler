@@ -1627,7 +1627,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
                         | ExprNode(EVar n) when n = name -> ExprNode replacement
                         | _ -> rebuilt)
                     false expr
-            let consumePlainPostfixTail initial = parseTask {
+            let rec consumePlainPostfixTail initial = parseTask {
                 let mutable current = initial
                 let mutable more = true
                 while more do
@@ -1635,6 +1635,37 @@ and private parseCallSuffix state baseExpr = parseProduction {
                     | TLParen ->
                         let! args = parseCallArgs()
                         current <- buildExpr state (fun () -> ECall(tree current, args))
+                    | TQuestionDot when not (summarizing state)
+                                        && state.Pos + 1 < state.Tokens.Length
+                                        && state.Tokens.[state.Pos + 1].Token = TLParen
+                                        && (match current with Tree(EProperty _ | EIndex _) -> true | _ -> false) ->
+                        // `a?.b?.()` (the member read inside a chain): the optional call keeps
+                        // the member's object as `this`, read once.
+                        let callSite = (currentTokenInfo state).Offset
+                        advance state |> ignore
+                        let! args = parseCallArgs()
+                        let objName = syntheticName "optChainObj" callSite
+                        let fnName = syntheticName "optChainFn" callSite
+                        let objExpr, memberOf =
+                            match current with
+                            | Tree(EProperty(obj, prop)) -> obj, EProperty(EVar objName, prop)
+                            | Tree(EIndex(obj, key)) -> obj, EIndex(EVar objName, key)
+                            | _ -> failwith "unreachable"
+                        let suspends =
+                            args |> List.exists (fun a -> astContains SuspendQuery (QueryExpr a))
+                            || (match current with Tree(EIndex(_, key)) -> astContains SuspendQuery (QueryExpr key) | _ -> false)
+                        if suspends then
+                            // An await or yield can not move into an arrow: the object is read twice.
+                            let! tail = consumePlainPostfixTail (Tree(ECall(tree current, args)))
+                            current <- Tree(ETernary(EBinary(Eq, tree current, ENull), EUndefined, tree tail))
+                        else
+                            let! tail = consumePlainPostfixTail (Tree(callWithThis (EVar fnName) (EVar objName) args))
+                            current <-
+                                Tree(ECall(
+                                    EArrowFunction([objName], [
+                                        SVar(fnName, Some memberOf)
+                                        SReturn(Some(ETernary(EBinary(Eq, EVar fnName, ENull), EUndefined, tree tail)))
+                                    ]), [objExpr]))
                     | TDot -> current <- parseDotSuffix state current
                     | TLBracket ->
                         advance state |> ignore
@@ -1682,6 +1713,17 @@ and private parseCallSuffix state baseExpr = parseProduction {
                 // method with this === obj, not as a detached function.
                 let! args = parseCallArgs()
                 match expr with
+                | Tree((EProperty(EVar "super", _) | EIndex(EVar "super", _)) as superMember) ->
+                    // super.m?.(): the member is read through `super` where the chain is (the
+                    // class or object rewrite turns it into a read from the home's prototype) and
+                    // called with this `this`; `super` is no value to pass along.
+                    let fnName = syntheticName "optChainFn" site
+                    let fnVar = EVar fnName
+                    let! tail = consumePlainPostfixTail (Tree(callWithThis fnVar EThis args))
+                    expr <-
+                        Tree(ECall(
+                            EArrowFunction([fnName], [ SReturn(Some(ETernary(EBinary(Eq, fnVar, ENull), EUndefined, tree tail))) ]),
+                            [superMember]))
                 | Tree(EProperty(obj, prop)) ->
                     let! result = optionalMemberCallResult obj (EProperty(tree tmpVar, prop)) args
                     expr <- result
