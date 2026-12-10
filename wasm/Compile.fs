@@ -394,6 +394,7 @@ let private parallelUnits profile (ticks: int64[]) (started: int64) workers (uni
     let unitEnd = if profile then Array.zeroCreate<int64> count else Array.empty
     let unitWorker = if profile then Array.zeroCreate<int> count else Array.empty
     let scheduled = Diagnostics.Stopwatch.GetTimestamp()
+    let mutable waitingFor = 0
     let work w () =
         try
             let ticks = workerTicks.[w]
@@ -421,7 +422,8 @@ let private parallelUnits profile (ticks: int64[]) (started: int64) workers (uni
                         if not (isNull failure) && index < lowestFailure.Value then
                             Threading.Volatile.Write(&lowestFailure.contents, index)
                         ready.[index] <- true
-                        Threading.Monitor.PulseAll gate)
+                        if index = waitingFor || not (isNull failure) then
+                            Threading.Monitor.PulseAll gate)
             maxFrames.[w] <- maxFrame.Value
         with ex ->
             lock gate (fun () ->
@@ -442,6 +444,7 @@ let private parallelUnits profile (ticks: int64[]) (started: int64) workers (uni
             let mutable failure = null
             Threading.Monitor.Enter gate
             try
+                waitingFor <- i
                 while not ready.[i] && isNull fatal.Value do
                     Threading.Monitor.Wait gate |> ignore
                 if ready.[i] then
@@ -864,6 +867,7 @@ type private TierEnter =
 let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) (argumentWords: int) : byte[] =
     let chunk = WasmEngine.BaselineCore.Chunk()
     let through = "tier_enter_through"
+    let firstEnter = "tier_enter_first"
     // Frame of a main entry: [rbp+8]=return address, [rbp+16]=target,
     // [rbp+24]=instance, [rbp+32]=depth, [rbp+40+8i]=argument i; the
     // managed-preserved registers at Frame.managedSaveSlot, the caller's
@@ -873,6 +877,7 @@ let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) (
     let targetSlot = 16
     let argumentSlot index = 40 + 8 * index
     let savedEntrySlot = Js.IR.JitConvention.Frame.managedSaveSlot Js.IR.JitConvention.managedPreserved.Length
+    let enterDisp = int32 (enter.RecordWord * 8 + TierUp.EnterWord * 8)
     chunk.Emit(X64.push Reg.RBP)
     chunk.Emit(X64.movRegReg Reg.RBP Reg.RSP)
     for reg in Js.IR.JitConvention.managedPreserved do chunk.Emit(X64.push reg)
@@ -880,10 +885,18 @@ let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) (
     chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 WasmEngine.ToIR.InstanceLayout.HotOffset))
     chunk.Emit(testRegReg Reg.RAX Reg.RAX)
     chunk.Jump(X64.jeRel32 0, through)
+    // Fast path once EnterWord > 0: plain increment avoids a per-call lock stall.
+    chunk.Emit(movRegMemDisp32 Reg.RCX Reg.RAX enterDisp)
+    chunk.Emit(testRegReg Reg.RCX Reg.RCX)
+    chunk.Jump(X64.jeRel32 0, firstEnter)
+    chunk.Emit(X64.addImmBest Reg.RCX 1)
+    chunk.Emit(movMemDisp32Reg Reg.RAX enterDisp Reg.RCX)
+    chunk.Jump(X64.jmpRel32 0, through)
+    chunk.Label firstEnter
     // lock xadd qword [rax+disp32], rcx: rcx receives the pre-increment value.
     chunk.Emit(X64.movImm32 Reg.RCX 1u)
     chunk.Emit(Array.append [| 0xF0uy; 0x48uy; 0x0Fuy; 0xC1uy; 0x88uy |]
-                           (BitConverter.GetBytes(int32 (enter.RecordWord * 8 + TierUp.EnterWord * 8))))
+                           (BitConverter.GetBytes enterDisp))
     chunk.Emit(testRegReg Reg.RCX Reg.RCX)
     chunk.Jump(X64.jneRel32 0, through)
     if trace then
@@ -1201,8 +1214,11 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                             let enter =
                                 { RecordWord = record; Kind = 2; FunctionIndex = index; Ordinal = 0 }
                             let entry = this.PublishTierEntry(record, bytes, offset, argumentWords, enter)
-                            if entry <> 0L && traceTier then
-                                eprintfn "[wasm-tier] promote call FuncId=%d" index
+                            if entry <> 0L then
+                                if descriptors <> 0n then
+                                    Marshal.WriteIntPtr(descriptors, index * 16, nativeint entry)
+                                if traceTier then
+                                    eprintfn "[wasm-tier] promote call FuncId=%d" index
                             entry
                         | _ -> 0L
                     | None -> 0L)

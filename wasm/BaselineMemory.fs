@@ -169,20 +169,32 @@ let emit (ctx: EmitContext) (instr: Instr) : bool =
     match parse instr with
     | ValueNone -> false
     | ValueSome (memArg, Load (width, signed, result)) ->
-        // The address is the top operand and its slot is reused for the value.
-        ctx.Memory.CheckedBase memArg (ctx.Depth - 1) width
-        if ctx.Memory.Tagged then taggedLoad ctx width signed result
-        else nativeLoad ctx width signed result
-        popN ctx 1
-        pushRax ctx result
+        if not ctx.Memory.Tagged && (result = F32 || result = F64) then
+            ctx.Memory.CheckedBase memArg (ctx.Depth - 1) width
+            ctx.Chunk.Emit(if result = F64 then movsdXmmMemReg Xmm.Xmm0 Reg.R11 else movssXmmMemReg Xmm.Xmm0 Reg.R11)
+            popN ctx 1
+            pushXmm0 ctx result
+        else
+            // The address is the top operand and its slot is reused for the value.
+            ctx.Memory.CheckedBase memArg (ctx.Depth - 1) width
+            if ctx.Memory.Tagged then taggedLoad ctx width signed result
+            else nativeLoad ctx width signed result
+            popN ctx 1
+            pushRax ctx result
         true
     | ValueSome (memArg, Store width) ->
-        // Value on top, address below it. Read the value first: the address
-        // computation and bound proof need no value register, and the store
-        // happens only after `width` bytes are proven in bounds.
-        loadValue ctx Reg.RDX (ctx.Depth - 1)
-        ctx.Memory.CheckedBase memArg (ctx.Depth - 2) width
-        if ctx.Memory.Tagged then taggedStore ctx width
-        else nativeStore ctx width
+        let valType = ctx.Types.[ctx.Depth - 1]
+        if not ctx.Memory.Tagged && (valType = F32 || valType = F64) then
+            loadToXmm ctx Xmm.Xmm0 (ctx.Depth - 1) (width = 8)
+            ctx.Memory.CheckedBase memArg (ctx.Depth - 2) width
+            ctx.Chunk.Emit(if width = 8 then movsdMemRegXmm Reg.R11 Xmm.Xmm0 else movssMemRegXmm Reg.R11 Xmm.Xmm0)
+        else
+            // Value on top, address below it. Read the value first: the address
+            // computation and bound proof need no value register, and the store
+            // happens only after `width` bytes are proven in bounds.
+            loadValue ctx Reg.RDX (ctx.Depth - 1)
+            ctx.Memory.CheckedBase memArg (ctx.Depth - 2) width
+            if ctx.Memory.Tagged then taggedStore ctx width
+            else nativeStore ctx width
         popN ctx 2
         true
