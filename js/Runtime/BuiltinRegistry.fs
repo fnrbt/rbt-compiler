@@ -3943,20 +3943,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if FloatI.fromInt whole = absBits then
                         intPart <- whole
                     elif absBits < 0x41E0000000000000L then
-                        let scaledBits = FloatI.mul absBits 0x4020000000000000L
-                        let scaled = FloatI.toInt scaledBits
-                        if FloatI.fromInt scaled = scaledBits then
-                            intPart <- scaled >>> 3
-                            let eighths = scaled &&& 7L
-                            if eighths = 4L then
-                                fracTrim <- 5L
+                        let scaled100 = FloatI.toInt (FloatI.add (FloatI.mul absBits 0x4059000000000000L) 0x3FE0000000000000L)
+                        if FloatI.div (FloatI.fromInt scaled100) 0x4059000000000000L = absBits then
+                            intPart <- scaled100 / 100L
+                            let rem = scaled100 % 100L
+                            if rem % 10L = 0L then
+                                fracTrim <- rem / 10L
                                 fracLen <- 1L
-                            elif (eighths &&& 1L) = 0L then
-                                fracTrim <- (eighths >>> 1) * 25L
-                                fracLen <- 2L
                             else
-                                fracTrim <- eighths * 125L
-                                fracLen <- 3L
+                                fracTrim <- rem
+                                fracLen <- 2L
+                        else
+                            let scaledBits = FloatI.mul absBits 0x4020000000000000L
+                            let scaled = FloatI.toInt scaledBits
+                            if FloatI.fromInt scaled = scaledBits then
+                                intPart <- scaled >>> 3
+                                let eighths = scaled &&& 7L
+                                if eighths = 4L then
+                                    fracTrim <- 5L
+                                    fracLen <- 1L
+                                elif (eighths &&& 1L) = 0L then
+                                    fracTrim <- (eighths >>> 1) * 25L
+                                    fracLen <- 2L
+                                else
+                                    fracTrim <- eighths * 125L
+                                    fracLen <- 3L
                 if intPart >= 0L then
                     let mutable intDigits = 0L
                     let mutable intTmp = intPart

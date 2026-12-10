@@ -7625,6 +7625,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsArrayIndexOfBuiltin methodArrIndexOfAddr methodArrIndexOfFromAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsArrayIsArrayBuiltin ()) 2 |> ignore
     compileSingleBuiltin jit (createJsArrayIsArrayStaticBuiltin ()) 1 |> ignore
+    compileSingleBuiltin jit (createJsonStringifyFastBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 1 |> ignore
     compileSingleBuiltin jit (createObjPreventExtensionsBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore

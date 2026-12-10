@@ -168,6 +168,7 @@ type private ThreadedEmitter = {
     /// Canonical frame slot order, in JsIR declaration order (never name-sorted).
     SnapshotLocals: string list
     RestFrameReadNames: Set<string>
+    PlainArgumentsNames: Set<string>
     /// Some for a suspendable function (a generator): its frame can be saved into an
     /// activation and restored through the resume entry.
     Suspend: SuspendState option
@@ -872,62 +873,68 @@ let private tryRestFrameReadIndexExpr expr =
         | _ -> None
     | _ -> None
 
+let private computeRestCandidateSet (restName: string) (fn: FuncDef) =
+    let directAliases =
+        fn.Body
+        |> Seq.collect (function
+            | SVarDecl decls ->
+                decls
+                |> Seq.choose (fun decl ->
+                    match decl.Value with
+                    | Some(EVar name) when name = restName && decl.Name <> restName -> Some decl.Name
+                    | _ -> None)
+            | _ -> Seq.empty)
+        |> Set.ofSeq
+    Set.add restName directAliases
+
+let private exprMentionsAny (names: Set<string>) (expr: Expr) =
+    not (Walk.run (Walk.single (Walk.Expression expr)) (fun push node ->
+        match node with
+        | Walk.VariableRead name -> not (Set.contains name names)
+        | Walk.Function _ -> true
+        | _ -> Walk.children push node; true))
+
+let private validateCandidateArgumentReads (candidates: Set<string>) (allowRead: Expr -> bool) (fn: FuncDef) =
+    let valid =
+        Walk.run (Walk.body fn.Body) (fun push node ->
+            match node with
+            | Walk.Expression e when allowRead e -> true
+            // Making the Arguments object of an array that is never made.
+            | Walk.Statement(SExpr(RealmIntrinsicCall Js.Lang.Ast.MakeArguments (EVar name :: _))) when Set.contains name candidates ->
+                true
+            // `r[0](x)` calls with the rest array as `this`: the array escapes,
+            // so it must exist (the method-call emission reads the receiver).
+            | Walk.Expression(ECall(ERead(EVar name, _, _), Some _, _, _, _)) when Set.contains name candidates ->
+                false
+            | Walk.VariableRead name | Walk.Statement(SFunctionDecl(name, _)) ->
+                not (Set.contains name candidates)
+            | Walk.Expression(EAssign(target, value)) ->
+                push (Walk.Expression value)
+                not (exprMentionsAny candidates target)
+            | Walk.Declaration d when Set.contains d.Name candidates ->
+                match d.Value with
+                | Some(EVar name) ->
+                    match fn.RestParameter with
+                    | Some restName -> d.Name <> restName && name = restName
+                    | None -> false
+                | _ -> false
+            | Walk.Catch c ->
+                Walk.body c.Body push
+                Option.forall (fun n -> not (Set.contains n candidates)) c.Binding
+            | Walk.Function _ -> true
+            | _ -> Walk.children push node; true)
+    if valid then candidates else Set.empty
+
 let private computeRestFrameReadNames (fn: FuncDef) =
     match fn.Kind, fn.RestParameter with
     | Ordinary, Some restName ->
-        let directAliases =
-            fn.Body
-            |> Seq.collect (function
-                | SVarDecl decls ->
-                    decls
-                    |> Seq.choose (fun decl ->
-                        match decl.Value with
-                        | Some(EVar name) when name = restName && decl.Name <> restName -> Some decl.Name
-                        | _ -> None)
-                | _ -> Seq.empty)
-            |> Set.ofSeq
-
-        let candidates = Set.add restName directAliases
-
+        let candidates = computeRestCandidateSet restName fn
         let isAllowedRestRead = function
             | ERead(EVar name, Named "length", false) when Set.contains name candidates -> true
             | ERead(EVar name, Computed keyExpr, false) when Set.contains name candidates ->
                 tryRestFrameReadIndexExpr keyExpr |> Option.isSome
             | _ -> false
-
-        let mentionsCandidate target =
-            not (Walk.run (Walk.single (Walk.Expression target)) (fun push node ->
-                match node with
-                | Walk.VariableRead name -> not (Set.contains name candidates)
-                | Walk.Function _ -> true
-                | _ -> Walk.children push node; true))
-
-        let valid =
-            Walk.run (Walk.body fn.Body) (fun push node ->
-                match node with
-                | Walk.Expression e when isAllowedRestRead e -> true
-                // Making the Arguments object of an array that is never made.
-                | Walk.Statement(SExpr(RealmIntrinsicCall Js.Lang.Ast.MakeArguments (EVar name :: _))) when Set.contains name candidates ->
-                    true
-                // `r[0](x)` calls with the rest array as `this`: the array escapes,
-                // so it must exist (the method-call emission reads the receiver).
-                | Walk.Expression(ECall(ERead(EVar name, _, _), Some _, _, _, _)) when Set.contains name candidates ->
-                    false
-                | Walk.VariableRead name | Walk.Statement(SFunctionDecl(name, _)) ->
-                    not (Set.contains name candidates)
-                | Walk.Expression(EAssign(target, value)) ->
-                    push (Walk.Expression value)
-                    not (mentionsCandidate target)
-                | Walk.Declaration d when Set.contains d.Name candidates ->
-                    match d.Value with
-                    | Some(EVar name) -> d.Name <> restName && name = restName
-                    | _ -> false
-                | Walk.Catch c ->
-                    Walk.body c.Body push
-                    Option.forall (fun n -> not (Set.contains n candidates)) c.Binding
-                | Walk.Function _ -> true
-                | _ -> Walk.children push node; true)
-        if valid then candidates else Set.empty
+        validateCandidateArgumentReads candidates isAllowedRestRead fn
     | _ -> Set.empty
 
 [<Struct>]
@@ -963,6 +970,118 @@ let private childFunctionReferencesAny names body =
             | _ -> Walk.children push node; true))
         if not found then addChildren fn.Body
     found
+
+let private computeNumericLocals (excludedNames: Set<string>) (fn: FuncDef) =
+    let banned = HashSet<string>(excludedNames, StringComparer.Ordinal)
+    for p in fn.Parameters do banned.Add p |> ignore
+    Option.iter (fun n -> banned.Add n |> ignore) fn.SelfBinding
+    Option.iter (fun n -> banned.Add n |> ignore) fn.CalleeBinding
+    let decls = HashSet<string>(StringComparer.Ordinal)
+    let assigns = System.Collections.Generic.Dictionary<string, ResizeArray<Expr>>(StringComparer.Ordinal)
+    let addAssign name expr =
+        let list =
+            match assigns.TryGetValue name with
+            | true, l -> l
+            | false, _ ->
+                let l = ResizeArray<Expr>()
+                assigns.[name] <- l
+                l
+        list.Add expr
+    Walk.run (Walk.body fn.Body) (fun push node ->
+        match node with
+        | Walk.Statement(SLoop(_, (ForIn | ForOf), initOpt, condOpt, stepOpt, body)) ->
+            Option.iter (fun initStmt ->
+                Walk.run (Walk.single (Walk.Statement initStmt)) (fun push2 n2 ->
+                    match n2 with
+                    | Walk.Declaration d -> banned.Add d.Name |> ignore
+                    | Walk.VariableRead n -> banned.Add n |> ignore
+                    | Walk.Expression(EAssign(EVar n, _)) -> banned.Add n |> ignore
+                    | Walk.Function _ -> ()
+                    | _ -> Walk.children push2 n2
+                    true) |> ignore) initOpt
+            Option.iter (Walk.Expression >> push) condOpt
+            Option.iter (Walk.Expression >> push) stepOpt
+            Walk.body body push
+        | Walk.Declaration d ->
+            match d.Value with
+            | Some value ->
+                decls.Add d.Name |> ignore
+                addAssign d.Name value
+                push (Walk.Expression value)
+            | None ->
+                banned.Add d.Name |> ignore
+        | Walk.Catch c ->
+            Option.iter (fun n -> banned.Add n |> ignore) c.Binding
+            Walk.body c.Body push
+        | Walk.Expression(EAssign(target, value)) ->
+            match target with
+            | EVar n -> addAssign n value
+            | _ -> ()
+            push (Walk.Expression value)
+        | Walk.Statement(SFunctionDecl(name, _)) ->
+            banned.Add name |> ignore
+        | Walk.Function _ -> ()
+        | _ -> Walk.children push node
+        true) |> ignore
+    let nonBannedCandidates =
+        decls
+        |> Seq.filter (fun n -> not (banned.Contains n))
+        |> Set.ofSeq
+    let capturedByChild =
+        if Set.isEmpty nonBannedCandidates then Set.empty
+        else
+            nonBannedCandidates
+            |> Set.filter (fun n -> childFunctionReferencesAny (Set.singleton n) fn.Body)
+    let mutSet = ref (Set.difference nonBannedCandidates capturedByChild)
+    let rec isNumericExpr (nums: Set<string>) = function
+        | ELiteral(LNumber _) -> true
+        | EVar name -> Set.contains name nums
+        | EUnary((Js.Lang.Ast.PreInc | Js.Lang.Ast.PreDec | Js.Lang.Ast.PostInc | Js.Lang.Ast.PostDec | Js.Lang.Ast.Pos | Js.Lang.Ast.Neg | Js.Lang.Ast.BitNot | Js.Lang.Ast.ToNumeric), inner) ->
+            isNumericExpr nums inner
+        | EBinary((Js.Lang.Ast.Add | Js.Lang.Ast.Sub | Js.Lang.Ast.Mul | Js.Lang.Ast.Div | Js.Lang.Ast.Mod | Js.Lang.Ast.Exp | Js.Lang.Ast.BitAnd | Js.Lang.Ast.BitOr | Js.Lang.Ast.BitXor | Js.Lang.Ast.Shl | Js.Lang.Ast.Shr | Js.Lang.Ast.UShr), a, b) ->
+            isNumericExpr nums a && isNumericExpr nums b
+        | EAssign(EVar _, rhs) -> isNumericExpr nums rhs
+        | _ -> false
+    let mutable changed = true
+    while changed do
+        changed <- false
+        let current = mutSet.Value
+        let next =
+            current
+            |> Set.filter (fun name ->
+                match assigns.TryGetValue name with
+                | true, rhss -> rhss |> Seq.forall (isNumericExpr current)
+                | false, _ -> false)
+        if next.Count <> current.Count then
+            mutSet.Value <- next
+            changed <- true
+    mutSet.Value
+
+let private isPlainNumericIndexExpr (numericLocals: Set<string>) =
+    let rec isNumeric = function
+        | ELiteral(LNumber _) -> true
+        | EVar name -> Set.contains name numericLocals
+        | EUnary((Js.Lang.Ast.PreInc | Js.Lang.Ast.PreDec | Js.Lang.Ast.PostInc | Js.Lang.Ast.PostDec | Js.Lang.Ast.Pos | Js.Lang.Ast.Neg | Js.Lang.Ast.BitNot | Js.Lang.Ast.ToNumeric), inner) ->
+            isNumeric inner
+        | EBinary((Js.Lang.Ast.Add | Js.Lang.Ast.Sub | Js.Lang.Ast.Mul | Js.Lang.Ast.Div | Js.Lang.Ast.Mod | Js.Lang.Ast.Exp | Js.Lang.Ast.BitAnd | Js.Lang.Ast.BitOr | Js.Lang.Ast.BitXor | Js.Lang.Ast.Shl | Js.Lang.Ast.Shr | Js.Lang.Ast.UShr), a, b) ->
+            isNumeric a && isNumeric b
+        | EAssign(EVar _, rhs) -> isNumeric rhs
+        | _ -> false
+    isNumeric
+
+let private computePlainArgumentsNames (fn: FuncDef) (restFrameReadNames: Set<string>) =
+    match fn.Kind, fn.RestParameter with
+    | Ordinary, Some restName when Set.isEmpty restFrameReadNames ->
+        let candidates = computeRestCandidateSet restName fn
+        let numericLocals = computeNumericLocals candidates fn
+        let isNumericIndex = isPlainNumericIndexExpr numericLocals
+        let isAllowedPlainRead = function
+            | ERead(EVar name, Named "length", false) when Set.contains name candidates -> true
+            | ERead(EVar name, Computed keyExpr, false) when Set.contains name candidates ->
+                isNumericIndex keyExpr && not (exprMentionsAny candidates keyExpr)
+            | _ -> false
+        validateCandidateArgumentReads candidates isAllowedPlainRead fn
+    | _ -> Set.empty
 
 let private collectEscapingFunctionRefs body =
     let mutable names = Set.empty
@@ -5903,11 +6022,109 @@ let private emitSmiSmiCompareFastPath
     // OR rax, 4 -> jsFalse (4) when al was 0, jsTrue (5) when al was 1.
     buf.Emit(X64.orImm32 Reg.RAX 4)
 
+/// Fast path for `<` and `<=` on (Smi, Smi), (String, String), and (Smi|HeapNumber, Smi|HeapNumber).
+/// Operands arrive in RDI and RSI; result in RAX (jsTrue=5 / jsFalse=4). Clobbers RAX, RCX, RDX, R8, Xmm0, Xmm1.
+let private emitRelLtOrLeFastPath (isLe: bool) (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    let notBothSmi = ResizeArray<int>()
+    let tryFloat = ResizeArray<int>()
+    let donePatches = ResizeArray<int>()
+
+    // 1. Smi-Smi check (same tag test as emitSmiSmiTagCheck, jumping locally on miss).
+    emitSmiSmiTagCheck buf (fun p -> notBothSmi.Add p)
+    buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.cmpRegReg32 Reg.RDI Reg.RSI)
+    buf.Emit((if isLe then setle else setl) Reg.RAX)
+    buf.Emit(X64.orImm32 Reg.RAX 4)
+    buf.Emit(X64.jmpRel32 0); donePatches.Add(buf.Position - 4)
+
+    // 2. String-String fast path (non-forwarded strings, hdrTag = 1).
+    let notSmiPos = buf.Position
+    for p in notBothSmi do patchRel32 buf p notSmiPos
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.jneRel32 0); tryFloat.Add(buf.Position - 4)
+    buf.Emit(X64.truncate32 Reg.RDI)
+    buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+    buf.Emit(X64.jeRel32 0); tryFloat.Add(buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.jneRel32 0); tryFloat.Add(buf.Position - 4)
+    buf.Emit(X64.truncate32 Reg.RSI)
+    buf.Emit(X64.testRegReg Reg.RSI Reg.RSI)
+    buf.Emit(X64.jeRel32 0); tryFloat.Add(buf.Position - 4)
+
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RCX 0)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+    buf.Emit(andImm32 Reg.RAX 0xFF)
+    buf.Emit(X64.cmpImmBest Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0); tryFloat.Add(buf.Position - 4)
+
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RSI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 0)
+    buf.Emit([| 0x3Cuy; 0x01uy |]) // cmp al, 1
+    buf.Emit(X64.jneRel32 0); tryFloat.Add(buf.Position - 4)
+
+    // Identical string reference -> immediate false (<) or true (<=).
+    buf.Emit(X64.cmpRegReg32 Reg.RDI Reg.RSI)
+    buf.Emit(X64.jneRel32 0)
+    let jneDiffPtr = buf.Position - 4
+    buf.Emit(X64.movImm32 Reg.RAX (if isLe then 5u else 4u))
+    buf.Emit(X64.jmpRel32 0); donePatches.Add(buf.Position - 4)
+    patchRel32 buf jneDiffPtr buf.Position
+
+    buf.Emit(X64.shrImm Reg.RDX 8) // aLen
+    buf.Emit(X64.shrImm Reg.RAX 8) // bLen
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jeRel32 0)
+    let emptyPatches = ResizeArray<int>()
+    emptyPatches.Add(buf.Position - 4)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.jneRel32 0)
+    let jneBothNonEmpty = buf.Position - 4
+    for p in emptyPatches do patchRel32 buf p buf.Position
+    buf.Emit(X64.cmpRegReg32 Reg.RDX Reg.RAX)
+    buf.Emit((if isLe then setle else setl) Reg.RAX)
+    buf.Emit(andImm32 Reg.RAX 1)
+    buf.Emit(X64.orImm32 Reg.RAX 4)
+    buf.Emit(X64.jmpRel32 0); donePatches.Add(buf.Position - 4)
+
+    patchRel32 buf jneBothNonEmpty buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RCX 4)
+    buf.Emit(andImm32 Reg.RDX 0xFFFF)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 4)
+    buf.Emit(andImm32 Reg.RAX 0xFFFF)
+    buf.Emit(X64.cmpRegReg32 Reg.RDX Reg.RAX)
+    buf.Emit(X64.jeRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(setb Reg.RAX)
+    buf.Emit(andImm32 Reg.RAX 1)
+    buf.Emit(X64.orImm32 Reg.RAX 4)
+    buf.Emit(X64.jmpRel32 0); donePatches.Add(buf.Position - 4)
+
+    // 3. Float64 (Smi | HeapNumber) fast path.
+    let floatPos = buf.Position
+    for p in tryFloat do patchRel32 buf p floatPos
+    emitLoadValueAsXmm buf Reg.RDI Xmm.Xmm0 recordSlowPatch
+    emitLoadValueAsXmm buf Reg.RSI Xmm.Xmm1 recordSlowPatch
+    buf.Emit(ucomisd Xmm.Xmm0 Xmm.Xmm1)
+    buf.Emit([| 0x0Fuy; 0x8Auy; 0uy; 0uy; 0uy; 0uy |]) // jp rel32 (NaN -> false)
+    let jpNaN = buf.Position - 4
+    buf.Emit((if isLe then setbe else setb) Reg.RAX)
+    buf.Emit(andImm32 Reg.RAX 1)
+    buf.Emit(X64.orImm32 Reg.RAX 4)
+    buf.Emit(X64.jmpRel32 0); donePatches.Add(buf.Position - 4)
+    patchRel32 buf jpNaN buf.Position
+    buf.Emit(X64.movImm32 Reg.RAX 4u)
+
+    for p in donePatches do patchRel32 buf p buf.Position
+
 let private emitSmiSmiLtFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
-    emitSmiSmiCompareFastPath setl buf recordSlowPatch
+    emitRelLtOrLeFastPath false buf recordSlowPatch
 
 let private emitSmiSmiLeFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
-    emitSmiSmiCompareFastPath setle buf recordSlowPatch
+    emitRelLtOrLeFastPath true buf recordSlowPatch
 
 /// Conservative strict-equality fast path.  Strings and heap numbers still go
 /// to the slow builtin because strings compare by contents and numbers need
@@ -8575,6 +8792,11 @@ and private compileFunctionBodyIntoSlot
         else
             let names = computeRestFrameReadNames fn
             if not names.IsEmpty && childFunctionReferencesAny names fn.Body then Set.empty else names
+    let plainArgumentsNames =
+        if suspend.IsSome then Set.empty
+        else
+            let names = computePlainArgumentsNames fn restFrameReadNames
+            if not names.IsEmpty && childFunctionReferencesAny names fn.Body then Set.empty else names
     let emitter = {
         Jit = jit
         Buffer = CodeBuffer(1024)
@@ -8587,6 +8809,7 @@ and private compileFunctionBodyIntoSlot
         Parameters = fn.Parameters
         SnapshotLocals = declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
         RestFrameReadNames = restFrameReadNames
+        PlainArgumentsNames = plainArgumentsNames
         Suspend = suspend
         ShapeRegistry = shapeRegistry
         SyncShapeTable = syncShapeTable
@@ -9950,9 +10173,10 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
     notePosition emitter stmt
     emitValueStackAtBaseCheck emitter.Buffer
     match stmt with
-    | SExpr(RealmIntrinsicCall Js.Lang.Ast.MakeArguments (EVar name :: _)) when Set.contains name emitter.RestFrameReadNames ->
-        // The rest array is never made (only its elements and length are read, from
-        // the caller's argument area): neither is its Arguments object.
+    | SExpr(RealmIntrinsicCall Js.Lang.Ast.MakeArguments (EVar name :: _))
+        when Set.contains name emitter.RestFrameReadNames || Set.contains name emitter.PlainArgumentsNames ->
+        // The rest array only sees `.length` / numeric-index reads, or is never
+        // made at all: skip turning it into a spec Arguments object.
         ()
     | SExpr expr ->
         match tryEmitLocalStepExpr jit emitter expr with
@@ -10202,6 +10426,7 @@ let compileProgramWithOptions
         Parameters = []
         SnapshotLocals = declarationOrderedLocalNames layout None [] None program.Body
         RestFrameReadNames = Set.empty
+        PlainArgumentsNames = Set.empty
         Suspend = None
         ShapeRegistry = options.ShapeRegistry
         SyncShapeTable = options.SyncShapeTable

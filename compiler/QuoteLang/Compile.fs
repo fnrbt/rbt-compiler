@@ -3184,6 +3184,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (sourceImp, _, envB) = child envA sourceExpr
         return (jsBuiltin "js_object_assign" [targetImp; sourceImp], TInt64, envB)
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "jsonStringifyFast" ->
+        let! (valueImp, _, env') = child env valueExpr
+        return (jsBuiltin "json_stringify_fast" [valueImp], TInt64, env')
+
     // An indirect call through a fixed native cell (after JsHeap.fnMetaCellAddress) to `fn_meta_set`.
     | Call(None, mi, [tripleExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionMetaSet" ->
         let! (tripleImp, _, envA) = child env tripleExpr

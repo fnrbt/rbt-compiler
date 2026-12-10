@@ -6337,17 +6337,7 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
                     else
                         lookupProtoByOffset regexpProtoOffset liveObj
                 elif heapTag = 2L || heapTag = 5L then
-                    let result = objGetShapeChain absPtr nameHash liveObj (Val 0)
-                    let mutable currentGlobalLiveOff = int64 (load32i(ctxAddr + globalThisOffset))
-                    if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
-                        let mutable globalAbs = currentGlobalLiveOff + hb
-                        let mutable globalTag = int64 (load32int globalAbs) &&& 0xFFL
-                        while globalTag = 7L do
-                            currentGlobalLiveOff <- int64 (load32i(globalAbs + 4L))
-                            globalAbs <- currentGlobalLiveOff + hb
-                            globalTag <- int64 (load32int globalAbs) &&& 0xFFL
-                        store32i(ctxAddr + globalThisOffset) (int32 currentGlobalLiveOff) |> ignore
-                    result
+                    objGetShapeChain absPtr nameHash liveObj (Val 0)
                 elif heapTag = 3L then
                     if nameHash = prototypeHash then
                         objGetFunctionPrototype liveObj
@@ -6526,14 +6516,16 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
             let liveObjOff = toOffset rawAbsPtr
             let s = Str.open_ (Val (int32 nameStr))
             let strLen = Str.length s
-            let mutable hashI = 0L
-            let mutable hash = ~~~0x340d631b7bdddcdaL
-            while hashI < strLen do
-                hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
-                hashI <- hashI + 1L
+            let isProtoName =
+                strLen = 9L
+                && Str.get s 0L = 95L && Str.get s 1L = 95L
+                && Str.get s 2L = 112L && Str.get s 3L = 114L && Str.get s 4L = 111L
+                && Str.get s 5L = 116L && Str.get s 6L = 111L
+                && Str.get s 7L = 95L && Str.get s 8L = 95L
+            let mutable hash = 0L
+            let mutable hashReady = false
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
             let curShapeId = int64 (load32i(rawAbsPtr + 4L))
-            let shapeCount = load64i(ctxAddr + shapeCountOffset)
             let curShapeIdx = curShapeId >>> 8
             if curShapeIdx < 0L then
                 -1L
@@ -6544,6 +6536,7 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
             let mutable protoDA = curDescHdr
             let mutable protoAbs = rawAbsPtr
             let mutable protoWalking = 1L
+            let mutable skippedWritableProto = false
             while protoWalking > 0L && setterFound = 0L do
                 let protoFlags = int64 (Shape.flagsPtr protoDA |> deref)
                 if (protoFlags &&& 1L) <> 1L then
@@ -6590,32 +6583,85 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                         else
                             let nextSID = int64 (load32i(nextAbs + 4L))
                             let nextDescA = Shape.header (shapeTableBase + ((nextSID >>> 8) * shapeDescSize))
-                            let nextPC = int64 (Shape.propCountPtr nextDescA |> deref)
-                            let mutable pb = nextDescA
-                            let mutable pj = 0L
-                            let mutable pi = 0L
-                            while pi < nextPC && setterFound = 0L do
-                                if pj >= int64 Sizes.ShapePropsPerBlock then
-                                    pb <- Shape.nextBlockPtr pb |> deref |> Shape.header
-                                    pj <- 0L
-                                let pd = Shape.propPtr pb pj
-                                if ShapeProp.nameHashPtr pd |> deref = hash then
-                                    let rawSI3 = int64 (ShapeProp.slotIndexPtr pd |> deref)
-                                    let pf3 = (rawSI3 >>> 16) &&& 0xFFL
-                                    if (pf3 &&& 16L) <> 0L then
-                                        let setterFn3 = obj_get_accessor_setter (toOffset nextAbs) nameStr
-                                        store64i(ctxAddr + accessorSetterFnOffset) (int64 setterFn3) |> ignore
-                                        store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
-                                        store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
-                                        setterFound <- 0x7L
-                                    elif (pf3 &&& 8L) <> 0L || ((pf3 &&& 0x80L) <> 0L && (pf3 &&& 1L) = 0L) then
-                                        // A getter-only or non-writable inherited property cannot be shadowed by assignment.
-                                        setterFound <- 3L
-                                    else
-                                        // A writable data property ends lookup: create the property on the receiver.
+                            let nextProtoFlags = int64 (Shape.flagsPtr nextDescA |> deref)
+                            let needShapeScan = isProtoName || (nextProtoFlags &&& 0x600L) <> 0L
+                            if needShapeScan then
+                                if not hashReady then
+                                    let mutable hashI = 0L
+                                    let mutable h = ~~~0x340d631b7bdddcdaL
+                                    while hashI < strLen do
+                                        h <- (h ^^^ (Str.get s hashI)) * 0x100000001b3L
+                                        hashI <- hashI + 1L
+                                    hash <- h
+                                    hashReady <- true
+                                let hTarget = hash
+                                let nextPC = int64 (Shape.propCountPtr nextDescA |> deref)
+                                let mutable pb = nextDescA
+                                let mutable pj = 0L
+                                let mutable pi = 0L
+                                while pi < nextPC && setterFound = 0L do
+                                    if pj >= int64 Sizes.ShapePropsPerBlock then
+                                        pb <- Shape.nextBlockPtr pb |> deref |> Shape.header
+                                        pj <- 0L
+                                    let pd = Shape.propPtr pb pj
+                                    if ShapeProp.nameHashPtr pd |> deref = hTarget then
+                                        let rawSI3 = int64 (ShapeProp.slotIndexPtr pd |> deref)
+                                        let pf3 = (rawSI3 >>> 16) &&& 0xFFL
+                                        if (pf3 &&& 16L) <> 0L then
+                                            let setterFn3 = obj_get_accessor_setter (toOffset nextAbs) nameStr
+                                            store64i(ctxAddr + accessorSetterFnOffset) (int64 setterFn3) |> ignore
+                                            store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
+                                            store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
+                                            setterFound <- 0x7L
+                                        elif (pf3 &&& 8L) <> 0L || ((pf3 &&& 0x80L) <> 0L && (pf3 &&& 1L) = 0L) then
+                                            // A getter-only or non-writable inherited property cannot be shadowed by assignment.
+                                            setterFound <- 3L
+                                        else
+                                            // A writable data property ends lookup: create the property on the receiver.
+                                            setterFound <- -1L
+                                    pj <- pj + 1L
+                                    pi <- pi + 1L
+                                if (setterFound = 0x7L || setterFound = 3L) && skippedWritableProto then
+                                    // An earlier skipped proto had no non-writable/accessor props, so if it
+                                    // actually had this property as a writable data prop it shadows nextAbs.
+                                    let mutable chkAbs = rawAbsPtr
+                                    let mutable chkDA = curDescHdr
+                                    let mutable shadowed = false
+                                    let mutable walkingShadow = true
+                                    while walkingShadow do
+                                        let cFlags = int64 (Shape.flagsPtr chkDA |> deref)
+                                        if (cFlags &&& 1L) <> 1L then walkingShadow <- false
+                                        else
+                                            let cNextRaw = int64 (load32i(int64 (load32i(chkAbs + 8L)) + QMarkers.heapBase() + 4L))
+                                            if (cNextRaw &&& 7L) <> 0L || cNextRaw = 0L then walkingShadow <- false
+                                            else
+                                                let mutable cNextAbs = cNextRaw + QMarkers.heapBase()
+                                                while load8i cNextAbs = 7L do
+                                                    cNextAbs <- int64 (load32i(cNextAbs + 4L)) + QMarkers.heapBase()
+                                                if cNextAbs = nextAbs then walkingShadow <- false
+                                                elif load8i cNextAbs <> heapTagObject then walkingShadow <- false
+                                                else
+                                                    let cNextDA = Shape.header (shapeTableBase + ((int64 (load32i(cNextAbs + 4L)) >>> 8) * shapeDescSize))
+                                                    let cNextPC = int64 (Shape.propCountPtr cNextDA |> deref)
+                                                    let mutable cpb = cNextDA
+                                                    let mutable cpj = 0L
+                                                    let mutable cpi = 0L
+                                                    while cpi < cNextPC && not shadowed do
+                                                        if cpj >= int64 Sizes.ShapePropsPerBlock then
+                                                            cpb <- Shape.nextBlockPtr cpb |> deref |> Shape.header
+                                                            cpj <- 0L
+                                                        let cpd = Shape.propPtr cpb cpj
+                                                        if ShapeProp.nameHashPtr cpd |> deref = hTarget then
+                                                            shadowed <- true
+                                                        cpj <- cpj + 1L
+                                                        cpi <- cpi + 1L
+                                                    chkAbs <- cNextAbs
+                                                    chkDA <- cNextDA
+                                                    if shadowed then walkingShadow <- false
+                                    if shadowed then
                                         setterFound <- -1L
-                                pj <- pj + 1L
-                                pi <- pi + 1L
+                            else
+                                skippedWritableProto <- true
                             if setterFound = 0L then
                                 let protoObj = toOffset nextAbs
                                 let protoObjHdr = ptr<JsObjectHeader> nextAbs
@@ -8925,7 +8971,10 @@ let createDomWeakSetBuiltin (_ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "dom_weak_set" quot.Raw
 
-let createObjSetComputedKeyBuiltin (_ctxAddr: int64) : Builtin =
+let createObjSetComputedKeyBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let flagsOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
             // Computed write: run the semantic front half first so own accessors,
@@ -8934,9 +8983,22 @@ let createObjSetComputedKeyBuiltin (_ctxAddr: int64) : Builtin =
             // the object's dynamic map instead of a new shape.
             let front = objSetNamedObjectPropFront obj nameStr value
             if front <> -1L then front
-            // A non-extensible object takes no new property (Object.preventExtensions).
-            elif obj_integrity_level obj >= 1L then int64 value
-            else int64 (objDynMapSet obj nameStr value)
+            else
+                // Plain extensible object: skip obj_integrity_level call.
+                let mutable needIntegrityCheck = true
+                if (int64 obj &&& 7L) = 0L && int32 obj <> 0 then
+                    let hb0 = QMarkers.heapBase()
+                    let mutable abs0 = int64 obj + hb0
+                    let mutable ht0 = load8i abs0
+                    while ht0 = 7L do
+                        abs0 <- int64 (load32i(abs0 + 4L)) + hb0
+                        ht0 <- load8i abs0
+                    if ht0 = 2L then
+                        let sFlags0 = int64 (load32int (load64i(ctxAddr + shapeTableOffset) + (int64 (load32i(abs0 + 4L)) >>> 8) * shapeDescSize + flagsOffset))
+                        if (sFlags0 &&& 0x304L) = 0L then
+                            needIntegrityCheck <- false
+                if needIntegrityCheck && obj_integrity_level obj >= 1L then int64 value
+                else int64 (objDynMapSet obj nameStr value)
     @>
     defineBuiltin "objSetComputedKey" quot.Raw
 
@@ -9119,6 +9181,64 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let quotInner = <@
         fun (obj: Val) (nameStr: Val) ->
             let perfEnabled = load64i perfEnabledAddr <> 0L
+            // Ultra-fast path for plain ordinary objects with plain string keys (no Proxy,
+            // no hidden slots/TypedArray, not "__proto__"): check own shape descriptors
+            // before CurrentNameSymbol, GlobalThis normalization, or multi-slot clears.
+            let fastTag = int64 obj &&& 7L
+            let fastNameTag = int64 nameStr &&& 7L
+            let mutable fastReturned = false
+            let mutable fastResult = Val 3
+            if not perfEnabled && fastTag = 0L && int32 obj <> 0 && fastNameTag = 0L && int32 nameStr <> 0 then
+                let hb0 = QMarkers.heapBase()
+                let objAbs0 = int64 obj + hb0
+                let nameAbs0 = int64 nameStr + hb0
+                if load8i objAbs0 = 2L && load8i nameAbs0 = 1L && int64 (load32int (objAbs0 + 16L)) = 0L then
+                    let s0 = Str.open_ nameStr
+                    let n0 = Str.length s0
+                    let isProto0 =
+                        n0 = 9L
+                        && Str.get s0 0L = 95L && Str.get s0 1L = 95L
+                        && Str.get s0 2L = 112L && Str.get s0 3L = 114L && Str.get s0 4L = 111L
+                        && Str.get s0 5L = 116L && Str.get s0 6L = 111L
+                        && Str.get s0 7L = 95L && Str.get s0 8L = 95L
+                    if not isProto0 then
+                        let shapeTableBase0 = load64i(ctxAddr + shapeTableOffset)
+                        let shapeId0 = int64 (load32i(objAbs0 + 4L))
+                        let descAddr0 = shapeTableBase0 + (shapeId0 >>> 8) * shapeDescSize
+                        let sFlags0 = int64 (load32i(descAddr0 + flagsFieldOffset3))
+                        if (sFlags0 &&& 2L) = 0L then
+                            let mutable hi = 0L
+                            let mutable h0 = ~~~0x340d631b7bdddcdaL
+                            while hi < n0 do
+                                h0 <- (h0 ^^^ (Str.get s0 hi)) * 0x100000001b3L
+                                hi <- hi + 1L
+                            let pc0 = int64 (Shape.propCountPtr (Shape.header descAddr0) |> deref)
+                            let propsOff0 = int64 (load32i(objAbs0 + 8L))
+                            if propsOff0 <> 0L && (propsOff0 &&& 7L) = 0L then
+                                let mutable blk0 = descAddr0
+                                let mutable bj0 = 0L
+                                let mutable i0 = 0L
+                                while i0 < pc0 && not fastReturned do
+                                    if bj0 >= maxPB then
+                                        blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
+                                        bj0 <- 0L
+                                    let pd0 = blk0 + shapeHeaderSize + bj0 * propDescSize
+                                    if load64i pd0 = h0 then
+                                        let rawSI0 = int64 (load32int(pd0 + 8L))
+                                        let si0 = rawSI0 &&& 0xFFFFL
+                                        let pf0 = (rawSI0 >>> 16) &&& 0xFFL
+                                        let isAcc0 = (pf0 &&& 0x80L) <> 0L && (pf0 &&& 0x18L) <> 0L
+                                        let sv0 = int64 (load32i(propsOff0 + hb0 + 4L + si0 * 4L))
+                                        if not isAcc0 && sv0 <> 7L then
+                                            store64i(ctxAddr + accessorGetterFnOffset) 0L |> ignore
+                                            store64i(ctxAddr + propertyLookupFoundOffset3) 1L |> ignore
+                                            fastResult <- Val (int32 sv0)
+                                            fastReturned <- true
+                                    bj0 <- bj0 + 1L
+                                    i0 <- i0 + 1L
+            if fastReturned then
+                fastResult
+            else
             if perfEnabled then
                 store64i objGetByNameCounterAddr (load64i objGetByNameCounterAddr + 1L) |> ignore
             let mutable liveNameStr = nameStr
@@ -12338,8 +12458,39 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 callIndirect1 toStringOrig (int64 value)
 
         // ---- relational and equality ----
+        let tryCompareStrings (a: Val) (b: Val) (orEqual: bool) =
+            if (int64 a &&& 7L) = 0L && int32 a <> 0 && (int64 b &&& 7L) = 0L && int32 b <> 0 then
+                let hb = QMarkers.heapBase()
+                let aAbs = int64 (uint32 (int32 a)) + hb
+                let bAbs = int64 (uint32 (int32 b)) + hb
+                if load8i aAbs = 1L && load8i bAbs = 1L then
+                    if int32 a = int32 b then
+                        if orEqual then 5L else 4L
+                    else
+                        let aLen = int64 (load32i aAbs) >>> 8
+                        let bLen = int64 (load32i bAbs) >>> 8
+                        let minLen = if aLen < bLen then aLen else bLen
+                        let mutable i = 0L
+                        let mutable cmp = 0L
+                        while i < minLen && cmp = 0L do
+                            let ac = load16i(aAbs + 4L + i * 2L)
+                            let bc = load16i(bAbs + 4L + i * 2L)
+                            if ac < bc then cmp <- -1L
+                            elif ac > bc then cmp <- 1L
+                            i <- i + 1L
+                        let isTrue =
+                            if cmp < 0L then true
+                            elif cmp > 0L then false
+                            elif orEqual then aLen <= bLen
+                            else aLen < bLen
+                        if isTrue then 5L else 4L
+                else -1L
+            else -1L
+
         let jsLessThan (a: Val) (b: Val) =
-            if ((int64 a) &&& 7L) <> 0L && ((int64 b) &&& 7L) <> 0L then callIndirect2 lessThanOrig (int64 a) (int64 b)
+            let fastStr = tryCompareStrings a b false
+            if fastStr >= 0L then fastStr
+            elif ((int64 a) &&& 7L) <> 0L && ((int64 b) &&& 7L) <> 0L then callIndirect2 lessThanOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toPrimitive a 1L
                 let pb = coerce_toPrimitive b 1L
@@ -12359,7 +12510,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                     callIndirect2 lessThanOrig (int64 pa) (int64 pb)
 
         let jsLessOrEqual (a: Val) (b: Val) =
-            if ((int64 a) &&& 7L) <> 0L && ((int64 b) &&& 7L) <> 0L then callIndirect2 lessOrEqualOrig (int64 a) (int64 b)
+            let fastStr = tryCompareStrings a b true
+            if fastStr >= 0L then fastStr
+            elif ((int64 a) &&& 7L) <> 0L && ((int64 b) &&& 7L) <> 0L then callIndirect2 lessOrEqualOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toPrimitive a 1L
                 let pb = coerce_toPrimitive b 1L
@@ -14553,10 +14706,16 @@ let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) :
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let numFormatCell = Js.QuoteLang.JsHeap.numFormatCellAddress + 8L
     let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let maxPB = int64 MaxPropsPerBlock
+    let protoNameHash = hashPropertyName "__proto__"
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let quot = <@
         fun (obj: Val) (key: Val) ->
             let absentSmi = int64 (mkSmi (-1))
             let keyTag = int64 key &&& 7L
+            let mutable keyIsProto = false
             let keyKind =
                 if keyTag = 1L || keyTag = 6L then 1L
                 elif keyTag = 0L && int64 key <> 0L then
@@ -14564,7 +14723,13 @@ let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) :
                     while load8i kAbs = 7L do
                         kAbs <- toAbsolute (Val (int32 (load32i(kAbs + 4L))))
                     let kt = load8i kAbs
-                    if kt = 1L || kt = 5L then 1L else 0L
+                    if kt = 1L then
+                        let ks = Str.open_ (Val (int32 (kAbs - QMarkers.heapBase())))
+                        if Str.length ks = 9L && Str.get ks 0L = 95L && Str.get ks 1L = 95L && Str.get ks 2L = 112L && Str.get ks 3L = 114L && Str.get ks 4L = 111L && Str.get ks 5L = 116L && Str.get ks 6L = 111L && Str.get ks 7L = 95L && Str.get ks 8L = 95L then
+                            keyIsProto <- true
+                        1L
+                    elif kt = 5L then 1L
+                    else 0L
                 else 0L
             // The kind of obj: 1 an ordinary object, function or array; 2 a primitive; 0 skip.
             let objTag = int64 obj &&& 7L
@@ -14609,38 +14774,103 @@ let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) :
                             elif (flags &&& 1L) = 0L then 3L
                             elif load8i objAbs = 4L && keyTag <> 6L && obj_integrity_level obj >= 3L then 3L
                             else 0L
+                let directPlainProto (absNode: int64) (descNode: int64) (nodeFlags: int64) =
+                    if (nodeFlags &&& 1L) = 0L then Val 2
+                    else
+                        let pc = int64 (Shape.propCountPtr (Shape.header descNode) |> deref)
+                        let propsOff = int64 (load32i(absNode + 8L))
+                        if pc <= maxPB && propsOff <> 0L && (propsOff &&& 7L) = 0L then
+                            let mutable hasOwnProto = false
+                            let mutable pi = 0L
+                            while pi < pc && not hasOwnProto do
+                                if load64i(descNode + shapeHeaderSize + pi * propDescSize) = protoNameHash then
+                                    hasOwnProto <- true
+                                pi <- pi + 1L
+                            if hasOwnProto then Val 0
+                            else Val (int32 (load32i(propsOff + QMarkers.heapBase() + 4L)))
+                        else Val 0
                 // Up the prototype chain: the first object that has the key decides.
-                let mutable proto = if reason < 0L then Val (int32 (callIndirect1 getPrototypeAddr (int64 obj))) else Val 3
+                let mutable initialProto = Val 3
+                let mutable proto =
+                    if reason < 0L then
+                        let p =
+                            if objIsPlainExtensible && not keyIsProto && int64 (load32int (objAbs + 16L)) = 0L then
+                                let dp = directPlainProto objAbs objDescAddr objFlags
+                                if int32 dp <> 0 then dp else Val (int32 (callIndirect1 getPrototypeAddr (int64 obj)))
+                            else Val (int32 (callIndirect1 getPrototypeAddr (int64 obj)))
+                        initialProto <- p
+                        p
+                    else Val 3
                 let mutable depth = 0L
+                let mutable skippedProto = false
                 while reason < 0L do
                     if (int64 proto &&& 7L) <> 0L || int32 proto = 0 || depth > 100000L then
                         reason <- if objKind = 2L then 5L elif objIsPlainExtensible then 0L elif obj_integrity_level obj >= 1L then 4L else 0L
                     else
-                        let flagsSmi = obj_get_prop_flags proto key
-                        // A typed array up the chain answers true, storing nothing, for a
-                        // canonical numeric key that is no valid index of it.
-                        let typedInvalid =
-                            if flagsSmi = absentSmi && keyTag <> 6L && int64 (load32int (toAbsolute proto + 16L)) <> 0L
-                               && (load8i (toAbsolute proto) = 2L || load8i (toAbsolute proto) = 7L) then
-                                let keyStr =
-                                    if keyTag = 1L then Val (int32 (callIndirect3 (load64i numFormatCell) (int64 key) (int64 (mkSmi 0)) (int64 (mkSmi 0))))
-                                    else key
-                                typed_array_key_state proto keyStr = -2L
-                            else false
-                        if typedInvalid then reason <- 0L
-                        elif flagsSmi <> absentSmi then
-                            let flags = flagsSmi >>> 3
-                            reason <-
-                                if (flags &&& 16L) <> 0L then 0L
-                                elif (flags &&& 8L) <> 0L then 2L
-                                elif (flags &&& 1L) = 0L then 3L
-                                elif objKind = 2L then 5L
-                                elif objIsPlainExtensible then 0L
-                                elif obj_integrity_level obj >= 1L then 4L
-                                else 0L
-                        else
-                            proto <- Val (int32 (callIndirect1 getPrototypeAddr (int64 proto)))
-                            depth <- depth + 1L
+                        // Fast path: plain non-Proxy, non-TypedArray prototype without own dynMap and
+                        // without any non-writable/accessor properties (0x600L) cannot stop the write.
+                        let pAbs = toAbsolute proto
+                        let mutable fastHandledProto = false
+                        if load8i pAbs = 2L && int64 (load32int (pAbs + 16L)) = 0L && not keyIsProto then
+                            let pDescAddr = load64i(ctxAddr + shapeTableOffset) + (int64 (load32i(pAbs + 4L)) >>> 8) * shapeDescSize
+                            let pFlags = int64 (Shape.flagsPtr (Shape.header pDescAddr) |> deref)
+                            let pMapRef = int64 ((JsObject.dynMapSlot (JsObject.header pAbs) .*-> fun s -> s.Value) |> deref)
+                            let pHasDynMap =
+                                pMapRef <> 0L && (pMapRef &&& 7L) = 0L
+                                && int64 (((heapPtr<JsDynMapHeader> pMapRef .*-> fun h -> h.Packed) |> deref) &&& 0xFFu) = dynMapTag
+                            if (pFlags &&& 0x602L) = 0L && not pHasDynMap then
+                                let dp = directPlainProto pAbs pDescAddr pFlags
+                                if int32 dp <> 0 then
+                                    skippedProto <- true
+                                    proto <- dp
+                                    depth <- depth + 1L
+                                    fastHandledProto <- true
+                        if not fastHandledProto then
+                            let mutable flagsSmi = obj_get_prop_flags proto key
+                            if skippedProto && flagsSmi <> absentSmi then
+                                let pFlags2 = flagsSmi >>> 3
+                                if (pFlags2 &&& 16L) = 0L && ((pFlags2 &&& 8L) <> 0L || (pFlags2 &&& 1L) = 0L) then
+                                    let mutable chk = initialProto
+                                    let mutable chkDepth = 0L
+                                    let mutable shadowed = false
+                                    while chkDepth <= depth && chk <> proto && (int64 chk &&& 7L) = 0L && int32 chk <> 0 && not shadowed do
+                                        if obj_get_prop_flags chk key <> absentSmi then
+                                            shadowed <- true
+                                        else
+                                            chk <- Val (int32 (callIndirect1 getPrototypeAddr (int64 chk)))
+                                            chkDepth <- chkDepth + 1L
+                                    if shadowed then
+                                        flagsSmi <- absentSmi
+                                        reason <-
+                                            if objKind = 2L then 5L
+                                            elif objIsPlainExtensible then 0L
+                                            elif obj_integrity_level obj >= 1L then 4L
+                                            else 0L
+                            if reason < 0L then
+                                // A typed array up the chain answers true, storing nothing, for a
+                                // canonical numeric key that is no valid index of it.
+                                let typedInvalid =
+                                    if flagsSmi = absentSmi && keyTag <> 6L && int64 (load32int (toAbsolute proto + 16L)) <> 0L
+                                       && (load8i (toAbsolute proto) = 2L || load8i (toAbsolute proto) = 7L) then
+                                        let keyStr =
+                                            if keyTag = 1L then Val (int32 (callIndirect3 (load64i numFormatCell) (int64 key) (int64 (mkSmi 0)) (int64 (mkSmi 0))))
+                                            else key
+                                        typed_array_key_state proto keyStr = -2L
+                                    else false
+                                if typedInvalid then reason <- 0L
+                                elif flagsSmi <> absentSmi then
+                                    let flags = flagsSmi >>> 3
+                                    reason <-
+                                        if (flags &&& 16L) <> 0L then 0L
+                                        elif (flags &&& 8L) <> 0L then 2L
+                                        elif (flags &&& 1L) = 0L then 3L
+                                        elif objKind = 2L then 5L
+                                        elif objIsPlainExtensible then 0L
+                                        elif obj_integrity_level obj >= 1L then 4L
+                                        else 0L
+                                else
+                                    proto <- Val (int32 (callIndirect1 getPrototypeAddr (int64 proto)))
+                                    depth <- depth + 1L
                 reason
     @>
     defineBuiltin "obj_set_strict_reason" quot.Raw
@@ -14696,6 +14926,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let maxPB = int64 MaxPropsPerBlock
     let shapeAllocPropFlagsCounterAddr = shapeAllocPropFlagsAddr
     let perfEnabledAddr = builtinPerfEnabledAddr
+    let protoNameHash = hashPropertyName "__proto__"
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) (flags: int64) ->
@@ -14820,7 +15051,11 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
 
                 Shape.propCountPtr newHdr *<- (Shape.propCountPtr curHdr |> deref)
                 Shape.objectSizePtr newHdr *<- (Shape.objectSizePtr curHdr |> deref)
-                Shape.flagsPtr newHdr *<- (Shape.flagsPtr curHdr |> deref)
+                let curShapeFlagsVal = int64 (Shape.flagsPtr curHdr |> deref)
+                let extraFlags =
+                    if ((desiredFlags &&& 1L) = 0L || (desiredFlags &&& 0x18L) <> 0L) && hash <> protoNameHash then 0x400L
+                    else 0L
+                Shape.flagsPtr newHdr *<- int32 (curShapeFlagsVal ||| extraFlags)
                 Shape.validityCellIdxPtr newHdr *<- 0
 
                 let oldCellIdx = int64 (Shape.validityCellIdxPtr curHdr |> deref)
@@ -14879,6 +15114,7 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let shapeAllocCatchupCounterAddr = shapeAllocCatchupAddr
     let shapeAllocDefinePropertyFlagsCounterAddr = shapeAllocDefinePropertyFlagsAddr
+    let protoNameHash = hashPropertyName "__proto__"
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) (setter: Val) (flags: int64) ->
             let hasLiveDynMapEntriesAt (objAbs: int64) =
@@ -15103,6 +15339,9 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                     let slotIndex = rawSlotIndex &&& 0xFFFFL
                                     let rawFlags = descriptorFlags ||| 0x80L
                                     ShapeProp.slotIndexPtr newDesc *<- int32 (slotIndex ||| (rawFlags <<< 16))
+                                    if ((descriptorFlags &&& 1L) = 0L || (descriptorFlags &&& 0x18L) <> 0L) && hash <> protoNameHash then
+                                        let nHdr = Shape.header newDescAddr
+                                        Shape.flagsPtr nHdr *<- int32 (int64 (Shape.flagsPtr nHdr |> deref) ||| 0x400L)
 
                                     let liveForWrite =
                                         objSetNamedObjectPropEnsureCapacity (liveObjOff) newSlotIdx
@@ -15466,9 +15705,61 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let dynMapGetFlagsObjGetPropFlagsCounterAddr = dynMapGetFlagsObjGetPropFlagsAddr
     let objGetPropFlagsShapeScanStepsCounterAddr = objGetPropFlagsShapeScanStepsAddr
     let objGetPropFlagsShapeMissesCounterAddr = objGetPropFlagsShapeMissesAddr
+    let objDynMapRefOff0 = Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
 
     let quot = <@
         fun (obj: Val) (nameStr: Val) ->
+            let perfEnabled0 = load64i perfEnabledAddr <> 0L
+            // Fast path for non-forwarded plain object (tag 2, non-Proxy, no hidden slots)
+            // with a plain non-forwarded string key (tag 1).
+            let mutable fastDone = false
+            let mutable fastRet = int64 (mkSmi (-1))
+            if not perfEnabled0 && (int64 obj &&& 7L) = 0L && int32 obj <> 0 && (int64 nameStr &&& 7L) = 0L && int32 nameStr <> 0 then
+                let hb0 = QMarkers.heapBase()
+                let oAbs0 = int64 obj + hb0
+                let nAbs0 = int64 nameStr + hb0
+                if load8i oAbs0 = 2L && load8i nAbs0 = 1L && int64 (load32int (oAbs0 + 16L)) = 0L then
+                    let shapeTable0 = load64i(ctxAddr + shapeTableOffset)
+                    let desc0 = shapeTable0 + (int64 (load32i(oAbs0 + 4L)) >>> 8) * shapeDescSize
+                    if (int64 (load32int (desc0 + flagsFieldOffset)) &&& 2L) = 0L then
+                        let s0 = Str.open_ nameStr
+                        let len0 = Str.length s0
+                        let mutable hi0 = 0L
+                        let mutable h0 = ~~~0x340d631b7bdddcdaL
+                        while hi0 < len0 do
+                            h0 <- (h0 ^^^ (Str.get s0 hi0)) * 0x100000001b3L
+                            hi0 <- hi0 + 1L
+                        let pc0 = int64 (Shape.propCountPtr (Shape.header desc0) |> deref)
+                        let propsOff0 = int64 (load32i(oAbs0 + 8L))
+                        let mutable blk0 = desc0
+                        let mutable bj0 = 0L
+                        let mutable j0 = 0L
+                        while j0 < pc0 && not fastDone do
+                            if bj0 >= maxPB then
+                                blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
+                                bj0 <- 0L
+                            let d0 = blk0 + shapeHeaderSize + bj0 * propDescSize
+                            if load64i(d0 + descNameHashOffset) = h0 then
+                                let rawSI0 = int64 (load32int(d0 + descSlotIndexOffset))
+                                let si0 = rawSI0 &&& 0xFFFFL
+                                let rawF0 = (rawSI0 >>> 16) &&& 0xFFL
+                                let hasAcc0 = (rawF0 &&& 0x80L) <> 0L && (rawF0 &&& 0x18L) <> 0L
+                                let sv0 =
+                                    if propsOff0 <> 0L && (propsOff0 &&& 7L) = 0L then
+                                        int64 (load32i(propsOff0 + hb0 + 4L + si0 * 4L))
+                                    else 7L
+                                if sv0 <> 7L || hasAcc0 then
+                                    fastRet <- if (rawF0 &&& 0x80L) <> 0L then int64 (mkSmi (int32 (rawF0 &&& 0x7FL))) else int64 (mkSmi 7)
+                                fastDone <- true
+                            bj0 <- bj0 + 1L
+                            j0 <- j0 + 1L
+                        if not fastDone then
+                            let dynRef0 = int64 (load32i(oAbs0 + objDynMapRefOff0))
+                            if dynRef0 = 0L || (dynRef0 &&& 7L) <> 0L then
+                                fastDone <- true
+            if fastDone then
+                fastRet
+            else
             let normalizeHeapBits (bits: int64) =
                 if bits = 0L || (bits &&& 7L) <> 0L then bits
                 else
@@ -16515,6 +16806,7 @@ let createJsObjectDescriptorBuiltins
     let shapeAllocDefinePropertyFlagsCounterAddr = shapeAllocDefinePropertyFlagsAddr
     let perfEnabledAddr = builtinPerfEnabledAddr
     let dynMapGetFlagsDescriptorRawCounterAddr = dynMapGetFlagsDescriptorRawAddr
+    let protoNameHash = hashPropertyName "__proto__"
 
     defineBuiltins <@
         let normalizeHeapBits (bits: int64) =
@@ -16818,6 +17110,9 @@ let createJsObjectDescriptorBuiltins
                 let slotIdx = rawSI &&& 0xFFFFL
                 let rawFlags = (rawFlagsArg &&& 0x7FL) ||| 0x80L
                 store32i(desc + descSlotIndexOffset) (int32 (slotIdx ||| (rawFlags <<< 16))) |> ignore
+                if ((rawFlagsArg &&& 1L) = 0L || (rawFlagsArg &&& 0x18L) <> 0L) && load64i(desc + descNameHashOffset) <> protoNameHash then
+                    let curHdr = Shape.header curDescAddr
+                    Shape.flagsPtr curHdr *<- int32 (int64 (Shape.flagsPtr curHdr |> deref) ||| 0x400L)
             targetObj
 
         let js_object_get_own_property_descriptor (_this: Val) (obj: Val) (nameStr: Val) =
@@ -20520,3 +20815,349 @@ let createJsObjectOwnValueByKeyBuiltin (ctxAddr: int64) (invokeAccessorGetterAdd
                 int64 jsUndefined
     @>
     defineBuiltin "js_object_own_value_by_key" quot.Raw
+
+let createJsonStringifyFastBuiltin (ctxAddr: int64) : Builtin =
+    let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
+    let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+    let maxPB = int64 MaxPropsPerBlock
+    let objDynMapRefOff = Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
+    let dataDescriptorShapeId = int64 Js.Object.Shape.registry.DataDescriptorShape.Id
+    let accessorDescriptorShapeId = int64 Js.Object.Shape.registry.AccessorDescriptorShape.Id
+    let toJsonHash = hashPropertyName "toJSON"
+    let bufBase = Js.QuoteLang.JsHeap.jsonFastTextAddress
+    let bufCap = Js.QuoteLang.JsHeap.jsonFastTextCapacityChars
+
+    let quot = <@
+        fun (value: Val) ->
+            let hb = QMarkers.heapBase()
+            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+
+            let resolveAbs (hb: int64) (bits: int64) =
+                let mutable abs = bits + hb
+                while int64 (load32int abs) &&& 0xFFL = 7L do
+                    abs <- int64 (load32i(abs + 4L)) + hb
+                abs
+
+            let hasPlainProtoNoToJson (hb: int64) (shapeTableBase: int64) (rawProto: int64) =
+                if rawProto = 0L || (rawProto &&& 7L) <> 0L then -1L
+                else
+                    let pAbs = resolveAbs hb rawProto
+                    if (int64 (load32int pAbs) &&& 0xFFL) <> 2L then -1L
+                    else
+                        let dRef = int64 (load32i(pAbs + objDynMapRefOff))
+                        if dRef <> 0L && (dRef &&& 7L) = 0L then -1L
+                        else
+                            let pDesc = shapeTableBase + (int64 (load32i(pAbs + 4L)) >>> 8) * shapeDescSize
+                            if (int64 (load32int(pDesc + flagsFieldOffset)) &&& 2L) <> 0L then -1L
+                            else
+                                let pc = int64 (load32int(pDesc + propCountFieldOffset))
+                                let mutable blk = pDesc
+                                let mutable bj = 0L
+                                let mutable i = 0L
+                                let mutable bad = false
+                                while i < pc && not bad do
+                                    if bj >= maxPB then
+                                        blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                        bj <- 0L
+                                    let d = blk + shapeHeaderSize + bj * propDescSize
+                                    if load64i(d + descNameHashOffset) = toJsonHash then
+                                        bad <- true
+                                    bj <- bj + 1L
+                                    i <- i + 1L
+                                if bad then -1L else pAbs - hb
+
+            let writeChar (pos: int64) (ch: int64) =
+                if pos < 0L || pos >= bufCap then -1L
+                else
+                    store16i (bufBase + pos * 2L) ch |> ignore
+                    pos + 1L
+
+            let writeNull (pos: int64) =
+                if pos < 0L || pos + 4L > bufCap then -1L
+                else
+                    store16i (bufBase + pos * 2L) 110L |> ignore
+                    store16i (bufBase + (pos + 1L) * 2L) 117L |> ignore
+                    store16i (bufBase + (pos + 2L) * 2L) 108L |> ignore
+                    store16i (bufBase + (pos + 3L) * 2L) 108L |> ignore
+                    pos + 4L
+
+            let writeTrue (pos: int64) =
+                if pos < 0L || pos + 4L > bufCap then -1L
+                else
+                    store16i (bufBase + pos * 2L) 116L |> ignore
+                    store16i (bufBase + (pos + 1L) * 2L) 114L |> ignore
+                    store16i (bufBase + (pos + 2L) * 2L) 117L |> ignore
+                    store16i (bufBase + (pos + 3L) * 2L) 101L |> ignore
+                    pos + 4L
+
+            let writeFalse (pos: int64) =
+                if pos < 0L || pos + 5L > bufCap then -1L
+                else
+                    store16i (bufBase + pos * 2L) 102L |> ignore
+                    store16i (bufBase + (pos + 1L) * 2L) 97L |> ignore
+                    store16i (bufBase + (pos + 2L) * 2L) 108L |> ignore
+                    store16i (bufBase + (pos + 3L) * 2L) 115L |> ignore
+                    store16i (bufBase + (pos + 4L) * 2L) 101L |> ignore
+                    pos + 5L
+
+            let writeIntDigits (pos: int64) (sign: int64) (mag: int64) (fracLen: int64) (fracTrim: int64) =
+                if pos < 0L then -1L
+                else
+                    let mutable intDigits = 0L
+                    let mutable t = mag
+                    if t = 0L then intDigits <- 1L
+                    else
+                        while t > 0L do
+                            intDigits <- intDigits + 1L
+                            t <- t / 10L
+                    let need = sign + intDigits + (if fracLen = 0L then 0L else 1L + fracLen)
+                    if pos + need > bufCap then -1L
+                    else
+                        if sign <> 0L then store16i (bufBase + pos * 2L) 45L |> ignore
+                        let mutable n = mag
+                        let mutable ip = pos + sign + intDigits - 1L
+                        if n = 0L then
+                            store16i (bufBase + (pos + sign) * 2L) 48L |> ignore
+                        else
+                            while n > 0L do
+                                store16i (bufBase + ip * 2L) (n % 10L + 48L) |> ignore
+                                n <- n / 10L
+                                ip <- ip - 1L
+                        if fracLen <> 0L then
+                            let dotPos = pos + sign + intDigits
+                            store16i (bufBase + dotPos * 2L) 46L |> ignore
+                            let mutable f = fracTrim
+                            let mutable fp = fracLen - 1L
+                            while fp >= 0L do
+                                store16i (bufBase + (dotPos + 1L + fp) * 2L) (f % 10L + 48L) |> ignore
+                                f <- f / 10L
+                                fp <- fp - 1L
+                        pos + need
+
+            let writeQuotedStrAbs (pos: int64) (sAbs: int64) =
+                if pos < 0L then -1L
+                else
+                    let sLen = int64 (load32i sAbs) >>> 8
+                    let mutable p = writeChar pos 34L
+                    let mutable i = 0L
+                    while i < sLen && p >= 0L do
+                        let ch = load16i (sAbs + 4L + i * 2L)
+                        if ch = 34L then
+                            if p + 2L > bufCap then p <- -1L
+                            else
+                                store16i (bufBase + p * 2L) 92L |> ignore
+                                store16i (bufBase + (p + 1L) * 2L) 34L |> ignore
+                                p <- p + 2L
+                        elif ch = 92L then
+                            if p + 2L > bufCap then p <- -1L
+                            else
+                                store16i (bufBase + p * 2L) 92L |> ignore
+                                store16i (bufBase + (p + 1L) * 2L) 92L |> ignore
+                                p <- p + 2L
+                        elif ch >= 32L && ch < 55296L then
+                            p <- writeChar p ch
+                        elif ch >= 57344L then
+                            p <- writeChar p ch
+                        elif ch = 8L then
+                            if p + 2L > bufCap then p <- -1L
+                            else
+                                store16i (bufBase + p * 2L) 92L |> ignore
+                                store16i (bufBase + (p + 1L) * 2L) 98L |> ignore
+                                p <- p + 2L
+                        elif ch = 9L then
+                            if p + 2L > bufCap then p <- -1L
+                            else
+                                store16i (bufBase + p * 2L) 92L |> ignore
+                                store16i (bufBase + (p + 1L) * 2L) 116L |> ignore
+                                p <- p + 2L
+                        elif ch = 10L then
+                            if p + 2L > bufCap then p <- -1L
+                            else
+                                store16i (bufBase + p * 2L) 92L |> ignore
+                                store16i (bufBase + (p + 1L) * 2L) 110L |> ignore
+                                p <- p + 2L
+                        elif ch = 12L then
+                            if p + 2L > bufCap then p <- -1L
+                            else
+                                store16i (bufBase + p * 2L) 92L |> ignore
+                                store16i (bufBase + (p + 1L) * 2L) 102L |> ignore
+                                p <- p + 2L
+                        elif ch = 13L then
+                            if p + 2L > bufCap then p <- -1L
+                            else
+                                store16i (bufBase + p * 2L) 92L |> ignore
+                                store16i (bufBase + (p + 1L) * 2L) 114L |> ignore
+                                p <- p + 2L
+                        else
+                            // Other control char or surrogate: bail to slow path.
+                            p <- -1L
+                        i <- i + 1L
+                    writeChar p 34L
+
+            let objProtoLive = hasPlainProtoNoToJson hb shapeTableBase (load64i(ctxAddr + objectProtoOffset))
+            let arrProtoLive = hasPlainProtoNoToJson hb shapeTableBase (load64i(ctxAddr + arrayProtoOffset))
+
+            let rec emitVal (hb: int64) (shapeTableBase: int64) (objProtoLive: int64) (v: int64) (depth: int64) (pos: int64) : int64 =
+                if pos < 0L || depth > 32L then -1L
+                elif v = 2L then writeNull pos
+                elif v = 4L then writeFalse pos
+                elif v = 5L then writeTrue pos
+                elif (v &&& 7L) = 1L then
+                    let signed = v >>> 3
+                    let sign = if signed < 0L then 1L else 0L
+                    let mag = if signed < 0L then -signed else signed
+                    writeIntDigits pos sign mag 0L 0L
+                elif (v &&& 7L) = 0L && v <> 0L then
+                    let abs = resolveAbs hb v
+                    let ht = int64 (load32int abs) &&& 0xFFL
+                    if ht = 1L then
+                        writeQuotedStrAbs pos abs
+                    elif ht = 0L then
+                        let bits = load64i(abs + 4L)
+                        let absBits = bits &&& 0x7FFFFFFFFFFFFFFFL
+                        if (bits &&& 0x7FF0000000000000L) = 0x7FF0000000000000L then
+                            writeNull pos
+                        elif absBits = 0L then
+                            writeChar pos 48L
+                        else
+                            let sign = (bits >>> 63) &&& 1L
+                            if absBits < 0x4340000000000000L then
+                                let whole = FloatI.toInt absBits
+                                if FloatI.fromInt whole = absBits then
+                                    writeIntDigits pos sign whole 0L 0L
+                                elif absBits < 0x41E0000000000000L then
+                                    let scaled100 = FloatI.toInt (FloatI.add (FloatI.mul absBits 0x4059000000000000L) 0x3FE0000000000000L)
+                                    if FloatI.div (FloatI.fromInt scaled100) 0x4059000000000000L = absBits then
+                                        let intPart = scaled100 / 100L
+                                        let rem = scaled100 % 100L
+                                        let fLen = if rem % 10L = 0L then 1L else 2L
+                                        let fTrim = if fLen = 1L then rem / 10L else rem
+                                        writeIntDigits pos sign intPart fLen fTrim
+                                    else -1L
+                                else -1L
+                            else -1L
+                    elif ht = 4L then
+                        let packed = int64 (load32i abs)
+                        let arrLen = (packed >>> 16) &&& 0xFFFFL
+                        let comp = int64 (load32i(abs + 4L))
+                        if arrLen = 0xFFFFL || (comp <> 0L && (comp &&& 7L) = 0L) then
+                            -1L
+                        else
+                            let mutable p = writeChar pos 91L
+                            let mutable ai = 0L
+                            while ai < arrLen && p >= 0L do
+                                if ai > 0L then p <- writeChar p 44L
+                                if p >= 0L then
+                                    let elem = int64 (load32i(abs + 8L + ai * 4L))
+                                    if elem = 3L || elem = 7L || (elem &&& 7L) = 6L then
+                                        p <- writeNull p
+                                    elif (elem &&& 7L) = 0L && elem <> 0L then
+                                        let eAbs = resolveAbs hb elem
+                                        let eTag = int64 (load32int eAbs) &&& 0xFFL
+                                        if eTag = 3L then p <- writeNull p
+                                        else p <- emitVal hb shapeTableBase objProtoLive elem (depth + 1L) p
+                                    else
+                                        p <- emitVal hb shapeTableBase objProtoLive elem (depth + 1L) p
+                                ai <- ai + 1L
+                            writeChar p 93L
+                    elif ht = 2L then
+                        if int64 (load32int(abs + 16L)) <> 0L then -1L
+                        else
+                            let dynRef = int64 (load32i(abs + objDynMapRefOff))
+                            if dynRef <> 0L && (dynRef &&& 7L) = 0L then -1L
+                            else
+                                let sId = int64 (load32i(abs + 4L))
+                                let descAddr = shapeTableBase + (sId >>> 8) * shapeDescSize
+                                let flags = int64 (load32int(descAddr + flagsFieldOffset))
+                                if sId = dataDescriptorShapeId || sId = accessorDescriptorShapeId || (flags &&& 2L) <> 0L || (flags &&& 1L) = 0L then -1L
+                                else
+                                    let propsOff = int64 (load32i(abs + 8L))
+                                    if propsOff = 0L || (propsOff &&& 7L) <> 0L then -1L
+                                    else
+                                        let slot0 = int64 (load32i(propsOff + hb + 4L))
+                                        let protoLive = if slot0 <> 0L && (slot0 &&& 7L) = 0L then resolveAbs hb slot0 - hb else slot0
+                                        if protoLive <> objProtoLive then -1L
+                                        else
+                                            let pc = int64 (load32int(descAddr + propCountFieldOffset))
+                                            let mutable p = writeChar pos 123L
+                                            let mutable blk = descAddr
+                                            let mutable bj = 0L
+                                            let mutable j = 0L
+                                            let mutable wroteAny = false
+                                            while j < pc && p >= 0L do
+                                                if bj >= maxPB then
+                                                    blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                                    bj <- 0L
+                                                let d = blk + shapeHeaderSize + bj * propDescSize
+                                                let dh = load64i(d + descNameHashOffset)
+                                                if dh = toJsonHash then
+                                                    p <- -1L
+                                                else
+                                                    let rawSI = int64 (load32int(d + descSlotIndexOffset))
+                                                    let si = rawSI &&& 0xFFFFL
+                                                    let pf = (rawSI >>> 16) &&& 0xFFL
+                                                    if (pf &&& 0x80L) <> 0L && (pf &&& 0x18L) <> 0L then
+                                                        p <- -1L
+                                                    elif (pf &&& 0x80L) = 0L || (pf &&& 2L) <> 0L then
+                                                        let sv = int64 (load32i(propsOff + hb + 4L + si * 4L))
+                                                        let mutable skipVal = sv = 7L || sv = 3L || (sv &&& 7L) = 6L
+                                                        if not skipVal && (sv &&& 7L) = 0L && sv <> 0L then
+                                                            let svAbs = resolveAbs hb sv
+                                                            if (int64 (load32int svAbs) &&& 0xFFL) = 3L then
+                                                                skipVal <- true
+                                                        if not skipVal then
+                                                            let nameBits = int64 (load32i(d + descNameStrOffset))
+                                                            if nameBits = 0L || (nameBits &&& 7L) <> 0L then
+                                                                p <- -1L
+                                                            else
+                                                                let nAbs = resolveAbs hb nameBits
+                                                                if (int64 (load32int nAbs) &&& 0xFFL) <> 1L then
+                                                                    p <- -1L
+                                                                else
+                                                                    let nLen = int64 (load32i nAbs) >>> 8
+                                                                    let c0 = if nLen > 0L then load16i(nAbs + 4L) else 0L
+                                                                    if (nLen >= 2L && c0 = 64L && load16i(nAbs + 6L) = 64L)
+                                                                       || (nLen > 0L && c0 >= 48L && c0 <= 57L) then
+                                                                        p <- -1L
+                                                                    else
+                                                                        if wroteAny then p <- writeChar p 44L
+                                                                        p <- writeQuotedStrAbs p nAbs
+                                                                        p <- writeChar p 58L
+                                                                        p <- emitVal hb shapeTableBase objProtoLive sv (depth + 1L) p
+                                                                        wroteAny <- true
+                                                bj <- bj + 1L
+                                                j <- j + 1L
+                                            writeChar p 125L
+                    else
+                        -1L
+                else
+                    -1L
+
+            let v64 = int64 value
+            let topCanEmit =
+                objProtoLive >= 0L && arrProtoLive >= 0L &&
+                (v64 = 2L || v64 = 4L || v64 = 5L || (v64 &&& 7L) = 1L || ((v64 &&& 7L) = 0L && v64 <> 0L))
+            if not topCanEmit then
+                int64 jsUndefined
+            else
+                let len = emitVal hb shapeTableBase objProtoLive v64 0L 0L
+                if len < 0L then
+                    int64 jsUndefined
+                else
+                    let out = Str.create len
+                    let mutable ci = 0L
+                    while ci < len do
+                        Str.set out ci (load16i(bufBase + ci * 2L))
+                        ci <- ci + 1L
+                    int64 (Str.finish out)
+    @>
+    defineBuiltin "json_stringify_fast" quot.Raw

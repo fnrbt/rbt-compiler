@@ -190,18 +190,24 @@ let objectQuotation : Expr<JsHeap.Value> =
                 ok <- false
             let integerDigits = i - digitsStart
             let mutable plainInteger = true
+            let mutable fracDigits = 0L
+            let mutable hasExponent = false
             if ok && ch = 46L then
                 plainInteger <- false
                 i <- i + 1L
                 let fractionStart = i
                 ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
                 while i < len && isDigit ch do
+                    if integerDigits + fracDigits < 15L then
+                        value <- value * 10L + (ch - 48L)
+                    fracDigits <- fracDigits + 1L
                     i <- i + 1L
                     ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
                 if i = fractionStart then
                     ok <- false
             if ok && (ch = 69L || ch = 101L) then
                 plainInteger <- false
+                hasExponent <- true
                 i <- i + 1L
                 ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
                 if ch = 43L || ch = 45L then
@@ -217,8 +223,16 @@ let objectQuotation : Expr<JsHeap.Value> =
                 errorResult i
             elif plainInteger && integerDigits <= 15L && not (negative && value = 0L) then
                 okResult (JsHeap.int (if negative then 0L - value else value)) i
+            elif not plainInteger && not hasExponent && integerDigits + fracDigits <= 15L && fracDigits >= 1L && fracDigits <= 6L && not (negative && value = 0L) then
+                let mutable pow10 = 10L
+                let mutable fi = 1L
+                while fi < fracDigits do
+                    pow10 <- pow10 * 10L
+                    fi <- fi + 1L
+                let signedVal = if negative then 0L - value else value
+                okResult (JsHeap.numberFromFloat64Bits (Float.div (Float.fromInt signedVal) (Float.fromInt pow10))) i
             else
-                // A fraction, an exponent, -0 or a long integer: the number parser.
+                // A long fraction, an exponent, -0 or a long integer: the number parser.
                 let parseFloatFn = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "parseFloat")
                 okResult (JsHeap.call1 parseFloatFn (JsHeap.undefined()) (JsHeap.stringSlice source pos (i - pos))) i
 
@@ -345,10 +359,9 @@ let objectQuotation : Expr<JsHeap.Value> =
                     (hexDigit ((code >>> 4) &&& 15L)))
                 (hexDigit (code &&& 15L))
 
-        /// QuoteJSONString: append quoted JSON text directly into `parts` so
-        /// nested structures flatten into one `arrayJoinFast` without per-node
-        /// intermediate string concatenations.
-        and quoteStringInto (parts: JsHeap.Value) (text: JsHeap.Value) =
+        /// QuoteJSONString: `"` and `\` escaped, the short escapes, other control
+        /// characters and lone surrogates as \uXXXX (well-formed JSON.stringify).
+        and quoteString (text: JsHeap.Value) =
             let len = JsHeap.stringLength text
             // Most strings need no escape: find the first code unit that does.
             let mutable firstEscape = len
@@ -358,11 +371,13 @@ let objectQuotation : Expr<JsHeap.Value> =
                 if code < 32L || code = 34L || code = 92L || (code >= 55296L && code <= 57343L) then
                     firstEscape <- scan
                 scan <- scan + 1L
-            JsHeap.arrayPush parts (JsHeap.stringLiteral "\"") |> ignore
             if firstEscape = len then
-                if len > 0L then
-                    JsHeap.arrayPush parts text |> ignore
+                JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "\"") text) (JsHeap.stringLiteral "\"")
             else
+                // Pieces (unescaped runs and escapes) joined once at the end: appending each
+                // to the text built so far was quadratic in a long string with escapes.
+                let parts = JsHeap.newArray 0L
+                JsHeap.arrayPush parts (JsHeap.stringLiteral "\"") |> ignore
                 let mutable runStart = 0L
                 let mutable i = firstEscape
                 while i < len do
@@ -401,7 +416,8 @@ let objectQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
                 if len > runStart then
                     JsHeap.arrayPush parts (JsHeap.stringSlice text runStart (len - runStart)) |> ignore
-            JsHeap.arrayPush parts (JsHeap.stringLiteral "\"") |> ignore
+                JsHeap.arrayPush parts (JsHeap.stringLiteral "\"") |> ignore
+                JsHeap.arrayJoinFast parts (JsHeap.stringLiteral "")
 
         and isCallable (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
@@ -410,25 +426,6 @@ let objectQuotation : Expr<JsHeap.Value> =
             let kind = JsHeap.kind value
             kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.array
 
-        and isSerializableKind (kind: int64) =
-            kind = JsHeap.ValueKind.null_ ||
-            kind = JsHeap.ValueKind.false_ ||
-            kind = JsHeap.ValueKind.true_ ||
-            kind = JsHeap.ValueKind.number ||
-            kind = JsHeap.ValueKind.string ||
-            kind = JsHeap.ValueKind.array ||
-            kind = JsHeap.ValueKind.object
-
-        and unboxPrimitiveWrapper (value: JsHeap.Value) =
-            if JsHeap.kind value = JsHeap.ValueKind.object then
-                let stored = JsHeap.hiddenGet value JsHeap.HiddenSlot.primitiveValue
-                let storedKind = JsHeap.kind stored
-                if storedKind = JsHeap.ValueKind.number then JsHeap.coerce_toPrimitive value 1L
-                elif storedKind = JsHeap.ValueKind.string then JsHeap.toString value
-                elif storedKind = JsHeap.ValueKind.true_ || storedKind = JsHeap.ValueKind.false_ then stored
-                else value
-            else value
-
         and jsonTypeError (message: JsHeap.Value) =
             let error =
                 JsHeap.newObjectWithPrototype
@@ -436,19 +433,18 @@ let objectQuotation : Expr<JsHeap.Value> =
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
             error
 
-        /// The serialisation state is one array: [replacer function, property list, gap, stack, output parts].
+        /// The serialisation state is one array: [replacer function, property list, gap, stack].
         and stateReplacer (state: JsHeap.Value) = JsHeap.arrayGetIndex state 0L
         and statePropertyList (state: JsHeap.Value) = JsHeap.arrayGetIndex state 1L
         and stateGap (state: JsHeap.Value) = JsHeap.arrayGetIndex state 2L
         and stateStack (state: JsHeap.Value) = JsHeap.arrayGetIndex state 3L
-        and stateParts (state: JsHeap.Value) = JsHeap.arrayGetIndex state 4L
 
         and enterValue (state: JsHeap.Value) (value: JsHeap.Value) =
             let stack = stateStack state
             let depth = JsHeap.arrayLength stack
             let mutable i = 0L
             let mutable cyclic = false
-            while i < depth && not cyclic do
+            while i < depth do
                 // Identity through strictEquals: an array that grew may be reached both
                 // through its forwarded old reference and its new one.
                 if JsHeap.strictEquals (JsHeap.arrayGetIndex stack i) value = JsHeap.bool true then
@@ -463,7 +459,68 @@ let objectQuotation : Expr<JsHeap.Value> =
             let stack = stateStack state
             JsHeap.set stack (JsHeap.nameLiteral "length") (JsHeap.int (JsHeap.arrayLength stack - 1L))
 
-        and resolveJsonProperty (holder: JsHeap.Value) (key: JsHeap.Value) (initial: JsHeap.Value) (state: JsHeap.Value) =
+        /// Wrap the comma-joined members: "[a,b]" or, with a gap, one member per line.
+        and wrapMembers (opening: JsHeap.Value) (closing: JsHeap.Value) (members: JsHeap.Value) (state: JsHeap.Value) (indent: JsHeap.Value) =
+            let count = JsHeap.arrayLength members
+            if count = 0L then
+                JsHeap.concat opening closing
+            else
+                let gap = stateGap state
+                let pretty = JsHeap.stringLength gap > 0L
+                let inner = JsHeap.concat indent gap
+                let separator =
+                    if pretty then JsHeap.concat (JsHeap.stringLiteral ",\n") inner else JsHeap.stringLiteral ","
+                // One join (the length summed first, every member copied once): appending
+                // member by member copied the text built so far each time, quadratic in
+                // the result (11,000 strings took minutes in a small heap).
+                let joined = JsHeap.arrayJoinFast members separator
+                if pretty then
+                    JsHeap.concat
+                        (JsHeap.concat (JsHeap.concat (JsHeap.concat opening (JsHeap.stringLiteral "\n")) inner) joined)
+                        (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "\n") indent) closing)
+                else
+                    JsHeap.concat (JsHeap.concat opening joined) closing
+
+        and stringifyArray (value: JsHeap.Value) (state: JsHeap.Value) (indent: JsHeap.Value) =
+            enterValue state value |> ignore
+            let inner = JsHeap.concat indent (stateGap state)
+            let len = JsHeap.arrayLength value
+            let members = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                let item = stringifyProperty value (JsHeap.toString (JsHeap.int i)) (JsHeap.arrayGetIndex value i) state inner
+                if JsHeap.kind item = JsHeap.ValueKind.undefined then
+                    JsHeap.arrayPush members (JsHeap.stringLiteral "null") |> ignore
+                else
+                    JsHeap.arrayPush members item |> ignore
+                i <- i + 1L
+            leaveValue state |> ignore
+            wrapMembers (JsHeap.stringLiteral "[") (JsHeap.stringLiteral "]") members state indent
+
+        and stringifyObject (value: JsHeap.Value) (state: JsHeap.Value) (indent: JsHeap.Value) =
+            enterValue state value |> ignore
+            let inner = JsHeap.concat indent (stateGap state)
+            let propertyList = statePropertyList state
+            let keys =
+                if JsHeap.kind propertyList = JsHeap.ValueKind.array then propertyList
+                else JsHeap.ownEnumerableStringKeys value
+            let len = JsHeap.arrayLength keys
+            let separator =
+                if JsHeap.stringLength (stateGap state) > 0L then JsHeap.stringLiteral ": " else JsHeap.stringLiteral ":"
+            let members = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex keys i
+                let propText = stringifyProperty value key (JsHeap.getOwnValueByKey value key) state inner
+                if JsHeap.kind propText <> JsHeap.ValueKind.undefined then
+                    JsHeap.arrayPush members (JsHeap.concat (JsHeap.concat (quoteString key) separator) propText) |> ignore
+                i <- i + 1L
+            leaveValue state |> ignore
+            wrapMembers (JsHeap.stringLiteral "{") (JsHeap.stringLiteral "}") members state indent
+
+        /// SerializeJSONProperty: toJSON, the replacer function, wrapper objects, then
+        /// the value by type. Undefined means "no JSON text" (the member is left out).
+        and stringifyProperty (holder: JsHeap.Value) (key: JsHeap.Value) (initial: JsHeap.Value) (state: JsHeap.Value) (indent: JsHeap.Value) =
             let mutable value = initial
             if isObjectLike value then
                 let toJson = JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "toJSON")
@@ -472,119 +529,38 @@ let objectQuotation : Expr<JsHeap.Value> =
             let replacer = stateReplacer state
             if isCallable replacer then
                 value <- JsHeap.call2 replacer holder key value
-            unboxPrimitiveWrapper value
-
-        and emitArrayInto (value: JsHeap.Value) (state: JsHeap.Value) (indent: JsHeap.Value) =
-            enterValue state value |> ignore
-            let parts = stateParts state
-            let gap = stateGap state
-            let pretty = JsHeap.stringLength gap > 0L
-            let inner = if pretty then JsHeap.concat indent gap else indent
-            let replacer = stateReplacer state
-            let hasReplacer = isCallable replacer
-            let len = JsHeap.arrayLength value
-            JsHeap.arrayPush parts (JsHeap.stringLiteral "[") |> ignore
-            if len > 0L then
-                let itemPrefix =
-                    if pretty then JsHeap.concat (JsHeap.stringLiteral ",\n") inner
-                    else JsHeap.stringLiteral ","
-                let mutable i = 0L
-                while i < len do
-                    if i = 0L then
-                        if pretty then
-                            JsHeap.arrayPush parts (JsHeap.stringLiteral "\n") |> ignore
-                            JsHeap.arrayPush parts inner |> ignore
-                    else
-                        JsHeap.arrayPush parts itemPrefix |> ignore
-                    let rawElem = JsHeap.arrayGetIndex value i
-                    let elem =
-                        if isObjectLike rawElem then
-                            let toJson = JsHeap.getInvokingAccessors rawElem (JsHeap.nameLiteral "toJSON")
-                            if isCallable toJson then
-                                let keyStr = JsHeap.toString (JsHeap.int i)
-                                let afterToJson = JsHeap.call1 toJson rawElem keyStr
-                                let finalVal = if hasReplacer then JsHeap.call2 replacer value keyStr afterToJson else afterToJson
-                                unboxPrimitiveWrapper finalVal
-                            elif hasReplacer then
-                                let keyStr = JsHeap.toString (JsHeap.int i)
-                                unboxPrimitiveWrapper (JsHeap.call2 replacer value keyStr rawElem)
-                            else
-                                unboxPrimitiveWrapper rawElem
-                        elif hasReplacer then
-                            unboxPrimitiveWrapper (JsHeap.call2 replacer value (JsHeap.toString (JsHeap.int i)) rawElem)
-                        else
-                            rawElem
-                    if isSerializableKind (JsHeap.kind elem) then
-                        emitResolvedValue elem state inner
-                    else
-                        JsHeap.arrayPush parts (JsHeap.stringLiteral "null") |> ignore
-                    i <- i + 1L
-                if pretty then
-                    JsHeap.arrayPush parts (JsHeap.stringLiteral "\n") |> ignore
-                    JsHeap.arrayPush parts indent |> ignore
-            JsHeap.arrayPush parts (JsHeap.stringLiteral "]") |> ignore
-            leaveValue state |> ignore
-
-        and emitObjectInto (value: JsHeap.Value) (state: JsHeap.Value) (indent: JsHeap.Value) =
-            enterValue state value |> ignore
-            let parts = stateParts state
-            let gap = stateGap state
-            let pretty = JsHeap.stringLength gap > 0L
-            let inner = if pretty then JsHeap.concat indent gap else indent
-            let propertyList = statePropertyList state
-            let keys =
-                if JsHeap.kind propertyList = JsHeap.ValueKind.array then propertyList
-                else JsHeap.ownEnumerableStringKeys value
-            let len = JsHeap.arrayLength keys
-            let colon = if pretty then JsHeap.stringLiteral ": " else JsHeap.stringLiteral ":"
-            let commaPrefix =
-                if pretty then JsHeap.concat (JsHeap.stringLiteral ",\n") inner
-                else JsHeap.stringLiteral ","
-            JsHeap.arrayPush parts (JsHeap.stringLiteral "{") |> ignore
-            let mutable wroteAny = false
-            let mutable i = 0L
-            while i < len do
-                let key = JsHeap.arrayGetIndex keys i
-                let propVal = resolveJsonProperty value key (JsHeap.getOwnValueByKey value key) state
-                if isSerializableKind (JsHeap.kind propVal) then
-                    if wroteAny then
-                        JsHeap.arrayPush parts commaPrefix |> ignore
-                    elif pretty then
-                        JsHeap.arrayPush parts (JsHeap.stringLiteral "\n") |> ignore
-                        JsHeap.arrayPush parts inner |> ignore
-                    quoteStringInto parts key
-                    JsHeap.arrayPush parts colon |> ignore
-                    emitResolvedValue propVal state inner
-                    wroteAny <- true
-                i <- i + 1L
-            if wroteAny && pretty then
-                JsHeap.arrayPush parts (JsHeap.stringLiteral "\n") |> ignore
-                JsHeap.arrayPush parts indent |> ignore
-            JsHeap.arrayPush parts (JsHeap.stringLiteral "}") |> ignore
-            leaveValue state |> ignore
-
-        and emitResolvedValue (value: JsHeap.Value) (state: JsHeap.Value) (indent: JsHeap.Value) =
-            let parts = stateParts state
+            // A Number / String / Boolean wrapper serialises as its primitive.
+            if JsHeap.kind value = JsHeap.ValueKind.object then
+                let stored = JsHeap.hiddenGet value JsHeap.HiddenSlot.primitiveValue
+                let storedKind = JsHeap.kind stored
+                if storedKind = JsHeap.ValueKind.number then value <- JsHeap.coerce_toPrimitive value 1L
+                elif storedKind = JsHeap.ValueKind.string then value <- JsHeap.toString value
+                elif storedKind = JsHeap.ValueKind.true_ || storedKind = JsHeap.ValueKind.false_ then value <- stored
             let kind = JsHeap.kind value
-            if kind = JsHeap.ValueKind.null_ then
-                JsHeap.arrayPush parts (JsHeap.stringLiteral "null") |> ignore
+            if kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.function_ then
+                JsHeap.undefined()
+            elif kind = JsHeap.ValueKind.null_ then
+                JsHeap.stringLiteral "null"
             elif kind = JsHeap.ValueKind.false_ then
-                JsHeap.arrayPush parts (JsHeap.stringLiteral "false") |> ignore
+                JsHeap.stringLiteral "false"
             elif kind = JsHeap.ValueKind.true_ then
-                JsHeap.arrayPush parts (JsHeap.stringLiteral "true") |> ignore
+                JsHeap.stringLiteral "true"
             elif kind = JsHeap.ValueKind.number then
                 // NaN and the infinities serialise as null.
                 if (JsHeap.float64Bits value &&& 9218868437227405312L) = 9218868437227405312L then
-                    JsHeap.arrayPush parts (JsHeap.stringLiteral "null") |> ignore
+                    JsHeap.stringLiteral "null"
                 else
-                    JsHeap.arrayPush parts (JsHeap.toString value) |> ignore
+                    JsHeap.toString value
             elif kind = JsHeap.ValueKind.string then
-                quoteStringInto parts value
+                quoteString value
             elif kind = JsHeap.ValueKind.array
                  && not (JsHeap.hiddenGet value JsHeap.HiddenSlot.argumentsObject = JsHeap.int 1L) then
-                emitArrayInto value state indent
+                stringifyArray value state indent
+            elif kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array then
+                // (an array here is an Arguments object: IsArray is false for it)
+                stringifyObject value state indent
             else
-                emitObjectInto value state indent
+                JsHeap.undefined()
 
         /// The property list of an array replacer: its string and number elements, once each.
         and replacerPropertyList (replacer: JsHeap.Value) =
@@ -635,22 +611,22 @@ let objectQuotation : Expr<JsHeap.Value> =
                 JsHeap.stringLiteral ""
 
         and stringify (arrowThis: JsHeap.Value) (value: JsHeap.Value) (replacer: JsHeap.Value) (space: JsHeap.Value) =
-            let state = JsHeap.newArray 0L
-            let parts = JsHeap.newArray 0L
-            JsHeap.arrayPush state (if isCallable replacer then replacer else JsHeap.undefined()) |> ignore
-            JsHeap.arrayPush state
-                (if JsHeap.kind replacer = JsHeap.ValueKind.array then replacerPropertyList replacer else JsHeap.undefined()) |> ignore
-            JsHeap.arrayPush state (gapOf space) |> ignore
-            JsHeap.arrayPush state (JsHeap.newArray 0L) |> ignore
-            JsHeap.arrayPush state parts |> ignore
-            let holder = JsHeap.newObject()
-            JsHeap.defineOwnDataByValue holder (JsHeap.stringLiteral "") value |> ignore
-            let resolved = resolveJsonProperty holder (JsHeap.stringLiteral "") value state
-            if isSerializableKind (JsHeap.kind resolved) then
-                emitResolvedValue resolved state (JsHeap.stringLiteral "")
-                JsHeap.arrayJoinFast parts (JsHeap.stringLiteral "")
+            let gap = gapOf space
+            let fast =
+                if JsHeap.kind replacer = JsHeap.ValueKind.undefined && JsHeap.stringLength gap = 0L then
+                    JsHeap.jsonStringifyFast value
+                else JsHeap.undefined()
+            if JsHeap.kind fast = JsHeap.ValueKind.string then fast
             else
-                JsHeap.undefined()
+                let state = JsHeap.newArray 0L
+                JsHeap.arrayPush state (if isCallable replacer then replacer else JsHeap.undefined()) |> ignore
+                JsHeap.arrayPush state
+                    (if JsHeap.kind replacer = JsHeap.ValueKind.array then replacerPropertyList replacer else JsHeap.undefined()) |> ignore
+                JsHeap.arrayPush state gap |> ignore
+                JsHeap.arrayPush state (JsHeap.newArray 0L) |> ignore
+                let holder = JsHeap.newObject()
+                JsHeap.defineOwnDataByValue holder (JsHeap.stringLiteral "") value |> ignore
+                stringifyProperty holder (JsHeap.stringLiteral "") value state (JsHeap.stringLiteral "")
 
         /// InternalizeJSONProperty: the reviver sees every value, children first.
         and internalize (holder: JsHeap.Value) (key: JsHeap.Value) (reviver: JsHeap.Value) =

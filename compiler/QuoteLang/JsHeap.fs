@@ -331,7 +331,9 @@ module IteratorIntrinsic =
     let asyncDelegateBegin = 70L
     let asyncDelegateStep = 71L
     let asyncDelegateFinish = 72L
-    let count = 73L
+    /// Cached immutable accessor descriptor `{ get: thrower, set: thrower, enumerable: false, configurable: false }` for strict Arguments.
+    let strictCalleeDescriptor = 73L
+    let count = 74L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -385,6 +387,9 @@ let toBigIntCellAddress = fnMetaCellAddress + 80L
 /// the UTF-16 text the helper produced starts at `numFormatTextAddress`.
 let numFormatCellAddress = 0x500110000000L
 let numFormatTextAddress = numFormatCellAddress + 64L
+/// Scratch UTF-16 buffer for zero-allocation fast JSON serialization (112 KiB = 57344 chars).
+let jsonFastTextAddress = numFormatCellAddress + 16384L
+let jsonFastTextCapacityChars = 57344L
 
 /// Formatting modes shared by the managed helper and its callers.
 module NumFormatMode =
@@ -772,6 +777,8 @@ let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 /// well-known symbol, "@@s<id>" for a heap symbol: `symbolKey`), in creation order.
 let ownSymbolKeyStrings (_obj: Value) : Value = failwith "QuoteLang marker"
 let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+/// Fast-path JSON.stringify (replacer=undefined, gap=""): returns a JS string on hit or undefined on fallback.
+let jsonStringifyFast (_value: Value) : Value = failwith "QuoteLang marker"
 
 /// Only JS-visible capture arrays need an expando for these properties.
 let regexExecResultQuotation = <@ fun regex str start ->

@@ -20,7 +20,7 @@ open System.Globalization
 open System.Numerics
 open Microsoft.FSharp.NativeInterop
 
-let private blockBytes = 16384
+let private blockBytes = 131072
 let private block =
     Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.numFormatCellAddress blockBytes
 let private text : nativeptr<uint16> =

@@ -455,7 +455,7 @@ let private javaScriptBuiltinRootArgs =
             at [0] [
                 "obj_create"; "obj_tostring_tag"; "obj_get_prototype"; "obj_keys"; "obj_symbol_keys"; "obj_values"
                 "obj_entries"; "obj_prevent_extensions"; "obj_is_extensible"; "obj_keys_enum"; "obj_keys_enum_proto"
-                "to_number"; "to_string"; "js_not"; "js_value_kind"
+                "to_number"; "to_string"; "js_not"; "js_value_kind"; "json_stringify_fast"
               ]
             at [0; 1] [
                 "obj_set_prototype"; "obj_get_by_name"; "baseline_named_get"; "obj_get_by_val"; "obj_get_accessor_setter"

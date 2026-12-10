@@ -943,6 +943,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
             let sortLen = JsHeap.arrayLength values
             if sortLen > 1L then
+                let hasCompare = isFunction compareFn
                 let scratch = JsHeap.newArray sortLen
                 let mutable source = values
                 let mutable dest = scratch
@@ -960,7 +961,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         while left < mid && right < rightEnd do
                             let leftValue = JsHeap.arrayGetIndex source left
                             let rightValue = JsHeap.arrayGetIndex source right
-                            if sortCompare compareFn leftValue rightValue <= 0L then
+                            let cmp =
+                                if hasCompare then
+                                    compareResult (JsHeap.call2 compareFn (JsHeap.undefined()) leftValue rightValue)
+                                else
+                                    stringCompare leftValue rightValue
+                            if cmp <= 0L then
                                 JsHeap.arraySet dest out leftValue |> ignore
                                 left <- left + 1L
                             else
