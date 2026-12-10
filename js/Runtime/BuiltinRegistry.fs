@@ -5178,6 +5178,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 // Push 0x7F02 = negative lookahead sentinel
                                 store32i (groupTypeBase + groupTypeTop * 4L) 0x7F02 |> ignore
                                 groupTypeTop <- groupTypeTop + 1L
+                            elif ppos + 1L < patLen && Str.get patStr ppos = 60L
+                                 && Str.get patStr (ppos + 1L) <> 61L && Str.get patStr (ppos + 1L) <> 33L then
+                                // (?<name>...): a capturing group. Its name is not kept here: the
+                                // groups object reads the names from the source (JsHeap.regexGroupsQuotation).
+                                while ppos < patLen && Str.get patStr ppos <> 62L do
+                                    ppos <- ppos + 1L
+                                ppos <- ppos + 1L
+                                groupCount <- groupCount + 1L
+                                store32i (groupTypeBase + groupTypeTop * 4L) (int32 groupCount) |> ignore
+                                groupTypeTop <- groupTypeTop + 1L
+                                let slot = groupCount * 2L
+                                store8i (regexpAddr + bpos) (3L * 4L) |> ignore  // SAVE
+                                store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
+                                store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
+                                bpos <- bpos + 3L
                             else
                                 // Unknown (? sequence, treat as non-capturing
                                 store32i (groupTypeBase + groupTypeTop * 4L) 0 |> ignore
@@ -5549,6 +5564,48 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 store8i (regexpAddr + bpos) (10L * 4L + 1L) |> ignore  // WBOUND inverted
                                 bpos <- bpos + 1L
                                 ppos <- ppos + 1L
+                            elif ec = 107L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) = 60L then  // \k<name>
+                                // The number of the group named so: count the capturing groups of the
+                                // pattern up to the "(?<name>" with this name (0, no match, if none).
+                                let nameStart = ppos + 2L
+                                let mutable nameEnd = nameStart
+                                while nameEnd < patLen && Str.get patStr nameEnd <> 62L do
+                                    nameEnd <- nameEnd + 1L
+                                let nameLen = nameEnd - nameStart
+                                let mutable grp = 0L
+                                let mutable count = 0L
+                                let mutable si = 0L
+                                let mutable inCls = false
+                                while grp = 0L && si < patLen do
+                                    let sc = Str.get patStr si
+                                    if sc = 92L then si <- si + 2L
+                                    elif inCls then
+                                        if sc = 93L then inCls <- false
+                                        si <- si + 1L
+                                    elif sc = 91L then
+                                        inCls <- true
+                                        si <- si + 1L
+                                    elif sc = 40L then
+                                        if si + 1L < patLen && Str.get patStr (si + 1L) = 63L then
+                                            if si + 3L < patLen && Str.get patStr (si + 2L) = 60L
+                                               && Str.get patStr (si + 3L) <> 61L && Str.get patStr (si + 3L) <> 33L then
+                                                count <- count + 1L
+                                                let mutable same = si + 3L + nameLen < patLen && Str.get patStr (si + 3L + nameLen) = 62L
+                                                let mutable k = 0L
+                                                while same && k < nameLen do
+                                                    if Str.get patStr (si + 3L + k) <> Str.get patStr (nameStart + k) then same <- false
+                                                    k <- k + 1L
+                                                if same then grp <- count
+                                            si <- si + 2L
+                                        else
+                                            count <- count + 1L
+                                            si <- si + 1L
+                                    else si <- si + 1L
+                                store8i (regexpAddr + bpos) (9L * 4L) |> ignore  // BACKREF
+                                store8i (regexpAddr + bpos + 1L) (grp >>> 8) |> ignore
+                                store8i (regexpAddr + bpos + 2L) (grp &&& 0xFFL) |> ignore
+                                bpos <- bpos + 3L
+                                ppos <- nameEnd + 1L
                             elif ec >= 49L && ec <= 57L then  // \1-\9 backreference
                                 let grp = ec - 48L
                                 store8i (regexpAddr + bpos) (9L * 4L) |> ignore  // BACKREF

@@ -346,6 +346,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             JsHeap.arrayPush callArgs (JsHeap.int matchPos) |> ignore
             JsHeap.arrayPush callArgs str |> ignore
+            // Named groups: the groups object is the last argument.
+            let groups = JsHeap.get matchArr (JsHeap.nameLiteral "groups")
+            if JsHeap.kind groups = JsHeap.ValueKind.object then
+                JsHeap.arrayPush callArgs groups |> ignore
             stringOf (JsHeap.call replacement (JsHeap.undefined()) callArgs)
 
         and templateReplacement (replacement: JsHeap.Value) (matchArr: JsHeap.Value) (str: JsHeap.Value) (matchPos: int64) =
@@ -373,6 +377,15 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         let afterStart = matchPos + matchLen
                         out <- JsHeap.concat out (sliceByLength str afterStart (strLen - afterStart))
                         i <- i + 2L
+                    elif next = 60L && JsHeap.kind (JsHeap.get matchArr (JsHeap.nameLiteral "groups")) = JsHeap.ValueKind.object
+                         && findFrom template (JsHeap.stringLiteral ">") (i + 2L) >= 0L then
+                        // $<name>: the named group's capture ("" when it did not participate).
+                        let close = findFrom template (JsHeap.stringLiteral ">") (i + 2L)
+                        let name = sliceByLength template (i + 2L) (close - i - 2L)
+                        let capture = JsHeap.getByValue (JsHeap.get matchArr (JsHeap.nameLiteral "groups")) name
+                        if usable capture then
+                            out <- JsHeap.concat out (stringOf capture)
+                        i <- close + 1L
                     elif next >= 49L && next <= 57L then
                         let captureIndex = next - 48L
                         if captureIndex < JsHeap.arrayLength matchArr then
@@ -454,6 +467,11 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     if index > 0L then searchStart <- index
                 let mutable appendStart = 0L
                 let mutable doneReplacing = false
+                // Named groups give each match a groups object ($<name>, the callback's last argument).
+                let source = JsHeap.regexGetSource searchArg
+                let named =
+                    JsHeap.kind source = JsHeap.ValueKind.string
+                    && findFrom source (JsHeap.stringLiteral "(?<") 0L >= 0L
                 while not doneReplacing && searchStart <= strLen do
                     let matchArr = regexExecFrom searchArg str searchStart
                     if matchArr = JsHeap.null_() then
@@ -462,8 +480,11 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     else
                         let fullMatch = JsHeap.arrayGetIndex matchArr 0L
                         let matchLen = JsHeap.stringLength fullMatch
-                        let matchPos =
-                            if matchLen = 0L then searchStart else findFrom str fullMatch searchStart
+                        // The match's own index: searching for its text again found an earlier
+                        // occurrence ("a/b/".replace(/\/$/, "") removed the first slash).
+                        let matchPos = JsHeap.regex_exec_index ()
+                        if named then
+                            JsHeap.set matchArr (JsHeap.nameLiteral "groups") ((%JsHeap.regexGroupsQuotation) searchArg matchArr) |> ignore
                         if matchPos < 0L then
                             doneReplacing <- true
                         else
@@ -526,33 +547,42 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 let separator = JsArgs.at args 0L
                 let strLen = JsHeap.stringLength str
                 if isRegex separator then
-                    let mutable pos = 0L
-                    let mutable doneSplitting = false
-                    while not doneSplitting && pos <= strLen && JsHeap.arrayLength result < limit do
-                        let matchArr = JsHeap.regexExecForSplit separator str (JsHeap.int pos)
-                        if matchArr = JsHeap.null_() then
-                            doneSplitting <- true
-                        else
-                            let fullMatch = JsHeap.arrayGetIndex matchArr 0L
-                            let matchLen = JsHeap.stringLength fullMatch
-                            let matchPos =
-                                if matchLen = 0L then pos else findFrom str fullMatch pos
-                            if matchPos < 0L then
+                    // ECMA-262 RegExp.prototype[@@split]: `p` is where the last piece ended, `q`
+                    // where the next match is looked for. An empty match at `p` only moves `q`
+                    // on; a match at the end of the string does not split.
+                    if strLen = 0L then
+                        if JsHeap.regexExecForSplit separator str (JsHeap.int 0L) = JsHeap.null_() then
+                            pushSplit result limit str
+                        result
+                    else
+                        let mutable p = 0L
+                        let mutable q = 0L
+                        let mutable doneSplitting = false
+                        while not doneSplitting && q < strLen && JsHeap.arrayLength result < limit do
+                            let matchArr = JsHeap.regexExecForSplit separator str (JsHeap.int q)
+                            if matchArr = JsHeap.null_() then
                                 doneSplitting <- true
                             else
-                                pushSplit result limit (sliceByLength str pos (matchPos - pos))
-                                let captures = JsHeap.arrayLength matchArr
-                                let mutable gi = 1L
-                                while gi < captures && JsHeap.arrayLength result < limit do
-                                    pushSplit result limit (JsHeap.arrayGetIndex matchArr gi)
-                                    gi <- gi + 1L
-                                pos <- matchPos + matchLen
-                                if matchLen = 0L then
-                                    pos <- pos + 1L
-                    if JsHeap.arrayLength result < limit then
-                        let suffixStart = if pos > strLen then strLen else pos
-                        pushSplit result limit (sliceByLength str suffixStart (strLen - suffixStart))
-                    result
+                                // Where the match starts (read before any other regexp runs).
+                                let matchPos = JsHeap.regex_exec_index ()
+                                let matchLen = JsHeap.stringLength (JsHeap.arrayGetIndex matchArr 0L)
+                                let matchEnd = matchPos + matchLen
+                                if matchPos >= strLen then
+                                    doneSplitting <- true
+                                elif matchEnd = p then
+                                    q <- matchPos + 1L
+                                else
+                                    pushSplit result limit (sliceByLength str p (matchPos - p))
+                                    let captures = JsHeap.arrayLength matchArr
+                                    let mutable gi = 1L
+                                    while gi < captures && JsHeap.arrayLength result < limit do
+                                        pushSplit result limit (JsHeap.arrayGetIndex matchArr gi)
+                                        gi <- gi + 1L
+                                    p <- matchEnd
+                                    q <- if matchLen = 0L then matchEnd + 1L else matchEnd
+                        if JsHeap.arrayLength result < limit then
+                            pushSplit result limit (sliceByLength str p (strLen - p))
+                        result
                 else
                     let sep = stringOf separator
                     let sepLen = JsHeap.stringLength sep

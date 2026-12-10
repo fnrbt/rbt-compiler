@@ -773,6 +773,52 @@ let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 let ownSymbolKeyStrings (_obj: Value) : Value = failwith "QuoteLang marker"
 let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 
+/// The `groups` of a match (ECMA-262 RegExpBuiltinExec): undefined unless the pattern has named
+/// groups, else an object with a null prototype holding each name's capture. The names come from
+/// the pattern source: the n-th capturing group is the n-th "(" that is not escaped, not in a
+/// class and not a "(?" group other than "(?<name>".
+let regexGroupsQuotation = <@ fun (regex: Value) (captures: Value) ->
+    let source = regexGetSource regex
+    let mutable groups = undefined()
+    if kind source = ValueKind.string then
+        let len = stringLength source
+        let mutable i = 0L
+        let mutable index = 0L
+        let mutable inClass = false
+        while i < len do
+            let c = stringCharCodeAt source i
+            if c = 92L then
+                i <- i + 2L
+            elif inClass then
+                if c = 93L then inClass <- false
+                i <- i + 1L
+            elif c = 91L then
+                inClass <- true
+                i <- i + 1L
+            elif c = 40L then
+                if i + 1L < len && stringCharCodeAt source (i + 1L) = 63L then
+                    let named =
+                        i + 3L < len && stringCharCodeAt source (i + 2L) = 60L
+                        && stringCharCodeAt source (i + 3L) <> 61L && stringCharCodeAt source (i + 3L) <> 33L
+                    if named then
+                        index <- index + 1L
+                        let nameStart = i + 3L
+                        let mutable j = nameStart
+                        while j < len && stringCharCodeAt source j <> 62L do
+                            j <- j + 1L
+                        if kind groups <> ValueKind.object then
+                            groups <- newObjectWithPrototype (null_())
+                        setByValue groups (stringSlice source nameStart (j - nameStart)) (arrayGetIndex captures index) |> ignore
+                        i <- j + 1L
+                    else
+                        i <- i + 2L
+                else
+                    index <- index + 1L
+                    i <- i + 1L
+            else
+                i <- i + 1L
+    groups @>
+
 /// Only JS-visible capture arrays need an expando for these properties.
 let regexExecResultQuotation = <@ fun regex str start ->
     let captures = regexExecFrom regex str start
@@ -780,7 +826,7 @@ let regexExecResultQuotation = <@ fun regex str start ->
         let index = int (regex_exec_index())
         set captures (nameLiteral "index") index |> ignore
         set captures (nameLiteral "input") str |> ignore
-        set captures (nameLiteral "groups") (undefined()) |> ignore
+        set captures (nameLiteral "groups") ((%regexGroupsQuotation) regex captures) |> ignore
     captures @>
 
 // Byte consumers must use the view's original extent, not shadowable public
