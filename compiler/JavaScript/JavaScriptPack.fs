@@ -286,6 +286,7 @@ let pack : Backend.LanguagePack =
               "obj_set_strict_reason", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
               "js_strict_set_check", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "baseline_named_set_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "reflect_get", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_by_val_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_inherited", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsNonRoot
               "fn_meta_live", bigIntBuiltin [0;2] BuiltinMetadata.ResultIsRoot

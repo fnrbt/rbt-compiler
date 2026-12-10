@@ -5057,9 +5057,9 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.push Reg.R11)
                     Heap.addBase Reg.RAX
                     Heap.addBase Reg.RCX
-                    Instr(movRegMem Reg.R8 Reg.RAX)
+                    Instr(movReg32Mem Reg.R8 Reg.RAX)
                     Instr(X64.shrImm Reg.R8 8)
-                    Instr(movRegMem Reg.R9 Reg.RCX)
+                    Instr(movReg32Mem Reg.R9 Reg.RCX)
                     Instr(X64.shrImm Reg.R9 8)
                     Instr(X64.movRegReg Reg.RDX Reg.R8)
                 ])

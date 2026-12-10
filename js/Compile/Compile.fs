@@ -3069,6 +3069,9 @@ let private compilePageTier jit arity (witness: int64 option) produce =
     | Error reason -> Error reason
     | Ok (prog, sourceLabel) ->
         configureJsLowering jit
+        let compileShapes = createCompileShapeRegistry ()
+        let prog = Js.Compile.HlIcSeed.seedHotModule compileShapes prog
+        syncShapeTable compileShapes
         let contract = ProgramOptimizationContract.openWorld
         let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
         let low = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
