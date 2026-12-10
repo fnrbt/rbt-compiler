@@ -3803,7 +3803,7 @@ let private registerCurrentStackScriptEntry
         resolveCallback |> Option.map (registerManagedPrimitiveChainToCodeBuiltin jit (builtinName + "_resolve"))
     let compileAddr = registerManagedPrimitiveChainToCodeBuiltin jit compileName compileCallback
     let beginCallback = DomNullaryDelegate(fun () -> beginExecution ())
-    let endCallback = DomUnaryDelegate(fun token -> endExecution token; 0L)
+    let endCallback = DomUnaryDelegate(fun token -> Js.Compile.BaselineV4.reportEnteredPageTiers(); endExecution token; 0L)
     domNullaryDelegates <- beginCallback :: domNullaryDelegates
     domUnaryDelegates <- endCallback :: domUnaryDelegates
     // Named managed stubs are repatched when a runtime snapshot is restored.

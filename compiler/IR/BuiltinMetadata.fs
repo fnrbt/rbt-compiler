@@ -479,7 +479,7 @@ let private javaScriptBuiltinRootArgs =
                 "method_arr_indexOf"; "method_arr_indexOf_from"; "method_arr_includes"; "method_arr_concat"
                 "method_arr_fill"; "method_arr_join"
               ]
-            at [0; 2] [ "arr_set" ]
+            at [0; 2] [ "arr_set"; "arr_copy_dense_range" ]
             // Math
             at [0] [
                 "math_abs"; "math_floor"; "math_ceil"; "math_round"; "math_sqrt"; "math_sin"; "math_cos"; "math_tan"
@@ -716,6 +716,7 @@ let resultRootKind (name: string) =
     | "arr_len"
     | "arr_len_smi"
     | "arr_has_index"
+    | "arr_copy_dense_range"
     | "method_arr_push"
     | "debug_arr_raw_len"
     | "number_to_int_raw"

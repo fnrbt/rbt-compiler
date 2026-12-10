@@ -3177,6 +3177,12 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (valueImp, _, env') = child env valueExpr
         return (HL.RuntimeCall(HL.Load(W64, LoadKind.stated ValueKind.RawAddr, intLit Js.QuoteLang.JsHeap.arrayConcatPristineCellAddress), [valueImp]), TInt64, env')
 
+    | Call(None, mi, [dstExpr; dstStartExpr; srcExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayCopyDenseRange" ->
+        let! (dstImp, _, e1) = child env dstExpr
+        let! (dstStartImp, _, e2) = child e1 dstStartExpr
+        let! (srcImp, _, e3) = child e2 srcExpr
+        return (jsBuiltin "arr_copy_dense_range" [dstImp; dstStartImp; srcImp], TInt64, e3)
+
     // The same for `obj_assign_target_plain` / `obj_assign_source_plain`.
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "objectAssignTargetPlainFast" ->
         let! (valueImp, _, env') = child env valueExpr

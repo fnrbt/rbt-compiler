@@ -433,6 +433,8 @@ let arrayIterationPristineFast (_value: Value) : bool = failwith "QuoteLang mark
 /// engine's Array, and neither Array.prototype nor Object.prototype has a property keyed
 /// by Symbol.isConcatSpreadable. False means "do not know". Never allocates.
 let arrayConcatPristineFast (_value: Value) : bool = failwith "QuoteLang marker"
+/// Copy contiguous non-hole elements of `src` into `dst` starting at `dstStart`; returns count copied (stops at first hole).
+let arrayCopyDenseRange (_dst: Value) (_dstStart: int64) (_src: Value) : int64 = failwith "QuoteLang marker"
 /// Both true: the native own-enumerable-string-keys copy is exactly Object.assign for
 /// this (target, source) pair. The source is an ordinary object with no computed-key
 /// map (where symbol keys live), no accessor and no symbol-named shape property; storing

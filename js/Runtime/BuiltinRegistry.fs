@@ -1195,6 +1195,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Allocate array (same as small for now)
+        let arrSmallDataOff = Js.QuoteLang.TypedPtr.Offsets.ArrayData
+        let arrLargeDataOff = Js.QuoteLang.TypedPtr.Offsets.LargeArrayData
+        let arrLargeSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
         define "arr_alloc" <@ fun (len: Val) ->
             let rawLen = int64 (decodeSmi len)
             // Arr.create writes the full header (companion for small arrays;
@@ -1204,11 +1207,50 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // Initialize element slots to the array-hole sentinel. Reads map it to
             // undefined, while iteration helpers can still distinguish holes from
             // explicit undefined elements.
+            let aOff =
+                if ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = arrLargeSentinel then arrLargeDataOff
+                else arrSmallDataOff
+            let aBase = a + aOff
             let mutable i = 0L
             while i < rawLen do
-                Arr.set a i (Val 7)
+                store32i (aBase + i * 4L) 7 |> ignore
                 i <- i + 1L
             Arr.finish a
+        @>
+
+        define "arr_copy_dense_range" <@ fun (dst: Val) (dstStart: int64) (src: Val) ->
+            let s = Arr.open_ src
+            let d = Arr.open_ dst
+            let len = Arr.length s
+            let dLen = Arr.length d
+            if dstStart < 0L || dstStart + len > dLen then
+                0L
+            else
+                let sOff =
+                    if ((int64 (load32i s) >>> 16) &&& 0xFFFFL) = arrLargeSentinel then arrLargeDataOff
+                    else arrSmallDataOff
+                let dOff =
+                    if ((int64 (load32i d) >>> 16) &&& 0xFFFFL) = arrLargeSentinel then arrLargeDataOff
+                    else arrSmallDataOff
+                let sBase = s + sOff
+                let dBase = d + dOff + dstStart * 4L
+                let mutable i = 0L
+                let mutable hitHole = false
+                while i < len && not hitHole do
+                    let mutable v = load32i (sBase + i * 4L)
+                    if v = Val 7 then
+                        hitHole <- true
+                    else
+                        if (int32 v &&& 7) = 0 && int32 v <> 0 then
+                            let mutable absV = toAbsolute v
+                            let mutable ht = load8i absV
+                            while ht = 7L do
+                                v <- JsForwarding.forwarded (JsForwarding.header absV)
+                                absV <- toAbsolute v
+                                ht <- load8i absV
+                        store32i (dBase + i * 4L) (int32 v) |> ignore
+                        i <- i + 1L
+                i
         @>
 
         // Allocate an empty array with reserved inline capacity. Arr.create

@@ -171,6 +171,16 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 JsHeap.arrayPush result value |> ignore
             result
 
+        and copyConcatSourceDenseOrSparse (dst: JsHeap.Value) (dstOff: int64) (src: JsHeap.Value) =
+            let len = JsHeap.arrayLength src
+            let copied = JsHeap.arrayCopyDenseRange dst dstOff src
+            if copied < len then
+                let mutable j = copied
+                while j < len do
+                    if hasItem src j then
+                        JsHeap.arraySet dst (dstOff + j) (itemAt src j) |> ignore
+                    j <- j + 1L
+
         and appendFlatMappedOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
             if isArraySpec value then
                 let len = lengthOf value
@@ -786,13 +796,31 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     j <- j + 1L
                 JsHeap.call generic thisArg list
             else
-                let result = JsHeap.newArray 0L
-                appendConcatArrayOrValue result thisArg |> ignore
-                let mutable i = 0L
-                while i < argc do
-                    appendConcatArrayOrValue result (JsArgs.at args i) |> ignore
-                    i <- i + 1L
-                result
+                let mutable totalLen = JsHeap.arrayLength thisArg
+                let mutable k = 0L
+                while k < argc do
+                    let arg = JsArgs.at args k
+                    let addLen =
+                        if JsHeap.kind arg = JsHeap.ValueKind.array then JsHeap.arrayLength arg else 1L
+                    totalLen <- totalLen + addLen
+                    k <- k + 1L
+                if totalLen > 268435455L then
+                    newArrayWithLength totalLen
+                else
+                    let result = JsHeap.newArray totalLen
+                    copyConcatSourceDenseOrSparse result 0L thisArg
+                    let mutable pos = JsHeap.arrayLength thisArg
+                    let mutable i = 0L
+                    while i < argc do
+                        let arg = JsArgs.at args i
+                        if JsHeap.kind arg = JsHeap.ValueKind.array then
+                            copyConcatSourceDenseOrSparse result pos arg
+                            pos <- pos + JsHeap.arrayLength arg
+                        else
+                            JsHeap.arraySet result pos arg |> ignore
+                            pos <- pos + 1L
+                        i <- i + 1L
+                    result
 
         and arrayReduce (thisArg: JsHeap.Value) (callback: JsHeap.Value) (initialValue: JsHeap.Value) =
             let len = lengthOf thisArg

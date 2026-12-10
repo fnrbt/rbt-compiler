@@ -298,4 +298,5 @@ let pack : Backend.LanguagePack =
               "fn_call2", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
               "fn_call3", bigIntBuiltin [0;1;2;3;4] BuiltinMetadata.ResultIsRoot
               "fn_call4", bigIntBuiltin [0;1;2;3;4;5] BuiltinMetadata.ResultIsRoot
-              "json_stringify_fast", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot ] }
+              "json_stringify_fast", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "arr_copy_dense_range", bigIntBuiltin [0;2] BuiltinMetadata.ResultIsNonRoot ] }
