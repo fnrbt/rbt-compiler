@@ -794,12 +794,35 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let timeRangesZero (_thisArg: JsHeap.Value) (_index: JsHeap.Value) =
         JsHeap.int 0L
 
+    let timeRangesStart (thisArg: JsHeap.Value) (index: JsHeap.Value) =
+        let len = JsHeap.intValue (JsHeap.get thisArg (JsHeap.nameLiteral "length"))
+        let idx = JsHeap.intValue index
+        if len > 0L && idx = 0L then JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.timeRangeStart
+        else JsHeap.int 0L
+
+    let timeRangesEnd (thisArg: JsHeap.Value) (index: JsHeap.Value) =
+        let len = JsHeap.intValue (JsHeap.get thisArg (JsHeap.nameLiteral "length"))
+        let idx = JsHeap.intValue index
+        if len > 0L && idx = 0L then JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.timeRangeEnd
+        else JsHeap.int 0L
+
     let emptyTimeRanges () =
         JsObjectDef.ofValue<ThinTimeRangesBrand> (JsHeap.newObject())
         |> JsObjectDef.defineData (JsHeap.nameLiteral "length") (JsHeap.int 0L)
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "start") (JsHeap.nameLiteral "TimeRanges.start") timeRangesZero
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "end") (JsHeap.nameLiteral "TimeRanges.end") timeRangesZero
         |> JsObjectDef.value
+
+    let singleTimeRanges (startVal: JsHeap.Value) (endVal: JsHeap.Value) =
+        let tr =
+            JsObjectDef.ofValue<ThinTimeRangesBrand> (JsHeap.newObject())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "length") (JsHeap.int 1L)
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "start") (JsHeap.nameLiteral "TimeRanges.start") timeRangesStart
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "end") (JsHeap.nameLiteral "TimeRanges.end") timeRangesEnd
+            |> JsObjectDef.value
+        JsHeap.hiddenSet tr JsHeap.HiddenSlot.timeRangeStart startVal |> ignore
+        JsHeap.hiddenSet tr JsHeap.HiddenSlot.timeRangeEnd endVal |> ignore
+        tr
 
     let initMediaElementSurface (element: JsHeap.Value) =
         if isObjectLike element then
@@ -1298,8 +1321,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 HostTimer.enqueueMicrotask (JsHeap.functionValue drainSourceBufferUpdateQueue (JsHeap.nameLiteral "SourceBuffer.drainUpdateQueue")) |> ignore
         JsHeap.undefined()
 
-    // The video decoder only handles direct resources; there is no MSE codec support.
-    let mediaTypeSupported (_mediaType: JsHeap.Value) = false
+    let mediaTypeSupported (mediaType: JsHeap.Value) =
+        vmCall1 (JsHeap.nameLiteral "mediaMseTypeSupported") (domStringValue mediaType) = JsHeap.bool true
 
     let mediaSourceIsTypeSupported (_thisArg: JsHeap.Value) (mimeType: JsHeap.Value) =
         JsHeap.bool (mediaTypeSupported mimeType)
@@ -1408,15 +1431,36 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.set thisArg (JsHeap.nameLiteral "updating") (JsHeap.bool false) |> ignore
         JsHeap.undefined()
 
+    let sourceBufferChangeType (thisArg: JsHeap.Value) (mimeType: JsHeap.Value) =
+        if JsHeap.stringLength (JsHeap.toString mimeType) = 0L then
+            JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Failed to execute 'changeType' on 'SourceBuffer': The type provided is empty.")) |> ignore
+        elif not (mediaTypeSupported mimeType) then
+            JsHeap.throwValue (notSupportedErrorValue (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "Failed to execute 'changeType' on 'SourceBuffer': The type provided ('") (JsHeap.toString mimeType)) (JsHeap.stringLiteral "') is unsupported."))) |> ignore
+        else
+            let lowerMimeType = lowerText mimeType
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.sourceBufferAppendVideo (JsHeap.bool (stringValueStartsWith lowerMimeType (JsHeap.stringLiteral "video/"))) |> ignore
+        JsHeap.undefined()
+
     let sourceBufferAppendBuffer (thisArg: JsHeap.Value) (data: JsHeap.Value) =
         JsHeap.set thisArg (JsHeap.nameLiteral "updating") (JsHeap.bool true) |> ignore
         dispatchSimpleEvent thisArg (JsHeap.stringLiteral "updatestart") |> ignore
-        if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.sourceBufferAppendVideo = JsHeap.bool true then
-            let owner = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaSourceOwner
-            if isMediaSource owner && JsHeap.hiddenGet owner JsHeap.HiddenSlot.mediaSourceDetached <> JsHeap.bool true then
-                let mseId = JsHeap.hiddenGet owner JsHeap.HiddenSlot.mediaSourceId
-                if JsHeap.kind mseId = JsHeap.ValueKind.number then
-                    HostDom.mediaMseAppend (JsHeap.intValue mseId) (byteChain data) |> ignore
+        let owner = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaSourceOwner
+        if isMediaSource owner && JsHeap.hiddenGet owner JsHeap.HiddenSlot.mediaSourceDetached <> JsHeap.bool true then
+            let mseIdVal = JsHeap.hiddenGet owner JsHeap.HiddenSlot.mediaSourceId
+            if JsHeap.kind mseIdVal = JsHeap.ValueKind.number then
+                let mseId = JsHeap.intValue mseIdVal
+                let isVideo = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.sourceBufferAppendVideo = JsHeap.bool true
+                let rawId = if isVideo then mseId else -mseId
+                let res = HostDom.mediaMseAppend rawId (byteChain data)
+                if res > 1L then
+                    let endSecBits = Float.div (Float.fromInt (res - 1L)) (Float.fromInt 1000L)
+                    let endSec = JsHeap.numberFromFloat64Bits endSecBits
+                    let ranges = singleTimeRanges (JsHeap.int 0L) endSec
+                    JsHeap.set thisArg (JsHeap.nameLiteral "buffered") ranges |> ignore
+                    if isVideo then
+                        let video = JsHeap.hiddenGet owner JsHeap.HiddenSlot.mediaSourceVideo
+                        if isObjectLike video then
+                            JsHeap.set video (JsHeap.nameLiteral "buffered") ranges |> ignore
         queueSourceBufferUpdateEnd thisArg
 
     let sourceBufferCtor (thisArg: JsHeap.Value) =
@@ -1431,6 +1475,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "appendBuffer") (JsHeap.nameLiteral "SourceBuffer.appendBuffer") sourceBufferAppendBuffer
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "SourceBuffer.remove") sourceBufferRemove
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "abort") (JsHeap.nameLiteral "SourceBuffer.abort") sourceBufferAbort
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "changeType") (JsHeap.nameLiteral "SourceBuffer.changeType") sourceBufferChangeType
         |> JsObjectDef.value
 
     let mediaSourceRemoveSourceBuffer (thisArg: JsHeap.Value) (sourceBuffer: JsHeap.Value) =
@@ -1574,7 +1619,14 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if isObjectLike pending then JsHeap.get pending (JsHeap.nameLiteral "promise")
         elif JsHeap.get thisArg (JsHeap.nameLiteral "paused") = JsHeap.bool false then resolvedPromise (JsHeap.undefined())
         elif isMediaSource (objectUrlTarget (reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src"))) then
-            rejectedPromise (mediaNotSupported())
+            if usable (JsHeap.get thisArg (JsHeap.nameLiteral "error")) then
+                rejectedPromise (mediaNotSupported())
+            else
+                let promiseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
+                let resolvers = JsHeap.call0 (JsHeap.get promiseCtor (JsHeap.nameLiteral "withResolvers")) promiseCtor
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay resolvers |> ignore
+                vmCall1 (JsHeap.nameLiteral "mediaPlay") thisArg |> ignore
+                JsHeap.get resolvers (JsHeap.nameLiteral "promise")
         else
             let selection = vmCall1 (JsHeap.nameLiteral "mediaSelectSource") thisArg
             if not (isObjectLike selection) then rejectedPromise (mediaNotSupported())
@@ -1631,6 +1683,53 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.defineData (JsHeap.nameLiteral "corruptedVideoFrames") (JsHeap.int 0L)
         |> JsObjectDef.value
 
+    let textTrackAddCue (thisArg: JsHeap.Value) (cue: JsHeap.Value) =
+        let cues = JsHeap.get thisArg (JsHeap.nameLiteral "cues")
+        if JsHeap.kind cues = JsHeap.ValueKind.array then
+            JsHeap.arrayPush cues cue |> ignore
+        JsHeap.undefined()
+
+    let textTrackRemoveCue (thisArg: JsHeap.Value) (cue: JsHeap.Value) =
+        let cues = JsHeap.get thisArg (JsHeap.nameLiteral "cues")
+        JsHeap.set thisArg (JsHeap.nameLiteral "cues") (removeArrayItem cues cue) |> ignore
+        JsHeap.undefined()
+
+    let mediaElementTextTracks (thisArg: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaTextTracks
+        if usable existing then existing
+        else
+            let tracks =
+                JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObjectWithPrototype eventTargetProtoValue)
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "length") (JsHeap.int 0L)
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "onchange") (JsHeap.null_())
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "onaddtrack") (JsHeap.null_())
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "onremovetrack") (JsHeap.null_())
+                |> JsObjectDef.value
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaTextTracks tracks |> ignore
+            tracks
+
+    let mediaElementAddTextTrack (thisArg: JsHeap.Value) (kind: JsHeap.Value) (label: JsHeap.Value) (language: JsHeap.Value) =
+        let tracks = mediaElementTextTracks thisArg
+        let len = JsHeap.intValue (JsHeap.get tracks (JsHeap.nameLiteral "length"))
+        let kindStr = if usable kind then JsHeap.toString kind else JsHeap.stringLiteral "subtitles"
+        let labelStr = if usable label then JsHeap.toString label else JsHeap.stringLiteral ""
+        let langStr = if usable language then JsHeap.toString language else JsHeap.stringLiteral ""
+        let track =
+            JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObjectWithPrototype eventTargetProtoValue)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "kind") kindStr
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "label") labelStr
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "language") langStr
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "mode") (JsHeap.stringLiteral "hidden")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "cues") (JsHeap.newArray 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "activeCues") (JsHeap.newArray 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "oncuechange") (JsHeap.null_())
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addCue") (JsHeap.nameLiteral "TextTrack.addCue") textTrackAddCue
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeCue") (JsHeap.nameLiteral "TextTrack.removeCue") textTrackRemoveCue
+            |> JsObjectDef.value
+        JsHeap.setByValue tracks (JsHeap.int len) track |> ignore
+        JsHeap.set tracks (JsHeap.nameLiteral "length") (JsHeap.int (len + 1L)) |> ignore
+        track
+
     let elementSrcGetter (thisArg: JsHeap.Value) =
         let raw = attributeValueOrNullNode thisArg (JsHeap.stringLiteral "src")
         // A missing attribute reflects as ""; a present empty attribute still resolves.
@@ -1649,11 +1748,13 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             let linked = objectUrlTarget rawText
             if isMediaSource previousLinked && previousLinked <> linked then
                 JsHeap.hiddenSet previousLinked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool true) |> ignore
+                JsHeap.hiddenSet previousLinked JsHeap.HiddenSlot.mediaSourceVideo (JsHeap.undefined()) |> ignore
                 JsHeap.set previousLinked (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "closed") |> ignore
                 dispatchSimpleEvent previousLinked (JsHeap.stringLiteral "sourceclose") |> ignore
             if isMediaSource linked then
                 resetMediaElement thisArg (resolveUrlAttributeValue rawText) 2L
                 JsHeap.hiddenSet linked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool false) |> ignore
+                JsHeap.hiddenSet linked JsHeap.HiddenSlot.mediaSourceVideo thisArg |> ignore
                 let mseId = JsHeap.hiddenGet linked JsHeap.HiddenSlot.mediaSourceId
                 if JsHeap.kind mseId = JsHeap.ValueKind.number then
                     vmCall2 (JsHeap.nameLiteral "mediaMseAttach") thisArg mseId |> ignore
@@ -2127,6 +2228,10 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "canPlayType") (JsHeap.nameLiteral "HTMLMediaElement.canPlayType") mediaElementCanPlayType
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitShowPlaybackTargetPicker") (JsHeap.nameLiteral "HTMLMediaElement.webkitShowPlaybackTargetPicker") mediaElementNoop0
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitSetPresentationMode") (JsHeap.nameLiteral "HTMLMediaElement.webkitSetPresentationMode") mediaElementNoop1
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "textTracks")
+        (JsHeap.functionValue mediaElementTextTracks (JsHeap.nameLiteral "HTMLMediaElement.textTracks.get"))
+        true true
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addTextTrack") (JsHeap.nameLiteral "HTMLMediaElement.addTextTrack") mediaElementAddTextTrack
     |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "loop")
         (JsHeap.functionValue mediaElementLoopGet (JsHeap.nameLiteral "HTMLMediaElement.loop.get"))
         (JsHeap.functionValue mediaElementLoopSet (JsHeap.nameLiteral "HTMLMediaElement.loop.set"))
@@ -2167,6 +2272,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "appendBuffer") (JsHeap.nameLiteral "SourceBuffer.appendBuffer") sourceBufferAppendBuffer
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "SourceBuffer.remove") sourceBufferRemove
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "abort") (JsHeap.nameLiteral "SourceBuffer.abort") sourceBufferAbort
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "changeType") (JsHeap.nameLiteral "SourceBuffer.changeType") sourceBufferChangeType
     |> JsObjectDef.value
     |> ignore
 
@@ -3406,26 +3512,35 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.bool true
 
     let mediaCapabilitiesDecodingInfo (_thisArg: JsHeap.Value) (config: JsHeap.Value) =
-        let supportedTrack (track: JsHeap.Value) =
+        let supportedTrack (track: JsHeap.Value) (allowDirect: bool) =
             if isObjectLike track then
                 let contentType = JsHeap.get track (JsHeap.nameLiteral "contentType")
-                usable contentType && mediaTypeSupported contentType
+                let w = JsHeap.get track (JsHeap.nameLiteral "width")
+                let h = JsHeap.get track (JsHeap.nameLiteral "height")
+                let br = JsHeap.get track (JsHeap.nameLiteral "bitrate")
+                let wOk = not (usable w) || (JsHeap.intValue w > 0L && JsHeap.intValue w <= 4096L)
+                let hOk = not (usable h) || (JsHeap.intValue h > 0L && JsHeap.intValue h <= 4096L)
+                let brOk = not (usable br) || (JsHeap.intValue br > 0L && JsHeap.intValue br <= 16000000L)
+                let typeOk =
+                    usable contentType &&
+                    (mediaTypeSupported contentType
+                     || (allowDirect && JsHeap.stringLength (vmCall1 (JsHeap.nameLiteral "mediaCanPlayType") (domStringValue contentType)) > 0L))
+                wOk && hOk && brOk && typeOk
             else
                 false
         let supported =
             if isObjectLike config then
                 let configType = lowerText (JsHeap.get config (JsHeap.nameLiteral "type"))
-                let typeOk =
-                    stringValueStartsWith configType (JsHeap.stringLiteral "media-source")
-                    || stringValueStartsWith configType (JsHeap.stringLiteral "file")
+                let isMseCfg = stringValueStartsWith configType (JsHeap.stringLiteral "media-source")
+                let isFileCfg = stringValueStartsWith configType (JsHeap.stringLiteral "file")
                 let video = JsHeap.get config (JsHeap.nameLiteral "video")
                 let audio = JsHeap.get config (JsHeap.nameLiteral "audio")
                 let hasVideo = isObjectLike video
                 let hasAudio = isObjectLike audio
-                typeOk
+                (isMseCfg || isFileCfg)
                 && (hasVideo || hasAudio)
-                && (not hasVideo || supportedTrack video)
-                && (not hasAudio || supportedTrack audio)
+                && (not hasVideo || supportedTrack video isFileCfg)
+                && (not hasAudio || supportedTrack audio false)
             else
                 false
         let result =
@@ -4099,10 +4214,17 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     JsHeap.setGlobal (JsHeap.nameLiteral "document") documentObj |> ignore
     JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "document") documentObj |> ignore
     let applyMediaProgress (_thisArg: JsHeap.Value) (node: JsHeap.Value) (progress: JsHeap.Value) =
+        let durationVal = JsHeap.arrayGetIndex progress 3L
         JsHeap.set node (JsHeap.nameLiteral "videoWidth") (JsHeap.arrayGetIndex progress 0L) |> ignore
         JsHeap.set node (JsHeap.nameLiteral "videoHeight") (JsHeap.arrayGetIndex progress 1L) |> ignore
         JsHeap.set node (JsHeap.nameLiteral "currentTime") (JsHeap.arrayGetIndex progress 2L) |> ignore
-        JsHeap.set node (JsHeap.nameLiteral "duration") (JsHeap.arrayGetIndex progress 3L) |> ignore
+        JsHeap.set node (JsHeap.nameLiteral "duration") durationVal |> ignore
+        if JsHeap.kind durationVal = JsHeap.ValueKind.number && Float.cmp (JsHeap.float64Bits durationVal) (Float.fromInt 0L) = 1L then
+            let ranges = singleTimeRanges (JsHeap.int 0L) durationVal
+            JsHeap.set node (JsHeap.nameLiteral "seekable") ranges |> ignore
+            let buf = JsHeap.get node (JsHeap.nameLiteral "buffered")
+            if not (isObjectLike buf) || JsHeap.intValue (JsHeap.get buf (JsHeap.nameLiteral "length")) = 0L then
+                JsHeap.set node (JsHeap.nameLiteral "buffered") ranges |> ignore
         JsHeap.undefined()
 
     let applyMediaState (_thisArg: JsHeap.Value) (node: JsHeap.Value) (eventType: JsHeap.Value) (state: JsHeap.Value) =

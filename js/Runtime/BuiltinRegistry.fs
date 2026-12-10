@@ -6254,10 +6254,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let assertIsNeg = (markerVal >>> 16) &&& 1L
                             let assertSavedSp = int64 (load32i (stackBase + assertEntry * entrySize + 4L))
                             if assertIsNeg = 0L then
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (int32 (load32i (stackBase + assertEntry * entrySize + 8L + ri * 4L))) |> ignore
-                                    ri <- ri + 1L
+                                // ECMA-262 22.2.2.8: positive lookahead keeps inner captures,
+                                // restoring only sp and discarding inner backtrack points.
                                 sp <- assertSavedSp
                                 stackTop <- assertEntry
                                 pc <- assertAfterPC
