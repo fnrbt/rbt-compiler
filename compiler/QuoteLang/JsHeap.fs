@@ -33,6 +33,7 @@ let bool (_value: bool) : Value = failwith "QuoteLang marker"
 let int (_value: int64) : Value = failwith "QuoteLang marker"
 /// Converts IEEE754 float64 bits to a JS number, using an immediate when it fits.
 let numberFromFloat64Bits (_bits: int64) : Value = failwith "QuoteLang marker"
+let isSmi (_value: Value) : bool = failwith "QuoteLang marker"
 let intValue (_value: Value) : int64 = failwith "QuoteLang marker"
 /// Coerces to Number and returns explicit IEEE754 float64 bits.
 let float64Bits (_value: Value) : int64 = failwith "QuoteLang marker"
@@ -331,7 +332,9 @@ module IteratorIntrinsic =
     let asyncDelegateBegin = 70L
     let asyncDelegateStep = 71L
     let asyncDelegateFinish = 72L
-    let count = 73L
+    /// Cached immutable accessor descriptor `{ get: thrower, set: thrower, enumerable: false, configurable: false }` for strict Arguments.
+    let strictCalleeDescriptor = 73L
+    let count = 74L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -385,6 +388,9 @@ let toBigIntCellAddress = fnMetaCellAddress + 80L
 /// the UTF-16 text the helper produced starts at `numFormatTextAddress`.
 let numFormatCellAddress = 0x500110000000L
 let numFormatTextAddress = numFormatCellAddress + 64L
+/// Scratch UTF-16 buffer for zero-allocation fast JSON serialization (112 KiB = 57344 chars).
+let jsonFastTextAddress = numFormatCellAddress + 16384L
+let jsonFastTextCapacityChars = 57344L
 
 /// Formatting modes shared by the managed helper and its callers.
 module NumFormatMode =
@@ -427,6 +433,8 @@ let arrayIterationPristineFast (_value: Value) : bool = failwith "QuoteLang mark
 /// engine's Array, and neither Array.prototype nor Object.prototype has a property keyed
 /// by Symbol.isConcatSpreadable. False means "do not know". Never allocates.
 let arrayConcatPristineFast (_value: Value) : bool = failwith "QuoteLang marker"
+/// Copy contiguous non-hole elements of `src` into `dst` starting at `dstStart`; returns count copied (stops at first hole).
+let arrayCopyDenseRange (_dst: Value) (_dstStart: int64) (_src: Value) : int64 = failwith "QuoteLang marker"
 /// Both true: the native own-enumerable-string-keys copy is exactly Object.assign for
 /// this (target, source) pair. The source is an ordinary object with no computed-key
 /// map (where symbol keys live), no accessor and no symbol-named shape property; storing
@@ -772,6 +780,8 @@ let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
 /// well-known symbol, "@@s<id>" for a heap symbol: `symbolKey`), in creation order.
 let ownSymbolKeyStrings (_obj: Value) : Value = failwith "QuoteLang marker"
 let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+/// Fast-path JSON.stringify (replacer=undefined, gap=""): returns a JS string on hit or undefined on fallback.
+let jsonStringifyFast (_value: Value) : Value = failwith "QuoteLang marker"
 
 /// The `groups` of a match (ECMA-262 RegExpBuiltinExec): undefined unless the pattern has named
 /// groups, else an object with a null prototype holding each name's capture. The names come from

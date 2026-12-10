@@ -65,7 +65,7 @@ let private tryRegisterStaticObjectSeq (shapeRegistry: Js.Object.Shape.ShapeRegi
             registerShape shapeRegistry names
     | _ -> ()
 
-let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Module) : HL.Module =
+let private seedModuleCore (seedAll: bool) (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Module) : HL.Module =
     // Register shapes and allocate ICs on entry, in the original visit order.
     // On exit only rebuild paths on which a property read actually changed.
     let work = ResizeArray<struct (HL.Expr * bool * bool * int)>()
@@ -76,7 +76,7 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
         let struct (e, _) = results.[cursor]
         cursor <- cursor + 1
         e
-    push true false module'.Main
+    push true seedAll module'.Main
     while work.Count > 0 do
         let i = work.Count - 1
         let struct (original, allow, inLoop, start) = work.[i]
@@ -101,9 +101,9 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             | HL.Set(_, v) | HL.Block v | HL.Load(_, _, v) | HL.JsPropGet(v, _) | HL.ICGet(v, _, _) -> child v
             | HL.Loop v -> push allow true v
             | HL.LetRec(bs, b) ->
-                for _, _, _, v in bs do push false false v
+                for _, _, _, v in bs do push allow seedAll v
                 child b
-            | HL.Lambda(_, _, v) -> push false false v
+            | HL.Lambda(_, _, v) -> push allow seedAll v
             | HL.IfRawBool(a,b,c) | HL.IfTaggedBool(a,b,c) | HL.JsPropSetDyn(a,b,c) -> child a; child b; child c
             | HL.Break(_, vs) | HL.Return vs | HL.Op(_, vs) | HL.JsOp(_, vs) | HL.JsNewArray vs
             | HL.SemanticBuiltin(_, vs) | HL.Intrinsic(_, vs) | HL.Throw(_, vs) -> List.iter child vs
@@ -158,6 +158,12 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             results.Add(struct (e, allow || changedChild))
     let struct (main, _) = results.[0]
     { module' with Main = main }
+
+let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Module) : HL.Module =
+    seedModuleCore false shapeRegistry module'
+
+let seedHotModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Module) : HL.Module =
+    seedModuleCore true shapeRegistry module'
 
 let clearPerWorldCaches () =
     permanentStringOffsets.Clear()

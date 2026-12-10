@@ -286,9 +286,17 @@ let pack : Backend.LanguagePack =
               "obj_set_strict_reason", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
               "js_strict_set_check", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "baseline_named_set_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "reflect_get", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_by_val_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_inherited", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsNonRoot
               "fn_meta_live", bigIntBuiltin [0;2] BuiltinMetadata.ResultIsRoot
               "js_throw_invalid_string_length", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
-              "js_throw_stack_overflow", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics ] }
+              "js_throw_stack_overflow", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
+              "fn_call0", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
+              "fn_call1", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "fn_call2", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
+              "fn_call3", bigIntBuiltin [0;1;2;3;4] BuiltinMetadata.ResultIsRoot
+              "fn_call4", bigIntBuiltin [0;1;2;3;4;5] BuiltinMetadata.ResultIsRoot
+              "json_stringify_fast", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "arr_copy_dense_range", bigIntBuiltin [0;2] BuiltinMetadata.ResultIsNonRoot ] }

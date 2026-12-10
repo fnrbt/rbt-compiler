@@ -438,7 +438,8 @@ let private javaScriptBuiltinRootArgs =
             at [0; 1; 2] [ "method_str_replace" ]
             at [0; 2] [ "method_str_padStart"; "method_str_padEnd" ]
             // Function
-            all [ "fn_apply"; "fn_apply_protected" ]
+            all [ "fn_apply"; "fn_apply_protected"
+                  "fn_call0"; "fn_call1"; "fn_call2"; "fn_call3"; "fn_call4" ]
             all [ "js_private_get"; "js_private_set" ]
             at [0] [ "fn_is_page_function" ]
             // Promise
@@ -455,7 +456,7 @@ let private javaScriptBuiltinRootArgs =
             at [0] [
                 "obj_create"; "obj_tostring_tag"; "obj_get_prototype"; "obj_keys"; "obj_symbol_keys"; "obj_values"
                 "obj_entries"; "obj_prevent_extensions"; "obj_is_extensible"; "obj_keys_enum"; "obj_keys_enum_proto"
-                "to_number"; "to_string"; "js_not"; "js_value_kind"
+                "to_number"; "to_string"; "js_not"; "js_value_kind"; "json_stringify_fast"
               ]
             at [0; 1] [
                 "obj_set_prototype"; "obj_get_by_name"; "baseline_named_get"; "obj_get_by_val"; "obj_get_accessor_setter"
@@ -464,8 +465,6 @@ let private javaScriptBuiltinRootArgs =
               ]
             at [0] [ "obj_get_by_hash" ]
             at [0; 1; 2] [ "obj_set_prop"; "obj_set_accessor_setter"; "obj_set_by_val"; "obj_define_own_data_by_name"; "baseline_named_set" ]
-            // Reflect.get / a super property read: target, key, receiver (runs getters).
-            at [0; 1; 2] [ "reflect_get" ]
             at [0; 1] [ "obj_set_prop_flags" ]
             at [0; 1; 2; 3] [ "objDefineOwnPropertyByNameFlags" ]
             // Array
@@ -480,7 +479,7 @@ let private javaScriptBuiltinRootArgs =
                 "method_arr_indexOf"; "method_arr_indexOf_from"; "method_arr_includes"; "method_arr_concat"
                 "method_arr_fill"; "method_arr_join"
               ]
-            at [0; 2] [ "arr_set" ]
+            at [0; 2] [ "arr_set"; "arr_copy_dense_range" ]
             // Math
             at [0] [
                 "math_abs"; "math_floor"; "math_ceil"; "math_round"; "math_sqrt"; "math_sin"; "math_cos"; "math_tan"
@@ -677,7 +676,9 @@ let resultRootKind (name: string) =
     // A JS tagged result may be either an immediate or a moving heap reference.
     | "hidden_slot_get" | "hidden_slot_get_ic" | "arr_get_proto" | "shared_record_alloc"
     | "obj_create" | "obj_create_default" | "obj_get_prototype"
-    | "obj_get_by_val" | "baseline_named_get" | "reflect_get" | "fn_apply" | "js_private_get" | "js_private_set"
+    | "obj_get_by_val" | "baseline_named_get" | "fn_apply"
+    | "fn_call0" | "fn_call1" | "fn_call2" | "fn_call3" | "fn_call4"
+    | "js_private_get" | "js_private_set"
     | "to_number" | "to_string" | "num_from_f64_bits" -> ResultIsRoot
 
     // Builtins in this group return raw integers, Smis, tags, lengths,
@@ -715,6 +716,7 @@ let resultRootKind (name: string) =
     | "arr_len"
     | "arr_len_smi"
     | "arr_has_index"
+    | "arr_copy_dense_range"
     | "method_arr_push"
     | "debug_arr_raw_len"
     | "number_to_int_raw"

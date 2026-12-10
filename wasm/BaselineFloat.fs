@@ -113,6 +113,14 @@ let private storeF64 (ctx: EmitContext) =
     popN ctx 1
     pushRax ctx F64
 
+let private storeXmm0F32 (ctx: EmitContext) =
+    popN ctx 1
+    pushXmm0 ctx F32
+
+let private storeXmm0F64 (ctx: EmitContext) =
+    popN ctx 1
+    pushXmm0 ctx F64
+
 let private storeI32 (ctx: EmitContext) =
     popN ctx 1
     pushRax ctx I32
@@ -129,13 +137,11 @@ let private label (start: int) (tag: string) = sprintf "flt_%d_%s" start tag
 
 let private emitF32Const (ctx: EmitContext) (value: float32) =
     let bits = BitConverter.SingleToUInt32Bits value
-    ctx.Chunk.Emit(X64.movImm32 Reg.RAX bits)
-    pushRax ctx F32
+    pushConst32 ctx F32 bits
 
 let private emitF64Const (ctx: EmitContext) (value: float) =
     let bits = BitConverter.DoubleToUInt64Bits value
-    ctx.Chunk.Emit(X64.movImm64 Reg.RAX bits)
-    pushRax ctx F64
+    pushConst64 ctx F64 bits
 
 // ============================================================================
 // Unary arithmetic
@@ -166,35 +172,27 @@ let rec private emitUnary (ctx: EmitContext) (instr: Instr) =
         ctx.Chunk.Emit(xorRegReg Reg.RAX Reg.RCX)
         storeF64 ctx
     | F32Sqrt ->
-        loadRaw32 ctx Reg.RAX slot
-        ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+        loadToXmm ctx Xmm.Xmm0 slot false
         ctx.Chunk.Emit(sqrtssXmm Xmm.Xmm0 Xmm.Xmm0)
-        ctx.Chunk.Emit(movdReg32Xmm Reg.RAX Xmm.Xmm0)
-        storeF32 ctx
+        storeXmm0F32 ctx
     | F64Sqrt ->
-        loadRaw ctx Reg.RAX slot
-        ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
+        loadToXmm ctx Xmm.Xmm0 slot true
         ctx.Chunk.Emit(sqrtsdXmm0 ())
-        ctx.Chunk.Emit(movqRegXmm Reg.RAX Xmm.Xmm0)
-        storeF64 ctx
+        storeXmm0F64 ctx
     | F32Ceil | F32Trunc | F32Nearest ->
         let mode =
             match instr with
             | F32Nearest -> 0x08uy
             | F32Ceil -> 0x0Auy
             | _ -> 0x0Buy
-        loadRaw32 ctx Reg.RAX slot
-        ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+        loadToXmm ctx Xmm.Xmm0 slot false
         ctx.Chunk.Emit(roundssXmm Xmm.Xmm0 Xmm.Xmm0 mode)
-        ctx.Chunk.Emit(movdReg32Xmm Reg.RAX Xmm.Xmm0)
-        storeF32 ctx
+        storeXmm0F32 ctx
     | F32Floor ->
         if System.Runtime.Intrinsics.X86.Sse41.IsSupported then
-            loadRaw32 ctx Reg.RAX slot
-            ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            loadToXmm ctx Xmm.Xmm0 slot false
             ctx.Chunk.Emit(roundssXmm Xmm.Xmm0 Xmm.Xmm0 0x09uy)
-            ctx.Chunk.Emit(movdReg32Xmm Reg.RAX Xmm.Xmm0)
-            storeF32 ctx
+            storeXmm0F32 ctx
         else
             emitFloorF32Sse2 ctx start slot
     | F64Ceil | F64Trunc | F64Nearest ->
@@ -203,17 +201,13 @@ let rec private emitUnary (ctx: EmitContext) (instr: Instr) =
             | F64Nearest -> 0x08uy
             | F64Ceil -> 0x0Auy
             | _ -> 0x0Buy
-        loadRaw ctx Reg.RAX slot
-        ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
+        loadToXmm ctx Xmm.Xmm0 slot true
         ctx.Chunk.Emit(roundsdXmm Xmm.Xmm0 Xmm.Xmm0 mode)
-        ctx.Chunk.Emit(movqRegXmm Reg.RAX Xmm.Xmm0)
-        storeF64 ctx
+        storeXmm0F64 ctx
     | F64Floor ->
-        loadRaw ctx Reg.RAX slot
-        ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
+        loadToXmm ctx Xmm.Xmm0 slot true
         ctx.Chunk.Emit(roundsdXmm Xmm.Xmm0 Xmm.Xmm0 0x09uy)
-        ctx.Chunk.Emit(movqRegXmm Reg.RAX Xmm.Xmm0)
-        storeF64 ctx
+        storeXmm0F64 ctx
     | _ -> failwith "unreachable float unary"
 
 /// The checked tier's SSE2 floor: ROUNDSS is SSE4.1, so truncate only in the
@@ -280,16 +274,12 @@ let rec private emitBinary (ctx: EmitContext) (instr: Instr) =
         let start = ctx.Chunk.Position
         emitMinMax ctx start isF64 (match instr with F32Min | F64Min -> true | _ -> false) aSlot bSlot
     else
-        if isF64 then
-            loadRaw ctx Reg.RAX aSlot
-            loadRaw ctx Reg.RCX bSlot
-        else
-            loadRaw32 ctx Reg.RAX aSlot
-            loadRaw32 ctx Reg.RCX bSlot
         match instr with
         | F32Copysign | F64Copysign ->
             // (a & magnitudeMask) | (b & signMask)
             if isF64 then
+                loadRaw ctx Reg.RAX aSlot
+                loadRaw ctx Reg.RCX bSlot
                 ctx.Chunk.Emit(X64.movImm64 Reg.R11 0x7fffffffffffffffUL)
                 ctx.Chunk.Emit(andRegReg Reg.RAX Reg.R11)
                 ctx.Chunk.Emit(X64.movImm64 Reg.R11 0x8000000000000000UL)
@@ -298,6 +288,8 @@ let rec private emitBinary (ctx: EmitContext) (instr: Instr) =
                 popN ctx 2
                 pushRax ctx F64
             else
+                loadRaw32 ctx Reg.RAX aSlot
+                loadRaw32 ctx Reg.RCX bSlot
                 ctx.Chunk.Emit(andImm32 Reg.RAX 0x7fffffff)
                 ctx.Chunk.Emit(X64.movImm32 Reg.R11 0x80000000u)
                 ctx.Chunk.Emit(andRegReg32 Reg.RCX Reg.R11)
@@ -305,30 +297,31 @@ let rec private emitBinary (ctx: EmitContext) (instr: Instr) =
                 popN ctx 2
                 pushRax ctx F32
         | _ ->
+            loadToXmm ctx Xmm.Xmm0 aSlot isF64
+            let rhsXmm =
+                match ctx.Locs.[bSlot] with
+                | InXmm bx -> bx
+                | _ ->
+                    loadToXmm ctx Xmm.Xmm1 bSlot isF64
+                    Xmm.Xmm1
             if isF64 then
-                ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
-                ctx.Chunk.Emit(movqXmmReg Xmm.Xmm1 Reg.RCX)
                 match instr with
-                | F64Add -> ctx.Chunk.Emit(addsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                | F64Sub -> ctx.Chunk.Emit(subsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                | F64Mul -> ctx.Chunk.Emit(mulsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                | F64Div -> ctx.Chunk.Emit(divsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+                | F64Add -> ctx.Chunk.Emit(addsdXmmXmm Xmm.Xmm0 rhsXmm)
+                | F64Sub -> ctx.Chunk.Emit(subsdXmmXmm Xmm.Xmm0 rhsXmm)
+                | F64Mul -> ctx.Chunk.Emit(mulsdXmmXmm Xmm.Xmm0 rhsXmm)
+                | F64Div -> ctx.Chunk.Emit(divsdXmmXmm Xmm.Xmm0 rhsXmm)
                 | _ -> failwith "unreachable f64 binary"
-                ctx.Chunk.Emit(movqRegXmm Reg.RAX Xmm.Xmm0)
                 popN ctx 2
-                pushRax ctx F64
+                pushXmm0 ctx F64
             else
-                ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
-                ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm1 Reg.RCX)
                 match instr with
-                | F32Add -> ctx.Chunk.Emit(addssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                | F32Sub -> ctx.Chunk.Emit(subssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                | F32Mul -> ctx.Chunk.Emit(mulssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                | F32Div -> ctx.Chunk.Emit(divssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+                | F32Add -> ctx.Chunk.Emit(addssXmmXmm Xmm.Xmm0 rhsXmm)
+                | F32Sub -> ctx.Chunk.Emit(subssXmmXmm Xmm.Xmm0 rhsXmm)
+                | F32Mul -> ctx.Chunk.Emit(mulssXmmXmm Xmm.Xmm0 rhsXmm)
+                | F32Div -> ctx.Chunk.Emit(divssXmmXmm Xmm.Xmm0 rhsXmm)
                 | _ -> failwith "unreachable f32 binary"
-                ctx.Chunk.Emit(movdReg32Xmm Reg.RAX Xmm.Xmm0)
                 popN ctx 2
-                pushRax ctx F32
+                pushXmm0 ctx F32
 
 /// Wasm min/max differ from MINSS/MAXSS: a NaN operand yields a NaN, and the
 /// signed-zero cases prefer -0 for min and +0 for max regardless of operand
@@ -433,18 +426,14 @@ let private emitCompare (ctx: EmitContext) (instr: Instr) =
         | _ -> false
     let aSlot = slotOf ctx 2
     let bSlot = slotOf ctx 1
-    if isF64 then
-        loadRaw ctx Reg.RAX aSlot
-        loadRaw ctx Reg.RCX bSlot
-        ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
-        ctx.Chunk.Emit(movqXmmReg Xmm.Xmm1 Reg.RCX)
-        ctx.Chunk.Emit(ucomisd Xmm.Xmm0 Xmm.Xmm1)
-    else
-        loadRaw32 ctx Reg.RAX aSlot
-        loadRaw32 ctx Reg.RCX bSlot
-        ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
-        ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm1 Reg.RCX)
-        ctx.Chunk.Emit(ucomiss Xmm.Xmm0 Xmm.Xmm1)
+    loadToXmm ctx Xmm.Xmm0 aSlot isF64
+    let rhsXmm =
+        match ctx.Locs.[bSlot] with
+        | InXmm bx -> bx
+        | _ ->
+            loadToXmm ctx Xmm.Xmm1 bSlot isF64
+            Xmm.Xmm1
+    ctx.Chunk.Emit(if isF64 then ucomisd Xmm.Xmm0 rhsXmm else ucomiss Xmm.Xmm0 rhsXmm)
     let doneL = label start "d"
     let trueL = label start "t"
     match instr with
@@ -656,12 +645,7 @@ let private i64ToFloatUnsigned (ctx: EmitContext) (isF64: bool) =
         ctx.Chunk.Emit(cvtsi2ssXmmReg Xmm.Xmm0 Reg.RCX)
         ctx.Chunk.Emit(addssXmmXmm Xmm.Xmm0 Xmm.Xmm0)
     ctx.Chunk.Label doneL
-    if isF64 then
-        ctx.Chunk.Emit(movqRegXmm Reg.RAX Xmm.Xmm0)
-        storeF64 ctx
-    else
-        ctx.Chunk.Emit(movdReg32Xmm Reg.RAX Xmm.Xmm0)
-        storeF32 ctx
+    if isF64 then storeXmm0F64 ctx else storeXmm0F32 ctx
 
 let private intToFloat (ctx: EmitContext) (instr: Instr) =
     match instr with
@@ -669,24 +653,20 @@ let private intToFloat (ctx: EmitContext) (instr: Instr) =
         loadRaw32 ctx Reg.RAX (slotOf ctx 1)
         if instr = F32ConvertI32S then ctx.Chunk.Emit(X64.movsxd Reg.RAX)
         ctx.Chunk.Emit(cvtsi2ssXmmReg Xmm.Xmm0 Reg.RAX)
-        ctx.Chunk.Emit(movdReg32Xmm Reg.RAX Xmm.Xmm0)
-        storeF32 ctx
+        storeXmm0F32 ctx
     | F64ConvertI32S | F64ConvertI32U ->
         loadRaw32 ctx Reg.RAX (slotOf ctx 1)
         if instr = F64ConvertI32S then ctx.Chunk.Emit(X64.movsxd Reg.RAX)
         ctx.Chunk.Emit(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-        ctx.Chunk.Emit(movqRegXmm Reg.RAX Xmm.Xmm0)
-        storeF64 ctx
+        storeXmm0F64 ctx
     | F32ConvertI64S ->
         loadRaw ctx Reg.RAX (slotOf ctx 1)
         ctx.Chunk.Emit(cvtsi2ssXmmReg Xmm.Xmm0 Reg.RAX)
-        ctx.Chunk.Emit(movdReg32Xmm Reg.RAX Xmm.Xmm0)
-        storeF32 ctx
+        storeXmm0F32 ctx
     | F64ConvertI64S ->
         loadRaw ctx Reg.RAX (slotOf ctx 1)
         ctx.Chunk.Emit(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-        ctx.Chunk.Emit(movqRegXmm Reg.RAX Xmm.Xmm0)
-        storeF64 ctx
+        storeXmm0F64 ctx
     | F32ConvertI64U -> i64ToFloatUnsigned ctx false
     | F64ConvertI64U -> i64ToFloatUnsigned ctx true
     | _ -> failwith "unreachable integer to float"
@@ -708,20 +688,14 @@ let private emitConvert (ctx: EmitContext) (instr: Instr) =
     | F32ConvertI32S | F32ConvertI32U | F32ConvertI64S | F32ConvertI64U
     | F64ConvertI32S | F64ConvertI32U | F64ConvertI64S | F64ConvertI64U -> intToFloat ctx instr
     | F64PromoteF32 ->
-        loadRaw32 ctx Reg.RAX (slotOf ctx 1)
-        ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+        loadToXmm ctx Xmm.Xmm0 (slotOf ctx 1) false
         ctx.Chunk.Emit(cvtss2sdXmm Xmm.Xmm0 Xmm.Xmm0)
-        ctx.Chunk.Emit(movqRegXmm Reg.RAX Xmm.Xmm0)
-        storeF64 ctx
+        storeXmm0F64 ctx
     | F32DemoteF64 ->
-        loadRaw ctx Reg.RAX (slotOf ctx 1)
-        ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
+        loadToXmm ctx Xmm.Xmm0 (slotOf ctx 1) true
         ctx.Chunk.Emit(cvtsd2ssXmm Xmm.Xmm0 Xmm.Xmm0)
-        ctx.Chunk.Emit(movdReg32Xmm Reg.RAX Xmm.Xmm0)
-        storeF32 ctx
-    // Reinterpretation changes only the static type: the bits already sit in
-    // the slot, so no instruction is needed. The upper half of an i32/f32 slot
-    // is not a logical value by the shared contract.
+        storeXmm0F32 ctx
+    // Reinterpretation changes only the static type: the bits keep their location.
     | I32ReinterpretF32 | I64ReinterpretF64 | F32ReinterpretI32 | F64ReinterpretI64 ->
         let target =
             match instr with
@@ -729,8 +703,7 @@ let private emitConvert (ctx: EmitContext) (instr: Instr) =
             | I64ReinterpretF64 -> I64
             | F32ReinterpretI32 -> F32
             | _ -> F64
-        popN ctx 1
-        pushType ctx target
+        reinterpretTop ctx target
     | _ -> failwith "unreachable conversion"
 
 // ============================================================================

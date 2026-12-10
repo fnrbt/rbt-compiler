@@ -273,19 +273,16 @@ let private conditionCode (instr: Instr) (dst: Reg) : byte[] =
     | I32GeU | I64GeU -> setae dst
     | _ -> failwith "unreachable comparison"
 
-/// Finish a binary instruction: write RAX to the lower operand slot as `result`
-/// and pop one operand.
+/// Finish a binary instruction: push RAX to the virtual operand stack as
+/// `result` and pop two operands.
 let private finishBinary (ctx: EmitContext) (result: ValType) =
-    let slot = ctx.Depth - 2
-    ctx.Types.[slot] <- result
-    if widthOf result = 4 then storeRaw32 ctx Reg.RAX slot else storeRaw ctx Reg.RAX slot
-    popN ctx 1
+    popN ctx 2
+    pushRax ctx result
 
-/// Finish a unary instruction: write RAX to the sole operand slot as `result`.
+/// Finish a unary instruction: replace top operand with RAX as `result`.
 let private finishUnary (ctx: EmitContext) (result: ValType) =
-    let slot = ctx.Depth - 1
-    ctx.Types.[slot] <- result
-    if widthOf result = 4 then storeRaw32 ctx Reg.RAX slot else storeRaw ctx Reg.RAX slot
+    popN ctx 1
+    pushRax ctx result
 
 /// Load the two operands of a binary instruction: RAX = lower (a), RCX = top (b).
 let private loadBinary (ctx: EmitContext) (width: int) =
@@ -298,6 +295,42 @@ let private loadBinary (ctx: EmitContext) (width: int) =
         loadRaw ctx Reg.RCX b
         loadRaw ctx Reg.RAX a
 
+let private emitI32Alu (ctx: EmitContext) (immExt: int) (regOp: Reg -> Reg -> byte[]) =
+    let a = ctx.Depth - 2
+    let b = ctx.Depth - 1
+    match ctx.Locs.[b] with
+    | Const32 c ->
+        loadRaw32 ctx Reg.RAX a
+        if immExt = 0 || immExt = 5 then
+            if c <> 0u then emitE ctx (aluImm32 immExt Reg.RAX (int32 c))
+        elif immExt = 1 || immExt = 6 then
+            if c <> 0u then emitE ctx (aluImm32 immExt Reg.RAX (int32 c))
+        else
+            emitE ctx (aluImm32 immExt Reg.RAX (int32 c))
+    | InGp r ->
+        loadRaw32 ctx Reg.RAX a
+        emitE ctx (regOp Reg.RAX r)
+    | _ ->
+        loadBinary ctx 4
+        emitE ctx (regOp Reg.RAX Reg.RCX)
+    finishBinary ctx I32
+
+let private emitI64Alu (ctx: EmitContext) (immExt: int) (regOp: Reg -> Reg -> byte[]) =
+    let a = ctx.Depth - 2
+    let b = ctx.Depth - 1
+    match ctx.Locs.[b] with
+    | Const64 v when int64 (int32 v) = int64 v ->
+        loadRaw ctx Reg.RAX a
+        if (immExt = 0 || immExt = 5 || immExt = 1 || immExt = 6) && v = 0UL then ()
+        else emitE ctx (aluImm64 immExt Reg.RAX (int32 v))
+    | InGp r ->
+        loadRaw ctx Reg.RAX a
+        emitE ctx (regOp Reg.RAX r)
+    | _ ->
+        loadBinary ctx 8
+        emitE ctx (regOp Reg.RAX Reg.RCX)
+    finishBinary ctx I64
+
 /// Emit one instruction if it belongs to this family. Returns false and leaves
 /// the context untouched otherwise; on true it applies exactly the declared
 /// stack effect and leaves `Types` correct.
@@ -306,32 +339,62 @@ let emit (ctx: EmitContext) (instr: Instr) : bool =
     match instr with
     // ---- comparisons (i32 result) ----
     | I32Eqz ->
-        loadRaw32 ctx Reg.RCX (ctx.Depth - 1)
-        emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)      // zero the result register
-        emitE ctx (testRegReg Reg.RCX Reg.RCX)         // then set flags from the operand
-        emitE ctx (sete Reg.RAX)
+        match ctx.Locs.[ctx.Depth - 1] with
+        | Const32 c -> emitE ctx (X64.movImm32 Reg.RAX (if c = 0u then 1u else 0u))
+        | _ ->
+            loadRaw32 ctx Reg.RCX (ctx.Depth - 1)
+            emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)      // zero the result register
+            emitE ctx (testRegReg Reg.RCX Reg.RCX)         // then set flags from the operand
+            emitE ctx (sete Reg.RAX)
         finishUnary ctx I32
         true
     | I64Eqz ->
-        loadRaw ctx Reg.RCX (ctx.Depth - 1)
-        emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)
-        emitE ctx (testRegReg Reg.RCX Reg.RCX)
-        emitE ctx (sete Reg.RAX)
+        match ctx.Locs.[ctx.Depth - 1] with
+        | Const64 v -> emitE ctx (X64.movImm32 Reg.RAX (if v = 0UL then 1u else 0u))
+        | _ ->
+            loadRaw ctx Reg.RCX (ctx.Depth - 1)
+            emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)
+            emitE ctx (testRegReg Reg.RCX Reg.RCX)
+            emitE ctx (sete Reg.RAX)
         finishUnary ctx I32
         true
     | I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I32GeS | I32GeU ->
-        loadRaw32 ctx Reg.RCX (ctx.Depth - 1)
-        loadRaw32 ctx Reg.RDX (ctx.Depth - 2)
-        emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)     // clear result before flags
-        emitE ctx (cmpRegReg32 Reg.RDX Reg.RCX)
+        let a = ctx.Depth - 2
+        let b = ctx.Depth - 1
+        match ctx.Locs.[b] with
+        | Const32 c ->
+            loadRaw32 ctx Reg.RDX a
+            emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)
+            emitE ctx (aluImm32 7 Reg.RDX (int32 c))
+        | InGp r ->
+            loadRaw32 ctx Reg.RDX a
+            emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)
+            emitE ctx (cmpRegReg32 Reg.RDX r)
+        | _ ->
+            loadRaw32 ctx Reg.RCX b
+            loadRaw32 ctx Reg.RDX a
+            emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)     // clear result before flags
+            emitE ctx (cmpRegReg32 Reg.RDX Reg.RCX)
         emitE ctx (conditionCode instr Reg.RAX)
         finishBinary ctx I32
         true
     | I64Eq | I64Ne | I64LtS | I64LtU | I64GtS | I64GtU | I64LeS | I64LeU | I64GeS | I64GeU ->
-        loadRaw ctx Reg.RCX (ctx.Depth - 1)
-        loadRaw ctx Reg.RDX (ctx.Depth - 2)
-        emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)
-        emitE ctx (X64.cmpRegReg Reg.RDX Reg.RCX)
+        let a = ctx.Depth - 2
+        let b = ctx.Depth - 1
+        match ctx.Locs.[b] with
+        | Const64 v when int64 (int32 v) = int64 v ->
+            loadRaw ctx Reg.RDX a
+            emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)
+            emitE ctx (aluImm64 7 Reg.RDX (int32 v))
+        | InGp r ->
+            loadRaw ctx Reg.RDX a
+            emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)
+            emitE ctx (X64.cmpRegReg Reg.RDX r)
+        | _ ->
+            loadRaw ctx Reg.RCX b
+            loadRaw ctx Reg.RDX a
+            emitE ctx (X64.xorRegReg Reg.RAX Reg.RAX)
+            emitE ctx (X64.cmpRegReg Reg.RDX Reg.RCX)
         emitE ctx (conditionCode instr Reg.RAX)
         finishBinary ctx I32
         true
@@ -381,18 +444,16 @@ let emit (ctx: EmitContext) (instr: Instr) : bool =
         loadRaw32 ctx Reg.RAX (ctx.Depth - 1); finishUnary ctx I64; true
 
     // ---- i32 arithmetic / bitwise ----
-    | I32Add ->
-        loadBinary ctx 4; emitE ctx (X64.addRegReg32 Reg.RAX Reg.RCX); finishBinary ctx I32; true
-    | I32Sub ->
-        loadBinary ctx 4; emitE ctx (subRegReg32 Reg.RAX Reg.RCX); finishBinary ctx I32; true
+    | I32Add -> emitI32Alu ctx 0 X64.addRegReg32; true
+    | I32Sub -> emitI32Alu ctx 5 subRegReg32; true
     | I32Mul ->
-        loadBinary ctx 4; emitE ctx (imulRegReg32 Reg.RAX Reg.RCX); finishBinary ctx I32; true
-    | I32And ->
-        loadBinary ctx 4; emitE ctx (andRegReg32 Reg.RAX Reg.RCX); finishBinary ctx I32; true
-    | I32Or ->
-        loadBinary ctx 4; emitE ctx (orRegReg32 Reg.RAX Reg.RCX); finishBinary ctx I32; true
-    | I32Xor ->
-        loadBinary ctx 4; emitE ctx (xorRegReg32 Reg.RAX Reg.RCX); finishBinary ctx I32; true
+        match ctx.Locs.[ctx.Depth - 1] with
+        | InGp r -> loadRaw32 ctx Reg.RAX (ctx.Depth - 2); emitE ctx (imulRegReg32 Reg.RAX r)
+        | _ -> loadBinary ctx 4; emitE ctx (imulRegReg32 Reg.RAX Reg.RCX)
+        finishBinary ctx I32; true
+    | I32And -> emitI32Alu ctx 4 andRegReg32; true
+    | I32Or -> emitI32Alu ctx 1 orRegReg32; true
+    | I32Xor -> emitI32Alu ctx 6 xorRegReg32; true
     | I32DivS ->
         loadBinary ctx 4; emitI32DivRem ctx basePosition true false; finishBinary ctx I32; true
     | I32DivU ->
@@ -404,29 +465,45 @@ let emit (ctx: EmitContext) (instr: Instr) : bool =
 
     // ---- i32 shifts / rotates (count masked mod 32) ----
     | I32Shl ->
-        loadBinary ctx 4; emitE ctx (shlRegCl32 Reg.RAX); finishBinary ctx I32; true
+        match ctx.Locs.[ctx.Depth - 1] with
+        | Const32 c ->
+            loadRaw32 ctx Reg.RAX (ctx.Depth - 2)
+            let sh = byte (c &&& 31u)
+            if sh <> 0uy then emitE ctx (shlRegImm8_32 Reg.RAX sh)
+        | _ -> loadBinary ctx 4; emitE ctx (shlRegCl32 Reg.RAX)
+        finishBinary ctx I32; true
     | I32ShrS ->
-        loadBinary ctx 4; emitE ctx (sarRegCl32 Reg.RAX); finishBinary ctx I32; true
+        match ctx.Locs.[ctx.Depth - 1] with
+        | Const32 c ->
+            loadRaw32 ctx Reg.RAX (ctx.Depth - 2)
+            let sh = byte (c &&& 31u)
+            if sh <> 0uy then emitE ctx (sarRegImm8_32 Reg.RAX sh)
+        | _ -> loadBinary ctx 4; emitE ctx (sarRegCl32 Reg.RAX)
+        finishBinary ctx I32; true
     | I32ShrU ->
-        loadBinary ctx 4; emitE ctx (shrRegCl32 Reg.RAX); finishBinary ctx I32; true
+        match ctx.Locs.[ctx.Depth - 1] with
+        | Const32 c ->
+            loadRaw32 ctx Reg.RAX (ctx.Depth - 2)
+            let sh = byte (c &&& 31u)
+            if sh <> 0uy then emitE ctx (shrRegImm8_32 Reg.RAX sh)
+        | _ -> loadBinary ctx 4; emitE ctx (shrRegCl32 Reg.RAX)
+        finishBinary ctx I32; true
     | I32Rotl ->
         loadBinary ctx 4; emitE ctx (rolRegCl32 Reg.RAX); finishBinary ctx I32; true
     | I32Rotr ->
         loadBinary ctx 4; emitE ctx (rorRegCl32 Reg.RAX); finishBinary ctx I32; true
 
     // ---- i64 arithmetic / bitwise ----
-    | I64Add ->
-        loadBinary ctx 8; emitE ctx (X64.addRegReg Reg.RAX Reg.RCX); finishBinary ctx I64; true
-    | I64Sub ->
-        loadBinary ctx 8; emitE ctx (X64.subRegReg Reg.RAX Reg.RCX); finishBinary ctx I64; true
+    | I64Add -> emitI64Alu ctx 0 X64.addRegReg; true
+    | I64Sub -> emitI64Alu ctx 5 X64.subRegReg; true
     | I64Mul ->
-        loadBinary ctx 8; emitE ctx (X64.imulRegReg Reg.RAX Reg.RCX); finishBinary ctx I64; true
-    | I64And ->
-        loadBinary ctx 8; emitE ctx (andRegReg Reg.RAX Reg.RCX); finishBinary ctx I64; true
-    | I64Or ->
-        loadBinary ctx 8; emitE ctx (orRegReg Reg.RAX Reg.RCX); finishBinary ctx I64; true
-    | I64Xor ->
-        loadBinary ctx 8; emitE ctx (xorRegReg Reg.RAX Reg.RCX); finishBinary ctx I64; true
+        match ctx.Locs.[ctx.Depth - 1] with
+        | InGp r -> loadRaw ctx Reg.RAX (ctx.Depth - 2); emitE ctx (X64.imulRegReg Reg.RAX r)
+        | _ -> loadBinary ctx 8; emitE ctx (X64.imulRegReg Reg.RAX Reg.RCX)
+        finishBinary ctx I64; true
+    | I64And -> emitI64Alu ctx 4 andRegReg; true
+    | I64Or -> emitI64Alu ctx 1 orRegReg; true
+    | I64Xor -> emitI64Alu ctx 6 xorRegReg; true
     | I64DivS ->
         loadBinary ctx 8; emitI64DivRem ctx basePosition true false; finishBinary ctx I64; true
     | I64DivU ->
@@ -438,11 +515,29 @@ let emit (ctx: EmitContext) (instr: Instr) : bool =
 
     // ---- i64 shifts / rotates (count masked mod 64) ----
     | I64Shl ->
-        loadBinary ctx 8; emitE ctx (shlRegCl Reg.RAX); finishBinary ctx I64; true
+        match ctx.Locs.[ctx.Depth - 1] with
+        | Const64 v ->
+            loadRaw ctx Reg.RAX (ctx.Depth - 2)
+            let sh = int (v &&& 63UL)
+            if sh <> 0 then emitE ctx (X64.shlImm Reg.RAX sh)
+        | _ -> loadBinary ctx 8; emitE ctx (shlRegCl Reg.RAX)
+        finishBinary ctx I64; true
     | I64ShrS ->
-        loadBinary ctx 8; emitE ctx (sarRegCl Reg.RAX); finishBinary ctx I64; true
+        match ctx.Locs.[ctx.Depth - 1] with
+        | Const64 v ->
+            loadRaw ctx Reg.RAX (ctx.Depth - 2)
+            let sh = int (v &&& 63UL)
+            if sh <> 0 then emitE ctx (X64.sarImm Reg.RAX sh)
+        | _ -> loadBinary ctx 8; emitE ctx (sarRegCl Reg.RAX)
+        finishBinary ctx I64; true
     | I64ShrU ->
-        loadBinary ctx 8; emitE ctx (shrRegCl Reg.RAX); finishBinary ctx I64; true
+        match ctx.Locs.[ctx.Depth - 1] with
+        | Const64 v ->
+            loadRaw ctx Reg.RAX (ctx.Depth - 2)
+            let sh = int (v &&& 63UL)
+            if sh <> 0 then emitE ctx (X64.shrImm Reg.RAX sh)
+        | _ -> loadBinary ctx 8; emitE ctx (shrRegCl Reg.RAX)
+        finishBinary ctx I64; true
     | I64Rotl ->
         loadBinary ctx 8; emitE ctx (rolRegCl Reg.RAX); finishBinary ctx I64; true
     | I64Rotr ->

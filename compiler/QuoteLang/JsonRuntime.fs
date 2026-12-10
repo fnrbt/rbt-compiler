@@ -168,48 +168,71 @@ let objectQuotation : Expr<JsHeap.Value> =
         and parseNumber (source: JsHeap.Value) (len: int64) (pos: int64) =
             let mutable i = pos
             let mutable negative = false
-            if i < len && JsHeap.stringCharCodeAt source i = 45L then
+            let mutable ch = if i < len then JsHeap.stringCharCodeAt source i else -1L
+            if ch = 45L then
                 negative <- true
                 i <- i + 1L
+                ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
             let digitsStart = i
             let mutable value = 0L
             let mutable ok = true
-            if i < len && JsHeap.stringCharCodeAt source i = 48L then
+            if ch = 48L then
                 i <- i + 1L
-            elif i < len && isOneToNine (JsHeap.stringCharCodeAt source i) then
-                while i < len && isDigit (JsHeap.stringCharCodeAt source i) do
+                ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
+            elif isOneToNine ch then
+                while i < len && isDigit ch do
                     // Kept only while it is exact (at most 15 digits are used below).
                     if i - digitsStart < 15L then
-                        value <- value * 10L + (JsHeap.stringCharCodeAt source i - 48L)
+                        value <- value * 10L + (ch - 48L)
                     i <- i + 1L
+                    ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
             else
                 ok <- false
             let integerDigits = i - digitsStart
             let mutable plainInteger = true
-            if ok && i < len && JsHeap.stringCharCodeAt source i = 46L then
+            let mutable fracDigits = 0L
+            let mutable hasExponent = false
+            if ok && ch = 46L then
                 plainInteger <- false
                 i <- i + 1L
                 let fractionStart = i
-                while i < len && isDigit (JsHeap.stringCharCodeAt source i) do
+                ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
+                while i < len && isDigit ch do
+                    if integerDigits + fracDigits < 15L then
+                        value <- value * 10L + (ch - 48L)
+                    fracDigits <- fracDigits + 1L
                     i <- i + 1L
+                    ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
                 if i = fractionStart then
                     ok <- false
-            if ok && i < len && (JsHeap.stringCharCodeAt source i = 69L || JsHeap.stringCharCodeAt source i = 101L) then
+            if ok && (ch = 69L || ch = 101L) then
                 plainInteger <- false
+                hasExponent <- true
                 i <- i + 1L
-                if i < len && (JsHeap.stringCharCodeAt source i = 43L || JsHeap.stringCharCodeAt source i = 45L) then
+                ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
+                if ch = 43L || ch = 45L then
                     i <- i + 1L
+                    ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
                 let exponentStart = i
-                while i < len && isDigit (JsHeap.stringCharCodeAt source i) do
+                while i < len && isDigit ch do
                     i <- i + 1L
+                    ch <- if i < len then JsHeap.stringCharCodeAt source i else -1L
                 if i = exponentStart then
                     ok <- false
             if not ok then
                 errorResult i
             elif plainInteger && integerDigits <= 15L && not (negative && value = 0L) then
                 okResult (JsHeap.int (if negative then 0L - value else value)) i
+            elif not plainInteger && not hasExponent && integerDigits + fracDigits <= 15L && fracDigits >= 1L && fracDigits <= 6L && not (negative && value = 0L) then
+                let mutable pow10 = 10L
+                let mutable fi = 1L
+                while fi < fracDigits do
+                    pow10 <- pow10 * 10L
+                    fi <- fi + 1L
+                let signedVal = if negative then 0L - value else value
+                okResult (JsHeap.numberFromFloat64Bits (Float.div (Float.fromInt signedVal) (Float.fromInt pow10))) i
             else
-                // A fraction, an exponent, -0 or a long integer: the number parser.
+                // A long fraction, an exponent, -0 or a long integer: the number parser.
                 let parseFloatFn = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "parseFloat")
                 okResult (JsHeap.call1 parseFloatFn (JsHeap.undefined()) (JsHeap.stringSlice source pos (i - pos))) i
 
@@ -588,15 +611,22 @@ let objectQuotation : Expr<JsHeap.Value> =
                 JsHeap.stringLiteral ""
 
         and stringify (arrowThis: JsHeap.Value) (value: JsHeap.Value) (replacer: JsHeap.Value) (space: JsHeap.Value) =
-            let state = JsHeap.newArray 0L
-            JsHeap.arrayPush state (if isCallable replacer then replacer else JsHeap.undefined()) |> ignore
-            JsHeap.arrayPush state
-                (if JsHeap.kind replacer = JsHeap.ValueKind.array then replacerPropertyList replacer else JsHeap.undefined()) |> ignore
-            JsHeap.arrayPush state (gapOf space) |> ignore
-            JsHeap.arrayPush state (JsHeap.newArray 0L) |> ignore
-            let holder = JsHeap.newObject()
-            JsHeap.defineOwnDataByValue holder (JsHeap.stringLiteral "") value |> ignore
-            stringifyProperty holder (JsHeap.stringLiteral "") value state (JsHeap.stringLiteral "")
+            let gap = gapOf space
+            let fast =
+                if JsHeap.kind replacer = JsHeap.ValueKind.undefined && JsHeap.stringLength gap = 0L then
+                    JsHeap.jsonStringifyFast value
+                else JsHeap.undefined()
+            if JsHeap.kind fast = JsHeap.ValueKind.string then fast
+            else
+                let state = JsHeap.newArray 0L
+                JsHeap.arrayPush state (if isCallable replacer then replacer else JsHeap.undefined()) |> ignore
+                JsHeap.arrayPush state
+                    (if JsHeap.kind replacer = JsHeap.ValueKind.array then replacerPropertyList replacer else JsHeap.undefined()) |> ignore
+                JsHeap.arrayPush state gap |> ignore
+                JsHeap.arrayPush state (JsHeap.newArray 0L) |> ignore
+                let holder = JsHeap.newObject()
+                JsHeap.defineOwnDataByValue holder (JsHeap.stringLiteral "") value |> ignore
+                stringifyProperty holder (JsHeap.stringLiteral "") value state (JsHeap.stringLiteral "")
 
         /// InternalizeJSONProperty: the reviver sees every value, children first.
         and internalize (holder: JsHeap.Value) (key: JsHeap.Value) (reviver: JsHeap.Value) =

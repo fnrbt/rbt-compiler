@@ -3069,6 +3069,9 @@ let private compilePageTier jit arity (witness: int64 option) produce =
     | Error reason -> Error reason
     | Ok (prog, sourceLabel) ->
         configureJsLowering jit
+        let compileShapes = createCompileShapeRegistry ()
+        let prog = Js.Compile.HlIcSeed.seedHotModule compileShapes prog
+        syncShapeTable compileShapes
         let contract = ProgramOptimizationContract.openWorld
         let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
         let low = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
@@ -3800,7 +3803,7 @@ let private registerCurrentStackScriptEntry
         resolveCallback |> Option.map (registerManagedPrimitiveChainToCodeBuiltin jit (builtinName + "_resolve"))
     let compileAddr = registerManagedPrimitiveChainToCodeBuiltin jit compileName compileCallback
     let beginCallback = DomNullaryDelegate(fun () -> beginExecution ())
-    let endCallback = DomUnaryDelegate(fun token -> endExecution token; 0L)
+    let endCallback = DomUnaryDelegate(fun token -> Js.Compile.BaselineV4.reportEnteredPageTiers(); endExecution token; 0L)
     domNullaryDelegates <- beginCallback :: domNullaryDelegates
     domUnaryDelegates <- endCallback :: domUnaryDelegates
     // Named managed stubs are repatched when a runtime snapshot is restored.
@@ -4435,6 +4438,144 @@ let private emitAdapterRawCallAfterArgs (buf: CodeBuffer) (addr: int64) (argCoun
 let private patchRel32At (buf: CodeBuffer) (patchOffset: int) (targetPos: int) =
     buf.PatchInt32(patchOffset, targetPos - (patchOffset + 4))
 
+/// Register-only fast lookup of an own named shape property on a plain JS object
+/// (tag=2, HiddenSlots=0, non-Proxy, Block-0 PropCount <= MaxPropsPerBlock) with a
+/// non-large HeapString key (tag=1).
+/// Inputs: RDI = obj (tagged), RSI = key (tagged), R14 = HeapBase (ContextBase + ContextSize).
+/// Preserves RDI, RSI, RBX, RBP, R12..R15. Clobbers RAX, RCX, RDX, R8..R11.
+/// On `found`, call emitLoadMatchedPlainSlotFromDescriptor ->
+///   RAX = rawFlags ((rawSI >>> 16) &&& 0xFFFF), R9d = slotVal (zero-extended into R9).
+/// Ends immediately after Pass 2 miss so callers typically place `notFoundPos = buf.Position`.
+let private emitPlainObjOwnShapePropLookup (buf: CodeBuffer) (requireNoDynMap: bool) =
+    let shapeTableBaseDisp = int ContextOffsets.ShapeTableBase - ContextSize
+    let flagsOffset = int (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let propCountOffset = int (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let shapeHeaderSize = int (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int (Marshal.SizeOf<PropDescriptor>())
+    let descNameHashOffset = int (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+    let descNameStrOffset = int (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+    let shapeDescSize = int ShapeDescriptorSize
+    let maxPropsPerBlock = int MaxPropsPerBlock
+
+    let slowPatches = ResizeArray<int>()
+    let notFoundPatches = ResizeArray<int>()
+    let foundPatches = ResizeArray<int>()
+    let emitJccRel32 (patches: ResizeArray<int>) (op1: byte) =
+        let p = buf.Position
+        buf.Emit([| 0x0Fuy; op1; 0uy; 0uy; 0uy; 0uy |])
+        patches.Add(p + 2)
+
+    // R8 = uint32 obj; require non-zero tag=0.
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.truncate32 Reg.R8)
+    buf.Emit(X64.testRegReg Reg.R8 Reg.R8)
+    emitJccRel32 slowPatches 0x84uy // je slow
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R8)
+    buf.Emit(andImm32 Reg.RAX 7)
+    emitJccRel32 slowPatches 0x85uy // jne slow
+
+    // R9 = uint32 key; require non-zero tag=0.
+    buf.Emit(X64.movRegReg Reg.R9 Reg.RSI)
+    buf.Emit(X64.truncate32 Reg.R9)
+    buf.Emit(X64.testRegReg Reg.R9 Reg.R9)
+    emitJccRel32 slowPatches 0x84uy // je slow
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R9)
+    buf.Emit(andImm32 Reg.RAX 7)
+    emitJccRel32 slowPatches 0x85uy // jne slow
+
+    // objAbs = R8 + R14: require tag=2 (non-forwarded object) and HiddenSlots == 0.
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit([| 0x41uy; 0x80uy; 0x38uy; 0x02uy |]) // cmp byte ptr [r8], 2
+    emitJccRel32 slowPatches 0x85uy // jne slow
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 16)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    emitJccRel32 slowPatches 0x85uy // jne slow
+    if requireNoDynMap then
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 12)
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        emitJccRel32 slowPatches 0x85uy // jne slow
+
+    // keyAbs = R9 + R14: require tag=1 (non-forwarded string).
+    buf.Emit(X64.addRegReg Reg.R9 Reg.R14)
+    buf.Emit([| 0x41uy; 0x80uy; 0x39uy; 0x01uy |]) // cmp byte ptr [r9], 1
+    emitJccRel32 slowPatches 0x85uy // jne slow
+
+    // R10 = shapeDescAddr; reject Proxy (flags & 2) and multi-block shapes (propCount > MaxPropsPerBlock).
+    buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R8 4)
+    buf.Emit(X64.shrImm Reg.R10 8)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 shapeDescSize))
+    buf.Emit(imulRegReg Reg.R10 Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 shapeTableBaseDisp)
+    buf.Emit(X64.addRegReg Reg.R10 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 flagsOffset)
+    buf.Emit(andImm32 Reg.RAX 2)
+    emitJccRel32 slowPatches 0x85uy // jne slow
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R10 propCountOffset)
+    buf.Emit(X64.cmpImm32 Reg.R11 maxPropsPerBlock)
+    emitJccRel32 slowPatches 0x87uy // ja slow
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    emitJccRel32 notFoundPatches 0x84uy // je notFound
+
+    // RCX = propsAbs (validate non-zero aligned heap offset).
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 8)
+    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
+    emitJccRel32 slowPatches 0x84uy // je slow
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
+    buf.Emit(andImm32 Reg.RAX 7)
+    emitJccRel32 slowPatches 0x85uy // jne slow
+    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+
+    // Pass 1: match PropDescriptor.NameStr (int32) against RSI without hashing.
+    buf.Emit(X64.movRegReg Reg.RDX Reg.R10)
+    buf.Emit(X64.addImmBest Reg.RDX shapeHeaderSize)
+    buf.Emit(X64.movRegReg Reg.R8 Reg.R11)
+    let pass1LoopPos = buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RDX descNameStrOffset)
+    buf.Emit(cmpRegReg32 Reg.RAX Reg.RSI)
+    emitJccRel32 foundPatches 0x84uy // je found
+    buf.Emit(X64.addImmBest Reg.RDX propDescSize)
+    buf.Emit(X64.subImmBest Reg.R8 1)
+    buf.Emit(X64.jneRel32 (pass1LoopPos - (buf.Position + 6)))
+
+    // Pass 2: compute UTF-16 FNV-1a in R8 (using R9 = keyAbs) and scan NameHash.
+    buf.Emit(movReg32Mem Reg.RAX Reg.R9)
+    buf.Emit(X64.shrImm Reg.RAX 8)
+    buf.Emit(X64.movImm64 Reg.R8 0xCBF29CE484222325UL)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jeHashDonePos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(X64.addImmBest Reg.R9 4)
+    buf.Emit(X64.movImm64 Reg.RDX 0x100000001B3UL)
+    let hashLoopPos = buf.Position
+    buf.Emit(movzxRegMemWord Reg.R11 Reg.R9)
+    buf.Emit(xorRegReg Reg.R8 Reg.R11)
+    buf.Emit(imulRegReg Reg.R8 Reg.RDX)
+    buf.Emit(X64.addImmBest Reg.R9 2)
+    buf.Emit(X64.subImmBest Reg.RAX 1)
+    buf.Emit(X64.jneRel32 (hashLoopPos - (buf.Position + 6)))
+    patchRel32At buf (jeHashDonePos + 2) buf.Position
+
+    buf.Emit(X64.movRegReg Reg.RDX Reg.R10)
+    buf.Emit(X64.addImmBest Reg.RDX shapeHeaderSize)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 propCountOffset)
+    let pass2LoopPos = buf.Position
+    buf.Emit(movRegMemDisp32 Reg.R9 Reg.RDX descNameHashOffset)
+    buf.Emit(X64.cmpRegReg Reg.R8 Reg.R9)
+    emitJccRel32 foundPatches 0x84uy // je found
+    buf.Emit(X64.addImmBest Reg.RDX propDescSize)
+    buf.Emit(X64.subImmBest Reg.RAX 1)
+    buf.Emit(X64.jneRel32 (pass2LoopPos - (buf.Position + 6)))
+
+    (foundPatches, notFoundPatches, slowPatches)
+
+let private emitLoadMatchedPlainSlotFromDescriptor (buf: CodeBuffer) =
+    let descSlotIndexOffset = int (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RDX descSlotIndexOffset)
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RAX)
+    buf.Emit(andImm32 Reg.R8 0xFFFF)
+    buf.Emit(X64.shrImm Reg.RAX 16)
+    buf.Emit(movReg32MemSibDisp8 Reg.R9 Reg.RCX Reg.R8 4 4y)
+
 let compileJsBuiltinAdapter0 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.RBX)
@@ -4833,6 +4974,36 @@ let compileJsObjectHasOwnPropertyMethodAdapter (jit: JitCompiler) : int64 =
     let doneTarget = buf.Position
     buf.PatchInt32(doneJmpPos + 1, doneTarget - (doneJmpPos + 5))
 
+    let (foundPatches, notFoundPatches, slowPatches) =
+        emitPlainObjOwnShapePropLookup buf true
+    let notFoundPos = buf.Position
+    for p in notFoundPatches do
+        patchRel32At buf p notFoundPos
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 falseValue))
+    let retFalseJmpPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    let foundPos = buf.Position
+    for p in foundPatches do
+        patchRel32At buf p foundPos
+    emitLoadMatchedPlainSlotFromDescriptor buf
+    buf.Emit(X64.cmpImm32 Reg.R9 7)
+    let jneReturnTruePos = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RAX)
+    buf.Emit(andImm32 Reg.R10 0x80)
+    buf.Emit(X64.jeRel32 (notFoundPos - (buf.Position + 6)))
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RAX)
+    buf.Emit(andImm32 Reg.R10 0x18)
+    buf.Emit(X64.jeRel32 (notFoundPos - (buf.Position + 6)))
+    patchRel32At buf (jneReturnTruePos + 2) buf.Position
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 trueValue))
+    let retTrueJmpPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    let slowPos = buf.Position
+    for p in slowPatches do
+        patchRel32At buf p slowPos
     emitAdapterSaveR13BeforeRawArgs buf 2
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
@@ -4844,6 +5015,8 @@ let compileJsObjectHasOwnPropertyMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 trueValue))
     let donePos = buf.Position
     patchRel32At buf (falsePatch + 2) donePos
+    patchRel32At buf (retFalseJmpPos + 1) donePos
+    patchRel32At buf (retTrueJmpPos + 1) donePos
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
@@ -6292,10 +6465,32 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.movImm64 Reg.R8 8UL)
     buf.Emit(X64.jmpRel32 (dispatch - (buf.Position + 5)))
 
+    // Direct stack-argument entries fn_call0..fn_call4(fn, thisArg, a0..a_{k-1}):
+    // read arguments directly from the caller's rooted call-arg slots without
+    // allocating a temporary args array on the JS heap.
+    let callEntries = [|
+        for k in 0 .. 4 do
+            let entryPos = buf.Position
+            prologue ()
+            buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP 16y)
+            buf.Emit(X64.truncate32 Reg.RBX)
+            buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)
+            buf.Emit(X64.truncate32 Reg.RCX)
+            buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+            buf.Emit(X64.movImm64 Reg.RDI (uint64 k))
+            buf.Emit(X64.movImm64 Reg.R8 8UL)
+            buf.Emit(X64.movRegReg Reg.R9 Reg.RBP)
+            buf.Emit(X64.addImm32 Reg.R9 (32 + k * 8))
+            buf.Emit(X64.jmpRel32 (dispatch - (buf.Position + 5)))
+            yield (k, entryPos)
+    |]
+
     let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "fn_apply" funcAddr 3
     Js.Runtime.BuiltinRegistry.registerByAddress Js.Compile.BaselineV4.rootedStackCallEntry (funcAddr + int64 stackEntry) 0
+    for (k, entryPos) in callEntries do
+        Js.Runtime.BuiltinRegistry.registerByAddress (sprintf "fn_call%d" k) (funcAddr + int64 entryPos) (k + 2)
     printfn "  compiled fn_apply (%d bytes) @ 0x%X" code.Length funcAddr
     funcAddr
 
@@ -7433,6 +7628,50 @@ let forceFullCollection () =
     Js.Runtime.Builtins.requestFullCollection ()
     forceMinorGcForTesting ()
 
+let private compileObjGetByNameFastWrapper (jit: JitCompiler) (slowObjGetByNameAddr: int64) : int64 =
+    let propertyLookupFoundDisp = int (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound")) - ContextSize
+    let buf = CodeBuffer()
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.builtinPerfEnabledAddr))
+    buf.Emit(movRegMem Reg.RAX Reg.RAX)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jnePerfPos = buf.Position
+    buf.Emit(X64.jneRel32 0)
+
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 8y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RSP 16y)
+    let (foundPatches, notFoundPatches, slowPatches) =
+        emitPlainObjOwnShapePropLookup buf false
+
+    let slowPos = buf.Position
+    patchRel32At buf (jnePerfPos + 2) slowPos
+    for p in notFoundPatches do
+        patchRel32At buf p slowPos
+    for p in slowPatches do
+        patchRel32At buf p slowPos
+    buf.EmitJmpAddr slowObjGetByNameAddr
+
+    let foundPos = buf.Position
+    for p in foundPatches do
+        patchRel32At buf p foundPos
+    emitLoadMatchedPlainSlotFromDescriptor buf
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RAX)
+    buf.Emit(andImm32 Reg.R10 0x80)
+    let jzNotAccPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RAX)
+    buf.Emit(andImm32 Reg.R10 0x18)
+    buf.Emit(X64.jneRel32 (slowPos - (buf.Position + 6)))
+    patchRel32At buf (jzNotAccPos + 2) buf.Position
+    buf.Emit(X64.cmpImm32 Reg.R9 7)
+    buf.Emit(X64.jeRel32 (slowPos - (buf.Position + 6)))
+    buf.Emit(X64.movImm64 Reg.RAX 1UL)
+    buf.Emit(movMemDisp32Reg Reg.R14 propertyLookupFoundDisp Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R9)
+    buf.Emit(X64.ret ())
+
+    let addr, _code = writeCodeBuffer jit buf
+    int64 addr
+
 /// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
 let initializeIC (jit: JitCompiler) =
     let ctxAddr = int64 contextPtr
@@ -7508,7 +7747,10 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjGetFunctionByNameBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjGetByHashBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createNameSymbolTryFindByStringBuiltin ctxAddr) 1 |> ignore
-    let objGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
+    let slowObjGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
+    Js.Runtime.BuiltinRegistry.registerByAddress "obj_get_by_name_slow" slowObjGetByNameAddr 2
+    let objGetByNameAddr = compileObjGetByNameFastWrapper jit slowObjGetByNameAddr
+    Js.Runtime.BuiltinRegistry.registerByAddress "obj_get_by_name" objGetByNameAddr 2
     compileSingleBuiltin jit (createComputedStringDynMapGetICBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsThrowBufferTypeErrorBuiltin()) 0 |> ignore
@@ -7622,6 +7864,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsArrayIndexOfBuiltin methodArrIndexOfAddr methodArrIndexOfFromAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsArrayIsArrayBuiltin ()) 2 |> ignore
     compileSingleBuiltin jit (createJsArrayIsArrayStaticBuiltin ()) 1 |> ignore
+    compileSingleBuiltin jit (createJsonStringifyFastBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 1 |> ignore
     compileSingleBuiltin jit (createObjPreventExtensionsBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore

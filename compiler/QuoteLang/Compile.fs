@@ -982,13 +982,16 @@ let private callFunctionExpr fn thisArg argsArray =
 let private callProtectedFunctionExpr fn thisArg argsArray =
     statedJsValue (jsBuiltin "fn_apply_protected" [fn; thisArg; argsArray])
 
-let private callFunctionWithArgListExpr fn thisArg args =
-    let argsId = freshIdent "__js_call_args"
-    let argsRef = HL.Var argsId
-    HL.Let(
-        [argsId],
-        HL.JsNewArray args,
-        callFunctionExpr fn thisArg argsRef)
+let private callFunctionWithArgListExpr fn thisArg (args: HL.Expr list) =
+    if args.Length <= 4 then
+        statedJsValue (jsBuiltin (sprintf "fn_call%d" args.Length) (fn :: thisArg :: args))
+    else
+        let argsId = freshIdent "__js_call_args"
+        let argsRef = HL.Var argsId
+        HL.Let(
+            [argsId],
+            HL.JsNewArray args,
+            callFunctionExpr fn thisArg argsRef)
 
 let private callProtectedFunctionWithArgListExpr fn thisArg args =
     let argsId = freshIdent "__js_call_args"
@@ -2459,6 +2462,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (bitsImp, _, env') = child env bitsExpr
         return (statedJsValue (jsNumberFromFloat64BitsExpr bitsImp), TInt64, env')
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "isSmi" ->
+        let! (valueImp, _, env') = child env valueExpr
+        return (HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [valueImp; intLit 7L]); intLit Tag.Smi]), TInt64, env')
+
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "intValue" ->
         let! (valueImp, _, env') = child env valueExpr
         return (decodeSmiExpr valueImp, TInt64, env')
@@ -3170,6 +3177,12 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (valueImp, _, env') = child env valueExpr
         return (HL.RuntimeCall(HL.Load(W64, LoadKind.stated ValueKind.RawAddr, intLit Js.QuoteLang.JsHeap.arrayConcatPristineCellAddress), [valueImp]), TInt64, env')
 
+    | Call(None, mi, [dstExpr; dstStartExpr; srcExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayCopyDenseRange" ->
+        let! (dstImp, _, e1) = child env dstExpr
+        let! (dstStartImp, _, e2) = child e1 dstStartExpr
+        let! (srcImp, _, e3) = child e2 srcExpr
+        return (jsBuiltin "arr_copy_dense_range" [dstImp; dstStartImp; srcImp], TInt64, e3)
+
     // The same for `obj_assign_target_plain` / `obj_assign_source_plain`.
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "objectAssignTargetPlainFast" ->
         let! (valueImp, _, env') = child env valueExpr
@@ -3183,6 +3196,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (targetImp, _, envA) = child env targetExpr
         let! (sourceImp, _, envB) = child envA sourceExpr
         return (jsBuiltin "js_object_assign" [targetImp; sourceImp], TInt64, envB)
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "jsonStringifyFast" ->
+        let! (valueImp, _, env') = child env valueExpr
+        return (jsBuiltin "json_stringify_fast" [valueImp], TInt64, env')
 
     // An indirect call through a fixed native cell (after JsHeap.fnMetaCellAddress) to `fn_meta_set`.
     | Call(None, mi, [tripleExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionMetaSet" ->

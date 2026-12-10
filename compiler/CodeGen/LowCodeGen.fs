@@ -484,12 +484,7 @@ type private LocalRaDiag =
     static member StackReuses with get () = LocalRaDiag.stackReuses and set v = LocalRaDiag.stackReuses <- v
 
 let private insertFreeReg (ctx: AllocCtx) (reg: Reg) =
-    let reusable =
-        match reg with
-        | Reg.R8 | Reg.R9
-        | Reg.RSI | Reg.RDI | Reg.R13 -> false
-        | _ -> true
-    if reusable && List.contains reg allocatableRegs && not (List.contains reg ctx.FreeRegs) then
+    if List.contains reg allocatableRegs && not (List.contains reg ctx.FreeRegs) then
         ctx.FreeRegs <-
             reg :: ctx.FreeRegs
             |> List.sortBy (fun r ->
@@ -2824,6 +2819,14 @@ let private releaseDeadAtomUses (ctx: AllocCtx) (body: Expr) (atoms: Atom list) 
 /// Forward a result left in RAX only to an immediately following operation
 /// whose first read is that value in RAX. Branches, returns, other operand
 /// orders, and safepoints need an ordinary allocated home.
+let private tryAtomInOtherReg (ctx: AllocCtx) (atom: Atom) : Reg option =
+    match atom with
+    | Vreg vr ->
+        match ctx.VRegLoc.TryGetValue vr with
+        | true, InReg reg when reg <> Reg.RAX -> Some reg
+        | _ -> None
+    | Lit _ -> None
+
 let private canForwardRaxResult (ctx: AllocCtx) (vr: VReg) (body: Expr) =
     if not ctx.LocalRaEnabled || isRootReg vr ||
        ctx.VRegLoc.ContainsKey vr || ctx.ReleaseProtected.Contains vr ||
@@ -2837,6 +2840,14 @@ let private canForwardRaxResult (ctx: AllocCtx) (vr: VReg) (body: Expr) =
             (match tail with CaseTaggedBool _ | CaseRawBool _ -> false | _ -> true)
         | LetLoad(_, _, Vreg input, tail) when input = vr ->
             not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx tail) vr)
+        | LetPtrAdd(_, Vreg ptr, offset, tail) when ptr = vr ->
+            offset <> Vreg vr &&
+            not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx tail) vr)
+        | Store(_, Vreg ptr, value, tail) when ptr = vr ->
+            value <> Vreg vr &&
+            not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx tail) vr)
+        | Return(Vreg input) when input = vr ->
+            true
         | _ -> false
 
 let private bindForwardedRax (ctx: AllocCtx) (vr: VReg) =
@@ -2901,9 +2912,9 @@ let private callRootFramesEnabled () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
-let private callerSavedRegsForCall (ctx: AllocCtx) (bound: VReg) (body: Expr) =
+let private callerSavedRegsForCallWithRootFrame (ctx: AllocCtx) (hasCallRootFrame: bool) (bound: VReg) (body: Expr) =
     if ctx.LiveCallerSavesEnabled then
-        callerSavedRegsAfterBinding ctx bound body
+        callerSavedRegsOfLive ctx hasCallRootFrame (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) []
     else
         allocatableRegs
 
@@ -4851,7 +4862,7 @@ let private genArrPushFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (call
 
 // Shared instruction selection for structured assembly and direct CFG emission.
 // W32 must execute even an add of zero to clear the upper half of RAX.
-let private selectAdd width a b =
+let private selectAdd (ctx: AllocCtx) width a b =
     match width, a, b with
     | W32, Lit n, value | W32, value, Lit n ->
         struct (value, ValueNone, X64.aluEaxImm 0 (int32 (n &&& 0xFFFFFFFFL)))
@@ -4860,8 +4871,18 @@ let private selectAdd width a b =
     | W64, Lit n, value when n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue ->
         struct (value, ValueNone, X64.addImmBest Reg.RAX (int32 n))
     | _ ->
-        let bytes = if width = W32 then X64.addRegReg32 Reg.RAX Reg.RCX else X64.addRegReg Reg.RAX Reg.RCX
-        struct (a, ValueSome b, bytes)
+        match tryAtomInOtherReg ctx b with
+        | Some reg ->
+            let bytes = if width = W32 then X64.addRegReg32 Reg.RAX reg else X64.addRegReg Reg.RAX reg
+            struct (a, ValueNone, bytes)
+        | None ->
+            match tryAtomInOtherReg ctx a with
+            | Some reg ->
+                let bytes = if width = W32 then X64.addRegReg32 Reg.RAX reg else X64.addRegReg Reg.RAX reg
+                struct (b, ValueNone, bytes)
+            | None ->
+                let bytes = if width = W32 then X64.addRegReg32 Reg.RAX Reg.RCX else X64.addRegReg Reg.RAX Reg.RCX
+                struct (a, ValueSome b, bytes)
 
 /// Compile Low IR to machine code
 /// Generate primop code (helper for compile)
@@ -5036,9 +5057,9 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.push Reg.R11)
                     Heap.addBase Reg.RAX
                     Heap.addBase Reg.RCX
-                    Instr(movRegMem Reg.R8 Reg.RAX)
+                    Instr(movReg32Mem Reg.R8 Reg.RAX)
                     Instr(X64.shrImm Reg.R8 8)
-                    Instr(movRegMem Reg.R9 Reg.RCX)
+                    Instr(movReg32Mem Reg.R9 Reg.RCX)
                     Instr(X64.shrImm Reg.R9 8)
                     Instr(X64.movRegReg Reg.RDX Reg.R8)
                 ])
@@ -5142,6 +5163,19 @@ let rec private genPrimopWithCallerSaved
             ]
         ]
 
+    let emitBinaryRaxRhs (a: Atom) (b: Atom) (opRaxReg: Reg -> byte[]) =
+        match tryAtomInOtherReg ctx b with
+        | Some reg -> seqList [ loadAtomTo ctx a Reg.RAX; Instr(opRaxReg reg) ]
+        | None -> seqList [ loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX; Instr(opRaxReg Reg.RCX) ]
+
+    let emitCommutativeRax (a: Atom) (b: Atom) (opRaxReg: Reg -> byte[]) =
+        match tryAtomInOtherReg ctx b with
+        | Some reg -> seqList [ loadAtomTo ctx a Reg.RAX; Instr(opRaxReg reg) ]
+        | None ->
+            match tryAtomInOtherReg ctx a with
+            | Some reg -> seqList [ loadAtomTo ctx b Reg.RAX; Instr(opRaxReg reg) ]
+            | None -> seqList [ loadAtomTo ctx a Reg.RAX; loadAtomTo ctx b Reg.RCX; Instr(opRaxReg Reg.RCX) ]
+
     match primop, args with
     // Sized arithmetic operations
     // W32 operations use only the low word of a literal. The instruction itself
@@ -5159,7 +5193,7 @@ let rec private genPrimopWithCallerSaved
             | _ -> failwith "unreachable W32 immediate operation"
         seqList [loadAtomTo ctx value Reg.RAX; Instr instruction]
     | LowOp(IAdd width), [a; b] ->
-        let struct (left, right, bytes) = selectAdd width a b
+        let struct (left, right, bytes) = selectAdd ctx width a b
         seqList [loadAtomTo ctx left Reg.RAX
                  match right with ValueSome v -> loadAtomTo ctx v Reg.RCX | ValueNone -> ()
                  Instr bytes]
@@ -5169,29 +5203,13 @@ let rec private genPrimopWithCallerSaved
             Instr(X64.subImmBest Reg.RAX (tryImm32 n |> Option.get))
         ]
     | LowOp(ISub W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(subRegReg32 Reg.RAX Reg.RCX)
-        ]
+        emitBinaryRaxRhs a b (subRegReg32 Reg.RAX)
     | LowOp(ISub _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(subRegReg Reg.RAX Reg.RCX)
-        ]
+        emitBinaryRaxRhs a b (subRegReg Reg.RAX)
     | LowOp(IMul W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(imulRegReg32 Reg.RAX Reg.RCX)
-        ]
+        emitCommutativeRax a b (imulRegReg32 Reg.RAX)
     | LowOp(IMul _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(imulRegReg Reg.RAX Reg.RCX)
-        ]
+        emitCommutativeRax a b (imulRegReg Reg.RAX)
     | LowOp(IDiv W32), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.RAX
@@ -5248,17 +5266,9 @@ let rec private genPrimopWithCallerSaved
             Instr(andImmBest Reg.RAX (tryImm32 n |> Option.get))
         ]
     | LowOp(IAnd W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(andRegReg32 Reg.RAX Reg.RCX)
-        ]
+        emitCommutativeRax a b (andRegReg32 Reg.RAX)
     | LowOp(IAnd _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(andRegReg Reg.RAX Reg.RCX)
-        ]
+        emitCommutativeRax a b (andRegReg Reg.RAX)
     | LowOp(IOr W64), [a; Lit n] when tryImm32 n |> Option.isSome ->
         seqList [
             loadAtomTo ctx a Reg.RAX
@@ -5270,29 +5280,13 @@ let rec private genPrimopWithCallerSaved
             Instr(X64.orImmBest Reg.RAX (tryImm32 n |> Option.get))
         ]
     | LowOp(IOr W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(orRegReg32 Reg.RAX Reg.RCX)
-        ]
+        emitCommutativeRax a b (orRegReg32 Reg.RAX)
     | LowOp(IOr _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(orRegReg Reg.RAX Reg.RCX)
-        ]
+        emitCommutativeRax a b (orRegReg Reg.RAX)
     | LowOp(IXor W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(xorRegReg32 Reg.RAX Reg.RCX)
-        ]
+        emitCommutativeRax a b (xorRegReg32 Reg.RAX)
     | LowOp(IXor _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(xorRegReg Reg.RAX Reg.RCX)
-        ]
+        emitCommutativeRax a b (xorRegReg Reg.RAX)
     | LowOp(IShl W32), [a; Lit n] ->
         seqList [
             loadAtomTo ctx a Reg.RAX
@@ -5360,6 +5354,26 @@ let rec private genPrimopWithCallerSaved
             Instr(shrRegCl Reg.RAX)
         ]
     // Comparison operations
+    | LowOp(ICmp(W32, cmpOp)), [a; Lit n]
+    | LowOp(ICmpU(W32, cmpOp)), [a; Lit n] ->
+        let setccBytes =
+            match primop, cmpOp with
+            | _, Eq -> sete Reg.RAX
+            | _, Ne -> setne Reg.RAX
+            | LowOp(ICmpU _), Lt -> setb Reg.RAX
+            | LowOp(ICmpU _), Le -> setbe Reg.RAX
+            | LowOp(ICmpU _), Gt -> seta Reg.RAX
+            | LowOp(ICmpU _), Ge -> setae Reg.RAX
+            | _, Lt -> setl Reg.RAX
+            | _, Le -> setle Reg.RAX
+            | _, Gt -> setg Reg.RAX
+            | _, Ge -> setge Reg.RAX
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            Instr(X64.aluEaxImm 7 (int32 (n &&& 0xFFFFFFFFL)))
+            Instr setccBytes
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+        ]
     | LowOp(ICmp(W32, cmpOp)), [a; b]
     | LowOp(ICmpU(W32, cmpOp)), [a; b] ->
         let setccBytes =
@@ -5375,9 +5389,27 @@ let rec private genPrimopWithCallerSaved
             | _, Gt -> setg Reg.RAX
             | _, Ge -> setge Reg.RAX
         seqList [
+            emitBinaryRaxRhs a b (cmpRegReg32 Reg.RAX)
+            Instr setccBytes
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+        ]
+    | LowOp(ICmp(_, cmpOp)), [a; Lit n]
+    | LowOp(ICmpU(_, cmpOp)), [a; Lit n] when tryImm32 n |> Option.isSome ->
+        let setccBytes =
+            match primop, cmpOp with
+            | _, Eq -> sete Reg.RAX
+            | _, Ne -> setne Reg.RAX
+            | LowOp(ICmpU _), Lt -> setb Reg.RAX
+            | LowOp(ICmpU _), Le -> setbe Reg.RAX
+            | LowOp(ICmpU _), Gt -> seta Reg.RAX
+            | LowOp(ICmpU _), Ge -> setae Reg.RAX
+            | _, Lt -> setl Reg.RAX
+            | _, Le -> setle Reg.RAX
+            | _, Gt -> setg Reg.RAX
+            | _, Ge -> setge Reg.RAX
+        seqList [
             loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(cmpRegReg32 Reg.RAX Reg.RCX)
+            Instr(X64.cmpImmBest Reg.RAX (tryImm32 n |> Option.get))
             Instr setccBytes
             Instr(movzxRegByte Reg.RAX Reg.RAX)
         ]
@@ -5396,9 +5428,7 @@ let rec private genPrimopWithCallerSaved
             | _, Gt -> setg Reg.RAX
             | _, Ge -> setge Reg.RAX
         seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            emitBinaryRaxRhs a b (X64.cmpRegReg Reg.RAX)
             Instr setccBytes
             Instr(movzxRegByte Reg.RAX Reg.RAX)
         ]
@@ -7281,8 +7311,16 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             let forward = canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.RAX else allocate ctx vr
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
-            acc.Add(loadAtomTo ctx offset Reg.RCX)
-            acc.Add(Instr(X64.addRegReg Reg.RAX Reg.RCX))
+            match offset with
+            | Lit off when tryImm32 off |> Option.isSome ->
+                let imm = int32 off
+                if imm <> 0 then acc.Add(Instr(X64.addImmBest Reg.RAX imm))
+            | _ ->
+                match tryAtomInOtherReg ctx offset with
+                | Some reg -> acc.Add(Instr(X64.addRegReg Reg.RAX reg))
+                | None ->
+                    acc.Add(loadAtomTo ctx offset Reg.RCX)
+                    acc.Add(Instr(X64.addRegReg Reg.RAX Reg.RCX))
             if forward then bindForwardedRax ctx vr else acc.Add(storeTo ctx loc)
             advance body [ptr; offset]
         | LetHeapLoad(vr, width, ptr, offset, body) ->
@@ -7565,15 +7603,16 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             advance body elems
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
+            let maySafepoint = directCallMaySafepoint ctx funcName
             let callRootFrame =
                 tryBuildCallRootFrame
                     ctx
-                    (directCallMaySafepoint ctx funcName)
+                    maySafepoint
                     ("call:" + funcName)
                     vr
                     body
                     (directCallExtraRootAtoms ctx funcName args)
-            let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
+            let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + args.Length
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
             callRootFrame |> Option.iter (fun map ->
@@ -7591,13 +7630,13 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             callRootFrame |> Option.iter (fun map ->
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
-            acc.Add(Context.reloadAllocPtr)
+            if maySafepoint then acc.Add(Context.reloadAllocPtr)
             acc.Add(storeTo ctx loc)
             advance body args
         | CallIndirect(vr, addr, args, body) ->
             let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "call_indirect" vr body (addr :: args)
-            let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
+            let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let targetSlotBytes = 8
             let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + args.Length + 1
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
@@ -7718,7 +7757,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     vr
                     body
                     (jsCallExtraRootAtoms ctx funcName thisArg args)
-            let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
+            let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let argCount = List.length args
             // Total pushes: saved regs + args + argCount + thisArg
             let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + argCount + 2
@@ -7748,7 +7787,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
             let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "jscall_indirect" vr body (addr :: thisArg :: args)
-            let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
+            let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let argCount = List.length args
             let targetSlotBytes = 8
             let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + argCount + 3
@@ -7876,16 +7915,10 @@ let private structuredSequence (acc: ResizeArray<S>) =
             | s -> result <- Seq(s, result)
         result
 
-/// A named read (LetICGet): always through the slow path ic_slow_get(obj, propHash,
-/// icDataAddr), which looks the property up and fills the IC slot; an accessor (sentinel
-/// 7) calls the getter or the proxy trap (icAccessorCall). The result is stored to `loc`
-/// and control continues at the block `done` holds. There is no inline hit on this tier:
-/// the inline own-data hit the structured path had read the object at obj + ByteOffset,
-/// but ByteOffset (8 + slot*4) is relative to the props array (the baseline reads
-/// props + ByteOffset - 4), so every hit read the wrong word. JS functions on the HL tier
-/// compile through jitCompile, which never had the inline hit; only the structured path
-/// (compileProgramToBytes, no front-end of which emits LetICGet) carried it.
-let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) (lbl: string -> string) (doneS: S) : S =
+/// A named read (LetICGet): inline monomorphic own-data fast path (shape match,
+/// ProtoValidity = 0, ordinary object tag 2, non-hole value) before entering
+/// the root frame or saving allocatable registers; misses fall back to ic_slow_get.
+let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRootFrame: GcStackMap option) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) (lbl: string -> string) (doneS: S) : S =
     let regsToSave = allocatableRegs
     let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
     let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
@@ -7909,30 +7942,74 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (loc: 
               else Instr(X64.movImm64 Reg.RAX 3UL)
               Instr(X64.addImmBest Reg.RSP 24)
               Context.reloadAllocPtr ])
-    seqList [
-        safeICGet
-        LabelBlock [
-            (lbl "chk", seqList [
-                Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                Instr(andImmBest Reg.RDX 7)
-                Instr(X64.subImmBest Reg.RDX 7)
-                Br(Cond.CZero Reg.RDX, lbl "accessor", lbl "plain")
-            ])
-            (lbl "accessor", seqList [
-                loadContextField Reg.RDX Context.ProxyTarget
-                Instr(X64.testRegReg Reg.RDX Reg.RDX)
-                Br(Cond.CNotZero(Reg.RDX), lbl "proxy", lbl "getter")
-            ])
-            (lbl "proxy", seqList [ icAccessorCall builtins allocatableRegs.Length true; Goto (lbl "tail") ])
-            (lbl "getter", seqList [ icAccessorCall builtins allocatableRegs.Length false; Goto (lbl "tail") ])
-            (lbl "plain", seqList [ Instr(X64.movRegReg Reg.RCX Reg.RAX); Goto (lbl "tail") ])
-            (lbl "tail", seqList (
-                restoreInstrs @
-                [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                  storeTo ctx loc
-                  Goto (lbl "done") ]))
-            (lbl "done", doneS)
-        ]
+    LabelBlock [
+        (lbl "fast", seqList [
+            loadAtom ctx obj
+            Br(Cond.CZero Reg.RAX, lbl "slow", lbl "f_tag")
+        ])
+        (lbl "f_tag", seqList [
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Instr(andImmBest Reg.RDX 7)
+            Br(Cond.CNotZero Reg.RDX, lbl "slow", lbl "f_htag")
+        ])
+        (lbl "f_htag", seqList [
+            Instr(X64.addRegReg Reg.RAX heapBaseReg)
+            Instr(movzxRegMemByte Reg.RDX Reg.RAX)
+            Br(Cond.CNotEqualImm32(Reg.RDX, 2), lbl "slow", lbl "f_ic")
+        ])
+        (lbl "f_ic", seqList [
+            Instr(X64.movImm64 Reg.RCX (uint64 icDataAddr))
+            Instr(movReg32Mem Reg.RDX Reg.RCX)
+            Br(Cond.CZero Reg.RDX, lbl "slow", lbl "f_proto")
+        ])
+        (lbl "f_proto", seqList [
+            Instr(movReg32MemDisp8 Reg.RDX Reg.RCX 20y)
+            Br(Cond.CNotZero Reg.RDX, lbl "slow", lbl "f_shape")
+        ])
+        (lbl "f_shape", seqList [
+            Instr(movReg32MemDisp8 Reg.RDX Reg.RAX 4y)
+            Instr(movRegMemDisp8 Reg.RCX Reg.RCX 8y)
+            Br(Cond.CNotEqual(Reg.RDX, Reg.RCX), lbl "slow", lbl "f_read")
+        ])
+        (lbl "f_read", seqList [
+            Instr(X64.movImm64 Reg.RCX (uint64 icDataAddr))
+            Instr(movReg32MemDisp8 Reg.RCX Reg.RCX 16y)
+            Instr(movReg32MemDisp8 Reg.RAX Reg.RAX 8y)
+            Instr(X64.addRegReg Reg.RAX heapBaseReg)
+            Instr(X64.addRegReg Reg.RAX Reg.RCX)
+            Instr(movReg32MemDisp8 Reg.RAX Reg.RAX -4y)
+            Br(Cond.CEqualImm32(Reg.RAX, 7), lbl "slow", lbl "f_hit")
+        ])
+        (lbl "f_hit", seqList [
+            storeTo ctx loc
+            Goto (lbl "done")
+        ])
+        (lbl "slow", seqList [
+            enterICGetRootFrame icRootFrame
+            safeICGet
+            Goto (lbl "chk")
+        ])
+        (lbl "chk", seqList [
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Instr(andImmBest Reg.RDX 7)
+            Instr(X64.subImmBest Reg.RDX 7)
+            Br(Cond.CZero Reg.RDX, lbl "accessor", lbl "plain")
+        ])
+        (lbl "accessor", seqList [
+            loadContextField Reg.RDX Context.ProxyTarget
+            Instr(X64.testRegReg Reg.RDX Reg.RDX)
+            Br(Cond.CNotZero(Reg.RDX), lbl "proxy", lbl "getter")
+        ])
+        (lbl "proxy", seqList [ icAccessorCall builtins allocatableRegs.Length true; Goto (lbl "tail") ])
+        (lbl "getter", seqList [ icAccessorCall builtins allocatableRegs.Length false; Goto (lbl "tail") ])
+        (lbl "plain", seqList [ Instr(X64.movRegReg Reg.RCX Reg.RAX); Goto (lbl "tail") ])
+        (lbl "tail", seqList (
+            restoreInstrs @
+            [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
+              storeTo ctx loc
+              leaveICGetRootFrame icRootFrame loc
+              Goto (lbl "done") ]))
+        (lbl "done", doneS)
     ]
 
 let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
@@ -8176,11 +8253,9 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
             // here; this one did not, so the result of a property read was in no stack
             // map at any later safepoint.)
             let icRootFrame = icGetRootFrame ctx vr obj body
-            acc.Add(enterICGetRootFrame icRootFrame)
             let il = freshGuardLabel "ic_get"
-            let leave = leaveICGetRootFrame icRootFrame loc
             push body (fun code ->
-                acc.Add(icGetViaSlowPathS ctx builtins loc obj propHash icDataAddr (fun name -> il + "_" + name) (seqList [leave; code])))
+                acc.Add(icGetViaSlowPathS ctx builtins icRootFrame loc obj propHash icDataAddr (fun name -> il + "_" + name) code))
 
         | other ->
             failwithf "compileLinear returned unexpected node: %A" other
@@ -9478,6 +9553,18 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let callerSaved = callerSavedRegsForBody ctx body
             block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopEffectOnlyWithCallerSaved ctx builtins (Some callerSaved) primop args))
             advance body args
+        | LetPrim(v1, LowOp(IShl W64), [src; Lit 32L], LetPrim(v2, LowOp(IShr W64), [Vreg v1'; Lit 32L], body))
+            when v1 = v1'
+                 && not (isRootReg v1)
+                 && not (ctx.ReleaseProtected.Contains v1)
+                 && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) v1) ->
+            let forward = canForwardRaxResult ctx v2 body
+            let loc = if forward then InReg Reg.RAX else allocate ctx v2
+            setKnownFactsFromPrim ctx v2 (LowOp(IShr W64)) [Vreg v1; Lit 32L]
+            jitLoadAtomTo ctx cfg block src Reg.RAX
+            jitEmit cfg block (CRaw (X64.movsxd Reg.RAX))
+            if forward then bindForwardedRax ctx v2 else jitStoreResult cfg block loc
+            advance body [src]
         | LetPrim(vr, primop, args, body) ->
             let forward =
                 match primop with
@@ -9487,7 +9574,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             setKnownFactsFromPrim ctx vr primop args
             match primop, args with
             | LowOp(IAdd width), [a; b] ->
-                let struct (left, right, bytes) = selectAdd width a b
+                let struct (left, right, bytes) = selectAdd ctx width a b
                 jitLoadAtomTo ctx cfg block left Reg.RAX
                 match right with ValueSome v -> jitLoadAtomTo ctx cfg block v Reg.RCX | ValueNone -> ()
                 jitEmit cfg block (CRaw bytes)
@@ -9519,8 +9606,16 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let forward = canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.RAX else allocate ctx vr
             jitLoadAtomTo ctx cfg block ptr Reg.RAX
-            jitLoadAtomTo ctx cfg block offset Reg.RCX
-            jitEmit cfg block (CRaw (X64.addRegReg Reg.RAX Reg.RCX))
+            match offset with
+            | Lit off when tryImm32 off |> Option.isSome ->
+                let imm = int32 off
+                if imm <> 0 then jitEmit cfg block (CRaw (X64.addImmBest Reg.RAX imm))
+            | _ ->
+                match tryAtomInOtherReg ctx offset with
+                | Some reg -> jitEmit cfg block (CRaw (X64.addRegReg Reg.RAX reg))
+                | None ->
+                    jitLoadAtomTo ctx cfg block offset Reg.RCX
+                    jitEmit cfg block (CRaw (X64.addRegReg Reg.RAX Reg.RCX))
             if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body [ptr; offset]
         | LetHeapLoad(vr, width, ptr, offset, body) ->
@@ -9772,15 +9867,16 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             advance body elems
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
+            let maySafepoint = directCallMaySafepoint ctx funcName
             let callRootFrame =
                 tryBuildCallRootFrame
                     ctx
-                    (directCallMaySafepoint ctx funcName)
+                    maySafepoint
                     ("call:" + funcName)
                     vr
                     body
                     (directCallExtraRootAtoms ctx funcName args)
-            let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
+            let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let useRegArgs =
                 Set.contains funcName ctx.DirectRegCallAbiFunctions
                 && args.Length <= directCallArgRegs.Length
@@ -9806,14 +9902,14 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
-            block <- jitFlattenS cfg block (Context.reloadAllocPtr)
+            if maySafepoint then block <- jitFlattenS cfg block (Context.reloadAllocPtr)
             jitStoreResult cfg block loc
             advance body args
         | CallIndirect(vr, addr, args, body) ->
             CodegenThread.DiagCallIndirect <- CodegenThread.DiagCallIndirect + 1
             let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "call_indirect" vr body (addr :: args)
-            let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
+            let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let targetSlotBytes = 8
             let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + args.Length + 1
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
@@ -9873,7 +9969,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                     vr
                     body
                     (jsCallExtraRootAtoms ctx funcName thisArg args)
-            let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
+            let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let argCount = List.length args
             let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + argCount + 2
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
@@ -9904,7 +10000,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             CodegenThread.DiagJsCallIndirect <- CodegenThread.DiagJsCallIndirect + 1
             let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "jscall_indirect" vr body (addr :: thisArg :: args)
-            let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
+            let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let argCount = List.length args
             let targetSlotBytes = 8
             let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + argCount + 3
@@ -9959,10 +10055,10 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
     | None -> (block, TerminalExpr current)
 
 /// JIT compile LetICGet — builds IC S tree and lowers it, returns the done block index.
-and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (curBlock: int) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) : int =
+and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (curBlock: int) (icRootFrame: GcStackMap option) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) : int =
     let il = freshGuardLabel "jit_ic_get"
     let lbl name = il + "_" + name
-    let icS = icGetViaSlowPathS ctx builtins loc obj propHash icDataAddr lbl (Instr([| 0x90uy |]))
+    let icS = icGetViaSlowPathS ctx builtins icRootFrame loc obj propHash icDataAddr lbl (Instr([| 0x90uy |]))
     let _ = jitLowerS cfg curBlock icS
     cfg.Labels.[jitScopedLabelKey (lbl "done")]
 
@@ -10257,9 +10353,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     lock icPropHashes (fun () -> icPropHashes.[icDataAddr] <- propHash)
                     let loc = allocate ctx vr
                     let icRootFrame = icGetRootFrame ctx vr obj body
-                    let icEntryBlock = jitFlattenS cfg curBlock (enterICGetRootFrame icRootFrame)
-                    let icDoneBlock = jitCompileICGet ctx builtins cfg icEntryBlock loc obj propHash icDataAddr
-                    let icDoneBlock = jitFlattenS cfg icDoneBlock (leaveICGetRootFrame icRootFrame loc)
+                    let icDoneBlock = jitCompileICGet ctx builtins cfg curBlock icRootFrame loc obj propHash icDataAddr
                     iterBlock <- icDoneBlock
                     iterExpr <- body
 

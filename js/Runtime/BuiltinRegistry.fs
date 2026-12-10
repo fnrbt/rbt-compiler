@@ -1195,6 +1195,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Allocate array (same as small for now)
+        let arrSmallDataOff = Js.QuoteLang.TypedPtr.Offsets.ArrayData
+        let arrLargeDataOff = Js.QuoteLang.TypedPtr.Offsets.LargeArrayData
+        let arrLargeSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
         define "arr_alloc" <@ fun (len: Val) ->
             let rawLen = int64 (decodeSmi len)
             // Arr.create writes the full header (companion for small arrays;
@@ -1204,11 +1207,50 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // Initialize element slots to the array-hole sentinel. Reads map it to
             // undefined, while iteration helpers can still distinguish holes from
             // explicit undefined elements.
+            let aOff =
+                if ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = arrLargeSentinel then arrLargeDataOff
+                else arrSmallDataOff
+            let aBase = a + aOff
             let mutable i = 0L
             while i < rawLen do
-                Arr.set a i (Val 7)
+                store32i (aBase + i * 4L) 7 |> ignore
                 i <- i + 1L
             Arr.finish a
+        @>
+
+        define "arr_copy_dense_range" <@ fun (dst: Val) (dstStart: int64) (src: Val) ->
+            let s = Arr.open_ src
+            let d = Arr.open_ dst
+            let len = Arr.length s
+            let dLen = Arr.length d
+            if dstStart < 0L || dstStart + len > dLen then
+                0L
+            else
+                let sOff =
+                    if ((int64 (load32i s) >>> 16) &&& 0xFFFFL) = arrLargeSentinel then arrLargeDataOff
+                    else arrSmallDataOff
+                let dOff =
+                    if ((int64 (load32i d) >>> 16) &&& 0xFFFFL) = arrLargeSentinel then arrLargeDataOff
+                    else arrSmallDataOff
+                let sBase = s + sOff
+                let dBase = d + dOff + dstStart * 4L
+                let mutable i = 0L
+                let mutable hitHole = false
+                while i < len && not hitHole do
+                    let mutable v = load32i (sBase + i * 4L)
+                    if v = Val 7 then
+                        hitHole <- true
+                    else
+                        if (int32 v &&& 7) = 0 && int32 v <> 0 then
+                            let mutable absV = toAbsolute v
+                            let mutable ht = load8i absV
+                            while ht = 7L do
+                                v <- JsForwarding.forwarded (JsForwarding.header absV)
+                                absV <- toAbsolute v
+                                ht <- load8i absV
+                        store32i (dBase + i * 4L) (int32 v) |> ignore
+                        i <- i + 1L
+                i
         @>
 
         // Allocate an empty array with reserved inline capacity. Arr.create
@@ -3943,20 +3985,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if FloatI.fromInt whole = absBits then
                         intPart <- whole
                     elif absBits < 0x41E0000000000000L then
-                        let scaledBits = FloatI.mul absBits 0x4020000000000000L
-                        let scaled = FloatI.toInt scaledBits
-                        if FloatI.fromInt scaled = scaledBits then
-                            intPart <- scaled >>> 3
-                            let eighths = scaled &&& 7L
-                            if eighths = 4L then
-                                fracTrim <- 5L
+                        let scaled100 = FloatI.toInt (FloatI.add (FloatI.mul absBits 0x4059000000000000L) 0x3FE0000000000000L)
+                        if FloatI.div (FloatI.fromInt scaled100) 0x4059000000000000L = absBits then
+                            intPart <- scaled100 / 100L
+                            let rem = scaled100 % 100L
+                            if rem % 10L = 0L then
+                                fracTrim <- rem / 10L
                                 fracLen <- 1L
-                            elif (eighths &&& 1L) = 0L then
-                                fracTrim <- (eighths >>> 1) * 25L
-                                fracLen <- 2L
                             else
-                                fracTrim <- eighths * 125L
-                                fracLen <- 3L
+                                fracTrim <- rem
+                                fracLen <- 2L
+                        else
+                            let scaledBits = FloatI.mul absBits 0x4020000000000000L
+                            let scaled = FloatI.toInt scaledBits
+                            if FloatI.fromInt scaled = scaledBits then
+                                intPart <- scaled >>> 3
+                                let eighths = scaled &&& 7L
+                                if eighths = 4L then
+                                    fracTrim <- 5L
+                                    fracLen <- 1L
+                                elif (eighths &&& 1L) = 0L then
+                                    fracTrim <- (eighths >>> 1) * 25L
+                                    fracLen <- 2L
+                                else
+                                    fracTrim <- eighths * 125L
+                                    fracLen <- 3L
                 if intPart >= 0L then
                     let mutable intDigits = 0L
                     let mutable intTmp = intPart
@@ -4010,31 +4063,59 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // string is allocated afterwards, so no heap address is live across the call.
         // Reached through the cell at JsHeap.numFormatCellAddress + 8.
         define "num_format" <@ fun (num: Val) (mode: Val) (arg: Val) ->
-            let bits =
-                if int32 num &&& 7 = 1 then
-                    FloatI.fromInt (int64 (decodeSmi num))
-                elif int32 num &&& 7 = 0 && int32 num <> 0 then
-                    let mutable absVal = toAbsolute num
+            let modeI = int64 (decodeSmi mode)
+            let tag = int32 num &&& 7
+            if modeI = 0L && tag = 1 then
+                let v = int64 (decodeSmi num)
+                if v >= 0L && v <= 9L then
+                    Str.char (48L + v)
+                else
+                    let isNeg = v < 0L
+                    let mutable n = if isNeg then -v else v
+                    let mutable digitCount = 0L
+                    let mutable tmp = n
+                    while tmp > 0L do
+                        digitCount <- digitCount + 1L
+                        tmp <- tmp / 10L
+                    let strLen = if isNeg then digitCount + 1L else digitCount
+                    let newStr = Str.create strLen
+                    let mutable pos = strLen - 1L
+                    while n > 0L do
+                        Str.set newStr pos (n % 10L + 48L)
+                        n <- n / 10L
+                        pos <- pos - 1L
+                    if isNeg then Str.set newStr 0L 45L
+                    Str.finish newStr
+            else
+                let mutable resolvedTag = -1L
+                let mutable absVal = 0L
+                if tag = 0 && int32 num <> 0 then
+                    absVal <- toAbsolute num
                     let mutable heapTag = load8i absVal
                     while heapTag = 7L do
                         let fwdOfs = load32i (absVal + 4L)
                         absVal <- toAbsolute (Val (int32 fwdOfs))
                         heapTag <- load8i absVal
-                    if heapTag = 0L then Num.bits absVal else 0x7FF8000000000000L
+                    resolvedTag <- heapTag
+                if modeI = 0L && resolvedTag = 0L then
+                    toOffset (numToStr absVal)
                 else
-                    0x7FF8000000000000L
-            let strLen =
-                callIndirect3
-                    (load64i Js.QuoteLang.JsHeap.numFormatCellAddress)
-                    bits
-                    (int64 (decodeSmi mode))
-                    (int64 (decodeSmi arg))
-            let out = Str.create strLen
-            let mutable i = 0L
-            while i < strLen do
-                Str.set out i (load16i (Js.QuoteLang.JsHeap.numFormatTextAddress + i * 2L))
-                i <- i + 1L
-            Str.finish out
+                    let bits =
+                        if tag = 1 then FloatI.fromInt (int64 (decodeSmi num))
+                        elif resolvedTag = 0L then Num.bits absVal
+                        else 0x7FF8000000000000L
+                    let strLen =
+                        callIndirect3
+                            (load64i Js.QuoteLang.JsHeap.numFormatCellAddress)
+                            bits
+                            modeI
+                            (int64 (decodeSmi arg))
+                    let out = Str.create strLen
+                    let mutable i = 0L
+                    while i < strLen do
+                        Str.set out i (load16i (Js.QuoteLang.JsHeap.numFormatTextAddress + i * 2L))
+                        i <- i + 1L
+                    Str.finish out
         @>
 
         // String.fromCharCode: create 1-char string from Smi char code

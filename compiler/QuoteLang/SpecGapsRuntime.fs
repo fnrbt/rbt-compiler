@@ -572,12 +572,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 JsHeap.defineOwnDataWithFlags array iteratorKey arrayValuesIntrinsic 5L |> ignore
                 if strict = JsHeap.bool true then
                     let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
-                    let thrower = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.throwTypeError
-                    let descriptor = JsHeap.newObjectWithPrototype (JsHeap.null_())
-                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "get") thrower |> ignore
-                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "set") thrower |> ignore
-                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
-                    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
+                    let descriptor = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.strictCalleeDescriptor
                     JsHeap.defineProperty array (JsHeap.stringLiteral "callee") descriptor |> ignore
                 else
                     JsHeap.defineOwnDataWithFlags array (JsHeap.stringLiteral "callee") callee 5L |> ignore
@@ -1101,8 +1096,14 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.get objectCtor (JsHeap.nameLiteral "freeze")) |> ignore
                 JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.makeArguments
                     (JsHeap.functionValue makeArguments (JsHeap.nameLiteral "makeArguments")) |> ignore
-                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.throwTypeError
-                    (JsHeap.functionValue throwTypeErrorIntrinsic (JsHeap.nameLiteral "")) |> ignore
+                let thrower = JsHeap.functionValue throwTypeErrorIntrinsic (JsHeap.nameLiteral "")
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.throwTypeError thrower |> ignore
+                let strictCalleeDesc = JsHeap.newObjectWithPrototype (JsHeap.null_())
+                JsHeap.defineOwnData strictCalleeDesc (JsHeap.nameLiteral "get") thrower |> ignore
+                JsHeap.defineOwnData strictCalleeDesc (JsHeap.nameLiteral "set") thrower |> ignore
+                JsHeap.defineOwnData strictCalleeDesc (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
+                JsHeap.defineOwnData strictCalleeDesc (JsHeap.nameLiteral "configurable") (JsHeap.bool false) |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.strictCalleeDescriptor strictCalleeDesc |> ignore
         if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
             defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
                 (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))

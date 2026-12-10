@@ -41,7 +41,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.kind value = JsHeap.ValueKind.string
 
         and truthy (value: JsHeap.Value) =
-            if isUndefinedOrNull value || value = JsHeap.bool false then
+            if value = JsHeap.bool true then
+                true
+            elif value = JsHeap.bool false || value = JsHeap.undefined() || value = JsHeap.null_() then
                 false
             else
                 let kind = JsHeap.kind value
@@ -168,6 +170,16 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.arrayPush result value |> ignore
             result
+
+        and copyConcatSourceDenseOrSparse (dst: JsHeap.Value) (dstOff: int64) (src: JsHeap.Value) =
+            let len = JsHeap.arrayLength src
+            let copied = JsHeap.arrayCopyDenseRange dst dstOff src
+            if copied < len then
+                let mutable j = copied
+                while j < len do
+                    if hasItem src j then
+                        JsHeap.arraySet dst (dstOff + j) (itemAt src j) |> ignore
+                    j <- j + 1L
 
         and appendFlatMappedOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
             if isArraySpec value then
@@ -324,11 +336,19 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let len = lengthOf thisArg
             requireCallback callback
             let created = speciesTarget thisArg len
-            let result = if isArray created then created else newArrayWithLength len
+            let resultIsPlain = not (isArray created)
+            let result = if resultIsPlain then newArrayWithLength len else created
+            let thisIsArr = isArray thisArg
             let mutable i = 0L
             while i < len do
-                if hasItem thisArg i then
-                    setItem result i (callback3 callback callbackThis (itemAt thisArg i) i thisArg)
+                if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                    let mapped = callback3 callback callbackThis (JsHeap.arrayGetIndex thisArg i) i thisArg
+                    if resultIsPlain then JsHeap.arraySet result i mapped |> ignore
+                    else setItem result i mapped
+                elif hasItem thisArg i then
+                    let mapped = callback3 callback callbackThis (itemAt thisArg i) i thisArg
+                    if resultIsPlain then JsHeap.arraySet result i mapped |> ignore
+                    else setItem result i mapped
                 i <- i + 1L
             result
 
@@ -336,9 +356,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let len = lengthOf thisArg
             requireCallback callback
             let result = speciesEmpty thisArg
+            let thisIsArr = isArray thisArg
             let mutable i = 0L
             while i < len do
-                if hasItem thisArg i then
+                if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                    let value = JsHeap.arrayGetIndex thisArg i
+                    if truthy (callback3 callback callbackThis value i thisArg) then
+                        JsHeap.arrayPush result value |> ignore
+                elif hasItem thisArg i then
                     let value = itemAt thisArg i
                     if truthy (callback3 callback callbackThis value i thisArg) then
                         JsHeap.arrayPush result value |> ignore
@@ -771,13 +796,31 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     j <- j + 1L
                 JsHeap.call generic thisArg list
             else
-                let result = JsHeap.newArray 0L
-                appendConcatArrayOrValue result thisArg |> ignore
-                let mutable i = 0L
-                while i < argc do
-                    appendConcatArrayOrValue result (JsArgs.at args i) |> ignore
-                    i <- i + 1L
-                result
+                let mutable totalLen = JsHeap.arrayLength thisArg
+                let mutable k = 0L
+                while k < argc do
+                    let arg = JsArgs.at args k
+                    let addLen =
+                        if JsHeap.kind arg = JsHeap.ValueKind.array then JsHeap.arrayLength arg else 1L
+                    totalLen <- totalLen + addLen
+                    k <- k + 1L
+                if totalLen > 268435455L then
+                    newArrayWithLength totalLen
+                else
+                    let result = JsHeap.newArray totalLen
+                    copyConcatSourceDenseOrSparse result 0L thisArg
+                    let mutable pos = JsHeap.arrayLength thisArg
+                    let mutable i = 0L
+                    while i < argc do
+                        let arg = JsArgs.at args i
+                        if JsHeap.kind arg = JsHeap.ValueKind.array then
+                            copyConcatSourceDenseOrSparse result pos arg
+                            pos <- pos + JsHeap.arrayLength arg
+                        else
+                            JsHeap.arraySet result pos arg |> ignore
+                            pos <- pos + 1L
+                        i <- i + 1L
+                    result
 
         and arrayReduce (thisArg: JsHeap.Value) (callback: JsHeap.Value) (initialValue: JsHeap.Value) =
             let len = lengthOf thisArg
@@ -886,13 +929,16 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.bool result
 
         and compareResult (value: JsHeap.Value) =
-            let bits = JsHeap.float64Bits value
-            let expMask = 9218868437227405312L
-            let mantissaMask = 4503599627370495L
-            if (bits &&& expMask) = expMask && (bits &&& mantissaMask) <> 0L then
-                0L
+            if JsHeap.isSmi value then
+                JsHeap.intValue value
             else
-                Float.cmp bits (Float.fromInt 0L)
+                let bits = JsHeap.float64Bits value
+                let expMask = 9218868437227405312L
+                let mantissaMask = 4503599627370495L
+                if (bits &&& expMask) = expMask && (bits &&& mantissaMask) <> 0L then
+                    0L
+                else
+                    Float.cmp bits (Float.fromInt 0L)
 
         and stringCompare (left: JsHeap.Value) (right: JsHeap.Value) =
             let a = JsHeap.toString left
@@ -930,12 +976,19 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             if len > 1L && JsHeap.obj_integrity_level thisArg >= 3L then
                 JsHeap.throwValue (integrityError 3L) |> ignore
             let values = JsHeap.newArray 0L
+            let thisIsArr = isArray thisArg
             let mutable undefinedCount = 0L
             let mutable scan = 0L
             while scan < len do
-                if hasItem thisArg scan then
+                if thisIsArr && JsHeap.arrayHasIndex thisArg scan then
+                    let value = JsHeap.arrayGetIndex thisArg scan
+                    if value = JsHeap.undefined() then
+                        undefinedCount <- undefinedCount + 1L
+                    else
+                        JsHeap.arrayPush values value |> ignore
+                elif hasItem thisArg scan then
                     let value = itemAt thisArg scan
-                    if JsHeap.kind value = JsHeap.ValueKind.undefined then
+                    if value = JsHeap.undefined() then
                         undefinedCount <- undefinedCount + 1L
                     else
                         JsHeap.arrayPush values value |> ignore
@@ -943,6 +996,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
             let sortLen = JsHeap.arrayLength values
             if sortLen > 1L then
+                let hasCompare = isFunction compareFn
                 let scratch = JsHeap.newArray sortLen
                 let mutable source = values
                 let mutable dest = scratch
@@ -960,7 +1014,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         while left < mid && right < rightEnd do
                             let leftValue = JsHeap.arrayGetIndex source left
                             let rightValue = JsHeap.arrayGetIndex source right
-                            if sortCompare compareFn leftValue rightValue <= 0L then
+                            let cmp =
+                                if hasCompare then
+                                    compareResult (JsHeap.call2 compareFn (JsHeap.undefined()) leftValue rightValue)
+                                else
+                                    stringCompare leftValue rightValue
+                            if cmp <= 0L then
                                 JsHeap.arraySet dest out leftValue |> ignore
                                 left <- left + 1L
                             else
@@ -981,9 +1040,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     dest <- oldSource
                     width <- width + width
 
+                let fastWrite = thisIsArr && JsHeap.obj_integrity_level thisArg = 0L && JsHeap.arrayLength thisArg >= sortLen
                 let mutable write = 0L
                 while write < sortLen do
-                    setItem thisArg write (JsHeap.arrayGetIndex source write)
+                    let elem = JsHeap.arrayGetIndex source write
+                    if fastWrite then JsHeap.arraySet thisArg write elem |> ignore
+                    else setItem thisArg write elem
                     write <- write + 1L
                 while write < sortLen + undefinedCount do
                     setItem thisArg write (JsHeap.undefined())
