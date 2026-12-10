@@ -982,13 +982,16 @@ let private callFunctionExpr fn thisArg argsArray =
 let private callProtectedFunctionExpr fn thisArg argsArray =
     statedJsValue (jsBuiltin "fn_apply_protected" [fn; thisArg; argsArray])
 
-let private callFunctionWithArgListExpr fn thisArg args =
-    let argsId = freshIdent "__js_call_args"
-    let argsRef = HL.Var argsId
-    HL.Let(
-        [argsId],
-        HL.JsNewArray args,
-        callFunctionExpr fn thisArg argsRef)
+let private callFunctionWithArgListExpr fn thisArg (args: HL.Expr list) =
+    if args.Length <= 4 then
+        statedJsValue (jsBuiltin (sprintf "fn_call%d" args.Length) (fn :: thisArg :: args))
+    else
+        let argsId = freshIdent "__js_call_args"
+        let argsRef = HL.Var argsId
+        HL.Let(
+            [argsId],
+            HL.JsNewArray args,
+            callFunctionExpr fn thisArg argsRef)
 
 let private callProtectedFunctionWithArgListExpr fn thisArg args =
     let argsId = freshIdent "__js_call_args"
@@ -2458,6 +2461,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
     | Call(None, mi, [bitsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberFromFloat64Bits" ->
         let! (bitsImp, _, env') = child env bitsExpr
         return (statedJsValue (jsNumberFromFloat64BitsExpr bitsImp), TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "isSmi" ->
+        let! (valueImp, _, env') = child env valueExpr
+        return (HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [valueImp; intLit 7L]); intLit Tag.Smi]), TInt64, env')
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "intValue" ->
         let! (valueImp, _, env') = child env valueExpr

@@ -438,7 +438,8 @@ let private javaScriptBuiltinRootArgs =
             at [0; 1; 2] [ "method_str_replace" ]
             at [0; 2] [ "method_str_padStart"; "method_str_padEnd" ]
             // Function
-            all [ "fn_apply"; "fn_apply_protected" ]
+            all [ "fn_apply"; "fn_apply_protected"
+                  "fn_call0"; "fn_call1"; "fn_call2"; "fn_call3"; "fn_call4" ]
             all [ "js_private_get"; "js_private_set" ]
             at [0] [ "fn_is_page_function" ]
             // Promise
@@ -675,7 +676,9 @@ let resultRootKind (name: string) =
     // A JS tagged result may be either an immediate or a moving heap reference.
     | "hidden_slot_get" | "hidden_slot_get_ic" | "arr_get_proto" | "shared_record_alloc"
     | "obj_create" | "obj_create_default" | "obj_get_prototype"
-    | "obj_get_by_val" | "baseline_named_get" | "fn_apply" | "js_private_get" | "js_private_set"
+    | "obj_get_by_val" | "baseline_named_get" | "fn_apply"
+    | "fn_call0" | "fn_call1" | "fn_call2" | "fn_call3" | "fn_call4"
+    | "js_private_get" | "js_private_set"
     | "to_number" | "to_string" | "num_from_f64_bits" -> ResultIsRoot
 
     // Builtins in this group return raw integers, Smis, tags, lengths,

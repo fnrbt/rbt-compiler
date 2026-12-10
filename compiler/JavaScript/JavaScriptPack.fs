@@ -293,4 +293,9 @@ let pack : Backend.LanguagePack =
               "js_throw_invalid_string_length", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_stack_overflow", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
+              "fn_call0", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
+              "fn_call1", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "fn_call2", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
+              "fn_call3", bigIntBuiltin [0;1;2;3;4] BuiltinMetadata.ResultIsRoot
+              "fn_call4", bigIntBuiltin [0;1;2;3;4;5] BuiltinMetadata.ResultIsRoot
               "json_stringify_fast", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot ] }

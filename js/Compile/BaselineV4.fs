@@ -4444,6 +4444,10 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     // setter with the rooted receiver/value reloaded from the value stack.
     let ownDynMapHitPos = buf.Position
     patchRel32 buf jeOwnDynMapPatch ownDynMapHitPos
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef))
+    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.jeRel32 0)
+    let jeDynMapZeroSkipPatch = buf.Position - 4
     buf.Emit(X64.subImm32 Reg.RSP 16)
     buf.Emit(movMemReg Reg.RSP Reg.R9)
     buf.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RAX)
@@ -4472,6 +4476,7 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
 
     // --- Slow path: call baseline_named_set just like the non-IC word. ---
     let slowPos = buf.Position
+    patchRel32 buf jeDynMapZeroSkipPatch slowPos
     patchRel32 buf jneNonHeapPatch slowPos
     patchRel32 buf jneNonOrdinaryHeapPatch slowPos
     patchRel32 buf jneShapeMissPatch slowPos
@@ -5008,6 +5013,30 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
         // storing, since computed writes are not tied to one source name.
         buf.Emit(X64.subImm32 Reg.RSP 16)
         buf.Emit(movMemReg Reg.RSP Reg.R9)
+        // Skip guaranteed-miss ic_try_set_own_dynmap_key when ordinary object has ObjDynMapRef == 0.
+        let mutable dynWriteZeroSkipPatch = -1
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+        buf.Emit(andImm32 Reg.RAX 7)
+        let jnzDynObj = buf.Position
+        buf.Emit(X64.jneRel32 0)
+        buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+        let jzDynObj = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+        buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 0)
+        buf.Emit(andImm32 Reg.RAX 0xFF)
+        buf.Emit(X64.cmpImm32 Reg.RAX 2)
+        let jneDynObj = buf.Position
+        buf.Emit(X64.jneRel32 0)
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef))
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        buf.Emit(X64.jeRel32 0)
+        dynWriteZeroSkipPatch <- buf.Position - 4
+        let checkDynObjDone = buf.Position
+        patchRel32 buf (jnzDynObj + 2) checkDynObjDone
+        patchRel32 buf (jzDynObj + 2) checkDynObjDone
+        patchRel32 buf (jneDynObj + 2) checkDynObjDone
         buf.Emit(X64.movRegReg Reg.RCX Reg.RDX)           // arg3 = value
         buf.Emit(X64.movRegReg Reg.RDX Reg.R9)            // arg2 = ic slot
         buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
@@ -5023,6 +5052,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
         buf.Emit(X64.ret())
 
         let dynWriteICMissPos = buf.Position
+        patchRel32 buf dynWriteZeroSkipPatch dynWriteICMissPos
         patchRel32 buf jeDynWriteICMissPatch dynWriteICMissPos
         buf.Emit(movRegMem Reg.R9 Reg.RSP)
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)

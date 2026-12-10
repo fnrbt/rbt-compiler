@@ -33,6 +33,7 @@ let bool (_value: bool) : Value = failwith "QuoteLang marker"
 let int (_value: int64) : Value = failwith "QuoteLang marker"
 /// Converts IEEE754 float64 bits to a JS number, using an immediate when it fits.
 let numberFromFloat64Bits (_bits: int64) : Value = failwith "QuoteLang marker"
+let isSmi (_value: Value) : bool = failwith "QuoteLang marker"
 let intValue (_value: Value) : int64 = failwith "QuoteLang marker"
 /// Coerces to Number and returns explicit IEEE754 float64 bits.
 let float64Bits (_value: Value) : int64 = failwith "QuoteLang marker"
