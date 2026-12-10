@@ -526,12 +526,31 @@ let private tryInferLowOpRange ranges op args =
         Some { Min = 0L; Max = b.Min }
     | IAnd W32, [Some a; _], _ when a.Min = a.Max && a.Min >= 0L && a.Min <= int64 System.Int32.MaxValue ->
         Some { Min = 0L; Max = a.Min }
+    | IAnd W64, [_; Some b], _ when b.Min = b.Max && b.Min >= 0L ->
+        Some { Min = 0L; Max = b.Max }
+    | IAnd W64, [Some a; _], _ when a.Min = a.Max && a.Min >= 0L ->
+        Some { Min = 0L; Max = a.Max }
     | IShl W64, _, _ ->
         exactBinary (fun a b ->
             if b >= 0L && b < 64L then Some(a <<< int b) else None)
+    | IShr W64, _, [_; Some shift] ->
+        match exactBinary (fun a b ->
+            if b >= 0L && b < 64L then Some(a >>> int b) else None) with
+        | Some _ as exact -> exact
+        | None when shift >= 32L && shift < 64L ->
+            let bits = 63 - int shift
+            Some { Min = -(1L <<< bits); Max = (1L <<< bits) - 1L }
+        | None -> None
     | IShr W64, _, _ ->
         exactBinary (fun a b ->
             if b >= 0L && b < 64L then Some(a >>> int b) else None)
+    | IShrU W64, _, [_; Some shift] ->
+        match exactBinary (fun a b ->
+            if b >= 0L && b < 64L then Some(int64 (uint64 a >>> int b)) else None) with
+        | Some _ as exact -> exact
+        | None when shift >= 1L && shift < 64L ->
+            Some { Min = 0L; Max = int64 (System.UInt64.MaxValue >>> int shift) }
+        | None -> None
     | IShrU W64, _, _ ->
         exactBinary (fun a b ->
             if b >= 0L && b < 64L then Some(int64 (uint64 a >>> int b)) else None)
@@ -574,7 +593,7 @@ let private signClean32IdentitySafe ranges atom =
         n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue
     | _ ->
         match atomRange ranges atom with
-        | Some range when range.Min >= 0L && range.Max <= int64 System.Int32.MaxValue -> true
+        | Some range when range.Min >= int64 System.Int32.MinValue && range.Max <= int64 System.Int32.MaxValue -> true
         | _ -> false
 
 let private isPositivePowerOfTwo n =
@@ -1045,6 +1064,20 @@ let private cseExpr forwardFSharpAggregateFields foldSignClean expr =
                     bindRange rangeState v (atomRange ranges replacement)
                     frames.Add(fun b -> LetAtom(v, replacement, b))
                     current <- body
+                let tryRedundantBitmaskForward () =
+                    match prim, args' with
+                    | LowOp(IAnd width), ([x; Lit mask] | [Lit mask; x])
+                        when mask >= 0L
+                             && (mask &&& (mask + 1L)) = 0L
+                             && (width = W64 || (width = W32 && mask <= 0xFFFFFFFFL)) ->
+                        match atomRange ranges x with
+                        | Some r when r.Min >= 0L && r.Max <= mask -> Some x
+                        | _ -> None
+                    | _ -> None
+                match tryRedundantBitmaskForward () with
+                | Some x ->
+                    forwardAtom x (fun s -> { s with PrimitiveBindingsRemoved = s.PrimitiveBindingsRemoved + 1L })
+                | None ->
                 match primopBuiltinName prim, args' with
                 | Some "fsharp_array_len_smi", [Vreg aggregate]
                     when forwardFSharpAggregateFields ->

@@ -101,9 +101,9 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             | HL.Set(_, v) | HL.Block v | HL.Load(_, _, v) | HL.JsPropGet(v, _) | HL.ICGet(v, _, _) -> child v
             | HL.Loop v -> push allow true v
             | HL.LetRec(bs, b) ->
-                for _, _, _, v in bs do push false false v
+                for _, _, _, v in bs do push allow false v
                 child b
-            | HL.Lambda(_, _, v) -> push false false v
+            | HL.Lambda(_, _, v) -> push allow false v
             | HL.IfRawBool(a,b,c) | HL.IfTaggedBool(a,b,c) | HL.JsPropSetDyn(a,b,c) -> child a; child b; child c
             | HL.Break(_, vs) | HL.Return vs | HL.Op(_, vs) | HL.JsOp(_, vs) | HL.JsNewArray vs
             | HL.SemanticBuiltin(_, vs) | HL.Intrinsic(_, vs) | HL.Throw(_, vs) -> List.iter child vs
