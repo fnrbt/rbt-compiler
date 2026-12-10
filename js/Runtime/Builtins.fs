@@ -6508,6 +6508,7 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
     let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
     let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
@@ -6589,9 +6590,11 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                             let fwd = int64 (load32i(nextAbs + 4L))
                             nextAbs <- fwd + hb
                             nextHT <- load8i nextAbs
+                        let objProtoOff = load64i(ctxAddr + objectProtoOffset)
+                        let isObjectProto = objProtoOff <> 0L && (objProtoOff &&& 7L) = 0L && (nextAbs - hb) = objProtoOff
                         if nextHT <> heapTagObject then
                             protoWalking <- 0L
-                        elif int64 (load32int (nextAbs + 16L)) <> 0L && typed_array_key_state (toOffset nextAbs) nameStr = -2L then
+                        elif not isObjectProto && int64 (load32int (nextAbs + 16L)) <> 0L && typed_array_key_state (toOffset nextAbs) nameStr = -2L then
                             // A typed array up the chain and a canonical numeric key that is no
                             // valid index of it: its [[Set]] answers true and stores nothing.
                             setterFound <- 3L
@@ -8990,6 +8993,7 @@ let createDomWeakSetBuiltin (_ctxAddr: int64) : Builtin =
 
 let createObjSetComputedKeyBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let shapeDescSize = int64 ShapeDescriptorSize
     let flagsOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
@@ -9034,7 +9038,9 @@ let createObjSetComputedKeyBuiltin (ctxAddr: int64) : Builtin =
                                         let mutable pAbs = pRaw + hb0
                                         while load8i pAbs = 7L do
                                             pAbs <- int64 (load32i(pAbs + 4L)) + hb0
-                                        if load8i pAbs = 2L && int64 (load32int (pAbs + 16L)) = 0L then
+                                        let objProtoOff0 = load64i(ctxAddr + objectProtoOffset)
+                                        let pIsObjectProto = objProtoOff0 <> 0L && (objProtoOff0 &&& 7L) = 0L && (pAbs - hb0) = objProtoOff0
+                                        if load8i pAbs = 2L && (pIsObjectProto || int64 (load32int (pAbs + 16L)) = 0L) then
                                             let pDesc = shapeTable0 + (int64 (load32i(pAbs + 4L)) >>> 8) * shapeDescSize
                                             let pFlags = int64 (load32int (pDesc + flagsOffset))
                                             let pPC = int64 (load32int (pDesc + propCountFieldOffset))
@@ -14206,6 +14212,7 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
 /// invoke an ownKeys trap when present, preserving the trap's order.
 let createProxyOwnKeysBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (origAddr: string -> int64) : Builtin list =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
     let flagsOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
@@ -14495,7 +14502,9 @@ let createProxyOwnKeysBuiltins (fnApplyAddr: int64) (invokeGetterAddr: int64) (o
                                         let mutable pAbs = pRaw + hbFast
                                         while load8i pAbs = 7L do
                                             pAbs <- int64 (load32i(pAbs + 4L)) + hbFast
-                                        if load8i pAbs = 2L && int64 (load32int (pAbs + 16L)) = 0L then
+                                        let objProtoOffK = load64i(contextBase() + objectProtoOffset)
+                                        let pIsObjectProto = objProtoOffK <> 0L && (objProtoOffK &&& 7L) = 0L && (pAbs - hbFast) = objProtoOffK
+                                        if load8i pAbs = 2L && (pIsObjectProto || int64 (load32int (pAbs + 16L)) = 0L) then
                                             let pDyn = int64 (load32i(pAbs + objDynMapRefOff))
                                             if pDyn = 0L || (pDyn &&& 7L) <> 0L then
                                                 let pDesc = shapeTable + (int64 (load32i(pAbs + 4L)) >>> 8) * shapeDescSize
@@ -14895,6 +14904,7 @@ let createObjSetInheritedBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Bu
 /// or a symbol answers 0. Allocates nothing and runs no page code.
 let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let numFormatCell = Js.QuoteLang.JsHeap.numFormatCellAddress + 8L
     let shapeDescSize = int64 ShapeDescriptorSize
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
@@ -14925,6 +14935,12 @@ let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) :
                 else 0L
             // The kind of obj: 1 an ordinary object, function or array; 2 a primitive; 0 skip.
             let objTag = int64 obj &&& 7L
+            let mutable keyIsString = keyTag = 0L && keyKind = 1L && int64 key <> 0L
+            if keyIsString then
+                let mutable kAbsCheck = toAbsolute key
+                while load8i kAbsCheck = 7L do
+                    kAbsCheck <- toAbsolute (Val (int32 (load32i(kAbsCheck + 4L))))
+                keyIsString <- load8i kAbsCheck = 1L
             let mutable objAbs = 0L
             let mutable objDescAddr = 0L
             let mutable objFlags = 0L
@@ -14952,12 +14968,18 @@ let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) :
                 // Own property (an object's only).
                 let mutable reason = -1L
                 if objKind = 1L then
-                    let skipOwnLookup =
-                        if objDescAddr <> 0L && int64 (Shape.propCountPtr (Shape.header objDescAddr) |> deref) = 0L then
-                            let dynRef0 = int64 ((JsObject.dynMapSlot (JsObject.header objAbs) .*-> fun s -> s.Value) |> deref)
-                            dynRef0 = 0L || (dynRef0 &&& 7L) <> 0L
-                        else false
-                    let own = if skipOwnLookup then absentSmi else obj_get_prop_flags obj key
+                    let mutable own = absentSmi
+                    let mutable ownResolved = false
+                    if objDescAddr <> 0L && int64 (Shape.propCountPtr (Shape.header objDescAddr) |> deref) = 0L then
+                        let dynRef0 = int64 ((JsObject.dynMapSlot (JsObject.header objAbs) .*-> fun s -> s.Value) |> deref)
+                        if dynRef0 = 0L || (dynRef0 &&& 7L) <> 0L then
+                            ownResolved <- true
+                        elif keyIsString && not keyIsProto then
+                            let df = objDynMapGetFlags obj key
+                            own <- if df < 0L then absentSmi else int64 (mkSmi (int32 df))
+                            ownResolved <- true
+                    if not ownResolved then
+                        own <- obj_get_prop_flags obj key
                     if own <> absentSmi then
                         let flags = own >>> 3
                         reason <-
@@ -15004,8 +15026,10 @@ let createObjSetStrictReasonBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) :
                         // Fast path: plain non-Proxy, non-TypedArray prototype without own dynMap and
                         // without any non-writable/accessor properties (0x600L) cannot stop the write.
                         let pAbs = toAbsolute proto
+                        let objProtoOffS = load64i(ctxAddr + objectProtoOffset)
+                        let pIsObjectProto = objProtoOffS <> 0L && (objProtoOffS &&& 7L) = 0L && (pAbs - QMarkers.heapBase()) = objProtoOffS
                         let mutable fastHandledProto = false
-                        if load8i pAbs = 2L && int64 (load32int (pAbs + 16L)) = 0L && not keyIsProto then
+                        if load8i pAbs = 2L && (pIsObjectProto || int64 (load32int (pAbs + 16L)) = 0L) && not keyIsProto then
                             let pDescAddr = load64i(ctxAddr + shapeTableOffset) + (int64 (load32i(pAbs + 4L)) >>> 8) * shapeDescSize
                             let pFlags = int64 (Shape.flagsPtr (Shape.header pDescAddr) |> deref)
                             let pMapRef = int64 ((JsObject.dynMapSlot (JsObject.header pAbs) .*-> fun s -> s.Value) |> deref)
