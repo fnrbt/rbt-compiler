@@ -538,7 +538,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldCurBase) (int64 oldCurBase)
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldSpaceSize) (int64 heap.OldSpaceSize)
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldLimit)
-        (min (int64 oldCurBase + int64 heap.OldSpaceSize) (int64 oldCurBase + image.OldUsedBytes + 33554432L))
+        (min (int64 oldCurBase + int64 heap.OldSpaceSize) (int64 oldCurBase + image.OldUsedBytes + 134217728L))
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcPendingLarge) 0L
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase) (Js.Compile.Compile.getShapeTableBase())
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
@@ -553,6 +553,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
+    Js.Runtime.Builtins.resetIcYoungDirtyTable()
     Js.Runtime.Context.initConsoleOutput()
     Js.Runtime.Context.initRegexScratch()
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBaseAddr) (int64 Rbt.Unicode.UcdJit.baseAddr)
@@ -584,6 +585,7 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
         Js.Runtime.Context.initNativeHiddenShapeTable()
         Js.Runtime.Context.initNativeShapeTransitionTable()
         Js.Runtime.Builtins.resetNamedShapeFanoutTable()
+        Js.Runtime.Builtins.resetIcYoungDirtyTable()
         rebindRuntimeImageContextFields image
         // The image's heap objects hold hidden-shape ids, and its shapes have recorded
         // transitions: the native tables are part of the image. After the rebind,
@@ -760,6 +762,7 @@ let resetEngineForTesting () =
     Js.Compile.JsIRToHL.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
+    Js.Runtime.Builtins.resetIcYoungDirtyTable()
     // Shape ids restart with the fresh ShapeRegistry: drop the array-iteration
     // pristine check's (shapeId, slot) inline cache.
     Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()

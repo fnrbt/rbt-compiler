@@ -88,12 +88,12 @@ type Heap(size: int) =
     // Heap memory starts after context
     let memory = rawMemory + nativeint CONTEXT_SIZE
     do installGcFaultReporter rawMemory memory (memory + nativeint size)
-    // JS_GC_NURSERY_KB sets the size of a nursery space. The default is 16 MiB, or a
+    // JS_GC_NURSERY_KB sets the size of a nursery space. The default is 32 MiB, or a
     // sixteenth of a small heap. Whole pages, for the trap mode.
     let youngSpaceSize =
         let requested =
             match Environment.GetEnvironmentVariable "JS_GC_NURSERY_KB" with
-            | null | "" -> min (16 * 1024 * 1024) (size / 16)
+            | null | "" -> min (32 * 1024 * 1024) (size / 16)
             | raw -> int raw * 1024
         (max 8192 (min requested (size / 4))) &&& ~~~4095
     // Both old spaces, same size. The second is untouched memory until a full collection.

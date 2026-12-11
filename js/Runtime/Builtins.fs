@@ -814,6 +814,36 @@ let resetNamedShapeFanoutTable () =
     fanoutMemset(namedShapeParentFanoutBuf, 0,
                  UIntPtr(uint64 (namedShapeParentFanoutCapacity * namedShapeParentFanoutEntrySize))) |> ignore
 
+[<Literal>]
+let private IcYoungBlockCap = 16384L
+let private icYoungDirtyRegion =
+    Js.Asm.Memory.StableAlloc.allocFixed 0x500121000000L (16 + int IcYoungBlockCap * 4)
+let private icYoungAnyDirtyAddr = int64 icYoungDirtyRegion
+let private icYoungOverflowAddr = int64 icYoungDirtyRegion + 8L
+let private icYoungBlocksAddr = int64 icYoungDirtyRegion + 16L
+
+/// Zero the IC-young dirty block table (world reset / fresh image).
+let resetIcYoungDirtyTable () =
+    fanoutMemset(icYoungDirtyRegion, 0, UIntPtr(uint64 (16 + int IcYoungBlockCap * 4))) |> ignore
+
+let private emitMarkIcYoungQ (ctxAddr: int64) =
+    let icSlotSize = int64 ICDataSlotSize
+    let anyDirtyAddr = icYoungAnyDirtyAddr
+    let overflowAddr = icYoungOverflowAddr
+    let blocksAddr = icYoungBlocksAddr
+    let blockCap = IcYoungBlockCap
+    <@ fun (icDataAddr: int64) ->
+        let ctx = ptr<RuntimeContext> ctxAddr
+        let icBase = (ctx .*-> fun c -> c.ICDataBase) |> deref
+        let slotIdx = (icDataAddr - icBase) / icSlotSize
+        let blockIdx = slotIdx >>> 6
+        if blockIdx >= 0L && blockIdx < blockCap then
+            (ptr<int32> (blocksAddr + blockIdx * 4L)) *<- 1
+            (ptr<int64> anyDirtyAddr) *<- 1L
+        else
+            (ptr<int64> overflowAddr) *<- 1L
+        0L @>
+
 let private regexCompileTraceCapacity = 4096
 let private regexCompileTraceCapacityL = int64 regexCompileTraceCapacity
 let private regexCompileTraceMask = regexCompileTraceCapacityL - 1L
@@ -1238,6 +1268,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let icDataBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICDataBase"))
     let icSlotCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICSlotCount"))
     let icDataSlotSize = int64 ICDataSlotSize
+    let youngLimitOffsetIC = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
+    let markIcYoungQ = emitMarkIcYoungQ ctxAddr
 
     let functionProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FunctionProtoAddr"))
     let stringProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("StringProtoAddr"))
@@ -1276,6 +1308,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let icReadOwnDynInsertCounterAddr = icReadOwnDynInsertAddr
     let icReadOwnDynEvictCounterAddr = icReadOwnDynEvictAddr
     let stringPrimitiveProtoGuardId = ICGuardSentinel.StringPrimitivePrototype
+    let arrayPrototypeGuardId = ICGuardSentinel.ArrayPrototype
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let functionPrototypeICGuardId = ICGuardSentinel.FunctionPrototype
     let ownAccessorICGuardId = ICGuardSentinel.OwnAccessor
@@ -1415,6 +1448,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     store64i entry0 packedShapeId |> ignore
                     store32i(entry0 + 8L) (int32 pairIndex) |> ignore
                     store32i(entry0 + 12L) (int32 ownDynMapICGuardId) |> ignore
+                    let keyRef = keyStr &&& 0xFFFFFFFFL
+                    if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < load64i(ctxAddr + youngLimitOffsetIC) then
+                        (%markIcYoungQ) icDataAddr |> ignore
                     let state =
                         if entryCount <= 0L then 0L
                         elif entryCount = 1L then 1L
@@ -1431,6 +1467,13 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     store32i(icDataAddr + icProtoValidityOffset) (int32 protoValidity) |> ignore
                     store32i(icDataAddr + icReceiverProtoOffset) (int32 receiverProto) |> ignore
                     store32i(icDataAddr + icAccessorFlagOffset) (int32 accessorFlag) |> ignore
+                    if protoValidity <> 0L && protoValidity <> ownAccessorICGuardId then
+                        let yl = load64i(ctxAddr + youngLimitOffsetIC)
+                        let valRef = byteOrValue &&& 0xFFFFFFFFL
+                        let protoRef = receiverProto &&& 0xFFFFFFFFL
+                        if (valRef > 0L && (valRef &&& 7L) = 0L && valRef < yl)
+                           || (protoRef > 0L && (protoRef &&& 7L) = 0L && protoRef < yl) then
+                            (%markIcYoungQ) icDataAddr |> ignore
 
             // The validity cell of an inherited hit. Every prototype from the first one
             // (firstAbs: the receiver's [[Prototype]], or the primitive's prototype) up to
@@ -1568,7 +1611,12 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         else
                             protoDirect <- arr_get_proto (ptr - QMarkers.heapBase())
                             if (protoDirect &&& 7L) <> 0L || protoDirect = 0L then protoOff <- -1L
-                            elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then protoOff <- arrayProtoOffset
+                            elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then
+                                protoOff <- arrayProtoOffset
+                                if icAddrOk <> 0L && arrMapRef = 0L && int32 largeNameStr <> 0 && (int64 largeNameStr &&& 7L) = 0L then
+                                    let ks = Str.open_ largeNameStr
+                                    if Str.length ks = 0L || Str.get ks 0L < 48L || Str.get ks 0L > 57L then
+                                        protoCacheGuardId <- arrayPrototypeGuardId
                             else
                                 // Another [[Prototype]] (a subclass, setPrototypeOf): the generic
                                 // lookup, which also reads dictionary-mode prototypes.
@@ -1609,7 +1657,14 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         else
                             protoDirect <- arr_get_proto (ptr - QMarkers.heapBase())
                             if (protoDirect &&& 7L) <> 0L || protoDirect = 0L then protoOff <- -1L
-                            elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then protoOff <- arrayProtoOffset
+                            elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then
+                                protoOff <- arrayProtoOffset
+                                if icAddrOk <> 0L && not arrIsLarge && (companionRaw = 0L || (companionRaw &&& 7L) = 1L) then
+                                    let arrNameStr = load32i(icDataAddr + icNameStrOffset)
+                                    if int32 arrNameStr <> 0 && (int64 arrNameStr &&& 7L) = 0L then
+                                        let ks = Str.open_ arrNameStr
+                                        if Str.length ks = 0L || Str.get ks 0L < 48L || Str.get ks 0L > 57L then
+                                            protoCacheGuardId <- arrayPrototypeGuardId
                             else
                                 // Another [[Prototype]] (a subclass, setPrototypeOf): the generic
                                 // lookup, which also reads dictionary-mode prototypes.
@@ -2094,6 +2149,8 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
     let invalidICShapeId = 0xDEADBEEFL
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let youngLimitOffsetPop = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
+    let markIcYoungPop = emitMarkIcYoungQ ctxAddr
     let quot = <@
         fun (obj: int64) (icDataAddr: int64) ->
             let ctx = ptr<RuntimeContext> ctxAddr
@@ -2265,6 +2322,10 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                                                     (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
                                                     let receiverProtoGuard = (payload .*-> fun p -> p.Entry1) .*-> fun e -> e.ShapeId
                                                     receiverProtoGuard *<- 0L
+                                                    let keyRef = (int64 nameStr) &&& 0xFFFFFFFFL
+                                                    let ylPop = (ctx .*-> fun c -> c.YoungLimit) |> deref
+                                                    if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < ylPop then
+                                                        (%markIcYoungPop) icDataAddr |> ignore
                                                     1L
 
                             if cacheableSlot >= 0L then
@@ -2297,6 +2358,8 @@ let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
+    let youngLimitOffsetTryDyn = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
+    let markIcYoungTryDyn = emitMarkIcYoungQ ctxAddr
     let quot = <@
         fun (obj: Val) (icDataAddr: int64) ->
             let miss = 7L
@@ -2379,6 +2442,10 @@ let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                                 (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
                                                 let receiverProtoGuard = (payload .*-> fun p -> p.Entry1) .*-> fun e -> e.ShapeId
                                                 receiverProtoGuard *<- 0L
+                                                let keyRef = (int64 nameStr) &&& 0xFFFFFFFFL
+                                                let ylTryDyn = (ctx .*-> fun c -> c.YoungLimit) |> deref
+                                                if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < ylTryDyn then
+                                                    (%markIcYoungTryDyn) icDataAddr |> ignore
                                                 int64 value
     @>
     defineLowLevelBuiltin "ic_try_get_own_dynmap" quot.Raw
@@ -2508,6 +2575,8 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
     let deletedSentinel = 7L
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let youngLimitOffsetPopKey = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
+    let markIcYoungPopKey = emitMarkIcYoungQ ctxAddr
     let quot = <@
         fun (obj: int64) (keyStr: int64) (icDataAddr: int64) ->
             let ctx = ptr<RuntimeContext> ctxAddr
@@ -2652,6 +2721,10 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                     (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
                                                     let receiverProtoGuard = (payload .*-> fun p -> p.Entry1) .*-> fun e -> e.ShapeId
                                                     receiverProtoGuard *<- 0L
+                                                    let keyRef = liveKey &&& 0xFFFFFFFFL
+                                                    let ylPopKey = (ctx .*-> fun c -> c.YoungLimit) |> deref
+                                                    if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < ylPopKey then
+                                                        (%markIcYoungPopKey) icDataAddr |> ignore
                                                     1L
     @>
     defineLowLevelBuiltin "ic_populate_own_dynmap_key" quot.Raw
@@ -3020,6 +3093,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcPauseRingBase = gcPauseRingAddr
     let gcPauseRecordBytes = int64 (GcPauseRecordWords * 8)
     let gcPauseCapacity = int64 GcPauseRecordCapacity
+    let icAnyDirtyAddr = icYoungAnyDirtyAddr
+    let icOverflowAddr = icYoungOverflowAddr
+    let icBlocksAddr = icYoungBlocksAddr
+    let icBlockCap = IcYoungBlockCap
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
             // JS_GC_PAUSE_LOG: the record of this collection (0 = logging off).
@@ -3494,13 +3571,19 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     if covering <> 0L then
                         gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (covering + heapBase)
                 if bits <> 0L then
+                    let mutable rem = bits
                     let mutable bitIdx = 0L
-                    while bitIdx < 64L do
-                        if ((bits >>> int bitIdx) &&& 1L) <> 0L then
-                            let objAbs = cardAbs + bitIdx * 8L
-                            if objAbs < clipHi then
-                                gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd objAbs
-                        bitIdx <- bitIdx + 1L
+                    while rem <> 0L do
+                        if (rem &&& 0xFFL) = 0L then
+                            rem <- (rem >>> 8) &&& 0x00FFFFFFFFFFFFFFL
+                            bitIdx <- bitIdx + 8L
+                        else
+                            if (rem &&& 1L) <> 0L then
+                                let objAbs = cardAbs + bitIdx * 8L
+                                if objAbs < clipHi then
+                                    gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd objAbs
+                            rem <- (rem >>> 1) &&& 0x7FFFFFFFFFFFFFFFL
+                            bitIdx <- bitIdx + 1L
 
             gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + globalThisOffset)
             gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + microtaskQueueHeadOffset)
@@ -3748,7 +3831,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                         store8i (cardTableBase + card) 0L |> ignore
                                         dirtyCards <- dirtyCards + 1L
                                         let cardAbs = heapBase + (card <<< cardShift)
-                                        if (not isFull) && cardAbs < oldUsedEnd then
+                                        if (not isFull) && cardAbs >= oldCurBase0 && cardAbs < oldUsedEnd then
                                             gcScanCard 0L heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd cardAbs oldUsedEnd
                                     card <- card + 1L
                     summaryIdx <- summaryIdx + 1L
@@ -3928,8 +4011,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 guard <> 0L && guard <> ownDynMapICGuardId && guard <> ownAccessorICGuardIdGc && proto > 0L && (proto &&& 7L) = 0L && proto < youngLimit
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
-            let mutable ici = 0L
-            while ici < icSlotCount do
+            let rec gcCheckAndClearIcSlot (ici: int64) (forceClear: bool) =
                 let icAddr = icDataBase + ici * int64 ICDataSlotSize
                 let icData = ptr<NamedICData> icAddr
                 let payload = icData .*-> fun ic -> ic.Payload
@@ -3938,7 +4020,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 // the generic polymorphic State field.
                 if int64 (load32i (payloadAddr + 4L)) <> 0L
                    || int64 (load32i (payloadAddr + 20L)) = ownDynMapICGuardId then
-                    if isFull
+                    if forceClear
                        || gcHoldsYoung (payloadAddr + 8L) youngLimit
                        || gcReceiverProtoYoung payloadAddr youngLimit
                        || gcHoldsYoung (payloadAddr + 24L) youngLimit
@@ -3954,7 +4036,52 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         clearEntry (payload .*-> fun p -> p.Entry1)
                         clearEntry (payload .*-> fun p -> p.Entry2)
                         clearEntry (payload .*-> fun p -> p.Entry3)
-                ici <- ici + 1L
+            let blockCountRaw = (icSlotCount + 63L) >>> 6
+            let blockEnd = if blockCountRaw < icBlockCap then blockCountRaw else icBlockCap
+            if isFull || load64i icOverflowAddr <> 0L then
+                let mutable ici = 0L
+                while ici < icSlotCount do
+                    gcCheckAndClearIcSlot ici isFull
+                    ici <- ici + 1L
+                store64i icAnyDirtyAddr 0L |> ignore
+                store64i icOverflowAddr 0L |> ignore
+                let zeroWordsEnd = ((blockEnd * 4L) + 7L) &&& ~~~7L
+                let mutable zi = 0L
+                while zi < zeroWordsEnd do
+                    store64i (icBlocksAddr + zi) 0L |> ignore
+                    zi <- zi + 8L
+            else
+                if load64i icAnyDirtyAddr <> 0L then
+                    store64i icAnyDirtyAddr 0L |> ignore
+                    let mutable bi = 0L
+                    while bi < blockEnd do
+                        if (bi &&& 1L) = 0L && bi + 2L <= icBlockCap && load64i (icBlocksAddr + bi * 4L) = 0L then
+                            bi <- bi + 2L
+                        else
+                            if int32 (load32i (icBlocksAddr + bi * 4L)) <> 0 then
+                                store32i (icBlocksAddr + bi * 4L) 0 |> ignore
+                                let mutable slot = bi <<< 6
+                                let slotStop0 = (bi + 1L) <<< 6
+                                let slotStop = if slotStop0 < icSlotCount then slotStop0 else icSlotCount
+                                while slot < slotStop do
+                                    gcCheckAndClearIcSlot slot false
+                                    slot <- slot + 1L
+                            bi <- bi + 1L
+                if load64i gcVerifyAddr <> 0L then
+                    let mutable vi = 0L
+                    while vi < icSlotCount do
+                        let icAddr = icDataBase + vi * int64 ICDataSlotSize
+                        let payloadAddr = icAddr + icPayloadOff
+                        if int64 (load32i (payloadAddr + 4L)) <> 0L
+                           || int64 (load32i (payloadAddr + 20L)) = ownDynMapICGuardId then
+                            if gcHoldsYoung (payloadAddr + 8L) youngLimit
+                               || gcReceiverProtoYoung payloadAddr youngLimit
+                               || gcHoldsYoung (payloadAddr + 24L) youngLimit
+                               || gcHoldsYoung (payloadAddr + 40L) youngLimit
+                               || gcHoldsYoung (payloadAddr + 56L) youngLimit then
+                                store64i gcExhaustedObjectAddr icAddr |> ignore
+                                gc_heap_exhausted 12L |> ignore
+                        vi <- vi + 1L
             // A full collection has emptied every inline cache, so no entry names a
             // validity cell any more. Invalidation zeroes a cell and caching allocates a
             // new one, so the cells run out on a page that keeps invalidating; when half
@@ -3997,7 +4124,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     store32i coverAddr 0 |> ignore
                     coverAddr <- coverAddr + 4L
                 let live = load64i oldAllocPtrAddr - oldCurBase
-                let headroom = if live > 33554432L then live else 33554432L
+                let doubled = live * 2L
+                let headroom = if doubled > 134217728L then doubled else 134217728L
                 let next = oldCurBase + live + headroom
                 store64i (ctxAddr + oldLimitOffset) (if next < oldCurEnd then next else oldCurEnd) |> ignore
                 let protectFrom = (oldCurBase0 + 4095L) &&& ~~~4095L
@@ -8173,6 +8301,8 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
     let icDataBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICDataBase"))
     let icSlotCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICSlotCount"))
     let icDataSlotSize = int64 ICDataSlotSize
+    let youngLimitOffsetIC = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
+    let markIcYoungQ = emitMarkIcYoungQ ctxAddr
     let icEntryCountOffset = 0L
     let icStateOffset = 4L
     let icEntry0Offset = 8L
@@ -8193,6 +8323,8 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
     let computedDynMapGetGenericFallbackCounterAddr = computedDynMapGetGenericFallbackAddr
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
     let protoHash = hashPropertyName "__proto__"
+    let youngLimitOffsetByVal = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
+    let markIcYoungByVal = emitMarkIcYoungQ ctxAddr
 
     let quot = <@
         fun (obj: Val) (keyStr: Val) (icDataAddr: int64) ->
@@ -8407,6 +8539,9 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                                     store64i entry0 packedShapeId |> ignore
                                                     store32i(entry0 + 8L) (int32 pairIndex) |> ignore
                                                     store32i(entry0 + 12L) (int32 ownDynMapICGuardId) |> ignore
+                                                    let keyRef = (int64 liveKey) &&& 0xFFFFFFFFL
+                                                    if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < load64i(ctxAddr + youngLimitOffsetByVal) then
+                                                        (%markIcYoungByVal) icDataAddr |> ignore
                                                     let state =
                                                         if entryCount <= 0L then 0L
                                                         elif entryCount = 1L then 1L
@@ -15924,6 +16059,10 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let objGetPropFlagsShapeScanStepsCounterAddr = objGetPropFlagsShapeScanStepsAddr
     let objGetPropFlagsShapeMissesCounterAddr = objGetPropFlagsShapeMissesAddr
     let objDynMapRefOff0 = Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
+    let transitionBucketsOffsetPF = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTransitionBucketsBase"))
+    let missCacheOffsetPF = DescriptorMissCacheOffset
+    let missCacheMaskPF = DescriptorMissCacheCapacity - 1L
+    let missEntrySizePF = DescriptorMissCacheEntrySize
 
     let quot = <@
         fun (obj: Val) (nameStr: Val) ->
@@ -15938,7 +16077,8 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 let nAbs0 = int64 nameStr + hb0
                 if load8i oAbs0 = 2L && load8i nAbs0 = 1L && int64 (load32int (oAbs0 + 16L)) = 0L then
                     let shapeTable0 = load64i(ctxAddr + shapeTableOffset)
-                    let desc0 = shapeTable0 + (int64 (load32i(oAbs0 + 4L)) >>> 8) * shapeDescSize
+                    let idx0 = int64 (load32i(oAbs0 + 4L)) >>> 8
+                    let desc0 = shapeTable0 + idx0 * shapeDescSize
                     if (int64 (load32int (desc0 + flagsFieldOffset)) &&& 2L) = 0L then
                         let s0 = Str.open_ nameStr
                         let len0 = Str.length s0
@@ -15949,9 +16089,17 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                             hi0 <- hi0 + 1L
                         let pc0 = int64 (Shape.propCountPtr (Shape.header desc0) |> deref)
                         let propsOff0 = int64 (load32i(oAbs0 + 8L))
+                        let buckets0 = load64i(ctxAddr + transitionBucketsOffsetPF)
+                        let key0 = idx0 + 1L
+                        let missEntry0 =
+                            if buckets0 = 0L || pc0 = 0L then 0L
+                            else
+                                let bucket0 = (idx0 ^^^ (idx0 >>> 8) ^^^ h0) &&& missCacheMaskPF
+                                buckets0 + missCacheOffsetPF + bucket0 * missEntrySizePF
+                        let missCached0 = missEntry0 <> 0L && load64i missEntry0 = key0 && load64i(missEntry0 + 8L) = h0
                         let mutable blk0 = desc0
                         let mutable bj0 = 0L
-                        let mutable j0 = 0L
+                        let mutable j0 = if missCached0 then pc0 else 0L
                         while j0 < pc0 && not fastDone do
                             if bj0 >= maxPB then
                                 blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
@@ -15972,6 +16120,9 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                             bj0 <- bj0 + 1L
                             j0 <- j0 + 1L
                         if not fastDone then
+                            if not missCached0 && missEntry0 <> 0L then
+                                store64i (missEntry0 + 8L) h0 |> ignore
+                                store64i missEntry0 key0 |> ignore
                             let dynRef0 = int64 (load32i(oAbs0 + objDynMapRefOff0))
                             if dynRef0 = 0L || (dynRef0 &&& 7L) <> 0L then
                                 fastDone <- true
@@ -16162,30 +16313,47 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                                             else
                                                 int64 (mkSmi 7)
                                     else scanProps blk (bj + 1L) (j + 1L)
+                            else -2L
+                        let buckets = load64i(ctxAddr + transitionBucketsOffsetPF)
+                        let missKey = curTableIdx + 1L
+                        let missEntry =
+                            if buckets = 0L || curPropCount = 0L then 0L
                             else
-                                // Shape miss: a computed o[expr] key may live in the
-                                // per-object dynamic map. Make hasOwnProperty / `in` see it.
-                                if load64i perfEnabledAddr <> 0L then
-                                    store64i objGetPropFlagsShapeMissesCounterAddr (load64i objGetPropFlagsShapeMissesCounterAddr + 1L) |> ignore
-                                let objHdr = JsObject.header absPtr
-                                let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
-                                if mapRef <> 0L && (mapRef &&& 7L) = 0L then
-                                    let mapHdr = heapPtr<JsDynMapHeader> mapRef
-                                    let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
-                                    if mapTag = dynMapTag then
-                                        if load64i perfEnabledAddr <> 0L then
-                                            store64i dynMapGetFlagsObjGetPropFlagsCounterAddr (load64i dynMapGetFlagsObjGetPropFlagsCounterAddr + 1L) |> ignore
-                                        // The map belongs to absPtr: the object itself, or the
-                                        // companion of a function / array (objDynMapGetFlags
-                                        // reads only an object's or a large array's map).
-                                        let mapFlags = objDynMapGetFlags (Val (int32 (absPtr - QMarkers.heapBase()))) liveNameStr
-                                        if mapFlags >= 0L then int64 (mkSmi (int32 mapFlags))
-                                        else int64 (mkSmi (-1))
-                                    else
-                                        int64 (mkSmi (-1))
+                                let bucket = (curTableIdx ^^^ (curTableIdx >>> 8) ^^^ hash) &&& missCacheMaskPF
+                                buckets + missCacheOffsetPF + bucket * missEntrySizePF
+                        let missHit = missEntry <> 0L && load64i missEntry = missKey && load64i(missEntry + 8L) = hash
+                        let scanOutcome =
+                            if curPropCount = 0L || missHit then -2L
+                            else
+                                let r = scanProps curBlk0 0L 0L
+                                if r = -2L && missEntry <> 0L then
+                                    store64i (missEntry + 8L) hash |> ignore
+                                    store64i missEntry missKey |> ignore
+                                r
+                        if scanOutcome <> -2L then scanOutcome
+                        else
+                            // Shape miss: a computed o[expr] key may live in the
+                            // per-object dynamic map. Make hasOwnProperty / `in` see it.
+                            if load64i perfEnabledAddr <> 0L then
+                                store64i objGetPropFlagsShapeMissesCounterAddr (load64i objGetPropFlagsShapeMissesCounterAddr + 1L) |> ignore
+                            let objHdr = JsObject.header absPtr
+                            let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                            if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                                let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                if mapTag = dynMapTag then
+                                    if load64i perfEnabledAddr <> 0L then
+                                        store64i dynMapGetFlagsObjGetPropFlagsCounterAddr (load64i dynMapGetFlagsObjGetPropFlagsCounterAddr + 1L) |> ignore
+                                    // The map belongs to absPtr: the object itself, or the
+                                    // companion of a function / array (objDynMapGetFlags
+                                    // reads only an object's or a large array's map).
+                                    let mapFlags = objDynMapGetFlags (Val (int32 (absPtr - QMarkers.heapBase()))) liveNameStr
+                                    if mapFlags >= 0L then int64 (mkSmi (int32 mapFlags))
+                                    else int64 (mkSmi (-1))
                                 else
                                     int64 (mkSmi (-1))
-                        scanProps curBlk0 0L 0L
+                            else
+                                int64 (mkSmi (-1))
                     else
                         int64 (mkSmi (-1))
                 else

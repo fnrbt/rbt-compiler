@@ -882,6 +882,8 @@ module ICGuardSentinel =
     [<Literal>]
     let StringPrimitivePrototype = 0x53545201L
     [<Literal>]
+    let ArrayPrototype = 0x41525201L
+    [<Literal>]
     let OwnDynMapEntry = 0x444D5901L
     [<Literal>]
     let FunctionPrototype = 0x46504E01L

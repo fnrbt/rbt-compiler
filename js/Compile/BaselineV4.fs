@@ -497,6 +497,7 @@ let private bumpGlobalLexicalEpoch () =
     let cur = Marshal.ReadInt64(nativeint globalLexicalEpochAddr)
     Marshal.WriteInt64(nativeint globalLexicalEpochAddr, cur + 1L)
 let private stringPrimitiveProtoICGuardId = Js.Runtime.Context.ICGuardSentinel.StringPrimitivePrototype
+let private arrayPrototypeICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.ArrayPrototype
 let private ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
 let private ownAccessorICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnAccessor
 let private functionPrototypeICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.FunctionPrototype
@@ -2256,6 +2257,67 @@ let private emitStringPrimitiveProtoICFastPath (buf: CodeBuffer) (emitHit: unit 
     patchRel32 buf jneNotStringPatch notStringPos
     missPatches |> Seq.toList
 
+let private emitArrayPrototypeICFastPath (buf: CodeBuffer) (emitHit: unit -> unit) =
+    let missPatches = ResizeArray<int>()
+    let notPlainPatches = ResizeArray<int>()
+
+    buf.CmpImm32(Reg.RDX, 4)
+    buf.JneRel32(0)
+    notPlainPatches.Add(buf.Position - 4)
+
+    // Plain array fast check: length bits in RCX must not be 0xFFFF with a heap MapRef,
+    // and small-array Companion (+4) must be 0 or Smi capacity ((val & 7) == 1).
+    buf.MovRegReg(Reg.R10, Reg.RCX)
+    buf.ShrImm(Reg.R10, 16)
+    buf.CmpImm32(Reg.R10, 0xFFFF)
+    buf.JeRel32(0)
+    let jeLargeArrayPatch = buf.Position - 4
+
+    buf.Mov32RegMemDisp32(Reg.R10, Reg.R8, 4)
+    buf.TestRegReg(Reg.R10, Reg.R10)
+    buf.JeRel32(0)
+    let jeSmallPlainPatch = buf.Position - 4
+    buf.Emit(andImm32 Reg.R10 7)
+    buf.CmpImm32(Reg.R10, 1)
+    buf.JneRel32(0)
+    notPlainPatches.Add(buf.Position - 4)
+    buf.JmpRel32(0)
+    let jmpCheckIcPatch = buf.Position - 4
+
+    patchRel32 buf jeLargeArrayPatch buf.Position
+    buf.Mov32RegMemDisp32(Reg.R10, Reg.R8, (int32 Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef))
+    buf.TestRegReg(Reg.R10, Reg.R10)
+    buf.JneRel32(0)
+    notPlainPatches.Add(buf.Position - 4)
+
+    let checkIcPos = buf.Position
+    patchRel32 buf jeSmallPlainPatch checkIcPos
+    patchRel32 buf jmpCheckIcPatch checkIcPos
+
+    buf.Mov32RegMemDisp32(Reg.RCX, Reg.R9, (int32 icSlotShapeIdOffset))
+    buf.CmpImm32(Reg.RCX, arrayPrototypeICGuardId)
+    buf.JneRel32(0)
+    missPatches.Add(buf.Position - 4)
+
+    buf.Mov32RegMemDisp32(Reg.RDX, Reg.R9, (int32 icSlotProtoValidityOffset))
+    buf.TestRegReg(Reg.RDX, Reg.RDX)
+    buf.JeRel32(0)
+    missPatches.Add(buf.Position - 4)
+
+    buf.MovRegMemDisp32(Reg.R11, Reg.R14, validityCellBaseDisp)
+    buf.Emit(movReg32MemSib Reg.R11 Reg.R11 Reg.RDX)
+    buf.TestRegReg(Reg.R11, Reg.R11)
+    buf.JeRel32(0)
+    missPatches.Add(buf.Position - 4)
+
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.R9, (int32 icSlotByteOffsetOffset))
+    emitHit()
+
+    let notArrayPos = buf.Position
+    for patch in notPlainPatches do
+        patchRel32 buf patch notArrayPos
+    missPatches |> Seq.toList
+
 let private emitFunctionCompanionOwnICFastPath (buf: CodeBuffer) (emitHit: unit -> unit) =
     let missPatches = ResizeArray<int>()
 
@@ -2585,6 +2647,12 @@ let private compileNamedReadICWord (jit: JitCompiler) =
 
     let stringProtoICMissPatches =
         emitStringPrimitiveProtoICFastPath buf (fun () ->
+            buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RAX)
+            buf.AddImm32(Reg.R13, 8)
+            buf.Ret())
+
+    let arrayProtoICMissPatches =
+        emitArrayPrototypeICFastPath buf (fun () ->
             buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RAX)
             buf.AddImm32(Reg.R13, 8)
             buf.Ret())
@@ -3045,6 +3113,8 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         patchRel32 buf patch icSlowPos
     for patch in stringProtoICMissPatches do
         patchRel32 buf patch icSlowPos
+    for patch in arrayProtoICMissPatches do
+        patchRel32 buf patch icSlowPos
     for patch in functionCompanionICMissPatches do
         patchRel32 buf patch icSlowPos
     for patch in functionPrototypeICMissPatches do
@@ -3216,6 +3286,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
 
     let stringProtoICMissPatches =
         emitStringPrimitiveProtoICFastPath buf (fun () -> emitResultWithReceiver ())
+    let arrayProtoICMissPatches =
+        emitArrayPrototypeICFastPath buf (fun () -> emitResultWithReceiver ())
     let functionCompanionICMissPatches =
         emitFunctionCompanionOwnICFastPath buf (fun () -> emitResultWithReceiver ())
     let functionPrototypeICMissPatches =
@@ -3645,6 +3717,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     for patch in ownDynProbeMissPatches do
         patchRel32 buf patch icSlowPos
     for patch in stringProtoICMissPatches do
+        patchRel32 buf patch icSlowPos
+    for patch in arrayProtoICMissPatches do
         patchRel32 buf patch icSlowPos
     for patch in functionCompanionICMissPatches do
         patchRel32 buf patch icSlowPos
