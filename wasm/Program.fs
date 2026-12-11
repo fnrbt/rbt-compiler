@@ -644,7 +644,7 @@ let testTierGuards () =
     let smallPair () =
         trapName (fun () -> baselineSub.Invoke(0, [| 10L; 3L |]) |> ignore) + "/" +
         trapName (fun () -> cpsSub.Invoke(0, [| 10L; 3L |]) |> ignore)
-    let callback (_: int) (args: int32[]) : int64 =
+    let callback (_: int) (args: int64[]) : int64 =
         match mode with
         | "depth" ->
             // Depth falls by two per import hop (the call passes depth-1 and
@@ -1303,7 +1303,7 @@ let testImportDifferential () =
         let thrown = exn "import failure"
         let mutable side = -1000
         let calls = System.Collections.Generic.List<int * int>()
-        let host (index: int) (args: int32[]) : int64 =
+        let host (index: int) (args: int64[]) : int64 =
             match index with
             | 0 ->
                 let a, b = int args.[0], int args.[1]
@@ -2012,12 +2012,9 @@ let testStateDifferential () =
         assertEqual (tier + " page added by the trapping activation is zeroed") 0L
             (second.Invoke(7, [| 262140L |])))
 
-    // The same well-typed instruction sequence with an exported memory is
-    // rejected by native admission before any executable admission is
-    // attempted. Removing the grow result would make the module malformed for
-    // an unrelated reason, so the body keeps its i32 result: structural
-    // validation (`isValidBinary`, which the page's WebAssembly.validate uses)
-    // accepts it, while the emit-mode decode rejects only the exported grow.
+    // Exported memory.grow is validated and compiled cleanly on both tiers
+    // (the runtime bridge checks the host backing when run via BrowserWasm;
+    // direct native execution without a grow callback safely returns -1).
     let exportedGrowth =
         stateModule (memoryTypes @ [ growthType ])
             [ (2, [ MemorySize ]); (1, [ LocalGet 0; MemoryGrow ]) ]
@@ -2025,11 +2022,11 @@ let testStateDifferential () =
             [ ("m", ExportMem 0); ("size", ExportFunc 0); ("grow", ExportFunc 1) ]
     assertEqual "exported-grow fixture is structurally well typed" true
         (WasmEngine.Validation.isValidBinary exportedGrowth)
-    match WasmEngine.Validation.validate exportedGrowth with
-    | Ok _ -> failwith "memory.grow on exported memory passed validation"
-    | Error message ->
-        assertEqual "exported-memory grow rejection names memory.grow" true
-            (message.Contains "memory.grow")
+    bothTiers "exported-memory grow admitted" exportedGrowth (fun tier module' ->
+        assertEqual (tier + " exported grow flag") true module'.UsesExportedMemoryGrow
+        use instance = module'.Instantiate()
+        assertEqual (tier + " initial size is 1") 1L (instance.Invoke(0, [||]))
+        assertEqual (tier + " unbacked native grow returns -1") -1L (instance.Invoke(1, [| 1L |])))
 
     // The same no-maximum private module with a declared maximum of three
     // pages pins the exact declared limit in both tiers, distinct from the
@@ -2220,7 +2217,7 @@ let testTableDifferential () =
         // A table-visible function that is not a named export still has a host
         // wrapper; a private non-table function does not.
         let tableOnly = first.CallableSignature(9)
-        assertEqual (tier + " table-only callable signature") (2, 0, true)
+        assertEqual (tier + " table-only callable signature") (2, 0u, true)
             (tableOnly.Arity, tableOnly.F64ParameterMask, tableOnly.ReturnsI32)
         assertEqual (tier + " table-only function arguments") 5L (first.Invoke(9, [| 2; 3 |]))
         assertNotExposed (tier + " private non-table function") first 11
@@ -2634,7 +2631,7 @@ let private withModeledMemory action =
 
 /// One borrowed-memory instance per run, so entry state is fresh every time.
 let private runBackedge (module': WasmCompile.CompiledModule) (words: nativeint)
-                        (n: int) (callback: int -> int32[] -> int64) =
+                        (n: int) (callback: int -> int64[] -> int64) =
     use instance = module'.Instantiate(words, 65536, callback)
     // This module imports a JS function, so every borrowed-memory invocation
     // resolves the current backing through the refreshable overload.
@@ -2806,7 +2803,7 @@ let testHotCallPromotion () =
 let private backedgeTransferBody () =
     let bytes = backedgeModule ()
     let tickCalls = ref 0
-    let host _ (args: int32[]) : int64 =
+    let host _ (args: int64[]) : int64 =
         tickCalls.Value <- tickCalls.Value + 1
         int64 args.[0] + 1L
     let n = 64
@@ -3019,7 +3016,7 @@ let private backedgeFuelExhaustionBody () =
     let mutable drainTraps = 0
     let mutable tickCalls = 0
     let mutable instance = Unchecked.defaultof<WasmCompile.ValidatedInstance>
-    let host _ (args: int32[]) : int64 =
+    let host _ (args: int64[]) : int64 =
         tickCalls <- tickCalls + 1
         if drain then
             // Nested entry on the same instance: it spends the interrupted
@@ -3027,7 +3024,7 @@ let private backedgeFuelExhaustionBody () =
             // here leaves the outer body running with fuel 0.
             try instance.Invoke(2, [| 1_000_000_000L |]) |> ignore
             with WasmCompile.WasmTrap WasmCompile.Trap.FuelExhausted -> drainTraps <- drainTraps + 1
-        int64 args.[0]
+        int64 (int32 args.[0])
     use inst = hotModule.Instantiate(host)
     instance <- inst
     // Publish on the 8th taken edge and transfer; one optimized entry.
@@ -3592,11 +3589,11 @@ let testExecution() =
     rejectsArgument "validated bad export" (fun () -> nativeAdd.Invoke(1, [|20; 22|]) |> ignore)
     rejectsArgument "validated bad arity" (fun () -> nativeAdd.Invoke(0, [|20|]) |> ignore)
     let manyArgs exportIndex =
-        binary [(List.replicate 19 i32,[i32]); ([],[i32])] [0;1] false "f" exportIndex
-            [[32uy;18uy;32uy;0uy;107uy]; [for i in 1..19 do yield! [65uy;byte i]] @ [16uy;0uy]]
-    use manyModule = compile "19 native parameters" (manyArgs 1)
+        binary [(List.replicate 33 i32,[i32]); ([],[i32])] [0;1] false "f" exportIndex
+            [[32uy;32uy;32uy;0uy;107uy]; [for i in 1..33 do yield! [65uy;byte i]] @ [16uy;0uy]]
+    use manyModule = compile "33 native parameters" (manyArgs 1)
     use many = manyModule.Instantiate()
-    assertEqual "native argument order beyond JS packet limit" 18L (many.Invoke(1,[||]))
+    assertEqual "native argument order beyond JS packet limit" 32L (many.Invoke(1,[||]))
     rejected "host call wider than JS packet" (manyArgs 0)
     // Exercise the top parameter-mask bit, and pass a noncanonical NaN
     // payload as raw bits (never via a numeric conversion on the host).
@@ -3604,10 +3601,44 @@ let testExecution() =
                         [[32uy;15uy;189uy;167uy]]
     use tailModule = compile "mixed host signature" f64Tail
     use tail = tailModule.Instantiate()
-    assertEqual "last host parameter is f64" (1 <<< 15) (tail.CallableSignature(0)).F64ParameterMask
+    assertEqual "last host parameter is f64" (1u <<< 15) (tail.CallableSignature(0)).F64ParameterMask
     let tailArgs = Array.zeroCreate<int64> 16
     tailArgs.[15] <- 0xfff81234deadbeefUL |> int64
     assertEqual "raw NaN payload reaches Wasm" (int64 (int32 0xdeadbeefu)) (tail.Invoke(0, tailArgs))
+    // Mixed all-MVP-type boundary test: f32/f64/i64 import & export params and results + 26 params.
+    let mixedBoundary =
+        { emptyModule with
+            Types =
+                [ { Params = [ I32; F32; F64; I64 ]; Results = [ F32 ] }
+                  { Params = [ F32; F64; I64 ]; Results = [ F64 ] }
+                  { Params = List.replicate 25 I32 @ [ F32 ]; Results = [ F32 ] } ]
+            Imports = [ { Module = "e"; Name = "mix"; Desc = ImportFunc 0 } ]
+            Functions = [ 1; 2 ]
+            Code =
+                [ { TypeIdx = 1; Locals = []
+                    Body = [ I32Const 7; LocalGet 0; LocalGet 1; LocalGet 2; Call 0; F64PromoteF32 ] }
+                  { TypeIdx = 2; Locals = []
+                    Body = [ LocalGet 25 ] } ]
+            Exports = [ { Name = "callMix"; Desc = ExportFunc 1 }; { Name = "wide26"; Desc = ExportFunc 2 } ] }
+        |> WasmEngine.Gen.generate
+    use mixedBoundaryModule = compile "all MVP boundary types" mixedBoundary
+    let mutable sawMix = false
+    use mixedBoundaryInstance = mixedBoundaryModule.Instantiate(fun _ args ->
+        sawMix <-
+            int32 args.[0] = 7
+            && BitConverter.Int32BitsToSingle(int32 args.[1]) = 1.5f
+            && BitConverter.Int64BitsToDouble(args.[2]) = 2.25
+            && args.[3] = 1234567890123L
+        int64 (uint32 (BitConverter.SingleToInt32Bits 3.25f)))
+    let f32bits = BitConverter.SingleToInt32Bits 1.5f |> uint32 |> int64
+    let f64bits = BitConverter.DoubleToInt64Bits 2.25
+    let mixRes = mixedBoundaryInstance.Invoke(1, [| f32bits; f64bits; 1234567890123L |])
+    assertEqual "all-type import args received" true sawMix
+    assertEqual "f64 export result from promoted f32 import" (BitConverter.DoubleToInt64Bits 3.25) mixRes
+    let wide26Args = Array.zeroCreate<int64> 26
+    wide26Args.[25] <- int64 (uint32 (BitConverter.SingleToInt32Bits 6.5f))
+    assertEqual "26-param f32 return" (int64 (uint32 (BitConverter.SingleToInt32Bits 6.5f)))
+        (mixedBoundaryInstance.Invoke(2, wide26Args))
     // The exported caller precedes its private callee. Return only the high
     // word so narrowing either side of the internal link is observable.
     let wideForward =
@@ -3626,7 +3657,7 @@ let testExecution() =
     let mutable again : int32 -> int64 = int64
     use firstImport = importModule.Instantiate(fun i args ->
         assertEqual "callback ordinal" 0 i
-        if args.[0] = 0 then 42L else again (args.[0]-1))
+        if args.[0] = 0L then 42L else again (int args.[0] - 1))
     use secondImport = importModule.Instantiate(fun _ args -> firstImport.Invoke(1, [|int64 args.[0]|]))
     again <- fun n -> secondImport.Invoke(1,[|int64 n|])
     assertEqual "nested cross-instance arguments" 46L (firstImport.Invoke(1,[|2|]))
@@ -3759,7 +3790,7 @@ let testExecution() =
     rejected "invalid table export index" (exposedTable "01" "00" "01")
     use wideTableModule = compile "exposed final i64 signature" (exposedTable "00" "00" "00")
     use wideTable = wideTableModule.Instantiate()
-    assertEqual "final table target accepts i64" 1 (wideTable.CallableSignature(0).I64ParameterMask)
+    assertEqual "final table target accepts i64" 1u (wideTable.CallableSignature(0).I64ParameterMask)
     wideTable.Invoke(0,[|Int64.MinValue|]) |> ignore
     use publicTableModule = compile "exported final table" (exposedTable "00" "00" "01")
     use publicTable = publicTableModule.Instantiate()
@@ -3770,7 +3801,7 @@ let testExecution() =
     assertEqual "null table slot" -1 (publicTable.TableFunction(2))
     expectCallTrap "table read bounds" WasmCompile.Trap.TableBounds (fun () -> publicTable.TableFunction(3))
     let tableSignature = publicTable.CallableSignature(1)
-    assertEqual "table callable signature" (2, 0, true)
+    assertEqual "table callable signature" (2, 0u, true)
         (tableSignature.Arity, tableSignature.F64ParameterMask, tableSignature.ReturnsI32)
     assertEqual "table-only function arguments" 42L (publicTable.Invoke(1, [|19; 42|]))
     rejectsArgument "overwritten target has no host entry" (fun () -> publicTable.Invoke(0, [|0|]) |> ignore)
@@ -3878,7 +3909,9 @@ let testExecution() =
         assertEqual (tier + " f64 trunc NaN") (Error WasmCompile.Trap.InvalidConversion) (truncOutcome tier Double.NaN)
         assertEqual (tier + " f64 trunc infinity") (Error WasmCompile.Trap.IntegerOverflow) (truncOutcome tier Double.PositiveInfinity)
         assertEqual (tier + " f64 trunc below minimum") (Error WasmCompile.Trap.IntegerOverflow) (truncOutcome tier -2147483649.0)
-    rejected "non-i32 float export" (binary [([], [0x7duy])] [0] false "f" 0 [[67uy;0uy;0uy;0uy;0uy]])
+    use f32ExportMod = compile "f32 export result" (binary [([], [0x7duy])] [0] false "f" 0 [[67uy;0uy;0uy;0x40uy;0x40uy]])
+    use f32ExportInst = f32ExportMod.Instantiate()
+    assertEqual "f32 export returns exact IEEE bits" (int64 (uint32 (BitConverter.SingleToInt32Bits 3.0f))) (f32ExportInst.Invoke(0, [||]))
     rejected "short float immediate" (conditional [68uy; 0uy; 0uy])
     printfn "PASS checked internal float execution"
     let liveBytes = Convert.FromHexString("0061736d0100000001060160017f017f03020100050401010101070902016d0200016600000a1801160041012000ac4220863700004101290000422088a70b")

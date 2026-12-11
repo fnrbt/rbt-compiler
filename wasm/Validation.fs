@@ -218,10 +218,10 @@ let private MaxControlNesting = 10000
 /// really bounds it.
 [<Literal>]
 let private MaxStack = 65536
-/// The JS boundary of this engine (WebAssembly.js) packs at most 16 arguments
+/// The JS boundary of this engine (WebAssembly.js) packs at most 32 arguments
 /// of an exported or imported function into its invocation packet.
 [<Literal>]
-let private MaxHostParameters = 16
+let private MaxHostParameters = 32
 
 /// What is decoded: a module to compile, or only checked (WebAssembly.validate).
 /// Both apply the same limits; only a module to compile is checked against the
@@ -760,7 +760,6 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             if op = 0x3fuy then
                 push I32; emit MemorySize
             else
-                if mode.Emits && memoryExported then reject "memory.grow is not supported on exported Wasm memory"
                 usesMemoryGrow <- true
                 unary I32 I32 MemoryGrow
         | 0x10uy ->
@@ -980,23 +979,30 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
 let private checkHostArity (signature: FuncType) =
     if signature.Params.Length > MaxHostParameters then reject (sprintf "A Wasm function called across the JS boundary may have at most %d parameters in this engine" MaxHostParameters)
 
-let private boundarySignature (signature: FuncType) =
+let internal boundarySignature (signature: FuncType) =
     checkHostArity signature
     let result =
         match signature.Results with
         | [] -> ValueNone
         | [I32] -> ValueSome I32
         | [I64] -> ValueSome I64
-        | _ -> reject "Only i32 and i64 results of an exported Wasm function are supported by this engine"
-    let mutable i64Mask = 0
-    let mutable mask = 0
+        | [F32] -> ValueSome F32
+        | [F64] -> ValueSome F64
+        | _ -> reject "Only single numeric results of an exported Wasm function are supported by this engine"
+    let mutable f32Mask = 0u
+    let mutable f64Mask = 0u
+    let mutable i64Mask = 0u
     signature.Params |> List.iteri (fun i t ->
         match t with
         | I32 -> ()
-        | I64 -> i64Mask <- i64Mask ||| (1 <<< i)
-        | F64 -> mask <- mask ||| (1 <<< i)
-        | _ -> reject "Only i32, i64 and f64 parameters of an exported Wasm function are supported by this engine")
-    { Arity = signature.Params.Length; F64ParameterMask = mask; I64ParameterMask = i64Mask; Result = result }
+        | I64 -> i64Mask <- i64Mask ||| (1u <<< i)
+        | F32 -> f32Mask <- f32Mask ||| (1u <<< i)
+        | F64 -> f64Mask <- f64Mask ||| (1u <<< i))
+    { Arity = signature.Params.Length
+      F32ParameterMask = f32Mask
+      F64ParameterMask = f64Mask
+      I64ParameterMask = i64Mask
+      Result = result }
 
 let private decode (mode: DecodeMode) (data: byte[]) =
     if isNull data then reject "Null Wasm input"
@@ -1054,11 +1060,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 let signature = types.[ti]
                 if mode.Emits then
                     // Implementation limits of this engine's JS import packet.
-                    checkHostArity signature
-                    if List.exists ((<>) I32) signature.Params then reject "Only i32 Wasm import parameters are supported by this engine"
-                    match signature.Results with
-                    | [] | [I32] | [F64] -> ()
-                    | _ -> reject "Only i32 and f64 Wasm import results are supported by this engine"
+                    ignore (boundarySignature signature)
                 functionTypes.[index] <- ti
                 { Module = moduleName; Name = name; Desc = ImportFunc ti })
         | 3 ->
@@ -1146,7 +1148,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
-    let callable = Array.create functionTypes.Length { Arity = -1; F64ParameterMask = 0; I64ParameterMask = 0; Result = ValueNone }
+    let callable = Array.create functionTypes.Length { Arity = -1; F32ParameterMask = 0u; F64ParameterMask = 0u; I64ParameterMask = 0u; Result = ValueNone }
     let expose index =
         if mode.Emits && callable.[index].Arity < 0 then
             callable.[index] <- boundarySignature types.[functionTypes.[index]]

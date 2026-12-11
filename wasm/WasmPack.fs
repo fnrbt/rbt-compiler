@@ -20,6 +20,12 @@ let addressBuiltinName = "wasm_checked_address"
 // nonzero static offset can exceed u32 and must not be truncated there.
 let inBoundsBaseBuiltinName = "wasm_checked_in_bounds_base"
 let addressBaseBuiltinName = "wasm_checked_address_base"
+// Leaf functions over non-exported linear memory hoist base/length once at entry.
+let inBoundsCachedBuiltinName = "wasm_checked_in_bounds_cached"
+let inBoundsBaseCachedBuiltinName = "wasm_checked_in_bounds_base_cached"
+let addressCachedBuiltinName = "wasm_checked_address_cached"
+let addressBaseCachedBuiltinName = "wasm_checked_address_base_cached"
+let chargeFuelBuiltinName = "wasm_charge_fuel"
 
 // MOV eax,eax discards the upper half of an i32 operand before the 64-bit
 // static offset is added. ADD r64,imm32 sign-extends, so large u32 offsets
@@ -111,6 +117,121 @@ let private address baseIsI32 =
     checkedInline
         (if baseIsI32 then addressBaseBuiltinName else addressBuiltinName)
         (emitAddress baseIsI32) false
+
+let private emitInBoundsCachedCompare baseIsI32 ctx = function
+    | [memLen; effective; Lit width]
+        when width = 1L || width = 2L || width = 4L || width = 8L ->
+        Some (seqList [
+            loadAtomTo ctx memLen Reg.RDX
+            loadAtomTo ctx effective Reg.RCX
+            if baseIsI32 then Instr [| 0x89uy; 0xC9uy |] // mov ecx,ecx
+            Instr(X64.addImmBest Reg.RCX (int32 width))
+            Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
+        ])
+    | _ -> invalidOp "Invalid cached Wasm bounds-check operands"
+
+let private emitInBoundsCached baseIsI32 (args: InlineEmitArgs) =
+    emitInBoundsCachedCompare baseIsI32 args.Ctx args.Args
+    |> Option.map (fun compare ->
+        seqList [
+            compare
+            Instr(setbe Reg.RAX)
+            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax,al
+        ])
+
+let private emitInBoundsCachedBranch baseIsI32 ctx args =
+    emitInBoundsCachedCompare baseIsI32 ctx args
+    |> Option.map (fun compare -> compare, Js.Asm.BackendInterface.Cond.CFlagsBelowEqual)
+
+let private inBoundsCached baseIsI32 =
+    { checkedInline
+          (if baseIsI32 then inBoundsBaseCachedBuiltinName else inBoundsCachedBuiltinName)
+          (emitInBoundsCached baseIsI32) true with
+        EmitBranch = emitInBoundsCachedBranch baseIsI32
+        IsInlineOnly = (function [_; _; Lit _] -> true | _ -> false) }
+
+let private emitAddressCached baseIsI32 (args: InlineEmitArgs) =
+    match args.Args with
+    | [memBase; effective] ->
+        Some (seqList [
+            loadAtomTo args.Ctx memBase Reg.RDX
+            loadAtomTo args.Ctx effective Reg.RAX
+            if baseIsI32 then Instr [| 0x89uy; 0xC0uy |] // mov eax,eax
+            Instr(leaRegSib Reg.RAX Reg.RDX Reg.RAX 1)
+        ])
+    | _ -> invalidOp "Invalid cached Wasm backing-address operands"
+
+let private addressCached baseIsI32 =
+    { checkedInline
+          (if baseIsI32 then addressBaseCachedBuiltinName else addressCachedBuiltinName)
+          (emitAddressCached baseIsI32) false with
+        IsInlineOnly = (function [_; _] -> true | _ -> false) }
+
+let private emitChargeFuelCore ctx instance (displacement: int64) =
+    let leaDec = [| 0x48uy; 0x8Duy; 0x48uy; 0xFFuy |] // lea rcx, [rax - 1]
+    let store = movMemDisp8Reg Reg.RDX (int8 displacement) Reg.RCX
+    let skip = [| 0x74uy; byte (leaDec.Length + store.Length) |] // je short +skip
+    seqList [
+        loadAtomTo ctx instance Reg.RDX
+        Instr(movRegMemDisp8 Reg.RAX Reg.RDX (int8 displacement))
+        Instr(X64.testRegReg Reg.RAX Reg.RAX)
+        Instr skip
+        Instr leaDec
+        Instr store
+    ]
+
+let private emitChargeFuel (args: InlineEmitArgs) =
+    match args.Args with
+    | [instance; Lit displacement] when displacement >= -128L && displacement <= 127L ->
+        Some (seqList [
+            emitChargeFuelCore args.Ctx instance displacement
+            Instr(X64.testRegReg Reg.RAX Reg.RAX)
+            Instr [| 0x0Fuy; 0x95uy; 0xC0uy |] // setne al
+            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax, al
+        ])
+    | _ -> invalidOp "Invalid Wasm fuel-charge operands"
+
+let private emitChargeFuelBranch ctx = function
+    | [instance; Lit displacement] when displacement >= -128L && displacement <= 127L ->
+        Some (emitChargeFuelCore ctx instance displacement, Js.Asm.BackendInterface.Cond.CNotZero Reg.RAX)
+    | _ -> invalidOp "Invalid Wasm fuel-charge operands"
+
+let private chargeFuelInline : InlineBuiltin =
+    { checkedInline chargeFuelBuiltinName emitChargeFuel true with
+        EmitBranch = emitChargeFuelBranch
+        IsInlineOnly = (function [_; Lit _] -> true | _ -> false) }
+
+let storeCachedBuiltinName widthBytes =
+    match widthBytes with
+    | 1 -> "wasm_tagged_store_1_cached"
+    | 2 -> "wasm_tagged_store_2_cached"
+    | 4 -> "wasm_tagged_store_4_cached"
+    | 8 -> "wasm_tagged_store_8_cached"
+    | _ -> invalidArg (nameof widthBytes) "Unsupported tagged Wasm store width"
+
+let loadCachedBuiltinName widthBytes =
+    match widthBytes with
+    | 1 -> "wasm_tagged_load_1_cached"
+    | 2 -> "wasm_tagged_load_2_cached"
+    | 4 -> "wasm_tagged_load_4_cached"
+    | 8 -> "wasm_tagged_load_8_cached"
+    | _ -> invalidArg (nameof widthBytes) "Unsupported tagged Wasm load width"
+
+let loadBaseCachedBuiltinName widthBytes =
+    match widthBytes with
+    | 1 -> "wasm_tagged_load_1_base_cached"
+    | 2 -> "wasm_tagged_load_2_base_cached"
+    | 4 -> "wasm_tagged_load_4_base_cached"
+    | 8 -> "wasm_tagged_load_8_base_cached"
+    | _ -> invalidArg (nameof widthBytes) "Unsupported tagged Wasm load width"
+
+let storeBaseCachedBuiltinName widthBytes =
+    match widthBytes with
+    | 1 -> "wasm_tagged_store_1_base_cached"
+    | 2 -> "wasm_tagged_store_2_base_cached"
+    | 4 -> "wasm_tagged_store_4_base_cached"
+    | 8 -> "wasm_tagged_store_8_base_cached"
+    | _ -> invalidArg (nameof widthBytes) "Unsupported tagged Wasm store width"
 
 let storeBuiltinName widthBytes =
     match widthBytes with
@@ -305,6 +426,64 @@ let private load baseIsI32 widthBytes : InlineBuiltin =
       Allocates = false
       CallSafepoint = (fun _ _ -> Some false) }
 
+let private emitTaggedAddressCached baseIsI32 ctx memBase effective =
+    seqList [
+        loadAtomTo ctx memBase Reg.RAX
+        loadAtomTo ctx effective Reg.RCX
+        if baseIsI32 then Instr [| 0x89uy; 0xC9uy |] // mov ecx,ecx
+        Instr(leaRegSib Reg.RAX Reg.RAX Reg.RCX 4)
+    ]
+
+let private emitLoadCached baseIsI32 (tail: byte[]) (args: InlineEmitArgs) =
+    match args.Args with
+    | [memBase; effective] ->
+        Some (seqList [
+            emitTaggedAddressCached baseIsI32 args.Ctx memBase effective
+            Instr tail
+        ])
+    | _ -> invalidOp "Invalid cached tagged Wasm load operands"
+
+let private emitStoreCached baseIsI32 (tail: byte[]) writeResult (args: InlineEmitArgs) =
+    match args.Args with
+    | [memBase; effective; value] ->
+        Some (seqList [
+            yield loadAtomTo args.Ctx value Reg.RDX
+            yield emitTaggedAddressCached baseIsI32 args.Ctx memBase effective
+            yield Instr tail
+            if writeResult then yield Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+        ])
+    | _ -> invalidOp "Invalid cached tagged Wasm store operands"
+
+let private storeCached baseIsI32 widthBytes : InlineBuiltin =
+    let tail = taggedStoreTail widthBytes
+    { Name = (if baseIsI32 then storeBaseCachedBuiltinName widthBytes else storeCachedBuiltinName widthBytes)
+      IsPrefix = false
+      Emit = emitStoreCached baseIsI32 tail true
+      EmitEffectOnly = emitStoreCached baseIsI32 tail false
+      EmitBranch = (fun _ _ -> None)
+      IsInlineOnly = (function [_; _; _] -> true | _ -> false)
+      ReturnsScalarBool = false
+      AsciiPredicate = None
+      StringLitPredicate = None
+      NeverSafepoints = true
+      Allocates = false
+      CallSafepoint = (fun _ _ -> Some false) }
+
+let private loadCached baseIsI32 widthBytes : InlineBuiltin =
+    let tail = taggedLoadTail widthBytes
+    { Name = (if baseIsI32 then loadBaseCachedBuiltinName widthBytes else loadCachedBuiltinName widthBytes)
+      IsPrefix = false
+      Emit = emitLoadCached baseIsI32 tail
+      EmitEffectOnly = emitLoadCached baseIsI32 tail
+      EmitBranch = (fun _ _ -> None)
+      IsInlineOnly = (function [_; _] -> true | _ -> false)
+      ReturnsScalarBool = false
+      AsciiPredicate = None
+      StringLitPredicate = None
+      NeverSafepoints = true
+      Allocates = false
+      CallSafepoint = (fun _ _ -> Some false) }
+
 let pack : Backend.LanguagePack =
     { Backend.generic with
         Name = "wasm"
@@ -316,33 +495,42 @@ let pack : Backend.LanguagePack =
                         LinearCse = true }
               // Both instance fields are mutable. Never CSE or hoist these
               // reads across calls or growth, even with identical operands.
-              for name in [ inBoundsBuiltinName; inBoundsBaseBuiltinName ] do
+              for name in [ inBoundsBuiltinName; inBoundsBaseBuiltinName; inBoundsCachedBuiltinName; inBoundsBaseCachedBuiltinName; chargeFuelBuiltinName ] do
                 yield name,
                     { packBuiltinFactsOf SemanticDomains.WasmSemantics with
                         Result = ResultIsNonRoot }
-              for name in [ addressBuiltinName; addressBaseBuiltinName ] do
+              for name in [ addressBuiltinName; addressBaseBuiltinName; addressCachedBuiltinName; addressBaseCachedBuiltinName ] do
                 yield name,
                     { packBuiltinFactsOf SemanticDomains.WasmSemantics with
                         Result = ResultIsRawAddress }
               for widthBytes in [ 1; 2; 4; 8 ] do
                 for baseIsI32 in [ false; true ] do
-                    yield (if baseIsI32 then storeBaseBuiltinName widthBytes else storeBuiltinName widthBytes),
-                          { packBuiltinFactsOf SemanticDomains.WasmSemantics with
-                              Result = ResultIsNonRoot
-                              DummyResult = true
-                              DirectInlineEffect = true }
+                    for name in [ (if baseIsI32 then storeBaseBuiltinName widthBytes else storeBuiltinName widthBytes)
+                                  (if baseIsI32 then storeBaseCachedBuiltinName widthBytes else storeCachedBuiltinName widthBytes) ] do
+                        yield name,
+                              { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                                  Result = ResultIsNonRoot
+                                  DummyResult = true
+                                  DirectInlineEffect = true }
                     // A load depends on mutable memory. Keep CSE and direct-inline
                     // effect flags false so writes, imports and growth remain ordered.
-                    yield (if baseIsI32 then loadBaseBuiltinName widthBytes else loadBuiltinName widthBytes),
-                          { packBuiltinFactsOf SemanticDomains.WasmSemantics with
-                              Result = ResultIsNonRoot } ]
+                    for name in [ (if baseIsI32 then loadBaseBuiltinName widthBytes else loadBuiltinName widthBytes)
+                                  (if baseIsI32 then loadBaseCachedBuiltinName widthBytes else loadCachedBuiltinName widthBytes) ] do
+                        yield name,
+                              { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                                  Result = ResultIsNonRoot } ]
         InlineBuiltins =
             [ yield effective
+              yield chargeFuelInline
               for baseIsI32 in [ false; true ] do
                 yield inBounds baseIsI32
+                yield inBoundsCached baseIsI32
                 yield address baseIsI32
+                yield addressCached baseIsI32
                 for widthBytes in [ 1; 2; 4; 8 ] do
                     yield store baseIsI32 widthBytes
-                    yield load baseIsI32 widthBytes ] }
+                    yield storeCached baseIsI32 widthBytes
+                    yield load baseIsI32 widthBytes
+                    yield loadCached baseIsI32 widthBytes ] }
 
 let install () = Backend.install pack

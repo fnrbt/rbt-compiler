@@ -7,10 +7,12 @@ open WasmEngine.Ast
 [<Struct>]
 type CallableSignature =
     { Arity: int
-      F64ParameterMask: int
-      I64ParameterMask: int
+      F32ParameterMask: uint32
+      F64ParameterMask: uint32
+      I64ParameterMask: uint32
       Result: ValType voption }
     member s.ReturnsI32 = s.Result = ValueSome I32
+    member s.ReturnsF32 = s.Result = ValueSome F32
 
 /// One shared operand-stack cell. Cell indices are 1-based; 0 is the empty
 /// stack. A cell's Parent is always a smaller index, so a stack is a shared

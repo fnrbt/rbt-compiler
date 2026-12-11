@@ -543,6 +543,8 @@ type private EmitState =
       /// Set when this body actually enters a `call_indirect`; gating keeps the
       /// three indirect trap stubs out of bodies that cannot reach them.
       mutable IndirectUsed: bool
+      /// Import-trampoline call sites emitted inside this body (exported memory.grow).
+      Patches: ResizeArray<BaselinePatch>
       /// Opt-in tiering plan for this body; ValueNone emits ordinary bytes.
       Hot: HotEmit voption }
 
@@ -660,28 +662,51 @@ let private emitMemorySize (state: EmitState) =
 /// instantiation, so the newly visible suffix is zero even if a later access in
 /// this same invocation traps.
 let private emitMemoryGrow (state: EmitState) =
-    let maxPages = state.Ctx.Memory.MaxPages
-    if state.Ctx.Memory.Tagged then reject "memory.grow on exported Wasm memory is not admitted"
-    let fail = newLabel state "grow_fail"
-    let doneLabel = newLabel state "grow_done"
-    let chunk = state.Ctx.Chunk
-    flushAll state.Ctx
-    // RAX keeps the previous page count to return on success.
-    emitCurrentPages chunk state.CacheMem
-    loadRaw32 state.Ctx Reg.RCX (state.Ctx.Depth - 1)
-    chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-    chunk.Emit(X64.addRegReg Reg.RDX Reg.RCX)
-    chunk.Emit(X64.cmpImm32 Reg.RDX (int32 maxPages))
-    chunk.Jump(jaRel32 (), fail)
-    chunk.Emit(X64.shlImm Reg.RDX 16)
-    chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset) Reg.RDX)
-    if state.CacheMem then chunk.Emit(X64.movRegReg Reg.R13 Reg.RDX)
-    chunk.Jump(X64.jmpRel32 0, doneLabel)
-    chunk.Label fail
-    chunk.Emit(X64.movImm32 Reg.RAX 0xFFFFFFFFu)
-    chunk.Label doneLabel
-    popN state.Ctx 1
-    pushRax state.Ctx I32
+    if state.Ctx.Memory.Tagged then
+        let chunk = state.Ctx.Chunk
+        flushAll state.Ctx
+        chunk.Emit(movRegMemDisp8 Reg.R9 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.ArgsOffset))
+        chunk.Emit(X64.movImm64 Reg.RAX 0xFFFFFFFFFFFFFFFFUL)
+        chunk.Emit(movMemDisp32Reg Reg.R9 0 Reg.RAX)
+        loadRaw32 state.Ctx Reg.R10 (state.Ctx.Depth - 1)
+        chunk.Emit(movMemDisp32Reg Reg.R9 8 Reg.R10)
+        chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBP 32y)
+        chunk.Emit(X64.subImmBest Reg.R10 1)
+        chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.DepthOffset) Reg.R10)
+        chunk.Emit(X64.push Reg.RBX)
+        let patchOffset = chunk.Position
+        chunk.Emit(X64.movImm64 Reg.RAX 2UL)
+        chunk.Emit(X64.callReg Reg.RAX)
+        chunk.Emit(X64.addImm32 Reg.RSP 8)
+        state.Patches.Add(struct (patchOffset, 2L))
+        chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
+        chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
+        chunk.Emit(testRegReg Reg.R11 Reg.R11)
+        chunk.Jump(X64.jneRel32 0, "trapPropagate")
+        popN state.Ctx 1
+        pushRax state.Ctx I32
+    else
+        let maxPages = state.Ctx.Memory.MaxPages
+        let fail = newLabel state "grow_fail"
+        let doneLabel = newLabel state "grow_done"
+        let chunk = state.Ctx.Chunk
+        flushAll state.Ctx
+        // RAX keeps the previous page count to return on success.
+        emitCurrentPages chunk state.CacheMem
+        loadRaw32 state.Ctx Reg.RCX (state.Ctx.Depth - 1)
+        chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        chunk.Emit(X64.addRegReg Reg.RDX Reg.RCX)
+        chunk.Emit(X64.cmpImm32 Reg.RDX (int32 maxPages))
+        chunk.Jump(jaRel32 (), fail)
+        chunk.Emit(X64.shlImm Reg.RDX 16)
+        chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset) Reg.RDX)
+        if state.CacheMem then chunk.Emit(X64.movRegReg Reg.R13 Reg.RDX)
+        chunk.Jump(X64.jmpRel32 0, doneLabel)
+        chunk.Label fail
+        chunk.Emit(X64.movImm32 Reg.RAX 0xFFFFFFFFu)
+        chunk.Label doneLabel
+        popN state.Ctx 1
+        pushRax state.Ctx I32
 
 // The address stays in RAX for the successful access. Compare the length
 // in memory against the exclusive end in RCX, so JB still takes the trap.
@@ -1581,6 +1606,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
           Frames = Array.zeroCreate<FrameInfo> 16
           NextLabel = 0
           IndirectUsed = false
+          Patches = ResizeArray()
           Hot = hot }
     // One real body, under the checked internal convention. Host callers and
     // every direct caller reach this same code through the descriptor table.
@@ -1644,7 +1670,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
             if not (labels.ContainsKey "main") then reject "baseline entry labels were not emitted"
             labels.["main"]
         | ValueNone -> labels.["body"]
-    struct (bytes, labels.["body"], main, [||])
+    struct (bytes, labels.["body"], main, state.Patches.ToArray())
 
 // ============================================================================
 // Module admission

@@ -1003,7 +1003,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            entries: CompiledFunc[],
                            exports: ExportDescriptor[],
                            signatures: CallableSignature[],
-                           imports: struct (string * string * int * Wasm.ValType voption)[],
+                           imports: struct (string * string * CallableSignature)[],
+                           usesMemoryGrow: bool,
                            initialMemoryBytes: int64,
                            memoryCapacityBytes: int64,
                            initialGlobals: int64[],
@@ -1071,8 +1072,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
     do
         for signature in signatures do
             argumentSlots <- max argumentSlots (signature.Arity + 1)
-        for struct (_, _, arity, _) in imports do
-            argumentSlots <- max argumentSlots (arity + 1)
+        for struct (_, _, signature) in imports do
+            argumentSlots <- max argumentSlots (signature.Arity + 1)
         // OSR snapshots use the invocation packet, so it must hold the
         // largest locals-plus-header-prefix state of any admitted loop.
         argumentSlots <- max argumentSlots argumentReserve
@@ -1081,6 +1082,9 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
             | ExportDescriptor.Function _ -> ()
             | ExportDescriptor.Table _ -> exposedSlots <- Option.defaultValue Array.empty initialTable
             | ExportDescriptor.Memory _ -> exportedMemoryBytes <- ValueSome initialMemoryBytes
+    let usesExportedMemoryGrow = exportedMemoryBytes.IsSome && usesMemoryGrow
+    do
+        if usesExportedMemoryGrow then argumentSlots <- max argumentSlots 2
     let ownedMemoryBytes =
         if exportedMemoryBytes.IsSome then initialMemoryBytes * int64 sizeof<int32> else memoryCapacityBytes
     let dataFits =
@@ -1123,6 +1127,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
         if uint index >= uint exposedSlots.Length then raise (WasmTrap Trap.TableBounds)
         exposedSlots.[index]
     member _.ExportedMemoryBytes = exportedMemoryBytes
+    member _.UsesExportedMemoryGrow = usesExportedMemoryGrow
 
     // ========================================================================
     // Opt-in tier-up: shared table, speculative publication and witnesses
@@ -1352,7 +1357,7 @@ let private noBacking () : struct (nativeint * int) voption = ValueNone
 /// A borrowed backing is supplied only to initialization and to each native
 /// invocation. It may move between them; this instance never owns its address.
 type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nativeint * int) voption,
-                                 callback: (int -> int32[] -> int64) option) =
+                                 callback: (int -> int64[] -> int64) option) =
     let borrowed = initialBacking.IsSome
     let contextSize = Js.IR.RuntimeContextLayout.ContextSize
     let heapSize = 4096
@@ -1383,14 +1388,18 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
 
     // The stack slots referenced by this context belong to the current entry.
     // No exception may cross the generated code, including a failed refresh.
-    let invokeImport (host: int -> int32[] -> int64) (ctx: nativeint) =
+    let invokeImport (host: int -> int64[] -> int64) (ctx: nativeint) =
         try
             let args = Marshal.ReadIntPtr(ctx, InstanceLayout.ArgsOffset)
             let index = int (Marshal.ReadInt64(args))
-            let struct (_, _, arity, _) = code.ImportAt(index)
-            let argv = if arity = 0 then Array.empty else Array.zeroCreate<int32> arity
+            let arity =
+                if index = -1 && code.UsesExportedMemoryGrow then 1
+                else
+                    let struct (_, _, signature) = code.ImportAt(index)
+                    signature.Arity
+            let argv = if arity = 0 then Array.empty else Array.zeroCreate<int64> arity
             for i = 0 to arity - 1 do
-                argv.[i] <- Marshal.ReadInt32(args, (i + 1) * 8)
+                argv.[i] <- Marshal.ReadInt64(args, (i + 1) * 8)
             if borrowed then Marshal.WriteInt64(memorySlot (), 0L)
             let parent = ImportChain.Context
             ImportChain.Context <- ctx
@@ -1417,6 +1426,10 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             match callback with
             | Some host when not (isNull (box host)) -> bridge <- CompiledFunc(invokeImport host)
             | _ -> invalidArg (nameof callback) "WebAssembly function imports require a callback"
+        elif code.UsesExportedMemoryGrow then
+            match callback with
+            | Some host when not (isNull (box host)) -> bridge <- CompiledFunc(invokeImport host)
+            | _ -> bridge <- CompiledFunc(fun _ -> -1L)
         if not code.TableFits then raise (WasmTrap Trap.TableBounds)
         if not code.DataFits then raise (WasmTrap Trap.OutOfBounds)
         match initialBacking with
@@ -1559,7 +1572,9 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 if not (isNull callbackError) then
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(callbackError)
                 checkTrap (Marshal.ReadInt64(trap))
-                if signature.ReturnsI32 then int64 (int32 result) else result
+                if signature.ReturnsI32 then int64 (int32 result)
+                elif signature.ReturnsF32 then int64 (uint32 result)
+                else result
             finally
                 if parent <> 0n && context <> parent then
                     // Return only the unspent work/fuel, including on trap. The
@@ -1614,8 +1629,7 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                 match import.Desc with
                 | Wasm.ImportFunc typeIndex ->
                     let signature = types.[typeIndex]
-                    let result = match signature.Results with [] -> ValueNone | t :: _ -> ValueSome t
-                    struct (import.Module, import.Name, signature.Params.Length, result)
+                    struct (import.Module, import.Name, WasmEngine.Validation.boundarySignature signature)
                 | _ -> invalidOp "Validated WebAssembly import is not a function")
             |> List.toArray
         let memoryCapacityBytes =
@@ -1693,9 +1707,9 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                 | None ->
                     // Import units call the same hand-assembled trampoline as
                     // the checked tier, so materialize it only when this module
-                    // has imports. The lazy keeps its region alive.
+                    // has imports or exported memory.grow. The lazy keeps its region alive.
                     let importAddr =
-                        if module'.Imports.IsEmpty then 0L
+                        if module'.Imports.IsEmpty && not (validated.UsesMemoryGrow && Array.exists (function ExportDescriptor.Memory _ -> true | _ -> false) exports) then 0L
                         else
                             let _, _, _, bridge = checkedBuiltins.Value
                             bridge
@@ -1744,7 +1758,7 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                     Marshal.WriteInt64(descriptors, i * 16 + 8, int64 typeIds.[i])
                     if exposed then
                         entries.[i] <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(baseAddr + nativeint main)
-            CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, imports,
+            CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, imports, validated.UsesMemoryGrow,
                          initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData,
                          WasmEngine.Validation.initialTable validated, tierLabel,
                          sites, hot, (if hot.IsSome then Some validated else None),
@@ -1768,6 +1782,7 @@ type CompiledModule internal (code: CompiledCode) =
     member _.ImportCount = code.ImportCount
     member _.ImportAt(index: int) = code.ImportAt(index)
     member _.ExportedMemoryBytes = code.ExportedMemoryBytes
+    member _.UsesExportedMemoryGrow = code.UsesExportedMemoryGrow
     member _.OwnedMemoryBytes = code.OwnedMemoryBytes
     member _.TierUpMode = code.TierUpMode
     member _.TierPublicationCount = code.TierPublicationCount
@@ -1788,13 +1803,13 @@ type CompiledModule internal (code: CompiledCode) =
                 reraise())
 
     member this.Instantiate() = this.InstantiateCore(ValueNone, None)
-    member this.Instantiate(callback: int -> int32[] -> int64) = this.InstantiateCore(ValueNone, Some callback)
+    member this.Instantiate(callback: int -> int64[] -> int64) = this.InstantiateCore(ValueNone, Some callback)
 
     /// Initialize active segments in a fresh, zeroed JS backing store. byteLength
     /// is the number of int32 slots, not the physical size of the allocation.
     member this.Instantiate(words: nativeint, byteLength: int) =
         this.InstantiateCore(ValueSome(struct (words, byteLength)), None)
-    member this.Instantiate(words: nativeint, byteLength: int, callback: int -> int32[] -> int64) =
+    member this.Instantiate(words: nativeint, byteLength: int, callback: int -> int64[] -> int64) =
         this.InstantiateCore(ValueSome(struct (words, byteLength)), Some callback)
 
     interface System.IDisposable with
