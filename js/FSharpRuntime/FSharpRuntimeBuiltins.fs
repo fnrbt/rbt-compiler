@@ -1964,7 +1964,41 @@ let private defineAll () =
                     j <- j + 1L
                 Str.finish out
 
-        let fsharp_string_ordinal_ignore_case_fold (str: Val) = fsharp_dotnet_string_case str 2L
+        // ASCII fast path of fsharp_string_ordinal_ignore_case_fold: identical to ToUpperInvariant on
+        // ASCII (< 0x80), returning `str` unchanged without allocation when no ASCII lowercase letter
+        // is present; non-ASCII strings fall back to fsharp_dotnet_string_case mode 2.
+        let fsharp_string_ordinal_ignore_case_fold (str: Val) =
+            let s0 = Str.open_ str
+            let len = Str.length s0
+            let mutable wide = 0L
+            let mutable change = 0L
+            let mutable i = 0L
+            while i + 4L <= len do
+                let w = load64i (s0 + 4L + i * 2L)
+                wide <- wide ||| (w &&& 0xFF80FF80FF80FF80L)
+                change <- change ||| ((w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L)
+                i <- i + 4L
+            while i < len do
+                let ch = Str.get s0 i
+                if ch >= 0x80L then wide <- 1L
+                elif ch >= 97L && ch <= 122L then change <- 1L
+                i <- i + 1L
+            if wide <> 0L then fsharp_dotnet_string_case str 2L
+            elif change = 0L then str
+            else
+                let out = Str.create len
+                let s = Str.open_ str
+                let mutable j = 0L
+                while j + 4L <= len do
+                    let w = load64i (s + 4L + j * 2L)
+                    let m = (w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L
+                    store64i (out + 4L + j * 2L) (w &&& ~~~(m >>> 2)) |> ignore
+                    j <- j + 4L
+                while j < len do
+                    let ch = Str.get s j
+                    Str.set out j (if ch >= 97L && ch <= 122L then ch - 32L else ch)
+                    j <- j + 1L
+                Str.finish out
 
         // String.Trim (mode 3) / TrimStart (1) / TrimEnd (2): Char.IsWhiteSpace at the ends.
         let fsharp_dotnet_string_trim (str: Val) (mode: int64) =
