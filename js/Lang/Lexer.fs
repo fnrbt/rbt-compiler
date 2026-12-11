@@ -361,58 +361,140 @@ let private processEscape state (sb: StringBuilder) (escaped: char) =
 /// Read a string
 let private readString state (quote: char) =
     advance state |> ignore  // Opening quote
-    let sb = StringBuilder()
-    while not (atEnd state) && peek state <> quote do
-        let c = advance state
-        if c = '\\' && not (atEnd state) then
-            let escaped = advance state
-            processEscape state sb escaped
+    let contentStart = state.Pos
+    let input = state.Input
+    let limit = state.Limit
+    let mutable p = contentStart
+    let mutable line = state.Line
+    let mutable col = state.Column
+    let mutable hasEscape = false
+    let mutable scanning = true
+    while scanning && p < limit do
+        let c = input.[p]
+        if c = quote then
+            scanning <- false
+        elif c = '\\' then
+            hasEscape <- true
+            scanning <- false
         else
-            sb.Append(c) |> ignore
-    if atEnd state then
-        failwith "Unterminated string"
-    advance state |> ignore  // Closing quote
-    TString (sb.ToString())
+            if c = '\n' then
+                line <- line + 1
+                col <- 1
+            else
+                col <- col + 1
+            p <- p + 1
+    if not hasEscape then
+        if p >= limit then
+            failwith "Unterminated string"
+        let s = input.Substring(contentStart, p - contentStart)
+        state.Pos <- p + 1
+        state.Line <- line
+        state.Column <- col + 1
+        TString s
+    else
+        let sb = StringBuilder(p - contentStart + 16)
+        sb.Append(input, contentStart, p - contentStart) |> ignore
+        state.Pos <- p
+        state.Line <- line
+        state.Column <- col
+        while not (atEnd state) && peek state <> quote do
+            let c = advance state
+            if c = '\\' && not (atEnd state) then
+                let escaped = advance state
+                processEscape state sb escaped
+            else
+                sb.Append(c) |> ignore
+        if atEnd state then
+            failwith "Unterminated string"
+        advance state |> ignore  // Closing quote
+        TString (sb.ToString())
 
 /// Read a template literal segment (after ` or after })
 /// Returns either TTemplateNoSub, TTemplateHead, TTemplateMiddle, or TTemplateTail
 let private readTemplateSegment state (isHead: bool) =
-    let sb = StringBuilder()      // cooked (escape-processed)
-    let rawSb = StringBuilder()   // raw (original source text)
+    let contentStart = state.Pos
+    let input = state.Input
+    let limit = state.Limit
+    let mutable p = contentStart
+    let mutable line = state.Line
+    let mutable col = state.Column
     let mutable foundInterp = false
-    while not (atEnd state) && peek state <> '`' && not foundInterp do
-        let c = peek state
-        if c = '$' && peekNext state = '{' then
-            advance state |> ignore  // $
-            advance state |> ignore  // {
+    let mutable hasEscape = false
+    let mutable scanning = true
+    while scanning && p < limit do
+        let c = input.[p]
+        if c = '`' then
+            scanning <- false
+        elif c = '$' && p + 1 < limit && input.[p + 1] = '{' then
             foundInterp <- true
+            scanning <- false
         elif c = '\\' then
-            advance state |> ignore  // backslash
-            rawSb.Append('\\') |> ignore
-            if not (atEnd state) then
-                let posBeforeEscape = state.Pos
-                let escaped = advance state
-                processEscape state sb escaped
-                // Capture all consumed chars (escape char + any digits) for raw string
-                let rawEscaped = state.Input.[posBeforeEscape .. state.Pos - 1]
-                rawSb.Append(rawEscaped) |> ignore
+            hasEscape <- true
+            scanning <- false
         else
-            let ch = advance state
-            sb.Append(ch) |> ignore
-            rawSb.Append(ch) |> ignore
-    let text = sb.ToString()
-    let rawText = rawSb.ToString()
-    if foundInterp then
-        // Push brace depth tracking for this template interpolation
-        state.TemplateBraceDepth.Push(0)
-        if isHead then TTemplateHead(text, rawText)
-        else TTemplateMiddle(text, rawText)
+            if c = '\n' then
+                line <- line + 1
+                col <- 1
+            else
+                col <- col + 1
+            p <- p + 1
+    if not hasEscape then
+        let text = input.Substring(contentStart, p - contentStart)
+        if foundInterp then
+            state.Pos <- p + 2
+            state.Line <- line
+            state.Column <- col + 2
+            state.TemplateBraceDepth.Push(0)
+            if isHead then TTemplateHead(text, text)
+            else TTemplateMiddle(text, text)
+        else
+            if p >= limit then failwith "Unterminated template literal"
+            state.Pos <- p + 1
+            state.Line <- line
+            state.Column <- col + 1
+            if isHead then TTemplateNoSub(text, text)
+            else TTemplateTail(text, text)
     else
-        // Must end with backtick
-        if atEnd state then failwith "Unterminated template literal"
-        advance state |> ignore  // consume closing `
-        if isHead then TTemplateNoSub(text, rawText)
-        else TTemplateTail(text, rawText)
+        let sb = StringBuilder(p - contentStart + 16)      // cooked (escape-processed)
+        let rawSb = StringBuilder(p - contentStart + 16)   // raw (original source text)
+        sb.Append(input, contentStart, p - contentStart) |> ignore
+        rawSb.Append(input, contentStart, p - contentStart) |> ignore
+        state.Pos <- p
+        state.Line <- line
+        state.Column <- col
+        let mutable foundEscapeInterp = false
+        while not (atEnd state) && peek state <> '`' && not foundEscapeInterp do
+            let c = peek state
+            if c = '$' && peekNext state = '{' then
+                advance state |> ignore  // $
+                advance state |> ignore  // {
+                foundEscapeInterp <- true
+            elif c = '\\' then
+                advance state |> ignore  // backslash
+                rawSb.Append('\\') |> ignore
+                if not (atEnd state) then
+                    let posBeforeEscape = state.Pos
+                    let escaped = advance state
+                    processEscape state sb escaped
+                    // Capture all consumed chars (escape char + any digits) for raw string
+                    rawSb.Append(state.Input, posBeforeEscape, state.Pos - posBeforeEscape) |> ignore
+            else
+                let ch = advance state
+                sb.Append(ch) |> ignore
+                rawSb.Append(ch) |> ignore
+        let text = sb.ToString()
+        let rawText = rawSb.ToString()
+        if foundEscapeInterp then
+            // Push brace depth tracking for this template interpolation
+            state.TemplateBraceDepth.Push(0)
+            if isHead then TTemplateHead(text, rawText)
+            else TTemplateMiddle(text, rawText)
+        else
+            // Must end with backtick
+            if atEnd state then failwith "Unterminated template literal"
+            advance state |> ignore  // consume closing `
+            if isHead then TTemplateNoSub(text, rawText)
+            else TTemplateTail(text, rawText)
 
 let private identToken ident =
     match ident with
@@ -463,6 +545,75 @@ let private identToken ident =
 // Immutable one-character tokens recur heavily in minified sources. No
 // interning table grows with input, and none of these lexemes is a keyword.
 let private asciiIdentifiers = Array.init 128 (fun i -> TIdent(string (char i)))
+
+let private asciiIdentPart =
+    Array.init 128 (fun i ->
+        let c = char i
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' || c = '$')
+
+let private identTokenSpan (span: ReadOnlySpan<char>) (input: string) (start: int) (len: int) : Token =
+    match len with
+    | 2 ->
+        if span.SequenceEqual("if".AsSpan()) then TIf
+        elif span.SequenceEqual("in".AsSpan()) then TIn
+        elif span.SequenceEqual("of".AsSpan()) then TOf
+        elif span.SequenceEqual("do".AsSpan()) then TDo
+        elif span.SequenceEqual("as".AsSpan()) then TAs
+        else TIdent (input.Substring(start, len))
+    | 3 ->
+        if span.SequenceEqual("var".AsSpan()) then TVar
+        elif span.SequenceEqual("let".AsSpan()) then TLet
+        elif span.SequenceEqual("for".AsSpan()) then TFor
+        elif span.SequenceEqual("new".AsSpan()) then TNew
+        elif span.SequenceEqual("try".AsSpan()) then TTry
+        else TIdent (input.Substring(start, len))
+    | 4 ->
+        if span.SequenceEqual("this".AsSpan()) then TThis
+        elif span.SequenceEqual("else".AsSpan()) then TElse
+        elif span.SequenceEqual("true".AsSpan()) then TTrue
+        elif span.SequenceEqual("null".AsSpan()) then TNull
+        elif span.SequenceEqual("void".AsSpan()) then TVoid
+        elif span.SequenceEqual("case".AsSpan()) then TCase
+        elif span.SequenceEqual("from".AsSpan()) then TFrom
+        else TIdent (input.Substring(start, len))
+    | 5 ->
+        if span.SequenceEqual("const".AsSpan()) then TConst
+        elif span.SequenceEqual("while".AsSpan()) then TWhile
+        elif span.SequenceEqual("false".AsSpan()) then TFalse
+        elif span.SequenceEqual("break".AsSpan()) then TBreak
+        elif span.SequenceEqual("throw".AsSpan()) then TThrow
+        elif span.SequenceEqual("catch".AsSpan()) then TCatch
+        elif span.SequenceEqual("async".AsSpan()) then TAsync
+        elif span.SequenceEqual("await".AsSpan()) then TAwait
+        elif span.SequenceEqual("yield".AsSpan()) then TYield
+        elif span.SequenceEqual("class".AsSpan()) then TClass
+        elif span.SequenceEqual("super".AsSpan()) then TSuper
+        else TIdent (input.Substring(start, len))
+    | 6 ->
+        if span.SequenceEqual("return".AsSpan()) then TReturn
+        elif span.SequenceEqual("typeof".AsSpan()) then TTypeOf
+        elif span.SequenceEqual("switch".AsSpan()) then TSwitch
+        elif span.SequenceEqual("static".AsSpan()) then TStatic
+        elif span.SequenceEqual("delete".AsSpan()) then TDelete
+        elif span.SequenceEqual("import".AsSpan()) then TImport
+        elif span.SequenceEqual("export".AsSpan()) then TExport
+        else TIdent (input.Substring(start, len))
+    | 7 ->
+        if span.SequenceEqual("finally".AsSpan()) then TFinally
+        elif span.SequenceEqual("default".AsSpan()) then TDefault
+        elif span.SequenceEqual("extends".AsSpan()) then TExtends
+        else TIdent (input.Substring(start, len))
+    | 8 ->
+        if span.SequenceEqual("function".AsSpan()) then TFunction
+        elif span.SequenceEqual("continue".AsSpan()) then TContinue
+        else TIdent (input.Substring(start, len))
+    | 9 ->
+        if span.SequenceEqual("undefined".AsSpan()) then TUndefined
+        else TIdent (input.Substring(start, len))
+    | 10 ->
+        if span.SequenceEqual("instanceof".AsSpan()) then TInstanceOf
+        else TIdent (input.Substring(start, len))
+    | _ -> TIdent (input.Substring(start, len))
 
 /// The IdentifierName characters from the lexer position (the first one is an
 /// IdentifierStartChar or a backslash): code points with ID_Start (the first) or
@@ -520,6 +671,32 @@ let private readIdentifierName state =
 /// Read an identifier or keyword
 let private readIdent state =
     let start = state.Pos
+    let input = state.Input
+    let limit = state.Limit
+    if start < limit && (let first = input.[start] in int first < 128 && first <> '\\') then
+        let first = input.[start]
+        let mutable p = start + 1
+        while p < limit && (let ch = input.[p] in int ch < 128 && asciiIdentPart.[int ch]) do
+            p <- p + 1
+        if p < limit && (input.[p] = '\\' || int input.[p] >= 128) then
+            let struct (name, escaped) = readIdentifierName state
+            if escaped = 0 then
+                if state.Pos - start = 1 && int input.[start] < asciiIdentifiers.Length then
+                    asciiIdentifiers.[int input.[start]]
+                else identToken name
+            elif escaped = 2 then TIdent name
+            else
+                match identToken name with
+                | TIdent _ | TLet | TAwait | TYield | TStatic | TUndefined as token -> token
+                | TAsync | TOf | TFrom | TAs -> TIdent name
+                | _ -> TIdent("\\" + name)
+        else
+            let len = p - start
+            state.Pos <- p
+            state.Column <- state.Column + len
+            if len = 1 then asciiIdentifiers.[int first]
+            else identTokenSpan (input.AsSpan(start, len)) input start len
+    else
     let struct (name, escaped) = readIdentifierName state
     if escaped = 0 then
         if state.Pos - start = 1 && int state.Input.[start] < asciiIdentifiers.Length then
@@ -781,7 +958,7 @@ let private tokenizeRange input start finish line column (children:Ast.DeferredB
     // Positions live inline, not in one managed object per token. Keep only the
     // exact-size result; the growable scratch must not retain lexeme strings.
     let pool = System.Buffers.ArrayPool<TokenInfo>.Shared
-    let mutable buffer = pool.Rent 32
+    let mutable buffer = pool.Rent (max 32 (min 65536 ((finish - start) / 2 + 8)))
     let mutable count = 0
     let add item =
         if count = buffer.Length then

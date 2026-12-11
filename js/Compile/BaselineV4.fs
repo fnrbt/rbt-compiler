@@ -228,6 +228,7 @@ and private FunctionLayout = {
     Children: FunctionLayout array
     ChildByFunction: System.Collections.Generic.Dictionary<FuncDef, FunctionLayout>
     NeedsEnv: bool
+    HasBodyDecls: bool
 }
 
 type ThreadedEmitter with
@@ -1113,6 +1114,24 @@ let private newNameHashSet () =
 let private emptyNameHashSet () =
     newNameHashSet()
 
+// Shared read-only empties for leaf/deferred nodes (must never be mutated).
+let private emptyReadOnlyHashSet = HashSet<string>(StringComparer.Ordinal)
+let private emptyReadOnlyEnvSlots = Dictionary<string, int>(StringComparer.Ordinal)
+let private emptyReadOnlyBindings = Dictionary<string, BindingRef>(StringComparer.Ordinal)
+let private emptyReadOnlyChildByFunction = Dictionary<FuncDef, FunctionLayout>(HashIdentity.Reference)
+let private emptyFunctionLayouts = Array.empty<FunctionLayout>
+
+let private isHeaderLocal (fn: FuncDef) (name: string) =
+    match fn.SelfBinding, fn.CalleeBinding, fn.RestParameter with
+    | Some s, _, _ when s = name -> true
+    | _, Some c, _ when c = name -> true
+    | _, _, Some r when r = name -> true
+    | _ ->
+        let rec loop = function
+            | [] -> false
+            | p :: rest -> p = name || loop rest
+        loop fn.Parameters
+
 let private differenceNameHashSet (left: HashSet<string>) (right: HashSet<string>) =
     let result = HashSet<string>(left, StringComparer.Ordinal)
     result.ExceptWith(right)
@@ -1172,12 +1191,15 @@ type private RawFunctionLayout = {
     UpwardRefs: HashSet<string>
     CapturedLocals: HashSet<string>
     Children: RawFunctionLayout array
+    IsDeferredStub: bool
+    HasBodyDecls: bool
 }
 [<Struct>]
 type private LayoutWork =
     | VisitLayout of RawFunctionLayout array * int * FuncDef option
     | FinishLayout of RawFunctionLayout
 
+let private emptyRawChildren = Array.empty<RawFunctionLayout>
 
 let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<string>) (body: Stmt list) =
     // Allocate the child array on entry; publish upward captures only on exit.
@@ -1187,31 +1209,57 @@ let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<
     while work.Count > 0 do
         match work.Pop() with
         | VisitLayout(target, slot, fnOpt) ->
-            let body = match fnOpt with Some fn -> fn.Body | None -> body
-            let childFns, refs, bodyDecls = collectLayoutBodyInfo body
-            let locals =
-                match fnOpt with
-                | None -> locals
-                | Some fn ->
-                    Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.SelfBinding
-                    Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.CalleeBinding
-                    for name in fn.Parameters do bodyDecls.Add name |> ignore
-                    Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.RestParameter
-                    bodyDecls
-            let directRefs = if fnOpt.IsNone && childFns.Length = 0 then emptyNameHashSet() else refs
-            let children = Array.zeroCreate childFns.Length
-            let upwardRefs = newNameHashSet()
-            for name in directRefs do
-                if not (locals.Contains name) then upwardRefs.Add name |> ignore
-            let node = {
-                Fn = fnOpt; Locals = locals; DirectRefs = directRefs
-                UpwardRefs = upwardRefs; CapturedLocals = newNameHashSet(); Children = children
-            }
-            target.[slot] <- node
-            if childFns.Length > 0 then
-                work.Push(FinishLayout node)
-                for i = childFns.Length - 1 downto 0 do
-                    work.Push(VisitLayout(children, i, Some childFns.[i]))
+            match fnOpt with
+            | Some fn when (match fn.Body with [SDeferredBody _] -> true | _ -> false) ->
+                let refs =
+                    match fn.Body with
+                    | [SDeferredBody(r, _)] -> r
+                    | _ -> []
+                let mutable upwardRefs = emptyReadOnlyHashSet
+                for name in refs do
+                    if not (isHeaderLocal fn name) then
+                        if obj.ReferenceEquals(upwardRefs, emptyReadOnlyHashSet) then
+                            upwardRefs <- newNameHashSet()
+                        upwardRefs.Add name |> ignore
+                target.[slot] <- {
+                    Fn = Some fn
+                    Locals = emptyReadOnlyHashSet
+                    DirectRefs = emptyReadOnlyHashSet
+                    UpwardRefs = upwardRefs
+                    CapturedLocals = emptyReadOnlyHashSet
+                    Children = emptyRawChildren
+                    IsDeferredStub = true
+                    HasBodyDecls = false
+                }
+            | _ ->
+                let body = match fnOpt with Some fn -> fn.Body | None -> body
+                let childFns, refs, bodyDecls = collectLayoutBodyInfo body
+                let hasBodyDecls = bodyDecls.Count > 0
+                let locals =
+                    match fnOpt with
+                    | None -> locals
+                    | Some fn ->
+                        Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.SelfBinding
+                        Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.CalleeBinding
+                        for name in fn.Parameters do bodyDecls.Add name |> ignore
+                        Option.iter (fun name -> bodyDecls.Add name |> ignore) fn.RestParameter
+                        bodyDecls
+                let directRefs = if fnOpt.IsNone && childFns.Length = 0 then emptyNameHashSet() else refs
+                let children = if childFns.Length = 0 then emptyRawChildren else Array.zeroCreate childFns.Length
+                let upwardRefs = newNameHashSet()
+                for name in directRefs do
+                    if not (locals.Contains name) then upwardRefs.Add name |> ignore
+                let captured = if childFns.Length = 0 then emptyReadOnlyHashSet else newNameHashSet()
+                let node = {
+                    Fn = fnOpt; Locals = locals; DirectRefs = directRefs
+                    UpwardRefs = upwardRefs; CapturedLocals = captured; Children = children
+                    IsDeferredStub = false; HasBodyDecls = hasBodyDecls
+                }
+                target.[slot] <- node
+                if childFns.Length > 0 then
+                    work.Push(FinishLayout node)
+                    for i = childFns.Length - 1 downto 0 do
+                        work.Push(VisitLayout(children, i, Some childFns.[i]))
         | FinishLayout node ->
             for child in node.Children do
                 for name in child.UpwardRefs do
@@ -1225,52 +1273,88 @@ let private buildFunctionLayouts tiering parentEnvs rootRaw =
     work.Push(struct (parentEnvs, rootRaw, root, 0, None))
     while work.Count > 0 do
         let struct (ancestors, raw, target, slot, parentIndex) = work.Pop()
-        let envSlots = System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
-        raw.CapturedLocals |> Seq.iteri (fun i name -> envSlots.[name] <- i)
-        let resolve name =
-            if raw.Locals.Contains name then
-                match envSlots.TryGetValue name with
-                | true, slot -> LocalEnv slot
-                | false, _ -> StackLocal
-            else
-                let rec find depth (envs: System.Collections.Generic.Dictionary<string, int> list) =
-                    match envs with
-                    | [] -> Global
-                    | env :: rest ->
-                        match env.TryGetValue name with
-                        | true, slot -> ParentEnv(depth, slot)
-                        | false, _ -> find (depth + 1) rest
-                let firstParentDepth = if raw.CapturedLocals.Count > 0 then 1 else 0
-                find firstParentDepth ancestors
-        let bindings = System.Collections.Generic.Dictionary<string, BindingRef>(StringComparer.Ordinal)
-        raw.DirectRefs |> Seq.iter (fun name -> bindings.[name] <- resolve name)
-        // Only functions that actually allocate an environment object appear
-        // in the runtime parent-env chain. No-env intermediate functions pass
-        // their current env pointer straight through to child closures, so
-        // counting an empty layout here shifts captured parent bindings by one
-        // depth and breaks nested callbacks.
-        let childAncestors =
-            if envSlots.Count > 0 then envSlots :: ancestors else ancestors
-        let children = Array.zeroCreate raw.Children.Length
-        let childByFunction = Dictionary<FuncDef, FunctionLayout>(HashIdentity.Reference)
-        let layout = {
-            Function = raw.Fn
-            Tiering = tiering
-            Locals = raw.Locals
-            CapturedLocals = raw.CapturedLocals
-            EnvSlots = envSlots
-            ParentEnvs = ancestors
-            Bindings = bindings
-            Children = children
-            ChildByFunction = childByFunction
-            NeedsEnv = envSlots.Count > 0
-        }
-        target.[slot] <- layout
-        match raw.Fn, parentIndex with
-        | Some fn, Some index -> index.[fn] <- layout
-        | _ -> ()
-        for i = raw.Children.Length - 1 downto 0 do
-            work.Push(struct (childAncestors, raw.Children.[i], children, i, Some childByFunction))
+        if raw.IsDeferredStub then
+            let layout = {
+                Function = raw.Fn
+                Tiering = tiering
+                Locals = emptyReadOnlyHashSet
+                CapturedLocals = emptyReadOnlyHashSet
+                EnvSlots = emptyReadOnlyEnvSlots
+                ParentEnvs = ancestors
+                Bindings = emptyReadOnlyBindings
+                Children = emptyFunctionLayouts
+                ChildByFunction = emptyReadOnlyChildByFunction
+                NeedsEnv = false
+                HasBodyDecls = false
+            }
+            target.[slot] <- layout
+            match raw.Fn, parentIndex with
+            | Some fn, Some index -> index.[fn] <- layout
+            | _ -> ()
+        else
+            let envSlots =
+                if raw.CapturedLocals.Count = 0 then emptyReadOnlyEnvSlots
+                else
+                    let d = Dictionary<string, int>(raw.CapturedLocals.Count, StringComparer.Ordinal)
+                    let mutable i = 0
+                    for name in raw.CapturedLocals do
+                        d.[name] <- i
+                        i <- i + 1
+                    d
+            let resolve name =
+                if raw.Locals.Contains name then
+                    match envSlots.TryGetValue name with
+                    | true, slot -> LocalEnv slot
+                    | false, _ -> StackLocal
+                else
+                    let rec find depth (envs: System.Collections.Generic.Dictionary<string, int> list) =
+                        match envs with
+                        | [] -> Global
+                        | env :: rest ->
+                            match env.TryGetValue name with
+                            | true, slot -> ParentEnv(depth, slot)
+                            | false, _ -> find (depth + 1) rest
+                    let firstParentDepth = if envSlots.Count > 0 then 1 else 0
+                    find firstParentDepth ancestors
+            let bindings =
+                if raw.DirectRefs.Count = 0 then emptyReadOnlyBindings
+                else
+                    let d = Dictionary<string, BindingRef>(raw.DirectRefs.Count, StringComparer.Ordinal)
+                    for name in raw.DirectRefs do
+                        d.[name] <- resolve name
+                    d
+            // Only functions that actually allocate an environment object appear
+            // in the runtime parent-env chain. No-env intermediate functions pass
+            // their current env pointer straight through to child closures, so
+            // counting an empty layout here shifts captured parent bindings by one
+            // depth and breaks nested callbacks.
+            let childAncestors =
+                if envSlots.Count > 0 then envSlots :: ancestors else ancestors
+            let children =
+                if raw.Children.Length = 0 then emptyFunctionLayouts
+                else Array.zeroCreate raw.Children.Length
+            let childByFunction =
+                if raw.Children.Length = 0 then emptyReadOnlyChildByFunction
+                else Dictionary<FuncDef, FunctionLayout>(raw.Children.Length, HashIdentity.Reference)
+            let layout = {
+                Function = raw.Fn
+                Tiering = tiering
+                Locals = raw.Locals
+                CapturedLocals = raw.CapturedLocals
+                EnvSlots = envSlots
+                ParentEnvs = ancestors
+                Bindings = bindings
+                Children = children
+                ChildByFunction = childByFunction
+                NeedsEnv = envSlots.Count > 0
+                HasBodyDecls = raw.HasBodyDecls
+            }
+            target.[slot] <- layout
+            match raw.Fn, parentIndex with
+            | Some fn, Some index -> index.[fn] <- layout
+            | _ -> ()
+            for i = raw.Children.Length - 1 downto 0 do
+                work.Push(struct (childAncestors, raw.Children.[i], children, i, Some childByFunction))
     root.[0]
 
 let private analyzeProgram tiering (program: Program) =
@@ -1292,61 +1376,145 @@ let private analyzeProgram tiering (program: Program) =
 /// Each operand runs above a known number of values already on the eval
 /// stack. Propagate that offset downwards and take a single global maximum.
 let private stmtListValueStackSlots (stmts: Stmt list) =
-    let pending = Stack<struct (int * Walk.Node)>()
     let mutable high = 1
-    let expr offset e = pending.Push(struct (offset, Walk.Expression e))
-    let stmt s = pending.Push(struct (0, Walk.Statement s))
-    let args offset items = List.iteri (fun i e -> expr (offset + i) e) items
-    List.iter stmt stmts
-    while pending.Count > 0 do
-        let struct (n, node) = pending.Pop()
+    let mutable pending : Stack<struct (int * Walk.Node)> = null
+    let rec visitNode depth (n: int) (node: Walk.Node) =
         high <- max high (n + 1)
-        match node with
-        | Walk.Expression e ->
-            match e with
-            | EVar _ | EThis | ELiteral _ | EFunction _ | EGlobalThis | EIntrinsic _ -> ()
-            | ESequence vs -> List.iter (expr n) vs
-            | EBuiltinCall(_, vs) | EArray vs -> args n vs
-            | EObject props ->
-                match tryStaticObjectLiteralNames props with
-                | Some _ -> props |> List.iteri (fun i (_, v) -> expr (n + i) v)
-                | None ->
-                    for k, v in props do
-                        match k with
-                        | Computed key -> expr (n + 2) key; expr (n + 3) v
-                        | _ -> expr (n + 2) v
-            | ERead(b,k,_) | EDelete(b,k) ->
-                expr n b
-                match k with Computed key -> expr (n + 1) key | _ -> ()
-            | EWrite(b,k,v,_) ->
-                expr n b
-                match k with
-                | Computed key -> expr (n + 1) key; expr (n + 2) v
-                | _ -> expr (n + 1) v
-            | ECall(ERead(b,k,false), Some _, vs, Method, _) ->
-                expr n b
-                match k with Computed key -> expr (n + 2) key | _ -> ()
-                high <- max high (n + 2)
-                args (n + 2) vs
-            | ECall(f,r,vs,_,_) ->
-                expr n f; Option.iter (expr (n + 1)) r
-                high <- max high (n + 2)
-                args (n + 2) vs
-            | EUnary(_,v) -> expr n v
-            | EAwait(_,v) -> expr (n + 3) v
-            | EYield(_,v) -> high <- max high (n + 4); Option.iter (expr (n + 3)) v
-            | EYieldStar(_,v) -> high <- max high (n + 4); expr (n + 2) v
-            | EBinary((Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce), a, b) -> expr n a; expr n b
-            | EBinary(_,a,b) | EAssign(a,b) -> expr n a; expr (n + 1) b
-            | EConditional(c,t,f) -> expr n c; expr n t; expr n f
-        | Walk.Statement(SSwitch(e,cases)) ->
-            expr 0 e
-            for c in cases do Option.iter (expr 1) c.Test; List.iter stmt c.Body
-        | Walk.Statement(SLoop(_,ForOf,i,c,step,body)) ->
-            high <- max high 4
-            Option.iter stmt i; Option.iter (expr 2) c; Option.iter (expr 0) step; List.iter stmt body
-        | Walk.Statement(SFunctionDecl _) -> ()
-        | _ -> Walk.children (fun child -> pending.Push(struct (0,child))) node
+        if depth >= 32 then
+            if isNull pending then pending <- Stack<struct (int * Walk.Node)>()
+            pending.Push(struct (n, node))
+        else
+            let d1 = depth + 1
+            let visitArgs offset items =
+                let mutable i = 0
+                for item in items do
+                    visitNode d1 (offset + i) (Walk.Expression item)
+                    i <- i + 1
+            match node with
+            | Walk.Expression e ->
+                match e with
+                | EVar _ | EThis | ELiteral _ | EFunction _ | EGlobalThis | EIntrinsic _ -> ()
+                | ESequence vs -> for v in vs do visitNode d1 n (Walk.Expression v)
+                | EBuiltinCall(_, vs) | EArray vs -> visitArgs n vs
+                | EObject props ->
+                    match tryStaticObjectLiteralNames props with
+                    | Some _ ->
+                        let mutable i = 0
+                        for _, v in props do
+                            visitNode d1 (n + i) (Walk.Expression v)
+                            i <- i + 1
+                    | None ->
+                        for k, v in props do
+                            match k with
+                            | Computed key ->
+                                visitNode d1 (n + 2) (Walk.Expression key)
+                                visitNode d1 (n + 3) (Walk.Expression v)
+                            | _ -> visitNode d1 (n + 2) (Walk.Expression v)
+                | ERead(b,k,_) | EDelete(b,k) ->
+                    visitNode d1 n (Walk.Expression b)
+                    match k with Computed key -> visitNode d1 (n + 1) (Walk.Expression key) | _ -> ()
+                | EWrite(b,k,v,_) ->
+                    visitNode d1 n (Walk.Expression b)
+                    match k with
+                    | Computed key ->
+                        visitNode d1 (n + 1) (Walk.Expression key)
+                        visitNode d1 (n + 2) (Walk.Expression v)
+                    | _ -> visitNode d1 (n + 1) (Walk.Expression v)
+                | ECall(ERead(b,k,false), Some _, vs, Method, _) ->
+                    visitNode d1 n (Walk.Expression b)
+                    match k with Computed key -> visitNode d1 (n + 2) (Walk.Expression key) | _ -> ()
+                    high <- max high (n + 2)
+                    visitArgs (n + 2) vs
+                | ECall(f,r,vs,_,_) ->
+                    visitNode d1 n (Walk.Expression f)
+                    match r with Some receiver -> visitNode d1 (n + 1) (Walk.Expression receiver) | None -> ()
+                    high <- max high (n + 2)
+                    visitArgs (n + 2) vs
+                | EUnary(_,v) -> visitNode d1 n (Walk.Expression v)
+                | EAwait(_,v) -> visitNode d1 (n + 3) (Walk.Expression v)
+                | EYield(_,v) ->
+                    high <- max high (n + 4)
+                    match v with Some value -> visitNode d1 (n + 3) (Walk.Expression value) | None -> ()
+                | EYieldStar(_,v) ->
+                    high <- max high (n + 4)
+                    visitNode d1 (n + 2) (Walk.Expression v)
+                | EBinary((Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce), a, b) ->
+                    visitNode d1 n (Walk.Expression a)
+                    visitNode d1 n (Walk.Expression b)
+                | EBinary(_,a,b) | EAssign(a,b) ->
+                    visitNode d1 n (Walk.Expression a)
+                    visitNode d1 (n + 1) (Walk.Expression b)
+                | EConditional(c,t,f) ->
+                    visitNode d1 n (Walk.Expression c)
+                    visitNode d1 n (Walk.Expression t)
+                    visitNode d1 n (Walk.Expression f)
+            | Walk.Statement(SSwitch(e,cases)) ->
+                visitNode d1 0 (Walk.Expression e)
+                for c in cases do
+                    match c.Test with Some t -> visitNode d1 1 (Walk.Expression t) | None -> ()
+                    for s in c.Body do visitNode d1 0 (Walk.Statement s)
+            | Walk.Statement(SLoop(_,ForOf,i,c,step,body)) ->
+                high <- max high 4
+                match i with Some s -> visitNode d1 0 (Walk.Statement s) | None -> ()
+                match c with Some e -> visitNode d1 2 (Walk.Expression e) | None -> ()
+                match step with Some e -> visitNode d1 0 (Walk.Expression e) | None -> ()
+                for s in body do visitNode d1 0 (Walk.Statement s)
+            | Walk.Statement(SFunctionDecl _) -> ()
+            | _ -> Walk.children (fun child -> visitNode d1 0 child) node
+    for s in stmts do visitNode 0 0 (Walk.Statement s)
+    if not (isNull pending) then
+        let expr offset e = pending.Push(struct (offset, Walk.Expression e))
+        let stmt s = pending.Push(struct (0, Walk.Statement s))
+        let args offset items = List.iteri (fun i e -> expr (offset + i) e) items
+        while pending.Count > 0 do
+            let struct (n, node) = pending.Pop()
+            high <- max high (n + 1)
+            match node with
+            | Walk.Expression e ->
+                match e with
+                | EVar _ | EThis | ELiteral _ | EFunction _ | EGlobalThis | EIntrinsic _ -> ()
+                | ESequence vs -> List.iter (expr n) vs
+                | EBuiltinCall(_, vs) | EArray vs -> args n vs
+                | EObject props ->
+                    match tryStaticObjectLiteralNames props with
+                    | Some _ -> props |> List.iteri (fun i (_, v) -> expr (n + i) v)
+                    | None ->
+                        for k, v in props do
+                            match k with
+                            | Computed key -> expr (n + 2) key; expr (n + 3) v
+                            | _ -> expr (n + 2) v
+                | ERead(b,k,_) | EDelete(b,k) ->
+                    expr n b
+                    match k with Computed key -> expr (n + 1) key | _ -> ()
+                | EWrite(b,k,v,_) ->
+                    expr n b
+                    match k with
+                    | Computed key -> expr (n + 1) key; expr (n + 2) v
+                    | _ -> expr (n + 1) v
+                | ECall(ERead(b,k,false), Some _, vs, Method, _) ->
+                    expr n b
+                    match k with Computed key -> expr (n + 2) key | _ -> ()
+                    high <- max high (n + 2)
+                    args (n + 2) vs
+                | ECall(f,r,vs,_,_) ->
+                    expr n f; Option.iter (expr (n + 1)) r
+                    high <- max high (n + 2)
+                    args (n + 2) vs
+                | EUnary(_,v) -> expr n v
+                | EAwait(_,v) -> expr (n + 3) v
+                | EYield(_,v) -> high <- max high (n + 4); Option.iter (expr (n + 3)) v
+                | EYieldStar(_,v) -> high <- max high (n + 4); expr (n + 2) v
+                | EBinary((Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce), a, b) -> expr n a; expr n b
+                | EBinary(_,a,b) | EAssign(a,b) -> expr n a; expr (n + 1) b
+                | EConditional(c,t,f) -> expr n c; expr n t; expr n f
+            | Walk.Statement(SSwitch(e,cases)) ->
+                expr 0 e
+                for c in cases do Option.iter (expr 1) c.Test; List.iter stmt c.Body
+            | Walk.Statement(SLoop(_,ForOf,i,c,step,body)) ->
+                high <- max high 4
+                Option.iter stmt i; Option.iter (expr 2) c; Option.iter (expr 0) step; List.iter stmt body
+            | Walk.Statement(SFunctionDecl _) -> ()
+            | _ -> Walk.children (fun child -> pending.Push(struct (0,child))) node
     high
 
 let private taggedLiteralBits = function
@@ -1364,11 +1532,14 @@ let private taggedLiteralBits = function
 let private getNameSymbol (value: string) =
     // Keep the diagnostics hash table warm even when this name is used by a
     // non-IC property path.
-    Js.Runtime.StructuredClone.registerPropertyName value
-    Js.Runtime.NameSymbols.internName value
+    let struct(sym, _, hash) = Js.Runtime.NameSymbols.internNameInfo value
+    Js.Runtime.StructuredClone.registerPropertyNameWithHash hash value
+    sym
 
 let private getPropertyNameOffset (value: string) =
-    int64 (Js.Runtime.NameSymbols.stringBits (getNameSymbol value))
+    let struct(_, bits, hash) = Js.Runtime.NameSymbols.internNameInfo value
+    Js.Runtime.StructuredClone.registerPropertyNameWithHash hash value
+    int64 bits
 
 let private getInternedStringBits (value: string) =
     getPropertyNameOffset value
@@ -1396,8 +1567,8 @@ let private globalICSlotByName =
 let private allNamedICSlots = ResizeArray<int64>()
 
 let private writeNamedICMetadata (name: string) (addr: int64) =
-    let propHash = Js.Runtime.Builtins.hashPropertyName name
-    let nameStr = getPropertyNameOffset name
+    let struct(_, nameStr, propHash) = Js.Runtime.NameSymbols.internNameInfo name
+    Js.Runtime.StructuredClone.registerPropertyNameWithHash propHash name
     Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameStrOffset, int32 nameStr)
     Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameMagicOffset, 0x344E4943)
     Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
@@ -1412,15 +1583,11 @@ let private allocNamedICSlot (name: string) : int64 =
 /// the arena tail; the 72-byte PolyICData payload stays available for cache
 /// entries and can be invalidated without losing the stable property identity.
 let private getOrAllocGlobalICSlot (name: string) : int64 =
-    let writeMetadata (addr: int64) =
-        writeNamedICMetadata name addr
     match globalICSlotByName.TryGetValue name with
-    | true, addr ->
-        writeMetadata addr
-        addr
+    | true, addr -> addr
     | _ ->
         let addr = int64 (Js.Compile.IcSlots.allocICSlot())
-        writeMetadata addr
+        writeNamedICMetadata name addr
         allNamedICSlots.Add addr
         globalICSlotByName.[name] <- addr
         addr
@@ -7479,18 +7646,21 @@ let private emitLoadEnvToRDX emitter depth =
 /// (self binding, parameters, rest, then bindings as declared). Both tiers agree
 /// because the IR — not an alphabetical sort of names — defines the order.
 let private declarationOrderedLocalNames (layout: FunctionLayout) (selfBinding: string option) (parameters: string list) (restParameter: string option) (body: Stmt list) =
-    let seen = newNameHashSet()
-    let ordered = ResizeArray<string>()
-    let add name =
-        if layout.Locals.Contains name && seen.Add name then ordered.Add name
-    selfBinding |> Option.iter add
-    for name in parameters do add name
-    restParameter |> Option.iter add
-    iterDeclarations false body add
-    // Set-preserving safety net: any layout local the IR walk did not surface
-    // still gets a slot rather than silently vanishing from the frame.
-    for name in layout.Locals do add name
-    List.ofSeq ordered
+    if layout.Locals.Count = 0 then []
+    else
+        let seen = newNameHashSet()
+        let ordered = ResizeArray<string>(layout.Locals.Count)
+        let add name =
+            if layout.Locals.Contains name && seen.Add name then ordered.Add name
+        selfBinding |> Option.iter add
+        for name in parameters do add name
+        restParameter |> Option.iter add
+        if layout.HasBodyDecls then
+            iterDeclarations false body add
+        // Set-preserving safety net: any layout local the IR walk did not surface
+        // still gets a slot rather than silently vanishing from the frame.
+        for name in layout.Locals do add name
+        List.ofSeq ordered
 
 // The register choices and context displacements are fixed at these sites.
 let private storeBarrierBytesForBinding = Js.IR.LowCodeGen.storeBarrierBytes Reg.RDX Reg.R15 Reg.R15
@@ -7527,6 +7697,13 @@ let private emitInitializeStackLocalsInline emitter =
             emitInitLocalUndefinedDispInline emitter (localRootDisp emitter name)
         | _ -> ()
 
+let private andR11_7Bytes = andImm32 Reg.R11 7
+let private andR11_FFBytes = andImm32 Reg.R11 0xFF
+let private cmpR11_7Bytes = X64.cmpImmBest Reg.R11 7
+let private andRcx_7Bytes = andImm32 Reg.RCX 7
+let private andRcx_FFBytes = andImm32 Reg.RCX 0xFF
+let private cmpRcx_7Bytes = X64.cmpImmBest Reg.RCX 7
+
 let private emitLoadEnvSlotInline emitter depth slot =
     let emitSlowCall () =
         emitFlushStackCache emitter
@@ -7541,29 +7718,29 @@ let private emitLoadEnvSlotInline emitter depth slot =
         buf.TestRegReg(Reg.RCX, Reg.RCX)
         buf.JeRel32(0); slowPatches.Add(buf.Position - 4)
         buf.MovRegReg(Reg.R11, Reg.RCX)
-        buf.Emit(andImm32 Reg.R11 7)
+        buf.Emit(andR11_7Bytes)
         buf.JneRel32(0); slowPatches.Add(buf.Position - 4)
         buf.AddRegReg(Reg.RCX, Reg.R14)
         buf.Mov32RegMemDisp32(Reg.R11, Reg.RCX, 0)
-        buf.Emit(andImm32 Reg.R11 0xFF)
-        buf.Emit(X64.cmpImmBest Reg.R11 7)
+        buf.Emit(andR11_FFBytes)
+        buf.Emit(cmpR11_7Bytes)
         buf.JeRel32(0); slowPatches.Add(buf.Position - 4)
         if depth = 1 then
             buf.Mov32RegMemDisp32(Reg.RCX, Reg.RCX, 4)
             buf.TestRegReg(Reg.RCX, Reg.RCX)
             buf.JeRel32(0); slowPatches.Add(buf.Position - 4)
             buf.MovRegReg(Reg.R11, Reg.RCX)
-            buf.Emit(andImm32 Reg.R11 7)
+            buf.Emit(andR11_7Bytes)
             buf.JneRel32(0); slowPatches.Add(buf.Position - 4)
             buf.AddRegReg(Reg.RCX, Reg.R14)
             buf.Mov32RegMemDisp32(Reg.R11, Reg.RCX, 0)
-            buf.Emit(andImm32 Reg.R11 0xFF)
-            buf.Emit(X64.cmpImmBest Reg.R11 7)
+            buf.Emit(andR11_FFBytes)
+            buf.Emit(cmpR11_7Bytes)
             buf.JeRel32(0); slowPatches.Add(buf.Position - 4)
         buf.Mov32RegMemDisp32(Reg.R11, Reg.RCX, (8 + slot * 4))
         // Check loaded value isn't a forwarding pointer (heapTag == 7)
         buf.MovRegReg(Reg.RCX, Reg.R11)
-        buf.Emit(andImm32 Reg.RCX 7)
+        buf.Emit(andRcx_7Bytes)
         buf.JneRel32(0)
         let jneImm = buf.Position - 4
         buf.TestRegReg(Reg.R11, Reg.R11)
@@ -7572,8 +7749,8 @@ let private emitLoadEnvSlotInline emitter depth slot =
         buf.MovRegReg(Reg.RCX, Reg.R11)
         buf.AddRegReg(Reg.RCX, Reg.R14)
         buf.Mov32RegMemDisp32(Reg.RCX, Reg.RCX, 0)
-        buf.Emit(andImm32 Reg.RCX 0xFF)
-        buf.Emit(X64.cmpImmBest Reg.RCX 7)
+        buf.Emit(andRcx_FFBytes)
+        buf.Emit(cmpRcx_7Bytes)
         buf.JeRel32(0); slowPatches.Add(buf.Position - 4)
         let immPos = buf.Position
         patchRel32 buf jneImm immPos
@@ -8936,6 +9113,24 @@ and private registerDeferredFunctionBody
         batch.Add((functionName, funcIdx))
         installLazyStubsImpl jit batch
 
+and private writePooledCodeAndDispose (jit: JitCompiler) (emitter: ThreadedEmitter) =
+    let codeLen = emitter.Buffer.Position
+    let rawBuf = emitter.Buffer.RawBuffer
+    let allPatches =
+        ResizeArray<Js.Asm.StructuredAsm.AddrPatch>(
+            emitter.Patches.Count
+            + emitter.Buffer.RawAddressPatches.Count
+            + emitter.Buffer.RawMovAddressPatches.Count)
+    allPatches.AddRange(emitter.Patches)
+    for (offset, target) in emitter.Buffer.RawAddressPatches do
+        allPatches.Add({ Offset = offset; Target = target; Kind = Js.Asm.StructuredAsm.Rel32Operand })
+    for (offset, target, reg) in emitter.Buffer.RawMovAddressPatches do
+        allPatches.Add({ Offset = offset; Target = target; Kind = Js.Asm.StructuredAsm.MovRegSlot reg })
+    try
+        int64 (jit.WriteCodeSliceWithPatches(rawBuf, codeLen, allPatches))
+    finally
+        emitter.Buffer.Dispose()
+
 and private compileFunctionBodyIntoSlot
     (jit: JitCompiler)
     (profile: CompileProfileAccumulator option)
@@ -8987,7 +9182,7 @@ and private compileFunctionBodyIntoSlot
             if not names.IsEmpty && childFunctionReferencesAny names fn.Body then Set.empty else names
     let emitter = {
         Jit = jit
-        Buffer = CodeBuffer(1024)
+        Buffer = new CodeBuffer(1024, pooled = true)
         Patches = ResizeArray()
         Locals = System.Collections.Generic.Dictionary<string, int32>()
         Layout = layout
@@ -9168,20 +9363,19 @@ and private compileFunctionBodyIntoSlot
         suspend |> Option.map (fun state -> emitSuspendTail jit emitter state funcIdx)
     emitRestFrameCopyStub emitter
     patchStackFrameSize emitter
-    match lazyProfile with Some p -> p.Emitted <- Stopwatch.GetTimestamp(); p.CodeBytes <- emitter.Buffer.Position | None -> ()
-    let code = emitter.Buffer.ToArray()
-    let patches = List.ofSeq emitter.Patches @ addrPatchesOfBuffer emitter.Buffer
+    let codeLen = emitter.Buffer.Position
+    match lazyProfile with Some p -> p.Emitted <- Stopwatch.GetTimestamp(); p.CodeBytes <- codeLen | None -> ()
     let addr, writeTicks =
-        measureTicks profileEnabled (fun () -> int64 (jit.WriteCodeWithPatches(code, patches)))
+        measureTicks profileEnabled (fun () -> writePooledCodeAndDispose jit emitter)
     match recordCodeBlockForPerfMap with
-    | Some sink -> sink addr code.Length (Map.ofList [ perfMapFunctionLabel funcIdx emitter.FunctionName, 0 ])
+    | Some sink -> sink addr codeLen (Map.ofList [ perfMapFunctionLabel funcIdx emitter.FunctionName, 0 ])
     | None -> ()
     Js.Runtime.FuncTable.registerCodePositions
-        addr code.Length (Js.Compile.JsIR.jsVisibleName fn |> Option.defaultValue "") emitter.Positions
+        addr codeLen (Js.Compile.JsIR.jsVisibleName fn |> Option.defaultValue "") emitter.Positions
     profile
     |> Option.iter (fun p ->
         p.NestedFunctionCount <- p.NestedFunctionCount + 1
-        p.NestedFunctionBytes <- p.NestedFunctionBytes + code.Length
+        p.NestedFunctionBytes <- p.NestedFunctionBytes + codeLen
         p.NestedFunctionWriteTicks <- p.NestedFunctionWriteTicks + writeTicks)
     match suspend, resumeEntryPos with
     | Some state, Some pos -> Js.Runtime.FuncTable.patch state.ResumeFuncIdx (addr + int64 pos)
@@ -10961,12 +11155,15 @@ let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: Re
 
         let code = buf.ToArray()
         let codeBase = jit.WriteCode(code)
-        let perfLabels =
-            [ yield "b4_lazy_stub_shared", sharedBodyPos
-              for KeyValue(ftIdx, stubPos) in stubPositions do
-                  yield sprintf "b4_lazy_stub_ft%d" ftIdx, stubPos ]
-            |> Map.ofList
-        recordPerfMapBlock (int64 codeBase) code.Length perfLabels
+        match recordCodeBlockForPerfMap with
+        | Some sink ->
+            let perfLabels =
+                [ yield "b4_lazy_stub_shared", sharedBodyPos
+                  for KeyValue(ftIdx, stubPos) in stubPositions do
+                      yield sprintf "b4_lazy_stub_ft%d" ftIdx, stubPos ]
+                |> Map.ofList
+            sink (int64 codeBase) code.Length perfLabels
+        | None -> ()
         for _, ftIdx in entries do
             let stubAddr = int64 codeBase + int64 stubPositions.[ftIdx]
             Js.Runtime.FuncTable.patch ftIdx stubAddr

@@ -289,18 +289,26 @@ type DualMappedRegion(size: int, desiredExecBase: nativeint) =
 
     /// Write code bytes, return executable address
     member this.Write(code: byte[]) : nativeint =
-        if position + code.Length > size then
+        this.WriteSlice(code, code.Length)
+
+    /// Write the first `length` bytes of `code`, return executable address
+    member this.WriteSlice(code: byte[], length: int) : nativeint =
+        if position + length > size then
             failwith "DualMappedRegion overflow"
         let writeAddr = writePtr + nativeint position
         let execAddr = execPtr + nativeint position
-        Marshal.Copy(code, 0, writeAddr, code.Length)
-        position <- position + code.Length
+        Marshal.Copy(code, 0, writeAddr, length)
+        position <- position + length
         execAddr  // Return executable address
 
     /// Patch bytes at offset (for IC updates, etc.)
     member _.Patch(offset: int, bytes: byte[]) =
         let writeAddr = writePtr + nativeint offset
         Marshal.Copy(bytes, 0, writeAddr, bytes.Length)
+
+    /// Patch a 32-bit little-endian integer directly at offset.
+    member _.PatchInt32(offset: int, value: int32) =
+        Marshal.WriteInt32(writePtr + nativeint offset, value)
 
     interface IDisposable with
         member _.Dispose() =

@@ -380,10 +380,12 @@ module X64 =
             b.WriteByte(modrm 0b11 (Reg.low3 r) (Reg.low3 r)))
 
 /// Code buffer for building functions
-type CodeBuffer(?capacity: int) =
+type CodeBuffer(?capacity: int, ?pooled: bool) =
+    let isPooled = defaultArg pooled false
+    let initialCap = max 256 (defaultArg capacity 256)
     let mutable buffer =
-        let initialCapacity = defaultArg capacity 256
-        Array.zeroCreate<byte> (max 256 initialCapacity)
+        if isPooled then System.Buffers.ArrayPool<byte>.Shared.Rent(initialCap)
+        else Array.zeroCreate<byte> initialCap
     let mutable position = 0
     let addressPatches = ResizeArray<int * int64>()
     let movAddressPatches = ResizeArray<int * int64 * Reg>()
@@ -394,9 +396,29 @@ type CodeBuffer(?capacity: int) =
             let mutable newCapacity = buffer.Length * 2
             while newCapacity < needed do
                 newCapacity <- newCapacity * 2
-            let next = Array.zeroCreate<byte> newCapacity
-            System.Array.Copy(buffer, 0, next, 0, position)
-            buffer <- next
+            if isPooled then
+                let old = buffer
+                let next = System.Buffers.ArrayPool<byte>.Shared.Rent(newCapacity)
+                System.Array.Copy(old, 0, next, 0, position)
+                buffer <- next
+                System.Buffers.ArrayPool<byte>.Shared.Return(old, clearArray = false)
+            else
+                let next = Array.zeroCreate<byte> newCapacity
+                System.Array.Copy(buffer, 0, next, 0, position)
+                buffer <- next
+
+    interface System.IDisposable with
+        member this.Dispose() = this.Dispose()
+
+    member _.Dispose() =
+        if isPooled && not (isNull buffer) then
+            let b = buffer
+            buffer <- null
+            System.Buffers.ArrayPool<byte>.Shared.Return(b, clearArray = false)
+
+    member _.RawBuffer = buffer
+    member _.RawAddressPatches = addressPatches
+    member _.RawMovAddressPatches = movAddressPatches
 
     member _.Emit(bytes: byte[]) =
         ensureCapacity bytes.Length

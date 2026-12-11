@@ -86,7 +86,8 @@ type ParserState = {
     mutable Header: ParameterHeader
     mutable Declarations: DeclarationRegion
     mutable Children: ResizeArray<DeferredBody>
-    mutable SavedChildren: Map<int, DeferredBody>
+    mutable SavedChildren: DeferredBody[]
+    mutable SavedChildCursor: int
     mutable HasDirectEval: bool
     mutable UsesThis: bool
     mutable HasAwait: bool
@@ -250,7 +251,7 @@ let private parseProduction = parseTask
 let private createState tokens input lazyPreparse =
     { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1
       ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null
-      LazyPreparse = lazyPreparse; Scope = null; Header = null; Children = ResizeArray(); SavedChildren = Map.empty
+      LazyPreparse = lazyPreparse; Scope = null; Header = null; Children = ResizeArray(); SavedChildren = Array.empty; SavedChildCursor = 0
       Declarations = DeclarationRegion(null,null,false)
       Strict = false; HasDirectEval = false; UsesThis = false; HasAwait = false; FunctionDepth = 0; TopLevelAwait = false; ProbablyIife = false; DeferredBodies = 0; DeferredBodyUnits = 0
       CoverPending = 0; CoverAllowed = false; GuardRecords = ResizeArray() }
@@ -2677,7 +2678,26 @@ and private parseFunctionBody state expressionBody = parseTask {
     }
     match first.Token with
     | TDeferredBody _ when state.LazyPreparse ->
-        let child = state.SavedChildren.[first.Offset]
+        let arr = state.SavedChildren
+        let cur = state.SavedChildCursor
+        let child =
+            if cur < arr.Length && arr.[cur].Start = first.Offset then
+                state.SavedChildCursor <- cur + 1
+                arr.[cur]
+            else
+                let mutable lo = 0
+                let mutable hi = arr.Length - 1
+                let mutable foundIdx = -1
+                while lo <= hi && foundIdx < 0 do
+                    let mid = (lo + hi) >>> 1
+                    let s = arr.[mid].Start
+                    if s = first.Offset then foundIdx <- mid
+                    elif s < first.Offset then lo <- mid + 1
+                    else hi <- mid - 1
+                if foundIdx < 0 then
+                    failwithf "Missing saved deferred child at offset %d" first.Offset
+                state.SavedChildCursor <- foundIdx + 1
+                arr.[foundIdx]
         advance state |> ignore
         ParserThreadState.PrivateScopeCounter <- child.PrivateFinish
         return [SDeferredBody child]
@@ -4156,7 +4176,8 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
         state.Strict <- span.IsStrict
         state.SourceId <- span.SourceId
         state.ModuleUrl <- span.ModuleUrl
-        state.SavedChildren <- if List.isEmpty span.Children then Map.empty else span.Children |> Seq.map (fun child -> child.Start,child) |> Map.ofSeq
+        state.SavedChildren <- if List.isEmpty span.Children then Array.empty else Array.ofList span.Children
+        state.SavedChildCursor <- 0
         let body =
             if span.IsExpression then
                 let body = [SReturn(Some(tree (parseRun (parseAssignment state))))]

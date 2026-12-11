@@ -14,6 +14,11 @@ open System.Collections.Generic
 
 let private hashToName = Dictionary<int64, string>()
 
+/// Register a property name with its FNV-1a hash if not already present.
+let registerPropertyNameWithHash (hash: int64) (name: string) =
+    if not (hashToName.ContainsKey hash) then
+        hashToName.[hash] <- name
+
 /// Register a property name so diagnostics can resolve generated property hashes.
 let registerPropertyName (name: string) =
     let hash = Builtins.hashPropertyName name

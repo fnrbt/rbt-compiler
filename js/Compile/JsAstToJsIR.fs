@@ -135,22 +135,37 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
             Bound = boundChild scope.Bound [] additional None ValueNone
             Lexical = lexical }
 
-/// The names a statement mentions: every variable read or written, with the outward
-/// references of a deferred body (over-approximated: shadowing is ignored). With
-/// `insideFunctions` only those inside a function the statement creates.
-let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
-    let names = System.Collections.Generic.HashSet<string>()
-    let pending = Stack<struct(bool * Choice<AST.Stmt, AST.Expr>)>()
-    let pushS f s = pending.Push(struct(f, Choice1Of2 s))
-    let pushE f e = pending.Push(struct(f, Choice2Of2 e))
+[<Struct>]
+type private MentionWork = {
+    IsInFn: bool
+    IsStmt: bool
+    Stmt: AST.Stmt
+    Expr: AST.Expr
+}
+
+/// Collect names a statement mentions into `target` (optionally filtered by `filter`),
+/// reusing caller-supplied `pending` stack to avoid per-statement allocations.
+let private collectMentionedInto
+    (insideFunctions: bool)
+    (filter: System.Collections.Generic.HashSet<string> option)
+    (target: System.Collections.Generic.HashSet<string>)
+    (pending: Stack<MentionWork>)
+    (root: AST.Stmt) =
+    pending.Clear()
+    let pushS f s = pending.Push({ IsInFn = f; IsStmt = true; Stmt = s; Expr = AST.EUndefined })
+    let pushE f e = pending.Push({ IsInFn = f; IsStmt = false; Stmt = AST.SEmpty; Expr = e })
     let fnBody (b: AST.Stmt list) = for s in b do pushS true s
+    let addName n =
+        match filter with
+        | Some f -> if f.Contains n then target.Add n |> ignore
+        | None -> target.Add n |> ignore
     pushS (not insideFunctions) root
     while pending.Count > 0 do
-        let struct(inFn, node) = pending.Pop()
-        match node with
-        | Choice2Of2 expr ->
-            match expr with
-            | AST.EVar n -> if inFn then names.Add n |> ignore
+        let w = pending.Pop()
+        let inFn = w.IsInFn
+        if not w.IsStmt then
+            match w.Expr with
+            | AST.EVar n -> if inFn then addName n
             | AST.EBinary(_, a, b) | AST.EIndex(a, b) | AST.EAssign(a, b) | AST.ECompoundAssign(_, a, b) ->
                 pushE inFn a; pushE inFn b
             | AST.EUnary(_, a) | AST.EProperty(a, _) | AST.EAwait a | AST.EYield a | AST.EYieldStar a
@@ -167,11 +182,11 @@ let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
             | AST.EArrowFunction(_, b) | AST.EAsyncArrowFunction(_, b) -> fnBody b
             | AST.ENumber _ | AST.EString _ | AST.EBool _ | AST.ENull | AST.EUndefined | AST.EThis
             | AST.ERegex _ | AST.EPrivateSymbol _ | AST.EIntrinsic _ -> ()
-        | Choice1Of2 stmt ->
+        else
             let ve x = pushE inFn x
             let vs x = pushS inFn x
-            match stmt with
-            | AST.SDeferredBody span -> for n in span.References do names.Add n |> ignore
+            match w.Stmt with
+            | AST.SDeferredBody span -> for n in span.References do addName n
             | AST.SVar(_, v) | AST.SLet(_, v) | AST.SReturn v -> Option.iter ve v
             | AST.SConst(_, v) | AST.SSyntheticDecl(_, v) | AST.SExpr v | AST.SThrow v | AST.SExportDefault v -> ve v
             | AST.SBlock b | AST.SSeq b | AST.SIteratorGuard(b, _) -> List.iter vs b
@@ -181,7 +196,7 @@ let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
             | AST.SFor(i, c, st, b) -> Option.iter vs i; Option.iter ve c; Option.iter ve st; vs b
             | AST.SForIn(d, x, b) | AST.SForOf(d, x, b) ->
                 match d with
-                | AST.ForExisting n when inFn -> names.Add n |> ignore
+                | AST.ForExisting n when inFn -> addName n
                 | _ -> ()
                 ve x; vs b
             | AST.SFunction(_, _, b) | AST.SAsyncFunction(_, _, b) | AST.SGeneratorFunction(_, _, b)
@@ -195,6 +210,13 @@ let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
                     Option.iter ve c.Test
                     List.iter vs c.Body
             | AST.SUseStrict | AST.SBreak _ | AST.SContinue _ | AST.SEmpty | AST.SImport _ | AST.SExport _ -> ()
+
+/// The names a statement mentions: every variable read or written, with the outward
+/// references of a deferred body (over-approximated: shadowing is ignored). With
+/// `insideFunctions` only those inside a function the statement creates.
+let private mentionedNames (insideFunctions: bool) (root: AST.Stmt) =
+    let names = System.Collections.Generic.HashSet<string>()
+    collectMentionedInto insideFunctions None names (Stack()) root
     names
 
 /// The names a statement assigns after their declaration (`=`, compound assignment,
@@ -301,23 +323,31 @@ let private markPendingCases (blocks: AST.Stmt list list) (caseKeys: obj list) (
             let struct(n, _, _) = item
             undeclared.Add n |> ignore
         let all = System.Collections.Generic.HashSet<string>(undeclared)
+        let allFilter = Some all
+        let undeclFilter = Some undeclared
+        let scratchStack = Stack<MentionWork>()
         let rec scan stmts =
             for stmt in stmts do
-                match stmt with
-                | AST.SSeq xs -> scan xs
-                | AST.SFunction _ | AST.SAsyncFunction _ | AST.SGeneratorFunction _ | AST.SAsyncGeneratorFunction _ ->
-                    for n in mentionedNames true stmt do
-                        if all.Contains n then dynamic.Add n |> ignore
-                | _ ->
-                    if undeclared.Count > 0 then
-                        for n in mentionedNames true stmt do
-                            if undeclared.Contains n then dynamic.Add n |> ignore
+                if dynamic.Count < all.Count then
                     match stmt with
-                    | AST.SLet(n,_) | AST.SConst(n,_) -> undeclared.Remove n |> ignore
-                    | _ -> ()
+                    | AST.SSeq xs -> scan xs
+                    | AST.SFunction _ | AST.SAsyncFunction _ | AST.SGeneratorFunction _ | AST.SAsyncGeneratorFunction _ ->
+                        collectMentionedInto true allFilter dynamic scratchStack stmt
+                    | _ ->
+                        if undeclared.Count > 0 then
+                            collectMentionedInto true undeclFilter dynamic scratchStack stmt
+                        match stmt with
+                        | AST.SLet(n,_) | AST.SConst(n,_) -> undeclared.Remove n |> ignore
+                        | _ -> ()
         for b in blocks do scan b
-        if List.length blocks > 1 then
-            let mentions = blocks |> List.map (fun b -> mentionedNames false (AST.SSeq b)) |> Array.ofList
+        if dynamic.Count < all.Count && List.length blocks > 1 then
+            let mentions =
+                blocks
+                |> List.map (fun b ->
+                    let s = System.Collections.Generic.HashSet<string>()
+                    collectMentionedInto false allFilter s scratchStack (AST.SSeq b)
+                    s)
+                |> Array.ofList
             for item in declared do
                 let struct(n, _, index) = item
                 if mentions |> Array.indexed |> Array.exists (fun (j, m) -> j <> index && m.Contains n) then

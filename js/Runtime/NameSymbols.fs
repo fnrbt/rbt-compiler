@@ -1,6 +1,7 @@
 module Js.Runtime.NameSymbols
 
 open System
+open System.Collections.Generic
 open System.Runtime.InteropServices
 
 [<Literal>]
@@ -34,6 +35,7 @@ let mutable private mapBase = 0n
 let mutable private mapCapacity = 0
 let mutable private mapUsed = 0
 let mutable private heapBaseForTable = 0n
+let private internCache = Dictionary<string, struct(int32 * int32 * int64)>(StringComparer.Ordinal)
 
 type Snapshot = {
     Capacity: int
@@ -70,6 +72,7 @@ let private allocateMap entryCapacity =
     ptr
 
 let private resetForHeap () =
+    internCache.Clear()
     if tableBase <> 0n then
         Marshal.FreeHGlobal(tableBase)
     if mapBase <> 0n then
@@ -87,14 +90,13 @@ let ensureInitialized () =
     let currentHeapBase = Js.Runtime.Heap.get().HeapBase
     if tableBase = 0n || heapBaseForTable <> currentHeapBase then
         resetForHeap()
-    else
-        writeContext()
 
 let resetForCurrentWorld () =
     resetForHeap()
 
 let installInContext () =
     ensureInitialized()
+    writeContext()
 
 let snapshot () =
     ensureInitialized()
@@ -112,6 +114,7 @@ let snapshot () =
       MapBytes = mapBytes }
 
 let restore (image: Snapshot) =
+    internCache.Clear()
     if tableBase <> 0n then
         Marshal.FreeHGlobal(tableBase)
     if mapBase <> 0n then
@@ -235,30 +238,72 @@ let private ensureMapCapacityForInsert () =
     if (mapUsed + 1) * 4 >= mapCapacity * 3 then
         rehashMap (mapCapacity * 2)
 
-let internName (text: string) : int32 =
-    ensureInitialized()
-    let hash = hashText text
-    let slot = mapFindSlot hash text
-    let existing = Marshal.ReadInt32(mapEntryPtr slot + nativeint MapSymbolOffset)
-    if existing <> Invalid then
-        existing
+let internNameInfo (text: string) : struct(int32 * int32 * int64) =
+    if tableBase <> 0n && heapBaseForTable = Js.Runtime.Heap.get().HeapBase then
+        match internCache.TryGetValue text with
+        | true, info -> info
+        | false, _ ->
+            let hash = hashText text
+            let slot = mapFindSlot hash text
+            let existing = Marshal.ReadInt32(mapEntryPtr slot + nativeint MapSymbolOffset)
+            let info =
+                if existing <> Invalid then
+                    let entry = entryPtr existing
+                    struct(existing, Marshal.ReadInt32(entry + nativeint StringBitsOffset), Marshal.ReadInt64(entry + nativeint HashOffset))
+                else
+                    ensureMapCapacityForInsert()
+                    let slot = mapFindSlot hash text
+                    let symbol = int32 count
+                    ensureCapacity (count + 1)
+                    let stringBits = Js.Runtime.Heap.get().AllocPermanentStringValue(text).Bits
+                    let entry = entryPtr symbol
+                    Marshal.WriteInt32(entry + nativeint StringBitsOffset, stringBits)
+                    Marshal.WriteInt32(entry + nativeint FlagsOffset, 0)
+                    Marshal.WriteInt64(entry + nativeint HashOffset, hash)
+                    let mapEntry = mapEntryPtr slot
+                    Marshal.WriteInt64(mapEntry + nativeint MapHashOffset, hash)
+                    Marshal.WriteInt32(mapEntry + nativeint MapSymbolOffset, symbol)
+                    mapUsed <- mapUsed + 1
+                    count <- count + 1
+                    writeContext()
+                    struct(symbol, stringBits, hash)
+            internCache.[text] <- info
+            info
     else
-        ensureMapCapacityForInsert()
-        let slot = mapFindSlot hash text
-        let symbol = int32 count
-        ensureCapacity (count + 1)
-        let stringBits = Js.Runtime.Heap.get().AllocPermanentStringValue(text).Bits
-        let entry = entryPtr symbol
-        Marshal.WriteInt32(entry + nativeint StringBitsOffset, stringBits)
-        Marshal.WriteInt32(entry + nativeint FlagsOffset, 0)
-        Marshal.WriteInt64(entry + nativeint HashOffset, hash)
-        let mapEntry = mapEntryPtr slot
-        Marshal.WriteInt64(mapEntry + nativeint MapHashOffset, hash)
-        Marshal.WriteInt32(mapEntry + nativeint MapSymbolOffset, symbol)
-        mapUsed <- mapUsed + 1
-        count <- count + 1
-        writeContext()
-        symbol
+        ensureInitialized()
+        match internCache.TryGetValue text with
+        | true, info -> info
+        | false, _ ->
+            let hash = hashText text
+            let slot = mapFindSlot hash text
+            let existing = Marshal.ReadInt32(mapEntryPtr slot + nativeint MapSymbolOffset)
+            let info =
+                if existing <> Invalid then
+                    let entry = entryPtr existing
+                    struct(existing, Marshal.ReadInt32(entry + nativeint StringBitsOffset), Marshal.ReadInt64(entry + nativeint HashOffset))
+                else
+                    ensureMapCapacityForInsert()
+                    let slot = mapFindSlot hash text
+                    let symbol = int32 count
+                    ensureCapacity (count + 1)
+                    let stringBits = Js.Runtime.Heap.get().AllocPermanentStringValue(text).Bits
+                    let entry = entryPtr symbol
+                    Marshal.WriteInt32(entry + nativeint StringBitsOffset, stringBits)
+                    Marshal.WriteInt32(entry + nativeint FlagsOffset, 0)
+                    Marshal.WriteInt64(entry + nativeint HashOffset, hash)
+                    let mapEntry = mapEntryPtr slot
+                    Marshal.WriteInt64(mapEntry + nativeint MapHashOffset, hash)
+                    Marshal.WriteInt32(mapEntry + nativeint MapSymbolOffset, symbol)
+                    mapUsed <- mapUsed + 1
+                    count <- count + 1
+                    writeContext()
+                    struct(symbol, stringBits, hash)
+            internCache.[text] <- info
+            info
+
+let internName (text: string) : int32 =
+    let struct(sym, _, _) = internNameInfo text
+    sym
 
 let stringBits symbol =
     ensureInitialized()
