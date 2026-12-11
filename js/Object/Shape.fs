@@ -401,14 +401,14 @@ type ShapeRegistry() =
                 shape, List.ofSeq slotIndices
 
     /// Enumerate managed IDs allocated since the native table's high-water mark.
-    member _.ShapesFromCounter(first: int64) =
+    member _.ShapesFromCounter(first: int64) : ResizeArray<Shape> =
         let finish = nextCounter
-        seq {
-            for index in first .. finish - 1L do
-                match shapes.TryGetValue((index <<< 8) ||| heapTagObject) with
-                | true, shape -> yield shape
-                | _ -> ()
-        }
+        let list = ResizeArray<Shape>()
+        for index in first .. finish - 1L do
+            match shapes.TryGetValue((index <<< 8) ||| heapTagObject) with
+            | true, shape -> list.Add shape
+            | _ -> ()
+        list
 
     /// Get all registered shapes
     member _.AllShapes() : Shape list =

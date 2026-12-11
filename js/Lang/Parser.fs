@@ -95,6 +95,7 @@ type ParserState = {
     /// Module code has an `await` (or `for await`) outside every function: the module is
     /// evaluated as an async function (ModuleLoader, top-level await).
     mutable TopLevelAwait: bool
+    mutable ProbablyIife: bool
     mutable DeferredBodies: int
     mutable DeferredBodyUnits: int
     mutable Strict: bool
@@ -251,7 +252,7 @@ let private createState tokens input lazyPreparse =
       ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null
       LazyPreparse = lazyPreparse; Scope = null; Header = null; Children = ResizeArray(); SavedChildren = Map.empty
       Declarations = DeclarationRegion(null,null,false)
-      Strict = false; HasDirectEval = false; UsesThis = false; HasAwait = false; FunctionDepth = 0; TopLevelAwait = false; DeferredBodies = 0; DeferredBodyUnits = 0
+      Strict = false; HasDirectEval = false; UsesThis = false; HasAwait = false; FunctionDepth = 0; TopLevelAwait = false; ProbablyIife = false; DeferredBodies = 0; DeferredBodyUnits = 0
       CoverPending = 0; CoverAllowed = false; GuardRecords = ResizeArray() }
 let create (tokens: TokenInfo list) = createState (Array.ofList tokens) "" false
 
@@ -1212,7 +1213,30 @@ and private parsePrimaryNested state = parseProduction {
     | None ->
         match peek state with
         | TTemplateHead _ -> return! parseTemplateLiteral state
-        | TLParen -> return! bracketedParse state TLParen TRParen parseExpr
+        | TLParen ->
+            let startsIife =
+                if state.LazyPreparse && not (summarizing state) && state.FunctionDepth = 0 then
+                    if checkAt state 1 TFunction || (checkAt state 1 TAsync && checkAt state 2 TFunction) then
+                        true
+                    else
+                        let outerClose = matchingParen state state.Pos
+                        if outerClose > state.Pos && outerClose + 1 < state.Tokens.Length && state.Tokens.[outerClose + 1].Token = TLParen then
+                            let isIdent1 = match state.Tokens.[state.Pos + 1].Token with TIdent _ -> true | _ -> false
+                            let isIdent2 = state.Pos + 2 < state.Tokens.Length && (match state.Tokens.[state.Pos + 2].Token with TIdent _ -> true | _ -> false)
+                            (isIdent1 && checkAt state 2 TArrow)
+                            || (checkAt state 1 TAsync && isIdent2 && checkAt state 3 TArrow)
+                            || (checkAt state 1 TLParen && (let innerClose = matchingParen state (state.Pos + 1) in innerClose > state.Pos + 1 && checkAt state (innerClose - state.Pos + 1) TArrow))
+                            || (checkAt state 1 TAsync && checkAt state 2 TLParen && (let innerClose = matchingParen state (state.Pos + 2) in innerClose > state.Pos + 2 && checkAt state (innerClose - state.Pos + 1) TArrow))
+                        else false
+                else false
+            if startsIife then
+                let saved = state.ProbablyIife
+                state.ProbablyIife <- true
+                let! inner = bracketedParse state TLParen TRParen parseExpr
+                state.ProbablyIife <- saved
+                return inner
+            else
+                return! bracketedParse state TLParen TRParen parseExpr
         | TLBrace -> return! parseObjectLiteral state
         | TLBracket -> return! parseArrayLiteral state
         | TFunction -> return! parseFunctionExpr state
@@ -1875,7 +1899,21 @@ and private parseUnaryPrefixed state = parseProduction {
                 let! expr = parseAssignment state
                 return buildExpr state (fun () -> EYield(tree expr))
               }
-        else parsePostfix state
+        else
+            let startsIife =
+                state.LazyPreparse && not (summarizing state) && state.FunctionDepth = 0
+                && not (isNull prefixes)
+                && (match prefixes.[0] with PrefixOp (Not | Pos | Neg | BitNot | UnaryOp.Void) -> true | _ -> false)
+                && (check state TFunction || (check state TAsync && checkAt state 1 TFunction))
+            if startsIife then
+                parseTask {
+                    let saved = state.ProbablyIife
+                    state.ProbablyIife <- true
+                    let! inner = parsePostfix state
+                    state.ProbablyIife <- saved
+                    return inner
+                }
+            else parsePostfix state
     let mutable result = baseExpr
     if not (isNull prefixes) then
         for i = prefixes.Count - 1 downto 0 do
@@ -2610,6 +2648,8 @@ and private parseBlock state =
     })
 
 and private parseFunctionBody state expressionBody = parseTask {
+    let isIife = state.ProbablyIife
+    state.ProbablyIife <- false
     let first = currentTokenInfo state
     let enclosingStrict = state.Strict
     let outerSummary = summarizing state
@@ -2635,19 +2675,18 @@ and private parseFunctionBody state expressionBody = parseTask {
             state.Declarations <- outer
             return result
     }
-    if not state.LazyPreparse then
+    match first.Token with
+    | TDeferredBody _ when state.LazyPreparse ->
+        let child = state.SavedChildren.[first.Offset]
+        advance state |> ignore
+        ParserThreadState.PrivateScopeCounter <- child.PrivateFinish
+        return [SDeferredBody child]
+    | _ when not state.LazyPreparse || (isIife && not outerSummary) ->
         let! struct(body,strictDirective) = parseContents ()
         validateParameterHeader state strictDirective
         state.Strict <- enclosingStrict
         return body
-    else
-        match first.Token with
-        | TDeferredBody _ ->
-            let child = state.SavedChildren.[first.Offset]
-            advance state |> ignore
-            ParserThreadState.PrivateScopeCounter <- child.PrivateFinish
-            return [SDeferredBody child]
-        | _ ->
+    | _ ->
             let privateStart = ParserThreadState.PrivateScopeCounter
             let outerChildren = state.Children
             let outerEval, outerThis, outerAwait = state.HasDirectEval, state.UsesThis, state.HasAwait
@@ -4117,7 +4156,7 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
         state.Strict <- span.IsStrict
         state.SourceId <- span.SourceId
         state.ModuleUrl <- span.ModuleUrl
-        state.SavedChildren <- span.Children |> Seq.map (fun child -> child.Start,child) |> Map.ofSeq
+        state.SavedChildren <- if List.isEmpty span.Children then Map.empty else span.Children |> Seq.map (fun child -> child.Start,child) |> Map.ofSeq
         let body =
             if span.IsExpression then
                 let body = [SReturn(Some(tree (parseRun (parseAssignment state))))]

@@ -8438,15 +8438,120 @@ let private emitSuspendTail
         buf.Emit(BitConverter.GetBytes(int32 (stubPos - tablePos)))
     resumeEntryPos
 
-/// Parent emitters resume immediately after their child's last byte. The
-/// driver owns all descent, including eager compilation of nested functions.
-/// Never yield! a child here: that would nest MoveNext on the native stack.
+/// Parent emitters resume immediately after their child's last byte.
 [<Struct>]
-type private Emission =
-    | Emission of seq<Emission>
-    // A leaf is evaluated by the driver, not when constructed: its parent may
-    // need to enter a stack-cache suppression scope before visiting it.
-    | Leaf of ThreadedEmitter * Expr
+type private EmitAction =
+    | ResumeEmit of (unit -> EmitAction)
+    | FinishEmit
+
+[<Struct>]
+type private EmitTask =
+    | EmitDone
+    | EmitDeferred of resume: ((unit -> EmitAction) -> EmitAction)
+
+let private resumeEmitNext (next: unit -> EmitTask) (continuation: unit -> EmitAction) =
+    ResumeEmit(fun () ->
+        match next () with
+        | EmitDone -> continuation ()
+        | EmitDeferred resume -> resume continuation)
+
+let private deferEmit (body: unit -> EmitTask) =
+    EmitDeferred(fun continuation -> resumeEmitNext body continuation)
+
+let private runEmitTask (task: EmitTask) =
+    match task with
+    | EmitDone -> ()
+    | EmitDeferred resume ->
+        let mutable finished = false
+        let mutable action = resume (fun () ->
+            finished <- true
+            FinishEmit)
+        while not finished do
+            match action with
+            | ResumeEmit step -> action <- step ()
+            | FinishEmit -> finished <- true
+
+[<Literal>]
+let private maxEmissionDepth = 64
+
+[<AbstractClass; Sealed>]
+type private EmitDepth =
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private depth: int
+    static member Depth
+        with get () = EmitDepth.depth
+        and set value = EmitDepth.depth <- value
+
+type private EmitBuilder() =
+    member _.Zero() : EmitTask = EmitDone
+    member _.Yield(task: EmitTask) : EmitTask = task
+    member _.Delay(body: unit -> EmitTask) = body
+    member _.Combine(first: EmitTask, second: unit -> EmitTask) : EmitTask =
+        match first with
+        | EmitDone -> second ()
+        | EmitDeferred start ->
+            EmitDeferred(fun continuation -> start (fun () -> resumeEmitNext second continuation))
+    member _.While(guard: unit -> bool, body: unit -> EmitTask) : EmitTask =
+        let syncLoop () =
+            let mutable running = true
+            let mutable deferred = ValueNone
+            while running && guard () do
+                match body () with
+                | EmitDone -> ()
+                | EmitDeferred resume ->
+                    running <- false
+                    deferred <- ValueSome resume
+            deferred
+        match syncLoop () with
+        | ValueNone -> EmitDone
+        | ValueSome firstResume ->
+            EmitDeferred(fun continuation ->
+                let rec continueLoop () =
+                    match syncLoop () with
+                    | ValueNone -> continuation ()
+                    | ValueSome nextResume -> ResumeEmit(fun () -> nextResume continueLoop)
+                ResumeEmit(fun () -> firstResume continueLoop))
+    member _.For(items: seq<'T>, body: 'T -> EmitTask) : EmitTask =
+        let cursor = items.GetEnumerator()
+        let syncLoop () =
+            let mutable deferred = ValueNone
+            try
+                let mutable running = true
+                while running && cursor.MoveNext() do
+                    match body cursor.Current with
+                    | EmitDone -> ()
+                    | EmitDeferred resume ->
+                        running <- false
+                        deferred <- ValueSome resume
+            with _ ->
+                cursor.Dispose()
+                reraise()
+            if deferred.IsNone then cursor.Dispose()
+            deferred
+        match syncLoop () with
+        | ValueNone -> EmitDone
+        | ValueSome firstResume ->
+            EmitDeferred(fun continuation ->
+                let rec continueLoop () =
+                    match syncLoop () with
+                    | ValueNone -> continuation ()
+                    | ValueSome nextResume -> ResumeEmit(fun () -> nextResume continueLoop)
+                ResumeEmit(fun () -> firstResume continueLoop))
+    member _.Run(body: unit -> EmitTask) : EmitTask =
+        if EmitDepth.Depth >= maxEmissionDepth then
+            deferEmit body
+        else
+            EmitDepth.Depth <- EmitDepth.Depth + 1
+            try
+                match body () with
+                | EmitDone -> EmitDone
+                | pending ->
+                    runEmitTask pending
+                    EmitDone
+            finally
+                EmitDepth.Depth <- EmitDepth.Depth - 1
+
+let private emitTask = EmitBuilder()
 
 let private emitLeaf (emitter: ThreadedEmitter) expr =
     let jit = emitter.Jit
@@ -8467,27 +8572,6 @@ let private emitLeaf (emitter: ThreadedEmitter) expr =
     | EGlobalThis -> emitPushGlobalThisInline emitter
     | EIntrinsic intrinsic -> emitPushRuntimeContextSlotInline emitter (intrinsicSlot intrinsic)
     | _ -> invalidOp "Non-leaf expression in baseline leaf emission"
-
-let private runEmission root =
-    let pending = Stack<IEnumerator<Emission>>()
-    let mutable next = root
-    try
-        let mutable running = true
-        while running do
-            match next with
-            | Leaf(emitter, expr) -> emitLeaf emitter expr
-            | Emission children -> pending.Push(children.GetEnumerator())
-            let mutable found = false
-            while not found && pending.Count <> 0 do
-                let current = pending.Peek()
-                if current.MoveNext() then
-                    next <- current.Current
-                    found <- true
-                else
-                    pending.Pop().Dispose()
-            running <- found
-    finally
-        while pending.Count <> 0 do pending.Pop().Dispose()
 
 /// `await` outside an async function. In practice this is top-level await: the
 /// program body is not a suspendable function (no activation, no resume entry), so
@@ -8704,7 +8788,7 @@ let private emitJumpIfTruthyInline emitter =
     patchRel32Operands emitter falsePatches emitter.Buffer.Position
     [ truthyPatch ]
 
-let rec private emitTopLevelAwaitSyncPeekInline jit emitter awaited = Emission (seq {
+let rec private emitTopLevelAwaitSyncPeekInline jit emitter awaited = emitTask {
     let awaitedTemp = "$b4$awaited"
     yield emitExpr jit emitter awaited
     emitStoreTopToTempInline emitter awaitedTemp
@@ -8739,7 +8823,7 @@ let rec private emitTopLevelAwaitSyncPeekInline jit emitter awaited = Emission (
     let donePos = emitter.Buffer.Position
     patchRel32FromAfterOperand emitter throwDonePatch donePos
     patchRel32FromAfterOperand emitter resolvedDonePatch donePos
-})
+}
 
 and private childLayoutForFunction (emitter: ThreadedEmitter) (fn: FuncDef) fallbackIndex =
     match emitter.Layout.ChildByFunction.TryGetValue fn with
@@ -8789,7 +8873,7 @@ and private compileFunctionBodyIntoSlot
     (funcIdx: int)
     (fn: FuncDef)
     (layout: FunctionLayout)
-    (activationLazy: bool) = Emission (seq {
+    (activationLazy: bool) = emitTask {
     // First use discovers this frame's locals, suspension sites and child
     // functions. The installed parent chain cannot change: the summary already
     // reserved every outward capture there.
@@ -9042,9 +9126,9 @@ and private compileFunctionBodyIntoSlot
         Js.Runtime.FuncTable.patch funcIdx stubAddr
     else
         Js.Runtime.FuncTable.patch funcIdx addr
-})
+}
 
-and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) = Emission (seq {
+and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) = emitTask {
     let funcIdx = Js.Runtime.FuncTable.allocSlot()
     // length, own-property bits and source span: the same record the HL tier writes.
     Js.Compile.JsIR.setFunctionMeta funcIdx (Js.Compile.JsIR.functionMeta fn)
@@ -9072,13 +9156,13 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
         emitPushUndefinedInline emitter
         emitPushTempInline emitter coroFunctionTemp
         emitCallFromStackInline emitter 1
-})
+}
 
-and private emitFunctionExpressionObject (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (activationLazy: bool) = Emission (seq {
+and private emitFunctionExpressionObject (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (activationLazy: bool) = emitTask {
     let childLayout = childLayoutForFunction emitter fn emitter.NextChildIndex
     emitter.NextChildIndex <- emitter.NextChildIndex + 1
     yield emitFunctionObjectWithLayout jit emitter fn childLayout activationLazy
-})
+}
 
 /// Return the value on top of the eval stack. Inside a try..finally the return is
 /// a recorded completion (the value moves to a rooted temp, so it survives whatever
@@ -9261,7 +9345,7 @@ and private emitYieldDelegate (jit: JitCompiler) (emitter: ThreadedEmitter) (sus
     emitReturnTopValueAbandoningEvalStack jit emitter
     patchRel32 emitter.Buffer donePatch emitter.Buffer.Position
 
-and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter) (inner: Expr) = Emission (seq {
+and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter) (inner: Expr) = emitTask {
     match inner with
     | EVar name ->
         match bindingRef emitter name with
@@ -9275,12 +9359,12 @@ and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter)
             yield emitExpr jit emitter inner
     | _ ->
         yield emitExpr jit emitter inner
-})
+}
 
-and private tryEmitLocalStepExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) : Emission option =
+and private tryEmitLocalStepExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) : EmitTask option =
     let emitDelta (name: string) (immDelta: int32) =
         let disp = localRootDisp emitter name
-        Some (Emission (seq {
+        Some (emitTask {
             emitFlushStackCache emitter
             let buf = emitter.Buffer
             buf.Mov32RegMemDisp32(Reg.RAX, Reg.RBP, disp)
@@ -9303,7 +9387,7 @@ and private tryEmitLocalStepExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (
             emitDropInline emitter
             emitFlushStackCache emitter
             patchRel32 buf jmpDone buf.Position
-        }))
+        })
     match expr with
     | EAssign(EVar name, EUnary((Js.Lang.Ast.PreInc | Js.Lang.Ast.PreDec) as op, EVar name2))
         when name = name2 && bindingRef emitter name = StackLocal ->
@@ -9324,7 +9408,7 @@ and private tryEmitLocalStepExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (
         when name = name2 && name <> rhsName && bindingRef emitter name = StackLocal && bindingRef emitter rhsName = StackLocal ->
         let lhsDisp = localRootDisp emitter name
         let rhsDisp = localRootDisp emitter rhsName
-        Some (Emission (seq {
+        Some (emitTask {
             emitFlushStackCache emitter
             let buf = emitter.Buffer
             buf.Mov32RegMemDisp32(Reg.RAX, Reg.RBP, lhsDisp)
@@ -9352,7 +9436,7 @@ and private tryEmitLocalStepExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (
             emitDropInline emitter
             emitFlushStackCache emitter
             patchRel32 buf jmpDone buf.Position
-        }))
+        })
     | _ -> None
 
 and private emitBranchOnCond
@@ -9361,7 +9445,7 @@ and private emitBranchOnCond
     (branchOnFalse: bool)
     (cond: Expr)
     (patchesOut: ResizeArray<int>) =
-    Emission (seq {
+    emitTask {
         let buf = emitter.Buffer
         match cond with
         | EUnary(Js.Lang.Ast.Not, inner) ->
@@ -9484,10 +9568,10 @@ and private emitBranchOnCond
             yield emitExpr jit emitter cond
             let ps = if branchOnFalse then emitJumpIfFalseInline emitter else emitJumpIfTruthyInline emitter
             for p in ps do patchesOut.Add p
-    })
+    }
 
 and private emitObjectLiteral jit (emitter: ThreadedEmitter) props =
-    Emission (seq {
+    emitTask {
         let staticDescriptor =
             tryCreateStaticObjectLiteralDescriptor emitter.ShapeRegistry props
         match staticDescriptor with
@@ -9522,12 +9606,14 @@ and private emitObjectLiteral jit (emitter: ThreadedEmitter) props =
                     emitter.Buffer.MovImm32(Reg.RAX, (uint32 (propertyKeyOperand key)))
                     emitThreadedCallNoLiveCache emitter (getSemanticWriteWord jit)
                 emitDropInline emitter
-    })
+    }
 
 and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
     match expr with
-    | ELiteral _ | EVar _ | EThis | EGlobalThis | EIntrinsic _ -> Leaf(emitter, expr)
-    | _ -> Emission (seq {
+    | ELiteral _ | EVar _ | EThis | EGlobalThis | EIntrinsic _ ->
+        emitLeaf emitter expr
+        EmitDone
+    | _ -> emitTask {
     match expr with
     | ESequence items ->
         let mutable remaining = items
@@ -9794,7 +9880,7 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         // Outside a suspendable function (which the parser does not produce) there
         // is nothing to delegate from; the operand is the value, like a bare yield.
         emitter.Suspend |> Option.iter (emitYieldDelegate jit emitter)
-})
+}
 
 /// After a finally body (or a for-of close): continue the completion recorded in
 /// `s`. Emitted outside the scope of `s`, so each re-issued exit passes through the
@@ -9856,7 +9942,7 @@ and private emitForOf
     (init: Stmt option)
     (targetName: string)
     (source: Expr)
-    (body: Stmt list) = Emission (seq {
+    (body: Stmt list) = emitTask {
     let buf = emitter.Buffer
     let suffix = buf.Position
     let iterTemp = sprintf "$b4$iter%d" suffix
@@ -10060,10 +10146,10 @@ and private emitForOf
     let donePos = buf.Position
     patchJumpTarget emitter loopCtrl.BreakTarget donePos
     restoreLabel ()
-})
+}
 
 and private emitTryStatement jit emitter body catchClause finallyBody =
-    Emission (seq {
+    emitTask {
         // Completion-record finally (docs/SUSPENSION-DESIGN.md, stage S1). A try
         // without a finally gets no scope and compiles exactly as it always did.
         let outerDepth = emitter.ActiveExceptionHandlers
@@ -10160,10 +10246,10 @@ and private emitTryStatement jit emitter body catchClause finallyBody =
         | _ ->
             noExceptionPatch
             |> Option.iter (fun patch -> patchRel32FromAfterOperand emitter patch emitter.Buffer.Position)
-    })
+    }
 
 and private emitSwitchStatement jit emitter expr cases =
-    Emission (seq {
+    emitTask {
         let switchBreakTarget: JumpTarget = makeJumpTarget emitter
         let restoreLabel = bindPendingLabel emitter switchBreakTarget None
         emitter.BreakStack <- switchBreakTarget :: emitter.BreakStack
@@ -10197,9 +10283,9 @@ and private emitSwitchStatement jit emitter expr cases =
         patchJumpTarget emitter switchBreakTarget donePos
         emitter.BreakStack <- List.tail emitter.BreakStack
         restoreLabel ()
-    })
+    }
 
-and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) = Emission (seq {
+and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) = emitTask {
     notePosition emitter stmt
     emitValueStackAtBaseCheck emitter.Buffer
     match stmt with
@@ -10422,7 +10508,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
     | SExportDefault expr ->
         yield emitExpr jit emitter expr
         emitDropInline emitter
-})
+}
 
 let compileProgramWithOptions
     (jit: JitCompiler)
@@ -10557,7 +10643,7 @@ let compileProgramWithOptions
                         hoistedFn
                         (childLayoutForFunction emitter hoistedFn childIndex)
                         (emitter.DeferFunctionBodies || Set.contains name escapingFunctionRefs)
-                    |> runEmission
+                    |> runEmitTask
                     emitStoreLocalInline emitter name
                     if program.Kind = Script then emitGlobalNamedStore jit emitter name
                     else emitGlobalNamedStoreIfNeeded jit emitter name
@@ -10576,13 +10662,13 @@ let compileProgramWithOptions
                         | last :: revLeading -> List.rev revLeading, last
                         | [] -> [], SBlock []
                 for stmt in leading do
-                    emitStmt jit emitter stmt |> runEmission
+                    emitStmt jit emitter stmt |> runEmitTask
                 match lastStmt with
                 | SExpr expr ->
                     notePosition emitter lastStmt
-                    emitExpr jit emitter expr |> runEmission
+                    emitExpr jit emitter expr |> runEmitTask
                 | stmt ->
-                    emitStmt jit emitter stmt |> runEmission
+                    emitStmt jit emitter stmt |> runEmitTask
                     emitPushUndefinedInline emitter)
 
     let (code, patches), finishTicks =
@@ -10687,7 +10773,7 @@ let private baselineV4LazyCompile (ftIdx: int32) =
                 pending.Fn
                 pending.LazyLayout
                 false
-            |> runEmission
+            |> runEmitTask
             let published = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
 
             match pending.LazyShapeRegistry, pending.LazySyncShapeTable, startShapeCounter with

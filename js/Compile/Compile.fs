@@ -328,7 +328,6 @@ let private logShapeSyncStats
 /// Must be called after compilation (when all shapes are known) and before JIT execution
 /// Handles linked blocks for shapes with >30 properties.
 let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
-    let heap = Js.Runtime.Heap.get()
     let nextCounter = int shapeRegistry.NextCounter
     let currentCount = int (readCtx64 (int ContextOffsets.ShapeCount))
     let shapesToSync = shapeRegistry.ShapesFromCounter(int64 currentCount)
@@ -336,116 +335,120 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
     // Reserve shape-table space above the highest allocated/reserved shape index, then
     // place compile-time overflow blocks after that reserved prefix.
     let baseEntries = max nextCounter currentCount
-    // First pass: count total entries needed (reserved shape slots + overflow
-    // blocks). Overflow blocks are native descriptor-table entries, not shape
-    // IDs, so they must be assigned once per shape and then reused on later
-    // syncs of the same registry.
-    let mutable totalEntries = baseEntries
-    for shape in shapesToSync do
-        let propCount = shape.PropertyMap.Count
-        if propCount > MaxPropsPerBlock then
-            let overflowCount = (propCount - 1) / MaxPropsPerBlock
-            match shapeRegistry.TryGetOverflowBlocks(shape.Id) with
-            | Some(struct (startIndex, blockCount)) when blockCount = overflowCount ->
-                totalEntries <- max totalEntries (int startIndex + blockCount)
-            | _ ->
-                let startIndex = totalEntries
-                shapeRegistry.SetOverflowBlocks(shape.Id, int64 startIndex, overflowCount)
-                totalEntries <- totalEntries + overflowCount
-    ensureShapeCapacity totalEntries
-    for shape in shapesToSync do
-        let tableIndex = shape.Id >>> 8
-        // New managed shapes are allocated at or above the runtime ShapeCount
-        // captured when this sync starts. Older registry-owned shapes were
-        // already materialized by an earlier sync; rewriting them on every lazy
-        // callback makes shape sync O(total managed shapes) instead of O(new shapes).
-        if tableIndex >= 0L then
-            let descriptor (kv: System.Collections.Generic.KeyValuePair<string,int>) =
-                let nameStr =
-                    match propNameStringCache.TryGetValue(kv.Key) with
-                    | true, cached -> cached
-                    | false, _ ->
-                        let v = heap.AllocPermanentStringValue(kv.Key).Bits
-                        propNameStringCache.[kv.Key] <- v
-                        v
-                Js.Runtime.Builtins.hashPropertyName kv.Key, kv.Value, nameStr, Js.Runtime.NameSymbols.internName kv.Key
-            let flags = (if shape.HasProto then 1 else 0) ||| (if shape.IsProxy then 2 else 0)
+    if shapesToSync.Count = 0 && baseEntries <= currentCount then
+        ()
+    else
+        let heap = Js.Runtime.Heap.get()
+        // First pass: count total entries needed (reserved shape slots + overflow
+        // blocks). Overflow blocks are native descriptor-table entries, not shape
+        // IDs, so they must be assigned once per shape and then reused on later
+        // syncs of the same registry.
+        let mutable totalEntries = baseEntries
+        for shape in shapesToSync do
             let propCount = shape.PropertyMap.Count
-            if propCount <= MaxPropsPerBlock then
-                // Single block: write all descriptors
-                let propsWithHash = shape.PropertyMap |> Seq.map descriptor |> Seq.toList
-                Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash flags shape.SlotCount
-            else
-                // Multi-block: write linked chain
-                let mainAddr = nativeint (shapeTableBase + tableIndex * int64 ShapeDescriptorSize)
-                let mutable overflowIdx =
-                    match shapeRegistry.TryGetOverflowBlocks(shape.Id) with
-                    | Some(struct (startIndex, _)) -> int startIndex
-                    | None -> failwithf "missing overflow block assignment for shape 0x%X" shape.Id
-                // Write header on main block
-                Marshal.WriteInt32(mainAddr, propCount)
-                let rawSize = Js.Object.JsObject.objectSize shape.SlotCount
-                let objSize = (rawSize + 7) &&& ~~~7
-                Marshal.WriteInt32(mainAddr + 4n, objSize)
-                Marshal.WriteInt32(mainAddr + 8n, flags)
-                Marshal.WriteInt32(mainAddr + 12n, 0) // ValidityCellIdx
-                // Write descriptors across blocks
-                let mutable curBlockAddr = mainAddr
-                let mutable slotInBlock = 0
-                for kv in shape.PropertyMap do
-                    if slotInBlock >= MaxPropsPerBlock then
-                        // Allocate overflow block and write link
-                        let ovAddr = nativeint (shapeTableBase + int64 overflowIdx * int64 ShapeDescriptorSize)
-                        overflowIdx <- overflowIdx + 1
-                        // Write link descriptor in slot 30 of current block
+            if propCount > MaxPropsPerBlock then
+                let overflowCount = (propCount - 1) / MaxPropsPerBlock
+                match shapeRegistry.TryGetOverflowBlocks(shape.Id) with
+                | Some(struct (startIndex, blockCount)) when blockCount = overflowCount ->
+                    totalEntries <- max totalEntries (int startIndex + blockCount)
+                | _ ->
+                    let startIndex = totalEntries
+                    shapeRegistry.SetOverflowBlocks(shape.Id, int64 startIndex, overflowCount)
+                    totalEntries <- totalEntries + overflowCount
+        ensureShapeCapacity totalEntries
+        for shape in shapesToSync do
+            let tableIndex = shape.Id >>> 8
+            // New managed shapes are allocated at or above the runtime ShapeCount
+            // captured when this sync starts. Older registry-owned shapes were
+            // already materialized by an earlier sync; rewriting them on every lazy
+            // callback makes shape sync O(total managed shapes) instead of O(new shapes).
+            if tableIndex >= 0L then
+                let descriptor (kv: System.Collections.Generic.KeyValuePair<string,int>) =
+                    let nameStr =
+                        match propNameStringCache.TryGetValue(kv.Key) with
+                        | true, cached -> cached
+                        | false, _ ->
+                            let v = heap.AllocPermanentStringValue(kv.Key).Bits
+                            propNameStringCache.[kv.Key] <- v
+                            v
+                    Js.Runtime.Builtins.hashPropertyName kv.Key, kv.Value, nameStr, Js.Runtime.NameSymbols.internName kv.Key
+                let flags = (if shape.HasProto then 1 else 0) ||| (if shape.IsProxy then 2 else 0)
+                let propCount = shape.PropertyMap.Count
+                if propCount <= MaxPropsPerBlock then
+                    // Single block: write all descriptors
+                    let propsWithHash = shape.PropertyMap |> Seq.map descriptor |> Seq.toList
+                    Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash flags shape.SlotCount
+                else
+                    // Multi-block: write linked chain
+                    let mainAddr = nativeint (shapeTableBase + tableIndex * int64 ShapeDescriptorSize)
+                    let mutable overflowIdx =
+                        match shapeRegistry.TryGetOverflowBlocks(shape.Id) with
+                        | Some(struct (startIndex, _)) -> int startIndex
+                        | None -> failwithf "missing overflow block assignment for shape 0x%X" shape.Id
+                    // Write header on main block
+                    Marshal.WriteInt32(mainAddr, propCount)
+                    let rawSize = Js.Object.JsObject.objectSize shape.SlotCount
+                    let objSize = (rawSize + 7) &&& ~~~7
+                    Marshal.WriteInt32(mainAddr + 4n, objSize)
+                    Marshal.WriteInt32(mainAddr + 8n, flags)
+                    Marshal.WriteInt32(mainAddr + 12n, 0) // ValidityCellIdx
+                    // Write descriptors across blocks
+                    let mutable curBlockAddr = mainAddr
+                    let mutable slotInBlock = 0
+                    for kv in shape.PropertyMap do
+                        if slotInBlock >= MaxPropsPerBlock then
+                            // Allocate overflow block and write link
+                            let ovAddr = nativeint (shapeTableBase + int64 overflowIdx * int64 ShapeDescriptorSize)
+                            overflowIdx <- overflowIdx + 1
+                            // Write link descriptor in slot 30 of current block
+                            let descSize = Marshal.SizeOf<PropDescriptor>()
+                            let linkDescAddr = curBlockAddr + nativeint (Marshal.SizeOf<ShapeHeader>()) + nativeint (MaxPropsPerBlock * descSize)
+                            Marshal.WriteInt64(linkDescAddr, int64 ovAddr)          // NameHash = next block ptr
+                            Marshal.WriteInt32(linkDescAddr + 8n, 0xFFFF)           // SlotIndex = link sentinel
+                            Marshal.WriteInt32(linkDescAddr + 12n, 0)               // NameStr = unused
+                            Marshal.WriteInt32(linkDescAddr + 16n, 0)               // NameSymbol = unused
+                            // Zero overflow block header
+                            Marshal.WriteInt32(ovAddr, 0)
+                            Marshal.WriteInt32(ovAddr + 4n, 0)
+                            Marshal.WriteInt32(ovAddr + 8n, 0)
+                            Marshal.WriteInt32(ovAddr + 12n, 0)
+                            curBlockAddr <- ovAddr
+                            slotInBlock <- 0
+                        let (nameHash, slotIndex, nameStr, nameSymbol) = descriptor kv
                         let descSize = Marshal.SizeOf<PropDescriptor>()
-                        let linkDescAddr = curBlockAddr + nativeint (Marshal.SizeOf<ShapeHeader>()) + nativeint (MaxPropsPerBlock * descSize)
-                        Marshal.WriteInt64(linkDescAddr, int64 ovAddr)          // NameHash = next block ptr
-                        Marshal.WriteInt32(linkDescAddr + 8n, 0xFFFF)           // SlotIndex = link sentinel
-                        Marshal.WriteInt32(linkDescAddr + 12n, 0)               // NameStr = unused
-                        Marshal.WriteInt32(linkDescAddr + 16n, 0)               // NameSymbol = unused
-                        // Zero overflow block header
-                        Marshal.WriteInt32(ovAddr, 0)
-                        Marshal.WriteInt32(ovAddr + 4n, 0)
-                        Marshal.WriteInt32(ovAddr + 8n, 0)
-                        Marshal.WriteInt32(ovAddr + 12n, 0)
-                        curBlockAddr <- ovAddr
-                        slotInBlock <- 0
-                    let (nameHash, slotIndex, nameStr, nameSymbol) = descriptor kv
-                    let descSize = Marshal.SizeOf<PropDescriptor>()
-                    let descAddr = curBlockAddr + nativeint (Marshal.SizeOf<ShapeHeader>()) + nativeint (slotInBlock * descSize)
-                    Marshal.WriteInt64(descAddr, nameHash)
-                    Marshal.WriteInt32(descAddr + 8n, slotIndex)  // SlotIndex in low 16 bits, flags=0 in upper
-                    Marshal.WriteInt32(descAddr + 12n, nameStr)
-                    Marshal.WriteInt32(descAddr + 16n, nameSymbol)
-                    slotInBlock <- slotInBlock + 1
-    // Patch ProtoCtorShape: make 'constructor' property non-enumerable
-    // (writable=1, enumerable=0, configurable=1 → flags=5, raw=5|0x80=0x85)
-    let protoCtorId = shapeRegistry.ProtoCtorShape.Id
-    let protoCtorTableIndex = protoCtorId >>> 8
-    if protoCtorTableIndex >= int64 currentCount then
-        let protoCtorDescAddr = nativeint (shapeTableBase + protoCtorTableIndex * int64 ShapeDescriptorSize)
-        // constructor is the only property (index 0); SlotIndex at header(16) + NameHash(8) = offset 24
-        let ctorSlotAddr = protoCtorDescAddr + 24n
-        let ctorSlotIdx = 1  // slot index (slot 0 = __proto__, slot 1 = constructor)
-        let ctorFlags = 0x85  // 0x80 (flags-present) | 5 (writable+configurable, not enumerable)
-        Marshal.WriteInt32(ctorSlotAddr, ctorSlotIdx ||| (ctorFlags <<< 16))
-    // Patch FuncProtoCompanionShape: a function's lazily made `prototype` is writable,
-    // not enumerable, not configurable (flags 1, raw 0x81); slot 0.
-    let funcProtoCompId = shapeRegistry.FuncProtoCompanionShape.Id
-    let funcProtoCompTableIndex = funcProtoCompId >>> 8
-    if funcProtoCompTableIndex >= int64 currentCount then
-        let descAddr = nativeint (shapeTableBase + funcProtoCompTableIndex * int64 ShapeDescriptorSize)
-        Marshal.WriteInt32(descAddr + 24n, 0 ||| (0x81 <<< 16))
+                        let descAddr = curBlockAddr + nativeint (Marshal.SizeOf<ShapeHeader>()) + nativeint (slotInBlock * descSize)
+                        Marshal.WriteInt64(descAddr, nameHash)
+                        Marshal.WriteInt32(descAddr + 8n, slotIndex)  // SlotIndex in low 16 bits, flags=0 in upper
+                        Marshal.WriteInt32(descAddr + 12n, nameStr)
+                        Marshal.WriteInt32(descAddr + 16n, nameSymbol)
+                        slotInBlock <- slotInBlock + 1
+        // Patch ProtoCtorShape: make 'constructor' property non-enumerable
+        // (writable=1, enumerable=0, configurable=1 → flags=5, raw=5|0x80=0x85)
+        let protoCtorId = shapeRegistry.ProtoCtorShape.Id
+        let protoCtorTableIndex = protoCtorId >>> 8
+        if protoCtorTableIndex >= int64 currentCount then
+            let protoCtorDescAddr = nativeint (shapeTableBase + protoCtorTableIndex * int64 ShapeDescriptorSize)
+            // constructor is the only property (index 0); SlotIndex at header(16) + NameHash(8) = offset 24
+            let ctorSlotAddr = protoCtorDescAddr + 24n
+            let ctorSlotIdx = 1  // slot index (slot 0 = __proto__, slot 1 = constructor)
+            let ctorFlags = 0x85  // 0x80 (flags-present) | 5 (writable+configurable, not enumerable)
+            Marshal.WriteInt32(ctorSlotAddr, ctorSlotIdx ||| (ctorFlags <<< 16))
+        // Patch FuncProtoCompanionShape: a function's lazily made `prototype` is writable,
+        // not enumerable, not configurable (flags 1, raw 0x81); slot 0.
+        let funcProtoCompId = shapeRegistry.FuncProtoCompanionShape.Id
+        let funcProtoCompTableIndex = funcProtoCompId >>> 8
+        if funcProtoCompTableIndex >= int64 currentCount then
+            let descAddr = nativeint (shapeTableBase + funcProtoCompTableIndex * int64 ShapeDescriptorSize)
+            Marshal.WriteInt32(descAddr + 24n, 0 ||| (0x81 <<< 16))
 
-    // Update ShapeTableBase and ShapeCount in context buffer.
-    // ShapeCount must be at least nextCounter (highest managed index + 1) so JIT
-    // builtins allocate new shapes beyond all managed shapes.
-    writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
-    let newCount = max nextCounter (max totalEntries currentCount)
-    writeCtx(int ContextOffsets.ShapeCount) (nativeint newCount)
-    logShapeSyncStats shapeRegistry currentCount baseEntries totalEntries
-    dumpShapeTableSnapshot "post-sync"
+        // Update ShapeTableBase and ShapeCount in context buffer.
+        // ShapeCount must be at least nextCounter (highest managed index + 1) so JIT
+        // builtins allocate new shapes beyond all managed shapes.
+        writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
+        let newCount = max nextCounter (max totalEntries currentCount)
+        writeCtx(int ContextOffsets.ShapeCount) (nativeint newCount)
+        logShapeSyncStats shapeRegistry currentCount baseEntries totalEntries
+        dumpShapeTableSnapshot "post-sync"
 
 // ============================================================================
 // Compiled Function
