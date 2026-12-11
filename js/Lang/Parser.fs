@@ -136,6 +136,32 @@ let private resumeNext (next: 'T -> Parse<'U>) (continuation: 'U -> ParseAction)
 let private deferParse (body: unit -> Parse<'T>) =
     Deferred(fun continuation -> resumeNext body continuation ())
 
+let private parseRun (task: Parse<'T>) : 'T =
+    match task with
+    | Completed value -> value
+    | Deferred resume | Suspended resume ->
+        let mutable value = Unchecked.defaultof<'T>
+        let mutable finished = false
+        let mutable action = resume (fun result ->
+            value <- result
+            FinishParse)
+        while not finished do
+            match action with
+            | ResumeParse next -> action <- next()
+            | FinishParse -> finished <- true
+        value
+
+[<Literal>]
+let private maxProductionDepth = 64
+
+[<AbstractClass; Sealed>]
+type private ProductionDepth =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private depth: int
+    static member Depth
+        with get () = ProductionDepth.depth
+        and set value = ProductionDepth.depth <- value
+
 type private ParseBuilder() =
     member _.Return(value: 'T) : Parse<'T> = Completed value
 
@@ -153,81 +179,72 @@ type private ParseBuilder() =
     // Keep a grammar body as a thunk. Only starting a deferred computation
     // needs a trampoline step; sequencing and loop guards already order it.
     member _.Delay(body: unit -> Parse<'T>) = body
-    member _.Run(body: unit -> Parse<'T>) = deferParse body
+    member _.Run(body: unit -> Parse<'T>) : Parse<'T> =
+        if ProductionDepth.Depth >= maxProductionDepth then deferParse body
+        else
+            ProductionDepth.Depth <- ProductionDepth.Depth + 1
+            try
+                match body() with
+                | Completed _ as c -> c
+                | pending -> Completed(parseRun pending)
+            finally
+                ProductionDepth.Depth <- ProductionDepth.Depth - 1
 
     member this.Zero() = this.Return()
     member this.Combine(first: Parse<unit>, second: unit -> Parse<'T>) =
         this.Bind(first, second)
 
     member _.While(guard: unit -> bool, body: unit -> Parse<unit>) : Parse<unit> =
-        Deferred(fun continuation ->
-            let rec step () =
-                if guard() then
-                    match body() with
-                    | Completed () -> ResumeParse step
-                    | Deferred resume -> resume continueLoop
-                    | Suspended resume -> ResumeParse(fun () -> resume continueLoop)
-                else continuation ()
-            and continueLoop () = ResumeParse step
-            ResumeParse step)
+        let syncLoop () =
+            let mutable running = true
+            let mutable deferred = ValueNone
+            while running && guard() do
+                match body() with
+                | Completed () -> ()
+                | Deferred resume | Suspended resume ->
+                    running <- false
+                    deferred <- ValueSome resume
+            deferred
+        match syncLoop() with
+        | ValueNone -> Completed ()
+        | ValueSome firstResume ->
+            Deferred(fun continuation ->
+                let rec continueLoop () =
+                    match syncLoop() with
+                    | ValueNone -> continuation ()
+                    | ValueSome nextResume -> ResumeParse(fun () -> nextResume continueLoop)
+                ResumeParse(fun () -> firstResume continueLoop))
 
     member _.For(items: seq<'T>, body: 'T -> Parse<unit>) : Parse<unit> =
-        Deferred(fun continuation ->
-            let cursor = items.GetEnumerator()
-            let rec step () =
-                if cursor.MoveNext() then
+        let cursor = items.GetEnumerator()
+        let syncLoop () =
+            let mutable deferred = ValueNone
+            try
+                let mutable running = true
+                while running && cursor.MoveNext() do
                     match body cursor.Current with
-                    | Completed () -> ResumeParse step
-                    | Deferred resume -> resume continueLoop
-                    | Suspended resume -> ResumeParse(fun () -> resume continueLoop)
-                else
-                    cursor.Dispose()
-                    continuation ()
-            and continueLoop () = ResumeParse step
-            ResumeParse step)
+                    | Completed () -> ()
+                    | Deferred resume | Suspended resume ->
+                        running <- false
+                        deferred <- ValueSome resume
+            with _ ->
+                cursor.Dispose()
+                reraise()
+            if deferred.IsNone then cursor.Dispose()
+            deferred
+        match syncLoop() with
+        | ValueNone -> Completed ()
+        | ValueSome firstResume ->
+            Deferred(fun continuation ->
+                let rec continueLoop () =
+                    match syncLoop() with
+                    | ValueNone -> continuation ()
+                    | ValueSome nextResume -> ResumeParse(fun () -> nextResume continueLoop)
+                ResumeParse(fun () -> firstResume continueLoop))
 
 let private parseTask = ParseBuilder()
 
-let private parseRun (task: Parse<'T>) : 'T =
-    match task with
-    | Completed value -> value
-    | Deferred resume | Suspended resume ->
-        let mutable value = Unchecked.defaultof<'T>
-        let mutable finished = false
-        let mutable action = resume (fun result ->
-            value <- result
-            FinishParse)
-        while not finished do
-            match action with
-            | ResumeParse next -> action <- next()
-            | FinishParse -> finished <- true
-        value
-
-// Only grammar production entries use this builder. Delayed loop and combine
-// bodies must remain deferred until their guards and predecessors have run.
-// Below the fixed depth, completing a production here avoids continuation
-// chains for its parent; at the bound the ordinary iterative driver takes over.
-[<Literal>]
-let private maxProductionDepth = 16
-
-[<AbstractClass; Sealed>]
-type private ProductionDepth =
-    [<System.ThreadStatic; DefaultValue>]
-    static val mutable private depth: int
-    static member Depth
-        with get () = ProductionDepth.depth
-        and set value = ProductionDepth.depth <- value
-
-type private ProductionBuilder() =
-    inherit ParseBuilder()
-    member _.Run(body: unit -> Parse<'T>) : Parse<'T> =
-        if ProductionDepth.Depth >= maxProductionDepth then deferParse body
-        else
-            ProductionDepth.Depth <- ProductionDepth.Depth + 1
-            try Completed(parseRun (body()))
-            finally ProductionDepth.Depth <- ProductionDepth.Depth - 1
-
-let private parseProduction = ProductionBuilder()
+let private parseProduction = parseTask
 
 let private createState tokens input lazyPreparse =
     { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1

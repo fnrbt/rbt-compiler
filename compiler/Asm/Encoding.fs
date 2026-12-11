@@ -402,6 +402,28 @@ type CodeBuffer(?capacity: int) =
         ensureCapacity bytes.Length
         System.Array.Copy(bytes, 0, buffer, position, bytes.Length)
         position <- position + bytes.Length
+    member _.EmitByte(b: byte) =
+        ensureCapacity 1
+        buffer.[position] <- b
+        position <- position + 1
+    member _.EmitBytes2(b0: byte, b1: byte) =
+        ensureCapacity 2
+        buffer.[position] <- b0
+        buffer.[position + 1] <- b1
+        position <- position + 2
+    member _.EmitBytes3(b0: byte, b1: byte, b2: byte) =
+        ensureCapacity 3
+        buffer.[position] <- b0
+        buffer.[position + 1] <- b1
+        buffer.[position + 2] <- b2
+        position <- position + 3
+    member _.EmitBytes4(b0: byte, b1: byte, b2: byte, b3: byte) =
+        ensureCapacity 4
+        buffer.[position] <- b0
+        buffer.[position + 1] <- b1
+        buffer.[position + 2] <- b2
+        buffer.[position + 3] <- b3
+        position <- position + 4
     member _.Position = position
     member _.AddressPatches = List.ofSeq addressPatches
     member _.MovAddressPatches = List.ofSeq movAddressPatches
@@ -427,32 +449,224 @@ type CodeBuffer(?capacity: int) =
         BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(position), value)
         position <- position + 8
 
-    // Convenience emitters
+    // Zero-allocation convenience emitters (bit-for-bit identical to X64 / X64Codec)
     member _.MovImm64(dst, imm) =
         ensureCapacity 10
         writeMovImm64 buffer position dst imm
         position <- position + 10
-    member this.EmitCallAddr(addr: int64) =
-        this.Emit(X64.callRel32 0)
+    member _.EmitCallAddr(addr: int64) =
+        ensureCapacity 5
+        buffer.[position] <- 0xE8uy
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 1), 0)
+        position <- position + 5
         addressPatches.Add(position - 4, addr)
-    member this.EmitJmpAddr(addr: int64) =
-        this.Emit(X64.jmpRel32 0)
+    member _.EmitJmpAddr(addr: int64) =
+        ensureCapacity 5
+        buffer.[position] <- 0xE9uy
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 1), 0)
+        position <- position + 5
         addressPatches.Add(position - 4, addr)
-    member this.EmitLeaAddr(dst: Reg, addr: int64) =
-        let rexByte = rex 1 (Reg.rexBit dst) 0 0
-        this.Emit([| rexByte; 0x8Duy; modrm 0b00 (Reg.low3 dst) 0b101 |])
-        this.Emit([| 0uy; 0uy; 0uy; 0uy |])
+    member _.EmitLeaAddr(dst: Reg, addr: int64) =
+        ensureCapacity 7
+        buffer.[position] <- rex 1 (Reg.rexBit dst) 0 0
+        buffer.[position + 1] <- 0x8Duy
+        buffer.[position + 2] <- modrm 0b00 (Reg.low3 dst) 0b101
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 3), 0)
+        position <- position + 7
         addressPatches.Add(position - 4, addr)
     member this.EmitMovAddrSlot(dst: Reg, addr: int64) =
         let patchPos = position
         this.MovImm64(dst, uint64 addr)
         movAddressPatches.Add(patchPos, addr, dst)
-    member this.MovImm32(dst, imm) = this.Emit(X64.movImm32 dst imm)
-    member this.MovRegReg(dst, src) = this.Emit(X64.movRegReg dst src)
-    member this.AddRegReg(dst, src) = this.Emit(X64.addRegReg dst src)
-    member this.AddImm32(dst, imm) = this.Emit(X64.addImm32 dst imm)
-    member this.SubImm32(dst, imm) = this.Emit(X64.subImm32 dst imm)
-    member this.XorRegReg(dst, src) = this.Emit(X64.xorRegReg dst src)
-    member this.Ret() = this.Emit(X64.ret())
-    member this.Push(r) = this.Emit(X64.push r)
-    member this.Pop(r) = this.Emit(X64.pop r)
+    member _.MovImm32(dst: Reg, imm: uint32) =
+        ensureCapacity 6
+        let mutPos =
+            if Reg.rexBit dst = 1 then
+                buffer.[position] <- rex 0 0 0 1
+                position + 1
+            else position
+        buffer.[mutPos] <- byte (0xB8 + Reg.low3 dst)
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(mutPos + 1), imm)
+        position <- mutPos + 5
+    member this.MovRegReg(dst: Reg, src: Reg) =
+        this.EmitBytes3(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst), 0x89uy, modrm 0b11 (Reg.low3 src) (Reg.low3 dst))
+    member this.AddRegReg(dst: Reg, src: Reg) =
+        this.EmitBytes3(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst), 0x01uy, modrm 0b11 (Reg.low3 src) (Reg.low3 dst))
+    member this.SubRegReg(dst: Reg, src: Reg) =
+        this.EmitBytes3(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst), 0x29uy, modrm 0b11 (Reg.low3 src) (Reg.low3 dst))
+    member this.XorRegReg(dst: Reg, src: Reg) =
+        this.EmitBytes3(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst), 0x31uy, modrm 0b11 (Reg.low3 src) (Reg.low3 dst))
+    member this.CmpRegReg(a: Reg, b: Reg) =
+        this.EmitBytes3(rex 1 (Reg.rexBit b) 0 (Reg.rexBit a), 0x39uy, modrm 0b11 (Reg.low3 b) (Reg.low3 a))
+    member this.TestRegReg(a: Reg, b: Reg) =
+        this.EmitBytes3(rex 1 (Reg.rexBit b) 0 (Reg.rexBit a), 0x85uy, modrm 0b11 (Reg.low3 b) (Reg.low3 a))
+    member _.AddImm32(dst: Reg, imm: int32) =
+        ensureCapacity 7
+        buffer.[position] <- rex 1 0 0 (Reg.rexBit dst)
+        buffer.[position + 1] <- 0x81uy
+        buffer.[position + 2] <- modrm 0b11 0 (Reg.low3 dst)
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 3), imm)
+        position <- position + 7
+    member _.SubImm32(dst: Reg, imm: int32) =
+        ensureCapacity 7
+        buffer.[position] <- rex 1 0 0 (Reg.rexBit dst)
+        buffer.[position + 1] <- 0x81uy
+        buffer.[position + 2] <- modrm 0b11 5 (Reg.low3 dst)
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 3), imm)
+        position <- position + 7
+    member _.CmpImm32(dst: Reg, imm: int32) =
+        ensureCapacity 7
+        buffer.[position] <- rex 1 0 0 (Reg.rexBit dst)
+        buffer.[position + 1] <- 0x81uy
+        buffer.[position + 2] <- modrm 0b11 7 (Reg.low3 dst)
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 3), imm)
+        position <- position + 7
+    member _.OrImm32(dst: Reg, imm: int32) =
+        ensureCapacity 7
+        buffer.[position] <- rex 1 0 0 (Reg.rexBit dst)
+        buffer.[position + 1] <- 0x81uy
+        buffer.[position + 2] <- modrm 0b11 1 (Reg.low3 dst)
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 3), imm)
+        position <- position + 7
+    member this.ShlImm(dst: Reg, imm: int) =
+        this.EmitBytes4(rex 1 0 0 (Reg.rexBit dst), 0xC1uy, modrm 0b11 4 (Reg.low3 dst), byte imm)
+    member this.ShrImm(dst: Reg, imm: int) =
+        this.EmitBytes4(rex 1 0 0 (Reg.rexBit dst), 0xC1uy, modrm 0b11 5 (Reg.low3 dst), byte imm)
+    member _.Push(r: Reg) =
+        ensureCapacity 2
+        if Reg.rexBit r = 1 then
+            buffer.[position] <- rex 0 0 0 1
+            buffer.[position + 1] <- byte (0x50 + Reg.low3 r)
+            position <- position + 2
+        else
+            buffer.[position] <- byte (0x50 + Reg.low3 r)
+            position <- position + 1
+    member _.Pop(r: Reg) =
+        ensureCapacity 2
+        if Reg.rexBit r = 1 then
+            buffer.[position] <- rex 0 0 0 1
+            buffer.[position + 1] <- byte (0x58 + Reg.low3 r)
+            position <- position + 2
+        else
+            buffer.[position] <- byte (0x58 + Reg.low3 r)
+            position <- position + 1
+    member _.Ret() =
+        ensureCapacity 1
+        buffer.[position] <- 0xC3uy
+        position <- position + 1
+    member _.CallRel32(offset: int32) =
+        ensureCapacity 5
+        buffer.[position] <- 0xE8uy
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 1), offset)
+        position <- position + 5
+    member _.JmpRel32(offset: int32) =
+        ensureCapacity 5
+        buffer.[position] <- 0xE9uy
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 1), offset)
+        position <- position + 5
+    member _.JeRel32(offset: int32) =
+        ensureCapacity 6
+        buffer.[position] <- 0x0Fuy
+        buffer.[position + 1] <- 0x84uy
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 2), offset)
+        position <- position + 6
+    member _.JneRel32(offset: int32) =
+        ensureCapacity 6
+        buffer.[position] <- 0x0Fuy
+        buffer.[position + 1] <- 0x85uy
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 2), offset)
+        position <- position + 6
+    member _.MovRegMemDisp8(dst: Reg, src: Reg, disp: int8) =
+        ensureCapacity 5
+        let loSrc = Reg.low3 src
+        buffer.[position] <- rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src)
+        buffer.[position + 1] <- 0x8Buy
+        if loSrc = 4 then
+            buffer.[position + 2] <- modrm 0b01 (Reg.low3 dst) 4
+            buffer.[position + 3] <- 0x24uy
+            buffer.[position + 4] <- byte disp
+            position <- position + 5
+        else
+            buffer.[position + 2] <- modrm 0b01 (Reg.low3 dst) loSrc
+            buffer.[position + 3] <- byte disp
+            position <- position + 4
+    member _.MovMemDisp8Reg(dst: Reg, disp: int8, src: Reg) =
+        ensureCapacity 5
+        let loDst = Reg.low3 dst
+        buffer.[position] <- rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst)
+        buffer.[position + 1] <- 0x89uy
+        if loDst = 4 then
+            buffer.[position + 2] <- modrm 0b01 (Reg.low3 src) 4
+            buffer.[position + 3] <- 0x24uy
+            buffer.[position + 4] <- byte disp
+            position <- position + 5
+        else
+            buffer.[position + 2] <- modrm 0b01 (Reg.low3 src) loDst
+            buffer.[position + 3] <- byte disp
+            position <- position + 4
+    member _.MovRegMemDisp32(dst: Reg, src: Reg, disp: int32) =
+        ensureCapacity 8
+        let loSrc = Reg.low3 src
+        buffer.[position] <- rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src)
+        buffer.[position + 1] <- 0x8Buy
+        if loSrc = 4 then
+            buffer.[position + 2] <- modrm 0b10 (Reg.low3 dst) 4
+            buffer.[position + 3] <- 0x24uy
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 4), disp)
+            position <- position + 8
+        else
+            buffer.[position + 2] <- modrm 0b10 (Reg.low3 dst) loSrc
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 3), disp)
+            position <- position + 7
+    member _.MovMemDisp32Reg(dst: Reg, disp: int32, src: Reg) =
+        ensureCapacity 8
+        let loDst = Reg.low3 dst
+        buffer.[position] <- rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst)
+        buffer.[position + 1] <- 0x89uy
+        if loDst = 4 then
+            buffer.[position + 2] <- modrm 0b10 (Reg.low3 src) 4
+            buffer.[position + 3] <- 0x24uy
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 4), disp)
+            position <- position + 8
+        else
+            buffer.[position + 2] <- modrm 0b10 (Reg.low3 src) loDst
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position + 3), disp)
+            position <- position + 7
+    member _.Mov32RegMemDisp32(dst: Reg, src: Reg, disp: int32) =
+        ensureCapacity 8
+        let hiDst = Reg.rexBit dst
+        let hiSrc = Reg.rexBit src
+        let loSrc = Reg.low3 src
+        let mutable p = position
+        if hiDst <> 0 || hiSrc <> 0 then
+            buffer.[p] <- 0x40uy ||| (byte hiDst <<< 2) ||| byte hiSrc
+            p <- p + 1
+        buffer.[p] <- 0x8Buy
+        if loSrc = 4 then
+            buffer.[p + 1] <- modrm 0b10 (Reg.low3 dst) 4
+            buffer.[p + 2] <- 0x24uy
+            p <- p + 3
+        else
+            buffer.[p + 1] <- modrm 0b10 (Reg.low3 dst) loSrc
+            p <- p + 2
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(p), disp)
+        position <- p + 4
+    member _.MovMemDisp32Reg32(dst: Reg, disp: int32, src: Reg) =
+        ensureCapacity 8
+        let hiSrc = Reg.rexBit src
+        let hiDst = Reg.rexBit dst
+        let loDst = Reg.low3 dst
+        let mutable p = position
+        if hiSrc <> 0 || hiDst <> 0 then
+            buffer.[p] <- 0x40uy ||| (byte hiSrc <<< 2) ||| byte hiDst
+            p <- p + 1
+        buffer.[p] <- 0x89uy
+        if loDst = 4 then
+            buffer.[p + 1] <- modrm 0b10 (Reg.low3 src) 4
+            buffer.[p + 2] <- 0x24uy
+            p <- p + 3
+        else
+            buffer.[p + 1] <- modrm 0b10 (Reg.low3 src) loDst
+            p <- p + 2
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(p), disp)
+        position <- p + 4
