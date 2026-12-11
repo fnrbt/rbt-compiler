@@ -7,6 +7,7 @@ open Js.Lang.Ast
 /// A resolved module with its AST and import/export metadata
 type ResolvedModule = {
     Path: string
+    SourceLength: int
     Source: SourceType
     Ast: Stmt list
     Imports: (string * ImportClause) list       // (sourcePath, clause)
@@ -99,7 +100,7 @@ let private resolveGraph resolve parse load entryPath entrySource =
     let visiting = System.Collections.Generic.HashSet<string>()
     let order = ResizeArray<ResolvedModule>()
     let stack = System.Collections.Generic.Stack<ModuleFrame>()
-    let enter path source =
+    let enter path (source: string) =
         visiting.Add path |> ignore
         let ast = parse path source
         let hasTopLevelAwait = Js.Lang.Parser.lastModuleHasTopLevelAwait
@@ -107,7 +108,7 @@ let private resolveGraph resolve parse load entryPath entrySource =
         let exports, defaultExport = extractExports ast
         let named, stars = extractReExports ast
         let m = {
-            Path = path; Source = classifySource ast; Ast = ast
+            Path = path; SourceLength = source.Length; Source = classifySource ast; Ast = ast
             Imports = extractImports ast |> List.map (fun (s,c) -> resolveEdge s, c)
             Exports = exports; DefaultExport = defaultExport
             ReExportFrom = named |> List.map (fun (s,n) -> resolveEdge s, n)

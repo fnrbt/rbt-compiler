@@ -3428,7 +3428,7 @@ let private initDynamicFunction (jit: JitCompiler) =
             try
                 let program = dynamicFunctionProgram (int scopeCount)
                 let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody false false program
-                compileRuntimeScript jit dynamicFunction.Body ast false false
+                compileRuntimeScript jit dynamicFunction.Body ast false (baselineV4DeferBodiesForSourceLength dynamicFunction.Body.Length)
             with ex ->
                 dynamicFunction.Error <- ex.Message
                 0L
@@ -4218,7 +4218,8 @@ let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithH
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
         let program = buildDirectBaselineModuleProgram true modules
-        compileBaselineAstOrHl true jit compileShapes false (pageTiering jit) program
+        let totalSourceLength = modules |> List.sumBy (fun m -> m.SourceLength)
+        compileBaselineAstOrHl true jit compileShapes (baselineV4DeferBodiesForSourceLength totalSourceLength) (pageTiering jit) program
     finally
         useBaselineJIT <- prev
 
@@ -4230,7 +4231,8 @@ let compileModuleGraphEntryAddress (jit: JitCompiler) cacheEntry (modules: Js.Co
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
         let program = buildDirectBaselineModuleProgram cacheEntry modules
-        compileBaselineV4 jit compileShapes false (pageTiering jit) program
+        let totalSourceLength = modules |> List.sumBy (fun m -> m.SourceLength)
+        compileBaselineV4 jit compileShapes (baselineV4DeferBodiesForSourceLength totalSourceLength) (pageTiering jit) program
     finally
         useBaselineJIT <- prev
 

@@ -4231,7 +4231,22 @@ let parse input = parsePage false input
 
 let parseEval inheritedStrict input = parseSource false inheritedStrict ValueNone "" input
 
+let private defaultDeferForSourceLength (sourceLength: int) =
+    let defaultThreshold = 64 * 1024
+    match Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES") with
+    | "1" -> true
+    | "0" -> false
+    | _ ->
+        match Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD") with
+        | null
+        | "" -> sourceLength >= defaultThreshold
+        | raw ->
+            match Int32.TryParse raw with
+            | true, threshold when threshold >= 0 -> sourceLength >= threshold
+            | _ -> sourceLength >= defaultThreshold
+
 /// Import metadata names the module, but an inline module resolves against the document base.
-let parseModuleWithImportBase url baseUrl input = parseSource false true (ValueSome url) baseUrl input
+let parseModuleWithImportBase url baseUrl (input: string) =
+    parseSource (defaultDeferForSourceLength input.Length) true (ValueSome url) baseUrl input
 
 let parseModule url input = parseModuleWithImportBase url url input
