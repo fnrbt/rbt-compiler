@@ -9800,7 +9800,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         store32i(newDescAddr + propCountFieldOffset2) (int32 newPropCount) |> ignore
                         let rawSize = 8L + (newPropCount + hasProtoSlot) * 4L
                         store32i(newDescAddr + objectSizeFieldOffset2) (int32 ((rawSize + 7L) &&& ~~~7L)) |> ignore
-                        store32i(newDescAddr + flagsFieldOffset2) (int32 curFlags) |> ignore
+                        store32i(newDescAddr + flagsFieldOffset2) (int32 (curFlags ||| 0x800L)) |> ignore
                         store32i(newDescAddr + validityCellIdxFieldOffset2) 0 |> ignore
                         let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset2))
                         if oldCellIdx > 0L then

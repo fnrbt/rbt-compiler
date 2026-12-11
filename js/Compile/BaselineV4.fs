@@ -2697,6 +2697,52 @@ let private emitInvalidateShapeValidityCell (buf: CodeBuffer) =
 /// which performs the property lookup AND updates the IC slot for next time.
 /// The propHash needed by ic_slow_get is pre-baked into the IC slot's metadata
 /// tail by allocNamedReadICSlot.
+/// Emit polymorphic inherited/negative receiver shape check when EntryCount == 1
+/// and Entry0.ShapeId missed. Uses extra shape IDs packed at +40, +44, +56, +60
+/// (with extraCount at +32) when Entry0 is an inherited/negative validity-cell entry.
+let private emitInheritedExtraShapeCheck (buf: CodeBuffer) (icMissPatches: ResizeArray<int>) (inheritedHitPatches: ResizeArray<int>) =
+    buf.Mov32RegMemDisp32(Reg.R10, Reg.R9, 32)
+    buf.TestRegReg(Reg.R10, Reg.R10)
+    buf.JeRel32(0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.RDX, Reg.R9, (int32 icSlotProtoValidityOffset))
+    buf.TestRegReg(Reg.RDX, Reg.RDX)
+    buf.JeRel32(0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.CmpImm32(Reg.RDX, int32 ownDynMapICGuardId)
+    buf.JeRel32(0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.CmpImm32(Reg.RDX, int32 ownAccessorICGuardId)
+    buf.JeRel32(0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 40)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.JeRel32(0)
+    inheritedHitPatches.Add(buf.Position - 4)
+    buf.CmpImm32(Reg.R10, 1)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 44)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.JeRel32(0)
+    inheritedHitPatches.Add(buf.Position - 4)
+    buf.CmpImm32(Reg.R10, 2)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 56)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.JeRel32(0)
+    inheritedHitPatches.Add(buf.Position - 4)
+    buf.CmpImm32(Reg.R10, 3)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 60)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.JeRel32(0)
+    inheritedHitPatches.Add(buf.Position - 4)
+    buf.JmpRel32(0)
+    icMissPatches.Add(buf.Position - 4)
+
 let private compileNamedReadICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
@@ -2874,7 +2920,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let entry1SearchPos = buf.Position
     buf.CmpImm32(Reg.RDX, 1)
     buf.Emit(X64.jleRel32 0)
-    icMissPatches.Add(buf.Position - 4)
+    let jleEntry1InheritedExtraPatch = buf.Position - 4
     buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (entryShapeOffset 1))
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.JeRel32(0)
@@ -3123,10 +3169,16 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jeEntry3Patch entry3Pos
     emitEntryHit 3 false |> ignore
 
+    let inheritedExtraCheckPos = buf.Position
+    patchRel32 buf jleEntry1InheritedExtraPatch inheritedExtraCheckPos
+    let inheritedHitPatches = ResizeArray<int>()
+    emitInheritedExtraShapeCheck buf icMissPatches inheritedHitPatches
+
     // --- Inherited-property path: check validity cell at base+RDX.  If
     // the cell is non-zero, the cached value at slot+16 is still good. ---
     let inheritedPos = buf.Position
     patchRel32 buf entry0InheritedPatch inheritedPos
+    for p in inheritedHitPatches do patchRel32 buf p inheritedPos
     buf.MovMemDisp32Reg(Reg.R14, currentNameSymbolDisp, Reg.RAX)
     buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (int32 icSlotReceiverProtoOffset))
     buf.TestRegReg(Reg.R11, Reg.R11)
@@ -3495,7 +3547,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let entry1SearchPos = buf.Position
     buf.CmpImm32(Reg.RDX, 1)
     buf.Emit(X64.jleRel32 0)
-    icMissPatches.Add(buf.Position - 4)
+    let jleEntry1InheritedExtraPatch = buf.Position - 4
     buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (entryShapeOffset 1))
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.JeRel32(0)
@@ -3734,9 +3786,15 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jeEntry3Patch entry3Pos
     emitEntryHit 3 false |> ignore
 
+    let inheritedExtraCheckPos = buf.Position
+    patchRel32 buf jleEntry1InheritedExtraPatch inheritedExtraCheckPos
+    let inheritedHitPatches = ResizeArray<int>()
+    emitInheritedExtraShapeCheck buf icMissPatches inheritedHitPatches
+
     // --- Inherited-property hit via validity cell. ---
     let inheritedPos = buf.Position
     patchRel32 buf entry0InheritedPatch inheritedPos
+    for p in inheritedHitPatches do patchRel32 buf p inheritedPos
     buf.MovMemDisp32Reg(Reg.R14, currentNameSymbolDisp, Reg.RAX)
     buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (int32 icSlotReceiverProtoOffset))
     buf.TestRegReg(Reg.R11, Reg.R11)
@@ -4618,12 +4676,20 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     let setBuiltin = if strict then "baseline_named_set_strict" else "baseline_named_set"
     let buf = CodeBuffer()
     let ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
+    let writeTransitionICFlag = int32 Js.Runtime.Context.ICGuardSentinel.WriteTransitionFlag
+    let writeTransitionCellMask = int32 Js.Runtime.Context.ICGuardSentinel.WriteTransitionCellMask
+    let propsArrayTag = int32 Js.QuoteLang.TypedPtr.Offsets.PropsArrayTag
+    let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
+    let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
+    let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
     let emitClearComputedWriteState () =
         buf.XorRegReg(Reg.RCX, Reg.RCX)
         buf.MovImm64(Reg.RAX, (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
         buf.MovMemDisp8Reg(Reg.RAX, 0y, Reg.RCX)
 
     // --- Inputs: RAX = symbol_idx, R9 = ic_slot_addr ---
+    // Keep RAX intact along all guard/bailout paths until after all fast-path
+    // checks pass or slowPos runs.
 
     // --- Pop obj and value from the value stack. ---
     buf.SubImm32(Reg.R13, 16)
@@ -4647,31 +4713,100 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.CmpImm32(Reg.R11, 2)
     buf.JneRel32(0)
     let jneNonOrdinaryHeapPatch = buf.Position - 4
-    buf.Mov32RegMemDisp32(Reg.RCX, Reg.R8, 4)          // obj shape ID
-    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 8)          // cached shape ID
-    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
-    buf.JneRel32(0)
-    let jneShapeMissPatch = buf.Position - 4
+    buf.Mov32RegMemDisp32(Reg.RCX, Reg.R8, 4)          // RCX = obj shape ID
+    buf.CmpImm32(Reg.RCX, (int Js.Object.Shape.registry.ProxyShape.Id))
+    buf.JeRel32(0)
+    let jeProxyPatch = buf.Position - 4
 
-    // --- ProtoValidity selects an own shape slot or own dynamic-map bucket. ---
-    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 20)
+    // --- EntryCount check (ESI = EntryCount) ---
+    let missOrdinaryPatches = ResizeArray<int>()
+    buf.Mov32RegMemDisp32(Reg.RSI, Reg.R9, (int32 icSlotEntryCountOffset))
+    buf.TestRegReg(Reg.RSI, Reg.RSI)
+    buf.JeRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+
+    let jmpOwnShapeStorePatches = ResizeArray<int>()
+
+    // --- Entry 0: own shape, own dyn-map, or WriteTransition ---
+    buf.Mov32RegMemDisp32(Reg.R10, Reg.R9, (entryShapeOffset 0))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R10)
+    buf.JneRel32(0)
+    let jneEntry0ShapePatch = buf.Position - 4
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (entryProtoOffset 0))
     buf.TestRegReg(Reg.R11, Reg.R11)
     buf.JeRel32(0)
-    let jeOwnShapePatch = buf.Position - 4
+    let jeEntry0OwnShapePatch = buf.Position - 4
     buf.CmpImm32(Reg.R11, ownDynMapICGuardId)
     buf.JeRel32(0)
     let jeOwnDynMapPatch = buf.Position - 4
-    buf.JmpRel32(0)
-    let jmpInheritedPatch = buf.Position - 4
+    buf.MovRegReg(Reg.R10, Reg.R11)
+    buf.Emit(andImm32 Reg.R10 writeTransitionICFlag)
+    buf.TestRegReg(Reg.R10, Reg.R10)
+    buf.JneRel32(0)
+    let jeWriteTransitionPatch = buf.Position - 4
 
-    // --- Hit: store value to props + (byteOffset - 4). ---
+    // --- Entry 0 low shape missed: check if Entry 0 is a WriteTransition matching newShapeId (upper 32 bits) ---
+    let jneEntry0ShapePos = buf.Position
+    patchRel32 buf jneEntry0ShapePatch jneEntry0ShapePos
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (entryProtoOffset 0))
+    buf.Emit(andImm32 Reg.R11 writeTransitionICFlag)
+    buf.TestRegReg(Reg.R11, Reg.R11)
+    buf.JeRel32(0)
+    let jeNotWriteTransEntry0Patch = buf.Position - 4
+    buf.Mov32RegMemDisp32(Reg.R10, Reg.R9, (entryShapeOffset 0 + 4))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R10)
+    buf.JneRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.RSI, Reg.R9, (entryByteOffset 0))
+    buf.ShlImm(Reg.RSI, 2)
+    buf.AddImm32(Reg.RSI, 8)
+    buf.JmpRel32(0)
+    jmpOwnShapeStorePatches.Add(buf.Position - 4)
+
+    // --- Entry 1..3: polymorphic own-shape hits ---
+    let entry1SearchPos = buf.Position
+    patchRel32 buf jeNotWriteTransEntry0Patch entry1SearchPos
+    let entryHitPatches = ResizeArray<int * int>()
+    for entry in 1 .. 3 do
+        buf.CmpImm32(Reg.RSI, entry)
+        buf.Emit(X64.jleRel32 0)
+        missOrdinaryPatches.Add(buf.Position - 4)
+        buf.Mov32RegMemDisp32(Reg.R10, Reg.R9, (entryShapeOffset entry))
+        buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R10)
+        buf.JneRel32(0)
+        let jneShape = buf.Position - 4
+        buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (entryProtoOffset entry))
+        buf.TestRegReg(Reg.R11, Reg.R11)
+        buf.JeRel32(0)
+        entryHitPatches.Add(entry, buf.Position - 4)
+        patchRel32 buf jneShape buf.Position
+
+    buf.JmpRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+
+    // --- Hit (Entry 0..3 own-shape): store value to props + (byteOffset - 4). ---
+    // Note: save byteOffset in RSI before emitInvalidateShapeValidityCell (clobbers R10, R11).
+    let entry0OwnPos = buf.Position
+    patchRel32 buf jeEntry0OwnShapePatch entry0OwnPos
+    buf.Mov32RegMemDisp32(Reg.RSI, Reg.R9, (entryByteOffset 0))
+    buf.JmpRel32(0)
+    jmpOwnShapeStorePatches.Add(buf.Position - 4)
+    for idx = 0 to entryHitPatches.Count - 1 do
+        let entry, patch = entryHitPatches.[idx]
+        patchRel32 buf patch buf.Position
+        buf.Mov32RegMemDisp32(Reg.RSI, Reg.R9, (entryByteOffset entry))
+        if idx < entryHitPatches.Count - 1 then
+            buf.JmpRel32(0)
+            jmpOwnShapeStorePatches.Add(buf.Position - 4)
     let ownShapeHitPos = buf.Position
-    patchRel32 buf jeOwnShapePatch ownShapeHitPos
+    for p in jmpOwnShapeStorePatches do
+        patchRel32 buf p ownShapeHitPos
     emitInvalidateShapeValidityCell buf
-    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 16)         // old object byteOffset = 8 + slot*4
     buf.Mov32RegMemDisp32(Reg.RAX, Reg.R8, 8)          // Props ref
     buf.AddRegReg(Reg.RAX, Reg.R14)               // props abs
+    buf.MovRegReg(Reg.R11, Reg.RSI)               // old object byteOffset = 8 + slot*4
     buf.SubImm32(Reg.R11, 4)                      // props slot offset = 4 + slot*4
+    let ownShapeStoreTailPos = buf.Position
     buf.Emit(movMemSibDisp8Reg32 Reg.RAX Reg.R11 1 0y Reg.RDX)
     buf.AddRegReg(Reg.RAX, Reg.R11)
     buf.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RAX Reg.RDX Reg.R11)
@@ -4679,6 +4814,64 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RDX)
     buf.AddImm32(Reg.R13, 8)
     buf.Ret()
+
+    // --- Adding-property WriteTransition fast path (Entry 0) ---
+    // R8=objAbs, RCX=oldShapeId, RDX=value, R9=icSlotAddr, R11=ProtoValidity.
+    // Keep RAX (symbol_idx) and RCX (oldShapeId) preserved across bailouts!
+    let writeTransitionPos = buf.Position
+    patchRel32 buf jeWriteTransitionPatch writeTransitionPos
+    buf.Mov32RegMemDisp32(Reg.R10, Reg.R8, (int Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef))
+    buf.TestRegReg(Reg.R10, Reg.R10)
+    buf.JneRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.RDI, Reg.R8, 8)          // Props ref
+    buf.TestRegReg(Reg.RDI, Reg.RDI)
+    buf.JeRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    buf.MovRegReg(Reg.R10, Reg.RDI)
+    buf.Emit(andImm32 Reg.R10 7)
+    buf.TestRegReg(Reg.R10, Reg.R10)
+    buf.JneRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.RDI, Reg.R14)               // RDI = propsAbs
+    buf.Mov32RegMemDisp32(Reg.RSI, Reg.RDI, 0)         // ESI = propsHeader
+    buf.MovRegReg(Reg.R10, Reg.RSI)
+    buf.Emit(andImm32 Reg.R10 0xFF)
+    buf.CmpImm32(Reg.R10, propsArrayTag)
+    buf.JneRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.R10, Reg.RDI, 4)         // props[0] = __proto__
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 24)
+    buf.Emit(X64.cmpRegReg32 Reg.R10 Reg.R11)
+    buf.JneRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    // Reload ProtoValidity (R11) & validate validity cell
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (entryProtoOffset 0))
+    buf.Emit(andImm32 Reg.R11 writeTransitionCellMask)
+    buf.MovRegMemDisp32(Reg.R10, Reg.R14, validityCellBaseDisp)
+    buf.Emit(movReg32MemSib Reg.R10 Reg.R10 Reg.R11)
+    buf.TestRegReg(Reg.R10, Reg.R10)
+    buf.JeRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    // Capacity check: propsCap = (ESI >>> 16) & 0xFFFF
+    buf.ShrImm(Reg.RSI, 16)
+    buf.Emit(andImm32 Reg.RSI 0xFFFF)
+    buf.CmpImm32(Reg.RSI, 0xFFFF)
+    buf.JeRel32(0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.R10, Reg.R9, (entryByteOffset 0)) // slotIdx
+    buf.Emit(X64.cmpRegReg32 Reg.R10 Reg.RSI)
+    buf.Emit(X64.jgeRel32 0)
+    missOrdinaryPatches.Add(buf.Position - 4)
+    // Commit WriteTransition (no bailouts below)
+    emitInvalidateShapeValidityCell buf
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.R9, 12)         // upper 32 bits of Entry0.ShapeId = newShapeId
+    buf.MovMemDisp32Reg32(Reg.R8, 4, Reg.RAX)          // gc-store: shapeId (non-ref)
+    buf.MovRegReg(Reg.RAX, Reg.RDI)                    // RAX = propsAbs
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (entryByteOffset 0)) // slotIdx
+    buf.ShlImm(Reg.R11, 2)
+    buf.AddImm32(Reg.R11, 4)                           // props slot offset = 4 + slotIdx * 4
+    buf.JmpRel32((ownShapeStoreTailPos - (buf.Position + 5)))
 
     // --- Own dynamic-map hit: validate the cached bucket and descriptor flags,
     // then store through a barrier-aware helper. On miss, resume the semantic
@@ -4710,19 +4903,31 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.Emit(movRegMem Reg.R9 Reg.RSP)
     buf.MovRegMemDisp8(Reg.RAX, Reg.RSP, 8y)
     buf.AddImm32(Reg.RSP, 16)
-    buf.MovRegMemDisp8(Reg.RDI, Reg.R13, 0y)
-    buf.MovRegMemDisp8(Reg.RDX, Reg.R13, 8y)
+    buf.XorRegReg(Reg.R10, Reg.R10)
     buf.JmpRel32(0)
     let jmpDynMapMissSlowPatch = buf.Position - 4
 
     // --- Slow path: call baseline_named_set just like the non-IC word. ---
-    let slowPos = buf.Position
-    patchRel32 buf jeDynMapZeroSkipPatch slowPos
-    patchRel32 buf jneNonHeapPatch slowPos
-    patchRel32 buf jneNonOrdinaryHeapPatch slowPos
-    patchRel32 buf jneShapeMissPatch slowPos
-    patchRel32 buf jmpInheritedPatch slowPos
-    patchRel32 buf jmpDynMapMissSlowPatch slowPos
+    let slowNonOrdinaryPos = buf.Position
+    patchRel32 buf jneNonHeapPatch slowNonOrdinaryPos
+    patchRel32 buf jneNonOrdinaryHeapPatch slowNonOrdinaryPos
+    patchRel32 buf jeProxyPatch slowNonOrdinaryPos
+    patchRel32 buf jeDynMapZeroSkipPatch slowNonOrdinaryPos
+    buf.XorRegReg(Reg.R10, Reg.R10)
+    buf.JmpRel32(0)
+    let jmpSlowCallSetupFromNonOrd = buf.Position - 4
+
+    let slowOrdinaryPos = buf.Position
+    for p in missOrdinaryPatches do patchRel32 buf p slowOrdinaryPos
+    buf.MovRegReg(Reg.R10, Reg.RCX)                    // oldShapeId
+
+    let slowCallSetupPos = buf.Position
+    patchRel32 buf jmpSlowCallSetupFromNonOrd slowCallSetupPos
+    patchRel32 buf jmpDynMapMissSlowPatch slowCallSetupPos
+
+    // Reload receiver & value cleanly (WriteTransition checks may clobber RDI/RSI)
+    buf.MovRegMemDisp8(Reg.RDI, Reg.R13, 0y)
+    buf.MovRegMemDisp8(Reg.RDX, Reg.R13, 8y)
 
     // Load name_str from name table for the builtin call.
     buf.MovMemDisp32Reg(Reg.R14, currentNameSymbolDisp, Reg.RAX)
@@ -4731,10 +4936,10 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.AddRegReg(Reg.R11, Reg.RAX)
     buf.Mov32RegMemDisp32(Reg.RSI, Reg.R11, nameEntryStringBitsOffset)
 
-    // Keep the IC arena address across raw runtime calls. It is not a JS heap
-    // value, so it should not be part of the GC root frame.
+    // Keep the IC arena address and oldShapeId across raw runtime calls.
     buf.SubImm32(Reg.RSP, 16)
     buf.Emit(movMemReg Reg.RSP Reg.R9)
+    buf.MovMemDisp8Reg(Reg.RSP, 8y, Reg.R10)
     buf.XorRegReg(Reg.RCX, Reg.RCX)
     buf.MovImm64(Reg.RAX, (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
     buf.MovMemDisp8Reg(Reg.RAX, 0y, Reg.RCX)
@@ -4744,34 +4949,18 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.MovRegMemDisp32(Reg.R12, Reg.R14, allocPtrDisp)
     emitClearComputedWriteState()
 
-    // The setter path is authoritative. After it returns, populate a write IC
-    // only before the site has made any populate attempt. Uncacheable sites
-    // keep using the setter path without rescanning for a cacheable slot on
-    // every miss.
+    // Populate write IC when state < 3 (uninit / mono / poly; 3 = locked/mega).
     buf.Emit(movRegMem Reg.R9 Reg.RSP)
     buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, (int32 icSlotStateOffset))
-    buf.TestRegReg(Reg.R11, Reg.R11)
-    buf.JeRel32(0)
-    let jePopulatePatch = buf.Position - 4
-    buf.JmpRel32(0)
-    let jmpSkipPopulatePatch = buf.Position - 4
-    let populatePos = buf.Position
-    patchRel32 buf jePopulatePatch populatePos
+    buf.CmpImm32(Reg.R11, 3)
+    buf.Emit(X64.jgeRel32 0)
+    let jgeSkipPopulatePatch = buf.Position - 4
     buf.MovRegMemDisp8(Reg.RDI, Reg.R13, 0y)
     buf.MovRegReg(Reg.RSI, Reg.R9)
-    // TEMP DIAG: publish RSI (populate arg1 = ic slot) and R13 (value-stack ptr)
-    // right before the call, to compare against what the builtin actually reads.
-    buf.Push(Reg.RAX)
-    buf.MovImm64(Reg.RAX, (uint64 Js.Runtime.Builtins.icWriteDiagImmAddr))
-    buf.Emit(movMemReg Reg.RAX Reg.R9)
-    buf.MovImm64(Reg.RAX, (uint64 Js.Runtime.Builtins.icWriteDiagReloadAddr))
-    buf.Emit(movMemReg Reg.RAX Reg.RSI)
-    buf.MovImm64(Reg.RAX, (uint64 Js.Runtime.Builtins.icWriteDiagR13Addr))
-    buf.Emit(movMemReg Reg.RAX Reg.R13)
-    buf.Pop(Reg.RAX)
-    emitRootedRawBuiltinCall buf 16 2 "ic_populate_own_data"
+    buf.MovRegMemDisp8(Reg.RDX, Reg.RSP, 8y)
+    emitRootedRawBuiltinCall buf 16 3 "ic_populate_own_data"
     let skipPopulatePos = buf.Position
-    patchRel32 buf jmpSkipPopulatePatch skipPopulatePos
+    patchRel32 buf jgeSkipPopulatePatch skipPopulatePos
     buf.AddImm32(Reg.RSP, 16)
 
     buf.MovRegMemDisp8(Reg.RAX, Reg.R13, 8y)

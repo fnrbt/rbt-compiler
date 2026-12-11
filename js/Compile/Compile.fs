@@ -372,7 +372,10 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
                             propNameStringCache.[kv.Key] <- v
                             v
                     Js.Runtime.Builtins.hashPropertyName kv.Key, kv.Value, nameStr, Js.Runtime.NameSymbols.internName kv.Key
-                let flags = (if shape.HasProto then 1 else 0) ||| (if shape.IsProxy then 2 else 0)
+                let flags =
+                    (if shape.HasProto then 1 else 0)
+                    ||| (if shape.IsProxy then 2 else 0)
+                    ||| (if shape.PropertyMap.ContainsKey "__proto__" then 0x800 else 0)
                 let propCount = shape.PropertyMap.Count
                 if propCount <= MaxPropsPerBlock then
                     // Single block: write all descriptors
@@ -7771,7 +7774,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createLookupPropertyDirectBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createHasOwnPropertyLookupBuiltin ctxAddr) 2 |> ignore
     compileICSlowPath jit ctxAddr |> ignore
-    compileSingleBuiltin jit (createICPopulateOwnDataBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createICPopulateOwnDataBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createICTryGetOwnDynMapBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createICTrySetOwnDynMapBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createICPopulateOwnDynMapKeyBuiltin ctxAddr) 3 |> ignore

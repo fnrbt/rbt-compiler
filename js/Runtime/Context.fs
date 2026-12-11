@@ -46,7 +46,7 @@ type PropDescriptor =
 type ShapeHeader =
     val mutable PropCount: int32       // Number of properties (4 bytes)
     val mutable ObjectSize: int32      // Total object size in bytes (4 bytes)
-    val mutable Flags: int32           // [8:4] bit 0 = HAS_PROTO (slot 0 is __proto__)
+    val mutable Flags: int32           // [8:4] bit 0 = HAS_PROTO (slot 0 is __proto__), bit 11 (0x800) = HAS_OWN_PROTO_PROP
     val mutable ValidityCellIdx: int32 // [12:4] Byte offset into validity cell array (0 = none)
     // PropDescriptor[] follows immediately after
 
@@ -892,6 +892,10 @@ module ICGuardSentinel =
     /// readers (ProtoValidity 0) and write ICs never take it for data.
     [<Literal>]
     let OwnAccessor = 0x4F574101L
+    [<Literal>]
+    let WriteTransitionFlag = 0x40000000L
+    [<Literal>]
+    let WriteTransitionCellMask = 0x3FFFFFFFL
 
 /// IC state constants
 module ICState =
