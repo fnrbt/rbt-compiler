@@ -4213,12 +4213,12 @@ let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.Mod
         for path, names in modules.[idx].ReExportFrom do
             for local, _ in names do
                 ignore (importName path local)
-    // Back/self-edges (`depIdx >= idx`) are initialized lazily right after `depIdx` evaluates.
+    // Back/self-edges (`depIdx > idx` or non-namespace self-imports) are initialized lazily right after `depIdx` evaluates.
     let backEdgesByTarget = Array.init modules.Length (fun _ -> ResizeArray<int>())
     for idx = 0 to modules.Length - 1 do
         let seenDeps = System.Collections.Generic.HashSet<int>()
-        for (_, depIdx, _, _, _) in namedImportsPerMod.[idx] do
-            if depIdx >= idx && seenDeps.Add depIdx then
+        for (_, depIdx, _, optName, _) in namedImportsPerMod.[idx] do
+            if (depIdx > idx || (depIdx = idx && optName.IsSome)) && seenDeps.Add depIdx then
                 backEdgesByTarget.[depIdx].Add idx
     let moduleVarDecls =
         [ for idx = 0 to modules.Length - 1 do
@@ -4228,6 +4228,11 @@ let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.Mod
     let definitions =
         modules |> List.mapi (fun idx m ->
             let props = exported.[idx]
+            let nsVar = "%module_ns"
+            let getters =
+                props |> Map.toList |> List.map (fun (name, value) ->
+                    Js.Lang.Ast.PropGetter name, Js.Lang.Ast.EFunction(None, [], [Js.Lang.Ast.SReturn(Some value)]))
+            let namespaceObject = Js.Lang.Ast.EObject((Js.Lang.Ast.PropProto, Js.Lang.Ast.ENull) :: getters)
             let body =
                 m.Ast |> List.choose (function
                     | Js.Lang.Ast.SImport _ -> None
@@ -4237,8 +4242,10 @@ let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.Mod
                     | stmt -> Some stmt)
             let cyclicByDep = System.Collections.Generic.Dictionary<int, ResizeArray<string * Js.Lang.Ast.Expr>>()
             let importBindings =
-                namedImportsPerMod.[idx] |> List.map (fun (name, depIdx, _, _, expr) ->
-                    if depIdx >= idx then
+                namedImportsPerMod.[idx] |> List.map (fun (name, depIdx, _, optName, expr) ->
+                    if depIdx = idx && optName.IsNone then
+                        Js.Lang.Ast.SConst(name, Js.Lang.Ast.EVar nsVar)
+                    elif depIdx >= idx then
                         match cyclicByDep.TryGetValue depIdx with
                         | true, list -> list.Add(name, expr)
                         | false, _ ->
@@ -4254,13 +4261,13 @@ let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.Mod
                         [ for (name, expr) in bindings do
                             yield Js.Lang.Ast.SExpr(Js.Lang.Ast.EAssign(Js.Lang.Ast.EVar name, expr)) ]
                     yield Js.Lang.Ast.SExpr(Js.Lang.Ast.EAssign(Js.Lang.Ast.EVar(syncVar idx depIdx), Js.Lang.Ast.EFunction(None, [], assignStmts))) ]
-            let getters =
-                props |> Map.toList |> List.map (fun (name, value) ->
-                    Js.Lang.Ast.PropGetter name, Js.Lang.Ast.EFunction(None, [], [Js.Lang.Ast.SReturn(Some value)]))
-            let namespaceObject = Js.Lang.Ast.EObject((Js.Lang.Ast.PropProto, Js.Lang.Ast.ENull) :: getters)
+            let nsInit = [
+                Js.Lang.Ast.SConst(nsVar, namespaceObject)
+                Js.Lang.Ast.SExpr(Js.Lang.Ast.EAssign(Js.Lang.Ast.EVar(modVar idx), Js.Lang.Ast.EVar nsVar))
+            ]
             let evaluateBody =
                 Js.Lang.Ast.SUseStrict ::
-                (importBindings @ body @ syncRegs @ [Js.Lang.Ast.SReturn(Some namespaceObject)])
+                (nsInit @ importBindings @ body @ syncRegs @ [Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.EVar nsVar))])
             // Top-level await: the body is an async function, its namespace the promise's value.
             let evaluate =
                 if m.HasTopLevelAwait then Js.Lang.Ast.EAsyncFunction(None, [], evaluateBody)

@@ -2381,6 +2381,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentUrlGetter (_thisArg: JsHeap.Value) =
         locationComponent 1L
 
+    let documentReferrerGetter (_thisArg: JsHeap.Value) = JsHeap.stringLiteral ""
+
     let documentDefaultViewGetter (_thisArg: JsHeap.Value) =
         JsHeap.globalThis()
 
@@ -2483,6 +2485,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "URL") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentURI") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.documentURI.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "referrer") (JsHeap.functionValue documentReferrerGetter (JsHeap.nameLiteral "Document.referrer.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
         |> JsObjectDef.defineData (JsHeap.nameLiteral "implementation") implementationObj
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
@@ -2520,6 +2523,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "URL") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentURI") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.documentURI.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "referrer") (JsHeap.functionValue documentReferrerGetter (JsHeap.nameLiteral "Document.referrer.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scrollingElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get")) true true

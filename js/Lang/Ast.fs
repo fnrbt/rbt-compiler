@@ -178,6 +178,8 @@ type DeferredBody = {
     ResumeColumn: int
     EndsDivisionContext: bool
     References: string list
+    Assigned: string list
+    HasPatternAssign: bool
     VarNames: string list
     LexicalNames: string list
     IsExpression: bool

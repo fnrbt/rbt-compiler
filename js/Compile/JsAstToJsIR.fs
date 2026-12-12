@@ -235,7 +235,23 @@ let private assignedNames (root: AST.Stmt) : System.Collections.Generic.HashSet<
         | Choice2Of2 expr ->
             match expr with
             | AST.EAssign(AST.EVar n, b) | AST.ECompoundAssign(_, AST.EVar n, b) -> names.Add n |> ignore; pushE b
-            | AST.EAssign((AST.EArray _ | AST.EObject _), _) -> pattern <- true
+            | AST.EAssign((AST.EArray _ | AST.EObject _) as lhs, rhs) ->
+                let targetPending = Stack<AST.Expr>()
+                targetPending.Push lhs
+                while targetPending.Count > 0 do
+                    match targetPending.Pop() with
+                    | AST.EVar n -> names.Add n |> ignore
+                    | AST.ESpread inner -> targetPending.Push inner
+                    | AST.EAssign(target, defVal) -> targetPending.Push target; pushE defVal
+                    | AST.EArray xs -> for x in xs do targetPending.Push x
+                    | AST.EObject props ->
+                        for key, value in props do
+                            match key with AST.PropExpr k -> pushE k | _ -> ()
+                            targetPending.Push value
+                    | AST.EProperty(obj, _) -> pushE obj
+                    | AST.EIndex(obj, idx) -> pushE obj; pushE idx
+                    | other -> pushE other
+                pushE rhs
             | AST.EUnary((AST.PreInc | AST.PreDec | AST.PostInc | AST.PostDec), AST.EVar n) -> names.Add n |> ignore
             | AST.EBinary(_, a, b) | AST.EIndex(a, b) | AST.EAssign(a, b) | AST.ECompoundAssign(_, a, b) -> pushE a; pushE b
             | AST.EUnary(_, a) | AST.EProperty(a, _) | AST.EAwait a | AST.EYield a | AST.EYieldStar a
@@ -253,8 +269,10 @@ let private assignedNames (root: AST.Stmt) : System.Collections.Generic.HashSet<
             | AST.ERegex _ | AST.EPrivateSymbol _ | AST.EIntrinsic _ -> ()
         | Choice1Of2 stmt ->
             match stmt with
-            // A deferred body is not parsed: it may assign any name it references.
-            | AST.SDeferredBody span -> for n in span.References do names.Add n |> ignore
+            // A deferred body records all free variable assignments (and destructuring/eval flags).
+            | AST.SDeferredBody span ->
+                if span.HasPatternAssign || span.HasDirectEval then pattern <- true
+                else for n in span.Assigned do names.Add n |> ignore
             | AST.SVar(_, v) | AST.SLet(_, v) | AST.SReturn v -> Option.iter pushE v
             | AST.SConst(_, v) | AST.SSyntheticDecl(_, v) | AST.SExpr v | AST.SThrow v | AST.SExportDefault v -> pushE v
             | AST.SBlock b | AST.SSeq b | AST.SIteratorGuard(b, _) -> List.iter pushS b
@@ -280,20 +298,24 @@ let private assignedNames (root: AST.Stmt) : System.Collections.Generic.HashSet<
             | AST.SUseStrict | AST.SBreak _ | AST.SContinue _ | AST.SEmpty | AST.SImport _ | AST.SExport _ -> ()
     if pattern then None else Some names
 
-/// Add the per-iteration bindings `names` (source names) to the scope's PerIteration
-/// when `body` (where they live) assigns none of them.
-let private withPerIteration (names: string list) (body: AST.Stmt) (scope: LowerScope) =
-    if List.isEmpty names then scope
+/// Add the per-iteration bindings (`constNames` always, `letNames` when `body` assigns none of them)
+/// to the scope's PerIteration.
+let private withPerIteration (constNames: string list) (letNames: string list) (body: AST.Stmt) (scope: LowerScope) =
+    if List.isEmpty constNames && List.isEmpty letNames then scope
     else
-        match assignedNames body with
-        | None -> scope
-        | Some assigned ->
-            let safe =
-                names
-                |> List.filter (fun n -> not (assigned.Contains n))
-                |> List.choose (fun n -> Map.tryFind n scope.Lexical)
-            if List.isEmpty safe then scope
-            else { scope with PerIteration = Set.union scope.PerIteration (Set.ofList safe) }
+        let safeConsts = constNames |> List.choose (fun n -> Map.tryFind n scope.Lexical)
+        let safeLets =
+            if List.isEmpty letNames then []
+            else
+                match assignedNames body with
+                | None -> []
+                | Some assigned ->
+                    letNames
+                    |> List.filter (fun n -> not (assigned.Contains n))
+                    |> List.choose (fun n -> Map.tryFind n scope.Lexical)
+        let safe = safeConsts @ safeLets
+        if List.isEmpty safe then scope
+        else { scope with PerIteration = Set.union scope.PerIteration (Set.ofList safe) }
 
 /// Mark the `let` / `const` declarations of a block, or of the cases of a `switch`
 /// (one scope, `blocks` one statement list per case, `caseKeys` theirs), as in their
@@ -1513,7 +1535,17 @@ let private lowerStatement r scope stmt = seq {
         yield! lowerMany r { scope with InLoop = true } b
         r.S <- JIR.SLoop(site,kind,None,Some cond,None,r.Body)
     | AST.SFor(init,cond,step,b) ->
-        let names = match init with Some(AST.SLet(n,_)) | Some(AST.SConst(n,_)) -> [n] | Some(AST.SSeq xs) -> lexicalNamesInStmtList xs | _ -> []
+        let constNames, letNames =
+            match init with
+            | Some(AST.SConst(n,_)) -> [n], []
+            | Some(AST.SLet(n,_)) -> [], [n]
+            | Some(AST.SSeq xs) ->
+                let leaves = declarationLeaves xs |> Seq.toList
+                let cs = leaves |> List.choose (function AST.SConst(n,_) -> Some n | _ -> None)
+                let ls = leaves |> List.choose (function AST.SLet(n,_) -> Some n | _ -> None)
+                cs, ls
+            | _ -> [], []
+        let names = constNames @ letNames
         let sc = withLexicalBindings names scope
         let site = scope.Ids.Site()
         let mutable init' = None
@@ -1534,7 +1566,7 @@ let private lowerStatement r scope stmt = seq {
             yield Value(sc,x)
             step' <- Some r.V
         | None -> ()
-        yield! lowerMany r ({ sc with InLoop = true } |> withPerIteration names b) b
+        yield! lowerMany r ({ sc with InLoop = true } |> withPerIteration constNames letNames b) b
         r.S <- JIR.SLoop(site,JIR.IterationKind.For,init',cond',step',r.Body)
     | AST.SForIn(d,obj,b) | AST.SForOf(d,obj,b) ->
         let sc = match d with AST.ForLet n | AST.ForConst n -> withLexicalBindings [n] scope | _ -> scope
@@ -1543,8 +1575,12 @@ let private lowerStatement r scope stmt = seq {
         let decl = lowerForDecl sc d
         yield Value(scope,obj)
         let obj = r.V
-        let headNames = match d with AST.ForLet n | AST.ForConst n -> [n] | _ -> []
-        yield! lowerMany r ({ sc with InLoop = true } |> withPerIteration headNames b) b
+        let constNames, letNames =
+            match d with
+            | AST.ForConst n -> [n], []
+            | AST.ForLet n -> [], [n]
+            | _ -> [], []
+        yield! lowerMany r ({ sc with InLoop = true } |> withPerIteration constNames letNames b) b
         r.S <- JIR.SLoop(site,kind,Some decl,Some obj,None,r.Body)
     | AST.SLabel(n,b) ->
         yield! lowerMany r scope b
@@ -1843,15 +1879,18 @@ let rec private runLowering initial : LowerResults =
             let blockScope =
                 if not sc.InLoop then blockScope
                 else
-                    let declared =
-                        declarationLeaves body
-                        |> Seq.choose (function AST.SLet(n,_) | AST.SConst(n,_) -> Some n | _ -> None)
-                        |> Seq.filter (fun n ->
-                            match Map.tryFind n blockScope.Lexical with
-                            | Some renamed -> not (blockScope.Dynamic.ContainsKey renamed)
-                            | None -> false)
-                        |> List.ofSeq
-                    withPerIteration declared (AST.SBlock body) blockScope
+                    let isStatic name =
+                        match Map.tryFind name blockScope.Lexical with
+                        | Some renamed -> not (blockScope.Dynamic.ContainsKey renamed)
+                        | None -> false
+                    let leaves = declarationLeaves body |> Seq.toList
+                    let constNames =
+                        leaves
+                        |> List.choose (function AST.SConst(n,_) when isStatic n -> Some n | _ -> None)
+                    let letNames =
+                        leaves
+                        |> List.choose (function AST.SLet(n,_) when isStatic n -> Some n | _ -> None)
+                    withPerIteration constNames letNames (AST.SBlock body) blockScope
             push (Statements(blockScope,body))
         | Statement(sc,AST.SSeq body) ->
             push FinishBlock

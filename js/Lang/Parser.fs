@@ -15,6 +15,8 @@ type ParseScope(parent: ParseScope, isFunction: bool) =
     member val Vars = HashSet<string>(StringComparer.Ordinal)
     member val DeclaresArgumentsFunction = false with get, set
     member val References = HashSet<string>(StringComparer.Ordinal)
+    member val Assigned = HashSet<string>(StringComparer.Ordinal)
+    member val HasPatternAssign = false with get, set
 
 /// The directive prologue decides whether an otherwise sloppy signature is
 /// legal. Keep bound names (including destructured names), not parameter ASTs.
@@ -545,6 +547,10 @@ let private traceDeferredBody event (span: DeferredBody) =
 let private summarizing state = not (isNull state.Scope)
 let private noteReference state name =
     if summarizing state then state.Scope.References.Add name |> ignore
+let private noteAssign state name =
+    if summarizing state then state.Scope.Assigned.Add name |> ignore
+let private notePatternAssign state =
+    if summarizing state then state.Scope.HasPatternAssign <- true
 let private bindName state name =
     if summarizing state then state.Scope.Bound.Add name |> ignore
 let private bindVar state name =
@@ -582,7 +588,8 @@ let private popScope state =
     let scope = state.Scope
     state.Scope <- scope.Parent
     scope.References.ExceptWith scope.Bound
-    List.ofSeq scope.References
+    scope.Assigned.ExceptWith scope.Bound
+    struct (List.ofSeq scope.References, List.ofSeq scope.Assigned, scope.HasPatternAssign)
 
 let private bindParameter state name =
     state.Header.Bind name
@@ -622,7 +629,10 @@ let private parseFunctionHeaderScope state name isArrow parse = parseTask {
     state.FunctionDepth <- state.FunctionDepth - 1
     state.Header <- outerHeader
     if lightweight then
-        popScope state |> List.iter (noteReference state)
+        let struct (refs, assigned, hasPat) = popScope state
+        for name in refs do noteReference state name
+        for name in assigned do noteAssign state name
+        if hasPat then notePatternAssign state
         state.UsesThis <- outerThis || (isArrow && state.UsesThis)
         state.HasAwait <- outerAwait || (isArrow && state.HasAwait)
     return result
@@ -633,7 +643,7 @@ let private parseFunctionHeaderScope state name isArrow parse = parseTask {
 /// used as the callee of a direct eval. No expression tree is retained.
 type private TargetShape =
     | ValueShape
-    | NameShape
+    | NameShape of string
     | EvalShape
     | MemberShape
     | PatternShape of valid: bool
@@ -650,22 +660,24 @@ let inline private buildExpr state make = buildAs state ValueShape make
 let private refExpr state name =
     if summarizing state then
         noteReference state name
-        Shape(if name = "eval" then EvalShape else NameShape)
+        Shape(if name = "eval" then EvalShape else NameShape name)
     else Tree(EVar name)
 
 let private patternElement = function
-    | Shape(NameShape | EvalShape | MemberShape | DefaultShape | PatternShape true) -> true
+    | Shape(NameShape _ | EvalShape | MemberShape | DefaultShape | PatternShape true) -> true
     | Shape _ -> false
     | Tree _ -> true // The eager destructuring expansion checks the actual nodes.
 let private assignable = function
     | Tree e -> Expr.isLValue e
-    | Shape(NameShape | EvalShape | MemberShape) -> true
+    | Shape(NameShape _ | EvalShape | MemberShape) -> true
     | Shape _ -> false
 
 let private checkUnaryTarget state op expr =
     match op, expr with
     | (PreInc | PreDec | PostInc | PostDec), _ when not (assignable expr) -> failAt state "Invalid update target"
-    | Delete, (Shape(NameShape | EvalShape) | Tree(EVar _)) when state.Strict ->
+    | (PreInc | PreDec | PostInc | PostDec), Shape(NameShape name) -> noteAssign state name
+    | (PreInc | PreDec | PostInc | PostDec), Shape EvalShape -> noteAssign state "eval"
+    | Delete, (Shape(NameShape _ | EvalShape) | Tree(EVar _)) when state.Strict ->
         failAt state "SyntaxError: deleting an unqualified identifier in strict mode"
     | _ -> ()
 
@@ -2243,7 +2255,10 @@ and private hasAssignmentToken state =
 and private consumeAssignmentOperator state expr =
     if matchTok state TAssign then
         match expr with
-        | Tree(EArray _ | EObject _) | Shape(PatternShape true | NameShape | EvalShape | MemberShape) -> ()
+        | Tree(EArray _ | EObject _) | Shape MemberShape -> ()
+        | Shape(PatternShape true) -> notePatternAssign state
+        | Shape(NameShape name) -> noteAssign state name
+        | Shape EvalShape -> noteAssign state "eval"
         | Tree node when Expr.isLValue node -> ()
         | _ -> failAt state "Invalid assignment target"
         SimpleAssignment state.Tokens.[state.Pos - 1].Offset
@@ -2252,6 +2267,10 @@ and private consumeAssignmentOperator state expr =
         | Some op ->
             advance state |> ignore
             if not (assignable expr) then failAt state "Invalid assignment target"
+            match expr with
+            | Shape(NameShape name) -> noteAssign state name
+            | Shape EvalShape -> noteAssign state "eval"
+            | _ -> ()
             CompoundAssignment op
         | None -> failAt state "Expected assignment operator"
 
@@ -2581,8 +2600,10 @@ and private parseExport state = parseTask {
 // ============================================================================
 
 and private finishLexicalScope state =
-    let refs = popScope state
+    let struct (refs, assigned, hasPat) = popScope state
     for name in refs do noteReference state name
+    for name in assigned do noteAssign state name
+    if hasPat then notePatternAssign state
 
 and private scopedBlock<'T> (state: ParserState) (parse: unit -> Parse<'T>) : Parse<'T> = parseTask {
     let outer = state.Declarations
@@ -2727,7 +2748,7 @@ and private parseFunctionBody state expressionBody = parseTask {
                 && not state.Scope.DeclaresArgumentsFunction
             finishLexicalScope state
             let vars = scopeNames state
-            let references = popScope state
+            let struct (references, assigned, hasPat) = popScope state
             if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
             let last = state.Tokens.[state.Pos-1]
             let next = currentTokenInfo state
@@ -2740,7 +2761,8 @@ and private parseFunctionBody state expressionBody = parseTask {
                 PrivateNames = privateNames; PrivateScopes = privateScopes; Children = List.ofSeq state.Children
                 IsExpression = expressionBody; IsStrict = strict; HasDirectEval = state.HasDirectEval
                 UsesThis = state.UsesThis; HasAwait = state.HasAwait; UsesArguments = usesArguments
-                VarNames = vars; LexicalNames = lexical; References = references }
+                VarNames = vars; LexicalNames = lexical; References = references
+                Assigned = assigned; HasPatternAssign = hasPat }
             state.HasDirectEval <- outerEval || span.HasDirectEval
             state.UsesThis <- outerThis || span.UsesThis
             state.HasAwait <- outerAwait || span.HasAwait
@@ -2748,6 +2770,8 @@ and private parseFunctionBody state expressionBody = parseTask {
             if outerSummary then
                 outerChildren.Add span
                 for name in references do noteReference state name
+                for name in assigned do noteAssign state name
+                if hasPat then notePatternAssign state
             if traceDeferredBodies then
                 state.DeferredBodies <- state.DeferredBodies + 1
                 // Descendants are already included in the outermost omitted slice.
@@ -3498,6 +3522,7 @@ and private parseFor state labels = parseProduction {
     | TIdent name when checkAt state 1 TIn || checkAt state 1 TOf ->
         advance state |> ignore
         noteReference state name
+        noteAssign state name
         return! iteration (ForExisting name)
     | _ when forTargetHead state ->
         // `for ([a, b] of xs)`, `for ({a} in o)`, `for (o.k in p)`: each value goes to a
@@ -3508,9 +3533,10 @@ and private parseFor state labels = parseProduction {
         state.CoverPending <- coverBefore
         if not (check state TOf || check state TIn) then failAt state "Invalid left-hand side in for-in/for-of"
         match target with
-        | Tree(EArray _ | EObject _) | Shape(PatternShape true) -> ()
+        | Tree(EArray _ | EObject _) | Shape MemberShape -> ()
+        | Shape(PatternShape true) -> notePatternAssign state
         | Tree node when Expr.isLValue node -> ()
-        | Shape(NameShape | MemberShape) -> ()
+        | Shape(NameShape name) -> noteAssign state name
         | _ -> failAt state "Invalid left-hand side in for-in/for-of"
         let tmp = syntheticName "forHeadTmp" site
         if not isAwait then declareLexical state tmp
