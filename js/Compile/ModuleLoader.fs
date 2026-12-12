@@ -96,12 +96,11 @@ type private ModuleFrame = {
 }
 
 let private resolveGraph resolve parse load entryPath entrySource =
-    let published = System.Collections.Generic.HashSet<string>()
-    let visiting = System.Collections.Generic.HashSet<string>()
+    let visited = System.Collections.Generic.HashSet<string>()
     let order = ResizeArray<ResolvedModule>()
     let stack = System.Collections.Generic.Stack<ModuleFrame>()
     let enter path (source: string) =
-        visiting.Add path |> ignore
+        visited.Add path |> ignore
         let ast = parse path source
         let hasTopLevelAwait = Js.Lang.Parser.lastModuleHasTopLevelAwait
         let resolveEdge = resolve path
@@ -122,12 +121,9 @@ let private resolveGraph resolve parse load entryPath entrySource =
         match frame.Edges with
         | path :: rest ->
             frame.Edges <- rest
-            if visiting.Contains path then failwithf "Circular module dependency detected: %s" path
-            if not (published.Contains path) then enter path (load path)
+            if not (visited.Contains path) then enter path (load path)
         | [] ->
             order.Add frame.Module
-            published.Add frame.Module.Path |> ignore
-            visiting.Remove frame.Module.Path |> ignore
             stack.Pop() |> ignore
     List.ofSeq order
 

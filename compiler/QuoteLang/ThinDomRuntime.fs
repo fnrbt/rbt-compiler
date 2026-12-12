@@ -130,6 +130,18 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         error
     let classicSyntaxErrorFactory =
         JsHeap.functionValue classicSyntaxError (JsHeap.nameLiteral "BrowserDom.classicSyntaxError")
+    let moduleSyntaxError (_thisArg: JsHeap.Value) =
+        let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+        let prototype = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.errorSyntaxPrototype
+        let error = JsHeap.newObjectWithPrototype prototype
+        let message = JsHeap.stringLiteral "Module script compilation failed"
+        JsHeap.defineOwnData error (JsHeap.nameLiteral "name") (JsHeap.stringLiteral "SyntaxError") |> ignore
+        JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+        JsHeap.defineOwnData error (JsHeap.nameLiteral "stack")
+            (JsHeap.stringLiteral "SyntaxError: Module script compilation failed") |> ignore
+        error
+    let moduleSyntaxErrorFactory =
+        JsHeap.functionValue moduleSyntaxError (JsHeap.nameLiteral "BrowserDom.moduleSyntaxError")
     let isUndefinedOrNull (value: JsHeap.Value) =
         let kind = JsHeap.kind value
         kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
@@ -4359,7 +4371,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             else HostBuffer.id (HostBuffer.append header (HostBuffer.ofInt tailId))
         if HostBuffer.id header > 0L then HostBuffer.release header |> ignore
         if tailId > 0L then HostBuffer.release (HostBuffer.ofInt tailId) |> ignore
-        JsHeap.executeModuleScript payload classicSyntaxErrorFactory |> ignore
+        JsHeap.executeModuleScript payload moduleSyntaxErrorFactory |> ignore
         if JsHeap.hasException() then
             let error = JsHeap.takeException()
             reportException error url |> ignore

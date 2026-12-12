@@ -4138,25 +4138,35 @@ let registerDynamicModuleGraphProvider jit resolveGraph compileGraph beginExecut
 let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.ModuleLoader.ResolvedModule list) : Js.Lang.Ast.Program =
     let openModule = Js.Lang.Ast.EIntrinsic Js.Lang.Ast.EvaluateModule
     let modVar idx = sprintf "%%module_%d" idx
+    let syncVar importerIdx depIdx = sprintf "%%module_sync_%d_%d" importerIdx depIdx
     let defaultVar = "%module_default"
     let moduleIndex = modules |> List.mapi (fun i m -> m.Path, i) |> Map.ofList
     let exported = Array.create modules.Length Map.empty<string, Js.Lang.Ast.Expr>
     let depRef path = Js.Lang.Ast.EVar(modVar moduleIndex.[path])
+    let importExprUnchecked path name = Js.Lang.Ast.EProperty(depRef path, name)
     let importName path name =
         if not (Map.containsKey name exported.[moduleIndex.[path]]) then
             failwithf "Module '%s' does not provide an export named '%s'" path name
-        Js.Lang.Ast.EProperty(depRef path, name)
+        importExprUnchecked path name
     let entryIndex = modules.Length - 1
-    let definitions =
-        modules |> List.mapi (fun idx m ->
-            let namedImports =
-                m.Imports |> List.collect (fun (path, clause) ->
-                    match clause with
-                    | Js.Lang.Ast.ImportNamed specs -> specs |> List.map (fun (name, local) -> local, importName path name)
-                    | Js.Lang.Ast.ImportDefault local -> [local, importName path "default"]
-                    | Js.Lang.Ast.ImportNamespace local -> [local, depRef path]
-                    | Js.Lang.Ast.ImportSideEffect -> [])
-            let importValues = Map.ofList namedImports
+    let namedImportsPerMod =
+        modules
+        |> List.map (fun m ->
+            m.Imports |> List.collect (fun (path, clause) ->
+                let depIdx = moduleIndex.[path]
+                match clause with
+                | Js.Lang.Ast.ImportNamed specs -> specs |> List.map (fun (name, local) -> local, depIdx, path, Some name, importExprUnchecked path name)
+                | Js.Lang.Ast.ImportDefault local -> [local, depIdx, path, Some "default", importExprUnchecked path "default"]
+                | Js.Lang.Ast.ImportNamespace local -> [local, depIdx, path, None, depRef path]
+                | Js.Lang.Ast.ImportSideEffect -> []))
+        |> Array.ofList
+    let ownPropsPerMod =
+        modules
+        |> List.mapi (fun idx m ->
+            let importValues =
+                namedImportsPerMod.[idx]
+                |> List.map (fun (local, _, _, _, expr) -> local, expr)
+                |> Map.ofList
             let mutable props =
                 m.Exports |> Map.map (fun name binding ->
                     if name = "default" && binding = "default" then Js.Lang.Ast.EVar defaultVar
@@ -4166,20 +4176,58 @@ let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.Mod
                         | None -> Js.Lang.Ast.EVar binding)
             for path, names in m.ReExportFrom do
                 for local, name in names do
-                    props <- Map.add name (importName path local) props
-            let explicit = props
-            let mutable ambiguous = Set.empty
-            for path in m.ReExportStar do
+                    props <- Map.add name (importExprUnchecked path local) props
+            props)
+        |> Array.ofList
+    for idx = 0 to modules.Length - 1 do
+        exported.[idx] <- ownPropsPerMod.[idx]
+    // Fixpoint propagation supports cyclic `export * from` edges.
+    let ambiguousPerMod = Array.init modules.Length (fun _ -> System.Collections.Generic.HashSet<string>())
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for idx = 0 to modules.Length - 1 do
+            let explicit = ownPropsPerMod.[idx]
+            let mutable props = exported.[idx]
+            let ambiguous = ambiguousPerMod.[idx]
+            for path in modules.[idx].ReExportStar do
                 for KeyValue(name, _) in exported.[moduleIndex.[path]] do
-                    if name <> "default" && not (Map.containsKey name explicit) && not (Set.contains name ambiguous) then
-                        let value = importName path name
+                    if name <> "default" && not (Map.containsKey name explicit) && not (ambiguous.Contains name) then
+                        let value = importExprUnchecked path name
                         match Map.tryFind name props with
-                        | None -> props <- Map.add name value props
+                        | None ->
+                            props <- Map.add name value props
+                            changed <- true
                         | Some previous when previous = value -> ()
                         | Some _ ->
                             props <- Map.remove name props
-                            ambiguous <- Set.add name ambiguous
+                            ambiguous.Add name |> ignore
+                            changed <- true
             exported.[idx] <- props
+    for idx = 0 to modules.Length - 1 do
+        for (_, depIdx, path, optName, _) in namedImportsPerMod.[idx] do
+            match optName with
+            | Some name when not (Map.containsKey name exported.[depIdx]) ->
+                failwithf "Module '%s' does not provide an export named '%s'" path name
+            | _ -> ()
+        for path, names in modules.[idx].ReExportFrom do
+            for local, _ in names do
+                ignore (importName path local)
+    // Back/self-edges (`depIdx >= idx`) are initialized lazily right after `depIdx` evaluates.
+    let backEdgesByTarget = Array.init modules.Length (fun _ -> ResizeArray<int>())
+    for idx = 0 to modules.Length - 1 do
+        let seenDeps = System.Collections.Generic.HashSet<int>()
+        for (_, depIdx, _, _, _) in namedImportsPerMod.[idx] do
+            if depIdx >= idx && seenDeps.Add depIdx then
+                backEdgesByTarget.[depIdx].Add idx
+    let moduleVarDecls =
+        [ for idx = 0 to modules.Length - 1 do
+            yield Js.Lang.Ast.SVar(modVar idx, None)
+            for importerIdx in backEdgesByTarget.[idx] do
+                yield Js.Lang.Ast.SVar(syncVar importerIdx idx, None) ]
+    let definitions =
+        modules |> List.mapi (fun idx m ->
+            let props = exported.[idx]
             let body =
                 m.Ast |> List.choose (function
                     | Js.Lang.Ast.SImport _ -> None
@@ -4187,15 +4235,32 @@ let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.Mod
                     | Js.Lang.Ast.SExport _ -> None
                     | Js.Lang.Ast.SExportDefault expr -> Some(Js.Lang.Ast.SSyntheticDecl(defaultVar, expr))
                     | stmt -> Some stmt)
+            let cyclicByDep = System.Collections.Generic.Dictionary<int, ResizeArray<string * Js.Lang.Ast.Expr>>()
             let importBindings =
-                namedImports |> List.map (fun (name, expr) -> Js.Lang.Ast.SConst(name, expr))
+                namedImportsPerMod.[idx] |> List.map (fun (name, depIdx, _, _, expr) ->
+                    if depIdx >= idx then
+                        match cyclicByDep.TryGetValue depIdx with
+                        | true, list -> list.Add(name, expr)
+                        | false, _ ->
+                            let list = ResizeArray()
+                            list.Add(name, expr)
+                            cyclicByDep.[depIdx] <- list
+                        Js.Lang.Ast.SLet(name, Some Js.Lang.Ast.EUndefined)
+                    else
+                        Js.Lang.Ast.SConst(name, expr))
+            let syncRegs =
+                [ for KeyValue(depIdx, bindings) in cyclicByDep do
+                    let assignStmts =
+                        [ for (name, expr) in bindings do
+                            yield Js.Lang.Ast.SExpr(Js.Lang.Ast.EAssign(Js.Lang.Ast.EVar name, expr)) ]
+                    yield Js.Lang.Ast.SExpr(Js.Lang.Ast.EAssign(Js.Lang.Ast.EVar(syncVar idx depIdx), Js.Lang.Ast.EFunction(None, [], assignStmts))) ]
             let getters =
                 props |> Map.toList |> List.map (fun (name, value) ->
                     Js.Lang.Ast.PropGetter name, Js.Lang.Ast.EFunction(None, [], [Js.Lang.Ast.SReturn(Some value)]))
             let namespaceObject = Js.Lang.Ast.EObject((Js.Lang.Ast.PropProto, Js.Lang.Ast.ENull) :: getters)
             let evaluateBody =
                 Js.Lang.Ast.SUseStrict ::
-                (importBindings @ body @ [Js.Lang.Ast.SReturn(Some namespaceObject)])
+                (importBindings @ body @ syncRegs @ [Js.Lang.Ast.SReturn(Some namespaceObject)])
             // Top-level await: the body is an async function, its namespace the promise's value.
             let evaluate =
                 if m.HasTopLevelAwait then Js.Lang.Ast.EAsyncFunction(None, [], evaluateBody)
@@ -4205,14 +4270,22 @@ let private buildDirectBaselineModuleProgram cacheEntry (modules: Js.Compile.Mod
                 else Js.Lang.Ast.EString m.Path
             let evalModule = Js.Lang.Ast.ECall(openModule, [cacheKey; evaluate])
             let evalModule = if m.HasTopLevelAwait then Js.Lang.Ast.EAwait evalModule else evalModule
-            if idx = entryIndex then Js.Lang.Ast.SReturn(Some evalModule)
-            else Js.Lang.Ast.SSyntheticDecl(modVar idx, evalModule))
+            let assignMod = Js.Lang.Ast.SExpr(Js.Lang.Ast.EAssign(Js.Lang.Ast.EVar(modVar idx), evalModule))
+            let runSyncs =
+                [ for importerIdx in backEdgesByTarget.[idx] do
+                    let fnVar = Js.Lang.Ast.EVar(syncVar importerIdx idx)
+                    yield Js.Lang.Ast.SIf(fnVar, Js.Lang.Ast.SExpr(Js.Lang.Ast.ECall(fnVar, [])), None) ]
+            let tail =
+                if idx = entryIndex then [Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.EVar(modVar idx)))]
+                else []
+            assignMod :: (runSyncs @ tail))
+        |> List.concat
     // The graph's temporary namespace bindings belong to this evaluation, not to
     // the document's global environment or another later compiled graph.
     let runGraph =
         if modules |> List.exists (fun m -> m.HasTopLevelAwait) then
-            Js.Lang.Ast.EAsyncFunction(None, [], Js.Lang.Ast.SUseStrict :: definitions)
-        else Js.Lang.Ast.EFunction(None, [], Js.Lang.Ast.SUseStrict :: definitions)
+            Js.Lang.Ast.EAsyncFunction(None, [], Js.Lang.Ast.SUseStrict :: (moduleVarDecls @ definitions))
+        else Js.Lang.Ast.EFunction(None, [], Js.Lang.Ast.SUseStrict :: (moduleVarDecls @ definitions))
     [Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.ECall(runGraph, [])))]
 
 /// Compile an ES module file (with import/export) through the module graph

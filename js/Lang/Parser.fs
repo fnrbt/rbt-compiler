@@ -3766,7 +3766,8 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
              | tok -> isLiteralPropertyName tok)
         // `static { ... }`: a static initialization block, run with `this` the class.
         if check state TStatic && isUnescapedWord 6 (currentTokenInfo state) &&
-           state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLBrace then
+           state.Pos + 1 < state.Tokens.Length &&
+           (match state.Tokens.[state.Pos + 1].Token with TLBrace | TDeferredBody _ -> true | _ -> false) then
             advance state |> ignore
             let blockStart = state.Pos
             let! parameters, body = staticBlockBody blockStart
