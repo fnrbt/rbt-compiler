@@ -468,6 +468,11 @@ let private objectProtoDisp = int32 (Js.Runtime.Context.ContextOffsets.ObjectPro
 let private currentBaselineFtIdxDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx - int64 contextSize)
 let private runtimeScratchRoot3Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3 - int64 contextSize)
 let private runtimeScratchRoot4Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot4 - int64 contextSize)
+let private hiddenSlotICEntriesBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.HiddenSlotICEntriesBase - int64 contextSize)
+let private typedArrayIcByteOffset =
+    int32 (int64 (Js.QuoteLang.TypedPtr.HiddenSlotICLayout.EntryCapacity
+                  - Js.QuoteLang.TypedPtr.HiddenSlotICLayout.PrivateFieldEntries
+                  - Js.QuoteLang.TypedPtr.HiddenSlotICLayout.TypedArrayEntries) * 24L)
 let private nameEntryStringBitsOffset = Js.Runtime.NameSymbols.StringBitsOffset
 /// Named IC payload layout. Own data-property reads use the four PolyIC entries:
 ///   [icSlot+0]  entry count
@@ -5040,6 +5045,102 @@ let private routePotentialElementString (buf: CodeBuffer) (generic: ResizeArray<
     patchRel32 buf empty buf.Position
     patchRel32 buf below buf.Position
 
+/// Resolve a TypedArray receiver's backing width-1 BytesBlock via the shared
+/// runtime HiddenSlotIC (entries typedArrayIcBase + 0..4).
+/// Assumes R8 = abs(obj) with heap tag 2 (JsObject) verified. Preserves RSI
+/// (Smi key) and RDX (write value); never clobbers R12/R13/R14/RBP/RSP.
+/// On success: R10 = abs(BytesBlock), R9 = byteOffset >= 0, R8 = byteLength,
+/// RCX = element info ((kind << 4) | width); RAX/R11/RDI free scratch.
+/// On any IC miss, non-TypedArray object, forwarding header, or detached/legacy
+/// backing, appends jump patches to `slowPatches`.
+let private emitResolveTypedArrayBytesBlock (buf: CodeBuffer) (slowPatches: System.Collections.Generic.List<int>) =
+    let bailEq () =
+        buf.JeRel32(0)
+        slowPatches.Add(buf.Position - 4)
+    let bailNe () =
+        buf.JneRel32(0)
+        slowPatches.Add(buf.Position - 4)
+    let bailLt () =
+        buf.Emit(X64.jlRel32 0)
+        slowPatches.Add(buf.Position - 4)
+
+    // obj.Hidden -> storageHdr (heap tag 2, non-zero shapeId)
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.R8, 16)
+    buf.TestRegReg(Reg.RAX, Reg.RAX); bailEq ()
+    buf.MovRegReg(Reg.R9, Reg.RAX); buf.Emit(andImm32 Reg.R9 7); buf.TestRegReg(Reg.R9, Reg.R9); bailNe ()
+    buf.MovRegReg(Reg.R9, Reg.RAX); buf.AddRegReg(Reg.R9, Reg.R14)
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.R9, 0); buf.Emit(andImm32 Reg.RAX 0xFF); buf.CmpImm32(Reg.RAX, 2); bailNe ()
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R9, 4); buf.TestRegReg(Reg.R11, Reg.R11); bailEq ()
+
+    // R10 = &HiddenSlotICEntries[typedArrayIcBase]
+    buf.MovRegMemDisp32(Reg.R10, Reg.R14, hiddenSlotICEntriesBaseDisp)
+    buf.AddImm32(Reg.R10, typedArrayIcByteOffset)
+
+    // Verify CachedShapeId for entries 0 (+0), 1 (+24), 2 (+48), 4 (+96)
+    buf.MovRegMemDisp8(Reg.RAX, Reg.R10, 0y); buf.CmpRegReg(Reg.RAX, Reg.R11); bailNe ()
+    buf.MovRegMemDisp8(Reg.RAX, Reg.R10, 24y); buf.CmpRegReg(Reg.RAX, Reg.R11); bailNe ()
+    buf.MovRegMemDisp8(Reg.RAX, Reg.R10, 48y); buf.CmpRegReg(Reg.RAX, Reg.R11); bailNe ()
+    buf.MovRegMemDisp8(Reg.RAX, Reg.R10, 96y); buf.CmpRegReg(Reg.RAX, Reg.R11); bailNe ()
+
+    // storageHdr.Props -> propsArr (heap tag 8 = PropsArrayTag)
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.R9, 8)
+    buf.TestRegReg(Reg.RAX, Reg.RAX); bailEq ()
+    buf.MovRegReg(Reg.R9, Reg.RAX); buf.Emit(andImm32 Reg.R9 7); buf.TestRegReg(Reg.R9, Reg.R9); bailNe ()
+    buf.MovRegReg(Reg.R9, Reg.RAX); buf.AddRegReg(Reg.R9, Reg.R14)
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.R9, 0); buf.Emit(andImm32 Reg.RAX 0xFF); buf.CmpImm32(Reg.RAX, 8); bailNe ()
+
+    // Slot 0: typedArrayElementInfo -> RCX = (kind << 4) | width
+    buf.MovRegMemDisp8(Reg.R11, Reg.R10, 16y)
+    buf.Emit(movReg32MemSibDisp8 Reg.RCX Reg.R9 Reg.R11 4 4y)
+    buf.MovRegReg(Reg.RAX, Reg.RCX); buf.Emit(andImm32 Reg.RAX 7); buf.CmpImm32(Reg.RAX, 1); bailNe ()
+    buf.Emit(X64.movsxd Reg.RCX)
+    buf.Emit(X64.sarImm Reg.RCX 3)
+
+    // Slot 1: typedArrayByteLength -> R8 = byteLength
+    buf.MovRegMemDisp8(Reg.R11, Reg.R10, 40y)
+    buf.Emit(movReg32MemSibDisp8 Reg.R8 Reg.R9 Reg.R11 4 4y)
+    buf.MovRegReg(Reg.RAX, Reg.R8); buf.Emit(andImm32 Reg.RAX 7); buf.CmpImm32(Reg.RAX, 1); bailNe ()
+    buf.Emit(X64.movsxd Reg.R8)
+    buf.Emit(X64.sarImm Reg.R8 3)
+
+    // Slot 2: typedArrayBuffer -> RDI = buffer offset
+    buf.MovRegMemDisp8(Reg.R11, Reg.R10, 64y)
+    buf.Emit(movReg32MemSibDisp8 Reg.RDI Reg.R9 Reg.R11 4 4y)
+    buf.TestRegReg(Reg.RDI, Reg.RDI); bailEq ()
+    buf.MovRegReg(Reg.RAX, Reg.RDI); buf.Emit(andImm32 Reg.RAX 7); buf.TestRegReg(Reg.RAX, Reg.RAX); bailNe ()
+
+    // Slot 4: typedArrayByteOffset -> R9 = byteOffset (>= 0)
+    buf.MovRegMemDisp8(Reg.R11, Reg.R10, 112y)
+    buf.Emit(movReg32MemSibDisp8 Reg.R9 Reg.R9 Reg.R11 4 4y)
+    buf.MovRegReg(Reg.RAX, Reg.R9); buf.Emit(andImm32 Reg.RAX 7); buf.CmpImm32(Reg.RAX, 1); bailNe ()
+    buf.Emit(X64.movsxd Reg.R9)
+    buf.Emit(X64.sarImm Reg.R9 3)
+    buf.CmpImm32(Reg.R9, 0); bailLt ()
+
+    // Follow buffer -> buffer.Hidden -> arrayBufferData (IC entry 3 at +72/+88)
+    buf.AddRegReg(Reg.RDI, Reg.R14)
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.RDI, 0); buf.Emit(andImm32 Reg.RAX 0xFF); buf.CmpImm32(Reg.RAX, 2); bailNe ()
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.RDI, 16)
+    buf.TestRegReg(Reg.R11, Reg.R11); bailEq ()
+    buf.MovRegReg(Reg.RAX, Reg.R11); buf.Emit(andImm32 Reg.RAX 7); buf.TestRegReg(Reg.RAX, Reg.RAX); bailNe ()
+    buf.MovRegReg(Reg.RDI, Reg.R11); buf.AddRegReg(Reg.RDI, Reg.R14)
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.RDI, 0); buf.Emit(andImm32 Reg.RAX 0xFF); buf.CmpImm32(Reg.RAX, 2); bailNe ()
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.RDI, 4); buf.TestRegReg(Reg.R11, Reg.R11); bailEq ()
+    buf.MovRegMemDisp8(Reg.RAX, Reg.R10, 72y); buf.CmpRegReg(Reg.RAX, Reg.R11); bailNe ()
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.RDI, 8)
+    buf.TestRegReg(Reg.RAX, Reg.RAX); bailEq ()
+    buf.MovRegReg(Reg.R11, Reg.RAX); buf.Emit(andImm32 Reg.R11 7); buf.TestRegReg(Reg.R11, Reg.R11); bailNe ()
+    buf.MovRegReg(Reg.RDI, Reg.RAX); buf.AddRegReg(Reg.RDI, Reg.R14)
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.RDI, 0); buf.Emit(andImm32 Reg.RAX 0xFF); buf.CmpImm32(Reg.RAX, 8); bailNe ()
+    buf.MovRegMemDisp8(Reg.R11, Reg.R10, 88y)
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDI Reg.R11 4 4y)
+    buf.TestRegReg(Reg.RAX, Reg.RAX); bailEq ()
+    buf.MovRegReg(Reg.R11, Reg.RAX); buf.Emit(andImm32 Reg.R11 7); buf.TestRegReg(Reg.R11, Reg.R11); bailNe ()
+    buf.MovRegReg(Reg.R10, Reg.RAX); buf.AddRegReg(Reg.R10, Reg.R14)
+    buf.Mov32RegMemDisp32(Reg.RAX, Reg.R10, 0)
+    buf.Emit(andImm32 Reg.RAX 0xFFFF)
+    buf.CmpImm32(Reg.RAX, 0x010D); bailNe ()
+
 let private compilePropertyReadWord (jit: JitCompiler) =
     // Inputs: RAX = keyOperand, RDX = icSlotAddr.
     let buf = CodeBuffer()
@@ -5096,9 +5197,10 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.AddRegReg(Reg.R8, Reg.R14)
     buf.JmpRel32((fwdLoopPos - (buf.Position + 5)))
     patchRel32 buf jneNotForwardedPatch buf.Position
-    // header low byte = heap tag; must be 4 (Array)
+    // header low byte = heap tag; 4 = Array, 2 = Object (TypedArray fast path)
     buf.CmpImm32(Reg.RAX, 4)
-    slowPatch ()
+    buf.JneRel32(0)
+    let jneNotArrayRead = buf.Position - 4
     // length = (header >> 16) & 0xFFFF
     buf.ShrImm(Reg.RCX, 16)
     buf.Emit(andImm32 Reg.RCX 0xFFFF)
@@ -5135,6 +5237,99 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     slowPatches.Add(buf.Position - 4)
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.LargeArrayData))
     emitReturnLoadedArrayElement ()
+
+    // --- TypedArray inline fast path (heap tag 2 -> HiddenSlotIC + BytesBlock) ---
+    patchRel32 buf jneNotArrayRead buf.Position
+    buf.CmpImm32(Reg.RAX, 2)
+    slowPatch ()
+    emitResolveTypedArrayBytesBlock buf slowPatches
+    buf.MovRegReg(Reg.RAX, Reg.RSI)
+    buf.Emit(X64.movsxd Reg.RAX)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.CmpImm32(Reg.RAX, 0)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R10, 4)         // blockLen
+    // Width 4 fast path: Uint32 (info=4) or Int32 (info=20)
+    buf.CmpImm32(Reg.RCX, 4)
+    buf.JeRel32(0)
+    let jeTaReadW4 = buf.Position - 4
+    buf.CmpImm32(Reg.RCX, 20)
+    buf.JeRel32(0)
+    let jeTaReadW4S = buf.Position - 4
+    // Width 1 fast path: Uint8 (1), Int8 (17), Uint8Clamped (33)
+    buf.CmpImm32(Reg.RCX, 1)
+    buf.JeRel32(0)
+    let jeTaReadW1U = buf.Position - 4
+    buf.CmpImm32(Reg.RCX, 33)
+    buf.JeRel32(0)
+    let jeTaReadW1U2 = buf.Position - 4
+    buf.CmpImm32(Reg.RCX, 17)
+    slowPatch ()
+    // Width 1 common bounds + address -> R10 = &payload[byteOffset + idx]
+    let taReadW1Common = buf.Position
+    patchRel32 buf jeTaReadW1U taReadW1Common
+    patchRel32 buf jeTaReadW1U2 taReadW1Common
+    buf.CmpRegReg(Reg.RAX, Reg.R8)
+    buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.RAX, Reg.R9)
+    buf.CmpRegReg(Reg.RAX, Reg.R11)
+    buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.R10, Reg.RAX)
+    buf.AddImm32(Reg.R10, 8)
+    buf.CmpImm32(Reg.RCX, 17)
+    buf.JeRel32(0)
+    let jeTaReadInt8 = buf.Position - 4
+    buf.Emit(movzxRegMemByte Reg.RAX Reg.R10)
+    buf.ShlImm(Reg.RAX, 3)
+    buf.OrImm32(Reg.RAX, 1)
+    buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RAX)
+    buf.AddImm32(Reg.R13, 8)
+    buf.Ret()
+    patchRel32 buf jeTaReadInt8 buf.Position
+    buf.Emit(movsxRegMemByte Reg.RAX Reg.R10)
+    buf.ShlImm(Reg.RAX, 3)
+    buf.OrImm32(Reg.RAX, 1)
+    buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RAX)
+    buf.AddImm32(Reg.R13, 8)
+    buf.Ret()
+    // Width 4 common bounds + address -> R10 = &payload[byteOffset + idx*4]
+    let taReadW4Common = buf.Position
+    patchRel32 buf jeTaReadW4 taReadW4Common
+    patchRel32 buf jeTaReadW4S taReadW4Common
+    buf.ShlImm(Reg.RAX, 2)                              // relative = idx * 4
+    buf.MovRegReg(Reg.RDI, Reg.RAX)
+    buf.AddImm32(Reg.RDI, 4)                            // relative + 4
+    buf.CmpRegReg(Reg.R8, Reg.RDI)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.RAX, Reg.R9)                      // start = byteOffset + relative
+    buf.MovRegReg(Reg.RDI, Reg.RAX)
+    buf.AddImm32(Reg.RDI, 4)                            // start + 4
+    buf.CmpRegReg(Reg.R11, Reg.RDI)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.R10, Reg.RAX)
+    buf.AddImm32(Reg.R10, 8)
+    buf.CmpImm32(Reg.RCX, 20)
+    buf.JeRel32(0)
+    let jeTaReadInt32 = buf.Position - 4
+    buf.Emit(movReg32Mem Reg.RAX Reg.R10)
+    buf.CmpImm32(Reg.RAX, 0x10000000)
+    buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.ShlImm(Reg.RAX, 3)
+    buf.OrImm32(Reg.RAX, 1)
+    buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RAX)
+    buf.AddImm32(Reg.R13, 8)
+    buf.Ret()
+    patchRel32 buf jeTaReadInt32 buf.Position
+    buf.Emit(movsxdRegMem Reg.RAX Reg.R10)
+    buf.CmpImm32(Reg.RAX, 0x10000000)
+    buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.CmpImm32(Reg.RAX, -0x10000000)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.ShlImm(Reg.RAX, 3)
+    buf.OrImm32(Reg.RAX, 1)
+    buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RAX)
+    buf.AddImm32(Reg.R13, 8)
+    buf.Ret()
 
     // --- Slow path: generic obj_get_by_val. ---
     let slowPos = buf.Position
@@ -5347,7 +5542,8 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.JmpRel32((fwdLoopPosW - (buf.Position + 5)))
     patchRel32 buf jneNotForwardedPatchW buf.Position
     buf.CmpImm32(Reg.RAX, 4)
-    slowPatch ()
+    buf.JneRel32(0)
+    let jneNotArrayWrite = buf.Position - 4
     buf.ShrImm(Reg.RCX, 16)
     buf.Emit(andImm32 Reg.RCX 0xFFFF)
     // 0xFFFF sentinel = large array (flat layout has a map ref before
@@ -5397,6 +5593,96 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.AddRegReg(Reg.RAX, Reg.R8)
     buf.AddImm32(Reg.RAX, (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData))
     buf.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RAX Reg.RDX Reg.R11)
+    buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RDX)
+    buf.AddImm32(Reg.R13, 8)
+    buf.Ret()
+
+    // --- TypedArray inline write fast path (heap tag 2 -> HiddenSlotIC + BytesBlock) ---
+    patchRel32 buf jneNotArrayWrite buf.Position
+    buf.CmpImm32(Reg.RAX, 2)
+    slowPatch ()
+    buf.MovRegReg(Reg.RAX, Reg.RDX)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.CmpImm32(Reg.RAX, 1)
+    slowPatch ()
+    emitResolveTypedArrayBytesBlock buf slowPatches
+    buf.MovRegReg(Reg.RAX, Reg.RSI)
+    buf.Emit(X64.movsxd Reg.RAX)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.CmpImm32(Reg.RAX, 0)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.Mov32RegMemDisp32(Reg.R11, Reg.R10, 4)         // blockLen
+    // Width 4 fast path: Uint32 (info=4) or Int32 (info=20)
+    buf.CmpImm32(Reg.RCX, 4)
+    buf.JeRel32(0)
+    let jeTaWriteW4 = buf.Position - 4
+    buf.CmpImm32(Reg.RCX, 20)
+    buf.JeRel32(0)
+    let jeTaWriteW4S = buf.Position - 4
+    // Width 1 fast path: Uint8 (1), Int8 (17), Uint8Clamped (33)
+    buf.CmpImm32(Reg.RCX, 1)
+    buf.JeRel32(0)
+    let jeTaWriteW1 = buf.Position - 4
+    buf.CmpImm32(Reg.RCX, 17)
+    buf.JeRel32(0)
+    let jeTaWriteW1S = buf.Position - 4
+    buf.CmpImm32(Reg.RCX, 33)
+    slowPatch ()
+    let taWriteW1Common = buf.Position
+    patchRel32 buf jeTaWriteW1 taWriteW1Common
+    patchRel32 buf jeTaWriteW1S taWriteW1Common
+    buf.CmpRegReg(Reg.RAX, Reg.R8)
+    buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.RAX, Reg.R9)
+    buf.CmpRegReg(Reg.RAX, Reg.R11)
+    buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.R10, Reg.RAX)
+    buf.AddImm32(Reg.R10, 8)
+    buf.MovRegReg(Reg.RAX, Reg.RDX)
+    buf.Emit(X64.movsxd Reg.RAX)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.CmpImm32(Reg.RCX, 33)
+    buf.JneRel32(0)
+    let jneTaWriteNoClamp = buf.Position - 4
+    buf.CmpImm32(Reg.RAX, 0)
+    buf.Emit(X64.jgeRel32 0)
+    let jgeTaClampZero = buf.Position - 4
+    buf.MovImm32(Reg.RAX, 0u)
+    buf.JmpRel32(0)
+    let jmpTaClampDone = buf.Position - 4
+    patchRel32 buf jgeTaClampZero buf.Position
+    buf.CmpImm32(Reg.RAX, 256)
+    buf.Emit(X64.jlRel32 0)
+    let jlTaClampMax = buf.Position - 4
+    buf.MovImm32(Reg.RAX, 255u)
+    let taClampDone = buf.Position
+    patchRel32 buf jmpTaClampDone taClampDone
+    patchRel32 buf jlTaClampMax taClampDone
+    patchRel32 buf jneTaWriteNoClamp taClampDone
+    buf.Emit(movMemReg8 Reg.R10 Reg.RAX)
+    buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RDX)
+    buf.AddImm32(Reg.R13, 8)
+    buf.Ret()
+    // Width 4 write
+    let taWriteW4Common = buf.Position
+    patchRel32 buf jeTaWriteW4 taWriteW4Common
+    patchRel32 buf jeTaWriteW4S taWriteW4Common
+    buf.ShlImm(Reg.RAX, 2)
+    buf.MovRegReg(Reg.RDI, Reg.RAX)
+    buf.AddImm32(Reg.RDI, 4)
+    buf.CmpRegReg(Reg.R8, Reg.RDI)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.RAX, Reg.R9)
+    buf.MovRegReg(Reg.RDI, Reg.RAX)
+    buf.AddImm32(Reg.RDI, 4)
+    buf.CmpRegReg(Reg.R11, Reg.RDI)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.AddRegReg(Reg.R10, Reg.RAX)
+    buf.AddImm32(Reg.R10, 8)
+    buf.MovRegReg(Reg.RAX, Reg.RDX)
+    buf.Emit(X64.movsxd Reg.RAX)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.Emit(movMemReg32 Reg.R10 Reg.RAX)
     buf.MovMemDisp8Reg(Reg.R13, 0y, Reg.RDX)
     buf.AddImm32(Reg.R13, 8)
     buf.Ret()

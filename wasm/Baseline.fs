@@ -651,6 +651,11 @@ let private emitMemorySize (state: EmitState) =
     emitCurrentPages state.Ctx.Chunk state.CacheMem
     pushRax state.Ctx I32
 
+let private emitReloadMemCache (chunk: Chunk) (cacheMem: bool) =
+    if cacheMem then
+        chunk.Emit(movRegMemDisp8 Reg.R12 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryOffset))
+        chunk.Emit(movRegMemDisp8 Reg.R13 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset))
+
 /// `memory.grow`. The delta operand is an i32 whose WebAssembly meaning is an
 /// unsigned page count, so it is loaded with a 32-bit move (zero-extending the
 /// upper half) rather than sign-extended. `old + delta` is a 64-bit sum of two
@@ -662,7 +667,7 @@ let private emitMemorySize (state: EmitState) =
 /// instantiation, so the newly visible suffix is zero even if a later access in
 /// this same invocation traps.
 let private emitMemoryGrow (state: EmitState) =
-    if state.Ctx.Memory.Tagged then
+    if state.Ctx.Memory.Exported then
         let chunk = state.Ctx.Chunk
         flushAll state.Ctx
         chunk.Emit(movRegMemDisp8 Reg.R9 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.ArgsOffset))
@@ -683,6 +688,7 @@ let private emitMemoryGrow (state: EmitState) =
         chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
         chunk.Emit(testRegReg Reg.R11 Reg.R11)
         chunk.Jump(X64.jneRel32 0, "trapPropagate")
+        emitReloadMemCache chunk state.CacheMem
         popN state.Ctx 1
         pushRax state.Ctx I32
     else
@@ -750,11 +756,6 @@ let private emitRestoreMemCache (chunk: Chunk) (cacheMem: bool) (frameBytes: int
     if cacheMem then
         chunk.Emit(movRegMemRbp Reg.R12 -(8 + frameBytes))
         chunk.Emit(movRegMemRbp Reg.R13 -frameBytes)
-
-let private emitReloadMemCache (chunk: Chunk) (cacheMem: bool) =
-    if cacheMem then
-        chunk.Emit(movRegMemDisp8 Reg.R12 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryOffset))
-        chunk.Emit(movRegMemDisp8 Reg.R13 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset))
 
 let private emitTrap (chunk: Chunk) (cacheMem: bool) (frameBytes: int) (label: string) (reason: int64) =
     chunk.Label label
@@ -1570,7 +1571,7 @@ let private frameBytesOf (analysis: Analysis) (cacheMem: bool) =
 
 let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (localTypes: ValType[])
                          (resultType: ValType voption) (hostArity: int voption) (calls: CallInfo[])
-                         (shape: ModuleShape) (globals: GlobalType[]) (hasMemory: bool) (tagged: bool) (maxPages: int)
+                         (shape: ModuleShape) (globals: GlobalType[]) (hasMemory: bool) (exported: bool) (tagged: bool) (maxPages: int)
                          (analysis: Analysis) (hot: HotEmit voption) (body: Instr list) : BaselineUnit =
     let cacheMem = analysis.UsesMemory && hasMemory && not tagged
     let frameBytes = frameBytesOf analysis cacheMem
@@ -1587,6 +1588,7 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
           LocalOffset = (fun idx -> localOffsetOf paramCount analysis.MaxDepth idx)
           Instance = Reg.RBX
           Memory = { Tagged = tagged
+                     Exported = exported
                      MaxPages = maxPages
                      CheckedBase = (fun memArg addressSlot width -> emitCheckedBase ctx cacheMem tagged memArg addressSlot width) } }
     let state =
@@ -1723,8 +1725,9 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
     if module'.Memories.Length > 1 then
         reject "multiple memories are not admitted by the baseline emitter"
     let hasMemory = not module'.Memories.IsEmpty
-    // An exported memory is the JS ArrayBuffer: one tagged Smi slot per byte.
-    let tagged = module'.Exports |> List.exists (fun export -> export.Desc = ExportMem 0)
+    // Exported and private memory both use direct packed bytes in linear memory.
+    let exported = module'.Exports |> List.exists (fun export -> export.Desc = ExportMem 0)
+    let tagged = false
     // The same page maximum the checked tier uses, and the same one Compile
     // reserves backing for when the module grows: the declared maximum clamped
     // to the page policy cap.
@@ -1832,7 +1835,7 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
         largestFrame <- max largestFrame (frameBytesOf analysis (analysis.UsesMemory && hasMemory && not tagged))
         let unit =
             emitFunction maxFrameBytes charge paramCount localTypes result hostArity calls shape globals
-                         hasMemory tagged maxPages analysis hotFor func.Body
+                         hasMemory exported tagged maxPages analysis hotFor func.Body
         let struct (bytes, _, _, _) = unit
         total <- total + bytes.Length
         if total > maxEmittedBytes then

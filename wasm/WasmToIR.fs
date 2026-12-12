@@ -93,10 +93,11 @@ let private globalSlot instance index =
 /// its existing pointer-based behavior for the trusted compiler tests.
 type CheckedMemory = {
     MaxPages: int
+    Exported: bool
     TaggedBytes: bool
     Instance: HL.Expr
     RemainingDepth: Ident.Ident
-    /// Hoisted linear-memory base and length for non-exported leaf functions.
+    /// Hoisted linear-memory base and length for leaf functions.
     CachedMemory: struct (Ident.Ident * Ident.Ident) voption
     /// Set during translation; functions with no checked accesses need no exit.
     mutable HasBoundsGuard: bool
@@ -967,7 +968,7 @@ let private translateLeaf (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Ex
         let delta, rest = pop ctx
         match ctx.CheckedMemory with
         | None -> id, push rest (HL.Const -1L)
-        | Some memory when memory.TaggedBytes ->
+        | Some memory when memory.Exported ->
             memory.CheckedEnds <- ValueNone
             let args = Ident.genStated (fresh ctx "grow_args") ValueKind.RawAddr
             let result = Ident.genStated (fresh ctx "grow_result") ValueKind.Int
@@ -1663,7 +1664,7 @@ let private translateCheckedSeq memory hasResult initialLabels initial instrs fi
 // Function Translation
 // ============================================================================
 
-type private CheckedModule = { MaxPages: int; TaggedBytes: bool; Charges: int[] }
+type private CheckedModule = { MaxPages: int; Exported: bool; TaggedBytes: bool; Charges: int[] }
 
 let internal canonicalTypeIds (types: Wasm.FuncType[]) =
     let first = System.Collections.Generic.Dictionary<Wasm.FuncType,int>()
@@ -1728,7 +1729,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
                                       Ident.genStated "cached_mem_len" ValueKind.Int))
                 else ValueNone
             instancePointer instance InstanceLayout.MemoryOffset,
-            Some { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
+            Some { MaxPages = layout.MaxPages; Exported = layout.Exported; TaggedBytes = layout.TaggedBytes
                    Instance = instance; RemainingDepth = Ident.genStated "depth" ValueKind.Int
                    CachedMemory = cached; HasBoundsGuard = false; CheckedEnds = ValueNone }
         | None -> HL.Var contextParam, None
@@ -1823,7 +1824,7 @@ let private checkedImport (layout: CheckedModule) index (signature: Wasm.FuncTyp
         let args = Ident.genStated "import_args" ValueKind.RawAddr
         let result = Ident.genStated "import_result" ValueKind.Int
         let parameters = signature.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
-        let memory = { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
+        let memory = { MaxPages = layout.MaxPages; Exported = layout.Exported; TaggedBytes = layout.TaggedBytes
                        Instance = HL.Var instance; RemainingDepth = depth; CachedMemory = ValueNone
                        HasBoundsGuard = false; CheckedEnds = ValueNone }
         let store i value =
@@ -1891,7 +1892,8 @@ let translateModule (m: Wasm.Module) : HL.Module =
 
 let private validatedLayout (validated: WasmEngine.WasmIR.Module) (m: Wasm.Module) =
     { MaxPages = WasmEngine.Validation.memoryMaxPages validated
-      TaggedBytes = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
+      Exported = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
+      TaggedBytes = false
       Charges = WasmEngine.Validation.functionCharges validated }
 
 /// One closed native unit. Only its host entry reads CtxPtr; the unit's
@@ -2075,7 +2077,7 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                                               Ident.genStated "cached_mem_len" ValueKind.Int))
                         else ValueNone
                     let memory =
-                        { MaxPages = layout.MaxPages; TaggedBytes = layout.TaggedBytes
+                        { MaxPages = layout.MaxPages; Exported = layout.Exported; TaggedBytes = layout.TaggedBytes
                           Instance = HL.Var instance; RemainingDepth = depth; CachedMemory = cached
                           HasBoundsGuard = false; CheckedEnds = ValueNone }
                     let paramLocals =

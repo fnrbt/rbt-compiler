@@ -723,7 +723,9 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                     if not (usable data || chainId > 0L) then
                         JsHeap.throwValue (makeTypeError (JsHeap.stringLiteral "TextDecoder input must be an ArrayBuffer or view")) |> ignore
                     let bufferLength =
-                        if usable data then JsHeap.arrayLength data
+                        if usable data then
+                            let bl = JsHeap.bytesBlockLength data
+                            if bl >= 0L then bl else JsHeap.arrayLength data
                         else intHidden buffer JsHeap.HiddenSlot.arrayBufferHostLength
                     let byteOffset =
                         if isDataView then intHidden input JsHeap.HiddenSlot.dataViewByteOffset
@@ -1038,7 +1040,11 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 let text = responseBodyText arrowThis
                 let buffer = arrayBufferFromText text
-                traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis 0L (JsHeap.arrayLength (arrayBufferData buffer))
+                let backing = arrayBufferData buffer
+                let byteLen =
+                    let bl = JsHeap.bytesBlockLength backing
+                    if bl >= 0L then bl else JsHeap.arrayLength backing
+                traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis 0L byteLen
                 promiseResolve buffer
 
         and blobByteChainId (value: JsHeap.Value) =

@@ -3151,6 +3151,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (arrayImp, _, env') = child env arrayExpr
         return (jsBuiltin "js_array_length_value" [arrayImp], TInt64, env')
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "bytesBlockLength" ->
+        let! (valueImp, _, env') = child env valueExpr
+        return (jsBuiltin "js_bytes_block_length" [valueImp], TInt64, env')
+
     | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayGet" ->
         let! (arrayImp, _, env') = child env arrayExpr
         let! (indexImp, _, env'') = child env' indexExpr

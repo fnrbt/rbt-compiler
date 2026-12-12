@@ -775,6 +775,7 @@ let setGlobal (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker
 let newArray (_length: int64) : Value = failwith "QuoteLang marker"
 let arrayPush (_array: Value) (_value: Value) : Value = failwith "QuoteLang marker"
 let arrayLength (_array: Value) : int64 = failwith "QuoteLang marker"
+let bytesBlockLength (_value: Value) : int64 = failwith "QuoteLang marker"
 let arrayGet (_array: Value) (_index: int64) : Value = failwith "QuoteLang marker"
 let arrayGetIndex (_array: Value) (_index: int64) : Value = failwith "QuoteLang marker"
 let arrayHasIndex (_array: Value) (_index: int64) : bool = failwith "QuoteLang marker"
@@ -869,5 +870,8 @@ let sourceByteLengthQuotation = <@ fun (v: Value) ->
     else
         let data = hiddenGet v HiddenSlot.arrayBufferData
         if data = null_() then int 0L
-        elif kind data = ValueKind.array then int (arrayLength data)
-        else get v (nameLiteral "byteLength") @>
+        else
+            let bl = bytesBlockLength data
+            if bl >= 0L then int bl
+            elif kind data = ValueKind.array then int (arrayLength data)
+            else get v (nameLiteral "byteLength") @>

@@ -254,6 +254,7 @@ module Traps =
 /// for private memory, preserving RDX (store value). `addressSlot` is absolute.
 type MemoryContext =
     { Tagged: bool
+      Exported: bool
       /// This module's checked page maximum (Validation.memoryMaxPages).
       MaxPages: int
       CheckedBase: MemArg -> int -> int -> unit }

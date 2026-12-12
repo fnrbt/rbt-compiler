@@ -262,6 +262,7 @@ let pack : Backend.LanguagePack =
               "bi_string", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "bi_truncate", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "bi_float_bits", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot
+              "js_bytes_block_length", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot
               "bi_compare", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
               "js_bigint_lane", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "js_bigint_i64_from_lanes", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot

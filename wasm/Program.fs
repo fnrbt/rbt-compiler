@@ -1507,41 +1507,39 @@ let testStateDifferential () =
         [ ("displacedStore", ExportFunc 12)
           ("displacedLoad", ExportFunc 13); ("computedLoad", ExportFunc 14)
           ("highOffsetLoad", ExportFunc 15) ]
-    // Exported memory is a JS raw array with one int32 Smi slot per byte.
+    // Exported memory is a JS raw byte block with one raw byte per byte.
     let exportedMemory =
         stateModule memoryTypes (memoryBodies @ addressBodies) [] [ { Min = 1; Max = Some 2 } ]
             ([ ("m", ExportMem 0); ("n", ExportMem 0) ] @ memoryExports @ addressExports)
     bothTiers "exported memory" exportedMemory (fun tier module' ->
         let len = 65536
-        // The logical grown memory is two pages. Two spare slots past the
+        // The logical grown memory is two pages. Two spare bytes past the
         // logical end make the beyond-end bytes observable without reading
         // outside the allocation; the engine never sees them as memory.
         let grownSlots = 2 * len + 2
-        let words = Marshal.AllocHGlobal(len * sizeof<int>)
-        let grown = Marshal.AllocHGlobal(grownSlots * sizeof<int>)
+        let words = Marshal.AllocHGlobal len
+        let grown = Marshal.AllocHGlobal grownSlots
         try
-            NativeMemory.Clear(words.ToPointer(), unativeint (len * sizeof<int>))
-            NativeMemory.Clear(grown.ToPointer(), unativeint (grownSlots * sizeof<int>))
+            NativeMemory.Clear(words.ToPointer(), unativeint len)
+            NativeMemory.Clear(grown.ToPointer(), unativeint grownSlots)
             use instance = module'.Instantiate(words, len)
             let call index args = instance.Invoke(index, args, words, len)
             let callGrown index args = instance.Invoke(index, args, grown, 2 * len)
-            // Read the Smi-encoded byte back without asking the engine.
-            let byteSlot address = Marshal.ReadInt32(words, address * sizeof<int>) >>> 3
-            let grownSlot address = Marshal.ReadInt32(grown, address * sizeof<int>) >>> 3
+            // Read the raw byte back without asking the engine.
+            let byteSlot address = int (Marshal.ReadByte(words, address))
+            let grownSlot address = int (Marshal.ReadByte(grown, address))
             assertEqual (tier + " exported memory starts zeroed") 0L (call 7 [| 0L |])
             assertEqual (tier + " a later word is also zero") 0L (call 7 [| 100L |])
             assertEqual (tier + " exported memory.size reports the initial page count") 1L (call 11 [||])
             call 2 [| 0L; int64 (i32u 0x11223344u) |] |> ignore
             assertEqual (tier + " 32-bit store/load roundtrip")
                 (int64 (i32u 0x11223344u)) (call 7 [| 0L |])
-            assertEqual (tier + " exported store writes a Smi-encoded byte")
-                ((0x44 <<< 3) ||| 1) (Marshal.ReadInt32(words, 0))
+            assertEqual (tier + " exported store writes a raw byte")
+                0x44 (byteSlot 0)
             call 0 [| 0L; 0x1FFL |] |> ignore
             assertEqual (tier + " store8 truncates the value to one byte")
                 (int64 (i32u 0x112233FFu)) (call 7 [| 0L |])
             assertEqual (tier + " store8 leaves the next byte untouched") 0x33 (byteSlot 1)
-            assertEqual (tier + " store8 leaves the next tagged slot intact")
-                ((0x33 <<< 3) ||| 1) (Marshal.ReadInt32(words, sizeof<int>))
             assertEqual (tier + " ld8s sign extends") -1L (call 3 [| 0L |])
             assertEqual (tier + " ld8u zero extends") 255L (call 4 [| 0L |])
             call 1 [| 2L; 0x1ABCDL |] |> ignore
@@ -1675,19 +1673,19 @@ let testStateDifferential () =
         |> generate
     bothTiers "import backing refresh" importRefreshMemory (fun tier module' ->
         let len = 65536
-        let before = Marshal.AllocHGlobal(len * sizeof<int>)
-        let after = Marshal.AllocHGlobal(len * sizeof<int>)
+        let before = Marshal.AllocHGlobal len
+        let after = Marshal.AllocHGlobal len
         try
-            NativeMemory.Clear(before.ToPointer(), unativeint (len * sizeof<int>))
-            NativeMemory.Clear(after.ToPointer(), unativeint (len * sizeof<int>))
+            NativeMemory.Clear(before.ToPointer(), unativeint len)
+            NativeMemory.Clear(after.ToPointer(), unativeint len)
             let mutable current = before
             let mutable calls = 0
             use instance = module'.Instantiate(before, len, fun _ _ ->
                 calls <- calls + 1
                 current <- after
                 0L)
-            Marshal.WriteInt32(before, 23 * sizeof<int>, (91 <<< 3) ||| 1)
-            Marshal.WriteInt32(after, 23 * sizeof<int>, (17 <<< 3) ||| 1)
+            Marshal.WriteByte(before, 23, 91uy)
+            Marshal.WriteByte(after, 23, 17uy)
             let refresh () = ValueSome(struct (current, len))
             assertEqual (tier + " checked load refreshes backing after import") 74L
                 (instance.Invoke(1, [||], refresh))
@@ -1723,32 +1721,31 @@ let testStateDifferential () =
               ("writeThenRead", ExportFunc 5); ("rebind", ExportFunc 6); ("join", ExportFunc 7) ]
     bothTiers "exported wide lanes and bounds" wideStoreMemory (fun tier module' ->
         let len = 65536
-        let words = Marshal.AllocHGlobal((len + 8) * sizeof<int>)
+        let words = Marshal.AllocHGlobal (len + 8)
         try
-            NativeMemory.Clear(words.ToPointer(), unativeint ((len + 8) * sizeof<int>))
+            NativeMemory.Clear(words.ToPointer(), unativeint (len + 8))
             use instance = module'.Instantiate(words, len)
             let call index args = instance.Invoke(index, args, words, len)
-            let tagged byte = (byte <<< 3) ||| 1
             let bytes = [ 0x10; 0x32; 0x54; 0x76; 0x98; 0xBA; 0xDC; 0xFE ]
             call 0 [| 3L; -81985529216486896L |] |> ignore
             for lane, byte in List.indexed bytes do
                 assertEqual (sprintf "%s i64 store lane %d" tier lane)
-                    (tagged byte) (Marshal.ReadInt32(words, (3 + lane) * sizeof<int>))
+                    byte (int (Marshal.ReadByte(words, 3 + lane)))
             assertEqual (tier + " unaligned i64 load preserves high lanes")
                 -81985529216486896L (call 2 [| 3L |])
             for lane in 0 .. 11 do
-                Marshal.WriteInt32(words, (len - 4 + lane) * sizeof<int>, tagged (0x40 + lane))
+                Marshal.WriteByte(words, len - 4 + lane, byte (0x40 + lane))
             assertTrap (tier + " crossing-end i64 load traps") WasmCompile.Trap.OutOfBounds
                 (fun () -> call 2 [| int64 (len - 7) |] |> ignore)
             assertTrap (tier + " crossing-end i64 store traps") WasmCompile.Trap.OutOfBounds
                 (fun () -> call 0 [| int64 (len - 4); -1L |] |> ignore)
             for lane in 0 .. 11 do
                 assertEqual (sprintf "%s crossing-end i64 preserves lane %d" tier lane)
-                    (tagged (0x40 + lane)) (Marshal.ReadInt32(words, (len - 4 + lane) * sizeof<int>))
+                    (0x40 + lane) (int (Marshal.ReadByte(words, len - 4 + lane)))
             assertTrap (tier + " smaller check does not license a wider access") WasmCompile.Trap.OutOfBounds
                 (fun () -> call 5 [| int64 (len - 4) |] |> ignore)
             assertEqual (tier + " successful store before later trap remains visible")
-                (tagged 0xDB) (Marshal.ReadInt32(words, (len - 4) * sizeof<int>))
+                0xDB (int (Marshal.ReadByte(words, len - 4)))
             assertTrap (tier + " new local value needs its own check") WasmCompile.Trap.OutOfBounds
                 (fun () -> call 6 [| 0L |] |> ignore)
             assertTrap (tier + " untaken check does not dominate join") WasmCompile.Trap.OutOfBounds
@@ -1758,28 +1755,27 @@ let testStateDifferential () =
     use wideModule = compileTier "cps" "exported wide stores" wideStoreMemory
     assertEqual "exported wide stores cps tier" "cps" wideModule.CompilationTier
     let wideLen = 65536
-    let wideWords = Marshal.AllocHGlobal((wideLen + 8) * sizeof<int>)
+    let wideWords = Marshal.AllocHGlobal (wideLen + 8)
     try
-        NativeMemory.Clear(wideWords.ToPointer(), unativeint ((wideLen + 8) * sizeof<int>))
+        NativeMemory.Clear(wideWords.ToPointer(), unativeint (wideLen + 8))
         use instance = wideModule.Instantiate(wideWords, wideLen)
         let call index args = instance.Invoke(index, args, wideWords, wideLen)
-        let slot address = Marshal.ReadInt32(wideWords, address * sizeof<int>)
-        let tagged byte = (byte <<< 3) ||| 1
+        let slot address = int (Marshal.ReadByte(wideWords, address))
         // Exercise every packed lane with byte boundaries, including exact-end
-        // and unaligned addresses; inspect physical words and both canaries.
+        // and unaligned addresses; inspect physical bytes and both canaries.
         let checkStore index address value bytes =
             let before = address - 1
             let after = address + List.length bytes
-            Marshal.WriteInt32(wideWords, before * sizeof<int>, tagged 0x5A)
-            Marshal.WriteInt32(wideWords, after * sizeof<int>, tagged 0xA5)
+            Marshal.WriteByte(wideWords, before, 0x5Auy)
+            Marshal.WriteByte(wideWords, after, 0xA5uy)
             call index [| int64 address; value |] |> ignore
             assertEqual (sprintf "cps store%d at %d leading canary" (List.length bytes) address)
-                (tagged 0x5A) (slot before)
+                0x5A (slot before)
             for lane, byte in List.indexed bytes do
-                assertEqual (sprintf "cps store%d at %d tagged lane %d" (List.length bytes) address lane)
-                    (tagged byte) (slot (address + lane))
+                assertEqual (sprintf "cps store%d at %d lane %d" (List.length bytes) address lane)
+                    byte (slot (address + lane))
             assertEqual (sprintf "cps store%d at %d trailing canary" (List.length bytes) address)
-                (tagged 0xA5) (slot after)
+                0xA5 (slot after)
         let bytes32 = [ 0x00; 0x7F; 0x80; 0xFF ]
         let bytes64 = [ 0x00; 0x7F; 0x80; 0xFF; 0xFF; 0x80; 0x7F; 0x00 ]
         for address in [ 41; wideLen - 4 ] do
@@ -1787,45 +1783,45 @@ let testStateDifferential () =
         for address in [ 49; wideLen - 8 ] do
             checkStore 0 address 0x007F80FFFF807F00L bytes64
         // A crossing write must not touch either logical memory or the
-        // allocated words beyond its end, including vector-width lanes.
+        // allocated bytes beyond its end, including vector-width lanes.
         for index, width in [ (4, 4); (0, 8) ] do
             for lane in 0 .. width + 1 do
-                Marshal.WriteInt32(wideWords, (wideLen - width + lane) * sizeof<int>, tagged (0x90 + lane))
+                Marshal.WriteByte(wideWords, wideLen - width + lane, byte (0x90 + lane))
             assertTrap (sprintf "cps crossing-end store%d traps" width) WasmCompile.Trap.OutOfBounds
                 (fun () -> call index [| int64 (wideLen - width + 1); -1L |] |> ignore)
             for lane in 0 .. width + 1 do
-                assertEqual (sprintf "cps crossing-end store%d preserves word %d" width lane)
-                    (tagged (0x90 + lane)) (slot (wideLen - width + lane))
+                assertEqual (sprintf "cps crossing-end store%d preserves byte %d" width lane)
+                    (0x90 + lane) (slot (wideLen - width + lane))
         call 0 [| 3L; -81985529216486896L |] |> ignore
         for index, byte in [ 0x10; 0x32; 0x54; 0x76; 0x98; 0xBA; 0xDC; 0xFE ] |> List.indexed do
-            assertEqual (sprintf "cps unaligned i64 store tagged byte %d" index)
-                (tagged byte) (slot (3 + index))
+            assertEqual (sprintf "cps unaligned i64 store byte %d" index)
+                byte (slot (3 + index))
         assertEqual "cps overlapping store is visible to intervening load"
             0x1122AA44L (call 1 [||])
         for index, byte in [ 0x44; 0xAA; 0xBB; 0x11 ] |> List.indexed do
-            assertEqual (sprintf "cps ordered stores tagged byte %d" index)
-                (tagged byte) (slot (32 + index))
-        // Initialize through the JS-format backing, not through a Wasm store.
-        for index, byte in [ 0x10; 0x32; 0x54; 0x76; 0x98; 0xBA; 0xDC; 0xFE ] |> List.indexed do
-            Marshal.WriteInt32(wideWords, (19 + index) * sizeof<int>, tagged byte)
+            assertEqual (sprintf "cps ordered stores byte %d" index)
+                byte (slot (32 + index))
+        // Initialize through the raw backing, not through a Wasm store.
+        for index, b in [ 0x10; 0x32; 0x54; 0x76; 0x98; 0xBA; 0xDC; 0xFE ] |> List.indexed do
+            Marshal.WriteByte(wideWords, 19 + index, byte b)
         assertEqual "cps unaligned i64 load preserves high bits"
             -81985529216486896L (call 2 [| 19L |])
-        Marshal.WriteInt32(wideWords, 26 * sizeof<int>, tagged 0x80)
+        Marshal.WriteByte(wideWords, 26, 0x80uy)
         assertEqual "cps i64 load sees backing mutation"
             (Int64.MinValue + 0x00DCBA9876543210L) (call 2 [| 19L |])
         assertEqual "cps repeated i64 load observes overlapping store"
             0x2200L (call 3 [||])
         assertTrap "cps crossing-end i64 load traps" WasmCompile.Trap.OutOfBounds
             (fun () -> call 2 [| int64 (wideLen - 7) |] |> ignore)
-        // Include allocated slots beyond the logical end so an erroneous
+        // Include allocated bytes beyond the logical end so an erroneous
         // partial or unchecked write is observable on either side.
         for index in 0 .. 11 do
-            Marshal.WriteInt32(wideWords, (wideLen - 4 + index) * sizeof<int>, tagged (0x40 + index))
+            Marshal.WriteByte(wideWords, wideLen - 4 + index, byte (0x40 + index))
         assertTrap "cps crossing-end i64 store traps" WasmCompile.Trap.OutOfBounds
             (fun () -> call 0 [| int64 (wideLen - 4); -81985529216486896L |] |> ignore)
         for index in 0 .. 11 do
             assertEqual (sprintf "cps crossing-end i64 leaves sentinel %d" index)
-                (tagged (0x40 + index)) (slot (wideLen - 4 + index))
+                (0x40 + index) (slot (wideLen - 4 + index))
     finally
         Marshal.FreeHGlobal wideWords
 
@@ -2591,9 +2587,9 @@ let private backedgeModule () =
               { Name = "m"; Desc = ExportMem 0 } ] }
     |> WasmEngine.Gen.generate
 
-/// Read one modeled JS raw-array byte slot (Smi-encoded byte).
+/// Read one modeled JS raw-array byte slot.
 let private modeledByte (words: nativeint) (address: int) =
-    byte (((Marshal.ReadInt32(words, address * sizeof<int>) >>> 3) &&& 0xff))
+    Marshal.ReadByte(words, address)
 
 let private modeledBytes (words: nativeint) (length: int) =
     Array.init length (modeledByte words)
@@ -2624,8 +2620,8 @@ let private backedgeReference n =
     result, expected
 
 let private withModeledMemory action =
-    let words = Marshal.AllocHGlobal(65536 * sizeof<int>)
-    NativeMemory.Clear(words.ToPointer(), unativeint (65536 * sizeof<int>))
+    let words = Marshal.AllocHGlobal 65536
+    NativeMemory.Clear(words.ToPointer(), unativeint 65536)
     try action words
     finally Marshal.FreeHGlobal words
 
@@ -3919,14 +3915,14 @@ let testExecution() =
     use ownedLive = liveModule.Instantiate()
     assertEqual "owned exported words preserve high half" (int64 Int32.MinValue) (ownedLive.Invoke(0,[|int64 Int32.MinValue|]))
     let logicalLength = 65536
-    let words = Marshal.AllocHGlobal(logicalLength * sizeof<int>)
+    let words = Marshal.AllocHGlobal logicalLength
     try
-        // Model the JS raw array: untouched bytes are zero, stored bytes are Smis.
-        for i = 0 to logicalLength - 1 do Marshal.WriteInt32(words, 4*i, 0)
+        // Raw-byte backing: untouched bytes are zero.
+        NativeMemory.Clear(words.ToPointer(), unativeint logicalLength)
         use borrowed = liveModule.Instantiate(words, logicalLength)
         assertEqual "borrowed wide unaligned store/load" -2147483647L (borrowed.Invoke(0,[|-2147483647|],words,logicalLength))
-        let slots = [|for i in 1..8 -> Marshal.ReadInt32(words, i*4)|]
-        assertEqual "Wasm stores real Smi bytes" [|1;1;1;1;9;1;1;1025|] slots
+        let slots = [|for i in 1..8 -> int (Marshal.ReadByte(words, i))|]
+        assertEqual "Wasm stores raw bytes" [|0;0;0;0;1;0;0;128|] slots
         rejectsArgument "wrong backing length" (fun () -> borrowed.Invoke(0,[|1|],words,logicalLength-1) |> ignore)
     finally Marshal.FreeHGlobal words
     printfn "PASS shared exported memory backing"

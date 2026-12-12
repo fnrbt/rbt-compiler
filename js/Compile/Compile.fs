@@ -7834,6 +7834,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsStringLengthValueBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsStringCharCodeAtBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createJsArrayLengthValueBuiltin()) 1 |> ignore
+    compileSingleBuiltin jit (createJsBytesBlockLengthBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsArrayGetIndexBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createJsTypeofBuiltin()) 1 |> ignore
     let objSetPropAddr = compileObjSetProp jit ctxAddr

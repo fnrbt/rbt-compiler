@@ -473,7 +473,7 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
             else
                 let data = JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferData
                 let dataKind = JsHeap.kind data
-                if dataKind = JsHeap.ValueKind.array then 1L
+                if dataKind = JsHeap.ValueKind.array || JsHeap.bytesBlockLength data >= 0L then 1L
                 elif dataKind = JsHeap.ValueKind.null_ then 2L
                 elif dataKind = JsHeap.ValueKind.undefined
                      && JsHeap.kind (JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostChain) <> JsHeap.ValueKind.undefined then 1L

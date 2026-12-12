@@ -1086,7 +1086,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
     do
         if usesExportedMemoryGrow then argumentSlots <- max argumentSlots 2
     let ownedMemoryBytes =
-        if exportedMemoryBytes.IsSome then initialMemoryBytes * int64 sizeof<int32> else memoryCapacityBytes
+        if exportedMemoryBytes.IsSome then initialMemoryBytes else memoryCapacityBytes
     let dataFits =
         initialData
         |> Array.forall (fun (offset, payload) ->
@@ -1448,16 +1448,14 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             NativeMemory.Clear(allocation.ToPointer(), unativeint (WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize))
             for i = 0 to code.InitialGlobals.Length - 1 do
                 Marshal.WriteInt64(globals + nativeint (i * 8), code.InitialGlobals.[i])
-            if code.ExportedMemoryBytes.IsSome then
-                let words = match initialBacking with ValueSome(struct (p, _)) -> p | ValueNone -> ownedMemory
-                for offset, payload in code.InitialData do
-                    let segment = words + nativeint offset * nativeint sizeof<int32>
-                    for i = 0 to payload.Length - 1 do
-                        Marshal.WriteInt32(segment, i * sizeof<int32>, (int payload.[i] <<< 3) ||| int Tag.Smi)
-            else
-                for offset, payload in code.InitialData do
-                    if payload.Length <> 0 then
-                        Marshal.Copy(payload, 0, ownedMemory + nativeint offset, payload.Length)
+            let dest =
+                if code.ExportedMemoryBytes.IsSome then
+                    match initialBacking with ValueSome(struct (p, _)) -> p | ValueNone -> ownedMemory
+                else
+                    ownedMemory
+            for offset, payload in code.InitialData do
+                if payload.Length <> 0 then
+                    Marshal.Copy(payload, 0, dest + nativeint offset, payload.Length)
             let heap = context + nativeint contextSize
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocPtr, int64 heap)
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
@@ -1503,7 +1501,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 if deltaPages < 0 || int64 deltaPages > (code.MemoryCapacityBytes >>> 16) - int64 pages then -1
                 else pages + deltaPages)
 
-    /// Both pointers are freshly borrowed raw payloads, one int32 per byte.
+    /// Both pointers are freshly borrowed raw byte payloads (one byte per byte).
     /// A fresh buffer's suffix already reads as zero. Even grow(0) copies to a
     /// different backing; do not replay active data segments over user writes.
     member _.ReplaceBorrowedMemory(oldWords: nativeint, oldLength: int, newWords: nativeint, newLength: int) =
@@ -1513,7 +1511,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                || oldWords = newWords || (oldLength <> 0 && oldWords = 0n) || (newLength <> 0 && newWords = 0n) then -1
             else
                 if oldLength <> 0 then
-                    NativeMemory.Copy(oldWords.ToPointer(), newWords.ToPointer(), unativeint (oldLength * sizeof<int32>))
+                    NativeMemory.Copy(oldWords.ToPointer(), newWords.ToPointer(), unativeint oldLength)
                 Marshal.WriteInt64(lengthSlot (), int64 newLength)
                 oldLength >>> 16)
 

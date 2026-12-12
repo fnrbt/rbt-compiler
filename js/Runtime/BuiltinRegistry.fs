@@ -7643,7 +7643,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if heapTagOf tagBits = 1L then tagBits else Val 0
             let arrayBufferTag (abs: int64) =
                 let dataBits = hiddenSlotValue abs arrayBufferDataHiddenSlot
-                if int32 dataBits = Js.Value.Tagged.jsNull || heapTagOf dataBits = 4L then
+                let dataTag = heapTagOf dataBits
+                if int32 dataBits = Js.Value.Tagged.jsNull || dataTag = 4L || dataTag = 13L then
                     Str.literal "[object ArrayBuffer]"
                 else
                     let hostChainBits = hiddenSlotValue abs arrayBufferHostChainHiddenSlot
@@ -7905,7 +7906,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if heapTagOf tagBits = 1L then tagBits else Val 0
             let arrayBufferTag (abs: int64) =
                 let dataBits = hiddenSlotValue abs arrayBufferDataHiddenSlot
-                if int32 dataBits = Js.Value.Tagged.jsNull || heapTagOf dataBits = 4L then
+                let dataTag = heapTagOf dataBits
+                if int32 dataBits = Js.Value.Tagged.jsNull || dataTag = 4L || dataTag = 13L then
                     Str.literal "[object ArrayBuffer]"
                 else
                     let hostChainBits = hiddenSlotValue abs arrayBufferHostChainHiddenSlot
