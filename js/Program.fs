@@ -636,9 +636,11 @@ let restoreWorldCheckpoint (checkpoint: WorldCheckpoint) =
     Js.Runtime.Roots.requireQuiescentWorld ()
     cloneRuntimeImageFrom (Some checkpoint.Image)
     Js.Runtime.Roots.restoreWorldRoots checkpoint.Roots
+    Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
 
 let newWorldFromRuntimeImage () =
     cloneRuntimeImage ()
+    Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
 

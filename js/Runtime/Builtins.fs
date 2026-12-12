@@ -386,6 +386,19 @@ let private dynInsertShapeCountAddr = builtinPerfAddr dynInsertShapeCountSlot
 /// Monotone minor-GC count (slot 163, incremented at gc_collect_minor entry).
 let gcMinorCount () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (163 * 8))
 
+[<Literal>]
+let typedArrayFastCacheBase = 0x500122000000L
+[<Literal>]
+let typedArrayCacheEpochAddr = 0x500122000000L
+let private typedArrayFastCacheBuf =
+    let p = Js.Asm.Memory.StableAlloc.allocFixed typedArrayFastCacheBase 4096
+    for i in 0 .. 511 do
+        Marshal.WriteInt64(p + nativeint (i * 8), 0L)
+    Marshal.WriteInt64(p, 1L)
+    p
+let bumpTypedArrayCacheEpoch () =
+    Marshal.WriteInt64(typedArrayFastCacheBuf, Marshal.ReadInt64(typedArrayFastCacheBuf) + 1L)
+
 // ---------------------------------------------------------------------------
 // General GC stress knob: JS_GC_STRESS=<bytes> (slot 167).
 //
@@ -3318,6 +3331,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             // moving objects now would leave them stale. Report and stop.
             if load64i gcNoCollectAddr <> 0L then gc_heap_exhausted 5L |> ignore
             store64i gcCountAddr (load64i gcCountAddr + 1L) |> ignore
+            store64i typedArrayCacheEpochAddr (load64i typedArrayCacheEpochAddr + 1L) |> ignore
             let youngFromBase = load64i (ctxAddr + youngFromBaseOffset)
             let youngToBase = load64i (ctxAddr + youngToBaseOffset)
             let youngSize = load64i (ctxAddr + youngSizeOffset)
@@ -19464,6 +19478,7 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                                                 && offsetBytes + sourceByteLength <= targetByteLength
                                             if targetCanStartFromData then
                                                 hidden_slot_set targetBufferBits arrayBufferDataHiddenSlot (Val jsUndefined) |> ignore
+                                                store64i typedArrayCacheEpochAddr (load64i typedArrayCacheEpochAddr + 1L) |> ignore
                                                 hidden_slot_set targetBufferBits Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferByteLength (mkSmi (int32 targetByteLength)) |> ignore
                                                 hidden_slot_set targetBufferBits arrayBufferHostChainHiddenSlot sourceSliceBits |> ignore
                                                 hidden_slot_set targetBufferBits arrayBufferHostOffsetHiddenSlot ((mkSmi 0)) |> ignore
