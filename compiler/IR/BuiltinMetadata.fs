@@ -145,6 +145,7 @@ let private knownSharedAbiBuiltinNames =
         "browser_buffer_copy_bytes"
         "browser_view_copy_from_bytes"
         "browser_view_copy_to_bytes"
+        "browser_view_stage_canvas_shm"
         "browser_buffer_builder_commit"
         "browser_buffer_from_string"
         "browser_buffer_length"
