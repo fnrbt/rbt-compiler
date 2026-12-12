@@ -379,6 +379,10 @@ let toNumberCellAddress = fnMetaCellAddress + 64L
 let strEqCellAddress = fnMetaCellAddress + 72L
 /// + 80: `js_to_bigint` (a BigInt64Array element write; it calls the global BigInt).
 let toBigIntCellAddress = fnMetaCellAddress + 80L
+/// + 88 / + 96: `objGetArrayByName` and `obj_get_by_name` (used by `objGetShapeChain`,
+/// compiled before them, when a prototype chain passes through an Array or Function).
+let objGetArrayByNameCellAddress = fnMetaCellAddress + 88L
+let objGetByNameCellAddress = fnMetaCellAddress + 96L
 
 /// Fixed native address of the process-local number-formatting block (not heap, not part
 /// of a snapshot; allocated by Js.Runtime.NumberFormat, published by BuiltinRegistry):
@@ -558,6 +562,9 @@ module HiddenSlot =
     let argumentsObject = 219L
     /// Private constructor implementation; not an observable function property.
     let constructImplementation = 208L
+    /// Constructor target passed to Reflect.construct / new when newTarget <> target
+    /// (or prototype was non-object), so classCallCheck recognizes valid construction.
+    let constructedTarget = 220L
     /// Private [realm, instance] brand on an exported Wasm ArrayBuffer. The
     /// privileged JS shim passes this raw slot key as a tagged Smi argument.
     let wasmMemoryOwner = 209L

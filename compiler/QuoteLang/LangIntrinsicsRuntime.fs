@@ -408,7 +408,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 found
 
         and classCallCheck (_thisArg: JsHeap.Value) (self: JsHeap.Value) (ctor: JsHeap.Value) =
-            if createdFor self ctor then
+            if createdFor self ctor || (not (isPrimitive self) && JsHeap.hiddenGet self JsHeap.HiddenSlot.constructedTarget = ctor) then
                 JsHeap.undefined()
             else
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class constructor cannot be invoked without 'new'"))

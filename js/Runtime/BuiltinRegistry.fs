@@ -161,10 +161,10 @@ do resetArrayIterPristineCache()
 
 /// Process-local cells holding the code addresses of `fn_meta` (fn_meta_live), `fn_meta_set`,
 /// `symbol_to_key`, `arr_get_proto`, `hidden_slot_set`, `obj_set_inherited`, `obj_get_by_val`,
-/// `obj_set_by_val`, `to_number`, `str_eq` and `js_to_bigint` (JsHeap.fnMetaCellAddress,
-/// + 8, ..., + 80).
+/// `obj_set_by_val`, `to_number`, `str_eq`, `js_to_bigint`, `objGetArrayByName` and
+/// `obj_get_by_name` (JsHeap.fnMetaCellAddress, + 8, ..., + 96).
 let private fnMetaCellBuf =
-    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.fnMetaCellAddress 88
+    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.fnMetaCellAddress 104
 
 let private regexCompileTraceCapacity = 4096
 let private regexCompileTraceCapacityL = int64 regexCompileTraceCapacity
@@ -11268,6 +11268,8 @@ let publishArrayIterPristine () =
     Marshal.WriteInt64(fnMetaCellBuf + 64n, getAddress "to_number")
     Marshal.WriteInt64(fnMetaCellBuf + 72n, getAddress "str_eq")
     Marshal.WriteInt64(fnMetaCellBuf + 80n, getAddress "js_to_bigint")
+    Marshal.WriteInt64(fnMetaCellBuf + 88n, getAddress "objGetArrayByName")
+    Marshal.WriteInt64(fnMetaCellBuf + 96n, getAddress "obj_get_by_name")
     // Number formatting: the managed core's JIT entry and `num_format`.
     Marshal.WriteInt64(Js.Runtime.NumberFormat.cellAddress, getAddress "num_format_host")
     Marshal.WriteInt64(Js.Runtime.NumberFormat.cellAddress + 8n, getAddress "num_format")
