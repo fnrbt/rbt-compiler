@@ -11873,32 +11873,46 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                         valid <- 0L
                     i <- i + 1L
                 if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
+            let taIcBase = int64 (HiddenSlotICLayout.EntryCapacity - HiddenSlotICLayout.PrivateFieldEntries - HiddenSlotICLayout.TypedArrayEntries)
             let tryTypedArraySetElement (objBits: Val) (idx: int64) (newValue: Val) =
-                let infoBits = hidden_slot_get objBits typedArrayElementInfoHiddenSlot
+                let infoBits = hidden_slot_get_ic objBits typedArrayElementInfoHiddenSlot (taIcBase + 0L)
                 if (int64 infoBits &&& 7L) <> 1L then 0L
                 else
-                    let width = (int64 infoBits >>> 3) &&& 15L
+                    let info = int64 infoBits >>> 3
+                    let width = info &&& 15L
                     // The value is converted before the index is checked (TypedArraySetElement):
                     // ToBigInt for the BigInt kinds, ToNumber for the others.
-                    let kind = (int64 infoBits >>> 3) >>> 4
-                    let elementBits = (%(typedElementBits ())) newValue kind width
-                    let byteLength = int64 (hidden_slot_get objBits typedArrayByteLengthHiddenSlot) >>> 3
-                    let relative = idx * width
+                    let kind = info >>> 4
+                    let isSmiByte = width = 1L && kind <= 2L && (int64 newValue &&& 7L) = 1L
+                    let elementBits =
+                        if isSmiByte then
+                            let rawVal = int64 (decodeSmi newValue)
+                            if kind = 2L then
+                                if rawVal <= 0L then 0L elif rawVal >= 255L then 255L else rawVal
+                            else
+                                rawVal &&& 255L
+                        else
+                            (%(typedElementBits ())) newValue kind width
+                    let byteLength = int64 (hidden_slot_get_ic objBits typedArrayByteLengthHiddenSlot (taIcBase + 1L)) >>> 3
+                    let relative = if width = 1L then idx else idx * width
                     if idx >= 0L && width > 0L && relative <= byteLength - width then
-                        let buffer = hidden_slot_get objBits typedArrayBufferHiddenSlot
-                        let backing = hidden_slot_get buffer arrayBufferDataHiddenSlot
+                        let buffer = hidden_slot_get_ic objBits typedArrayBufferHiddenSlot (taIcBase + 2L)
+                        let backing = hidden_slot_get_ic buffer arrayBufferDataHiddenSlot (taIcBase + 3L)
                         let data =
                             if backing = Val jsUndefined then js_array_buffer_materialize_host_data buffer
                             else backing
                         if objectHeapTag (int64 data) = 4L then
-                            let byteOffset = int64 (hidden_slot_get objBits typedArrayByteOffsetHiddenSlot) >>> 3
+                            let byteOffset = int64 (hidden_slot_get_ic objBits typedArrayByteOffsetHiddenSlot (taIcBase + 4L)) >>> 3
                             let start = byteOffset + relative
                             let arr = Arr.open_ data
                             if byteOffset >= 0L && start <= Arr.length arr - width then
-                                let mutable b = 0L
-                                while b < width do
-                                    Arr.set arr (start + b) (mkSmi (int32 ((elementBits >>> int (b * 8L)) &&& 255L)))
-                                    b <- b + 1L
+                                if width = 1L then
+                                    Arr.set arr start (mkSmi (int32 elementBits))
+                                else
+                                    let mutable b = 0L
+                                    while b < width do
+                                        Arr.set arr (start + b) (mkSmi (int32 ((elementBits >>> int (b * 8L)) &&& 255L)))
+                                        b <- b + 1L
                     1L
             let setArrayLength (objBits: Val) (newValue: Val) =
                 let newLen =
@@ -12052,7 +12066,7 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
             if receiverHeapTag = 0L || receiverHeapTag = 1L || receiverHeapTag = 5L then
                 (int64 value)
             elif keyTag = 1L then
-                if arr_is_array (obj) = int64 jsTrue then
+                if receiverHeapTag = 4L then
                     int64 (arr_set obj key value)
                 else
                     let typedFound = tryTypedArraySetElement (obj) (int64 key >>> 3) (value)
@@ -19392,6 +19406,29 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                                                     browser_buffer_release (int64 sourceSliceBits) |> ignore
                                             else
                                                 browser_buffer_release (int64 sourceSliceBits) |> ignore
+                        if handledByHostChain = 0L then
+                            let targetDataBits = hidden_slot_get targetBufferBits arrayBufferDataHiddenSlot
+                            let sourceDataBits = hidden_slot_get sourceBufferBits arrayBufferDataHiddenSlot
+                            if arr_is_array targetDataBits = int64 jsTrue && arr_is_array sourceDataBits = int64 jsTrue then
+                                let elemBytes = int64 targetElemBytesBits >>> 3
+                                let dstStart = (int64 (hidden_slot_get thisArg typedArrayByteOffsetHiddenSlot) >>> 3) + offset * elemBytes
+                                let srcStart = int64 (hidden_slot_get source typedArrayByteOffsetHiddenSlot) >>> 3
+                                let byteCount = length * elemBytes
+                                let dst = Arr.open_ targetDataBits
+                                let src = Arr.open_ sourceDataBits
+                                let dstCap = Arr.length dst
+                                let srcCap = Arr.length src
+                                if dstStart >= 0L && srcStart >= 0L
+                                   && dstStart <= dstCap && srcStart <= srcCap
+                                   && byteCount <= dstCap - dstStart && byteCount <= srcCap - srcStart then
+                                    if targetDataBits = sourceDataBits && dstStart > srcStart && dstStart < srcStart + byteCount then
+                                        let mutable i = byteCount - 1L
+                                        while i >= 0L do
+                                            Arr.set dst (dstStart + i) (Arr.get src (srcStart + i))
+                                            i <- i - 1L
+                                    else
+                                        Arr.copy dst dstStart src srcStart byteCount
+                                    handledByHostChain <- 1L
             if length > 0L && handledByHostChain = 0L then
                 // Only overlapping view ranges need a snapshot. Keep a traced value,
                 // never an opened array address, across the generic indexed calls.

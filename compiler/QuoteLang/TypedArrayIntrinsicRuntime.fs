@@ -195,7 +195,32 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
             requireAttached target
             JsHeap.call3 arrayFill target numericValue startNumber endNumber
 
-        /// %TypedArray%.prototype.copyWithin: as fill.
+        /// ToIntegerOrInfinity clamped to +/-2^53 (NaN -> 0).
+        and toIntegerOr (fallback: int64) (value: JsHeap.Value) =
+            if isUndefined value then fallback
+            else
+                let bits = JsHeap.float64Bits value
+                let expMask = 9218868437227405312L
+                let exponent = (bits &&& expMask) >>> 52
+                if (bits &&& expMask) = expMask then
+                    if (bits &&& 4503599627370495L) <> 0L then 0L
+                    elif bits < 0L then -9007199254740992L
+                    else 9007199254740992L
+                elif exponent >= 1076L then
+                    (if bits < 0L then -9007199254740992L else 9007199254740992L)
+                else
+                    Float.toInt bits
+
+        and clampRelative (relative: int64) (len: int64) =
+            if relative < 0L then (if len + relative > 0L then len + relative else 0L)
+            elif relative < len then relative
+            else len
+
+        and indexNumber (index: int64) =
+            if index <= 268435455L then JsHeap.int index
+            else JsHeap.numberFromFloat64Bits (Float.fromInt index)
+
+        /// %TypedArray%.prototype.copyWithin: clamp indices and copy through TypedArray.set(subarray).
         and typedArrayCopyWithin (thisArg: JsHeap.Value) (targetIndex: JsHeap.Value) (start: JsHeap.Value) (finish: JsHeap.Value) =
             let target = requireTypedArray thisArg
             requireAttached target
@@ -203,7 +228,17 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
             let startNumber = toNumberOrUndefined start
             let endNumber = toNumberOrUndefined finish
             requireAttached target
-            JsHeap.call3 arrayCopyWithin target targetNumber startNumber endNumber
+            let len = typedLength target
+            let toIdx = clampRelative (toIntegerOr 0L targetNumber) len
+            let fromIdx = clampRelative (toIntegerOr 0L startNumber) len
+            let finalIdx = clampRelative (toIntegerOr len endNumber) len
+            let fromFinalDiff = finalIdx - fromIdx
+            let lenToDiff = len - toIdx
+            let count = if fromFinalDiff < lenToDiff then fromFinalDiff else lenToDiff
+            if count > 0L then
+                let slice = JsHeap.call2 typedArraySubarray target (indexNumber fromIdx) (indexNumber (fromIdx + count))
+                JsHeap.call2 typedArraySet target slice (indexNumber toIdx) |> ignore
+            target
 
         /// get %TypedArray%.prototype[@@toStringTag]: the kind's name for a typed array,
         /// undefined for anything else.

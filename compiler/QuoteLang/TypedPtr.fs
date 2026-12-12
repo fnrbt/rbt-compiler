@@ -354,9 +354,13 @@ module HiddenSlotICLayout =
     [<Literal>]
     let EntryCapacity = 1 <<< 16
     /// The last entries are the private-field caches of Builtins js_private_get / _set
-    /// (one per private name, by id); QuoteLang's per-site entries stay below them.
+    /// (one per private name, by id); below them are dedicated TypedArray element IC entries;
+    /// QuoteLang's per-site entries stay below both.
     [<Literal>]
     let PrivateFieldEntries = 1 <<< 12
+
+    [<Literal>]
+    let TypedArrayEntries = 16
 
 /// Pointer to a hidden shape entry by compact hidden shape id.
 let inline hiddenShapeEntry (_shapeId: int64) : Ptr<HiddenShapeEntry> = Ptr 0L

@@ -3032,7 +3032,7 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (objImp, _, env') = child env objExpr
         let! (slotImp, _, env'') = child env' slotExpr
         let cacheIndex = allocHiddenSlotICIndex()
-        if cacheIndex < int64 (Js.QuoteLang.TypedPtr.HiddenSlotICLayout.EntryCapacity - Js.QuoteLang.TypedPtr.HiddenSlotICLayout.PrivateFieldEntries) then
+        if cacheIndex < int64 (Js.QuoteLang.TypedPtr.HiddenSlotICLayout.EntryCapacity - Js.QuoteLang.TypedPtr.HiddenSlotICLayout.PrivateFieldEntries - Js.QuoteLang.TypedPtr.HiddenSlotICLayout.TypedArrayEntries) then
             return (sharedAbiBuiltin "hidden_slot_get_ic" [objImp; slotImp; intLit cacheIndex], TInt64, env'')
         else
             return (sharedAbiBuiltin "hidden_slot_get" [objImp; slotImp], TInt64, env'')
