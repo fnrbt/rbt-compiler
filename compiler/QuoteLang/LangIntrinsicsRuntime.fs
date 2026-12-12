@@ -407,8 +407,22 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                         guard <- guard + 1L
                 found
 
+        and constructedFor (self: JsHeap.Value) (ctor: JsHeap.Value) =
+            if isPrimitive self then
+                false
+            else
+                let mutable current = JsHeap.hiddenGet self JsHeap.HiddenSlot.constructedTarget
+                let mutable found = false
+                let mutable guard = 0L
+                while not found && not (isPrimitive current) && guard < 10000L do
+                    if current = ctor then found <- true
+                    else
+                        current <- JsHeap.prototypeOf current
+                        guard <- guard + 1L
+                found
+
         and classCallCheck (_thisArg: JsHeap.Value) (self: JsHeap.Value) (ctor: JsHeap.Value) =
-            if createdFor self ctor || (not (isPrimitive self) && JsHeap.hiddenGet self JsHeap.HiddenSlot.constructedTarget = ctor) then
+            if createdFor self ctor || constructedFor self ctor then
                 JsHeap.undefined()
             else
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class constructor cannot be invoked without 'new'"))

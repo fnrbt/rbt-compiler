@@ -15845,9 +15845,10 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 let fwd0 = int64 (load32i(rawAbsPtr + 4L))
                 rawAbsPtr <- fwd0 + QMarkers.heapBase()
                 headerTag0 <- int64 (load32int rawAbsPtr) &&& 0xFFL
-            // For functions (tag=3), redirect to companion object
+            // Only tag=2 objects (or the tag=2 companion of a tag=3 function / tag=4 array) hold a shapeId at +4.
             let absPtr =
-                if headerTag0 = 3L then
+                if headerTag0 = 2L then rawAbsPtr
+                elif headerTag0 = 3L then
                     let mutable liveCompanionRaw = int64 (load32i(rawAbsPtr + 8L))
                     if (liveCompanionRaw &&& 7L) = 0L && liveCompanionRaw <> 0L then
                         let mutable companionAbs = liveCompanionRaw + QMarkers.heapBase()
@@ -15857,105 +15858,123 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                             store32i(rawAbsPtr + 8L) (int32 liveCompanionRaw) |> ignore
                             companionAbs <- liveCompanionRaw + QMarkers.heapBase()
                             companionTag <- int64 (load32int companionAbs) &&& 0xFFL
-                        if companionTag = 2L then companionAbs else rawAbsPtr
-                    else rawAbsPtr
-                else rawAbsPtr
-            let curShapeId = int64 (load32i(absPtr + 4L))
-            let curTableIdx = curShapeId >>> 8
-            let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
-            let curHdr = Shape.header curDescAddr
-            let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
-
-            // Check if property exists on this shape.
-            let mutable found = 0L
-            let mutable foundEffectiveFlags = -1L
-            let mutable srcBlk0 = curHdr
-            let mutable srcJ0 = 0L
-            let mutable i0 = 0L
-            while i0 < curPropCount && found = 0L do
-                if srcJ0 >= maxPB then
-                    srcBlk0 <- Shape.nextBlockPtr srcBlk0 |> deref |> Shape.header
-                    srcJ0 <- 0L
-                let srcDesc0 = Shape.propPtr srcBlk0 srcJ0
-                if (ShapeProp.nameHashPtr srcDesc0 |> deref) = hash then
-                    found <- 1L
-                    let rawSlotIndex0 = int64 (ShapeProp.slotIndexPtr srcDesc0 |> deref)
-                    let rawFlags0 = (rawSlotIndex0 >>> 16) &&& 0xFFL
-                    foundEffectiveFlags <-
-                        if (rawFlags0 &&& 0x80L) <> 0L then rawFlags0 &&& 0x7FL
-                        else 7L
-                srcJ0 <- srcJ0 + 1L
-                i0 <- i0 + 1L
-
-            if found = 0L then
-                objDynMapSetFlags (Val (int32 (heapRef absPtr))) (Val (int32 liveNameStr)) ((desiredFlags <<< 3) ||| 1L) |> ignore
-                3L
-            elif foundEffectiveFlags = desiredFlags then
+                        if companionTag = 2L then companionAbs else 0L
+                    else 0L
+                elif headerTag0 = 4L then
+                    let packedArr = int64 (load32i rawAbsPtr)
+                    let isLarge = ((packedArr >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let compOff = if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L
+                    let mutable liveCompanionRaw = int64 (load32i(rawAbsPtr + compOff))
+                    if (liveCompanionRaw &&& 7L) = 0L && liveCompanionRaw <> 0L then
+                        let mutable companionAbs = liveCompanionRaw + QMarkers.heapBase()
+                        let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
+                        while companionTag = 7L do
+                            liveCompanionRaw <- int64 (load32i(companionAbs + 4L))
+                            store32i(rawAbsPtr + compOff) (int32 liveCompanionRaw) |> ignore
+                            companionAbs <- liveCompanionRaw + QMarkers.heapBase()
+                            companionTag <- int64 (load32int companionAbs) &&& 0xFFL
+                        if companionTag = 2L then companionAbs else 0L
+                    else 0L
+                else 0L
+            if absPtr = 0L then
                 3L
             else
-                // Clone the shape and patch only this property's descriptor flags.
-                // Flags are shape-level metadata, so mutating in-place contaminates
-                // other objects sharing the same shape.
-                let cloneBlockCount = 1L + ((curPropCount - 1L) / maxPB)
-                let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
-                store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
-                store64i shapeAllocPropFlagsCounterAddr (load64i shapeAllocPropFlagsCounterAddr + 1L) |> ignore
-                let newShapeId = (newShapeCounter <<< 8) ||| 2L
-                let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
-                let newHdr = Shape.header newDescAddr
+                let curShapeId = int64 (load32i(absPtr + 4L))
+                let curTableIdx = curShapeId >>> 8
+                let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
+                let curHdr = Shape.header curDescAddr
+                let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
 
-                Shape.propCountPtr newHdr *<- (Shape.propCountPtr curHdr |> deref)
-                Shape.objectSizePtr newHdr *<- (Shape.objectSizePtr curHdr |> deref)
-                let curShapeFlagsVal = int64 (Shape.flagsPtr curHdr |> deref)
-                let extraFlags =
-                    if ((desiredFlags &&& 1L) = 0L || (desiredFlags &&& 0x18L) <> 0L) && hash <> protoNameHash then 0x400L
-                    else 0L
-                Shape.flagsPtr newHdr *<- int32 (curShapeFlagsVal ||| extraFlags)
-                Shape.validityCellIdxPtr newHdr *<- 0
+                // Check if property exists on this shape.
+                let mutable found = 0L
+                let mutable foundEffectiveFlags = -1L
+                let mutable srcBlk0 = curHdr
+                let mutable srcJ0 = 0L
+                let mutable i0 = 0L
+                while i0 < curPropCount && found = 0L do
+                    if srcJ0 >= maxPB then
+                        srcBlk0 <- Shape.nextBlockPtr srcBlk0 |> deref |> Shape.header
+                        srcJ0 <- 0L
+                    let srcDesc0 = Shape.propPtr srcBlk0 srcJ0
+                    if (ShapeProp.nameHashPtr srcDesc0 |> deref) = hash then
+                        found <- 1L
+                        let rawSlotIndex0 = int64 (ShapeProp.slotIndexPtr srcDesc0 |> deref)
+                        let rawFlags0 = (rawSlotIndex0 >>> 16) &&& 0xFFL
+                        foundEffectiveFlags <-
+                            if (rawFlags0 &&& 0x80L) <> 0L then rawFlags0 &&& 0x7FL
+                            else 7L
+                    srcJ0 <- srcJ0 + 1L
+                    i0 <- i0 + 1L
 
-                let oldCellIdx = int64 (Shape.validityCellIdxPtr curHdr |> deref)
-                if oldCellIdx > 0L then
-                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                    store32i(vcBase + oldCellIdx) 0 |> ignore
-                    ()
+                if found = 0L then
+                    objDynMapSetFlags (Val (int32 (heapRef absPtr))) (Val (int32 liveNameStr)) ((desiredFlags <<< 3) ||| 1L) |> ignore
+                    3L
+                elif foundEffectiveFlags = desiredFlags then
+                    3L
+                else
+                    // Clone the shape and patch only this property's descriptor flags.
+                    // Flags are shape-level metadata, so mutating in-place contaminates
+                    // other objects sharing the same shape.
+                    let cloneBlockCount = 1L + ((curPropCount - 1L) / maxPB)
+                    let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
+                    store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
+                    store64i shapeAllocPropFlagsCounterAddr (load64i shapeAllocPropFlagsCounterAddr + 1L) |> ignore
+                    let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                    let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
+                    let newHdr = Shape.header newDescAddr
 
-                let mutable srcBlk = curHdr
-                let mutable srcJ = 0L
-                let mutable dstBlk = newHdr
-                let mutable dstJ = 0L
-                let mutable i = 0L
-                while i < curPropCount do
-                    if srcJ >= maxPB then
-                        srcBlk <- Shape.nextBlockPtr srcBlk |> deref |> Shape.header
-                        srcJ <- 0L
-                    if dstJ >= maxPB then
-                        let ovIdx = load64i(ctxAddr + shapeCountOffset)
-                        store64i(ctxAddr + shapeCountOffset) (ovIdx + 1L) |> ignore
-                        store64i shapeAllocPropFlagsCounterAddr (load64i shapeAllocPropFlagsCounterAddr + 1L) |> ignore
-                        let ovAddr = load64i(ctxAddr + shapeTableOffset) + ovIdx * shapeDescSize
-                        Shape.nextBlockPtr dstBlk *<- ovAddr
-                        dstBlk <- Shape.header ovAddr
-                        dstJ <- 0L
-                    let srcDesc = Shape.propPtr srcBlk srcJ
-                    let dstDesc = Shape.propPtr dstBlk dstJ
-                    let h = ShapeProp.nameHashPtr srcDesc |> deref
-                    let rawSI = int64 (ShapeProp.slotIndexPtr srcDesc |> deref)
-                    let newSI =
-                        if h = hash then
-                            let slotIdx = rawSI &&& 0xFFFFL
-                            let rawFlags = desiredFlags ||| 0x80L
-                            slotIdx ||| (rawFlags <<< 16)
-                        else rawSI
-                    ShapeProp.nameHashPtr dstDesc *<- h
-                    ShapeProp.slotIndexPtr dstDesc *<- int32 newSI
-                    ShapeProp.nameStrPtr dstDesc *<- (ShapeProp.nameStrPtr srcDesc |> deref)
-                    ShapeProp.nameSymbolPtr dstDesc *<- (ShapeProp.nameSymbolPtr srcDesc |> deref)
-                    srcJ <- srcJ + 1L
-                    dstJ <- dstJ + 1L
-                    i <- i + 1L
+                    Shape.propCountPtr newHdr *<- (Shape.propCountPtr curHdr |> deref)
+                    Shape.objectSizePtr newHdr *<- (Shape.objectSizePtr curHdr |> deref)
+                    let curShapeFlagsVal = int64 (Shape.flagsPtr curHdr |> deref)
+                    let extraFlags =
+                        if ((desiredFlags &&& 1L) = 0L || (desiredFlags &&& 0x18L) <> 0L) && hash <> protoNameHash then 0x400L
+                        else 0L
+                    Shape.flagsPtr newHdr *<- int32 (curShapeFlagsVal ||| extraFlags)
+                    Shape.validityCellIdxPtr newHdr *<- 0
 
-                store32i(absPtr + 4L) (int32 newShapeId) |> ignore
-                3L
+                    let oldCellIdx = int64 (Shape.validityCellIdxPtr curHdr |> deref)
+                    if oldCellIdx > 0L then
+                        let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                        store32i(vcBase + oldCellIdx) 0 |> ignore
+                        ()
+
+                    let mutable srcBlk = curHdr
+                    let mutable srcJ = 0L
+                    let mutable dstBlk = newHdr
+                    let mutable dstJ = 0L
+                    let mutable i = 0L
+                    while i < curPropCount do
+                        if srcJ >= maxPB then
+                            srcBlk <- Shape.nextBlockPtr srcBlk |> deref |> Shape.header
+                            srcJ <- 0L
+                        if dstJ >= maxPB then
+                            let ovIdx = load64i(ctxAddr + shapeCountOffset)
+                            store64i(ctxAddr + shapeCountOffset) (ovIdx + 1L) |> ignore
+                            store64i shapeAllocPropFlagsCounterAddr (load64i shapeAllocPropFlagsCounterAddr + 1L) |> ignore
+                            let ovAddr = load64i(ctxAddr + shapeTableOffset) + ovIdx * shapeDescSize
+                            Shape.nextBlockPtr dstBlk *<- ovAddr
+                            dstBlk <- Shape.header ovAddr
+                            dstJ <- 0L
+                        let srcDesc = Shape.propPtr srcBlk srcJ
+                        let dstDesc = Shape.propPtr dstBlk dstJ
+                        let h = ShapeProp.nameHashPtr srcDesc |> deref
+                        let rawSI = int64 (ShapeProp.slotIndexPtr srcDesc |> deref)
+                        let newSI =
+                            if h = hash then
+                                let slotIdx = rawSI &&& 0xFFFFL
+                                let rawFlags = desiredFlags ||| 0x80L
+                                slotIdx ||| (rawFlags <<< 16)
+                            else rawSI
+                        ShapeProp.nameHashPtr dstDesc *<- h
+                        ShapeProp.slotIndexPtr dstDesc *<- int32 newSI
+                        ShapeProp.nameStrPtr dstDesc *<- (ShapeProp.nameStrPtr srcDesc |> deref)
+                        ShapeProp.nameSymbolPtr dstDesc *<- (ShapeProp.nameSymbolPtr srcDesc |> deref)
+                        srcJ <- srcJ + 1L
+                        dstJ <- dstJ + 1L
+                        i <- i + 1L
+
+                    store32i(absPtr + 4L) (int32 newShapeId) |> ignore
+                    3L
     @>
     defineBuiltin "obj_set_prop_flags" quot.Raw
 
@@ -17639,8 +17658,8 @@ let createJsObjectDefinePropertyBuiltin
                                         |> ignore
                                         callIndirect3
                                             objSetPropFlagsAddr
-                                            (int64 targetNow)
-                                            (int64 nameNow)
+                                            (load64i (ctxAddr + targetRootOffset))
+                                            (load64i (ctxAddr + nameRootOffset))
                                             ((flags <<< 3) ||| 1L)
                                         |> ignore
                     let resultObj = load64i (ctxAddr + targetRootOffset)
@@ -17724,37 +17743,58 @@ let createJsObjectDescriptorBuiltins
             else
                 -1L
 
-        let readOwnRawSlotValue (targetObj: int64) (lookupName: Val) =
-            let missingSlot = -0x4000000000000000L
-            let lookupHash = hashNameValue (int64 lookupName)
-            if lookupHash = -1L then
-                missingSlot
+        let resolveShapedAbsPtr (targetObj: int64) =
+            if targetObj = 0L || (targetObj &&& 7L) <> 0L then
+                0L
             else
-                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 let mutable rawAbsPtr = targetObj + QMarkers.heapBase()
                 let mutable headerTag0 = int64 (load32int rawAbsPtr) &&& 0xFFL
                 while headerTag0 = 7L do
                     let fwd0 = int64 (load32i(rawAbsPtr + 4L))
                     rawAbsPtr <- fwd0 + QMarkers.heapBase()
                     headerTag0 <- int64 (load32int rawAbsPtr) &&& 0xFFL
-
-                let absPtr =
-                    if headerTag0 = 3L then
-                        let mutable liveCompanionRaw = int64 (load32i(rawAbsPtr + 8L))
-                        if (liveCompanionRaw &&& 7L) = 0L && liveCompanionRaw <> 0L then
-                            let mutable companionAbs = liveCompanionRaw + QMarkers.heapBase()
-                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
-                            while companionTag = 7L do
-                                liveCompanionRaw <- int64 (load32i(companionAbs + 4L))
-                                store32i(rawAbsPtr + 8L) (int32 liveCompanionRaw) |> ignore
-                                companionAbs <- liveCompanionRaw + QMarkers.heapBase()
-                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
-                            if companionTag = 2L then companionAbs else rawAbsPtr
-                        else
-                            rawAbsPtr
+                if headerTag0 = 2L then
+                    rawAbsPtr
+                elif headerTag0 = 3L then
+                    let mutable liveCompanionRaw = int64 (load32i(rawAbsPtr + 8L))
+                    if (liveCompanionRaw &&& 7L) = 0L && liveCompanionRaw <> 0L then
+                        let mutable companionAbs = liveCompanionRaw + QMarkers.heapBase()
+                        let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
+                        while companionTag = 7L do
+                            liveCompanionRaw <- int64 (load32i(companionAbs + 4L))
+                            store32i(rawAbsPtr + 8L) (int32 liveCompanionRaw) |> ignore
+                            companionAbs <- liveCompanionRaw + QMarkers.heapBase()
+                            companionTag <- int64 (load32int companionAbs) &&& 0xFFL
+                        if companionTag = 2L then companionAbs else 0L
                     else
-                        rawAbsPtr
+                        0L
+                elif headerTag0 = 4L then
+                    let packedArr = int64 (load32i rawAbsPtr)
+                    let isLarge = ((packedArr >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let compOff = if isLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L
+                    let mutable liveCompanionRaw = int64 (load32i(rawAbsPtr + compOff))
+                    if (liveCompanionRaw &&& 7L) = 0L && liveCompanionRaw <> 0L then
+                        let mutable companionAbs = liveCompanionRaw + QMarkers.heapBase()
+                        let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
+                        while companionTag = 7L do
+                            liveCompanionRaw <- int64 (load32i(companionAbs + 4L))
+                            store32i(rawAbsPtr + compOff) (int32 liveCompanionRaw) |> ignore
+                            companionAbs <- liveCompanionRaw + QMarkers.heapBase()
+                            companionTag <- int64 (load32int companionAbs) &&& 0xFFL
+                        if companionTag = 2L then companionAbs else 0L
+                    else
+                        0L
+                else
+                    0L
 
+        let readOwnRawSlotValue (targetObj: int64) (lookupName: Val) =
+            let missingSlot = -0x4000000000000000L
+            let lookupHash = hashNameValue (int64 lookupName)
+            let absPtr = if lookupHash = -1L then 0L else resolveShapedAbsPtr targetObj
+            if absPtr = 0L then
+                missingSlot
+            else
+                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
                 let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
@@ -17790,34 +17830,11 @@ let createJsObjectDescriptorBuiltins
 
         let readOwnPropertyFlagsRaw (targetObj: int64) (lookupName: Val) =
             let lookupHash = hashNameValue (int64 lookupName)
-            if lookupHash = -1L then
+            let absPtr = if lookupHash = -1L then 0L else resolveShapedAbsPtr targetObj
+            if absPtr = 0L then
                 -1L
             else
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-                let mutable rawAbsPtr = targetObj + QMarkers.heapBase()
-                let mutable headerTag0 = int64 (load32int rawAbsPtr) &&& 0xFFL
-                while headerTag0 = 7L do
-                    let fwd0 = int64 (load32i(rawAbsPtr + 4L))
-                    rawAbsPtr <- fwd0 + QMarkers.heapBase()
-                    headerTag0 <- int64 (load32int rawAbsPtr) &&& 0xFFL
-
-                let absPtr =
-                    if headerTag0 = 3L then
-                        let mutable liveCompanionRaw = int64 (load32i(rawAbsPtr + 8L))
-                        if (liveCompanionRaw &&& 7L) = 0L && liveCompanionRaw <> 0L then
-                            let mutable companionAbs = liveCompanionRaw + QMarkers.heapBase()
-                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
-                            while companionTag = 7L do
-                                liveCompanionRaw <- int64 (load32i(companionAbs + 4L))
-                                store32i(rawAbsPtr + 8L) (int32 liveCompanionRaw) |> ignore
-                                companionAbs <- liveCompanionRaw + QMarkers.heapBase()
-                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
-                            if companionTag = 2L then companionAbs else rawAbsPtr
-                        else
-                            rawAbsPtr
-                    else
-                        rawAbsPtr
-
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
                 let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
@@ -17857,32 +17874,12 @@ let createJsObjectDescriptorBuiltins
 
         let setOwnPropertyFlagsRaw (targetObj: Val) (lookupName: Val) (flags: int64) =
             let lookupHash = hashNameValue (int64 lookupName)
-            if lookupHash <> -1L then
+            let absPtr = if lookupHash = -1L then 0L else resolveShapedAbsPtr (int64 targetObj)
+            if absPtr <> 0L then
                 let rawFlagsArg =
                     if (flags &&& 7L) = 1L then flags >>> 3
                     else flags
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-                let mutable rawAbsPtr = (int64 targetObj) + QMarkers.heapBase()
-                let mutable headerTag0 = int64 (load32int rawAbsPtr) &&& 0xFFL
-                while headerTag0 = 7L do
-                    let fwd0 = int64 (load32i(rawAbsPtr + 4L))
-                    rawAbsPtr <- fwd0 + QMarkers.heapBase()
-                    headerTag0 <- int64 (load32int rawAbsPtr) &&& 0xFFL
-
-                let absPtr =
-                    if headerTag0 = 3L then
-                        let mutable liveCompanionRaw = int64 (load32i(rawAbsPtr + 8L))
-                        if (liveCompanionRaw &&& 7L) = 0L && liveCompanionRaw <> 0L then
-                            let mutable companionAbs = liveCompanionRaw + QMarkers.heapBase()
-                            let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
-                            while companionTag = 7L do
-                                liveCompanionRaw <- int64 (load32i(companionAbs + 4L))
-                                store32i(rawAbsPtr + 8L) (int32 liveCompanionRaw) |> ignore
-                                companionAbs <- liveCompanionRaw + QMarkers.heapBase()
-                                companionTag <- int64 (load32int companionAbs) &&& 0xFFL
-                            if companionTag = 2L then companionAbs else rawAbsPtr
-                        else rawAbsPtr
-                    else rawAbsPtr
 
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
@@ -17960,47 +17957,30 @@ let createJsObjectDescriptorBuiltins
             (int64 targetObj)
 
         let patchLastPropertyFlagsRaw (targetObj: int64) (flags: int64) =
-            let rawFlagsArg =
-                if (flags &&& 7L) = 1L then flags >>> 3
-                else flags
-            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-            let mutable rawAbsPtr = targetObj + QMarkers.heapBase()
-            let mutable headerTag0 = int64 (load32int rawAbsPtr) &&& 0xFFL
-            while headerTag0 = 7L do
-                let fwd0 = int64 (load32i(rawAbsPtr + 4L))
-                rawAbsPtr <- fwd0 + QMarkers.heapBase()
-                headerTag0 <- int64 (load32int rawAbsPtr) &&& 0xFFL
-            let absPtr =
-                if headerTag0 = 3L then
-                    let companionRaw = int64 (load32i(rawAbsPtr + 8L))
-                    if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
-                        let mutable companionAbs = companionRaw + QMarkers.heapBase()
-                        let mutable companionTag = int64 (load32int companionAbs) &&& 0xFFL
-                        while companionTag = 7L do
-                            let fwd = int64 (load32i(companionAbs + 4L))
-                            companionAbs <- fwd + QMarkers.heapBase()
-                            companionTag <- int64 (load32int companionAbs) &&& 0xFFL
-                        if companionTag = 2L then companionAbs else rawAbsPtr
-                    else rawAbsPtr
-                else rawAbsPtr
-            let curShapeId = int64 (load32i(absPtr + 4L))
-            let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize
-            let propCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
-            if propCount > 0L then
-                let targetIndex = propCount - 1L
-                let mutable blk = curDescAddr
-                let mutable idx = targetIndex
-                while idx >= maxPB do
-                    blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                    idx <- idx - maxPB
-                let desc = blk + shapeHeaderSize + idx * propDescSize
-                let rawSI = int64 (load32int(desc + descSlotIndexOffset))
-                let slotIdx = rawSI &&& 0xFFFFL
-                let rawFlags = (rawFlagsArg &&& 0x7FL) ||| 0x80L
-                store32i(desc + descSlotIndexOffset) (int32 (slotIdx ||| (rawFlags <<< 16))) |> ignore
-                if ((rawFlagsArg &&& 1L) = 0L || (rawFlagsArg &&& 0x18L) <> 0L) && load64i(desc + descNameHashOffset) <> protoNameHash then
-                    let curHdr = Shape.header curDescAddr
-                    Shape.flagsPtr curHdr *<- int32 (int64 (Shape.flagsPtr curHdr |> deref) ||| 0x400L)
+            let absPtr = resolveShapedAbsPtr targetObj
+            if absPtr <> 0L then
+                let rawFlagsArg =
+                    if (flags &&& 7L) = 1L then flags >>> 3
+                    else flags
+                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                let curShapeId = int64 (load32i(absPtr + 4L))
+                let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize
+                let propCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
+                if propCount > 0L then
+                    let targetIndex = propCount - 1L
+                    let mutable blk = curDescAddr
+                    let mutable idx = targetIndex
+                    while idx >= maxPB do
+                        blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                        idx <- idx - maxPB
+                    let desc = blk + shapeHeaderSize + idx * propDescSize
+                    let rawSI = int64 (load32int(desc + descSlotIndexOffset))
+                    let slotIdx = rawSI &&& 0xFFFFL
+                    let rawFlags = (rawFlagsArg &&& 0x7FL) ||| 0x80L
+                    store32i(desc + descSlotIndexOffset) (int32 (slotIdx ||| (rawFlags <<< 16))) |> ignore
+                    if ((rawFlagsArg &&& 1L) = 0L || (rawFlagsArg &&& 0x18L) <> 0L) && load64i(desc + descNameHashOffset) <> protoNameHash then
+                        let curHdr = Shape.header curDescAddr
+                        Shape.flagsPtr curHdr *<- int32 (int64 (Shape.flagsPtr curHdr |> deref) ||| 0x400L)
             targetObj
 
         let js_object_get_own_property_descriptor (_this: Val) (obj: Val) (nameStr: Val) =
