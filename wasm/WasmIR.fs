@@ -76,8 +76,15 @@ type internal ControlFloor =
 
 /// Validation retains the decoded instructions and attaches shared type and control facts.
 [<Sealed>]
-type Module internal (ast: WasmEngine.Ast.Module, table: int[] option, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int, loopSitesByFunction: LoopSite[][], stackCells: StackCell[][], localTypes: ValType[][], controlFloors: ControlFloor[][], loopMetadataCells: int) =
+type Module internal (ast: WasmEngine.Ast.Module, table: int[] option, memory: MemType option, memoryImportIndex: int, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int, loopSitesByFunction: LoopSite[][], stackCells: StackCell[][], localTypes: ValType[][], controlFloors: ControlFloor[][], loopMetadataCells: int) =
+    // Memory index zero may be imported without being re-exported. Its growth
+    // still goes through the host, since other instances can see the buffer.
+    let hostMemory = memoryImportIndex >= 0 || List.exists (fun e -> e.Desc = ExportMem 0) ast.Exports
     member internal _.Ast = ast
+    member internal _.Memory = memory
+    member internal _.IsSharedMemory = match memory with Some m -> m.Shared | None -> false
+    member internal _.MemoryImportIndex = memoryImportIndex
+    member internal _.HostMemory = hostMemory
     member internal _.InitialTable = table
     // Indexed by function; arity -1 means this function has no host entry.
     member internal _.CallableSignatures = callableSignatures

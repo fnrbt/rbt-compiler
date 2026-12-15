@@ -67,15 +67,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set obj name (JsHeap.int value) |> ignore
             value
 
-        and ensureGlobalAliases () =
-            let globalObj = JsHeap.globalThis()
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "window") globalObj |> ignore
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "self") globalObj |> ignore
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "globalThis") globalObj |> ignore
-            globalObj
-
         and publish (name: JsHeap.Name) (value: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
+            let globalObj = JsHeap.globalThis()
             JsHeap.setGlobal name value |> ignore
             JsHeap.defineOwnData globalObj name value |> ignore
             value
@@ -122,7 +115,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             if usable intrinsic then
                 intrinsic
             else
-                let ctor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Promise")
+                let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
                 let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
                 if usable prototype then prototype else JsHeap.null_()
 
@@ -171,7 +164,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.set init (JsHeap.nameLiteral "reason") reason |> ignore
                     JsHeap.set init (JsHeap.nameLiteral "cancelable") (JsHeap.bool cancelable) |> ignore
                     let target = JsHeap.newObjectWithPrototype (JsHeap.get ctor (JsHeap.nameLiteral "prototype"))
-                    let result = JsHeap.call2Protected ctor target eventType init
+                    let result = JsHeap.call2Protected ((%JsHeap.constructTargetQuotation) ctor) target eventType init
                     if JsHeap.hasException() then
                         JsHeap.takeException() |> ignore
                         JsHeap.undefined()
@@ -193,7 +186,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         /// Fires the event at the window; true when it was not canceled.
         and dispatchRejectionEvent (eventType: JsHeap.Value) (promise: JsHeap.Value) (reason: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
+            let globalObj = JsHeap.globalThis()
             let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
             if JsHeap.kind dispatch = JsHeap.ValueKind.function_ then
                 let event = makeRejectionEvent eventType false promise reason
@@ -211,7 +204,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and dispatchUnhandledRejection (promise: JsHeap.Value) =
             if stateOf promise = 2L && not (promiseHandled promise) then
                 let reason = valueOf promise
-                let globalObj = ensureGlobalAliases()
+                let globalObj = JsHeap.globalThis()
                 let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
                 let mutable notCanceled = true
                 if JsHeap.kind dispatch = JsHeap.ValueKind.function_ then
@@ -361,7 +354,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and drainPromiseReactions (_thisArg: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
             if JsHeap.kind (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue) <> JsHeap.ValueKind.undefined then
                 let queue = reactionQueue()
                 let len = JsHeap.arrayLength queue
@@ -1301,6 +1293,11 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 promiseFinally
             |> JsClass.prototypeValue
 
+        JsObjectDef.ofValue<PromiseBrand> promisePrototype
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Promise") false false true
+        |> JsObjectDef.value
+        |> ignore
+
         let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
         if JsHeap.kind intrinsics = JsHeap.ValueKind.array then
             JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.promiseThenReader
@@ -1370,13 +1367,6 @@ let promiseDeferTimerReactionsQuotation : Expr<JsHeap.Value> =
         and usable (value: JsHeap.Value) =
             not (isUndefinedOrNull value)
 
-        and ensureGlobalAliases () =
-            let globalObj = JsHeap.globalThis()
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "window") globalObj |> ignore
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "self") globalObj |> ignore
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "globalThis") globalObj |> ignore
-            globalObj
-
         and deferredReactionQueue () =
             let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseDeferredReactionQueue
             if usable existing then
@@ -1386,7 +1376,6 @@ let promiseDeferTimerReactionsQuotation : Expr<JsHeap.Value> =
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseDeferredReactionQueue queue |> ignore
                 queue
 
-        let globalObj = ensureGlobalAliases()
         let queue = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue
         if usable queue then
             let len = JsHeap.arrayLength queue
@@ -1409,13 +1398,6 @@ let promiseRestoreTimerReactionsQuotation : Expr<JsHeap.Value> =
         and usable (value: JsHeap.Value) =
             not (isUndefinedOrNull value)
 
-        and ensureGlobalAliases () =
-            let globalObj = JsHeap.globalThis()
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "window") globalObj |> ignore
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "self") globalObj |> ignore
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "globalThis") globalObj |> ignore
-            globalObj
-
         and reactionQueue () =
             let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue
             if usable existing then
@@ -1425,7 +1407,6 @@ let promiseRestoreTimerReactionsQuotation : Expr<JsHeap.Value> =
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue queue |> ignore
                 queue
 
-        let globalObj = ensureGlobalAliases()
         let deferred = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseDeferredReactionQueue
         if usable deferred then
             let len = JsHeap.arrayLength deferred

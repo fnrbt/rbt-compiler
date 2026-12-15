@@ -76,6 +76,8 @@ let classify (instr: Instr) : OpInfo voption =
     | F64Eq | F64Ne | F64Lt | F64Gt | F64Le | F64Ge -> effect 2 1 I32
     | I32TruncF32S | I32TruncF32U | I32TruncF64S | I32TruncF64U -> effect 1 1 I32
     | I64TruncF32S | I64TruncF32U | I64TruncF64S | I64TruncF64U -> effect 1 1 I64
+    | I32TruncSatF32S | I32TruncSatF32U | I32TruncSatF64S | I32TruncSatF64U -> effect 1 1 I32
+    | I64TruncSatF32S | I64TruncSatF32U | I64TruncSatF64S | I64TruncSatF64U -> effect 1 1 I64
     | F32ConvertI32S | F32ConvertI32U | F32ConvertI64S | F32ConvertI64U -> effect 1 1 F32
     | F64ConvertI32S | F64ConvertI32U | F64ConvertI64S | F64ConvertI64U -> effect 1 1 F64
     | F32DemoteF64 -> effect 1 1 F32
@@ -617,6 +619,173 @@ let private convertF64ToI64 (ctx: EmitContext) (unsigned: bool) =
     pushRax ctx I64
 
 // ============================================================================
+// Conversions: float -> integer (saturating)
+// ============================================================================
+
+let private emitTruncSatI32 (ctx: EmitContext) (isF64: bool) (unsigned: bool) =
+    let start = ctx.Chunk.Position
+    let nanL = label start "ts32_nan"
+    let negL = label start "ts32_neg"
+    let convL = label start "ts32_conv"
+    let doneL = label start "ts32_done"
+    if isF64 then
+        loadRaw ctx Reg.RAX (slotOf ctx 1)
+        ctx.Chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        ctx.Chunk.Emit(X64.movImm64 Reg.R11 0x7fffffffffffffffUL)
+        ctx.Chunk.Emit(andRegReg Reg.RDX Reg.R11)
+        cmpConst64 ctx Reg.RDX 0x7ff0000000000000UL
+        ctx.Chunk.Jump(jaEnc, nanL)
+        ctx.Chunk.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        ctx.Chunk.Jump(jsEnc, negL)
+        cmpConst64 ctx Reg.RAX (if unsigned then 0x41f0000000000000UL else 0x41e0000000000000UL)
+        ctx.Chunk.Jump(jbEnc, convL)
+        ctx.Chunk.Emit(X64.movImm32 Reg.RAX (if unsigned then 0xFFFFFFFFu else 0x7FFFFFFFu))
+        ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label negL
+        if unsigned then
+            ctx.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+        else
+            cmpConst64 ctx Reg.RDX 0x41e0000000000000UL
+            ctx.Chunk.Jump(jbEnc, convL)
+            ctx.Chunk.Emit(X64.movImm32 Reg.RAX 0x80000000u)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label nanL
+        ctx.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+        ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label convL
+        ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
+        ctx.Chunk.Emit(cvttsd2siRegXmm Reg.RAX Xmm.Xmm0)
+        ctx.Chunk.Label doneL
+    else
+        loadRaw32 ctx Reg.RAX (slotOf ctx 1)
+        ctx.Chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        ctx.Chunk.Emit(andImm32 Reg.RDX 0x7fffffff)
+        cmpConst32 ctx Reg.RDX 0x7f800000u
+        ctx.Chunk.Jump(jaEnc, nanL)
+        ctx.Chunk.Emit [| 0x85uy; 0xC0uy |] // test eax, eax
+        ctx.Chunk.Jump(jsEnc, negL)
+        cmpConst32 ctx Reg.RAX (if unsigned then 0x4f800000u else 0x4f000000u)
+        ctx.Chunk.Jump(jbEnc, convL)
+        ctx.Chunk.Emit(X64.movImm32 Reg.RAX (if unsigned then 0xFFFFFFFFu else 0x7FFFFFFFu))
+        ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label negL
+        if unsigned then
+            ctx.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+        else
+            cmpConst32 ctx Reg.RDX 0x4f000000u
+            ctx.Chunk.Jump(jbEnc, convL)
+            ctx.Chunk.Emit(X64.movImm32 Reg.RAX 0x80000000u)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label nanL
+        ctx.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+        ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label convL
+        ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+        ctx.Chunk.Emit(cvttss2siRegXmm Reg.RAX Xmm.Xmm0)
+        ctx.Chunk.Label doneL
+    popN ctx 1
+    pushRax ctx I32
+
+let private emitTruncSatI64 (ctx: EmitContext) (isF64: bool) (unsigned: bool) =
+    let start = ctx.Chunk.Position
+    let nanL = label start "ts64_nan"
+    let negL = label start "ts64_neg"
+    let convL = label start "ts64_conv"
+    let smallL = label start "ts64_small"
+    let doneL = label start "ts64_done"
+    if isF64 then
+        loadRaw ctx Reg.RAX (slotOf ctx 1)
+        ctx.Chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        ctx.Chunk.Emit(X64.movImm64 Reg.R11 0x7fffffffffffffffUL)
+        ctx.Chunk.Emit(andRegReg Reg.RDX Reg.R11)
+        cmpConst64 ctx Reg.RDX 0x7ff0000000000000UL
+        ctx.Chunk.Jump(jaEnc, nanL)
+        ctx.Chunk.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        ctx.Chunk.Jump(jsEnc, negL)
+        cmpConst64 ctx Reg.RAX (if unsigned then 0x43f0000000000000UL else 0x43e0000000000000UL)
+        ctx.Chunk.Jump(jbEnc, convL)
+        ctx.Chunk.Emit(X64.movImm64 Reg.RAX (if unsigned then 0xFFFFFFFFFFFFFFFFUL else 0x7FFFFFFFFFFFFFFFUL))
+        ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label negL
+        if unsigned then
+            ctx.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+        else
+            cmpConst64 ctx Reg.RDX 0x43e0000000000000UL
+            ctx.Chunk.Jump(jbEnc, convL)
+            ctx.Chunk.Emit(X64.movImm64 Reg.RAX 0x8000000000000000UL)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label nanL
+        ctx.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+        ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label convL
+        if unsigned then
+            cmpConst64 ctx Reg.RAX 0x43e0000000000000UL
+            ctx.Chunk.Jump(jbEnc, smallL)
+            ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            ctx.Chunk.Emit(X64.movImm64 Reg.RCX 0x43e0000000000000UL)
+            ctx.Chunk.Emit(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            ctx.Chunk.Emit(subsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+            ctx.Chunk.Emit(cvttsd2siRegXmm Reg.RAX Xmm.Xmm0)
+            ctx.Chunk.Emit(X64.movImm64 Reg.RCX 0x8000000000000000UL)
+            ctx.Chunk.Emit(X64.addRegReg Reg.RAX Reg.RCX)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+            ctx.Chunk.Label smallL
+            ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            ctx.Chunk.Emit(cvttsd2siRegXmm Reg.RAX Xmm.Xmm0)
+        else
+            ctx.Chunk.Emit(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            ctx.Chunk.Emit(cvttsd2siRegXmm Reg.RAX Xmm.Xmm0)
+        ctx.Chunk.Label doneL
+    else
+        loadRaw32 ctx Reg.RAX (slotOf ctx 1)
+        ctx.Chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        ctx.Chunk.Emit(andImm32 Reg.RDX 0x7fffffff)
+        cmpConst32 ctx Reg.RDX 0x7f800000u
+        ctx.Chunk.Jump(jaEnc, nanL)
+        ctx.Chunk.Emit [| 0x85uy; 0xC0uy |] // test eax, eax
+        ctx.Chunk.Jump(jsEnc, negL)
+        cmpConst32 ctx Reg.RAX (if unsigned then 0x5f800000u else 0x5f000000u)
+        ctx.Chunk.Jump(jbEnc, convL)
+        ctx.Chunk.Emit(X64.movImm64 Reg.RAX (if unsigned then 0xFFFFFFFFFFFFFFFFUL else 0x7FFFFFFFFFFFFFFFUL))
+        ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label negL
+        if unsigned then
+            ctx.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+        else
+            cmpConst32 ctx Reg.RDX 0x5f000000u
+            ctx.Chunk.Jump(jbEnc, convL)
+            ctx.Chunk.Emit(X64.movImm64 Reg.RAX 0x8000000000000000UL)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label nanL
+        ctx.Chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+        ctx.Chunk.Jump(jmpEnc, doneL)
+        ctx.Chunk.Label convL
+        if unsigned then
+            cmpConst32 ctx Reg.RAX 0x5f000000u
+            ctx.Chunk.Jump(jbEnc, smallL)
+            ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            ctx.Chunk.Emit(X64.movImm32 Reg.RCX 0x5f000000u)
+            ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm1 Reg.RCX)
+            ctx.Chunk.Emit(subssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+            ctx.Chunk.Emit(cvttss2siRegXmm Reg.RAX Xmm.Xmm0)
+            ctx.Chunk.Emit(X64.movImm64 Reg.RCX 0x8000000000000000UL)
+            ctx.Chunk.Emit(X64.addRegReg Reg.RAX Reg.RCX)
+            ctx.Chunk.Jump(jmpEnc, doneL)
+            ctx.Chunk.Label smallL
+            ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            ctx.Chunk.Emit(cvttss2siRegXmm Reg.RAX Xmm.Xmm0)
+        else
+            ctx.Chunk.Emit(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            ctx.Chunk.Emit(cvttss2siRegXmm Reg.RAX Xmm.Xmm0)
+        ctx.Chunk.Label doneL
+    popN ctx 1
+    pushRax ctx I64
+
+// ============================================================================
 // Conversions: integer -> float
 // ============================================================================
 
@@ -685,6 +854,14 @@ let private emitConvert (ctx: EmitContext) (instr: Instr) =
     | I64TruncF32U -> convertF32ToI64 ctx true
     | I64TruncF64S -> convertF64ToI64 ctx false
     | I64TruncF64U -> convertF64ToI64 ctx true
+    | I32TruncSatF32S -> emitTruncSatI32 ctx false false
+    | I32TruncSatF32U -> emitTruncSatI32 ctx false true
+    | I32TruncSatF64S -> emitTruncSatI32 ctx true false
+    | I32TruncSatF64U -> emitTruncSatI32 ctx true true
+    | I64TruncSatF32S -> emitTruncSatI64 ctx false false
+    | I64TruncSatF32U -> emitTruncSatI64 ctx false true
+    | I64TruncSatF64S -> emitTruncSatI64 ctx true false
+    | I64TruncSatF64U -> emitTruncSatI64 ctx true true
     | F32ConvertI32S | F32ConvertI32U | F32ConvertI64S | F32ConvertI64U
     | F64ConvertI32S | F64ConvertI32U | F64ConvertI64S | F64ConvertI64U -> intToFloat ctx instr
     | F64PromoteF32 ->
@@ -734,6 +911,8 @@ let emit (ctx: EmitContext) (instr: Instr) : bool =
         true
     | I32TruncF32S | I32TruncF32U | I32TruncF64S | I32TruncF64U
     | I64TruncF32S | I64TruncF32U | I64TruncF64S | I64TruncF64U
+    | I32TruncSatF32S | I32TruncSatF32U | I32TruncSatF64S | I32TruncSatF64U
+    | I64TruncSatF32S | I64TruncSatF32U | I64TruncSatF64S | I64TruncSatF64U
     | F32ConvertI32S | F32ConvertI32U | F32ConvertI64S | F32ConvertI64U
     | F64ConvertI32S | F64ConvertI32U | F64ConvertI64S | F64ConvertI64U
     | F32DemoteF64 | F64PromoteF32

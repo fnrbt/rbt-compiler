@@ -235,12 +235,58 @@ type Instr =
     | F32ReinterpretI32
     | F64ReinterpretI64
 
+    // Saturating float-to-int conversions (0xFC 0x00..0x07)
+    | I32TruncSatF32S
+    | I32TruncSatF32U
+    | I32TruncSatF64S
+    | I32TruncSatF64U
+    | I64TruncSatF32S
+    | I64TruncSatF32U
+    | I64TruncSatF64S
+    | I64TruncSatF64U
+
+    // Bulk memory operations (0xFC 0x08..0x0B)
+    | MemoryInit of int
+    | DataDrop of int
+    | MemoryCopy
+    | MemoryFill
+
     // Sign extension (WASM 1.0)
     | I32Extend8S
     | I32Extend16S
     | I64Extend8S
     | I64Extend16S
     | I64Extend32S
+
+    // Atomics (0xFE prefix)
+    | MemoryAtomicNotify of MemArg
+    | MemoryAtomicWait32 of MemArg
+    | MemoryAtomicWait64 of MemArg
+    | AtomicFence
+    | I32AtomicLoad of MemArg
+    | I64AtomicLoad of MemArg
+    | I32AtomicLoad8U of MemArg
+    | I32AtomicLoad16U of MemArg
+    | I64AtomicLoad8U of MemArg
+    | I64AtomicLoad16U of MemArg
+    | I64AtomicLoad32U of MemArg
+    | I32AtomicStore of MemArg
+    | I64AtomicStore of MemArg
+    | I32AtomicStore8 of MemArg
+    | I32AtomicStore16 of MemArg
+    | I64AtomicStore8 of MemArg
+    | I64AtomicStore16 of MemArg
+    | I64AtomicStore32 of MemArg
+    | AtomicRmw of op: AtomicRmwOp * valType: ValType * width: int * mem: MemArg
+    | AtomicCmpXchg of valType: ValType * width: int * mem: MemArg
+
+and [<RequireQualifiedAccess>] AtomicRmwOp =
+    | Add
+    | Sub
+    | And
+    | Or
+    | Xor
+    | Xchg
 
 /// Preorder, then arm before else arm. Suspend only at a nested body, not at
 /// each instruction of a straight-line sequence.
@@ -275,6 +321,7 @@ let internal iterInstrsWithDepth visit (body: Instr list) =
 type Limits = {
     Min: int
     Max: int option
+    Shared: bool
 }
 
 type MemType = Limits
@@ -336,7 +383,7 @@ type Func = {
 
 type Data = {
     MemIdx: int
-    Offset: Instr list
+    Offset: Instr list option
     Init: byte[]
 }
 
@@ -356,6 +403,7 @@ type Module = {
     Elements: Elem list
     Code: Func list          // function bodies
     Data: Data list
+    DataCount: int option
 }
 
 let emptyModule = {
@@ -370,4 +418,5 @@ let emptyModule = {
     Elements = []
     Code = []
     Data = []
+    DataCount = None
 }

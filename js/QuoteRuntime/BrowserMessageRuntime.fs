@@ -28,37 +28,26 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
         and isFunction (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
 
-        and ensureGlobalAliases () =
-            let globalObj = JsHeap.globalThis()
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "window") globalObj |> ignore
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "self") globalObj |> ignore
-            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "globalThis") globalObj |> ignore
-            JsHeap.setGlobal (JsHeap.nameLiteral "window") globalObj |> ignore
-            JsHeap.setGlobal (JsHeap.nameLiteral "self") globalObj |> ignore
-            JsHeap.setGlobal (JsHeap.nameLiteral "globalThis") globalObj |> ignore
-            globalObj
-
+        // Shared by window and worker worlds. Only the document installer owns
+        // the window alias; posting a message must not create one in a worker.
         and publish (name: JsHeap.Name) (value: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
-            JsHeap.defineOwnData globalObj name value |> ignore
+            JsHeap.defineOwnData (JsHeap.globalThis()) name value |> ignore
             JsHeap.setGlobal name value |> ignore
-            let win = JsHeap.get globalObj (JsHeap.nameLiteral "window")
-            if usable win then JsHeap.defineOwnData win name value |> ignore
             value
 
         and bumpDebugCounterKey (key: JsHeap.Name) =
-            let globalObj = ensureGlobalAliases()
+            let globalObj = JsHeap.globalThis()
             let current = JsHeap.get globalObj key
             let value = if JsHeap.kind current = JsHeap.ValueKind.number then JsHeap.intValue current else 0L
             JsHeap.set globalObj key (JsHeap.int (value + 1L)) |> ignore
             JsHeap.undefined()
 
         and setDebugCounterKey (key: JsHeap.Name) (value: int64) =
-            JsHeap.set (ensureGlobalAliases()) key (JsHeap.int value) |> ignore
+            JsHeap.set (JsHeap.globalThis()) key (JsHeap.int value) |> ignore
             JsHeap.undefined()
 
         and objectPrototypeValue () =
-            let objectCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Object")
+            let objectCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")
             let prototype = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
             if usable prototype then prototype else JsHeap.null_()
 
@@ -88,7 +77,6 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and drainMessageQueue (_thisArg: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
             bumpDebugCounterKey (JsHeap.nameLiteral "__messageDebugDrain") |> ignore
             let queue = messageQueue()
             let len = JsHeap.arrayLength queue
@@ -124,7 +112,7 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
                 queueDelivery (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.messagePortPeer) data
 
         and reportError (arrowThis: JsHeap.Value) (error: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
+            let globalObj = JsHeap.globalThis()
             let consoleObj = JsHeap.get globalObj (JsHeap.nameLiteral "console")
             let errorFn = JsHeap.get consoleObj (JsHeap.nameLiteral "error")
             if isFunction errorFn then
@@ -165,7 +153,7 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
                 queue
 
         and drainWindowMessages (_thisArg: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
+            let globalObj = JsHeap.globalThis()
             let queue = windowMessageQueue()
             let len = JsHeap.arrayLength queue
             JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.postMessageQueue (JsHeap.newArray 0L) |> ignore
@@ -181,7 +169,7 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.set init (JsHeap.nameLiteral "origin") (if usable origin then origin else JsHeap.stringLiteral "") |> ignore
                     JsHeap.set init (JsHeap.nameLiteral "source") globalObj |> ignore
                     let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
-                    let event = JsHeap.call2Protected ctor (JsHeap.newObjectWithPrototype proto) (JsHeap.stringLiteral "message") init
+                    let event = JsHeap.call2Protected ((%JsHeap.constructTargetQuotation) ctor) (JsHeap.newObjectWithPrototype proto) (JsHeap.stringLiteral "message") init
                     if JsHeap.hasException() then reportError globalObj (JsHeap.takeException()) |> ignore
                     else
                         JsHeap.call1Protected dispatch globalObj event |> ignore
@@ -195,14 +183,14 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.arrayPush queue data |> ignore
             if first then
                 let drain = JsHeap.functionValue drainWindowMessages (JsHeap.nameLiteral "window.postMessage.deliver")
-                let setTimeoutFn = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "setTimeout")
+                let globalObj = JsHeap.globalThis()
+                let setTimeoutFn = JsHeap.get globalObj (JsHeap.nameLiteral "setTimeout")
                 if isFunction setTimeoutFn then
-                    JsHeap.call2 setTimeoutFn (ensureGlobalAliases()) drain (JsHeap.int 0L) |> ignore
+                    JsHeap.call2 setTimeoutFn globalObj drain (JsHeap.int 0L) |> ignore
                 else
                     HostTimer.enqueueMicrotask drain |> ignore
             JsHeap.undefined()
 
-        ensureGlobalAliases() |> ignore
         messageQueue() |> ignore
 
         let channelClass =

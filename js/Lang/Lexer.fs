@@ -913,6 +913,20 @@ let nextToken state =
     skipWhitespace state
     nextAfterTrivia state
 
+// A brace in a non-Unicode pattern can be literal. Only a complete
+// QuantifierPrefix after a lookbehind is an early error.
+let private startsRegexQuantifier state =
+    match peek state with
+    | '*' | '+' | '?' -> true
+    | '{' when isDigit (peekNext state) ->
+        let mutable i = state.Pos + 2
+        while i < state.Limit && isDigit state.Input.[i] do i <- i + 1
+        if i < state.Limit && state.Input.[i] = ',' then
+            i <- i + 1
+            while i < state.Limit && isDigit state.Input.[i] do i <- i + 1
+        i < state.Limit && state.Input.[i] = '}'
+    | _ -> false
+
 /// Read regex body from current position (called after '/' was consumed as TSlash).
 /// The lexer state Pos is pointing at the character after '/'.
 /// Reads pattern until unescaped '/', then reads flag characters.
@@ -920,6 +934,8 @@ let nextToken state =
 let readRegexBody (state: LexerState) : Token =
     let sb = StringBuilder()
     let mutable inCharClass = false
+    let mutable depth = 0
+    let mutable lookbehinds = []
     while not (atEnd state) && (peek state <> '/' || inCharClass) do
         let c = advance state
         if c = '\\' && not (atEnd state) then
@@ -932,9 +948,23 @@ let readRegexBody (state: LexerState) : Token =
             inCharClass <- false
             sb.Append(c) |> ignore
         else
+            if not inCharClass then
+                if c = '(' then
+                    depth <- depth + 1
+                    if peek state = '?' && peekNext state = '<' && state.Pos + 2 < state.Limit &&
+                       (state.Input.[state.Pos + 2] = '=' || state.Input.[state.Pos + 2] = '!') then
+                        lookbehinds <- depth :: lookbehinds
+                elif c = ')' then
+                    match lookbehinds with
+                    | d :: rest when d = depth ->
+                        if startsRegexQuantifier state then failwith "Invalid quantifier after lookbehind assertion"
+                        lookbehinds <- rest
+                    | _ -> ()
+                    depth <- depth - 1
             sb.Append(c) |> ignore
     if atEnd state then
         failwith "Unterminated regex literal"
+    if not lookbehinds.IsEmpty then failwith "Unterminated lookbehind assertion"
     advance state |> ignore  // consume closing '/'
     let pattern = sb.ToString()
     // Read flags

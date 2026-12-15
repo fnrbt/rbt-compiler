@@ -756,3 +756,74 @@ let idivReg32 (divisor: Reg) = extOp32 0xF7uy 7 divisor
 
 /// CDQ — Sign-extend EAX to EDX:EAX (99h, 32-bit)
 let cdq () = [| 0x99uy |]
+
+// ============================================================================
+// Atomic memory-register operations (1 / 2 / 4 / 8-byte widths)
+// ============================================================================
+
+/// Shared encoder for [baseReg], reg operations across widths 1, 2, 4, 8:
+/// [F0] [66] [REX] [0F] opcode ModRM [SIB] [disp8]
+let private memRegSizedOp (hasLock: bool) (has0F: bool) (op8: byte) (opWide: byte) (width: int) (baseReg: Reg) (reg: Reg) : byte[] =
+    match width with
+    | 1 | 2 | 4 | 8 -> ()
+    | _ -> invalidArg (nameof width) (sprintf "Invalid atomic operand width %d (expected 1, 2, 4, or 8)" width)
+
+    let needsRex =
+        width = 8
+        || hi reg <> 0
+        || hi baseReg <> 0
+        || (width = 1 && int reg >= 4)
+
+    let baseLo = lo baseReg
+    let needsSib = baseLo = 4
+    let needsDisp0 = baseLo = 5
+    let md = if needsDisp0 then 0b01 else 0b00
+
+    let len =
+        (if hasLock then 1 else 0)
+        + (if width = 2 then 1 else 0)
+        + (if needsRex then 1 else 0)
+        + (if has0F then 1 else 0)
+        + 2
+        + (if needsSib then 1 else 0)
+        + (if needsDisp0 then 1 else 0)
+
+    let arr = Array.zeroCreate<byte> len
+    let mutable i = 0
+    if hasLock then
+        arr.[i] <- 0xF0uy
+        i <- i + 1
+    if width = 2 then
+        arr.[i] <- 0x66uy
+        i <- i + 1
+    if needsRex then
+        let w = if width = 8 then 1 else 0
+        arr.[i] <- rex w (hi reg) 0 (hi baseReg)
+        i <- i + 1
+    if has0F then
+        arr.[i] <- 0x0Fuy
+        i <- i + 1
+    arr.[i] <- if width = 1 then op8 else opWide
+    arr.[i + 1] <- modrm md (lo reg) baseLo
+    i <- i + 2
+    if needsSib then
+        arr.[i] <- 0x24uy
+        i <- i + 1
+    if needsDisp0 then
+        arr.[i] <- 0x00uy
+    arr
+
+/// LOCK XADD [baseReg], srcReg (width = 1, 2, 4, or 8)
+let lockXaddMemReg (width: int) (baseReg: Reg) (srcReg: Reg) : byte[] =
+    memRegSizedOp true true 0xC0uy 0xC1uy width baseReg srcReg
+
+/// XCHG [baseReg], srcReg (width = 1, 2, 4, or 8; implicit LOCK on memory)
+let xchgMemReg (width: int) (baseReg: Reg) (srcReg: Reg) : byte[] =
+    memRegSizedOp false false 0x86uy 0x87uy width baseReg srcReg
+
+/// LOCK CMPXCHG [baseReg], replacementReg (width = 1, 2, 4, or 8; implicit RAX/EAX/AX/AL comparand)
+let lockCmpxchgMemReg (width: int) (baseReg: Reg) (replacementReg: Reg) : byte[] =
+    memRegSizedOp true true 0xB0uy 0xB1uy width baseReg replacementReg
+
+/// PAUSE — spin-wait hint (F3 90)
+let pause () : byte[] = [| 0xF3uy; 0x90uy |]

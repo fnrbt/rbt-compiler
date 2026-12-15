@@ -15,6 +15,7 @@
     <Compile Include="Backend.fs" />
     <Compile Include="StructuredAsm.fs" />
     <Compile Include="Memory.fs" />
+    <Compile Include="LinuxIpc.fs" />
     <Compile Include="Jit.fs" />
   </ItemGroup>
 

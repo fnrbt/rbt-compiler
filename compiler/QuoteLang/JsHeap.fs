@@ -334,7 +334,12 @@ module IteratorIntrinsic =
     let asyncDelegateFinish = 72L
     /// Cached immutable accessor descriptor `{ get: thrower, set: thrower, enumerable: false, configurable: false }` for strict Arguments.
     let strictCalleeDescriptor = 73L
-    let count = 74L
+    let superConstructor = 74L
+    let asyncFunctionPrototype = 75L
+    let asyncFunctionInitFunction = 76L
+    let createDynamicAsyncFunction = 77L
+    let getNewTarget = 78L
+    let count = 79L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -562,9 +567,6 @@ module HiddenSlot =
     let argumentsObject = 219L
     /// Private constructor implementation; not an observable function property.
     let constructImplementation = 208L
-    /// Constructor target passed to Reflect.construct / new when newTarget <> target
-    /// (or prototype was non-object), so classCallCheck recognizes valid construction.
-    let constructedTarget = 220L
     /// Private [realm, instance] brand on an exported Wasm ArrayBuffer. The
     /// privileged JS shim passes this raw slot key as a tagged Smi argument.
     let wasmMemoryOwner = 209L
@@ -586,7 +588,6 @@ module HiddenSlot =
     let blobText = 27L
     let blobByteChain = 125L
     let fileReaderToken = 29L
-    let storageData = 30L
     let cacheStorageEntries = 31L
     let cacheEntries = 32L
     let cacheName = 33L
@@ -658,6 +659,7 @@ module HiddenSlot =
     let requestHeaders = 97L
     let requestBody = 98L
     let requestCredentials = 99L
+    let requestSignal = 105L
     let animationCurrentTime = 100L
     let domNodeType = 101L
     let mediaSourceId = 102L
@@ -685,6 +687,11 @@ module HiddenSlot =
     let mediaTextTracks = 223L
     let mediaSourceDuration = 224L
     let mediaVideoSource = 225L
+    let weakRefTarget = 226L
+    let finalizationRegistryCallback = 227L
+    let finalizationRegistryCells = 228L
+    /// Active `new.target` during `js_construct_apply` on a newly constructed `this` object.
+    let constructNewTarget = 229L
     let responseBodyChain = 115L
     let arrayBufferHostChain = 116L
     let arrayBufferHostOffset = 117L
@@ -728,6 +735,8 @@ module HiddenSlot =
     let typedArrayBuffer = 170L
     let typedArrayByteOffset = 171L
     let typedArrayByteLength = 172L
+    // 173L is CoroutineLayout.hiddenAsyncActivation.
+    let sharedBufferDesc = 174L
     let fetchCompletionId = 119L
     let fetchCompletionStatus = 120L
     let fetchCompletionBodyChain = 121L
@@ -760,6 +769,14 @@ module HiddenSlot =
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
+
+/// Construction with an already allocated receiver (super, element upgrade, etc.)
+/// uses the same private entry as js_construct_apply. Ordinary functions have only
+/// one entry, while calling a class's public entry always throws.
+let constructTargetQuotation = <@ fun (ctor: Value) ->
+    let impl = hiddenGet ctor HiddenSlot.constructImplementation
+    if impl = undefined() then ctor else impl @>
+
 let internalGet (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
 let internalSet (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
 let internalGetByValue (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
@@ -848,6 +865,11 @@ let regexExecResultQuotation = <@ fun regex str start ->
     let captures = regexExecFrom regex str start
     if captures <> null_() then
         let index = int (regex_exec_index())
+        if (intValue (regexGetFlagsBits regex) &&& 128L) <> 0L then
+            let indices = runtimeScratchRoot0()
+            if kind indices = ValueKind.array then
+                set indices (nameLiteral "groups") ((%regexGroupsQuotation) regex indices) |> ignore
+                set captures (nameLiteral "indices") indices |> ignore
         set captures (nameLiteral "index") index |> ignore
         set captures (nameLiteral "input") str |> ignore
         set captures (nameLiteral "groups") ((%regexGroupsQuotation) regex captures) |> ignore

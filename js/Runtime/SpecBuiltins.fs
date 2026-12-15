@@ -202,10 +202,10 @@ let register () =
                 else
                     -1L
             // Fast path: reference/bit equality (handles most primitives)
-            if a = b then
+            if int32 a = int32 b then
                 // But need to check for NaN === NaN case (should be false)
                 let tagA = int32 a &&& int32 Tag.Mask
-                if tagA = int32 Tag.Heap then
+                if tagA = int32 Tag.Heap && int32 a <> 0 then
                     // Convert offset to absolute for heap access
                     let mutable absA = toAbsolute a
                     let mutable objTag0 = int64 (JsString.tag (JsString.header absA))

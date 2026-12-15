@@ -29,9 +29,9 @@ module internal InstanceLayout =
     [<Literal>]
     let LinkTableOffset = -88
     /// Prefix plus the common context start exactly where the JIT heap begins.
-    /// Also a multiple of 16 and covers the two tier-up pointers below.
+    /// Also a multiple of 16 and covers all instance prefix fields below.
     [<Literal>]
-    let PrefixSize = 112
+    let PrefixSize = 160
     [<Literal>]
     let DepthOffset = -80
     [<Literal>]
@@ -58,6 +58,21 @@ module internal InstanceLayout =
     /// Native hot-hook thunk (0 = tier-up off).
     [<Literal>]
     let HotHookOffset = -104
+    /// Native atomic wait/notify bridge (C-ABI helper).
+    [<Literal>]
+    let AtomicBridgeOffset = -112
+    /// Pointer to shared memory header ByteLength (int64*).
+    [<Literal>]
+    let SharedLengthPtrOffset = -120
+    /// Native bulk memory bridge (C-ABI helper).
+    [<Literal>]
+    let BulkBridgeOffset = -128
+    /// Live instance table length (uint32 zero-extended to int64).
+    [<Literal>]
+    let TableLengthOffset = -136
+    /// Native external table function bridge (C-ABI helper).
+    [<Literal>]
+    let ExternalTableBridgeOffset = -144
 
 module internal TrapReason =
     [<Literal>]
@@ -82,6 +97,10 @@ module internal TrapReason =
     let CallDepth = 10L
     [<Literal>]
     let ImportFailure = 11L
+    [<Literal>]
+    let UnalignedAtomic = 12L
+    [<Literal>]
+    let ExpectedSharedMemory = 13L
 
 let private instancePointer instance (offset: int) =
     HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.PtrAdd(instance, HL.Const (int64 offset)))
@@ -93,7 +112,8 @@ let private globalSlot instance index =
 /// its existing pointer-based behavior for the trusted compiler tests.
 type CheckedMemory = {
     MaxPages: int
-    Exported: bool
+    HostMemory: bool
+    IsShared: bool
     TaggedBytes: bool
     Instance: HL.Expr
     RemainingDepth: Ident.Ident
@@ -409,6 +429,58 @@ let private checkedTruncI64 ctx memory width signed =
     let test = HL.Op(IOr W32, [positive; negative])
     (fun body -> HL.Let([slot], operand, HL.IfRawBool(test, wrap body, invalid))), operands
 
+let private truncSatI32 ctx width signed operand =
+    let bits (n: double) =
+        if width = W32 then int64 (System.BitConverter.SingleToInt32Bits(float32 n))
+        else System.BitConverter.DoubleToInt64Bits(n)
+    let absMask = if width = W32 then 0x7fffffffL else 0x7fffffffffffffffL
+    let infBits = if width = W32 then 0x7f800000L else 0x7ff0000000000000L
+    let signBit = if width = W32 then 0x80000000L else System.Int64.MinValue
+    let convert = if width = W32 then Float32ToInt else FloatToInt
+    withBits ctx operand (fun x ->
+        withBits ctx (HL.Op(IAnd W64, [x; HL.Const absMask])) (fun mag ->
+            let isNaN = HL.Op(ICmpU(width, Gt), [mag; HL.Const infBits])
+            let isNeg = HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [x; HL.Const signBit]); HL.Const 0L])
+            if signed then
+                let limit = bits 2147483648.0
+                let over = HL.Op(ICmpU(width, Ge), [mag; HL.Const limit])
+                let saturated = HL.IfRawBool(isNeg, HL.Const (int64 (uint32 System.Int32.MinValue)), HL.Const (int64 System.Int32.MaxValue))
+                let converted = unsignedI32 (HL.Intrinsic(convert, [x]))
+                HL.IfRawBool(isNaN, HL.Const 0L, HL.IfRawBool(over, saturated, converted))
+            else
+                let limit = bits 4294967296.0
+                let over = HL.Op(ICmpU(width, Ge), [mag; HL.Const limit])
+                let converted = unsignedI32 (HL.Intrinsic(convert, [x]))
+                HL.IfRawBool(isNaN, HL.Const 0L, HL.IfRawBool(isNeg, HL.Const 0L, HL.IfRawBool(over, HL.Const 0xFFFFFFFFL, converted)))))
+
+let private truncSatI64 ctx width signed operand =
+    let bits (n: double) =
+        if width = W32 then int64 (System.BitConverter.SingleToInt32Bits(float32 n))
+        else System.BitConverter.DoubleToInt64Bits(n)
+    let absMask = if width = W32 then 0x7fffffffL else 0x7fffffffffffffffL
+    let infBits = if width = W32 then 0x7f800000L else 0x7ff0000000000000L
+    let signBit = if width = W32 then 0x80000000L else System.Int64.MinValue
+    let convert = if width = W32 then Float32ToInt else FloatToInt
+    let subtract = if width = W32 then Float32Sub else FloatSub
+    withBits ctx operand (fun x ->
+        withBits ctx (HL.Op(IAnd W64, [x; HL.Const absMask])) (fun mag ->
+            let isNaN = HL.Op(ICmpU(width, Gt), [mag; HL.Const infBits])
+            let isNeg = HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [x; HL.Const signBit]); HL.Const 0L])
+            if signed then
+                let limit = bits 9223372036854775808.0
+                let over = HL.Op(ICmpU(width, Ge), [mag; HL.Const limit])
+                let saturated = HL.IfRawBool(isNeg, HL.Const System.Int64.MinValue, HL.Const System.Int64.MaxValue)
+                HL.IfRawBool(isNaN, HL.Const 0L, HL.IfRawBool(over, saturated, HL.Intrinsic(convert, [x])))
+            else
+                let limit = bits 18446744073709551616.0
+                let high = bits 9223372036854775808.0
+                let over = HL.Op(ICmpU(width, Ge), [mag; HL.Const limit])
+                let isHigh = HL.Op(ICmpU(width, Ge), [mag; HL.Const high])
+                let reduced = HL.Intrinsic(convert, [HL.Intrinsic(subtract, [x; HL.Const high])])
+                let highConverted = HL.Op(IOr W64, [reduced; HL.Const System.Int64.MinValue])
+                let converted = HL.IfRawBool(isHigh, highConverted, HL.Intrinsic(convert, [x]))
+                HL.IfRawBool(isNaN, HL.Const 0L, HL.IfRawBool(isNeg, HL.Const 0L, HL.IfRawBool(over, HL.Const -1L, converted)))))
+
 /// Guard machine division before evaluating it, including when Wasm drops its result.
 let private checkedDivision ctx memory width signed remainder =
     let a, b, rest = pop2 ctx
@@ -441,7 +513,11 @@ let private memoryLengthSlot memory =
     HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.MemoryLengthOffset))
 
 let private memoryLength memory =
-    HL.Load(W64, LoadKind.stated ValueKind.Int, memoryLengthSlot memory)
+    if memory.IsShared then
+        HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics WasmEngine.WasmPack.sharedMemoryLengthBuiltinName
+            [memory.Instance; HL.Const (int64 InstanceLayout.SharedLengthPtrOffset)]
+    else
+        HL.Load(W64, LoadKind.stated ValueKind.Int, memoryLengthSlot memory)
 
 let private memoryPages memory = HL.Op(IShrU W64, [memoryLength memory; HL.Const 16L])
 
@@ -470,8 +546,8 @@ let private needsBoundsGuard (memory: CheckedMemory) (memArg: Wasm.MemArg) width
 /// builtin; atomic operands also avoid its intermediate binding.
 /// The successful branch alone reads the backing, so growth or an import can
 /// change both length and base between accesses.
-let private checkedAddress (ctx: Context) (memory: CheckedMemory)
-                           (memArg: Wasm.MemArg) widthBytes addr guard success =
+let private checkedAddressWithAlign (ctx: Context) (memory: CheckedMemory)
+                                    (memArg: Wasm.MemArg) widthBytes addr guard requireAligned success =
     let baseIsI32 = memArg.Offset = 0
     let atomic =
         match addr with HL.Var _ | HL.Lit _ -> true | _ -> false
@@ -479,23 +555,36 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
         HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics name args
     let access effective =
         let body = success baseIsI32 effective
-        if not guard then body
-        else
-            memory.HasBoundsGuard <- true
-            let inBounds =
-                match memory.CachedMemory with
-                | ValueSome(struct (_, cachedLen)) ->
-                    builtin
-                        (if baseIsI32 then WasmEngine.WasmPack.inBoundsBaseCachedBuiltinName
-                         else WasmEngine.WasmPack.inBoundsCachedBuiltinName)
-                        [HL.Var cachedLen; effective; HL.Const (int64 widthBytes)]
-                | ValueNone ->
-                    builtin
-                        (if baseIsI32 then WasmEngine.WasmPack.inBoundsBaseBuiltinName
-                         else WasmEngine.WasmPack.inBoundsBuiltinName)
-                        [memory.Instance; effective; HL.Const (int64 widthBytes);
-                         HL.Const (int64 InstanceLayout.MemoryLengthOffset)]
-            HL.IfRawBool(inBounds, body, HL.Break(ctx.ColdExitDepth, []))
+        let bounded =
+            if not guard then body
+            else
+                memory.HasBoundsGuard <- true
+                let inBounds =
+                    if memory.IsShared then
+                        builtin
+                            (if baseIsI32 then WasmEngine.WasmPack.inBoundsBaseSharedBuiltinName
+                             else WasmEngine.WasmPack.inBoundsSharedBuiltinName)
+                            [memory.Instance; effective; HL.Const (int64 widthBytes);
+                             HL.Const (int64 InstanceLayout.SharedLengthPtrOffset)]
+                    else
+                        match memory.CachedMemory with
+                        | ValueSome(struct (_, cachedLen)) ->
+                            builtin
+                                (if baseIsI32 then WasmEngine.WasmPack.inBoundsBaseCachedBuiltinName
+                                 else WasmEngine.WasmPack.inBoundsCachedBuiltinName)
+                                [HL.Var cachedLen; effective; HL.Const (int64 widthBytes)]
+                        | ValueNone ->
+                            builtin
+                                (if baseIsI32 then WasmEngine.WasmPack.inBoundsBaseBuiltinName
+                                 else WasmEngine.WasmPack.inBoundsBuiltinName)
+                                [memory.Instance; effective; HL.Const (int64 widthBytes);
+                                 HL.Const (int64 InstanceLayout.MemoryLengthOffset)]
+                HL.IfRawBool(inBounds, body, HL.Break(ctx.ColdExitDepth, []))
+        if requireAligned && widthBytes > 1 then
+            let aligned =
+                builtin WasmEngine.WasmPack.atomicAlignedBuiltinName [effective; HL.Const (int64 widthBytes)]
+            HL.IfRawBool(aligned, bounded, trap memory TrapReason.UnalignedAtomic)
+        else bounded
     if baseIsI32 then
         if atomic then access addr
         else
@@ -507,6 +596,10 @@ let private checkedAddress (ctx: Context) (memory: CheckedMemory)
                builtin WasmEngine.WasmPack.effectiveBuiltinName
                    [addr; HL.Const (int64 (uint32 memArg.Offset))],
                access (HL.Var effective))
+
+let private checkedAddress (ctx: Context) (memory: CheckedMemory)
+                           (memArg: Wasm.MemArg) widthBytes addr guard success =
+    checkedAddressWithAlign ctx memory memArg widthBytes addr guard false success
 
 let private backingAddress memory baseIsI32 effective =
     match memory.CachedMemory with
@@ -577,6 +670,158 @@ let private translateStore (ctx: Context) memArg width widthBytes addr value =
             checkedAddress ctx memory memArg widthBytes addr guard (fun baseIsI32 effective ->
                 if memory.TaggedBytes then storeTaggedBytes memory baseIsI32 effective widthBytes value body
                 else HL.Seq(HL.Store(width, backingAddress memory baseIsI32 effective, value), body))
+
+let private withBoundOperand (ctx: Context) (prefix: string) (expr: HL.Expr) (body: HL.Expr -> HL.Expr) =
+    match expr with
+    | HL.Var _ | HL.Lit _ -> body expr
+    | _ ->
+        let slot = Ident.genStated (fresh ctx prefix) ValueKind.Int
+        HL.Let([slot], expr, body (HL.Var slot))
+
+let private translateAtomicLoad (ctx: Context) memArg widthBytes addr =
+    let kind = LoadKind.stated ValueKind.Int
+    match ctx.CheckedMemory with
+    | None ->
+        let width = match widthBytes with 1 -> W8 | 2 -> W16 | 4 -> W32 | _ -> W64
+        pushEvaluated ctx (HL.Load(width, kind, memAddr ctx memArg addr))
+    | Some memory ->
+        let value = Ident.genStated (fresh ctx "atomic_load") ValueKind.Int
+        let guard = needsBoundsGuard memory memArg widthBytes addr
+        let wrap body =
+            checkedAddressWithAlign ctx memory memArg widthBytes addr guard true (fun baseIsI32 effective ->
+                let physAddr = backingAddress memory baseIsI32 effective
+                let loaded =
+                    HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+                        (WasmEngine.WasmPack.atomicLoadBuiltinName widthBytes) [physAddr]
+                HL.Let([value], loaded, body))
+        wrap, push ctx (HL.Var value)
+
+let private translateAtomicStore (ctx: Context) memArg widthBytes addr value =
+    match ctx.CheckedMemory with
+    | None ->
+        let width = match widthBytes with 1 -> W8 | 2 -> W16 | 4 -> W32 | _ -> W64
+        fun body -> HL.Seq(HL.Store(width, memAddr ctx memArg addr, value), body)
+    | Some memory ->
+        let guard = needsBoundsGuard memory memArg widthBytes addr
+        fun body ->
+            withBoundOperand ctx "atomic_val" value (fun boundVal ->
+                checkedAddressWithAlign ctx memory memArg widthBytes addr guard true (fun baseIsI32 effective ->
+                    let physAddr = backingAddress memory baseIsI32 effective
+                    let storeCall =
+                        HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+                            (WasmEngine.WasmPack.atomicStoreBuiltinName widthBytes) [physAddr; boundVal]
+                    HL.Seq(storeCall, body)))
+
+let private translateAtomicRmw (ctx: Context) op widthBytes memArg addr value =
+    match ctx.CheckedMemory with
+    | None -> id, push ctx (HL.Const 0L)
+    | Some memory ->
+        let result = Ident.genStated (fresh ctx "atomic_rmw") ValueKind.Int
+        let guard = needsBoundsGuard memory memArg widthBytes addr
+        let wrap body =
+            withBoundOperand ctx "atomic_val" value (fun boundVal ->
+                checkedAddressWithAlign ctx memory memArg widthBytes addr guard true (fun baseIsI32 effective ->
+                    let physAddr = backingAddress memory baseIsI32 effective
+                    let rmwCall =
+                        HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+                            (WasmEngine.WasmPack.atomicRmwBuiltinName op widthBytes) [physAddr; boundVal]
+                    HL.Let([result], rmwCall, body)))
+        wrap, push ctx (HL.Var result)
+
+let private translateAtomicCmpXchg (ctx: Context) widthBytes memArg addr expected replacement =
+    match ctx.CheckedMemory with
+    | None -> id, push ctx (HL.Const 0L)
+    | Some memory ->
+        let result = Ident.genStated (fresh ctx "atomic_cmpxchg") ValueKind.Int
+        let guard = needsBoundsGuard memory memArg widthBytes addr
+        let wrap body =
+            withBoundOperand ctx "atomic_exp" expected (fun boundExp ->
+                withBoundOperand ctx "atomic_repl" replacement (fun boundRepl ->
+                    checkedAddressWithAlign ctx memory memArg widthBytes addr guard true (fun baseIsI32 effective ->
+                        let physAddr = backingAddress memory baseIsI32 effective
+                        let casCall =
+                            HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+                                (WasmEngine.WasmPack.atomicCmpXchgBuiltinName widthBytes)
+                                [physAddr; boundExp; boundRepl]
+                        HL.Let([result], casCall, body))))
+        wrap, push ctx (HL.Var result)
+
+let private translateAtomicNotify (ctx: Context) memArg addr count =
+    match ctx.CheckedMemory with
+    | None -> id, push ctx (HL.Const 0L)
+    | Some memory ->
+        let result = Ident.genStated (fresh ctx "atomic_notify") ValueKind.Int
+        let guard = needsBoundsGuard memory memArg 4 addr
+        let wrap body =
+            withBoundOperand ctx "atomic_count" count (fun boundCount ->
+                checkedAddressWithAlign ctx memory memArg 4 addr guard true (fun baseIsI32 effective ->
+                    if memory.IsShared then
+                        let physAddr = backingAddress memory baseIsI32 effective
+                        let call =
+                            HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+                                WasmEngine.WasmPack.atomicBridgeBuiltinName
+                                [memory.Instance; HL.Const 0L; physAddr; unsignedI32 boundCount; HL.Const 0L;
+                                 HL.Const (int64 InstanceLayout.AtomicBridgeOffset)]
+                        HL.Let([result], unsignedI32 call, body)
+                    else
+                        HL.Let([result], HL.Const 0L, body)))
+        wrap, push ctx (HL.Var result)
+
+let private translateAtomicWait (ctx: Context) isWait64 memArg addr expected timeout =
+    match ctx.CheckedMemory with
+    | None -> id, push ctx (HL.Const 0L)
+    | Some memory ->
+        let widthBytes = if isWait64 then 8 else 4
+        let result = Ident.genStated (fresh ctx "atomic_wait") ValueKind.Int
+        let guard = needsBoundsGuard memory memArg widthBytes addr
+        let wrap body =
+            withBoundOperand ctx "atomic_exp" expected (fun boundExp ->
+                withBoundOperand ctx "atomic_timeout" timeout (fun boundTimeout ->
+                    checkedAddressWithAlign ctx memory memArg widthBytes addr guard true (fun baseIsI32 effective ->
+                        if not memory.IsShared then
+                            trap memory TrapReason.ExpectedSharedMemory
+                        else
+                            let physAddr = backingAddress memory baseIsI32 effective
+                            let op = if isWait64 then 2L else 1L
+                            let expArg = if isWait64 then boundExp else unsignedI32 boundExp
+                            let call =
+                                HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics
+                                    WasmEngine.WasmPack.atomicBridgeBuiltinName
+                                    [memory.Instance; HL.Const op; physAddr; expArg; boundTimeout;
+                                     HL.Const (int64 InstanceLayout.AtomicBridgeOffset)]
+                            HL.Let([result], unsignedI32 call, body))))
+        wrap, push ctx (HL.Var result)
+
+let private translateBulkMemory (ctx: Context) (op: int64) (dataIdx: int) d s n =
+    match ctx.CheckedMemory with
+    | None -> id, ctx
+    | Some memory ->
+        let opAndIdx = op ||| (int64 (uint32 dataIdx) <<< 32)
+        let trapCode = Ident.genStated (fresh ctx "bulk_trap") ValueKind.Int
+        let wrap body =
+            withBoundOperand ctx "bulk_d" d (fun boundD ->
+                withBoundOperand ctx "bulk_s" s (fun boundS ->
+                    withBoundOperand ctx "bulk_n" n (fun boundN ->
+                        let dstAndSrc =
+                            HL.Op(IOr W64, [unsignedI32 boundD; HL.Op(IShl W64, [unsignedI32 boundS; HL.Const 32L])])
+                        let call =
+                            HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics WasmEngine.WasmPack.bulkBridgeBuiltinName
+                                [memory.Instance; HL.Const opAndIdx; dstAndSrc; unsignedI32 boundN;
+                                 HL.Const (int64 InstanceLayout.BulkBridgeOffset)]
+                        HL.Let([trapCode], call, HL.IfRawBool(HL.Var trapCode, trap memory TrapReason.OutOfBounds, body)))))
+        wrap, ctx
+
+let private translateDataDrop (ctx: Context) (dataIdx: int) =
+    match ctx.CheckedMemory with
+    | None -> id, ctx
+    | Some memory ->
+        let opAndIdx = 3L ||| (int64 (uint32 dataIdx) <<< 32)
+        let dummy = Ident.genStated (fresh ctx "data_drop") ValueKind.Int
+        let call =
+            HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics WasmEngine.WasmPack.bulkBridgeBuiltinName
+                [memory.Instance; HL.Const opAndIdx; HL.Const 0L; HL.Const 0L;
+                 HL.Const (int64 InstanceLayout.BulkBridgeOffset)]
+        (fun body -> HL.Let([dummy], call, body)), ctx
 
 let private descriptor memory offset =
     HL.PtrAdd(instancePointer memory.Instance InstanceLayout.LinkTableOffset, offset)
@@ -968,7 +1213,13 @@ let private translateLeaf (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Ex
         let delta, rest = pop ctx
         match ctx.CheckedMemory with
         | None -> id, push rest (HL.Const -1L)
-        | Some memory when memory.Exported ->
+        | Some memory when memory.IsShared ->
+            memory.CheckedEnds <- ValueNone
+            let call =
+                HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics WasmEngine.WasmPack.sharedMemoryGrowBuiltinName
+                    [memory.Instance; delta; HL.Const (int64 memory.MaxPages); HL.Const (int64 InstanceLayout.SharedLengthPtrOffset)]
+            pushEvaluated rest (unsignedI32 call)
+        | Some memory when memory.HostMemory ->
             memory.CheckedEnds <- ValueNone
             let args = Ident.genStated (fresh ctx "grow_args") ValueKind.RawAddr
             let result = Ident.genStated (fresh ctx "grow_result") ValueKind.Int
@@ -1090,7 +1341,9 @@ let private translateLeaf (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Ex
             let desc = Ident.genStated (fresh ctx "descriptor") ValueKind.RawAddr
             let slot = HL.PtrAdd(instancePointer memory.Instance InstanceLayout.TableOffset,
                                  HL.Op(IMul W64, [HL.Var bounded; HL.Const 4L]))
-            let inBounds = HL.Op(ICmpU(W64, Lt), [HL.Var bounded; HL.Const (int64 ctx.TableLength)])
+            let tableLen = HL.Load(W64, LoadKind.stated ValueKind.Int,
+                                   HL.PtrAdd(memory.Instance, HL.Const (int64 InstanceLayout.TableLengthOffset)))
+            let inBounds = HL.Op(ICmpU(W64, Lt), [HL.Var bounded; tableLen])
             let isNull = HL.Op(ICmp(W32, Eq), [HL.Var target; HL.Const -1L])
             let typeId = HL.Load(W32, LoadKind.stated ValueKind.Int, HL.PtrAdd(HL.Var desc, HL.Const 8L))
             let matches = HL.Op(ICmp(W32, Eq), [typeId; HL.Const (int64 ctx.CanonicalTypes.[typeIdx])])
@@ -1409,6 +1662,132 @@ let private translateLeaf (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Ex
         let a, ctx1 = pop ctx
         id, push ctx1 (HL.Op(IShr W64, [HL.Op(IShl W64, [a; HL.Const 32L]); HL.Const 32L]))
 
+    // ========== Saturating Truncations (0xFC 0x00..0x07) ==========
+    | Wasm.I32TruncSatF32S ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (truncSatI32 ctx1 W32 true a)
+    | Wasm.I32TruncSatF32U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (truncSatI32 ctx1 W32 false a)
+    | Wasm.I32TruncSatF64S ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (truncSatI32 ctx1 W64 true a)
+    | Wasm.I32TruncSatF64U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (truncSatI32 ctx1 W64 false a)
+    | Wasm.I64TruncSatF32S ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (truncSatI64 ctx1 W32 true a)
+    | Wasm.I64TruncSatF32U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (truncSatI64 ctx1 W32 false a)
+    | Wasm.I64TruncSatF64S ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (truncSatI64 ctx1 W64 true a)
+    | Wasm.I64TruncSatF64U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (truncSatI64 ctx1 W64 false a)
+
+    // ========== Bulk Memory (0xFC 0x08..0x0B) ==========
+    | Wasm.MemoryCopy ->
+        let n, ctx1 = pop ctx
+        let s, ctx2 = pop ctx1
+        let d, ctx3 = pop ctx2
+        translateBulkMemory ctx3 0L 0 d s n
+    | Wasm.MemoryFill ->
+        let n, ctx1 = pop ctx
+        let v, ctx2 = pop ctx1
+        let d, ctx3 = pop ctx2
+        translateBulkMemory ctx3 1L 0 d v n
+    | Wasm.MemoryInit dataIdx ->
+        let n, ctx1 = pop ctx
+        let s, ctx2 = pop ctx1
+        let d, ctx3 = pop ctx2
+        translateBulkMemory ctx3 2L dataIdx d s n
+    | Wasm.DataDrop dataIdx ->
+        translateDataDrop ctx dataIdx
+
+    // ========== Atomics (0xFE) ==========
+    | Wasm.AtomicFence ->
+        match ctx.CheckedMemory with
+        | Some _ ->
+            let call = HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics WasmEngine.WasmPack.atomicFenceBuiltinName []
+            (fun body -> HL.Seq(call, body)), ctx
+        | None -> id, ctx
+
+    | Wasm.I32AtomicLoad memArg ->
+        let addr, ctx1 = pop ctx
+        translateAtomicLoad ctx1 memArg 4 addr
+
+    | Wasm.I64AtomicLoad memArg ->
+        let addr, ctx1 = pop ctx
+        translateAtomicLoad ctx1 memArg 8 addr
+
+    | Wasm.I32AtomicLoad8U memArg | Wasm.I64AtomicLoad8U memArg ->
+        let addr, ctx1 = pop ctx
+        translateAtomicLoad ctx1 memArg 1 addr
+
+    | Wasm.I32AtomicLoad16U memArg | Wasm.I64AtomicLoad16U memArg ->
+        let addr, ctx1 = pop ctx
+        translateAtomicLoad ctx1 memArg 2 addr
+
+    | Wasm.I64AtomicLoad32U memArg ->
+        let addr, ctx1 = pop ctx
+        translateAtomicLoad ctx1 memArg 4 addr
+
+    | Wasm.I32AtomicStore memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        translateAtomicStore ctx2 memArg 4 addr value, ctx2
+
+    | Wasm.I64AtomicStore memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        translateAtomicStore ctx2 memArg 8 addr value, ctx2
+
+    | Wasm.I32AtomicStore8 memArg | Wasm.I64AtomicStore8 memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        translateAtomicStore ctx2 memArg 1 addr value, ctx2
+
+    | Wasm.I32AtomicStore16 memArg | Wasm.I64AtomicStore16 memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        translateAtomicStore ctx2 memArg 2 addr value, ctx2
+
+    | Wasm.I64AtomicStore32 memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        translateAtomicStore ctx2 memArg 4 addr value, ctx2
+
+    | Wasm.AtomicRmw(op, _, widthBytes, memArg) ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        translateAtomicRmw ctx2 op widthBytes memArg addr value
+
+    | Wasm.AtomicCmpXchg(_, widthBytes, memArg) ->
+        let replacement, ctx1 = pop ctx
+        let expected, ctx2 = pop ctx1
+        let addr, ctx3 = pop ctx2
+        translateAtomicCmpXchg ctx3 widthBytes memArg addr expected replacement
+
+    | Wasm.MemoryAtomicNotify memArg ->
+        let count, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        translateAtomicNotify ctx2 memArg addr count
+
+    | Wasm.MemoryAtomicWait32 memArg ->
+        let timeout, ctx1 = pop ctx
+        let expected, ctx2 = pop ctx1
+        let addr, ctx3 = pop ctx2
+        translateAtomicWait ctx3 false memArg addr expected timeout
+
+    | Wasm.MemoryAtomicWait64 memArg ->
+        let timeout, ctx1 = pop ctx
+        let expected, ctx2 = pop ctx1
+        let addr, ctx3 = pop ctx2
+        translateAtomicWait ctx3 true memArg addr expected timeout
+
     // ========== br_table ==========
     | Wasm.BrTable(labels, defaultLabel) ->
         let idx, ctx1 = pop ctx
@@ -1664,7 +2043,7 @@ let private translateCheckedSeq memory hasResult initialLabels initial instrs fi
 // Function Translation
 // ============================================================================
 
-type private CheckedModule = { MaxPages: int; Exported: bool; TaggedBytes: bool; Charges: int[] }
+type private CheckedModule = { MaxPages: int; HostMemory: bool; IsShared: bool; TaggedBytes: bool; Charges: int[] }
 
 let internal canonicalTypeIds (types: Wasm.FuncType[]) =
     let first = System.Collections.Generic.Dictionary<Wasm.FuncType,int>()
@@ -1692,25 +2071,35 @@ let private checkedParams instance depth parameters =
     HL.Params.plain (Ident.genStated "unused_entry_address" ValueKind.Int :: instance :: depth :: parameters)
 
 /// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
-let private bodyCanCacheMemory (instrs: Wasm.Instr list) =
-    let mutable usesMem = false
-    let mutable hasCallOrGrow = false
-    let rec walk list =
-        for instr in list do
-            match instr with
-            | Wasm.I32Load _ | Wasm.I64Load _ | Wasm.F32Load _ | Wasm.F64Load _
-            | Wasm.I32Load8S _ | Wasm.I32Load8U _ | Wasm.I32Load16S _ | Wasm.I32Load16U _
-            | Wasm.I64Load8S _ | Wasm.I64Load8U _ | Wasm.I64Load16S _ | Wasm.I64Load16U _
-            | Wasm.I64Load32S _ | Wasm.I64Load32U _
-            | Wasm.I32Store _ | Wasm.I64Store _ | Wasm.F32Store _ | Wasm.F64Store _
-            | Wasm.I32Store8 _ | Wasm.I32Store16 _
-            | Wasm.I64Store8 _ | Wasm.I64Store16 _ | Wasm.I64Store32 _ -> usesMem <- true
-            | Wasm.Call _ | Wasm.CallIndirect _ | Wasm.MemoryGrow -> hasCallOrGrow <- true
-            | Wasm.Block(_, body) | Wasm.Loop(_, body) -> walk body
-            | Wasm.If(_, yes, no) -> walk yes; walk no
-            | _ -> ()
-    walk instrs
-    usesMem && not hasCallOrGrow
+let private bodyCanCacheMemory (isShared: bool) (instrs: Wasm.Instr list) =
+    if isShared then false
+    else
+        let mutable usesMem = false
+        let mutable hasCallOrGrow = false
+        let rec walk list =
+            for instr in list do
+                match instr with
+                | Wasm.I32Load _ | Wasm.I64Load _ | Wasm.F32Load _ | Wasm.F64Load _
+                | Wasm.I32Load8S _ | Wasm.I32Load8U _ | Wasm.I32Load16S _ | Wasm.I32Load16U _
+                | Wasm.I64Load8S _ | Wasm.I64Load8U _ | Wasm.I64Load16S _ | Wasm.I64Load16U _
+                | Wasm.I64Load32S _ | Wasm.I64Load32U _
+                | Wasm.I32Store _ | Wasm.I64Store _ | Wasm.F32Store _ | Wasm.F64Store _
+                | Wasm.I32Store8 _ | Wasm.I32Store16 _
+                | Wasm.I64Store8 _ | Wasm.I64Store16 _ | Wasm.I64Store32 _
+                | Wasm.MemoryAtomicNotify _ | Wasm.MemoryAtomicWait32 _ | Wasm.MemoryAtomicWait64 _
+                | Wasm.I32AtomicLoad _ | Wasm.I64AtomicLoad _
+                | Wasm.I32AtomicLoad8U _ | Wasm.I32AtomicLoad16U _
+                | Wasm.I64AtomicLoad8U _ | Wasm.I64AtomicLoad16U _ | Wasm.I64AtomicLoad32U _
+                | Wasm.I32AtomicStore _ | Wasm.I64AtomicStore _
+                | Wasm.I32AtomicStore8 _ | Wasm.I32AtomicStore16 _
+                | Wasm.I64AtomicStore8 _ | Wasm.I64AtomicStore16 _ | Wasm.I64AtomicStore32 _
+                | Wasm.AtomicRmw _ | Wasm.AtomicCmpXchg _ -> usesMem <- true
+                | Wasm.Call _ | Wasm.CallIndirect _ | Wasm.MemoryGrow -> hasCallOrGrow <- true
+                | Wasm.Block(_, body) | Wasm.Loop(_, body) -> walk body
+                | Wasm.If(_, yes, no) -> walk yes; walk no
+                | _ -> ()
+        walk instrs
+        usesMem && not hasCallOrGrow
 
 let private translateFuncWithMemory (checkedModule: CheckedModule option) (types: ModuleTypes) (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) =
     let funcType = types.Types.[func.TypeIdx]
@@ -1724,12 +2113,12 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
         | Some layout ->
             let instance = HL.Var contextParam
             let cached =
-                if bodyCanCacheMemory func.Body then
+                if bodyCanCacheMemory layout.IsShared func.Body then
                     ValueSome(struct (Ident.genStated "cached_mem_base" ValueKind.RawAddr,
                                       Ident.genStated "cached_mem_len" ValueKind.Int))
                 else ValueNone
             instancePointer instance InstanceLayout.MemoryOffset,
-            Some { MaxPages = layout.MaxPages; Exported = layout.Exported; TaggedBytes = layout.TaggedBytes
+            Some { MaxPages = layout.MaxPages; HostMemory = layout.HostMemory; IsShared = layout.IsShared; TaggedBytes = layout.TaggedBytes
                    Instance = instance; RemainingDepth = Ident.genStated "depth" ValueKind.Int
                    CachedMemory = cached; HasBoundsGuard = false; CheckedEnds = ValueNone }
         | None -> HL.Var contextParam, None
@@ -1824,7 +2213,7 @@ let private checkedImport (layout: CheckedModule) index (signature: Wasm.FuncTyp
         let args = Ident.genStated "import_args" ValueKind.RawAddr
         let result = Ident.genStated "import_result" ValueKind.Int
         let parameters = signature.Params |> List.mapi (fun i _ -> Ident.genStated (sprintf "arg_%d" i) ValueKind.Int)
-        let memory = { MaxPages = layout.MaxPages; Exported = layout.Exported; TaggedBytes = layout.TaggedBytes
+        let memory = { MaxPages = layout.MaxPages; HostMemory = layout.HostMemory; IsShared = layout.IsShared; TaggedBytes = layout.TaggedBytes
                        Instance = HL.Var instance; RemainingDepth = depth; CachedMemory = ValueNone
                        HasBoundsGuard = false; CheckedEnds = ValueNone }
         let store i value =
@@ -1890,9 +2279,10 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
 let translateModule (m: Wasm.Module) : HL.Module =
     translateModuleWithArgs m [] 0L
 
-let private validatedLayout (validated: WasmEngine.WasmIR.Module) (m: Wasm.Module) =
+let private validatedLayout (validated: WasmEngine.WasmIR.Module) =
     { MaxPages = WasmEngine.Validation.memoryMaxPages validated
-      Exported = m.Exports |> List.exists (fun e -> e.Desc = Wasm.ExportMem 0)
+      HostMemory = validated.HostMemory
+      IsShared = validated.IsSharedMemory
       TaggedBytes = false
       Charges = WasmEngine.Validation.functionCharges validated }
 
@@ -1928,7 +2318,7 @@ let private makeValidatedUnit (validated: WasmEngine.WasmIR.Module)
 type internal ValidatedUnits(validated: WasmEngine.WasmIR.Module) =
     let m = WasmEngine.Validation.moduleAst validated
     let types = moduleTypes true m
-    let layout = validatedLayout validated m
+    let layout = validatedLayout validated
     let code = Array.ofList m.Code
     member _.Count = types.Imports + code.Length
     /// The unit at a module function index.
@@ -2068,16 +2458,16 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                 | Wasm.Loop(_, targetBody) :: targetRest ->
                     let ancestors = resumeAncestors validated site
                     let hasResult = not funcType.Results.IsEmpty
-                    let layout = validatedLayout validated m
+                    let layout = validatedLayout validated
                     let instance = Ident.genStated "instance" ValueKind.RawAddr
                     let depth = Ident.genStated "depth" ValueKind.Int
                     let cached =
-                        if bodyCanCacheMemory func.Body then
+                        if bodyCanCacheMemory layout.IsShared func.Body then
                             ValueSome(struct (Ident.genStated "cached_mem_base" ValueKind.RawAddr,
                                               Ident.genStated "cached_mem_len" ValueKind.Int))
                         else ValueNone
                     let memory =
-                        { MaxPages = layout.MaxPages; Exported = layout.Exported; TaggedBytes = layout.TaggedBytes
+                        { MaxPages = layout.MaxPages; HostMemory = layout.HostMemory; IsShared = layout.IsShared; TaggedBytes = layout.TaggedBytes
                           Instance = HL.Var instance; RemainingDepth = depth; CachedMemory = cached
                           HasBoundsGuard = false; CheckedEnds = ValueNone }
                     let paramLocals =

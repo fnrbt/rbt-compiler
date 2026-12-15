@@ -294,6 +294,10 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         let reflectObj = JsHeap.get globalObj (JsHeap.nameLiteral "Reflect")
         let originalReflectConstruct =
             if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "construct") else JsHeap.undefined()
+        let originalReflectGopd =
+            if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "getOwnPropertyDescriptor") else JsHeap.undefined()
+        let originalReflectDefineProperty =
+            if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "defineProperty") else JsHeap.undefined()
 
         // ---- Function.prototype.apply / Reflect.apply / Reflect.construct ----
 
@@ -460,6 +464,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         let speciesSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "species")
         let spreadableSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "isConcatSpreadable")
         let originalArrayFrom = JsHeap.get arrayCtor (JsHeap.nameLiteral "from")
+        let originalIsArray = JsHeap.get arrayCtor (JsHeap.nameLiteral "isArray")
         let originalAssign = JsHeap.get objectCtor (JsHeap.nameLiteral "assign")
         let originalPropertyIsEnumerable =
             JsHeap.get (JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")) (JsHeap.nameLiteral "propertyIsEnumerable")
@@ -552,10 +557,11 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.newArray 0L
 
-        /// IsArray: an array that is not an Arguments object (makeArguments).
+        /// Concat spreads a proxy of an array too; only storage operations require ordinaryArray.
         and isArrayValue (value: JsHeap.Value) =
-            JsHeap.kind value = JsHeap.ValueKind.array
-            && not (JsHeap.hiddenGet value JsHeap.HiddenSlot.argumentsObject = JsHeap.int 1L)
+            if JsHeap.kind value = JsHeap.ValueKind.object then
+                JsHeap.call1 originalIsArray (JsHeap.undefined()) value = JsHeap.bool true
+            else ordinaryArray value
 
         /// The Arguments object of a function call, made in place from its arguments
         /// array (Ast.Intrinsic.MakeArguments): [[Prototype]] %Object.prototype%, no
@@ -722,7 +728,9 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 if kind = JsHeap.ValueKind.number then numberPrototype
                 elif kind = JsHeap.ValueKind.string then JsHeap.intrinsicStringPrototype()
                 elif kind = JsHeap.ValueKind.true_ || kind = JsHeap.ValueKind.false_ then booleanPrototype
-                elif kind = JsHeap.ValueKind.other then symbolPrototype
+                // Both Symbols and RegExps have kind `other`. A RegExp is
+                // already an object; wrapping it loses its indexed properties.
+                elif kind = JsHeap.ValueKind.other && JsHeap.isRegex value <> JsHeap.bool true then symbolPrototype
                 elif kind = JsHeap.ValueKind.bigint then JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.bigIntPrototype
                 else JsHeap.undefined()
             if isUndefined proto then value
@@ -908,17 +916,22 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 elif writable = JsHeap.bool false || not (isObjectLike receiver) then
                     JsHeap.bool false
                 else
-                    let existing = JsHeap.getOwnPropertyDescriptor receiver key
+                    let existing = JsHeap.call2 originalReflectGopd reflectObj receiver key
                     if isObjectLike existing then
                         if JsHeap.get existing (JsHeap.nameLiteral "writable") = JsHeap.bool true then
-                            JsHeap.setByValue receiver key value |> ignore
-                            JsHeap.bool true
+                            let valueDesc = JsHeap.newObject()
+                            JsHeap.defineOwnData valueDesc (JsHeap.nameLiteral "value") value |> ignore
+                            JsHeap.call3 originalReflectDefineProperty reflectObj receiver key valueDesc
                         else
                             // Read-only, or an accessor on the receiver.
                             JsHeap.bool false
                     else
-                        JsHeap.defineOwnDataByValue receiver key value |> ignore
-                        JsHeap.bool true
+                        let fullDesc = JsHeap.newObject()
+                        JsHeap.defineOwnData fullDesc (JsHeap.nameLiteral "value") value |> ignore
+                        JsHeap.defineOwnData fullDesc (JsHeap.nameLiteral "writable") (JsHeap.bool true) |> ignore
+                        JsHeap.defineOwnData fullDesc (JsHeap.nameLiteral "enumerable") (JsHeap.bool true) |> ignore
+                        JsHeap.defineOwnData fullDesc (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+                        JsHeap.call3 originalReflectDefineProperty reflectObj receiver key fullDesc
 
         // ---- Function.prototype[Symbol.hasInstance] (OrdinaryHasInstance) ----
 
@@ -1129,6 +1142,84 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         if isObjectLike regExpCtor then
             defineMethodByValue regExpCtor (JsHeap.nameLiteral "escape") (JsHeap.stringLiteral "escape")
                 (JsHeap.functionValue regExpEscape (JsHeap.nameLiteral "escape"))
+        let proxyCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Proxy")
+        if isObjectLike proxyCtor && isObjectLike reflectObj then
+            let rGet = JsHeap.get reflectObj (JsHeap.nameLiteral "get")
+            let rSet = JsHeap.get reflectObj (JsHeap.nameLiteral "set")
+            let rHas = JsHeap.get reflectObj (JsHeap.nameLiteral "has")
+            let rDeleteProperty = JsHeap.get reflectObj (JsHeap.nameLiteral "deleteProperty")
+            let rOwnKeys = JsHeap.get reflectObj (JsHeap.nameLiteral "ownKeys")
+            let rGetOwnPropertyDescriptor = JsHeap.get reflectObj (JsHeap.nameLiteral "getOwnPropertyDescriptor")
+            let rDefineProperty = JsHeap.get reflectObj (JsHeap.nameLiteral "defineProperty")
+            let rGetPrototypeOf = JsHeap.get reflectObj (JsHeap.nameLiteral "getPrototypeOf")
+            let rSetPrototypeOf = JsHeap.get reflectObj (JsHeap.nameLiteral "setPrototypeOf")
+            let rIsExtensible = JsHeap.get reflectObj (JsHeap.nameLiteral "isExtensible")
+            let rPreventExtensions = JsHeap.get reflectObj (JsHeap.nameLiteral "preventExtensions")
+            let rApply = JsHeap.get reflectObj (JsHeap.nameLiteral "apply")
+            let rConstruct = JsHeap.get reflectObj (JsHeap.nameLiteral "construct")
+            let proxyRevocable (_thisArg: JsHeap.Value) (target: JsHeap.Value) (handler: JsHeap.Value) =
+                let isTargetObj = isObjectLike target || JsHeap.isRegex target = JsHeap.bool true
+                let isHandlerObj = isObjectLike handler || JsHeap.isRegex handler = JsHeap.bool true
+                if not isTargetObj || not isHandlerObj then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot create proxy with a non-object as target or handler"))
+                else
+                    // Share revocation state across all trap closures and revoke() via a heap array:
+                    // [0] = revoked (bool), [1] = target, [2] = handler.
+                    let state = JsHeap.newArray 3L
+                    JsHeap.arraySet state 0L (JsHeap.bool false) |> ignore
+                    JsHeap.arraySet state 1L target |> ignore
+                    JsHeap.arraySet state 2L handler |> ignore
+                    let addTrap (wrapper: JsHeap.Value) (trapLabel: JsHeap.Value) (fallbackFn: JsHeap.Value) =
+                        let trapFn (_trapThis: JsHeap.Value) =
+                            if JsHeap.arrayGetIndex state 0L = JsHeap.bool true then
+                                JsHeap.throwValue (typeError (JsHeap.concat (JsHeap.stringLiteral "Cannot perform '") (JsHeap.concat trapLabel (JsHeap.stringLiteral "' on a proxy that has been revoked"))))
+                            else
+                                let callArgs = JsArgs.current()
+                                let count = JsArgs.count callArgs
+                                let argList = JsHeap.newArray 0L
+                                let mutable i = 0L
+                                while i < count do
+                                    JsHeap.arrayPush argList (JsArgs.at callArgs i) |> ignore
+                                    i <- i + 1L
+                                let liveHandler = JsHeap.arrayGetIndex state 2L
+                                let userTrap = JsHeap.getByStringInvokingAccessors liveHandler trapLabel
+                                if not (usable userTrap) then
+                                    JsHeap.call fallbackFn reflectObj argList
+                                elif JsHeap.kind userTrap <> JsHeap.ValueKind.function_ then
+                                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Proxy trap is not a function"))
+                                else
+                                    JsHeap.call userTrap liveHandler argList
+                        JsHeap.defineOwnDataByValue wrapper trapLabel (JsHeap.functionValue trapFn (JsHeap.nameLiteral "Proxy.revocable.trap")) |> ignore
+                    let wrapperHandler = JsHeap.newObjectWithPrototype (JsHeap.null_())
+                    addTrap wrapperHandler (JsHeap.stringLiteral "get") rGet
+                    addTrap wrapperHandler (JsHeap.stringLiteral "set") rSet
+                    addTrap wrapperHandler (JsHeap.stringLiteral "has") rHas
+                    addTrap wrapperHandler (JsHeap.stringLiteral "deleteProperty") rDeleteProperty
+                    addTrap wrapperHandler (JsHeap.stringLiteral "ownKeys") rOwnKeys
+                    addTrap wrapperHandler (JsHeap.stringLiteral "getOwnPropertyDescriptor") rGetOwnPropertyDescriptor
+                    addTrap wrapperHandler (JsHeap.stringLiteral "defineProperty") rDefineProperty
+                    addTrap wrapperHandler (JsHeap.stringLiteral "getPrototypeOf") rGetPrototypeOf
+                    addTrap wrapperHandler (JsHeap.stringLiteral "setPrototypeOf") rSetPrototypeOf
+                    addTrap wrapperHandler (JsHeap.stringLiteral "isExtensible") rIsExtensible
+                    addTrap wrapperHandler (JsHeap.stringLiteral "preventExtensions") rPreventExtensions
+                    addTrap wrapperHandler (JsHeap.stringLiteral "apply") rApply
+                    addTrap wrapperHandler (JsHeap.stringLiteral "construct") rConstruct
+                    let ctorArgs = JsHeap.newArray 0L
+                    JsHeap.arrayPush ctorArgs target |> ignore
+                    JsHeap.arrayPush ctorArgs wrapperHandler |> ignore
+                    let proxy = JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) proxyCtor ctorArgs
+                    let revokeFn (_revokeThis: JsHeap.Value) =
+                        JsHeap.arraySet state 0L (JsHeap.bool true) |> ignore
+                        JsHeap.arraySet state 1L (JsHeap.undefined()) |> ignore
+                        JsHeap.arraySet state 2L (JsHeap.undefined()) |> ignore
+                        JsHeap.undefined()
+                    let result = JsHeap.newObject()
+                    JsHeap.defineOwnData result (JsHeap.nameLiteral "proxy") proxy |> ignore
+                    JsHeap.defineOwnData result (JsHeap.nameLiteral "revoke")
+                        (JsHeap.functionValue revokeFn (JsHeap.nameLiteral "revoke")) |> ignore
+                    result
+            defineMethodByValue proxyCtor (JsHeap.nameLiteral "revocable") (JsHeap.stringLiteral "revocable")
+                (JsHeap.functionValue proxyRevocable (JsHeap.nameLiteral "revocable"))
 
         JsHeap.undefined()
     @>

@@ -47,6 +47,17 @@ type ICDataAllocator() =
         writeCtx64 (int ContextOffsets.ICSlotCount) (int64 nextSlot)
         addr
 
+    /// Clear every allocated IC slot's payload while preserving arena-tail metadata.
+    member _.InvalidateAll() =
+        for i = 0 to nextSlot - 1 do
+            let addr = arenaBase + nativeint (i * slotSize)
+            Marshal.WriteInt32(addr + 0n, 0)
+            Marshal.WriteInt32(addr + 4n, 0)
+            for entryOffset in [ 8n; 24n; 40n; 56n ] do
+                Marshal.WriteInt64(addr + entryOffset, 0xDEADBEEFL)
+                Marshal.WriteInt32(addr + entryOffset + 8n, 0)
+                Marshal.WriteInt32(addr + entryOffset + 12n, 0)
+
     member _.ArenaBase = int64 arenaBase
     member _.SlotCount = int64 nextSlot
 
@@ -58,5 +69,6 @@ let private icDataAllocator = ICDataAllocator()
 
 /// Allocate an IC data slot (used by the IC seeder and the baseline JIT)
 let allocICSlot () : nativeint = icDataAllocator.Allocate()
+let invalidateAllICSlots () = icDataAllocator.InvalidateAll()
 let getICDataBase () : int64 = icDataAllocator.ArenaBase
 let getICSlotCount () : int64 = icDataAllocator.SlotCount

@@ -1631,14 +1631,7 @@ let invalidateAllICSlots () =
     // shape payload was invalidated. Existing code keeps its original slots.
     bumpGlobalLexicalEpoch ()
     globalICSlotByName.Clear()
-    for slotAddr in allNamedICSlots do
-        let addr = nativeint slotAddr
-        Marshal.WriteInt32(addr + 0n, 0)
-        Marshal.WriteInt32(addr + 4n, 0)
-        for entryOffset in [ 8n; 24n; 40n; 56n ] do
-            Marshal.WriteInt64(addr + entryOffset, 0xDEADBEEFL)
-            Marshal.WriteInt32(addr + entryOffset + 8n, 0)
-            Marshal.WriteInt32(addr + entryOffset + 12n, 0)
+    Js.Compile.IcSlots.invalidateAllICSlots ()
 
 let resetProcessLocalCachesForTesting () =
     // FuncTable.reset has already cleared all code addresses and tier cells.
@@ -1656,9 +1649,7 @@ let resetProcessLocalCachesForTesting () =
     typeofCompareWordAddrCache.Clear()
     stackCacheWordAddrCache.Clear()
     rootDispTableCache.Clear()
-    bumpGlobalLexicalEpoch ()
-    globalICSlotByName.Clear()
-    bumpGlobalLexicalEpoch ()
+    invalidateAllICSlots ()
     allNamedICSlots.Clear()
     wordPushGlobalThisAddr <- 0L
     wordLoadEnvSlotAddr <- 0L
@@ -10052,12 +10043,14 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
         |> Option.map getInternedStringBits
         |> Option.defaultValue (int64 Js.Value.Tagged.jsUndefined)
     emitPushFunctionObjectInline emitter funcIdx nameBits
-    if fn.Kind = Generator || fn.Kind = AsyncGenerator then
-        // coroInitFunction(fn) returns fn with [[Prototype]] %GeneratorFunction.prototype%
-        // and a fresh `prototype` object inheriting from %GeneratorPrototype%.
+    if fn.Kind = Generator || fn.Kind = AsyncGenerator || fn.Kind = Async then
+        // coroInitFunction / asyncGeneratorInitFunction / asyncFunctionInitFunction
+        // sets the function's [[Prototype]] (and for generators, `prototype`).
         emitStoreTopToTempInline emitter coroFunctionTemp
         if fn.Kind = AsyncGenerator then
             emitPushRealmIntrinsicInline emitter Js.QuoteLang.JsHeap.IteratorIntrinsic.asyncGeneratorInitFunction
+        elif fn.Kind = Async then
+            emitPushRealmIntrinsicInline emitter Js.QuoteLang.JsHeap.IteratorIntrinsic.asyncFunctionInitFunction
         else
             emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroInitFunction
         emitPushUndefinedInline emitter
@@ -11313,10 +11306,10 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
             emitter.Buffer.CmpRegReg(Reg.RCX, Reg.RAX)
             emitter.Buffer.Emit(X64.jleRel32 0)
             let donePatch = emitter.Buffer.Position - 4
-            // A key deleted before it is reached is not visited ([[HasProperty]]).
+            // Skip deleted ordinary keys without calling a proxy's `has` trap.
             emitArrayGetToStackInline emitter iterTemp idxTemp
             emitPushTempInline emitter sourceTemp
-            emitBinaryBuiltinInline emitter "js_in" false false
+            emitBinaryBuiltinInline emitter "for_in_present" false false
             let skipPatches = emitJumpIfFalseInline emitter
             emitArrayGetToStackInline emitter iterTemp idxTemp
             emitStoreLocalAndDropInline jit emitter targetName

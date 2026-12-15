@@ -766,7 +766,7 @@ let private callWithThis (fn: Expr) (thisArg: Expr) (args: Expr list) : Expr =
 /// object the parent constructor returned. `%` cannot start an identifier.
 let [<Literal>] private DerivedThis = "%this"
 let [<Literal>] private DerivedSuperResult = "%superResult"
-/// The derived class's instance field initializers as an arrow function (or undefined),
+/// The derived class's instance field initializer function (or undefined),
 /// run by `super(...)` on the bound `this`.
 let [<Literal>] private DerivedFieldInit = "%fieldInit"
 
@@ -809,16 +809,16 @@ let private derivedSuperCall (parent: Expr) (call: Expr) =
             EBinary(And, isObjectExpr r, EBinary(StrictNe, r, t)),
             EAssign(t, adopted),
             EUndefined)
-        EBinary(And, EVar DerivedFieldInit, ECall(EVar DerivedFieldInit, []))
+        EBinary(And, EVar DerivedFieldInit, callWithThis (EVar DerivedFieldInit) t [])
         t ]
 
-/// The declarations a derived constructor starts with. `fieldInits` are already rewritten
-/// for `%this`.
-let private derivedConstructorPrologue (fieldInits: Stmt list) =
+/// The declarations a derived constructor starts with. `fieldInitExpr` evaluates in the
+/// enclosing class body scope so field initializers never see constructor parameters.
+let private derivedConstructorPrologue (fieldInitExpr: Expr) =
     [ SVar("%superCalled", Some(EBool false))
       SVar(DerivedThis, Some EThis)
       SVar(DerivedSuperResult, None)
-      SVar(DerivedFieldInit, Some(if List.isEmpty fieldInits then EUndefined else EArrowFunction([], fieldInits))) ]
+      SVar(DerivedFieldInit, Some fieldInitExpr) ]
 
 /// `return` in a derived constructor: `return;` returns `this` (and needs `super(...)` to
 /// have run); `return v` returns v when it is an object, `this` when it is undefined, and
@@ -1271,7 +1271,7 @@ and private parsePrimaryNested state = parseProduction {
             advance state |> ignore
             advance state |> ignore
             if summarizing state then state.UsesThis <- true
-            return buildAs state MemberShape (fun () -> EProperty(EThis, "constructor"))
+            return buildExpr state (fun () -> intrinsicCall NewTarget [EThis])
         | TNew -> return! parseNewExpr state
         | TAsync -> return! parseAsyncFunctionExpr state
         | TClass -> return! parseClassExpr state
@@ -1360,9 +1360,15 @@ and private parseObjectLiteral state = parseProduction {
                     parseLiteralElement state
             add (fun () -> PropExpr(tree key)) value
         elif matchTok state TStar then
-            let name = consumeLiteralPropertyName state
-            let! value = parseMethodValue state propStart EGeneratorFunction
-            add (fun () -> PropName name) value
+            if matchTok state TLBracket then
+                let! key = parseAssignment state
+                expect state TRBracket
+                let! value = parseMethodValue state propStart EGeneratorFunction
+                add (fun () -> PropExpr(tree key)) value
+            else
+                let name = consumeLiteralPropertyName state
+                let! value = parseMethodValue state propStart EGeneratorFunction
+                add (fun () -> PropName name) value
         else
             let token = peek state
             let name = consumeLiteralPropertyName state
@@ -1901,17 +1907,21 @@ and private parseUnaryPrefixed state = parseProduction {
         | _ -> more <- false
     let! baseExpr =
         if matchTok state TYield then
-            match peek state with
-            | TStar -> parseTask {
-                advance state |> ignore
-                let! expr = parseAssignment state
-                return buildExpr state (fun () -> EYieldStar(tree expr))
-              }
-            | TSemi | TRBrace | TRParen | TEof -> parseTask.Return(buildExpr state (fun () -> EYield EUndefined))
-            | _ -> parseTask {
-                let! expr = parseAssignment state
-                return buildExpr state (fun () -> EYield(tree expr))
-              }
+            if lineBreakAfterKeyword state then
+                parseTask.Return(buildExpr state (fun () -> EYield EUndefined))
+            else
+                match peek state with
+                | TStar -> parseTask {
+                    advance state |> ignore
+                    let! expr = parseAssignment state
+                    return buildExpr state (fun () -> EYieldStar(tree expr))
+                  }
+                | TSemi | TRBrace | TRParen | TEof | TComma | TRBracket | TColon | TQuestion ->
+                    parseTask.Return(buildExpr state (fun () -> EYield EUndefined))
+                | _ -> parseTask {
+                    let! expr = parseAssignment state
+                    return buildExpr state (fun () -> EYield(tree expr))
+                  }
         else
             let startsIife =
                 state.LazyPreparse && not (summarizing state) && state.FunctionDepth = 0
@@ -2166,7 +2176,18 @@ and private lowerPattern state (site: int) (targets: PatternTargets) (pattern: E
                     match propKey with
                     | PropName name ->
                         pending.Push(ObjectProps(sourceExpr, rest, EString name :: keys))
-                        pending.Push(PutTarget(target, EProperty(sourceExpr, name)))
+                        let ok, idx =
+                            System.UInt32.TryParse(
+                                name,
+                                System.Globalization.NumberStyles.None,
+                                System.Globalization.CultureInfo.InvariantCulture)
+                        let lookup =
+                            if ok && idx < System.UInt32.MaxValue
+                               && idx.ToString(System.Globalization.CultureInfo.InvariantCulture) = name then
+                                EIndex(sourceExpr, ENumber(float idx))
+                            else
+                                EProperty(sourceExpr, name)
+                        pending.Push(PutTarget(target, lookup))
                     | PropProto ->
                         pending.Push(ObjectProps(sourceExpr, rest, EString "__proto__" :: keys))
                         pending.Push(PutTarget(target, EProperty(sourceExpr, "__proto__")))
@@ -3946,8 +3967,11 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
     state.Strict <- enclosingStrict
     if not eager then return []
     else
-        // The constructor function's text is the whole class.
-        constructorBody <- FunctionInfo.withoutSpan constructorBody |> withFunctionSpan state classStart
+        // The public function's [[Call]] fails before parameters or fields run.
+        // Only construction dispatch can enter the private constructor body.
+        let callBody =
+            SUseStrict :: SExpr(intrinsicCall ClassCallError []) ::
+                (FunctionInfo.classLengthInfo constructorBody |> withFunctionSpan state classStart)
 
         // `super`. The parent is never named: the heritage expression is evaluated once, by
         // `classInherit`, and from then on the parent is whatever the class's (or its
@@ -3984,6 +4008,16 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                     SExpr(intrinsicCall PrivateDefineAccessor [target; EVar(privateNameBinding id); getter; setter]) ]
         let privateMethodInits = privateMethodDefs EThis privateInstanceMethods
         let fieldInits = privateMethodInits @ instanceFieldInits
+        // Instance field initializers run with `this` as the new instance, `new.target` as
+        // undefined, and the enclosing class body's lexical scope (ECMA-262 §15.7.14).
+        let fieldInitName = syntheticName "classFieldInit" state.Tokens.[classStart].Offset
+        let fieldInitDecl =
+            if List.isEmpty fieldInits then []
+            else
+                let initBody = SUseStrict :: rewriteSuperInBody fieldInits
+                [ SSyntheticDecl(fieldInitName, EFunction(None, [], initBody)) ]
+        let derivedFieldInitExpr =
+            if List.isEmpty fieldInits then EUndefined else EVar fieldInitName
 
         let fullBody =
             match parentClass with
@@ -3993,18 +4027,17 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 // parameter already is (no iterator is consulted, as in the spec).
                 let restName = ImplicitConstructorArguments
                 constructorParams <- ["..." + restName]
-                // (`constructorBody` holds nothing but the class's source span here.)
-                constructorBody
-                @ derivedConstructorPrologue (rewriteClassSuper homeName false 1 fieldInits)
+                let target = intrinsicCall SuperConstructor [superConstructor]
+                derivedConstructorPrologue derivedFieldInitExpr
                 @ [ SExpr(derivedSuperCall superConstructor
-                            (EBuiltinCall("fn_apply", [superConstructor; EVar DerivedThis; EVar restName])))
+                            (EBuiltinCall("fn_apply", [target; EVar DerivedThis; EVar restName])))
                     SReturn(Some(EVar DerivedThis)) ]
             | Some _ ->
                 // A derived constructor must have called `super(...)` by the time it
                 // finishes. (Reading `this` before the call is not detected.) Its `this`
                 // is what the parent constructor returned (`%this`), which is also what
                 // it returns, unless it returns another object itself.
-                derivedConstructorPrologue (rewriteClassSuper homeName false 1 fieldInits)
+                derivedConstructorPrologue derivedFieldInitExpr
                 @ derivedConstructorBody homeName constructorBody
                 @ [ SIf(
                         EUnary(Not, EVar superCalledFlag),
@@ -4012,10 +4045,8 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                         None)
                     SReturn(Some(EVar DerivedThis)) ]
             | None ->
-                // A class constructor cannot be called without `new`. A derived class
-                // gets the same check from the base class its `super(...)` reaches.
-                SExpr(intrinsicCall ClassCallCheck [EThis; classHome])
-                :: (fieldInits @ constructorBody)
+                if List.isEmpty fieldInits then constructorBody
+                else SExpr(callWithThis (EVar fieldInitName) EThis []) :: constructorBody
 
         // Constructor bodies, including field initializers and generated guards,
         // are class code and therefore strict even without a source directive.
@@ -4094,10 +4125,13 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
         // Static members live on the constructor. `this` inside one is the constructor it
         // was called on, and a subclass finds them through its [[Prototype]] (set by
         // `classInherit`).
-        // The class's own `name` (kind 4, LangIntrinsicsRuntime.MemberKind.className): first,
-        // so a static `name` member defined after it replaces it.
+        // Class definition first, so a static `name` member can replace the class's
+        // name. Name the implementation for stacks without introducing a self binding:
+        // the class identifier in its body must still refer to the public function.
+        let implementation =
+            intrinsicCall NamedEvaluation [EString className; EFunction(None, constructorParams, fullBody)]
         let memberGroups =
-            [ ENumber 4.0; EString "name"; visibleName; EUndefined ]
+            [ ENumber 4.0; EString "name"; visibleName; implementation ]
             @ methodGroups false methods generatorMethods
             @ accessorGroups false methods
             @ computedGroups
@@ -4127,9 +4161,10 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
 
         let allStmts =
             privateSymbolDecls
-            @ [SLet(className, Some(EFunction(None, constructorParams, fullBody))); SSyntheticDecl(homeName, EVar className)]
+            @ [SLet(className, Some(EFunction(None, [], callBody))); SSyntheticDecl(homeName, EVar className)]
             @ inheritStmts
             @ (computedFieldKeys |> List.map (fun (name, key) -> SSyntheticDecl(name, key)))
+            @ fieldInitDecl
             @ memberStmts
             @ staticFieldStmts
 
@@ -4159,7 +4194,9 @@ and private rewriteClassSuper homeName inStatic (derived: int) body =
                                                References = homeName :: "%superCalled" :: extra @ refs })
         | ExprNode EThis, _ when derivedCtor -> ExprNode thisExpr
         | ExprNode(ECall(EVar "super", _)), ExprNode(ECall(_,args)) ->
-            if derivedCtor then ExprNode(derivedSuperCall ctor (callWithThis ctor thisExpr args))
+            if derivedCtor then
+                let target = intrinsicCall SuperConstructor [ctor]
+                ExprNode(derivedSuperCall ctor (callWithThis target thisExpr args))
             else ExprNode(EComma [callWithThis ctor EThis args; EAssign(EVar "%superCalled",EBool true); EThis])
         | ExprNode(ECall(EProperty(EVar "super",m),_)), ExprNode(ECall(_,args)) ->
             ExprNode(callWithThis (EProperty(home,m)) thisExpr args)
@@ -4239,7 +4276,7 @@ type DynamicParameters =
 /// first line). The source text (Function.prototype.toString) is the spec's synthesized
 /// `function <name>(<parameters>\n) {\n<body>\n}`; it is never parsed. The result is an
 /// anonymous function expression (the caller gives it its name without a binding).
-let parseDynamicFunction (name: string) (parameters: DynamicParameters) (body: string) : Expr =
+let parseDynamicFunction (isAsync: bool) (name: string) (parameters: DynamicParameters) (body: string) : Expr =
     resetParserState ()
     let lexAlone (text: string) = Lexer.tokenizeArray text |> Array.filter (fun t -> t.Token <> TEof)
     let shift by (t: TokenInfo) = { t with Offset = t.Offset + by; EndOffset = t.EndOffset + by }
@@ -4259,7 +4296,7 @@ let parseDynamicFunction (name: string) (parameters: DynamicParameters) (body: s
                 offset <- offset + n.Length)
             tokens.ToArray(), String.concat "," names
     let bodyTokens = lexAlone body
-    let prefix = "function " + name + "("
+    let prefix = (if isAsync then "async function " else "function ") + name + "("
     let middle = "\n) {\n"
     let source = prefix + parameterText + middle + body + "\n}"
     let bodyStart = prefix.Length + parameterText.Length + middle.Length
@@ -4285,7 +4322,8 @@ let parseDynamicFunction (name: string) (parameters: DynamicParameters) (body: s
             return buildExpr state (fun () ->
                 let parameterList, statements =
                     injectArguments state 0 parameterList (defaults @ withFunctionSpan state 0 statements)
-                EFunction(None, parameterList, statements))
+                if isAsync then EAsyncFunction(None, parameterList, statements)
+                else EFunction(None, parameterList, statements))
         }))
     expect state TEof
     tree parsed

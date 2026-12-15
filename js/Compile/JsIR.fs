@@ -195,6 +195,7 @@ let realmIntrinsicIndex (intrinsic: Ast.Intrinsic) : int64 voption =
     | Ast.PrivateDefineAccessor -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateDefineAccessor
     | Ast.PrivateHas -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateHas
     | Ast.PrivateNameAlloc -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.privateNameAlloc
+    | Ast.SuperConstructor -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.superConstructor
     | Ast.DerivedConstructorReturn -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.derivedConstructorReturn
     | Ast.CopyDataProperties -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataProperties
     | Ast.ObjectLiteralProto -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.objectLiteralProto
@@ -213,6 +214,7 @@ let realmIntrinsicIndex (intrinsic: Ast.Intrinsic) : int64 voption =
     | Ast.MakeArguments -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments
     | Ast.DynamicImport -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.dynamicImport
     | Ast.EvaluateModule -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.evaluateModule
+    | Ast.NewTarget -> ValueSome Js.QuoteLang.JsHeap.IteratorIntrinsic.getNewTarget
     | _ -> ValueNone
 
 /// The arguments of `expr` when it is a call of the realm-intrinsics entry of
@@ -228,7 +230,7 @@ let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     | Ast.DirectEval -> Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics
     | Ast.ClassInherit -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classInherit
     | Ast.ClassDefineMembers -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classDefineMembers
-    | Ast.ClassCallCheck -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classCallCheck
+    | Ast.ClassCallError -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classCallError
     | Ast.DerivedConstructorCheck -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.derivedConstructorCheck
     | Ast.DefineAccessor -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.defineAccessor
     | Ast.DefineData -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.defineData
@@ -237,10 +239,10 @@ let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
     | Ast.ArrayAppend -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.arrayAppend
     | Ast.SpreadAppend -> Js.QuoteLang.CoroutineLayout.ContextSlot.spreadAppend
     | Ast.PrivateGet | Ast.PrivateSet | Ast.PrivateDefine | Ast.PrivateDefineAccessor | Ast.PrivateHas
-    | Ast.PrivateNameAlloc | Ast.DerivedConstructorReturn | Ast.CopyDataProperties | Ast.ObjectLiteralProto | Ast.StrictFailure
+    | Ast.PrivateNameAlloc | Ast.SuperConstructor | Ast.DerivedConstructorReturn | Ast.CopyDataProperties | Ast.ObjectLiteralProto | Ast.StrictFailure
     | Ast.DestructOpen | Ast.DestructStep | Ast.DestructRest | Ast.DestructClose | Ast.CopyDataExcluding
     | Ast.ForAwaitOpen | Ast.ForAwaitNext | Ast.ForAwaitReturn | Ast.ForAwaitResult
-    | Ast.WithHasBinding | Ast.TdzError | Ast.MakeArguments ->
+    | Ast.WithHasBinding | Ast.TdzError | Ast.MakeArguments | Ast.NewTarget ->
         failwith "private-name and derived-constructor-return intrinsics are realm-intrinsics array entries: JsAstToJsIR reads them from there (realmIntrinsicIndex)"
     | Ast.NamedEvaluation -> failwith "Intrinsic.NamedEvaluation is a naming form, not a function: JsAstToJsIR lowers its definition under the name"
     | Ast.CallWithThis -> failwith "Intrinsic.CallWithThis is a call form, not a function: JsAstToJsIR lowers it to a call with an explicit this"

@@ -19,7 +19,7 @@ type SharedCodeImage =
 /// address its code was compiled at and is mapped there again (no relocation), so
 /// every snapshot built by a fresh JIT asks for the same place.
 [<Literal>]
-let PreferredCodeBase = 0x560000000000L
+let PreferredCodeBase = 0x460000000000L
 
 /// Simple JIT compiler (W^X compliant via dual mapping)
 type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedImages: SharedCodeImage list) =

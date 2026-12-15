@@ -31,7 +31,7 @@ module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
 [<RequireQualifiedAccess>]
-type Trap = OutOfBounds | FuelExhausted | Unreachable | DivideByZero | IntegerOverflow | TableBounds | NullElement | SignatureMismatch | InvalidConversion | CallDepth
+type Trap = OutOfBounds | FuelExhausted | Unreachable | DivideByZero | IntegerOverflow | TableBounds | NullElement | SignatureMismatch | InvalidConversion | CallDepth | UnalignedAtomic | ExpectedSharedMemory
 
 /// Raised only after the native entry has returned to managed code.
 exception WasmTrap of Trap
@@ -95,6 +95,8 @@ let private profileCheckedCompilation = System.Environment.GetEnvironmentVariabl
 // CompileError.
 [<Literal>]
 let private MaxEmittedBytes = 1024 * 1024 * 1024
+[<Literal>]
+let private MaxTableSize = 10_000_000
 
 // The native frame of one function body: its locals, operand slots and spills.
 // Implementation limit (the JS-API bounds locals, not frames): 50,000 i64
@@ -529,7 +531,8 @@ let private unitTypeIds types (ast: Wasm.Module) =
     [| for import in ast.Imports do
            match import.Desc with
            | Wasm.ImportFunc t -> yield canonical.[t]
-           | _ -> invalidOp "Expected validated function import"
+           | Wasm.ImportMem _ -> ()
+           | _ -> invalidOp "Unexpected validated import"
        for t in ast.Functions do yield canonical.[t] |]
 
 // Only these symbolic immediates are ever presented to cold codegen.
@@ -611,7 +614,7 @@ let writeColdModule (source: byte[]) (output: Stream) =
             // The baseline emitter names external calls symbolically and hands
             // each unit to the sink as it is emitted; the writer streams it to
             // the artifact without retaining the preceding bodies.
-            let importCount = ast.Imports.Length
+            let importCount = ids.Length - ast.Functions.Length
             WasmEngine.Baseline.compileUnitsTo validated MaxNativeFrameBytes MaxEmittedBytes (fun index unit ->
                 let struct (bytes, body, main, patches) = unit
                 if index < importCount && patches.Length <> 1 then
@@ -1003,13 +1006,21 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            entries: CompiledFunc[],
                            exports: ExportDescriptor[],
                            signatures: CallableSignature[],
-                           imports: struct (string * string * CallableSignature)[],
-                           usesMemoryGrow: bool,
+                           types: Wasm.FuncType[],
+                           canonicalTypes: int[],
+                           imports: struct (string * string * CallableSignature voption)[],
+                           memoryImportIndex: int,
+                           hostMemory: Wasm.MemType option,
+                           isSharedMemory: bool,
+                           usesHostMemoryGrow: bool,
                            initialMemoryBytes: int64,
-                           memoryCapacityBytes: int64,
+                           ownedMemoryBytes: int64,
                            initialGlobals: int64[],
                            initialData: (uint64 * byte[])[],
+                           passiveData: byte[] option[],
                            initialTable: int[] option,
+                           hasTable: bool,
+                           tableMax: int option,
                            tier: string,
                            sites: LoopSite[],
                            hot: HotOptions voption,
@@ -1020,9 +1031,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            perCallStackBytes: int64) =
     let sync = obj()
     let mutable references = 1
-    let mutable exposedSlots = Array.empty<int>
     let mutable argumentSlots = 1
-    let mutable exportedMemoryBytes = ValueNone
+    let functionImportCount = imports.Length - (if memoryImportIndex < 0 then 0 else 1)
     let hotOptions = hot
     let hotEnabled = hot.IsSome && hot.Value.Enabled
     let functionCount = signatures.Length
@@ -1073,31 +1083,19 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
         for signature in signatures do
             argumentSlots <- max argumentSlots (signature.Arity + 1)
         for struct (_, _, signature) in imports do
-            argumentSlots <- max argumentSlots (signature.Arity + 1)
+            match signature with
+            | ValueSome fn -> argumentSlots <- max argumentSlots (fn.Arity + 1)
+            | ValueNone -> ()
         // OSR snapshots use the invocation packet, so it must hold the
         // largest locals-plus-header-prefix state of any admitted loop.
         argumentSlots <- max argumentSlots argumentReserve
         for descriptor in exports do
             match descriptor with
             | ExportDescriptor.Function _ -> ()
-            | ExportDescriptor.Table _ -> exposedSlots <- Option.defaultValue Array.empty initialTable
-            | ExportDescriptor.Memory _ -> exportedMemoryBytes <- ValueSome initialMemoryBytes
-    let usesExportedMemoryGrow = exportedMemoryBytes.IsSome && usesMemoryGrow
-    do
-        if usesExportedMemoryGrow then argumentSlots <- max argumentSlots 2
-    let ownedMemoryBytes =
-        if exportedMemoryBytes.IsSome then initialMemoryBytes else memoryCapacityBytes
-    let dataFits =
-        initialData
-        |> Array.forall (fun (offset, payload) ->
-            let length = uint64 payload.Length
-            length <= System.UInt64.MaxValue - offset
-            && offset + length <= uint64 initialMemoryBytes)
-    // The table is immutable, so instances retaining this code may share its native indices.
-    let mutable tableHandle =
-        match initialTable with
-        | Some slots when slots.Length > 0 -> GCHandle.Alloc(slots, GCHandleType.Pinned)
-        | _ -> Unchecked.defaultof<GCHandle>
+            | ExportDescriptor.Table _ -> ()
+            | ExportDescriptor.Memory _ -> ()
+        if usesHostMemoryGrow then argumentSlots <- max argumentSlots 2
+    let hasPassiveData = Array.exists Option.isSome passiveData
 
     member _.Entry(index: int) = entries.[index]
     member _.CompilationTier = tier
@@ -1106,28 +1104,46 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
     member _.ImportCount = imports.Length
     member _.ImportAt(index: int) = imports.[index]
     member _.InitialMemoryBytes = initialMemoryBytes
-    member _.MemoryCapacityBytes = memoryCapacityBytes
+    // Import-section ordinals include the memory; native function indices do not.
+    member _.FunctionImportCount = functionImportCount
+    member _.ImportSignature(index: int) =
+        let ordinal = if memoryImportIndex >= 0 && index >= memoryImportIndex then index + 1 else index
+        let struct (_, _, signature) = imports.[ordinal]
+        signature.Value
+    member _.ImportedMemory = if memoryImportIndex >= 0 then hostMemory else None
+    member _.DefinedExportMemory = if memoryImportIndex < 0 then hostMemory else None
     member _.OwnedMemoryBytes = ownedMemoryBytes
     member _.Policy = policy
     /// Native stack of one nested Wasm call at the module's largest frame.
     member _.PerCallStackBytes = perCallStackBytes
     member _.InitialGlobals = initialGlobals
     member _.InitialData = initialData
-    member _.DataFits = dataFits
+    member _.PassiveData = passiveData
+    member _.HasPassiveData = hasPassiveData
     member _.TableFits = initialTable.IsSome
-    member _.TablePointer = if tableHandle.IsAllocated then tableHandle.AddrOfPinnedObject() else 0n
+    member _.InitialTable = initialTable
+    member _.HasTable = hasTable
+    member _.TableMax = tableMax
+    member _.FunctionCount = functionCount
+    member _.FindCanonicalTypeId(paramTypes: Wasm.ValType[], resultType: Wasm.ValType voption) =
+        let results = match resultType with ValueSome r -> [ r ] | ValueNone -> []
+        let paramList = Array.toList paramTypes
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < types.Length do
+            let t = types.[i]
+            if t.Params = paramList && t.Results = results then
+                found <- canonicalTypes.[i]
+            i <- i + 1
+        found
     member _.ArgumentSlots = argumentSlots
     member _.CallableSignature index =
         if uint index >= uint signatures.Length then invalidArg (nameof index) "Invalid function index"
         let signature = signatures.[index]
         if signature.Arity < 0 then invalidArg (nameof index) "Function is not exposed"
         signature
-    member _.TableLength = exposedSlots.Length
-    member _.TableFunction index =
-        if uint index >= uint exposedSlots.Length then raise (WasmTrap Trap.TableBounds)
-        exposedSlots.[index]
-    member _.ExportedMemoryBytes = exportedMemoryBytes
-    member _.UsesExportedMemoryGrow = usesExportedMemoryGrow
+    member _.UsesHostMemoryGrow = usesHostMemoryGrow
+    member _.IsSharedMemory = isSharedMemory
 
     // ========================================================================
     // Opt-in tier-up: shared table, speculative publication and witnesses
@@ -1326,7 +1342,6 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
         lock sync (fun () ->
             references <- references - 1
             if references = 0 then
-                if tableHandle.IsAllocated then tableHandle.Free()
                 Marshal.FreeHGlobal descriptors
                 // Speculative products are never unmapped while frames or
                 // retained wrappers can reach them; they die with the code.
@@ -1350,40 +1365,377 @@ let private checkTrap reason =
     | TrapReason.SignatureMismatch -> raise (WasmTrap Trap.SignatureMismatch)
     | TrapReason.InvalidConversion -> raise (WasmTrap Trap.InvalidConversion)
     | TrapReason.CallDepth -> raise (WasmTrap Trap.CallDepth)
+    | TrapReason.UnalignedAtomic -> raise (WasmTrap Trap.UnalignedAtomic)
+    | TrapReason.ExpectedSharedMemory -> raise (WasmTrap Trap.ExpectedSharedMemory)
     | _ -> invalidOp (sprintf "Unexpected native WebAssembly trap %d" reason)
 
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private AtomicBridgeDelegate = delegate of int * nativeint * int64 * int64 -> int64
+
+let private waitWithTimeout (addr: nativeint) (expected32: int32) (timeoutNs: int64) (checkFull64: (unit -> bool) option) : int64 =
+    let mutable result = -1L
+    let mutable remaining = timeoutNs
+    let startTicks = if timeoutNs > 0L then Diagnostics.Stopwatch.GetTimestamp() else 0L
+    while result < 0L do
+        let matched =
+            match checkFull64 with
+            | Some check -> check ()
+            | None ->
+                let r = &System.Runtime.CompilerServices.Unsafe.AsRef<int32>(addr.ToPointer())
+                System.Threading.Volatile.Read(&r) = expected32
+        if not matched then
+            result <- 1L
+        elif remaining = 0L then
+            result <- 2L
+        else
+            let rc = Js.Asm.LinuxIpc.futexWait addr expected32 remaining
+            match rc with
+            | 0 -> result <- 0L
+            | 1 ->
+                let stillMatches =
+                    match checkFull64 with
+                    | Some check -> check ()
+                    | None -> false
+                if not stillMatches then result <- 1L
+            | 2 -> result <- 2L
+            | _ -> ()
+            if result < 0L && timeoutNs > 0L then
+                let elapsedNs = int64 (Diagnostics.Stopwatch.GetElapsedTime(startTicks).TotalNanoseconds)
+                remaining <- max 0L (timeoutNs - elapsedNs)
+    result
+
+let private atomicBridgeImpl (op: int) (addr: nativeint) (arg1: int64) (arg2: int64) : int64 =
+    match op with
+    | 0 ->
+        let countU32 = uint32 arg1
+        if countU32 = 0u then 0L
+        else
+            let wakeCount = if countU32 > uint32 Int32.MaxValue then Int32.MaxValue else int32 countU32
+            int64 (Js.Asm.LinuxIpc.futexWake addr wakeCount)
+    | 1 ->
+        waitWithTimeout addr (int32 arg1) arg2 None
+    | 2 ->
+        let check () =
+            let r = &System.Runtime.CompilerServices.Unsafe.AsRef<int64>(addr.ToPointer())
+            System.Threading.Volatile.Read(&r) = arg1
+        waitWithTimeout addr (int32 arg1) arg2 (Some check)
+    | _ -> 0L
+
+let private atomicBridgeDelegate = AtomicBridgeDelegate(atomicBridgeImpl)
+let private atomicBridgePtr = Marshal.GetFunctionPointerForDelegate(atomicBridgeDelegate)
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private BulkBridgeDelegate = delegate of nativeint * uint64 * uint64 * uint64 -> int64
+
+let private bulkDataSegments = System.Collections.Concurrent.ConcurrentDictionary<nativeint, byte[] option[]>()
+
+let private readLiveMemory (context: nativeint) : struct (nativeint * uint64) =
+    let memBase = Marshal.ReadIntPtr(context, InstanceLayout.MemoryOffset)
+    let sharedLenPtr = Marshal.ReadIntPtr(context, InstanceLayout.SharedLengthPtrOffset)
+    let memLen =
+        if sharedLenPtr <> 0n then
+            let r = &System.Runtime.CompilerServices.Unsafe.AsRef<int64>(sharedLenPtr.ToPointer())
+            uint64 (System.Threading.Volatile.Read(&r))
+        else
+            uint64 (Marshal.ReadInt64(context, InstanceLayout.MemoryLengthOffset))
+    struct (memBase, memLen)
+
+let private bulkBridgeImpl (context: nativeint) (opAndIdx: uint64) (dstAndSrc: uint64) (lenU64: uint64) : int64 =
+    let op = int (opAndIdx &&& 0xFFFFFFFFUL)
+    let dataIdx = int (opAndIdx >>> 32)
+    let dst = uint64 (uint32 dstAndSrc)
+    let srcOrVal = uint64 (uint32 (dstAndSrc >>> 32))
+    let n = uint64 (uint32 lenU64)
+    match op with
+    | 0 ->
+        let struct (memBase, memLen) = readLiveMemory context
+        if dst + n > memLen || srcOrVal + n > memLen then TrapReason.OutOfBounds
+        else
+            if n > 0UL then
+                Buffer.MemoryCopy((memBase + nativeint srcOrVal).ToPointer(), (memBase + nativeint dst).ToPointer(), n, n)
+            0L
+    | 1 ->
+        let struct (memBase, memLen) = readLiveMemory context
+        if dst + n > memLen then TrapReason.OutOfBounds
+        else
+            if n > 0UL then
+                NativeMemory.Fill((memBase + nativeint dst).ToPointer(), unativeint n, byte (srcOrVal &&& 0xFFUL))
+            0L
+    | 2 ->
+        let struct (memBase, memLen) = readLiveMemory context
+        let segOpt =
+            match bulkDataSegments.TryGetValue context with
+            | true, arr when uint dataIdx < uint arr.Length -> arr.[dataIdx]
+            | _ -> None
+        let segBytes = match segOpt with Some b -> b | None -> Array.empty
+        let segLen = uint64 segBytes.Length
+        if dst + n > memLen || srcOrVal + n > segLen then TrapReason.OutOfBounds
+        else
+            if n > 0UL then
+                Marshal.Copy(segBytes, int srcOrVal, memBase + nativeint dst, int n)
+            0L
+    | 3 ->
+        match bulkDataSegments.TryGetValue context with
+        | true, arr when uint dataIdx < uint arr.Length -> arr.[dataIdx] <- None
+        | _ -> ()
+        0L
+    | _ -> TrapReason.OutOfBounds
+
+let private bulkBridgeDelegate = BulkBridgeDelegate(bulkBridgeImpl)
+let private bulkBridgePtr = Marshal.GetFunctionPointerForDelegate(bulkBridgeDelegate)
+
+[<Literal>]
+let SharedMemoryHeaderBytes = 4096L
+
+/// Modular shared-memory backing (memfd + mmap header+data) so Wasm threads
+/// and the JS facade can share a single zeroed mapping without moving on grow.
+[<NoComparison; NoEquality>]
+type SharedMemoryBacking =
+    { Memfd: int
+      TotalSize: int64
+      HeaderPtr: nativeint
+      LengthPtr: nativeint
+      DataPtr: nativeint
+      OwnsMapping: bool }
+
+let internal allocateSharedBacking (initialPages: int) (maxPages: int) : SharedMemoryBacking =
+    let totalSize = SharedMemoryHeaderBytes + (int64 maxPages <<< 16)
+    let initialBytes = int64 initialPages <<< 16
+    if OperatingSystem.IsLinux() then
+        let fd = Js.Asm.LinuxIpc.createMemfd "wasm-shared" totalSize
+        try
+            let headerPtr = Js.Asm.LinuxIpc.mmapShared fd totalSize 0L
+            let lengthPtr = headerPtr
+            let dataPtr = headerPtr + nativeint SharedMemoryHeaderBytes
+            Marshal.WriteInt64(lengthPtr, initialBytes)
+            Marshal.WriteInt64(headerPtr + 8n, int64 maxPages <<< 16)
+            { Memfd = fd
+              TotalSize = totalSize
+              HeaderPtr = headerPtr
+              LengthPtr = lengthPtr
+              DataPtr = dataPtr
+              OwnsMapping = true }
+        with _ ->
+            Js.Asm.LinuxIpc.closeFd fd
+            reraise()
+    else
+        let headerPtr = NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> (NativeMemory.AllocZeroed(unativeint totalSize)))
+        let lengthPtr = headerPtr
+        let dataPtr = headerPtr + nativeint SharedMemoryHeaderBytes
+        Marshal.WriteInt64(lengthPtr, initialBytes)
+        Marshal.WriteInt64(headerPtr + 8n, int64 maxPages <<< 16)
+        { Memfd = -1
+          TotalSize = totalSize
+          HeaderPtr = headerPtr
+          LengthPtr = lengthPtr
+          DataPtr = dataPtr
+          OwnsMapping = true }
+
+let internal adoptSharedBacking (memfd: int) (headerPtr: nativeint) (maxPages: int) (ownsMapping: bool) : SharedMemoryBacking =
+    let totalSize = SharedMemoryHeaderBytes + (int64 maxPages <<< 16)
+    { Memfd = memfd
+      TotalSize = totalSize
+      HeaderPtr = headerPtr
+      LengthPtr = headerPtr
+      DataPtr = headerPtr + nativeint SharedMemoryHeaderBytes
+      OwnsMapping = ownsMapping }
+
+let internal adoptSharedDescriptorBacking (memfd: int) (headerPtr: nativeint) (lengthPtr: nativeint) (dataPtr: nativeint) (maxPages: int) (ownsMapping: bool) : SharedMemoryBacking =
+    let totalSize = SharedMemoryHeaderBytes + (int64 maxPages <<< 16)
+    { Memfd = memfd
+      TotalSize = totalSize
+      HeaderPtr = headerPtr
+      LengthPtr = lengthPtr
+      DataPtr = dataPtr
+      OwnsMapping = ownsMapping }
+
+let internal releaseSharedBacking (backing: SharedMemoryBacking) =
+    if backing.OwnsMapping && backing.HeaderPtr <> 0n then
+        if OperatingSystem.IsLinux() then
+            Js.Asm.LinuxIpc.munmapShared backing.HeaderPtr backing.TotalSize
+            Js.Asm.LinuxIpc.closeFd backing.Memfd
+        else
+            NativeMemory.Free(backing.HeaderPtr.ToPointer())
+
 let private noBacking () : struct (nativeint * int) voption = ValueNone
+
+/// A realm's logical memory identity. For non-shared memories, the JS holder owns
+/// the actual bytes. For shared memories, SharedMemoryBacking owns the fixed
+/// memfd+mmap header+data view and ByteLength is read/updated atomically.
+[<Sealed>]
+type BorrowedMemory(limits: Wasm.MemType, sharedBacking: SharedMemoryBacking option) =
+    let maximum = defaultArg limits.Max MaxMemoryPages
+    let mutable pages = limits.Min
+    let mutable disposed = 0
+    do
+        if pages < 0 || pages > maximum || maximum > MaxMemoryPages then
+            invalidArg (nameof limits) "Invalid Wasm memory limits"
+        if limits.Shared && limits.Max.IsNone then
+            invalidArg (nameof limits) "Shared Wasm memory requires a maximum"
+    let shared =
+        if not limits.Shared then None
+        else
+            match sharedBacking with
+            | Some backing -> Some backing
+            | None -> Some (allocateSharedBacking pages maximum)
+
+    new(limits: Wasm.MemType) = new BorrowedMemory(limits, None)
+
+    static member FromSharedDescriptor(limits: Wasm.MemType, memfd: int, headerPtr: nativeint, lengthPtr: nativeint, dataPtr: nativeint, ownsMapping: bool) =
+        let maximum = defaultArg limits.Max MaxMemoryPages
+        let backing = adoptSharedDescriptorBacking memfd headerPtr lengthPtr dataPtr maximum ownsMapping
+        new BorrowedMemory(limits, Some backing)
+
+    member _.Shared = limits.Shared
+    member _.MaxPages = maximum
+    member _.SharedMemfd = match shared with Some s -> s.Memfd | None -> -1
+    member _.SharedHeaderPtr = match shared with Some s -> s.HeaderPtr | None -> 0n
+    member _.SharedLengthPtr = match shared with Some s -> s.LengthPtr | None -> 0n
+    member _.SharedDataPtr = match shared with Some s -> s.DataPtr | None -> 0n
+    member internal _.SharedBacking = shared
+
+    member _.ByteLength =
+        match shared with
+        | Some s ->
+            let r = &System.Runtime.CompilerServices.Unsafe.AsRef<int64>(s.LengthPtr.ToPointer())
+            System.Threading.Volatile.Read(&r)
+        | None -> int64 pages <<< 16
+
+    // Import compatibility uses the current size, not the initial minimum.
+    // An absent maximum does not match even a declared maximum of 65536.
+    member this.Matches(required: Wasm.MemType) =
+        limits.Shared = required.Shared &&
+        int (this.ByteLength >>> 16) >= required.Min &&
+        match required.Max with
+        | None -> true
+        | Some bound -> limits.Max.IsSome && maximum <= bound
+
+    member _.GrowTarget(deltaPages: int) =
+        if limits.Shared then -1
+        elif deltaPages < 0 || deltaPages > maximum - pages then -1
+        else pages + deltaPages
+
+    /// Atomic CAS grow on shared header->ByteLength; returns previous page count or -1.
+    member _.GrowShared(deltaPages: int) : int =
+        match shared with
+        | None -> invalidOp "GrowShared called on non-shared Wasm memory"
+        | Some s ->
+            if deltaPages < 0 then -1
+            else
+                let r = &System.Runtime.CompilerServices.Unsafe.AsRef<int64>(s.LengthPtr.ToPointer())
+                let maxBytes = int64 maximum <<< 16
+                let deltaBytes = int64 deltaPages <<< 16
+                let mutable doneLoop = false
+                let mutable result = -1
+                while not doneLoop do
+                    let curBytes = System.Threading.Volatile.Read(&r)
+                    let curPages = int (curBytes >>> 16)
+                    if deltaPages > maximum - curPages then
+                        result <- -1
+                        doneLoop <- true
+                    else
+                        let nextBytes = curBytes + deltaBytes
+                        if nextBytes > maxBytes then
+                            result <- -1
+                            doneLoop <- true
+                        else
+                            let prev = System.Threading.Interlocked.CompareExchange(&r, nextBytes, curBytes)
+                            if prev = curBytes then
+                                result <- curPages
+                                doneLoop <- true
+                result
+
+    /// Even grow(0) replaces the buffer. Only the prefix needs copying; the
+    /// suffix is already zero and active data must never be replayed on grow.
+    member this.Replace(oldWords: nativeint, oldLength: int, newWords: nativeint, newLength: int) =
+        if limits.Shared then -1
+        elif int64 oldLength <> this.ByteLength || newLength < oldLength
+           || (newLength &&& 65535) <> 0 || (newLength >>> 16) > maximum
+           || oldWords = newWords || (oldLength <> 0 && oldWords = 0n) || (newLength <> 0 && newWords = 0n) then -1
+        else
+            if oldLength <> 0 then
+                NativeMemory.Copy(oldWords.ToPointer(), newWords.ToPointer(), unativeint oldLength)
+            pages <- newLength >>> 16
+            oldLength >>> 16
+
+    member private _.Cleanup() =
+        if System.Threading.Interlocked.Exchange(&disposed, 1) = 0 then
+            match shared with
+            | Some s -> releaseSharedBacking s
+            | None -> ()
+
+    override this.Finalize() = this.Cleanup()
+
+    interface System.IDisposable with
+        member this.Dispose() =
+            this.Cleanup()
+            System.GC.SuppressFinalize(this)
 
 /// A borrowed backing is supplied only to initialization and to each native
 /// invocation. It may move between them; this instance never owns its address.
 type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nativeint * int) voption,
-                                 callback: (int -> int64[] -> int64) option) =
-    let borrowed = initialBacking.IsSome
+                                 memory: BorrowedMemory option, callback: (int -> int64[] -> int64) option,
+                                 externalCallback: (int -> int64[] -> int64) option) =
+    let borrowed = memory.IsSome
     let contextSize = Js.IR.RuntimeContextLayout.ContextSize
     let heapSize = 4096
     let sync = obj()
     let mutable allocation = nativeint 0
     let mutable context = nativeint 0
     let mutable ownedMemory = nativeint 0
+    let mutable ownedShared : SharedMemoryBacking option = None
+    let mutable sharedLengthPtr = nativeint 0
     let mutable globals = nativeint 0
+    let mutable tablePtr = nativeint 0
+    let mutable tableLength = 0
+    let mutable linkTablePtr = code.Descriptors
+    let mutable linkTableCapacity = code.FunctionCount
+    let mutable ownsLinkTable = false
+    let oldLinkTables = ResizeArray<nativeint>()
+    let mutable externalFuncCount = 0
     let mutable bridge: CompiledFunc = null
+    let mutable extBridge: CompiledFunc = null
+    let externalArities = System.Collections.Generic.Dictionary<int, int>()
+    let extStubRegions = ResizeArray<Js.Asm.Memory.DualMappedRegion>()
+    let mutable requiredArgumentSlots = code.ArgumentSlots
+    let mutable currentActiveArgsSlots = 0
+    let mutable extArgsPtr = nativeint 0
+    let mutable extArgsSlots = 0
+    let oldExtArgs = ResizeArray<nativeint>()
     let mutable currentBacking = noBacking
     let mutable callbackError: exn = null
     let mutable active = 0
     let mutable disposed = false
     let lengthSlot () = context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset
-    let currentBytes () = Marshal.ReadInt64(lengthSlot ())
-    let checkBorrowedMemory (words: nativeint) length expected =
-        if code.ExportedMemoryBytes.IsNone then invalidOp "Only exported memory can use borrowed storage"
-        if int64 length <> expected then invalidArg (nameof length) "Incorrect Wasm memory backing length"
-        if words = 0n && length <> 0 then nullArg (nameof words)
+    let checkBorrowedMemory (words: nativeint) length =
+        let mem = memory.Value
+        if mem.Shared then
+            if words <> mem.SharedDataPtr || length < 0 || int64 length > mem.ByteLength then
+                invalidArg (nameof length) "Incorrect shared Wasm memory backing"
+        else
+            if int64 length <> mem.ByteLength then invalidArg (nameof length) "Incorrect Wasm memory backing length"
+            if words = 0n && length <> 0 then nullArg (nameof words)
     let memorySlot () = context + nativeint InstanceLayout.MemoryOffset
+    let sharedLengthSlot () = context + nativeint InstanceLayout.SharedLengthPtrOffset
     let bindBacking () =
         match currentBacking () with
         | ValueNone when not borrowed -> ()
+        | ValueNone when borrowed && memory.Value.Shared ->
+            let mem = memory.Value
+            Marshal.WriteInt64(lengthSlot (), mem.ByteLength)
+            Marshal.WriteInt64(memorySlot (), int64 mem.SharedDataPtr)
+            Marshal.WriteInt64(sharedLengthSlot (), int64 mem.SharedLengthPtr)
         | ValueSome(struct (words, length)) when borrowed ->
-            checkBorrowedMemory words length (currentBytes ())
-            Marshal.WriteInt64(memorySlot (), int64 words)
+            checkBorrowedMemory words length
+            let mem = memory.Value
+            if mem.Shared then
+                Marshal.WriteInt64(lengthSlot (), mem.ByteLength)
+                Marshal.WriteInt64(memorySlot (), int64 mem.SharedDataPtr)
+                Marshal.WriteInt64(sharedLengthSlot (), int64 mem.SharedLengthPtr)
+            else
+                // A sibling may have grown the memory since entry or during an import.
+                Marshal.WriteInt64(lengthSlot (), int64 length)
+                Marshal.WriteInt64(memorySlot (), int64 words)
         | _ -> invalidOp "Wasm instance backing does not match invocation"
 
     // The stack slots referenced by this context belong to the current entry.
@@ -1393,10 +1745,8 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             let args = Marshal.ReadIntPtr(ctx, InstanceLayout.ArgsOffset)
             let index = int (Marshal.ReadInt64(args))
             let arity =
-                if index = -1 && code.UsesExportedMemoryGrow then 1
-                else
-                    let struct (_, _, signature) = code.ImportAt(index)
-                    signature.Arity
+                if index = -1 && code.UsesHostMemoryGrow then 1
+                else (code.ImportSignature index).Arity
             let argv = if arity = 0 then Array.empty else Array.zeroCreate<int64> arity
             for i = 0 to arity - 1 do
                 argv.[i] <- Marshal.ReadInt64(args, (i + 1) * 8)
@@ -1414,74 +1764,246 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             Marshal.WriteInt32(Marshal.ReadIntPtr(ctx, InstanceLayout.TrapOffset), int TrapReason.ImportFailure)
             0L
 
+    let invokeExternalTable (host: int -> int64[] -> int64) (ctx: nativeint) =
+        try
+            let args = Marshal.ReadIntPtr(ctx, InstanceLayout.ArgsOffset)
+            let callbackIdx = int (Marshal.ReadInt64(args))
+            let arity =
+                match externalArities.TryGetValue callbackIdx with
+                | true, n -> n
+                | false, _ -> invalidOp "Invalid external table callback index"
+            let argv = if arity = 0 then Array.empty else Array.zeroCreate<int64> arity
+            for i = 0 to arity - 1 do
+                argv.[i] <- Marshal.ReadInt64(args, (i + 1) * 8)
+            if borrowed then Marshal.WriteInt64(memorySlot (), 0L)
+            let parent = ImportChain.Context
+            let previousDepth = Marshal.ReadInt64(ctx, InstanceLayout.DepthOffset)
+            ImportChain.Context <- ctx
+            try
+                let result = host callbackIdx argv
+                bindBacking ()
+                result
+            finally
+                ImportChain.Context <- parent
+                Marshal.WriteInt64(ctx, InstanceLayout.DepthOffset, previousDepth)
+        with error ->
+            callbackError <- error
+            Marshal.WriteInt32(Marshal.ReadIntPtr(ctx, InstanceLayout.TrapOffset), int TrapReason.ImportFailure)
+            0L
+
     let release () =
         bridge <- null
-        LinearMemory.release ownedMemory code.OwnedMemoryBytes
+        extBridge <- null
+        if context <> 0n then bulkDataSegments.TryRemove(context) |> ignore
+        if tablePtr <> 0n then Marshal.FreeHGlobal tablePtr; tablePtr <- 0n
+        if ownsLinkTable && linkTablePtr <> 0n then Marshal.FreeHGlobal linkTablePtr; linkTablePtr <- 0n
+        for p in oldLinkTables do if p <> 0n then Marshal.FreeHGlobal p
+        oldLinkTables.Clear()
+        if extArgsPtr <> 0n then Marshal.FreeHGlobal extArgsPtr; extArgsPtr <- 0n
+        for p in oldExtArgs do if p <> 0n then Marshal.FreeHGlobal p
+        oldExtArgs.Clear()
+        for r in extStubRegions do (r :> System.IDisposable).Dispose()
+        extStubRegions.Clear()
+        match ownedShared with
+        | Some s -> releaseSharedBacking s
+        | None -> LinearMemory.release ownedMemory code.OwnedMemoryBytes
         if globals <> 0n then Marshal.FreeHGlobal globals
         Marshal.FreeHGlobal allocation
         code.Release()
 
     do
-        if code.ImportCount > 0 then
+        if code.FunctionImportCount > 0 then
             match callback with
             | Some host when not (isNull (box host)) -> bridge <- CompiledFunc(invokeImport host)
             | _ -> invalidArg (nameof callback) "WebAssembly function imports require a callback"
-        elif code.UsesExportedMemoryGrow then
+        elif code.UsesHostMemoryGrow then
             match callback with
             | Some host when not (isNull (box host)) -> bridge <- CompiledFunc(invokeImport host)
             | _ -> bridge <- CompiledFunc(fun _ -> -1L)
-        if not code.TableFits then raise (WasmTrap Trap.TableBounds)
-        if not code.DataFits then raise (WasmTrap Trap.OutOfBounds)
+        match code.ImportedMemory, memory with
+        | Some required, Some supplied when supplied.Matches required -> ()
+        | Some _, _ -> invalidArg (nameof memory) "Missing or incompatible Wasm memory import"
+        | None, Some _ when code.DefinedExportMemory.IsNone -> invalidArg (nameof memory) "Unexpected Wasm memory"
+        | _ -> ()
         match initialBacking with
-        | ValueSome(struct (words, length)) -> checkBorrowedMemory words length code.InitialMemoryBytes
+        | ValueSome(struct (words, length)) -> checkBorrowedMemory words length
         | ValueNone -> ()
+        if not code.TableFits then raise (WasmTrap Trap.TableBounds)
 
     do
         try
             allocation <- Marshal.AllocHGlobal(WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize)
             context <- allocation + nativeint WasmEngine.ToIR.InstanceLayout.PrefixSize
-            if not borrowed && code.OwnedMemoryBytes <> 0L then
-                // A zeroed reservation: growth only exposes a previously inaccessible suffix.
-                ownedMemory <- LinearMemory.reserve code.OwnedMemoryBytes
+            if not borrowed && (code.OwnedMemoryBytes <> 0L || code.IsSharedMemory) then
+                if code.IsSharedMemory then
+                    let s = allocateSharedBacking (int (code.InitialMemoryBytes >>> 16)) (int (code.OwnedMemoryBytes >>> 16))
+                    ownedShared <- Some s
+                    ownedMemory <- s.DataPtr
+                    sharedLengthPtr <- s.LengthPtr
+                else
+                    // A zeroed reservation: growth only exposes a previously inaccessible suffix.
+                    ownedMemory <- LinearMemory.reserve code.OwnedMemoryBytes
+            elif borrowed && memory.Value.Shared then
+                sharedLengthPtr <- memory.Value.SharedLengthPtr
             if code.InitialGlobals.Length <> 0 then
                 globals <- Marshal.AllocHGlobal(code.InitialGlobals.Length * 8)
             NativeMemory.Clear(allocation.ToPointer(), unativeint (WasmEngine.ToIR.InstanceLayout.PrefixSize + contextSize + heapSize))
             for i = 0 to code.InitialGlobals.Length - 1 do
                 Marshal.WriteInt64(globals + nativeint (i * 8), code.InitialGlobals.[i])
-            let dest =
-                if code.ExportedMemoryBytes.IsSome then
-                    match initialBacking with ValueSome(struct (p, _)) -> p | ValueNone -> ownedMemory
-                else
-                    ownedMemory
+            let struct (dest, length) =
+                match initialBacking with
+                | ValueSome(struct (p, n)) -> struct (p, int64 n)
+                | ValueNone -> struct (ownedMemory, code.InitialMemoryBytes)
+            // Each active segment checks its whole range before writing. On a
+            // later trap earlier segments remain visible in an imported memory.
             for offset, payload in code.InitialData do
-                if payload.Length <> 0 then
-                    Marshal.Copy(payload, 0, dest + nativeint offset, payload.Length)
+                if offset + uint64 payload.Length > uint64 length then raise (WasmTrap Trap.OutOfBounds)
+                if payload.Length <> 0 then Marshal.Copy(payload, 0, dest + nativeint offset, payload.Length)
             let heap = context + nativeint contextSize
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocPtr, int64 heap)
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.AllocEnd, int64 (heap + nativeint heapSize))
             Marshal.WriteInt64(context + nativeint Js.IR.JitConvention.Context.HeapBase, int64 heap)
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.MemoryOffset, int64 ownedMemory)
-            Marshal.WriteInt64(lengthSlot (), int64 code.InitialMemoryBytes)
+            Marshal.WriteInt64(lengthSlot (), length)
+            Marshal.WriteIntPtr(context, InstanceLayout.AtomicBridgeOffset, atomicBridgePtr)
+            Marshal.WriteIntPtr(context, InstanceLayout.BulkBridgeOffset, bulkBridgePtr)
+            Marshal.WriteInt64(sharedLengthSlot (), int64 sharedLengthPtr)
+            if code.HasPassiveData then
+                bulkDataSegments.[context] <- Array.copy code.PassiveData
             if not (isNull bridge) then
                 Marshal.WriteIntPtr(context, InstanceLayout.ImportBridgeOffset, Marshal.GetFunctionPointerForDelegate(bridge))
+            match externalCallback with
+            | Some host when not (isNull (box host)) ->
+                extBridge <- CompiledFunc(invokeExternalTable host)
+                Marshal.WriteIntPtr(context, InstanceLayout.ExternalTableBridgeOffset, Marshal.GetFunctionPointerForDelegate(extBridge))
+            | _ -> ()
+            match code.InitialTable with
+            | Some slots ->
+                tableLength <- slots.Length
+                if slots.Length > 0 then
+                    tablePtr <- Marshal.AllocHGlobal(slots.Length * 4)
+                    Marshal.Copy(slots, 0, tablePtr, slots.Length)
+            | None -> ()
             Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.GlobalsOffset, int64 globals)
-            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TableOffset, int64 code.TablePointer)
-            Marshal.WriteIntPtr(context, InstanceLayout.LinkTableOffset, code.Descriptors)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TableOffset, int64 tablePtr)
+            Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TableLengthOffset, int64 tableLength)
+            Marshal.WriteIntPtr(context, InstanceLayout.LinkTableOffset, linkTablePtr)
             // Zero for a module that never opted in (the allocation starts
             // cleared), so opted-out baseline code is byte-identical.
             if code.HotEnabled then
                 Marshal.WriteInt64(context + nativeint TierUp.HotOffset, code.TierTablePointer)
                 Marshal.WriteInt64(context + nativeint TierUp.HotHookOffset, code.TierHookAddress)
         with _ ->
+            if context <> 0n then bulkDataSegments.TryRemove(context) |> ignore
+            if tablePtr <> nativeint 0 then Marshal.FreeHGlobal tablePtr
             if globals <> nativeint 0 then Marshal.FreeHGlobal globals
-            LinearMemory.release ownedMemory code.OwnedMemoryBytes
+            match ownedShared with
+            | Some s -> releaseSharedBacking s
+            | None -> LinearMemory.release ownedMemory code.OwnedMemoryBytes
             if allocation <> nativeint 0 then Marshal.FreeHGlobal allocation
             reraise()
 
     member _.Exports = Array.copy code.Exports
     member _.CallableSignature(index: int) = code.CallableSignature index
-    member _.TableLength = code.TableLength
-    member _.TableFunction(index: int) = code.TableFunction index
+    member _.TableLength =
+        lock sync (fun () ->
+            if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
+            tableLength)
+    member _.TableFunction(index: int) =
+        lock sync (fun () ->
+            if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
+            if uint index >= uint tableLength then raise (WasmTrap Trap.TableBounds)
+            let slot = Marshal.ReadInt32(tablePtr, index * 4)
+            if slot < 0 || slot >= code.FunctionCount then -1 else slot)
+    member _.TableGrow(delta: int) : int =
+        lock sync (fun () ->
+            if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
+            if not code.HasTable then -1
+            else
+                let effectiveMax = min MaxTableSize (defaultArg code.TableMax MaxTableSize)
+                if delta < 0 || uint64 tableLength + uint64 delta > uint64 effectiveMax then -1
+                elif delta = 0 then tableLength
+                else
+                    let oldLen = tableLength
+                    let newLen = oldLen + delta
+                    let newPtr = Marshal.AllocHGlobal(newLen * 4)
+                    if oldLen > 0 && tablePtr <> 0n then
+                        Buffer.MemoryCopy(tablePtr.ToPointer(), newPtr.ToPointer(), uint64 newLen * 4UL, uint64 oldLen * 4UL)
+                    for i = oldLen to newLen - 1 do
+                        Marshal.WriteInt32(newPtr, i * 4, -1)
+                    let oldPtr = tablePtr
+                    tablePtr <- newPtr
+                    tableLength <- newLen
+                    Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TableOffset, int64 tablePtr)
+                    Marshal.WriteInt64(context + nativeint WasmEngine.ToIR.InstanceLayout.TableLengthOffset, int64 tableLength)
+                    if oldPtr <> 0n then Marshal.FreeHGlobal oldPtr
+                    oldLen)
+    member _.TableSetLocal(slot: int, funcIndex: int) : int =
+        lock sync (fun () ->
+            if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
+            if uint slot >= uint tableLength then -7
+            elif funcIndex <> -1 && uint funcIndex >= uint code.FunctionCount then -1
+            else
+                Marshal.WriteInt32(tablePtr, slot * 4, funcIndex)
+                0)
+    member _.AddExternalTableFunction(paramTypes: Wasm.ValType[], resultType: Wasm.ValType voption, callbackIndex: int) : int =
+        lock sync (fun () ->
+            if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
+            if isNull extBridge then invalidOp "External table functions require an externalCallback on the instance"
+            if isNull paramTypes then nullArg (nameof paramTypes)
+            if callbackIndex < 0 then invalidArg (nameof callbackIndex) "callbackIndex must be non-negative"
+            let canonicalTypeId = code.FindCanonicalTypeId(paramTypes, resultType)
+            let neededSlots = paramTypes.Length + 1
+            if neededSlots > requiredArgumentSlots then
+                requiredArgumentSlots <- neededSlots
+            if active > 0 && requiredArgumentSlots > currentActiveArgsSlots then
+                let newArgsPtr = Marshal.AllocHGlobal(requiredArgumentSlots * 8)
+                if extArgsPtr <> 0n then oldExtArgs.Add extArgsPtr
+                extArgsPtr <- newArgsPtr
+                extArgsSlots <- requiredArgumentSlots
+                currentActiveArgsSlots <- requiredArgumentSlots
+                Marshal.WriteIntPtr(context, InstanceLayout.ArgsOffset, extArgsPtr)
+            let charge = 1 + paramTypes.Length
+            let stubBytes = WasmEngine.Baseline.emitExternalTableStub charge callbackIndex paramTypes resultType
+            let region =
+                if extStubRegions.Count > 0 then
+                    let last = extStubRegions.[extStubRegions.Count - 1]
+                    if last.Position + stubBytes.Length <= last.Size then last
+                    else
+                        let r = new Js.Asm.Memory.DualMappedRegion(max 4096 stubBytes.Length)
+                        extStubRegions.Add r
+                        r
+                else
+                    let r = new Js.Asm.Memory.DualMappedRegion(max 4096 stubBytes.Length)
+                    extStubRegions.Add r
+                    r
+            let stubAddr = region.Write stubBytes
+            let descIdx = code.FunctionCount + externalFuncCount
+            if not ownsLinkTable || descIdx >= linkTableCapacity then
+                let newCap = max (max 8 (linkTableCapacity * 2)) (descIdx + 1)
+                let newLinkPtr = Marshal.AllocHGlobal(newCap * 16)
+                if descIdx > 0 && linkTablePtr <> 0n then
+                    Buffer.MemoryCopy(linkTablePtr.ToPointer(), newLinkPtr.ToPointer(), uint64 newCap * 16UL, uint64 descIdx * 16UL)
+                if ownsLinkTable && linkTablePtr <> 0n then
+                    oldLinkTables.Add linkTablePtr
+                linkTablePtr <- newLinkPtr
+                linkTableCapacity <- newCap
+                ownsLinkTable <- true
+                Marshal.WriteIntPtr(context, InstanceLayout.LinkTableOffset, linkTablePtr)
+            Marshal.WriteIntPtr(linkTablePtr, descIdx * 16, stubAddr)
+            Marshal.WriteInt64(linkTablePtr, descIdx * 16 + 8, int64 canonicalTypeId)
+            externalArities.[callbackIndex] <- paramTypes.Length
+            externalFuncCount <- externalFuncCount + 1
+            descIdx)
+    member _.TableSetExternal(slot: int, descIdx: int) : int =
+        lock sync (fun () ->
+            if disposed then raise (System.ObjectDisposedException(nameof ValidatedInstance))
+            if uint slot >= uint tableLength then -7
+            elif descIdx < code.FunctionCount || descIdx >= code.FunctionCount + externalFuncCount then -1
+            else
+                Marshal.WriteInt32(tablePtr, slot * 4, descIdx)
+                0)
+    member _.HasExternalTable = externalFuncCount > 0
     member _.TierUpMode = code.TierUpMode
     member _.TierPublicationCount = code.TierPublicationCount
     member _.TierCallEntryCount(functionIndex: int) = code.TierCallEntryCount functionIndex
@@ -1491,29 +2013,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
     member _.TierCallAttempted(functionIndex: int) = code.TierCallAttempted functionIndex
     member _.TierBackedgeAttempted(ordinal: int) = code.TierBackedgeAttempted ordinal
 
-    /// Preflight before allocating a JS replacement. Only the checked logical size
-    /// is shared with native code; neither a JS object nor a payload address is retained.
-    member _.BorrowedGrowTarget(deltaPages: int) =
-        lock sync (fun () ->
-            if disposed || not borrowed then -1
-            else
-                let pages = int (currentBytes () >>> 16)
-                if deltaPages < 0 || int64 deltaPages > (code.MemoryCapacityBytes >>> 16) - int64 pages then -1
-                else pages + deltaPages)
-
-    /// Both pointers are freshly borrowed raw byte payloads (one byte per byte).
-    /// A fresh buffer's suffix already reads as zero. Even grow(0) copies to a
-    /// different backing; do not replay active data segments over user writes.
-    member _.ReplaceBorrowedMemory(oldWords: nativeint, oldLength: int, newWords: nativeint, newLength: int) =
-        lock sync (fun () ->
-            if disposed || not borrowed || int64 oldLength <> currentBytes () || newLength < oldLength
-               || int64 newLength > code.MemoryCapacityBytes || (newLength &&& 65535) <> 0
-               || oldWords = newWords || (oldLength <> 0 && oldWords = 0n) || (newLength <> 0 && newWords = 0n) then -1
-            else
-                if oldLength <> 0 then
-                    NativeMemory.Copy(oldWords.ToPointer(), newWords.ToPointer(), unativeint oldLength)
-                Marshal.WriteInt64(lengthSlot (), int64 newLength)
-                oldLength >>> 16)
+    member _.BorrowedMemory = memory
 
     /// Resolve the current backing on entry and again after every host call.
     /// No address from a suspended native activation is ever restored.
@@ -1527,7 +2027,8 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 invalidArg (nameof values) "Incorrect WebAssembly function arity"
             // Both host dispatch and lowered imports use this invocation's
             // bounded scratch area. A nested entry cannot overwrite its caller.
-            let trap = NativePtr.stackalloc<int64> (1 + code.ArgumentSlots) |> NativePtr.toNativeInt
+            let slotCount = requiredArgumentSlots
+            let trap = NativePtr.stackalloc<int64> (1 + slotCount) |> NativePtr.toNativeInt
             let args = trap + 8n
             Marshal.WriteInt64(args, int64 index)
             Marshal.Copy(values, 0, args + 8n, values.Length)
@@ -1536,6 +2037,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             let previousArgs = Marshal.ReadIntPtr(context, InstanceLayout.ArgsOffset)
             let previousTrap = Marshal.ReadIntPtr(context, InstanceLayout.TrapOffset)
             let previousDepth = Marshal.ReadInt64(context, InstanceLayout.DepthOffset)
+            let previousActiveArgsSlots = currentActiveArgsSlots
             let previousRefresh = currentBacking
             let previousError = callbackError
             let budget = if parent = 0n then DocumentBudget.Current else null
@@ -1560,6 +2062,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 inheritSlot InstanceLayout.DepthOffset
             Marshal.WriteIntPtr(context, InstanceLayout.ArgsOffset, args)
             Marshal.WriteIntPtr(context, InstanceLayout.TrapOffset, trap)
+            currentActiveArgsSlots <- slotCount
             callbackError <- null
             currentBacking <- refresh
             active <- active + 1
@@ -1567,6 +2070,7 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 bindBacking ()
                 let result = (code.Entry index).Invoke(context)
                 System.GC.KeepAlive(bridge)
+                System.GC.KeepAlive(extBridge)
                 if not (isNull callbackError) then
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(callbackError)
                 checkTrap (Marshal.ReadInt64(trap))
@@ -1582,7 +2086,12 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
                 elif not (isNull budget) then
                     budget.Return(Marshal.ReadInt64(context, InstanceLayout.FuelOffset), Marshal.ReadInt64(context, InstanceLayout.WorkOffset))
                 Marshal.WriteInt64(context, InstanceLayout.DepthOffset, previousDepth)
-                Marshal.WriteIntPtr(context, InstanceLayout.ArgsOffset, previousArgs)
+                currentActiveArgsSlots <- previousActiveArgsSlots
+                if previousArgs <> 0n && extArgsPtr <> 0n && previousActiveArgsSlots < extArgsSlots then
+                    Marshal.WriteIntPtr(context, InstanceLayout.ArgsOffset, extArgsPtr)
+                    currentActiveArgsSlots <- extArgsSlots
+                else
+                    Marshal.WriteIntPtr(context, InstanceLayout.ArgsOffset, previousArgs)
                 Marshal.WriteIntPtr(context, InstanceLayout.TrapOffset, previousTrap)
                 if borrowed then Marshal.WriteInt64(memorySlot (), 0L)
                 currentBacking <- previousRefresh
@@ -1592,9 +2101,10 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
 
     member this.Invoke(index: int, values: int64[]) = this.Invoke(index, values, noBacking)
 
-    /// words points to byteLength consecutive int32 slots, one per logical Wasm byte.
+    /// words points to byteLength consecutive bytes.
     member this.Invoke(index: int, values: int64[], words: nativeint, byteLength: int) =
-        if code.ImportCount <> 0 then invalidOp "Imported calls require a refreshable Wasm memory backing"
+        if code.FunctionImportCount <> 0 || code.UsesHostMemoryGrow then
+            invalidOp "Host calls require a refreshable Wasm memory backing"
         this.Invoke(index, values, fun () -> ValueSome(struct (words, byteLength)))
 
     interface System.IDisposable with
@@ -1617,9 +2127,11 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
         let module' = WasmEngine.Validation.moduleAst validated
         let types = List.toArray module'.Types
         let initialMemoryBytes =
-            match module'.Memories with
-            | [] -> 0L
-            | memory :: _ -> int64 memory.Min * 65536L
+            match validated.Memory with
+            | None -> 0L
+            | Some memory -> int64 memory.Min * 65536L
+        let hostMemory = if validated.HostMemory then validated.Memory else None
+        let usesHostMemoryGrow = validated.HostMemory && validated.UsesMemoryGrow && not validated.IsSharedMemory
         let exports = WasmEngine.Validation.exports validated
         let imports =
             module'.Imports
@@ -1627,12 +2139,14 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                 match import.Desc with
                 | Wasm.ImportFunc typeIndex ->
                     let signature = types.[typeIndex]
-                    struct (import.Module, import.Name, WasmEngine.Validation.boundarySignature signature)
-                | _ -> invalidOp "Validated WebAssembly import is not a function")
+                    struct (import.Module, import.Name, ValueSome (WasmEngine.Validation.boundarySignature signature))
+                | Wasm.ImportMem _ -> struct (import.Module, import.Name, ValueNone)
+                | _ -> invalidOp "Unexpected validated import")
             |> List.toArray
-        let memoryCapacityBytes =
-            if validated.UsesMemoryGrow || Array.exists (function ExportDescriptor.Memory _ -> true | _ -> false) exports
-            then int64 (memoryMaxPages validated) * 65536L
+        let ownedMemoryBytes =
+            if validated.MemoryImportIndex >= 0 then 0L
+            elif validated.IsSharedMemory then int64 (memoryMaxPages validated) * 65536L
+            elif validated.UsesMemoryGrow && not validated.HostMemory then int64 (memoryMaxPages validated) * 65536L
             else initialMemoryBytes
         let initialGlobals =
             module'.Globals
@@ -1643,10 +2157,18 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
             |> List.toArray
         let initialData =
             module'.Data
+            |> List.choose (fun segment ->
+                match segment.Offset with
+                | Some [Wasm.I32Const offset] -> Some (uint64 (uint32 offset), segment.Init)
+                | Some _ -> invalidOp "Validated WebAssembly data has an unsupported offset"
+                | None -> None)
+            |> List.toArray
+        let passiveData =
+            module'.Data
             |> List.map (fun segment ->
                 match segment.Offset with
-                | [Wasm.I32Const offset] -> uint64 (uint32 offset), segment.Init
-                | _ -> invalidOp "Validated WebAssembly data has an unsupported offset")
+                | None -> Some segment.Init
+                | Some _ -> None)
             |> List.toArray
         let typeIds = unitTypeIds types module'
         // WASM_TIER overrides; otherwise a page starts on the baseline tier,
@@ -1705,9 +2227,9 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                 | None ->
                     // Import units call the same hand-assembled trampoline as
                     // the checked tier, so materialize it only when this module
-                    // has imports or exported memory.grow. The lazy keeps its region alive.
+                    // has function imports or host memory.grow.
                     let importAddr =
-                        if module'.Imports.IsEmpty && not (validated.UsesMemoryGrow && Array.exists (function ExportDescriptor.Memory _ -> true | _ -> false) exports) then 0L
+                        if imports.Length = (if validated.MemoryImportIndex >= 0 then 1 else 0) && not usesHostMemoryGrow then 0L
                         else
                             let _, _, _, bridge = checkedBuiltins.Value
                             bridge
@@ -1756,9 +2278,12 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                     Marshal.WriteInt64(descriptors, i * 16 + 8, int64 typeIds.[i])
                     if exposed then
                         entries.[i] <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(baseAddr + nativeint main)
-            CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, imports, validated.UsesMemoryGrow,
-                         initialMemoryBytes, memoryCapacityBytes, initialGlobals, initialData,
-                         WasmEngine.Validation.initialTable validated, tierLabel,
+            let hasTable = not module'.Tables.IsEmpty
+            let tableMax = match module'.Tables with t :: _ -> t.Limits.Max | [] -> None
+            CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, types, canonicalTypeIds types, imports,
+                         validated.MemoryImportIndex, hostMemory, validated.IsSharedMemory, usesHostMemoryGrow,
+                         initialMemoryBytes, ownedMemoryBytes, initialGlobals, initialData, passiveData,
+                         WasmEngine.Validation.initialTable validated, hasTable, tableMax, tierLabel,
                          sites, hot, (if hot.IsSome then Some validated else None),
                          argumentReserve, size, policy, perCallStackBytes)
         with _ ->
@@ -1779,9 +2304,14 @@ type CompiledModule internal (code: CompiledCode) =
     member _.ExportAt(index: int) = code.Exports.[index]
     member _.ImportCount = code.ImportCount
     member _.ImportAt(index: int) = code.ImportAt(index)
-    member _.ExportedMemoryBytes = code.ExportedMemoryBytes
-    member _.UsesExportedMemoryGrow = code.UsesExportedMemoryGrow
+    member _.FunctionImportCount = code.FunctionImportCount
+    member _.DefinedExportMemory = code.DefinedExportMemory
+    member _.ImportedMemory = code.ImportedMemory
+    member _.IsSharedMemory = code.IsSharedMemory
+    member _.UsesHostMemoryGrow = code.UsesHostMemoryGrow
     member _.OwnedMemoryBytes = code.OwnedMemoryBytes
+    member _.HasTable = code.HasTable
+    member _.TableMax = code.TableMax
     member _.TierUpMode = code.TierUpMode
     member _.TierPublicationCount = code.TierPublicationCount
     member _.TierCallEntryCount(functionIndex: int) = code.TierCallEntryCount functionIndex
@@ -1791,24 +2321,36 @@ type CompiledModule internal (code: CompiledCode) =
     member _.TierCallAttempted(functionIndex: int) = code.TierCallAttempted functionIndex
     member _.TierBackedgeAttempted(ordinal: int) = code.TierBackedgeAttempted ordinal
 
-    member private _.InstantiateCore(backing, callback) : ValidatedInstance =
+    member private _.InstantiateCore(backing, memory, callback, externalCallback) : ValidatedInstance =
         lock sync (fun () ->
             if disposed then raise (System.ObjectDisposedException(nameof CompiledModule))
             code.AddReference()
-            try new ValidatedInstance(code, backing, callback)
+            try new ValidatedInstance(code, backing, memory, callback, externalCallback)
             with _ ->
                 code.Release()
                 reraise())
 
-    member this.Instantiate() = this.InstantiateCore(ValueNone, None)
-    member this.Instantiate(callback: int -> int64[] -> int64) = this.InstantiateCore(ValueNone, Some callback)
+    member this.Instantiate() = this.InstantiateCore(ValueNone, None, None, None)
+    member this.Instantiate(callback: int -> int64[] -> int64) = this.InstantiateCore(ValueNone, None, Some callback, None)
+    member this.Instantiate(callback: (int -> int64[] -> int64) option, externalCallback: (int -> int64[] -> int64) option) =
+        this.InstantiateCore(ValueNone, None, callback, externalCallback)
 
-    /// Initialize active segments in a fresh, zeroed JS backing store. byteLength
-    /// is the number of int32 slots, not the physical size of the allocation.
-    member this.Instantiate(words: nativeint, byteLength: int) =
-        this.InstantiateCore(ValueSome(struct (words, byteLength)), None)
-    member this.Instantiate(words: nativeint, byteLength: int, callback: int -> int64[] -> int64) =
-        this.InstantiateCore(ValueSome(struct (words, byteLength)), Some callback)
+    /// Instantiate with a shared BorrowedMemory (either for an imported shared
+    /// memory or to adopt an exported shared memory).
+    member this.Instantiate(sharedMemory: BorrowedMemory, ?callback: int -> int64[] -> int64, ?externalCallback: int -> int64[] -> int64) =
+        if not sharedMemory.Shared then invalidArg (nameof sharedMemory) "Expected a shared Wasm memory"
+        this.InstantiateCore(ValueSome(struct (sharedMemory.SharedDataPtr, int sharedMemory.ByteLength)), Some sharedMemory, callback, externalCallback)
+
+    /// A fresh export gets a new identity. Importers must supply the existing
+    /// identity with a freshly borrowed address, never a copy of its contents.
+    member this.Instantiate(words: nativeint, byteLength: int, ?callback: int -> int64[] -> int64, ?importedMemory: BorrowedMemory, ?externalCallback: int -> int64[] -> int64) =
+        let memory =
+            match importedMemory, code.DefinedExportMemory with
+            | None, Some limits -> Some (BorrowedMemory limits)
+            | Some _, Some _ -> invalidArg (nameof importedMemory) "Cannot replace a defined memory"
+            | _ -> importedMemory
+        if memory.IsNone then invalidArg (nameof words) "No Wasm memory to bind"
+        this.InstantiateCore(ValueSome(struct (words, byteLength)), memory, callback, externalCallback)
 
     interface System.IDisposable with
         member _.Dispose() =
@@ -1956,8 +2498,11 @@ let getFuncTypes (wasmBytes: byte[]) : Map<int, Wasm.FuncType> =
 let getMemoryPages (wasmBytes: byte[]) : int =
     let wasmModule = parse wasmBytes
     match wasmModule.Memories with
-    | [] -> 0
     | mem :: _ -> mem.Min
+    | [] ->
+        wasmModule.Imports
+        |> List.tryPick (fun import -> match import.Desc with Wasm.ImportMem mem -> Some mem.Min | _ -> None)
+        |> Option.defaultValue 0
 
 /// Compile WASM file to executable function
 let compileWasmFile (jit: JitCompiler) (path: string) (memPtr: int64) : CompiledFunc =

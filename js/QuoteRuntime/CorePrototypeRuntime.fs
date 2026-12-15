@@ -50,6 +50,21 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
                     JsHeap.concat
                         (JsHeap.concat (JsHeap.stringLiteral "[object ") tag)
                         (JsHeap.stringLiteral "]")
+                elif not (isUndefinedOrNull (JsHeap.proxyTarget thisArg)) then
+                    let mutable target = thisArg
+                    let mutable next = JsHeap.proxyTarget target
+                    let mutable steps = 0L
+                    while not (isUndefinedOrNull next) && steps < 1024L do
+                        target <- next
+                        next <- JsHeap.proxyTarget target
+                        steps <- steps + 1L
+                    if JsHeap.kind target = JsHeap.ValueKind.array
+                       && JsHeap.hiddenGet target JsHeap.HiddenSlot.argumentsObject <> JsHeap.int 1L then
+                        JsHeap.stringLiteral "[object Array]"
+                    elif JsHeap.kind target = JsHeap.ValueKind.function_ then
+                        JsHeap.stringLiteral "[object Function]"
+                    else
+                        JsHeap.objectToStringTag thisArg
                 else
                     JsHeap.objectToStringTag thisArg
             else

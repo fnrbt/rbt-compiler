@@ -245,6 +245,7 @@ let pack : Backend.LanguagePack =
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt []
                   Result = BuiltinMetadata.ResultIsNonRoot }
+              "for_in_present", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "coerce_toPrimitive", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               // The value operations of `++` / `--` (Builtins createCoercionBuiltins).
               "to_numeric", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
@@ -288,6 +289,7 @@ let pack : Backend.LanguagePack =
               "js_strict_set_check", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "baseline_named_set_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "reflect_get", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
+              "reflect_set_result", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_by_val_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_inherited", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsNonRoot
               "fn_meta_live", bigIntBuiltin [0;2] BuiltinMetadata.ResultIsRoot

@@ -1257,7 +1257,7 @@ let testImportDifferential () =
                 [ { Module = "e"; Name = "h"; Desc = ImportFunc 0 }
                   { Module = "e"; Name = "s"; Desc = ImportFunc 1 } ]
             Functions = [ 0; 0; 2; 2; 2; 2; 3 ]
-            Tables = [ { ElemType = 0x70uy; Limits = { Min = 2; Max = None } } ]
+            Tables = [ { ElemType = 0x70uy; Limits = { Min = 2; Max = None; Shared = false } } ]
             Elements = [ { TableIdx = 0; Offset = [ I32Const 0 ]; FuncIdxs = [ 0; 1 ] } ]
             Globals = [ { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] } ]
             Code =
@@ -1509,7 +1509,7 @@ let testStateDifferential () =
           ("highOffsetLoad", ExportFunc 15) ]
     // Exported memory is a JS raw byte block with one raw byte per byte.
     let exportedMemory =
-        stateModule memoryTypes (memoryBodies @ addressBodies) [] [ { Min = 1; Max = Some 2 } ]
+        stateModule memoryTypes (memoryBodies @ addressBodies) [] [ { Min = 1; Max = Some 2; Shared = false } ]
             ([ ("m", ExportMem 0); ("n", ExportMem 0) ] @ memoryExports @ addressExports)
     bothTiers "exported memory" exportedMemory (fun tier module' ->
         let len = 65536
@@ -1626,9 +1626,9 @@ let testStateDifferential () =
             // page. The native API models the same handoff explicitly.
             call 2 [| 5L; int64 (i32u 0x0A0B0C0Du) |] |> ignore
             assertEqual (tier + " grow preflight returns the target page count") 2
-                (instance.BorrowedGrowTarget 1)
+                (instance.BorrowedMemory.Value.GrowTarget 1)
             assertEqual (tier + " replace backing returns the old page count") 1
-                (instance.ReplaceBorrowedMemory(words, len, grown, 2 * len))
+                (instance.BorrowedMemory.Value.Replace(words, len, grown, 2 * len))
             assertEqual (tier + " grown backing preserves earlier bytes")
                 (int64 (i32u 0x0A0B0C0Du)) (callGrown 7 [| 5L |])
             assertEqual (tier + " memory.size tracks the JS-grown page count") 2L
@@ -1648,9 +1648,9 @@ let testStateDifferential () =
             assertEqual (tier + " no byte was written past the grown end") 0 (grownSlot 131072)
             assertEqual (tier + " nor the byte after that") 0 (grownSlot 131073)
             assertEqual (tier + " backing at capacity refuses another page") -1
-                (instance.BorrowedGrowTarget 1)
+                (instance.BorrowedMemory.Value.GrowTarget 1)
             assertEqual (tier + " oversized replacement is refused") -1
-                (instance.ReplaceBorrowedMemory(grown, 2 * len, words, 3 * len))
+                (instance.BorrowedMemory.Value.Replace(grown, 2 * len, words, 3 * len))
             assertEqual (tier + " refused replacement leaves memory.size unchanged") 2L
                 (callGrown 11 [||])
         finally
@@ -1664,7 +1664,7 @@ let testStateDifferential () =
             Types = [ { Params = []; Results = [] }; { Params = []; Results = [ I32 ] } ]
             Imports = [ { Module = "e"; Name = "move"; Desc = ImportFunc 0 } ]
             Functions = [ 1 ]
-            Memories = [ { Min = 1; Max = Some 1 } ]
+            Memories = [ { Min = 1; Max = Some 1; Shared = false } ]
             Code = [ { TypeIdx = 1; Locals = []
                        Body = [ I32Const 23; I32Load8U ma; Call 0
                                 I32Const 23; I32Load8U ma; I32Sub ] } ]
@@ -1694,6 +1694,56 @@ let testStateDifferential () =
             Marshal.FreeHGlobal before
             Marshal.FreeHGlobal after)
 
+    // The caller owns a 2..3 page memory. The module asks for 1..4, does
+    // not export it, and initializes the second page before the first call.
+    let importedMemory =
+        { emptyModule with
+            Types = [ { Params = []; Results = [ I32 ] }; { Params = [ I32 ]; Results = [ I32 ] } ]
+            Imports = [ { Module = "e"; Name = "m"; Desc = ImportMem { Min = 1; Max = Some 4; Shared = false } } ]
+            Functions = [ 0; 1; 1 ]
+            Code = [ { TypeIdx = 0; Locals = []; Body = [ MemorySize ] }
+                     { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; MemoryGrow ] }
+                     { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; I32Load8U ma ] } ]
+            Data = [ { MemIdx = 0; Offset = Some [ I32Const 65536 ]; Init = [| 42uy |] } ]
+            Exports = [ { Name = "size"; Desc = ExportFunc 0 }
+                        { Name = "grow"; Desc = ExportFunc 1 }
+                        { Name = "read"; Desc = ExportFunc 2 } ] }
+        |> generate
+    bothTiers "imported memory" importedMemory (fun tier module' ->
+        let memory = WasmCompile.BorrowedMemory { Min = 2; Max = Some 3; Shared = false }
+        let before = Marshal.AllocHGlobal (2 * 65536)
+        let after = Marshal.AllocHGlobal (3 * 65536)
+        try
+            NativeMemory.Clear(before.ToPointer(), unativeint (2 * 65536))
+            NativeMemory.Clear(after.ToPointer(), unativeint (3 * 65536))
+            let mutable current = before
+            let refresh () = ValueSome(struct (current, int memory.ByteLength))
+            let grow index (args: int64[]) =
+                assertEqual (tier + " grow import") -1 index
+                let target = memory.GrowTarget(int args.[0])
+                if target < 0 then -1L
+                else
+                    let previous = memory.Replace(current, int memory.ByteLength, after, target * 65536)
+                    current <- after
+                    int64 previous
+            let bind () = module'.Instantiate(before, 2 * 65536, grow, importedMemory = memory)
+            use a = bind ()
+            assertEqual (tier + " data past the import minimum") 42L (a.Invoke(2, [| 65536L |], refresh))
+            Marshal.WriteByte(before, 65536, 13uy)
+            Marshal.WriteByte(before, 5, 17uy)
+            use b = bind ()
+            assertEqual (tier + " each instantiation applies its segments") 42L (a.Invoke(2, [| 65536L |], refresh))
+            assertEqual (tier + " unrelated bytes survive linking") 17L (b.Invoke(2, [| 5L |], refresh))
+            Marshal.WriteByte(before, 65536, 23uy)
+            assertEqual (tier + " imported grow returns actual size") 2L (a.Invoke(1, [| 1L |], refresh))
+            assertEqual (tier + " sibling sees new size") 3L (b.Invoke(0, [||], refresh))
+            assertEqual (tier + " sibling sees fresh suffix") 0L (b.Invoke(2, [| 131072L |], refresh))
+            assertEqual (tier + " imported grow keeps modified data") 23L (b.Invoke(2, [| 65536L |], refresh))
+            assertEqual (tier + " imported grow uses actual maximum") -1L (b.Invoke(1, [| 1L |], refresh))
+        finally
+            Marshal.FreeHGlobal before
+            Marshal.FreeHGlobal after)
+
     // Exercise wide tagged-byte accesses and intervening overlapping stores
     // within a single CPS invocation, alongside the shared narrow tier cases.
     let wideStoreMemory =
@@ -1715,7 +1765,7 @@ let testStateDifferential () =
                     LocalGet 0; I64Load ma ])
               (2, [ I32Const 0; If(BlockEmpty, [ LocalGet 0; I64Load ma; Drop ], [])
                     LocalGet 0; I64Load ma ]) ]
-            [] [ { Min = 1; Max = Some 1 } ]
+            [] [ { Min = 1; Max = Some 1; Shared = false } ]
             [ ("m", ExportMem 0); ("wide", ExportFunc 0); ("ordered", ExportFunc 1)
               ("load", ExportFunc 2); ("loadAfterStore", ExportFunc 3); ("store32", ExportFunc 4)
               ("writeThenRead", ExportFunc 5); ("rebind", ExportFunc 6); ("join", ExportFunc 7) ]
@@ -1854,7 +1904,7 @@ let testStateDifferential () =
     let growthExportsAll = memoryExports @ growthExports
     // memoryExports already exports "size" as function 11 ([ MemorySize ]).
     let privateMemory =
-        stateModule (memoryTypes @ [ growthType ]) growthBodiesAll [] [ { Min = 1; Max = Some 4 } ]
+        stateModule (memoryTypes @ [ growthType ]) growthBodiesAll [] [ { Min = 1; Max = Some 4; Shared = false } ]
             growthExportsAll
     // Both forced tiers reserve exactly the declared maximum.
     let validatedPrivateGrowth = validatedOrFail "private growth policy" privateMemory
@@ -2014,12 +2064,12 @@ let testStateDifferential () =
     let exportedGrowth =
         stateModule (memoryTypes @ [ growthType ])
             [ (2, [ MemorySize ]); (1, [ LocalGet 0; MemoryGrow ]) ]
-            [] [ { Min = 1; Max = Some 4 } ]
+            [] [ { Min = 1; Max = Some 4; Shared = false } ]
             [ ("m", ExportMem 0); ("size", ExportFunc 0); ("grow", ExportFunc 1) ]
     assertEqual "exported-grow fixture is structurally well typed" true
         (WasmEngine.Validation.isValidBinary exportedGrowth)
     bothTiers "exported-memory grow admitted" exportedGrowth (fun tier module' ->
-        assertEqual (tier + " exported grow flag") true module'.UsesExportedMemoryGrow
+        assertEqual (tier + " exported grow flag") true module'.UsesHostMemoryGrow
         use instance = module'.Instantiate()
         assertEqual (tier + " initial size is 1") 1L (instance.Invoke(0, [||]))
         assertEqual (tier + " unbacked native grow returns -1") -1L (instance.Invoke(1, [| 1L |])))
@@ -2028,7 +2078,7 @@ let testStateDifferential () =
     // pages pins the exact declared limit in both tiers, distinct from the
     // policy cap. One instance keeps the realm instance budget small.
     let declaredGrowth =
-        stateModule (memoryTypes @ [ growthType ]) growthBodiesAll [] [ { Min = 1; Max = Some 3 } ]
+        stateModule (memoryTypes @ [ growthType ]) growthBodiesAll [] [ { Min = 1; Max = Some 3; Shared = false } ]
             growthExportsAll
     let validatedDeclaredGrowth = validatedOrFail "declared growth limit" declaredGrowth
     assertEqual "declared max is used as the growth cap" 3
@@ -2062,7 +2112,7 @@ let testStateDifferential () =
             [ (0, [ LocalGet 0; I32Load ma ])
               (1, [ LocalGet 0; LocalGet 1; I32Store ma ])
               (2, [ I32Const 7 ]) ]
-            [] [ { Min = 0; Max = Some 0 } ]
+            [] [ { Min = 0; Max = Some 0; Shared = false } ]
             [ ("ld", ExportFunc 0); ("st", ExportFunc 1); ("seven", ExportFunc 2) ]
     bothTiers "zero-page memory" zeroPage (fun tier module' ->
         use instance = module'.Instantiate()
@@ -2091,7 +2141,7 @@ let private tableModule (types: (ValType list * ValType list) list)
         Functions = bodies |> List.map (fun (typeIndex, _, _) -> typeIndex)
         Code = [ for typeIndex, locals, body in bodies -> { TypeIdx = typeIndex; Locals = locals; Body = body } ]
         Globals = globals
-        Tables = [ { ElemType = 0x70uy; Limits = { Min = tableMin; Max = None } } ]
+        Tables = [ { ElemType = 0x70uy; Limits = { Min = tableMin; Max = None; Shared = false } } ]
         Elements = elements
         Exports = [ for exportName, desc in exports -> { Name = exportName; Desc = desc } ] }
     |> generate
@@ -2334,6 +2384,171 @@ let testTableDifferential () =
 
     printfn "PASS fixed tables and indirect calls (targets|dup|void|order|live|traps|counter|depth|work|table|instances|wide-edge)"
 
+let testDynamicTableDifferential () =
+    let compileTier tier name bytes =
+        withTier tier (fun () -> new WasmCompile.CompiledModule(validatedOrFail name bytes))
+    let bothTiers name bytes (run: string -> WasmCompile.CompiledModule -> unit) =
+        use cpsModule = compileTier "cps" name bytes
+        use baselineModule = compileTier "baseline" name bytes
+        assertEqual (name + " cps tier") "cps" cpsModule.CompilationTier
+        assertEqual (name + " baseline tier") "baseline" baselineModule.CompilationTier
+        run "cps" cpsModule
+        run "baseline" baselineModule
+
+    // 1. Dynamic table.grow & table.set (local + null) with explicit max limit.
+    let boundedTable =
+        { emptyModule with
+            Types =
+                [ { Params = [ I32; I32 ]; Results = [ I32 ] }
+                  { Params = [ I32; I32; I32 ]; Results = [ I32 ] } ]
+            Functions = [ 0; 0; 1 ]
+            Code =
+                [ { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; I32Add ] }
+                  { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; I32Sub ] }
+                  { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; LocalGet 1; LocalGet 2; CallIndirect(0, 0) ] } ]
+            Tables = [ { ElemType = 0x70uy; Limits = { Min = 1; Max = Some 3; Shared = false } } ]
+            Elements = [ { TableIdx = 0; Offset = [ I32Const 0 ]; FuncIdxs = [ 0 ] } ]
+            Exports = [ { Name = "callAt"; Desc = ExportFunc 2 }; { Name = "t"; Desc = ExportTable 0 } ] }
+        |> generate
+    bothTiers "dynamic table grow/set local" boundedTable (fun tier module' ->
+        assertEqual (tier + " table max") (Some 3) module'.TableMax
+        use first = module'.Instantiate()
+        use second = module'.Instantiate()
+        assertEqual (tier + " initial length") 1 first.TableLength
+        assertEqual (tier + " initial call slot 0") 15L (first.Invoke(2, [| 10L; 5L; 0L |]))
+        assertTrap (tier + " initial OOB slot 1") WasmCompile.Trap.TableBounds
+            (fun () -> first.Invoke(2, [| 10L; 5L; 1L |]) |> ignore)
+        assertEqual (tier + " grow(-1) rejected") -1 (first.TableGrow(-1))
+        assertEqual (tier + " grow(0) returns current") 1 (first.TableGrow(0))
+        assertEqual (tier + " grow(3) past max rejected") -1 (first.TableGrow(3))
+        assertEqual (tier + " length unchanged") 1 first.TableLength
+        assertEqual (tier + " grow(2) succeeds") 1 (first.TableGrow(2))
+        assertEqual (tier + " grown length") 3 first.TableLength
+        assertEqual (tier + " grow(1) at max rejected") -1 (first.TableGrow(1))
+        assertEqual (tier + " grown slot 1 is null") -1 (first.TableFunction(1))
+        assertEqual (tier + " grown slot 2 is null") -1 (first.TableFunction(2))
+        assertTrap (tier + " grown slot 1 traps NullElement") WasmCompile.Trap.NullElement
+            (fun () -> first.Invoke(2, [| 10L; 5L; 1L |]) |> ignore)
+        assertTrap (tier + " OOB slot 3 traps TableBounds") WasmCompile.Trap.TableBounds
+            (fun () -> first.Invoke(2, [| 10L; 5L; 3L |]) |> ignore)
+        assertEqual (tier + " set OOB returns -7") -7 (first.TableSetLocal(3, 0))
+        assertEqual (tier + " set negative slot returns -7") -7 (first.TableSetLocal(-1, 0))
+        assertEqual (tier + " set invalid func returns -1") -1 (first.TableSetLocal(1, 99))
+        assertEqual (tier + " set invalid neg func returns -1") -1 (first.TableSetLocal(1, -2))
+        assertEqual (tier + " set slot 1 to add") 0 (first.TableSetLocal(1, 0))
+        assertEqual (tier + " set slot 2 to sub") 0 (first.TableSetLocal(2, 1))
+        assertEqual (tier + " slot 1 reads 0") 0 (first.TableFunction(1))
+        assertEqual (tier + " slot 2 reads 1") 1 (first.TableFunction(2))
+        assertEqual (tier + " call grown slot 1") 15L (first.Invoke(2, [| 10L; 5L; 1L |]))
+        assertEqual (tier + " call grown slot 2") 5L (first.Invoke(2, [| 10L; 5L; 2L |]))
+        assertEqual (tier + " clear slot 1 to null") 0 (first.TableSetLocal(1, -1))
+        assertEqual (tier + " cleared slot 1 reads -1") -1 (first.TableFunction(1))
+        assertTrap (tier + " cleared slot 1 traps NullElement") WasmCompile.Trap.NullElement
+            (fun () -> first.Invoke(2, [| 10L; 5L; 1L |]) |> ignore)
+        assertEqual (tier + " sibling table length unaffected") 1 second.TableLength
+        assertTrap (tier + " sibling slot 1 still OOB") WasmCompile.Trap.TableBounds
+            (fun () -> second.Invoke(2, [| 10L; 5L; 1L |]) |> ignore))
+
+    // 2. External table functions: multi-type args (growing args buffer), void, mismatch, exception, recursion depth.
+    let extModule =
+        { emptyModule with
+            Types =
+                [ { Params = [ I32 ]; Results = [ I32 ] }                                  // 0: (i32)->i32
+                  { Params = [ I32; I64; F32; F64; I32; I32 ]; Results = [ I64 ] }        // 1: 6-arg wide
+                  { Params = []; Results = [] }                                            // 2: void
+                  { Params = [ I32; I32 ]; Results = [ I32 ] } ]                           // 3: caller helper
+            Functions = [ 0; 0; 3; 0 ]
+            Code =
+                [ { TypeIdx = 0; Locals = []; Body = [ I32Const 42; LocalGet 0; CallIndirect(0, 0) ] }
+                  { TypeIdx = 0
+                    Locals = []
+                    Body =
+                        [ I32Const 7
+                          I64Const 0x123456789ABCL
+                          F32Const 1.5f
+                          F64Const -2.25
+                          I32Const 11
+                          I32Const 22
+                          LocalGet 0
+                          CallIndirect(1, 0)
+                          I32WrapI64 ] }
+                  { TypeIdx = 3; Locals = []; Body = [ LocalGet 1; CallIndirect(2, 0); LocalGet 0 ] }
+                  { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; I32Const 1; I32Add ] } ]
+            Tables = [ { ElemType = 0x70uy; Limits = { Min = 0; Max = None; Shared = false } } ]
+            Exports =
+                [ { Name = "call0"; Desc = ExportFunc 0 }
+                  { Name = "callWide"; Desc = ExportFunc 1 }
+                  { Name = "callVoid"; Desc = ExportFunc 2 }
+                  { Name = "t"; Desc = ExportTable 0 } ] }
+        |> generate
+    bothTiers "dynamic table external callbacks" extModule (fun tier module' ->
+        assertEqual (tier + " unbounded table max") None module'.TableMax
+        let mutable voidCalls = 0
+        let mutable instRef : WasmCompile.ValidatedInstance option = None
+        let extHandler idx (args: int64[]) : int64 =
+            match idx with
+            | 0 -> int64 (int32 args.[0] * 3 + 1)
+            | 1 ->
+                assertEqual (tier + " wide arity") 6 args.Length
+                assertEqual (tier + " wide i32_0") 7L args.[0]
+                assertEqual (tier + " wide i64_1") 0x123456789ABCL args.[1]
+                let f32Val = BitConverter.Int32BitsToSingle(int32 args.[2])
+                assertEqual (tier + " wide f32_2") 1.5f f32Val
+                let f64Val = BitConverter.Int64BitsToDouble(args.[3])
+                assertEqual (tier + " wide f64_3") -2.25 f64Val
+                assertEqual (tier + " wide i32_4") 11L args.[4]
+                assertEqual (tier + " wide i32_5") 22L args.[5]
+                0xCAFE0001L
+            | 2 ->
+                voidCalls <- voidCalls + 1
+                999L
+            | 3 -> 0L
+            | 4 -> raise (InvalidOperationException("ext-boom"))
+            | 5 ->
+                // Infinite indirect recursion to verify CallDepth trap across external bridge.
+                instRef.Value.Invoke(0, [| 3L |])
+            | _ -> failwithf "unexpected callback index %d" idx
+        use instance = module'.Instantiate(None, Some extHandler)
+        instRef <- Some instance
+        assertEqual (tier + " initial zero length") 0 instance.TableLength
+        assertEqual (tier + " grow from 0 to 5") 0 (instance.TableGrow(5))
+        assertEqual (tier + " grown to 5") 5 instance.TableLength
+        let d0 = instance.AddExternalTableFunction([| I32 |], ValueSome I32, 0)
+        let d1 = instance.AddExternalTableFunction([| I32; I64; F32; F64; I32; I32 |], ValueSome I64, 1)
+        let d2 = instance.AddExternalTableFunction([||], ValueNone, 2)
+        let d3 = instance.AddExternalTableFunction([| F64; F64 |], ValueSome F64, 3)
+        let d4 = instance.AddExternalTableFunction([| I32 |], ValueSome I32, 4)
+        let d5 = instance.AddExternalTableFunction([| I32 |], ValueSome I32, 5)
+        assertEqual (tier + " set ext OOB returns -7") -7 (instance.TableSetExternal(5, d0))
+        assertEqual (tier + " set ext bad desc returns -1") -1 (instance.TableSetExternal(0, d5 + 1))
+        assertEqual (tier + " set ext d0") 0 (instance.TableSetExternal(0, d0))
+        assertEqual (tier + " ext slot reads -1") -1 (instance.TableFunction(0))
+        assertEqual (tier + " call ext d0") 127L (instance.Invoke(0, [| 0L |]))
+        assertEqual (tier + " set ext d1 (wide)") 0 (instance.TableSetExternal(1, d1))
+        assertEqual (tier + " call ext d1 (wide)") (int64 (int32 0xCAFE0001L)) (instance.Invoke(1, [| 1L |]))
+        assertEqual (tier + " set ext d2 (void)") 0 (instance.TableSetExternal(2, d2))
+        assertEqual (tier + " call ext d2 (void)") 77L (instance.Invoke(2, [| 77L; 2L |]))
+        assertEqual (tier + " void callback ran once") 1 voidCalls
+        assertEqual (tier + " set ext d3 (unmatched sig)") 0 (instance.TableSetExternal(3, d3))
+        assertTrap (tier + " unmatched ext sig traps SignatureMismatch") WasmCompile.Trap.SignatureMismatch
+            (fun () -> instance.Invoke(0, [| 3L |]) |> ignore)
+        assertEqual (tier + " set ext d4 (throws)") 0 (instance.TableSetExternal(4, d4))
+        let threw =
+            try instance.Invoke(0, [| 4L |]) |> ignore; false
+            with :? InvalidOperationException as ex when ex.Message = "ext-boom" -> true
+        assertEqual (tier + " ext exception propagates") true threw
+        assertEqual (tier + " recovers after ext exception") 127L (instance.Invoke(0, [| 0L |]))
+        assertEqual (tier + " set ext d5 (recursive)") 0 (instance.TableSetExternal(3, d5))
+        assertTrap (tier + " recursive ext call traps CallDepth") WasmCompile.Trap.CallDepth
+            (fun () -> instance.Invoke(0, [| 3L |]) |> ignore)
+        assertEqual (tier + " recovers after CallDepth") 127L (instance.Invoke(0, [| 0L |]))
+        // Overwrite external slot with local function 3 and verify local dispatch resumes.
+        assertEqual (tier + " overwrite ext slot with local") 0 (instance.TableSetLocal(0, 3))
+        assertEqual (tier + " overwritten slot reads local 3") 3 (instance.TableFunction(0))
+        assertEqual (tier + " call overwritten local slot") 43L (instance.Invoke(0, [| 0L |])))
+
+    printfn "PASS dynamic tables and external callbacks (grow|set-local|set-ext|wide-args|void|mismatch|exception|depth|baseline|cps)"
+
 /// A prepared cold artifact is a product of exactly one tier. Reading it in a
 /// process that forces the other tier must fail, and a cache installed before a
 /// `WASM_TIER` switch must not satisfy the switched tier in the same process.
@@ -2517,7 +2732,7 @@ let private hotCallRouteModule (route: string) =
         { emptyModule with
             Types = types
             Functions = [ 0; 1; 2 ]
-            Tables = [ { ElemType = 0x70uy; Limits = { Min = 1; Max = Some 1 } } ]
+            Tables = [ { ElemType = 0x70uy; Limits = { Min = 1; Max = Some 1; Shared = false } } ]
             Elements = [ { TableIdx = 0; Offset = [ I32Const 0 ]; FuncIdxs = [ 0 ] } ]
             Globals = globals
             Code =
@@ -2558,7 +2773,7 @@ let private backedgeModule () =
         Imports = [ { Module = "e"; Name = "tick"; Desc = ImportFunc 0 } ]
         // Module index: tick = 0, f = 1, big = 2, negZero = 3, finish = 4, entry = 5
         Functions = [ 0; 2; 3; 4; 1 ]
-        Memories = [ { Min = 1; Max = Some 1 } ]
+        Memories = [ { Min = 1; Max = Some 1; Shared = false } ]
         Globals = [ { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] } ]
         Code =
             [ { TypeIdx = 0
@@ -2896,7 +3111,7 @@ let private backedgeTransferBody () =
             Types = [ { Params = [ I32 ]; Results = [ I32 ] }
                       { Params = []; Results = [ I32 ] } ]
             Functions = [ 0; 1; 1 ]
-            Memories = [ { Min = 1; Max = Some 1 } ]
+            Memories = [ { Min = 1; Max = Some 1; Shared = false } ]
             Globals = [ { Type = { ValType = I32; Mutable = true }; Init = [ I32Const 0 ] } ]
             Code =
                 [ { TypeIdx = 0; Locals = [ { Count = 1; Type = I32 } ]
@@ -3161,6 +3376,7 @@ let testTierContract () =
     testControlDifferential()
     testCallDifferential()
     testTableDifferential()
+    testDynamicTableDifferential()
     testStateDifferential()
     testHotCallPromotion()
     testBackedgeTransfer()
@@ -3173,7 +3389,7 @@ let testTierContract () =
 /// accepted at the limit and rejected one past it; the module shapes that a
 /// page can now compile (large frames, 1000 parameters, 4 GiB memory, deep
 /// recursion, many functions, every MVP numeric opcode) run on both tiers.
-let testAdmissionLimits () =
+let rec testAdmissionLimits () =
     let leb (b: ResizeArray<byte>) (value: int64) =
         let mutable x = uint64 value
         let mutable go = true
@@ -3329,7 +3545,7 @@ let testAdmissionLimits () =
         { emptyModule with
             Types = [ { Params = [ I32 ]; Results = [ I32 ] }; { Params = [ I32; I32 ]; Results = [ I32 ] } ]
             Functions = [ 0; 1; 0; 0 ]
-            Memories = [ { Min = 1; Max = None } ]
+            Memories = [ { Min = 1; Max = None; Shared = false } ]
             Code = [ { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; MemoryGrow ] }
                      { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; LocalGet 1; I32Store { Align = 2; Offset = 0 }; I32Const 0 ] }
                      { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; I32Load { Align = 2; Offset = 0 } ] }
@@ -3508,6 +3724,817 @@ let testAdmissionLimits () =
             assertEqual (tier + " f32.convert_i64_u of 2^63 + 1") (f32Bits 9.223372e18f &&& 0xFFFFFFFFL)
                 (instance.Invoke(index "f32.convert_i64_u", [| Int64.MinValue + 1L; 0L |])))
     printfn "PASS admission MVP numeric opcodes (%d cases, baseline|cps)" cases.Length
+    testThreads()
+
+and private testThreads () =
+    let buildWasm
+        (types: (byte list * byte list) list)
+        (memImport: (byte * int * int option) option)
+        (memDefined: (byte * int * int option) option)
+        (funcs: (int * (int * byte) list * byte list) list)
+        (exportMem: bool) =
+        let w = Writer()
+        w.WriteBytes [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+        let writeSec id (fill: Writer -> unit) =
+            let s = Writer()
+            fill s
+            let bytes = s.ToArray()
+            w.WriteByte id
+            w.WriteU32(uint32 bytes.Length)
+            w.WriteBytes bytes
+        let writeLim (lw: Writer) (flags: byte, mn: int, mx: int option) =
+            lw.WriteByte flags
+            lw.WriteU32(uint32 mn)
+            match mx with
+            | Some m -> lw.WriteU32(uint32 m)
+            | None -> ()
+        // 1: Type
+        writeSec 1uy (fun tw ->
+            tw.WriteU32(uint32 types.Length)
+            for ps, rs in types do
+                tw.WriteByte 0x60uy
+                tw.WriteU32(uint32 ps.Length)
+                for p in ps do tw.WriteByte p
+                tw.WriteU32(uint32 rs.Length)
+                for r in rs do tw.WriteByte r)
+        // 2: Import (optional memory)
+        match memImport with
+        | Some lim ->
+            writeSec 2uy (fun iw ->
+                iw.WriteU32 1u
+                iw.WriteName "e"
+                iw.WriteName "m"
+                iw.WriteByte 0x02uy
+                writeLim iw lim)
+        | None -> ()
+        // 3: Function
+        writeSec 3uy (fun fw ->
+            fw.WriteU32(uint32 funcs.Length)
+            for ti, _, _ in funcs do fw.WriteU32(uint32 ti))
+        // 5: Memory
+        match memDefined with
+        | Some lim ->
+            writeSec 5uy (fun mw ->
+                mw.WriteU32 1u
+                writeLim mw lim)
+        | None -> ()
+        // 7: Export
+        writeSec 7uy (fun ew ->
+            let expCount = funcs.Length + (if exportMem then 1 else 0)
+            ew.WriteU32(uint32 expCount)
+            if exportMem then
+                ew.WriteName "m"
+                ew.WriteByte 0x02uy
+                ew.WriteU32 0u
+            for i in 0 .. funcs.Length - 1 do
+                ew.WriteName(sprintf "f%d" i)
+                ew.WriteByte 0x00uy
+                ew.WriteU32(uint32 i))
+        // 10: Code
+        writeSec 10uy (fun cw ->
+            cw.WriteU32(uint32 funcs.Length)
+            for _, locals, body in funcs do
+                let bw = Writer()
+                bw.WriteU32(uint32 locals.Length)
+                for cnt, vt in locals do
+                    bw.WriteU32(uint32 cnt)
+                    bw.WriteByte vt
+                bw.WriteBytes(Array.ofList body)
+                bw.WriteByte 0x0Buy
+                let b = bw.ToArray()
+                cw.WriteU32(uint32 b.Length)
+                cw.WriteBytes b)
+        w.ToArray()
+
+    let fe (sub: byte) (align: int) (offset: int) =
+        let cw = Writer()
+        cw.WriteByte 0xFEuy
+        cw.WriteU32(uint32 sub)
+        cw.WriteU32(uint32 align)
+        cw.WriteU32(uint32 offset)
+        Array.toList (cw.ToArray())
+    let i32t, i64t = 0x7Fuy, 0x7Euy
+    let rejectWith name bytes =
+        match WasmEngine.Validation.validate bytes with
+        | Ok _ -> failwithf "threads validation: expected rejection for %s" name
+        | Error _ -> ()
+        assertEqual (name + " isValidBinary=false") false (WasmEngine.Validation.isValidBinary bytes)
+
+    // 1. Validation checks
+    rejectWith "0x02 shared without max (defined)" (buildWasm [] None (Some(0x02uy, 1, None)) [] false)
+    rejectWith "0x02 shared without max (import)" (buildWasm [] (Some(0x02uy, 1, None)) None [] false)
+    rejectWith "0x04 limits flags" (buildWasm [] None (Some(0x04uy, 1, Some 2)) [] false)
+    let validShared = validatedOrFail "0x03 shared memory" (buildWasm [ ([], [ i32t ]) ] None (Some(0x03uy, 1, Some 4)) [ (0, [], [ 0xFEuy; 0x03uy; 0x00uy; 0x41uy; 0x01uy ]) ] true)
+    assertEqual "IsSharedMemory true" true validShared.IsSharedMemory
+    let validNonShared = validatedOrFail "0x01 non-shared memory" (buildWasm [ ([], [ i32t ]) ] None (Some(0x01uy, 1, Some 4)) [ (0, [], [ 0xFEuy; 0x03uy; 0x00uy; 0x41uy; 0x01uy ]) ] false)
+    assertEqual "IsSharedMemory false" false validNonShared.IsSharedMemory
+
+    // Non-zero atomic.fence byte rejected
+    rejectWith "atomic.fence 0x01" (buildWasm [ ([], []) ] None None [ (0, [], [ 0xFEuy; 0x03uy; 0x01uy ]) ] false)
+    // Non-natural alignment rejected across 0xFE ops
+    rejectWith "i32.atomic.load align=0" (buildWasm [ ([ i32t ], [ i32t ]) ] None (Some(0x03uy, 1, Some 1)) [ (0, [], [ 0x20uy; 0uy ] @ fe 0x10uy 0 0) ] false)
+    rejectWith "i32.atomic.load align=3" (buildWasm [ ([ i32t ], [ i32t ]) ] None (Some(0x03uy, 1, Some 1)) [ (0, [], [ 0x20uy; 0uy ] @ fe 0x10uy 3 0) ] false)
+    rejectWith "i64.atomic.load align=2" (buildWasm [ ([ i32t ], [ i64t ]) ] None (Some(0x03uy, 1, Some 1)) [ (0, [], [ 0x20uy; 0uy ] @ fe 0x11uy 2 0) ] false)
+    rejectWith "i32.atomic.load16_u align=0" (buildWasm [ ([ i32t ], [ i32t ]) ] None (Some(0x03uy, 1, Some 1)) [ (0, [], [ 0x20uy; 0uy ] @ fe 0x13uy 0 0) ] false)
+    rejectWith "i32.atomic.rmw.add align=1" (buildWasm [ ([ i32t; i32t ], [ i32t ]) ] None (Some(0x03uy, 1, Some 1)) [ (0, [], [ 0x20uy; 0uy; 0x20uy; 1uy ] @ fe 0x1Euy 1 0) ] false)
+    rejectWith "memory.atomic.wait32 align=0" (buildWasm [ ([ i32t; i32t; i64t ], [ i32t ]) ] None (Some(0x03uy, 1, Some 1)) [ (0, [], [ 0x20uy; 0uy; 0x20uy; 1uy; 0x20uy; 2uy ] @ fe 0x01uy 0 0) ] false)
+    rejectWith "memory.atomic.wait64 align=2" (buildWasm [ ([ i32t; i64t; i64t ], [ i32t ]) ] None (Some(0x03uy, 1, Some 1)) [ (0, [], [ 0x20uy; 0uy; 0x20uy; 1uy; 0x20uy; 2uy ] @ fe 0x02uy 2 0) ] false)
+    rejectWith "memory.atomic.notify align=1" (buildWasm [ ([ i32t; i32t ], [ i32t ]) ] None (Some(0x03uy, 1, Some 1)) [ (0, [], [ 0x20uy; 0uy; 0x20uy; 1uy ] @ fe 0x00uy 1 0) ] false)
+
+    // BorrowedMemory.Matches enforces Shared equality
+    use sharedMemCheck = new WasmCompile.BorrowedMemory({ Min = 1; Max = Some 4; Shared = true })
+    use nonSharedMemCheck = new WasmCompile.BorrowedMemory({ Min = 1; Max = Some 4; Shared = false })
+    assertEqual "shared matches shared" true (sharedMemCheck.Matches { Min = 1; Max = Some 4; Shared = true })
+    assertEqual "shared rejects non-shared" false (sharedMemCheck.Matches { Min = 1; Max = Some 4; Shared = false })
+    assertEqual "non-shared rejects shared" false (nonSharedMemCheck.Matches { Min = 1; Max = Some 4; Shared = true })
+    printfn "PASS threads validation (limits|align|fence|matches)"
+
+    // 2. Differential Baseline vs CPS: fence, all atomic loads/stores/RMW/cmpxchg, traps, wait/notify
+    let allOpsModuleBytes (shared: bool) =
+        let memLim = if shared then (0x03uy, 1, Some 2) else (0x01uy, 1, Some 2)
+        let types =
+            [ ([], [ i32t ])                   // 0: fence
+              ([ i32t ], [ i32t ])             // 1: i32 load
+              ([ i32t ], [ i64t ])             // 2: i64 load
+              ([ i32t; i32t ], [])             // 3: i32 store
+              ([ i32t; i64t ], [])             // 4: i64 store
+              ([ i32t; i32t ], [ i32t ])       // 5: i32 rmw
+              ([ i32t; i64t ], [ i64t ])       // 6: i64 rmw
+              ([ i32t; i32t; i32t ], [ i32t ]) // 7: i32 cmpxchg
+              ([ i32t; i64t; i64t ], [ i64t ]) // 8: i64 cmpxchg
+              ([ i32t; i32t; i64t ], [ i32t ]) // 9: wait32
+              ([ i32t; i64t; i64t ], [ i32t ]) // 10: wait64
+              ([ i32t; i32t ], [ i32t ]) ]     // 11: notify
+        let op2 (sub: byte) align = [ 0x20uy; 0uy; 0x20uy; 1uy ] @ fe sub align 0
+        let op1 (sub: byte) align = [ 0x20uy; 0uy ] @ fe sub align 0
+        let op3 (sub: byte) align = [ 0x20uy; 0uy; 0x20uy; 1uy; 0x20uy; 2uy ] @ fe sub align 0
+        let funcs =
+            [ (0, [], [ 0xFEuy; 0x03uy; 0x00uy; 0x41uy; 0x2Auy ]) // 0: fence -> 42
+              (1, [], op1 0x10uy 2)  // 1: i32.atomic.load
+              (2, [], op1 0x11uy 3)  // 2: i64.atomic.load
+              (1, [], op1 0x12uy 0)  // 3: i32.atomic.load8_u
+              (1, [], op1 0x13uy 1)  // 4: i32.atomic.load16_u
+              (2, [], op1 0x14uy 0)  // 5: i64.atomic.load8_u
+              (2, [], op1 0x15uy 1)  // 6: i64.atomic.load16_u
+              (2, [], op1 0x16uy 2)  // 7: i64.atomic.load32_u
+              (3, [], op2 0x17uy 2)  // 8: i32.atomic.store
+              (4, [], op2 0x18uy 3)  // 9: i64.atomic.store
+              (3, [], op2 0x19uy 0)  // 10: i32.atomic.store8
+              (3, [], op2 0x1Auy 1)  // 11: i32.atomic.store16
+              (4, [], op2 0x1Buy 0)  // 12: i64.atomic.store8
+              (4, [], op2 0x1Cuy 1)  // 13: i64.atomic.store16
+              (4, [], op2 0x1Duy 2)  // 14: i64.atomic.store32
+              // 15..20: i32 rmw 4B: add, sub, and, or, xor, xchg
+              (5, [], op2 0x1Euy 2)
+              (5, [], op2 0x25uy 2)
+              (5, [], op2 0x2Cuy 2)
+              (5, [], op2 0x33uy 2)
+              (5, [], op2 0x3Auy 2)
+              (5, [], op2 0x41uy 2)
+              // 21..26: i64 rmw 8B: add, sub, and, or, xor, xchg
+              (6, [], op2 0x1Fuy 3)
+              (6, [], op2 0x26uy 3)
+              (6, [], op2 0x2Duy 3)
+              (6, [], op2 0x34uy 3)
+              (6, [], op2 0x3Buy 3)
+              (6, [], op2 0x42uy 3)
+              // 27..31: narrow rmw add: i32.8u, i32.16u, i64.8u, i64.16u, i64.32u
+              (5, [], op2 0x20uy 0)
+              (5, [], op2 0x21uy 1)
+              (6, [], op2 0x22uy 0)
+              (6, [], op2 0x23uy 1)
+              (6, [], op2 0x24uy 2)
+              // 32..38: cmpxchg all 7 widths
+              (7, [], op3 0x48uy 2)  // 32: i32 4B
+              (8, [], op3 0x49uy 3)  // 33: i64 8B
+              (7, [], op3 0x4Auy 0)  // 34: i32 1B
+              (7, [], op3 0x4Buy 1)  // 35: i32 2B
+              (8, [], op3 0x4Cuy 0)  // 36: i64 1B
+              (8, [], op3 0x4Duy 1)  // 37: i64 2B
+              (8, [], op3 0x4Euy 2)  // 38: i64 4B
+              // 39..41: wait32, wait64, notify
+              (9, [], op3 0x01uy 2)
+              (10, [], op3 0x02uy 3)
+              (11, [], op2 0x00uy 2)
+              // 42..43: narrow rmw xor/and (i32.8u, i64.16u)
+              (5, [], op2 0x3Cuy 0)
+              (6, [], op2 0x31uy 1) ]
+        buildWasm types None (Some memLim) funcs false
+
+    let sharedAllBytes = allOpsModuleBytes true
+    let nonSharedAllBytes = allOpsModuleBytes false
+
+    for tier in [ "baseline"; "cps" ] do
+        withTier tier (fun () ->
+            use sharedMod = new WasmCompile.CompiledModule(validatedOrFail "threads shared ops" sharedAllBytes)
+            assertEqual (tier + " compiled tier") tier sharedMod.CompilationTier
+            use inst = sharedMod.Instantiate()
+            // fence
+            assertEqual (tier + " atomic.fence") 42L (inst.Invoke(0, [||]))
+            // stores & zero-extended loads
+            inst.Invoke(10, [| 0L; 0xFFL |]) |> ignore
+            assertEqual (tier + " i32.atomic.load8_u") 255L (inst.Invoke(3, [| 0L |]))
+            assertEqual (tier + " i64.atomic.load8_u") 255L (inst.Invoke(5, [| 0L |]))
+            inst.Invoke(11, [| 8L; 0x8001L |]) |> ignore
+            assertEqual (tier + " i32.atomic.load16_u") 0x8001L (inst.Invoke(4, [| 8L |]))
+            assertEqual (tier + " i64.atomic.load16_u") 0x8001L (inst.Invoke(6, [| 8L |]))
+            inst.Invoke(14, [| 16L; 0x1_80000001L |]) |> ignore
+            assertEqual (tier + " i64.atomic.load32_u") 0x80000001L (inst.Invoke(7, [| 16L |]))
+            inst.Invoke(8, [| 24L; -123456L |]) |> ignore
+            assertEqual (tier + " i32.atomic.load") -123456L (inst.Invoke(1, [| 24L |]))
+            inst.Invoke(9, [| 32L; 0x123456789ABCDEF0L |]) |> ignore
+            assertEqual (tier + " i64.atomic.load") 0x123456789ABCDEF0L (inst.Invoke(2, [| 32L |]))
+
+            // i32 RMW 4B
+            inst.Invoke(8, [| 40L; 100L |]) |> ignore
+            assertEqual (tier + " i32.rmw.add") 100L (inst.Invoke(15, [| 40L; 25L |]))
+            assertEqual (tier + " i32.rmw.sub") 125L (inst.Invoke(16, [| 40L; 5L |]))
+            assertEqual (tier + " i32.rmw.and") 120L (inst.Invoke(17, [| 40L; 0xF0L |]))
+            assertEqual (tier + " i32.rmw.or") 112L (inst.Invoke(18, [| 40L; 0x05L |]))
+            assertEqual (tier + " i32.rmw.xor") 117L (inst.Invoke(19, [| 40L; 0xFFL |]))
+            assertEqual (tier + " i32.rmw.xchg") 138L (inst.Invoke(20, [| 40L; 777L |]))
+            assertEqual (tier + " i32.rmw final") 777L (inst.Invoke(1, [| 40L |]))
+
+            // i64 RMW 8B
+            inst.Invoke(9, [| 48L; 0x10000000000L |]) |> ignore
+            assertEqual (tier + " i64.rmw.add") 0x10000000000L (inst.Invoke(21, [| 48L; 10L |]))
+            assertEqual (tier + " i64.rmw.sub") 0x1000000000AL (inst.Invoke(22, [| 48L; 3L |]))
+            assertEqual (tier + " i64.rmw.and") 0x10000000007L (inst.Invoke(23, [| 48L; 0x10000000005L |]))
+            assertEqual (tier + " i64.rmw.or") 0x10000000005L (inst.Invoke(24, [| 48L; 0x20000000002L |]))
+            assertEqual (tier + " i64.rmw.xor") 0x30000000007L (inst.Invoke(25, [| 48L; 0x10000000000L |]))
+            assertEqual (tier + " i64.rmw.xchg") 0x20000000007L (inst.Invoke(26, [| 48L; -99L |]))
+            assertEqual (tier + " i64.rmw final") -99L (inst.Invoke(2, [| 48L |]))
+
+            // Narrow RMW
+            inst.Invoke(10, [| 56L; 0xFEL |]) |> ignore
+            assertEqual (tier + " i32.rmw8.add_u wraps") 0xFEL (inst.Invoke(27, [| 56L; 5L |]))
+            assertEqual (tier + " i32.rmw8.add_u result") 3L (inst.Invoke(3, [| 56L |]))
+            inst.Invoke(11, [| 58L; 0xFFFEL |]) |> ignore
+            assertEqual (tier + " i32.rmw16.add_u") 0xFFFEL (inst.Invoke(28, [| 58L; 4L |]))
+            assertEqual (tier + " i32.rmw16.add_u result") 2L (inst.Invoke(4, [| 58L |]))
+            inst.Invoke(12, [| 60L; 0x80L |]) |> ignore
+            assertEqual (tier + " i64.rmw8.add_u") 0x80L (inst.Invoke(29, [| 60L; 1L |]))
+            assertEqual (tier + " i64.rmw8.add_u result") 0x81L (inst.Invoke(5, [| 60L |]))
+            inst.Invoke(13, [| 62L; 0x1234L |]) |> ignore
+            assertEqual (tier + " i64.rmw16.add_u") 0x1234L (inst.Invoke(30, [| 62L; 0x10000L |]))
+            assertEqual (tier + " i64.rmw16.add_u result") 0x1234L (inst.Invoke(6, [| 62L |]))
+            inst.Invoke(14, [| 64L; 0xFFFFFFFFL |]) |> ignore
+            assertEqual (tier + " i64.rmw32.add_u") 0xFFFFFFFFL (inst.Invoke(31, [| 64L; 2L |]))
+            assertEqual (tier + " i64.rmw32.add_u result") 1L (inst.Invoke(7, [| 64L |]))
+            assertEqual (tier + " i32.rmw8.xor_u") 3L (inst.Invoke(42, [| 56L; 0xFFL |]))
+            assertEqual (tier + " i32.rmw8.xor_u result") 0xFCL (inst.Invoke(3, [| 56L |]))
+            assertEqual (tier + " i64.rmw16.and_u") 0x1234L (inst.Invoke(43, [| 62L; 0x0FF0L |]))
+            assertEqual (tier + " i64.rmw16.and_u result") 0x0230L (inst.Invoke(6, [| 62L |]))
+
+            // CmpXchg (all 7 widths, match & mismatch)
+            inst.Invoke(8, [| 72L; 10L |]) |> ignore
+            assertEqual (tier + " i32.cmpxchg miss") 10L (inst.Invoke(32, [| 72L; 99L; 20L |]))
+            assertEqual (tier + " i32.cmpxchg hit") 10L (inst.Invoke(32, [| 72L; 10L; 20L |]))
+            assertEqual (tier + " i32.cmpxchg after") 20L (inst.Invoke(1, [| 72L |]))
+
+            inst.Invoke(9, [| 80L; 0x10000000005L |]) |> ignore
+            assertEqual (tier + " i64.cmpxchg hit") 0x10000000005L (inst.Invoke(33, [| 80L; 0x10000000005L; 0x20000000009L |]))
+            assertEqual (tier + " i64.cmpxchg after") 0x20000000009L (inst.Invoke(2, [| 80L |]))
+
+            inst.Invoke(10, [| 88L; 0xABL |]) |> ignore
+            assertEqual (tier + " i32.cmpxchg8 hit masked") 0xABL (inst.Invoke(34, [| 88L; 0x1ABL; 0xCDL |]))
+            assertEqual (tier + " i32.cmpxchg8 after") 0xCDL (inst.Invoke(3, [| 88L |]))
+
+            inst.Invoke(11, [| 90L; 0xBEEFL |]) |> ignore
+            assertEqual (tier + " i32.cmpxchg16 hit") 0xBEEFL (inst.Invoke(35, [| 90L; 0xBEEFL; 0xCAFEL |]))
+            assertEqual (tier + " i32.cmpxchg16 after") 0xCAFEL (inst.Invoke(4, [| 90L |]))
+
+            inst.Invoke(12, [| 92L; 0xEEL |]) |> ignore
+            assertEqual (tier + " i64.cmpxchg8 hit") 0xEEL (inst.Invoke(36, [| 92L; 0xEEL; 0x11L |]))
+            assertEqual (tier + " i64.cmpxchg8 after") 0x11L (inst.Invoke(5, [| 92L |]))
+
+            inst.Invoke(13, [| 94L; 0x8001L |]) |> ignore
+            assertEqual (tier + " i64.cmpxchg16 hit") 0x8001L (inst.Invoke(37, [| 94L; 0x8001L; 0x9002L |]))
+            assertEqual (tier + " i64.cmpxchg16 after") 0x9002L (inst.Invoke(6, [| 94L |]))
+
+            inst.Invoke(14, [| 96L; 0x80000005L |]) |> ignore
+            assertEqual (tier + " i64.cmpxchg32 hit masked") 0x80000005L (inst.Invoke(38, [| 96L; 0x1_80000005L; 0x80000009L |]))
+            assertEqual (tier + " i64.cmpxchg32 after") 0x80000009L (inst.Invoke(7, [| 96L |]))
+
+            // Unaligned traps + recovery
+            assertTrap (tier + " unaligned i32.atomic.load") WasmCompile.Trap.UnalignedAtomic (fun () -> inst.Invoke(1, [| 1L |]) |> ignore)
+            assertTrap (tier + " unaligned i64.atomic.load") WasmCompile.Trap.UnalignedAtomic (fun () -> inst.Invoke(2, [| 4L |]) |> ignore)
+            assertTrap (tier + " unaligned i32.atomic.store16") WasmCompile.Trap.UnalignedAtomic (fun () -> inst.Invoke(11, [| 1L; 0L |]) |> ignore)
+            assertTrap (tier + " unaligned i32.cmpxchg") WasmCompile.Trap.UnalignedAtomic (fun () -> inst.Invoke(32, [| 2L; 0L; 1L |]) |> ignore)
+            assertTrap (tier + " unaligned wait32") WasmCompile.Trap.UnalignedAtomic (fun () -> inst.Invoke(39, [| 2L; 0L; 0L |]) |> ignore)
+            assertTrap (tier + " unaligned wait64") WasmCompile.Trap.UnalignedAtomic (fun () -> inst.Invoke(40, [| 4L; 0L; 0L |]) |> ignore)
+            assertTrap (tier + " unaligned notify") WasmCompile.Trap.UnalignedAtomic (fun () -> inst.Invoke(41, [| 2L; 1L |]) |> ignore)
+            assertEqual (tier + " recovers after unaligned trap") 42L (inst.Invoke(0, [||]))
+
+            // OOB traps
+            assertTrap (tier + " OOB atomic load") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(1, [| 65536L |]) |> ignore)
+            assertTrap (tier + " OOB wait64") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(40, [| 65536L; 0L; 0L |]) |> ignore)
+
+            // Wait32/Wait64 not-equal & timeout on shared memory
+            inst.Invoke(8, [| 104L; 55L |]) |> ignore
+            assertEqual (tier + " wait32 not-equal") 1L (inst.Invoke(39, [| 104L; 56L; -1L |]))
+            assertEqual (tier + " wait32 timeout=0") 2L (inst.Invoke(39, [| 104L; 55L; 0L |]))
+            assertEqual (tier + " wait32 short timeout") 2L (inst.Invoke(39, [| 104L; 55L; 500_000L |]))
+
+            inst.Invoke(9, [| 112L; 0x1122334455667788L |]) |> ignore
+            assertEqual (tier + " wait64 not-equal") 1L (inst.Invoke(40, [| 112L; 0x1122334455667789L; -1L |]))
+            assertEqual (tier + " wait64 not-equal high bits") 1L (inst.Invoke(40, [| 112L; 0x2122334455667788L; -1L |]))
+            assertEqual (tier + " wait64 timeout=0") 2L (inst.Invoke(40, [| 112L; 0x1122334455667788L; 0L |]))
+            assertEqual (tier + " wait64 short timeout") 2L (inst.Invoke(40, [| 112L; 0x1122334455667788L; 500_000L |]))
+
+            // Non-shared memory wait32/wait64 trap ExpectedSharedMemory, notify returns 0
+            use nonSharedMod = new WasmCompile.CompiledModule(validatedOrFail "threads non-shared ops" nonSharedAllBytes)
+            use nonSharedInst = nonSharedMod.Instantiate()
+            assertTrap (tier + " wait32 on non-shared traps") WasmCompile.Trap.ExpectedSharedMemory
+                (fun () -> nonSharedInst.Invoke(39, [| 0L; 0L; 0L |]) |> ignore)
+            assertTrap (tier + " wait64 on non-shared traps") WasmCompile.Trap.ExpectedSharedMemory
+                (fun () -> nonSharedInst.Invoke(40, [| 0L; 0L; 0L |]) |> ignore)
+            assertEqual (tier + " notify on non-shared returns 0") 0L (nonSharedInst.Invoke(41, [| 0L; 1L |])))
+    printfn "PASS threads differential ops & traps (baseline|cps)"
+
+    // 3. Cross-instance shared memory.grow visibility + 2-thread concurrent stress + wait/notify handoff
+    let concurrentModuleBytes =
+        let types =
+            [ ([], [ i32t ])                   // 0: memory.size
+              ([ i32t ], [ i32t ])             // 1: memory.grow
+              ([ i32t ], [ i32t ])             // 2: i32.atomic.load
+              ([ i32t; i32t ], [])             // 3: i32.atomic.store
+              ([ i32t; i32t ], [ i32t ])       // 4: loop add (addr, iters) -> final count
+              ([ i32t; i32t; i64t ], [ i32t ]) // 5: wait32
+              ([ i32t; i32t ], [ i32t ])       // 6: notify
+              ([ i32t; i32t ], [ i32t ]) ]     // 7: waiter_handoff(readyAddr, waitAddr) -> waitResult
+        let feOp sub align = [ 0x20uy; 0uy ] @ (if align >= 0 then fe sub align 0 else [])
+        let addLoop =
+            // local 0 = addr, local 1 = iters, local 2 = i
+            [ 0x41uy; 0x00uy; 0x21uy; 0x02uy // i = 0
+              0x02uy; 0x40uy                 // block
+              0x03uy; 0x40uy                 // loop
+              0x20uy; 0x02uy; 0x20uy; 0x01uy; 0x4Euy // i >=u iters
+              0x0Duy; 0x01uy                 // br_if 1
+              0x20uy; 0x00uy; 0x41uy; 0x01uy ] @ fe 0x1Euy 2 0 @
+            [ 0x1Auy                                                      // drop atomic.rmw.add
+              0x20uy; 0x02uy; 0x41uy; 0x01uy; 0x6Auy; 0x21uy; 0x02uy      // i = i + 1
+              0x0Cuy; 0x00uy                                              // br 0
+              0x0Buy; 0x0Buy                                              // end loop; end block
+              0x20uy; 0x00uy ] @ fe 0x10uy 2 0
+        let handoffWaiter =
+            // local 0 = readyAddr, local 1 = waitAddr
+            // atomic.store(readyAddr, 1); return wait32(waitAddr, 0, -1)
+            [ 0x20uy; 0x00uy; 0x41uy; 0x01uy ] @ fe 0x17uy 2 0 @
+            [ 0x20uy; 0x01uy; 0x41uy; 0x00uy; 0x42uy; 0x7Fuy ] @ fe 0x01uy 2 0
+        let funcs =
+            [ (0, [], [ 0x3Fuy; 0x00uy ])
+              (1, [], [ 0x20uy; 0x00uy; 0x40uy; 0x00uy ])
+              (2, [], feOp 0x10uy 2)
+              (3, [], [ 0x20uy; 0x00uy; 0x20uy; 0x01uy ] @ fe 0x17uy 2 0)
+              (4, [ (1, i32t) ], addLoop)
+              (5, [], [ 0x20uy; 0uy; 0x20uy; 1uy; 0x20uy; 2uy ] @ fe 0x01uy 2 0)
+              (6, [], [ 0x20uy; 0uy; 0x20uy; 1uy ] @ fe 0x00uy 2 0)
+              (7, [], handoffWaiter) ]
+        buildWasm types (Some(0x03uy, 1, Some 4)) None funcs false
+
+    let validatedConcurrent = validatedOrFail "threads concurrent module" concurrentModuleBytes
+    use baselineMod = withTier "baseline" (fun () -> new WasmCompile.CompiledModule(validatedConcurrent))
+    use cpsMod = withTier "cps" (fun () -> new WasmCompile.CompiledModule(validatedConcurrent))
+    use sharedMem = new WasmCompile.BorrowedMemory({ Min = 1; Max = Some 4; Shared = true })
+    use instBase = baselineMod.Instantiate(sharedMem)
+    use instCps = cpsMod.Instantiate(sharedMem)
+
+    // Cross-tier shared memory.grow visibility
+    assertEqual "initial shared size (baseline)" 1L (instBase.Invoke(0, [||]))
+    assertEqual "initial shared size (cps)" 1L (instCps.Invoke(0, [||]))
+    assertTrap "pre-grow OOB (cps)" WasmCompile.Trap.OutOfBounds (fun () -> instCps.Invoke(2, [| 65536L |]) |> ignore)
+    assertEqual "baseline grow(2)" 1L (instBase.Invoke(1, [| 2L |]))
+    assertEqual "cps sees new shared size immediately" 3L (instCps.Invoke(0, [||]))
+    instCps.Invoke(3, [| 65536L; 0x55667788L |]) |> ignore
+    assertEqual "baseline reads grown shared page" 0x55667788L (instBase.Invoke(2, [| 65536L |]))
+    assertEqual "host GrowShared(1)" 3L (sharedMem.GrowShared(1))
+    assertEqual "baseline sees host GrowShared" 4L (instBase.Invoke(0, [||]))
+    assertEqual "cps grow past max returns -1" -1L (instCps.Invoke(1, [| 1L |]))
+    printfn "PASS threads shared memory.grow cross-tier visibility"
+
+    // 2-.NET-thread concurrent stress test (10,000x i32.atomic.rmw.add per thread + wait32/notify handoff)
+    for label, modA, modB in [ ("baseline+baseline", baselineMod, baselineMod); ("cps+cps", cpsMod, cpsMod); ("baseline+cps", baselineMod, cpsMod) ] do
+        use mem = new WasmCompile.BorrowedMemory({ Min = 1; Max = Some 4; Shared = true })
+        use a = modA.Instantiate(mem)
+        use b = modB.Instantiate(mem)
+        let mutable errA : exn = null
+        let mutable errB : exn = null
+        let t1 = Threading.Thread(fun () ->
+            try a.Invoke(4, [| 0L; 10000L |]) |> ignore
+            with ex -> errA <- ex)
+        let t2 = Threading.Thread(fun () ->
+            try b.Invoke(4, [| 0L; 10000L |]) |> ignore
+            with ex -> errB <- ex)
+        t1.Start(); t2.Start()
+        t1.Join(); t2.Join()
+        if not (isNull errA) then raise errA
+        if not (isNull errB) then raise errB
+        assertEqual (label + " 2-thread 10,000x i32.atomic.rmw.add") 20000L (a.Invoke(2, [| 0L |]))
+
+        // wait32 / notify handoff between Thread 1 (waiter) and Thread 2 (notifier)
+        let readyAddr = 256L
+        let waitAddr = 64L
+        let payloadAddr = 128L
+        let mutable waitRes = -1L
+        let mutable payloadRead = -1L
+        let mutable wokenCount = -1L
+        let waiter = Threading.Thread(fun () ->
+            try
+                waitRes <- a.Invoke(7, [| readyAddr; waitAddr |])
+                payloadRead <- a.Invoke(2, [| payloadAddr |])
+            with ex -> errA <- ex)
+        let notifier = Threading.Thread(fun () ->
+            try
+                while b.Invoke(2, [| readyAddr |]) = 0L do Threading.Thread.Yield() |> ignore
+                Threading.Thread.Sleep(5)
+                b.Invoke(3, [| payloadAddr; 4242L |]) |> ignore
+                b.Invoke(3, [| waitAddr; 1L |]) |> ignore
+                wokenCount <- b.Invoke(6, [| waitAddr; 1L |])
+            with ex -> errB <- ex)
+        waiter.Start(); notifier.Start()
+        waiter.Join(); notifier.Join()
+        if not (isNull errA) then raise errA
+        if not (isNull errB) then raise errB
+        assertEqual (label + " wait32 woken") 0L waitRes
+        assertEqual (label + " notify woken count") 1L wokenCount
+        assertEqual (label + " handoff payload") 4242L payloadRead
+    printfn "PASS threads 2-thread concurrent stress (10,000x add + wait32/notify)"
+
+let private testBulkMemoryAndTruncSat () =
+    let validateOk name bytes =
+        match WasmEngine.Validation.validate bytes with
+        | Ok m -> m
+        | Error err -> failwithf "%s: expected valid module, got Error: %s" name err
+    let rejectValidation name bytes =
+        match WasmEngine.Validation.validate bytes with
+        | Ok _ -> failwithf "%s: expected validation error" name
+        | Error _ -> ()
+        assertEqual (name + " isValidBinary=false") false (WasmEngine.Validation.isValidBinary bytes)
+    let bothTiers name bytes run =
+        let validated = validateOk name bytes
+        for tier in [ "cps"; "baseline" ] do
+            withTier tier (fun () ->
+                use compiled = new WasmCompile.CompiledModule(validated)
+                assertEqual (name + " tier") tier compiled.CompilationTier
+                run tier compiled)
+    let assertTrap name expectedTrap (fn: unit -> unit) =
+        let caught =
+            try fn (); None
+            with WasmCompile.WasmTrap t -> Some t
+        assertEqual name (Some expectedTrap) caught
+
+    // 1. Section 12 (DataCount) & passive/explicit-memidx validation
+    let makeRawModule (sections: (byte * byte[]) list) =
+        let w = Writer()
+        w.WriteBytes([| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |])
+        for id, payload in sections do
+            writeSection w id payload
+        w.ToArray()
+    let secPayload (f: Writer -> unit) =
+        let w = Writer()
+        f w
+        w.ToArray()
+
+    // Valid DataCount = 0 with no Data section
+    let dcZeroNoData =
+        makeRawModule [
+            12uy, secPayload (fun w -> w.WriteU32(0u))
+        ]
+    let dcZeroAst = validateOk "DataCount=0 without section 11" dcZeroNoData |> WasmEngine.Validation.moduleAst
+    assertEqual "DataCount=0 parsed" (Some 0) dcZeroAst.DataCount
+
+    // Invalid DataCount = 1 with no Data section
+    let dcOneNoData =
+        makeRawModule [
+            12uy, secPayload (fun w -> w.WriteU32(1u))
+        ]
+    rejectValidation "DataCount=1 without section 11" dcOneNoData
+
+    // Invalid DataCount = 1 when Data section has 2 segments
+    let dcMismatch =
+        { emptyModule with
+            Memories = [ { Min = 1; Max = Some 1; Shared = false } ]
+            DataCount = Some 1
+            Data = [ { MemIdx = 0; Offset = None; Init = [| 1uy |] }
+                     { MemIdx = 0; Offset = None; Init = [| 2uy |] } ] }
+        |> generate
+    rejectValidation "DataCount mismatch (1 vs 2)" dcMismatch
+
+    // Invalid section order: section 12 after section 10 (Code)
+    let dcAfterCode =
+        makeRawModule [
+            1uy, secPayload (fun w -> w.WriteU32(1u); w.WriteByte(0x60uy); w.WriteU32(0u); w.WriteU32(0u))
+            3uy, secPayload (fun w -> w.WriteU32(1u); w.WriteU32(0u))
+            10uy, secPayload (fun w -> w.WriteU32(1u); w.WriteBytes([| 2uy; 0uy; 0x0Buy |]))
+            12uy, secPayload (fun w -> w.WriteU32(0u))
+        ]
+    rejectValidation "DataCount after Code section" dcAfterCode
+
+    // memory.init / data.drop without DataCount section
+    let initNoDc =
+        { emptyModule with
+            Types = [ { Params = []; Results = [] } ]
+            Functions = [ 0 ]
+            Memories = [ { Min = 1; Max = Some 1; Shared = false } ]
+            Code = [ { TypeIdx = 0; Locals = []; Body = [ I32Const 0; I32Const 0; I32Const 0; MemoryInit 0 ] } ]
+            Data = [ { MemIdx = 0; Offset = None; Init = [| 1uy |] } ] }
+        |> generate
+    rejectValidation "memory.init without DataCount" initNoDc
+
+    let dropNoDc =
+        { emptyModule with
+            Types = [ { Params = []; Results = [] } ]
+            Functions = [ 0 ]
+            Code = [ { TypeIdx = 0; Locals = []; Body = [ DataDrop 0 ] } ]
+            Data = [ { MemIdx = 0; Offset = None; Init = [| 1uy |] } ] }
+        |> generate
+    rejectValidation "data.drop without DataCount" dropNoDc
+
+    // memory.init / data.drop with out-of-range dataIdx
+    let initOobIdx =
+        { emptyModule with
+            Types = [ { Params = []; Results = [] } ]
+            Functions = [ 0 ]
+            Memories = [ { Min = 1; Max = Some 1; Shared = false } ]
+            DataCount = Some 1
+            Code = [ { TypeIdx = 0; Locals = []; Body = [ I32Const 0; I32Const 0; I32Const 0; MemoryInit 1 ] } ]
+            Data = [ { MemIdx = 0; Offset = None; Init = [| 1uy |] } ] }
+        |> generate
+    rejectValidation "memory.init out-of-range dataIdx" initOobIdx
+
+    let dropOobIdx =
+        { emptyModule with
+            Types = [ { Params = []; Results = [] } ]
+            Functions = [ 0 ]
+            DataCount = Some 1
+            Code = [ { TypeIdx = 0; Locals = []; Body = [ DataDrop 1 ] } ]
+            Data = [ { MemIdx = 0; Offset = None; Init = [| 1uy |] } ] }
+        |> generate
+    rejectValidation "data.drop out-of-range dataIdx" dropOobIdx
+
+    // Active data segment with explicit memidx (flag 2): memidx=0 valid, memidx=1 invalid
+    let flag2Valid =
+        makeRawModule [
+            5uy, secPayload (fun w -> w.WriteU32(1u); w.WriteByte(0x00uy); w.WriteU32(1u))
+            12uy, secPayload (fun w -> w.WriteU32(1u))
+            11uy, secPayload (fun w ->
+                w.WriteU32(1u)
+                w.WriteU32(2u) // flag 2: active with explicit memidx
+                w.WriteU32(0u) // memidx = 0
+                w.WriteByte(0x41uy); w.WriteI32(10); w.WriteByte(0x0Buy)
+                w.WriteU32(2u); w.WriteBytes([| 0xABuy; 0xCDuy |]))
+        ]
+    let parsedFlag2 = WasmEngine.Parser.parse flag2Valid
+    assertEqual "parsed DataCount" (Some 1) parsedFlag2.DataCount
+    assertEqual "parsed flag 2 offset" (Some [ I32Const 10 ]) parsedFlag2.Data.[0].Offset
+    validateOk "flag 2 explicit memidx=0" flag2Valid |> ignore
+
+    let flag2InvalidMem =
+        makeRawModule [
+            5uy, secPayload (fun w -> w.WriteU32(1u); w.WriteByte(0x00uy); w.WriteU32(1u))
+            12uy, secPayload (fun w -> w.WriteU32(1u))
+            11uy, secPayload (fun w ->
+                w.WriteU32(1u)
+                w.WriteU32(2u)
+                w.WriteU32(1u) // memidx = 1 (invalid)
+                w.WriteByte(0x41uy); w.WriteI32(10); w.WriteByte(0x0Buy)
+                w.WriteU32(1u); w.WriteBytes([| 0x01uy |]))
+        ]
+    rejectValidation "flag 2 explicit memidx=1" flag2InvalidMem
+    printfn "PASS DataCount & passive/explicit-memidx validation"
+
+    // 2. All 8 trunc_sat instructions in both baseline and CPS tiers
+    let truncSatMod =
+        { emptyModule with
+            Types = [
+                { Params = [ F32 ]; Results = [ I32 ] }
+                { Params = [ F64 ]; Results = [ I32 ] }
+                { Params = [ F32 ]; Results = [ I64 ] }
+                { Params = [ F64 ]; Results = [ I64 ] }
+            ]
+            Functions = [ 0; 0; 1; 1; 2; 2; 3; 3 ]
+            Code = [
+                { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; I32TruncSatF32S ] }
+                { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; I32TruncSatF32U ] }
+                { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; I32TruncSatF64S ] }
+                { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; I32TruncSatF64U ] }
+                { TypeIdx = 2; Locals = []; Body = [ LocalGet 0; I64TruncSatF32S ] }
+                { TypeIdx = 2; Locals = []; Body = [ LocalGet 0; I64TruncSatF32U ] }
+                { TypeIdx = 3; Locals = []; Body = [ LocalGet 0; I64TruncSatF64S ] }
+                { TypeIdx = 3; Locals = []; Body = [ LocalGet 0; I64TruncSatF64U ] }
+            ]
+            Exports = [
+                { Name = "i32_f32_s"; Desc = ExportFunc 0 }
+                { Name = "i32_f32_u"; Desc = ExportFunc 1 }
+                { Name = "i32_f64_s"; Desc = ExportFunc 2 }
+                { Name = "i32_f64_u"; Desc = ExportFunc 3 }
+                { Name = "i64_f32_s"; Desc = ExportFunc 4 }
+                { Name = "i64_f32_u"; Desc = ExportFunc 5 }
+                { Name = "i64_f64_s"; Desc = ExportFunc 6 }
+                { Name = "i64_f64_u"; Desc = ExportFunc 7 }
+            ] }
+        |> generate
+    let f32Bits (x: float32) = int64 (BitConverter.SingleToUInt32Bits x)
+    let f64Bits (x: double) = BitConverter.DoubleToInt64Bits x
+    bothTiers "trunc_sat" truncSatMod (fun tier compiled ->
+        use inst = compiled.Instantiate()
+        let checkI32 fn idx arg (expected: int32) =
+            assertEqual (sprintf "%s %s(%d)" tier fn idx) (int64 expected) (inst.Invoke(idx, [| arg |]))
+        let checkI64 fn idx arg (expected: int64) =
+            assertEqual (sprintf "%s %s(%d)" tier fn idx) expected (inst.Invoke(idx, [| arg |]))
+
+        // i32.trunc_sat_f32_s
+        for x, exp in [
+            0.0f, 0; -0.0f, 0; 42.9f, 42; -42.9f, -42
+            2147483520.0f, 2147483520; 2147483648.0f, Int32.MaxValue
+            -2147483648.0f, Int32.MinValue; -2147483904.0f, Int32.MinValue
+            Single.PositiveInfinity, Int32.MaxValue; Single.NegativeInfinity, Int32.MinValue
+            Single.NaN, 0; BitConverter.UInt32BitsToSingle 0x7fc00001u, 0; BitConverter.UInt32BitsToSingle 0xff800001u, 0
+        ] do checkI32 "i32_f32_s" 0 (f32Bits x) exp
+
+        // i32.trunc_sat_f32_u
+        for x, exp in [
+            0.0f, 0; -0.0f, 0; -0.5f, 0; -1.0f, 0; Single.NegativeInfinity, 0; Single.NaN, 0
+            42.9f, 42; 4294967040.0f, int32 4294967040u; 4294967296.0f, -1
+            Single.PositiveInfinity, -1
+        ] do checkI32 "i32_f32_u" 1 (f32Bits x) exp
+
+        // i32.trunc_sat_f64_s
+        for x, exp in [
+            0.0, 0; -0.0, 0; 42.9, 42; -42.9, -42
+            2147483647.9, Int32.MaxValue; 2147483648.0, Int32.MaxValue
+            -2147483648.0, Int32.MinValue; -2147483648.9, Int32.MinValue; -2147483649.0, Int32.MinValue
+            Double.PositiveInfinity, Int32.MaxValue; Double.NegativeInfinity, Int32.MinValue; Double.NaN, 0
+        ] do checkI32 "i32_f64_s" 2 (f64Bits x) exp
+
+        // i32.trunc_sat_f64_u
+        for x, exp in [
+            0.0, 0; -0.0, 0; -0.9, 0; -1.0, 0; Double.NegativeInfinity, 0; Double.NaN, 0
+            4294967295.9, -1; 4294967296.0, -1; Double.PositiveInfinity, -1
+        ] do checkI32 "i32_f64_u" 3 (f64Bits x) exp
+
+        // i64.trunc_sat_f32_s
+        for x, exp in [
+            0.0f, 0L; -0.0f, 0L; 123456.75f, 123456L; -123456.75f, -123456L
+            9223371487098961920.0f, 9223371487098961920L
+            9223372036854775808.0f, Int64.MaxValue
+            -9223372036854775808.0f, Int64.MinValue
+            -1e20f, Int64.MinValue
+            Single.PositiveInfinity, Int64.MaxValue; Single.NegativeInfinity, Int64.MinValue; Single.NaN, 0L
+        ] do checkI64 "i64_f32_s" 4 (f32Bits x) exp
+
+        // i64.trunc_sat_f32_u
+        for x, exp in [
+            0.0f, 0L; -0.0f, 0L; -0.5f, 0L; -1.0f, 0L; Single.NegativeInfinity, 0L; Single.NaN, 0L
+            1000000000.0f, 1000000000L
+            10000000000000000000.0f, int64 (uint64 10000000000000000000.0f)
+            18446742974197923840.0f, int64 18446742974197923840UL
+            18446744073709551616.0f, -1L
+            Single.PositiveInfinity, -1L
+        ] do checkI64 "i64_f32_u" 5 (f32Bits x) exp
+
+        // i64.trunc_sat_f64_s
+        for x, exp in [
+            0.0, 0L; -0.0, 0L; 9876543210.75, 9876543210L; -9876543210.75, -9876543210L
+            9223372036854774784.0, 9223372036854774784L
+            9223372036854775808.0, Int64.MaxValue
+            -9223372036854775808.0, Int64.MinValue
+            -9223372036854777856.0, Int64.MinValue
+            Double.PositiveInfinity, Int64.MaxValue; Double.NegativeInfinity, Int64.MinValue; Double.NaN, 0L
+        ] do checkI64 "i64_f64_s" 6 (f64Bits x) exp
+
+        // i64.trunc_sat_f64_u
+        for x, exp in [
+            0.0, 0L; -0.0, 0L; -0.5, 0L; -1.0, 0L; Double.NegativeInfinity, 0L; Double.NaN, 0L
+            12000000000000000000.0, int64 (uint64 12000000000000000000.0)
+            18446744073709549568.0, int64 18446744073709549568UL
+            18446744073709551616.0, -1L
+            Double.PositiveInfinity, -1L
+        ] do checkI64 "i64_f64_u" 7 (f64Bits x) exp)
+    printfn "PASS all 8 trunc_sat instructions (baseline & cps)"
+
+    // 3. Bulk memory: memory.copy, memory.fill, memory.init, data.drop (baseline & cps)
+    let ma0 = { Align = 0; Offset = 0 }
+    let bulkMod =
+        { emptyModule with
+            Types = [
+                { Params = [ I32; I32; I32 ]; Results = [] } // 0: copy/fill/init
+                { Params = [ I32 ]; Results = [ I32 ] }      // 1: read8 / grow
+                { Params = [ I32; I32 ]; Results = [] }      // 2: write8
+                { Params = []; Results = [] }                // 3: drop
+            ]
+            Functions = [ 0; 0; 0; 0; 3; 3; 1; 2; 1 ]
+            Memories = [ { Min = 1; Max = Some 2; Shared = false } ]
+            DataCount = Some 3
+            Data = [
+                // 0: active segment (auto-dropped after instantiation)
+                { MemIdx = 0; Offset = Some [ I32Const 0 ]; Init = [| 65uy; 66uy; 67uy; 68uy |] }
+                // 1: passive segment
+                { MemIdx = 0; Offset = None; Init = [| 10uy; 20uy; 30uy; 40uy; 50uy |] }
+                // 2: active segment with explicit memidx=0 (also auto-dropped)
+                { MemIdx = 0; Offset = Some [ I32Const 16 ]; Init = [| 88uy; 89uy |] }
+            ]
+            Code = [
+                { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; LocalGet 2; MemoryCopy ] }
+                { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; LocalGet 2; MemoryFill ] }
+                { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; LocalGet 2; MemoryInit 1 ] }
+                { TypeIdx = 0; Locals = []; Body = [ LocalGet 0; LocalGet 1; LocalGet 2; MemoryInit 0 ] }
+                { TypeIdx = 3; Locals = []; Body = [ DataDrop 1 ] }
+                { TypeIdx = 3; Locals = []; Body = [ DataDrop 0 ] }
+                { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; I32Load8U ma0 ] }
+                { TypeIdx = 2; Locals = []; Body = [ LocalGet 0; LocalGet 1; I32Store8 ma0 ] }
+                { TypeIdx = 1; Locals = []; Body = [ LocalGet 0; MemoryGrow ] }
+            ]
+            Exports = [
+                { Name = "copy"; Desc = ExportFunc 0 }
+                { Name = "fill"; Desc = ExportFunc 1 }
+                { Name = "init1"; Desc = ExportFunc 2 }
+                { Name = "init0"; Desc = ExportFunc 3 }
+                { Name = "drop1"; Desc = ExportFunc 4 }
+                { Name = "drop0"; Desc = ExportFunc 5 }
+                { Name = "read8"; Desc = ExportFunc 6 }
+                { Name = "write8"; Desc = ExportFunc 7 }
+                { Name = "grow"; Desc = ExportFunc 8 }
+            ] }
+        |> generate
+    bothTiers "bulk_memory" bulkMod (fun tier compiled ->
+        use inst = compiled.Instantiate()
+        let readRange addr len = [| for i in 0 .. len - 1 -> byte (inst.Invoke(6, [| int64 (addr + i) |])) |]
+
+        // Active segments initialized at instantiation
+        assertEqual (tier + " active seg0") [| 65uy; 66uy; 67uy; 68uy |] (readRange 0 4)
+        assertEqual (tier + " active seg2") [| 88uy; 89uy |] (readRange 16 2)
+
+        // memory.init on active seg0: n>0 traps, n=0 s=0 succeeds
+        assertTrap (tier + " init active seg0 n=1 traps") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(3, [| 0L; 0L; 1L |]) |> ignore)
+        inst.Invoke(3, [| 0L; 0L; 0L |]) |> ignore
+
+        // memory.init on passive seg1
+        inst.Invoke(2, [| 32L; 1L; 3L |]) |> ignore
+        assertEqual (tier + " init passive seg1") [| 20uy; 30uy; 40uy |] (readRange 32 3)
+        inst.Invoke(2, [| 65536L; 5L; 0L |]) |> ignore // exact end, len=0 succeeds
+        assertTrap (tier + " init passive OOB dst") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(2, [| 65536L; 0L; 1L |]) |> ignore)
+        assertTrap (tier + " init passive OOB src") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(2, [| 0L; 6L; 0L |]) |> ignore)
+
+        // data.drop 1 + post-drop semantics + repeated drop
+        inst.Invoke(4, [||]) |> ignore
+        inst.Invoke(4, [||]) |> ignore // idempotent
+        inst.Invoke(5, [||]) |> ignore // drop active seg0
+        assertTrap (tier + " init after drop n=1") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(2, [| 0L; 0L; 1L |]) |> ignore)
+        assertTrap (tier + " init after drop s=1 n=0") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(2, [| 0L; 1L; 0L |]) |> ignore)
+        inst.Invoke(2, [| 0L; 0L; 0L |]) |> ignore // d=0, s=0, n=0 succeeds
+
+        // Second instance still has passive seg1 intact
+        use inst2 = compiled.Instantiate()
+        inst2.Invoke(2, [| 40L; 0L; 5L |]) |> ignore
+        assertEqual (tier + " inst2 passive seg1") [| 10uy; 20uy; 30uy; 40uy; 50uy |]
+            [| for i in 0 .. 4 -> byte (inst2.Invoke(6, [| int64 (40 + i) |])) |]
+
+        // memory.fill (including value masking, len=0 at end vs past end, OOB)
+        inst.Invoke(1, [| 100L; 0x1234ABL; 4L |]) |> ignore
+        assertEqual (tier + " memory.fill") [| 0xABuy; 0xABuy; 0xABuy; 0xABuy |] (readRange 100 4)
+        inst.Invoke(1, [| 65536L; 0x55L; 0L |]) |> ignore
+        assertTrap (tier + " memory.fill len=0 past end") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(1, [| 65537L; 0x55L; 0L |]) |> ignore)
+        assertTrap (tier + " memory.fill OOB") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(1, [| 65534L; 0x55L; 3L |]) |> ignore)
+        assertTrap (tier + " memory.fill u32 wrap OOB") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(1, [| 0xFFFFFFF0L; 0x55L; 0x20L |]) |> ignore)
+
+        // memory.copy: disjoint, forward overlap (dst > src), backward overlap (dst < src), OOB, len=0
+        for i in 0 .. 7 do inst.Invoke(7, [| int64 (200 + i); int64 (i + 1) |]) |> ignore
+        inst.Invoke(0, [| 220L; 200L; 8L |]) |> ignore // disjoint
+        assertEqual (tier + " copy disjoint") [| 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy |] (readRange 220 8)
+        inst.Invoke(0, [| 203L; 200L; 6L |]) |> ignore // forward overlap: [200..205] -> [203..208]
+        assertEqual (tier + " copy forward overlap") [| 1uy; 2uy; 3uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy |] (readRange 200 9)
+        inst.Invoke(0, [| 220L; 222L; 6L |]) |> ignore // backward overlap: [222..227] -> [220..225]
+        assertEqual (tier + " copy backward overlap") [| 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 7uy; 8uy |] (readRange 220 8)
+        inst.Invoke(0, [| 65536L; 65536L; 0L |]) |> ignore
+        assertTrap (tier + " copy len=0 OOB dst") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(0, [| 65537L; 0L; 0L |]) |> ignore)
+        assertTrap (tier + " copy len=0 OOB src") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(0, [| 0L; 65537L; 0L |]) |> ignore)
+        assertTrap (tier + " copy u32 wrap OOB") WasmCompile.Trap.OutOfBounds (fun () -> inst.Invoke(0, [| 0xFFFFFFF0L; 0L; 0x20L |]) |> ignore)
+
+        // Post-memory.grow: bulk ops see the new memory length
+        assertEqual (tier + " grow 1") 1L (inst.Invoke(8, [| 1L |]))
+        inst.Invoke(1, [| 65536L; 0x77L; 4L |]) |> ignore
+        inst.Invoke(0, [| 65540L; 65536L; 4L |]) |> ignore
+        assertEqual (tier + " copy/fill after grow") [| 0x77uy; 0x77uy; 0x77uy; 0x77uy |] (readRange 65540 4)
+        inst2.Invoke(8, [| 1L |]) |> ignore
+        inst2.Invoke(2, [| 65536L; 0L; 5L |]) |> ignore
+        assertEqual (tier + " init after grow") [| 10uy; 20uy; 30uy; 40uy; 50uy |]
+            [| for i in 0 .. 4 -> byte (inst2.Invoke(6, [| int64 (65536 + i) |])) |])
+    printfn "PASS bulk memory (memory.copy, memory.fill, memory.init, data.drop in baseline & cps)"
+
+    // 4. Real-world check on SQLite3 fiddle-module.wasm if present
+    let fiddlePath = "/var/tmp/compat-faults.NEAV/fiddle-module.wasm"
+    if System.IO.File.Exists fiddlePath then
+        let fiddleBytes = System.IO.File.ReadAllBytes fiddlePath
+        let validated = validateOk "fiddle-module.wasm" fiddleBytes
+        let ast = WasmEngine.Validation.moduleAst validated
+        assertEqual "fiddle DataCount matches Data" (Some ast.Data.Length) ast.DataCount
+        withTier "baseline" (fun () ->
+            use compiled = new WasmCompile.CompiledModule(validated)
+            assertEqual "fiddle baseline tier" "baseline" compiled.CompilationTier)
+        printfn "PASS fiddle-module.wasm validated & baseline-compiled (%d funcs, %d data segments)"
+            ast.Functions.Length ast.Data.Length
 
 let testExecution() =
     let i32 = 0x7fuy
@@ -3931,9 +4958,9 @@ let testExecution() =
     let largeData =
         { emptyModule with Types=[{Params=[I32]; Results=[I32]}]; Functions=[0]
                            Code=[{TypeIdx=0; Locals=[]; Body=[LocalGet 0; I32Load8U {Offset=0; Align=0}]}]
-                           Memories=[{Min=2; Max=Some 2}]
+                           Memories=[{Min=2; Max=Some 2; Shared=false}]
                            Exports=[{Name="read"; Desc=ExportFunc 0}]
-                           Data=[{MemIdx=0; Offset=[I32Const 17]; Init=payload}] }
+                           Data=[{MemIdx=0; Offset=Some [I32Const 17]; Init=payload}] }
         |> WasmEngine.Gen.generate
     use dataModule = compile "large active data" largeData
     use dataInstance = dataModule.Instantiate()
@@ -4149,6 +5176,7 @@ let testExecution() =
     finally
         Marshal.FreeHGlobal context
         WasmCompile.freeRuntime runtime
+    testBulkMemoryAndTruncSat()
     testAdmissionLimits()
     // Last: it forces WASM_TIER per compilation and restores the environment.
     testTierContract()
@@ -4383,7 +5411,14 @@ let main args =
         with ex ->
             eprintfn "FAIL %s" (ex.ToString())
             1
-    | [||] ->
+    | [| "--threads-test" |] ->
+        try
+            testThreads()
+            0
+        with ex ->
+            eprintfn "FAIL %s" (ex.ToString())
+            1
+    | [| "--test" |] | [||] ->
         try
             testExecution()
             0
@@ -4391,5 +5426,5 @@ let main args =
             eprintfn "FAIL %s" (ex.ToString())
             1
     | _ ->
-        eprintfn "Usage: Wasm [--encode | --tier-test | --admission-test | --compiler-stack-test N]"
+        eprintfn "Usage: Wasm [--encode | --tier-test | --admission-test | --threads-test | --compiler-stack-test N]"
         2

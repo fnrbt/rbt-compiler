@@ -80,7 +80,13 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             truthy (JsHeap.isRegex value)
 
         and regexCompile (source: JsHeap.Value) (flags: JsHeap.Value) =
-            JsHeap.regexCompile source flags
+            let compiled = JsHeap.regexCompile source flags
+            if compiled = JsHeap.null_() then
+                let realm = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+                let error = JsHeap.newObjectWithPrototype (JsHeap.arrayGet realm JsHeap.IteratorIntrinsic.errorSyntaxPrototype)
+                JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "Invalid regular expression group or assertion") |> ignore
+                JsHeap.throwValue error
+            else compiled
 
         and regexFromPattern (pattern: JsHeap.Value) =
             if isRegex pattern then

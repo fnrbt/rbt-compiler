@@ -10,15 +10,18 @@ open Js.IR.LowCodeGen
 open Js.Asm.Encoding
 open Js.Asm.StructuredAsm
 open Js.Asm.X64Codec
+open WasmEngine.Ast
 
 let effectiveBuiltinName = "wasm_checked_effective"
 let inBoundsBuiltinName = "wasm_checked_in_bounds"
+let inBoundsSharedBuiltinName = "wasm_checked_in_bounds_shared"
 let addressBuiltinName = "wasm_checked_address"
 // Zero-offset accesses pass an i32 base directly, avoiding the effective-
 // address builtin (and its Let for atomic operands). These separate builtins
 // truncate the base to u32 at the use site; an effective address with a
 // nonzero static offset can exceed u32 and must not be truncated there.
 let inBoundsBaseBuiltinName = "wasm_checked_in_bounds_base"
+let inBoundsBaseSharedBuiltinName = "wasm_checked_in_bounds_base_shared"
 let addressBaseBuiltinName = "wasm_checked_address_base"
 // Leaf functions over non-exported linear memory hoist base/length once at entry.
 let inBoundsCachedBuiltinName = "wasm_checked_in_bounds_cached"
@@ -26,6 +29,12 @@ let inBoundsBaseCachedBuiltinName = "wasm_checked_in_bounds_base_cached"
 let addressCachedBuiltinName = "wasm_checked_address_cached"
 let addressBaseCachedBuiltinName = "wasm_checked_address_base_cached"
 let chargeFuelBuiltinName = "wasm_charge_fuel"
+let sharedMemoryLengthBuiltinName = "wasm_shared_memory_length"
+let sharedMemoryGrowBuiltinName = "wasm_shared_memory_grow"
+let atomicAlignedBuiltinName = "wasm_atomic_aligned"
+let atomicFenceBuiltinName = "wasm_atomic_fence"
+let atomicBridgeBuiltinName = "wasm_atomic_bridge"
+let bulkBridgeBuiltinName = "wasm_bulk_bridge"
 
 // MOV eax,eax discards the upper half of an i32 operand before the 64-bit
 // static offset is added. ADD r64,imm32 sign-extends, so large u32 offsets
@@ -484,6 +493,349 @@ let private loadCached baseIsI32 widthBytes : InlineBuiltin =
       Allocates = false
       CallSafepoint = (fun _ _ -> Some false) }
 
+// ============================================================================
+// Shared memory & atomic inline builtins
+// ============================================================================
+
+let atomicLoadBuiltinName widthBytes =
+    match widthBytes with
+    | 1 | 2 | 4 | 8 -> sprintf "wasm_atomic_load_%d" widthBytes
+    | _ -> invalidArg (nameof widthBytes) "Unsupported atomic load width"
+
+let atomicStoreBuiltinName widthBytes =
+    match widthBytes with
+    | 1 | 2 | 4 | 8 -> sprintf "wasm_atomic_store_%d" widthBytes
+    | _ -> invalidArg (nameof widthBytes) "Unsupported atomic store width"
+
+let atomicRmwBuiltinName (op: AtomicRmwOp) widthBytes =
+    let opName =
+        match op with
+        | AtomicRmwOp.Add -> "add"
+        | AtomicRmwOp.Sub -> "sub"
+        | AtomicRmwOp.And -> "and"
+        | AtomicRmwOp.Or -> "or"
+        | AtomicRmwOp.Xor -> "xor"
+        | AtomicRmwOp.Xchg -> "xchg"
+    match widthBytes with
+    | 1 | 2 | 4 | 8 -> sprintf "wasm_atomic_rmw_%s_%d" opName widthBytes
+    | _ -> invalidArg (nameof widthBytes) "Unsupported atomic RMW width"
+
+let atomicCmpXchgBuiltinName widthBytes =
+    match widthBytes with
+    | 1 | 2 | 4 | 8 -> sprintf "wasm_atomic_cmpxchg_%d" widthBytes
+    | _ -> invalidArg (nameof widthBytes) "Unsupported atomic cmpxchg width"
+
+let private emitInBoundsSharedCompare baseIsI32 ctx = function
+    | [instance; effective; Lit width; Lit displacement]
+        when (width = 1L || width = 2L || width = 4L || width = 8L)
+             && displacement >= -128L && displacement <= 127L ->
+        Some (seqList [
+            loadAtomTo ctx instance Reg.RDX
+            Instr(movRegMemDisp8 Reg.RDX Reg.RDX (int8 displacement))
+            loadAtomTo ctx effective Reg.RCX
+            if baseIsI32 then Instr [| 0x89uy; 0xC9uy |] // mov ecx,ecx
+            Instr(X64.addImmBest Reg.RCX (int32 width))
+            Instr [| 0x48uy; 0x3Buy; 0x0Auy |] // cmp rcx,[rdx]
+        ])
+    | _ -> invalidOp "Invalid shared Wasm bounds-check operands"
+
+let private emitInBoundsShared baseIsI32 (args: InlineEmitArgs) =
+    emitInBoundsSharedCompare baseIsI32 args.Ctx args.Args
+    |> Option.map (fun compare ->
+        seqList [
+            compare
+            Instr(setbe Reg.RAX)
+            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |]
+        ])
+
+let private emitInBoundsSharedBranch baseIsI32 ctx args =
+    emitInBoundsSharedCompare baseIsI32 ctx args
+    |> Option.map (fun compare -> compare, Js.Asm.BackendInterface.Cond.CFlagsBelowEqual)
+
+let private inBoundsShared baseIsI32 =
+    { checkedInline
+          (if baseIsI32 then inBoundsBaseSharedBuiltinName else inBoundsSharedBuiltinName)
+          (emitInBoundsShared baseIsI32) true with
+        EmitBranch = emitInBoundsSharedBranch baseIsI32 }
+
+let private emitSharedMemoryLength (args: InlineEmitArgs) =
+    match args.Args with
+    | [instance; Lit displacement] when displacement >= -128L && displacement <= 127L ->
+        Some (seqList [
+            loadAtomTo args.Ctx instance Reg.RAX
+            Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 displacement))
+            Instr(movRegMem Reg.RAX Reg.RAX)
+        ])
+    | _ -> invalidOp "Invalid shared memory length operands"
+
+let private sharedMemoryLengthInline =
+    checkedInline sharedMemoryLengthBuiltinName emitSharedMemoryLength false
+
+let private emitSharedMemoryGrow (args: InlineEmitArgs) =
+    match args.Args with
+    | [instance; delta; Lit maxPages; Lit displacement]
+        when maxPages >= 0L && maxPages <= 65536L && displacement >= -128L && displacement <= 127L ->
+        let loopCode = ResizeArray<byte>()
+        let retryAt = loopCode.Count
+        loopCode.AddRange(X64.movRegReg Reg.RDX Reg.RAX)
+        loopCode.AddRange(X64.shrImm Reg.RDX 16)
+        loopCode.AddRange [| 0x48uy; 0x03uy; 0x14uy; 0x24uy |] // add rdx, [rsp]
+        loopCode.AddRange(X64.cmpImmBest Reg.RDX (int32 maxPages))
+        let jaPatch = loopCode.Count
+        loopCode.AddRange [| 0x77uy; 0uy |] // ja fail
+        loopCode.AddRange(X64.shlImm Reg.RDX 16)
+        loopCode.AddRange(lockCmpxchgMemReg 8 Reg.RCX Reg.RDX)
+        let jnzDisp = retryAt - (loopCode.Count + 2)
+        loopCode.AddRange [| 0x75uy; byte (int8 jnzDisp) |]
+        loopCode.AddRange(X64.shrImm Reg.RAX 16)
+        let jmpPatch = loopCode.Count
+        loopCode.AddRange [| 0xEBuy; 0uy |] // jmp done
+        let failAt = loopCode.Count
+        loopCode.AddRange(X64.movImm32 Reg.RAX 0xFFFFFFFFu)
+        let doneAt = loopCode.Count
+        loopCode.AddRange(X64.addImmBest Reg.RSP 8)
+        loopCode.[jaPatch + 1] <- byte (int8 (failAt - (jaPatch + 2)))
+        loopCode.[jmpPatch + 1] <- byte (int8 (doneAt - (jmpPatch + 2)))
+        Some (seqList [
+            loadAtomTo args.Ctx delta Reg.RAX
+            Instr [| 0x89uy; 0xC0uy |] // mov eax, eax
+            Instr(X64.push Reg.RAX)
+            loadAtomTo args.Ctx instance Reg.RCX
+            Instr(movRegMemDisp8 Reg.RCX Reg.RCX (int8 displacement))
+            Instr(movRegMem Reg.RAX Reg.RCX)
+            Instr(loopCode.ToArray())
+        ])
+    | _ -> invalidOp "Invalid shared memory grow operands"
+
+let private sharedMemoryGrowInline =
+    checkedInline sharedMemoryGrowBuiltinName emitSharedMemoryGrow false
+
+let private emitAtomicAlignedTest ctx = function
+    | [effective; Lit width] when width = 1L || width = 2L || width = 4L || width = 8L ->
+        Some (seqList [
+            loadAtomTo ctx effective Reg.RAX
+            if width > 1L then Instr(andImmBest Reg.RAX (int32 (width - 1L)))
+            else Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+        ])
+    | _ -> invalidOp "Invalid atomic alignment check operands"
+
+let private emitAtomicAligned (args: InlineEmitArgs) =
+    emitAtomicAlignedTest args.Ctx args.Args
+    |> Option.map (fun test ->
+        seqList [
+            test
+            Instr(sete Reg.RAX)
+            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |]
+        ])
+
+let private emitAtomicAlignedBranch ctx args =
+    emitAtomicAlignedTest ctx args
+    |> Option.map (fun test -> test, Js.Asm.BackendInterface.Cond.CZero Reg.RAX)
+
+let private atomicAlignedInline =
+    { checkedInline atomicAlignedBuiltinName emitAtomicAligned true with
+        EmitBranch = emitAtomicAlignedBranch }
+
+let private atomicFenceInline =
+    { checkedInline atomicFenceBuiltinName (fun _ -> Some(Instr(mfence ()))) false with
+        IsInlineOnly = (function [] -> true | _ -> false) }
+
+let private emitZeroExtendRax widthBytes =
+    match widthBytes with
+    | 1 -> Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax, al
+    | 2 -> Instr [| 0x0Fuy; 0xB7uy; 0xC0uy |] // movzx eax, ax
+    | 4 -> Instr [| 0x89uy; 0xC0uy |]         // mov eax, eax
+    | _ -> Nil
+
+let private emitLoadPhysToRax widthBytes baseReg =
+    match widthBytes with
+    | 1 -> Instr(movzxRegMemByte Reg.RAX baseReg)
+    | 2 -> Instr(movzxRegMemWord Reg.RAX baseReg)
+    | 4 -> Instr(movReg32Mem Reg.RAX baseReg)
+    | _ -> Instr(movRegMem Reg.RAX baseReg)
+
+let private atomicLoad widthBytes =
+    let emit (args: InlineEmitArgs) =
+        match args.Args with
+        | [physAddr] ->
+            Some (seqList [
+                loadAtomTo args.Ctx physAddr Reg.RCX
+                emitLoadPhysToRax widthBytes Reg.RCX
+            ])
+        | _ -> invalidOp "Invalid atomic load operands"
+    checkedInline (atomicLoadBuiltinName widthBytes) emit false
+
+let private atomicStore widthBytes =
+    let emit writeResult (args: InlineEmitArgs) =
+        match args.Args with
+        | [physAddr; value] ->
+            Some (seqList [
+                loadAtomTo args.Ctx physAddr Reg.RCX
+                loadAtomTo args.Ctx value Reg.RDX
+                Instr(xchgMemReg widthBytes Reg.RCX Reg.RDX)
+                if writeResult then Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+            ])
+        | _ -> invalidOp "Invalid atomic store operands"
+    { checkedInline (atomicStoreBuiltinName widthBytes) (emit true) false with
+        EmitEffectOnly = emit false }
+
+let private atomicRmw (op: AtomicRmwOp) widthBytes =
+    let casLoopBytes opByte =
+        let code = ResizeArray<byte>()
+        let loopAt = code.Count
+        code.AddRange(X64.movRegReg Reg.RDX Reg.RAX)
+        code.AddRange [| 0x48uy; opByte; 0x14uy; 0x24uy |] // op rdx, [rsp]
+        code.AddRange(lockCmpxchgMemReg widthBytes Reg.RCX Reg.RDX)
+        let disp = loopAt - (code.Count + 2)
+        code.AddRange [| 0x75uy; byte (int8 disp) |]
+        code.AddRange(X64.addImmBest Reg.RSP 8)
+        code.ToArray()
+    let emit (args: InlineEmitArgs) =
+        match args.Args with
+        | [physAddr; value] ->
+            let body =
+                match op with
+                | AtomicRmwOp.Xchg ->
+                    seqList [
+                        Instr(xchgMemReg widthBytes Reg.RCX Reg.RAX)
+                        if widthBytes < 4 then emitZeroExtendRax widthBytes
+                    ]
+                | AtomicRmwOp.Add ->
+                    seqList [
+                        Instr(lockXaddMemReg widthBytes Reg.RCX Reg.RAX)
+                        if widthBytes < 4 then emitZeroExtendRax widthBytes
+                    ]
+                | AtomicRmwOp.Sub ->
+                    seqList [
+                        Instr(if widthBytes = 8 then [| 0x48uy; 0xF7uy; 0xD8uy |] else [| 0xF7uy; 0xD8uy |])
+                        Instr(lockXaddMemReg widthBytes Reg.RCX Reg.RAX)
+                        if widthBytes < 4 then emitZeroExtendRax widthBytes
+                    ]
+                | AtomicRmwOp.And | AtomicRmwOp.Or | AtomicRmwOp.Xor ->
+                    let opByte =
+                        match op with
+                        | AtomicRmwOp.And -> 0x23uy
+                        | AtomicRmwOp.Or -> 0x0Buy
+                        | _ -> 0x33uy
+                    seqList [
+                        Instr(X64.push Reg.RAX)
+                        emitLoadPhysToRax widthBytes Reg.RCX
+                        Instr(casLoopBytes opByte)
+                        if widthBytes < 4 then emitZeroExtendRax widthBytes
+                    ]
+            Some (seqList [
+                loadAtomTo args.Ctx physAddr Reg.RCX
+                loadAtomTo args.Ctx value Reg.RAX
+                body
+            ])
+        | _ -> invalidOp "Invalid atomic RMW operands"
+    checkedInline (atomicRmwBuiltinName op widthBytes) emit false
+
+let private atomicCmpXchg widthBytes =
+    let emit (args: InlineEmitArgs) =
+        match args.Args with
+        | [physAddr; expected; replacement] ->
+            Some (seqList [
+                loadAtomTo args.Ctx physAddr Reg.RCX
+                loadAtomTo args.Ctx replacement Reg.RDX
+                loadAtomTo args.Ctx expected Reg.RAX
+                Instr(lockCmpxchgMemReg widthBytes Reg.RCX Reg.RDX)
+                emitZeroExtendRax widthBytes
+            ])
+        | _ -> invalidOp "Invalid atomic cmpxchg operands"
+    checkedInline (atomicCmpXchgBuiltinName widthBytes) emit false
+
+let private emitAtomicBridge (args: InlineEmitArgs) =
+    match args.Args with
+    | [instance; op; physAddr; arg1; arg2; Lit displacement]
+        when displacement >= -128L && displacement <= 127L ->
+        let saved =
+            defaultArg args.CallerSavedRegs [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.R13]
+        Some (seqList [
+            yield! saved |> List.map (fun reg -> Instr(X64.push reg))
+            yield loadAtomTo args.Ctx arg2 Reg.RAX
+            yield Instr(X64.push Reg.RAX)
+            yield loadAtomTo args.Ctx arg1 Reg.RAX
+            yield Instr(X64.push Reg.RAX)
+            yield loadAtomTo args.Ctx physAddr Reg.RAX
+            yield Instr(X64.push Reg.RAX)
+            yield loadAtomTo args.Ctx op Reg.RAX
+            yield Instr(X64.push Reg.RAX)
+            yield loadAtomTo args.Ctx instance Reg.RAX
+            yield Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 displacement))
+            if System.OperatingSystem.IsWindows() then
+                yield Instr(X64.pop Reg.RCX)
+                yield Instr(X64.pop Reg.RDX)
+                yield Instr(X64.pop Reg.R8)
+                yield Instr(X64.pop Reg.R9)
+            else
+                yield Instr(X64.pop Reg.RDI)
+                yield Instr(X64.pop Reg.RSI)
+                yield Instr(X64.pop Reg.RDX)
+                yield Instr(X64.pop Reg.RCX)
+            // Align RSP to 16 bytes before call while preserving original RSP at [rsp].
+            yield Instr(X64.movRegReg Reg.R11 Reg.RSP)
+            yield Instr(andImmBest Reg.RSP -16)
+            yield Instr(X64.subImmBest Reg.RSP 8)
+            yield Instr(X64.push Reg.R11)
+            if System.OperatingSystem.IsWindows() then
+                yield Instr(X64.subImmBest Reg.RSP 32)
+            yield Instr(X64.callReg Reg.RAX)
+            if System.OperatingSystem.IsWindows() then
+                yield Instr(X64.addImmBest Reg.RSP 32)
+            yield Instr(X64.pop Reg.RSP)
+            yield! saved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+        ])
+    | _ -> invalidOp "Invalid atomic bridge operands"
+
+let private atomicBridgeInline =
+    checkedInline atomicBridgeBuiltinName emitAtomicBridge false
+
+let private emitBulkBridge (args: InlineEmitArgs) =
+    match args.Args with
+    | [instance; opAndIdx; dstAndSrc; len; Lit displacement]
+        when displacement >= -128L && displacement <= 127L ->
+        let saved =
+            defaultArg args.CallerSavedRegs [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.R13]
+        Some (seqList [
+            yield! saved |> List.map (fun reg -> Instr(X64.push reg))
+            yield loadAtomTo args.Ctx len Reg.RAX
+            yield Instr(X64.push Reg.RAX)
+            yield loadAtomTo args.Ctx dstAndSrc Reg.RAX
+            yield Instr(X64.push Reg.RAX)
+            yield loadAtomTo args.Ctx opAndIdx Reg.RAX
+            yield Instr(X64.push Reg.RAX)
+            yield loadAtomTo args.Ctx instance Reg.RAX
+            yield Instr(X64.push Reg.RAX)
+            yield Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 displacement))
+            if System.OperatingSystem.IsWindows() then
+                yield Instr(X64.pop Reg.RCX)
+                yield Instr(X64.pop Reg.RDX)
+                yield Instr(X64.pop Reg.R8)
+                yield Instr(X64.pop Reg.R9)
+            else
+                yield Instr(X64.pop Reg.RDI)
+                yield Instr(X64.pop Reg.RSI)
+                yield Instr(X64.pop Reg.RDX)
+                yield Instr(X64.pop Reg.RCX)
+            // Align RSP to 16 bytes before call while preserving original RSP at [rsp].
+            yield Instr(X64.movRegReg Reg.R11 Reg.RSP)
+            yield Instr(andImmBest Reg.RSP -16)
+            yield Instr(X64.subImmBest Reg.RSP 8)
+            yield Instr(X64.push Reg.R11)
+            if System.OperatingSystem.IsWindows() then
+                yield Instr(X64.subImmBest Reg.RSP 32)
+            yield Instr(X64.callReg Reg.RAX)
+            if System.OperatingSystem.IsWindows() then
+                yield Instr(X64.addImmBest Reg.RSP 32)
+            yield Instr(X64.pop Reg.RSP)
+            yield! saved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+        ])
+    | _ -> invalidOp "Invalid bulk bridge operands"
+
+let private bulkBridgeInline =
+    checkedInline bulkBridgeBuiltinName emitBulkBridge false
+
 let pack : Backend.LanguagePack =
     { Backend.generic with
         Name = "wasm"
@@ -495,15 +847,39 @@ let pack : Backend.LanguagePack =
                         LinearCse = true }
               // Both instance fields are mutable. Never CSE or hoist these
               // reads across calls or growth, even with identical operands.
-              for name in [ inBoundsBuiltinName; inBoundsBaseBuiltinName; inBoundsCachedBuiltinName; inBoundsBaseCachedBuiltinName; chargeFuelBuiltinName ] do
+              for name in [ inBoundsBuiltinName; inBoundsBaseBuiltinName; inBoundsSharedBuiltinName; inBoundsBaseSharedBuiltinName; inBoundsCachedBuiltinName; inBoundsBaseCachedBuiltinName; chargeFuelBuiltinName; sharedMemoryLengthBuiltinName; sharedMemoryGrowBuiltinName; atomicBridgeBuiltinName; bulkBridgeBuiltinName ] do
                 yield name,
                     { packBuiltinFactsOf SemanticDomains.WasmSemantics with
                         Result = ResultIsNonRoot }
+              yield atomicAlignedBuiltinName,
+                    { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                        Result = ResultIsNonRoot
+                        LinearCse = true }
+              yield atomicFenceBuiltinName,
+                    { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                        Result = ResultIsNonRoot
+                        DummyResult = true
+                        DirectInlineEffect = true }
               for name in [ addressBuiltinName; addressBaseBuiltinName; addressCachedBuiltinName; addressBaseCachedBuiltinName ] do
                 yield name,
                     { packBuiltinFactsOf SemanticDomains.WasmSemantics with
                         Result = ResultIsRawAddress }
               for widthBytes in [ 1; 2; 4; 8 ] do
+                yield atomicLoadBuiltinName widthBytes,
+                      { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                          Result = ResultIsNonRoot }
+                yield atomicStoreBuiltinName widthBytes,
+                      { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                          Result = ResultIsNonRoot
+                          DummyResult = true
+                          DirectInlineEffect = true }
+                yield atomicCmpXchgBuiltinName widthBytes,
+                      { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                          Result = ResultIsNonRoot }
+                for op in [ AtomicRmwOp.Add; AtomicRmwOp.Sub; AtomicRmwOp.And; AtomicRmwOp.Or; AtomicRmwOp.Xor; AtomicRmwOp.Xchg ] do
+                    yield atomicRmwBuiltinName op widthBytes,
+                          { packBuiltinFactsOf SemanticDomains.WasmSemantics with
+                              Result = ResultIsNonRoot }
                 for baseIsI32 in [ false; true ] do
                     for name in [ (if baseIsI32 then storeBaseBuiltinName widthBytes else storeBuiltinName widthBytes)
                                   (if baseIsI32 then storeBaseCachedBuiltinName widthBytes else storeCachedBuiltinName widthBytes) ] do
@@ -522,8 +898,21 @@ let pack : Backend.LanguagePack =
         InlineBuiltins =
             [ yield effective
               yield chargeFuelInline
+              yield sharedMemoryLengthInline
+              yield sharedMemoryGrowInline
+              yield atomicAlignedInline
+              yield atomicFenceInline
+              yield atomicBridgeInline
+              yield bulkBridgeInline
+              for widthBytes in [ 1; 2; 4; 8 ] do
+                yield atomicLoad widthBytes
+                yield atomicStore widthBytes
+                yield atomicCmpXchg widthBytes
+                for op in [ AtomicRmwOp.Add; AtomicRmwOp.Sub; AtomicRmwOp.And; AtomicRmwOp.Or; AtomicRmwOp.Xor; AtomicRmwOp.Xchg ] do
+                    yield atomicRmw op widthBytes
               for baseIsI32 in [ false; true ] do
                 yield inBounds baseIsI32
+                yield inBoundsShared baseIsI32
                 yield inBoundsCached baseIsI32
                 yield address baseIsI32
                 yield addressCached baseIsI32

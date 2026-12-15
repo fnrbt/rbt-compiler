@@ -236,9 +236,9 @@ type private DecodeMode =
 /// JS ArrayBuffer whose size the realm's heap budget bounds at instantiation
 /// and growth (app/src/BrowserWasm.fs), not here.
 let internal memoryMaxPages (m: WasmIR.Module) =
-    match m.Ast.Memories with
-    | [] -> 0
-    | memory :: _ -> min MaxMemoryPages (defaultArg memory.Max MaxMemoryPages)
+    match m.Memory with
+    | None -> 0
+    | Some memory -> defaultArg memory.Max MaxMemoryPages
 
 /// Bounds are absolute positions in the original input, so no section/body copies occur.
 type private Reader(data: byte[], first: int, last: int) =
@@ -315,12 +315,16 @@ type private Reader(data: byte[], first: int, last: int) =
     member this.I32ConstExpr() = [I32Const (this.I32ConstValue())]
     member this.Limits(kind, limit) : Limits =
         let flags = this.Byte()
-        if flags > 1uy then reject ("Unsupported Wasm " + kind + " limits")
+        if kind = "memory" then
+            if flags = 2uy || flags > 3uy then reject ("Unsupported Wasm " + kind + " limits")
+        elif flags > 1uy then
+            reject ("Unsupported Wasm " + kind + " limits")
         let minimum = this.Count(limit)
-        let maximum = if flags = 1uy then Some (this.Count(limit)) else None
+        let maximum = if (flags &&& 1uy) <> 0uy then Some (this.Count(limit)) else None
+        let shared = flags = 3uy
         match maximum with
         | Some n when n < minimum -> reject ("Invalid Wasm " + kind + " limits")
-        | _ -> { Min = minimum; Max = maximum }
+        | _ -> { Min = minimum; Max = maximum; Shared = shared }
     member this.ByteVector(retain) =
         let length = this.Count(this.Remaining)
         if length > this.Remaining then reject "Truncated Wasm byte vector"
@@ -393,7 +397,7 @@ type private ControlFrame = {
     mutable ElseSeen: bool
 }
 
-let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType list[]) (functionTypes: int[]) (globals: Global[]) hasMemory memoryExported hasTable (index: int) (r: Reader) =
+let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType list[]) (functionTypes: int[]) (globals: Global[]) hasMemory hasTable (dataCount: int option) (index: int) (r: Reader) =
     let signature = types.[functionTypes.[index]]
     // Sum in 64 bits: up to 50,000 groups of up to 50,000 locals each.
     let mutable declared = int64 signature.Params.Length
@@ -566,6 +570,20 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         // Offset is an int in the shared AST; preserve all 32 bits for unsigned address arithmetic.
         let offset = int32 (r.U32()) |> int
         { Align = int alignment; Offset = offset }
+    let exactMemarg naturalAlignment =
+        if not hasMemory then reject "Wasm memory instruction requires a memory"
+        let alignment = r.U32()
+        if alignment <> uint32 naturalAlignment then reject "Invalid Wasm atomic memory alignment"
+        let offset = int32 (r.U32()) |> int
+        { Align = int alignment; Offset = offset }
+    let atomicVariant = function
+        | 0 -> I32, 4, 2
+        | 1 -> I64, 8, 3
+        | 2 -> I32, 1, 0
+        | 3 -> I32, 2, 1
+        | 4 -> I64, 1, 0
+        | 5 -> I64, 2, 1
+        | _ -> I64, 4, 2
     let unary input result instr = pop input; push result; emit instr
     let binary input result instr = pop input; pop input; push result; emit instr
     let load alignment t instr = unary I32 t (instr (memarg alignment))
@@ -902,6 +920,130 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         | 0xc2uy -> unary I64 I64 I64Extend8S
         | 0xc3uy -> unary I64 I64 I64Extend16S
         | 0xc4uy -> unary I64 I64 I64Extend32S
+        | 0xfcuy ->
+            let sub = r.U32()
+            match sub with
+            | 0x00u -> unary F32 I32 I32TruncSatF32S
+            | 0x01u -> unary F32 I32 I32TruncSatF32U
+            | 0x02u -> unary F64 I32 I32TruncSatF64S
+            | 0x03u -> unary F64 I32 I32TruncSatF64U
+            | 0x04u -> unary F32 I64 I64TruncSatF32S
+            | 0x05u -> unary F32 I64 I64TruncSatF32U
+            | 0x06u -> unary F64 I64 I64TruncSatF64S
+            | 0x07u -> unary F64 I64 I64TruncSatF64U
+            | 0x08u ->
+                let dataIdx = r.U32()
+                match dataCount with
+                | Some count when dataIdx < uint32 count -> ()
+                | _ -> reject "Invalid Wasm memory.init data segment index"
+                if not hasMemory then reject "Wasm memory instruction requires a memory"
+                if r.Byte() <> 0uy then reject "Invalid Wasm memory.init memory index"
+                pop I32
+                pop I32
+                pop I32
+                emit (MemoryInit (int dataIdx))
+            | 0x09u ->
+                let dataIdx = r.U32()
+                match dataCount with
+                | Some count when dataIdx < uint32 count -> ()
+                | _ -> reject "Invalid Wasm data.drop data segment index"
+                emit (DataDrop (int dataIdx))
+            | 0x0au ->
+                if not hasMemory then reject "Wasm memory instruction requires a memory"
+                if r.Byte() <> 0uy || r.Byte() <> 0uy then reject "Invalid Wasm memory.copy memory index"
+                pop I32
+                pop I32
+                pop I32
+                emit MemoryCopy
+            | 0x0bu ->
+                if not hasMemory then reject "Wasm memory instruction requires a memory"
+                if r.Byte() <> 0uy then reject "Invalid Wasm memory.fill memory index"
+                pop I32
+                pop I32
+                pop I32
+                emit MemoryFill
+            | _ -> reject (sprintf "Unsupported Wasm misc opcode 0xfc 0x%02x" sub)
+        | 0xfeuy ->
+            let sub = r.U32()
+            match sub with
+            | 0x00u ->
+                let arg = exactMemarg 2
+                pop I32
+                pop I32
+                push I32
+                emit (MemoryAtomicNotify arg)
+            | 0x01u ->
+                let arg = exactMemarg 2
+                pop I64
+                pop I32
+                pop I32
+                push I32
+                emit (MemoryAtomicWait32 arg)
+            | 0x02u ->
+                let arg = exactMemarg 3
+                pop I64
+                pop I64
+                pop I32
+                push I32
+                emit (MemoryAtomicWait64 arg)
+            | 0x03u ->
+                if r.Byte() <> 0uy then reject "Invalid Wasm atomic.fence immediate"
+                emit AtomicFence
+            | sub when sub >= 0x10u && sub <= 0x16u ->
+                let vt, _, alignBits = atomicVariant (int (sub - 0x10u))
+                let arg = exactMemarg alignBits
+                pop I32
+                push vt
+                let instr =
+                    match sub with
+                    | 0x10u -> I32AtomicLoad arg
+                    | 0x11u -> I64AtomicLoad arg
+                    | 0x12u -> I32AtomicLoad8U arg
+                    | 0x13u -> I32AtomicLoad16U arg
+                    | 0x14u -> I64AtomicLoad8U arg
+                    | 0x15u -> I64AtomicLoad16U arg
+                    | _ -> I64AtomicLoad32U arg
+                emit instr
+            | sub when sub >= 0x17u && sub <= 0x1Du ->
+                let vt, _, alignBits = atomicVariant (int (sub - 0x17u))
+                let arg = exactMemarg alignBits
+                pop vt
+                pop I32
+                let instr =
+                    match sub with
+                    | 0x17u -> I32AtomicStore arg
+                    | 0x18u -> I64AtomicStore arg
+                    | 0x19u -> I32AtomicStore8 arg
+                    | 0x1Au -> I32AtomicStore16 arg
+                    | 0x1Bu -> I64AtomicStore8 arg
+                    | 0x1Cu -> I64AtomicStore16 arg
+                    | _ -> I64AtomicStore32 arg
+                emit instr
+            | sub when sub >= 0x1Eu && sub <= 0x47u ->
+                let idx = int (sub - 0x1Eu)
+                let op =
+                    match idx / 7 with
+                    | 0 -> AtomicRmwOp.Add
+                    | 1 -> AtomicRmwOp.Sub
+                    | 2 -> AtomicRmwOp.And
+                    | 3 -> AtomicRmwOp.Or
+                    | 4 -> AtomicRmwOp.Xor
+                    | _ -> AtomicRmwOp.Xchg
+                let vt, width, alignBits = atomicVariant (idx % 7)
+                let arg = exactMemarg alignBits
+                pop vt
+                pop I32
+                push vt
+                emit (AtomicRmw(op, vt, width, arg))
+            | sub when sub >= 0x48u && sub <= 0x4Eu ->
+                let vt, width, alignBits = atomicVariant (int (sub - 0x48u))
+                let arg = exactMemarg alignBits
+                pop vt
+                pop vt
+                pop I32
+                push vt
+                emit (AtomicCmpXchg(vt, width, arg))
+            | _ -> reject (sprintf "Unsupported Wasm atomic opcode 0xfe 0x%02x" sub)
         | _ -> reject (sprintf "Unsupported Wasm opcode 0x%02x" op)
         instructions <- instructions + r.Position - immediateStart
     r.Finish()
@@ -1018,13 +1160,19 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     let mutable tables: TableType[] = [||]
     let mutable table = Some Array.empty<int>
     let mutable elements: Elem list = []
-    let mutable memories: MemType[] = [||]
+    let mutable memory: MemType option = None
+    let mutable memoryImportIndex = -1
     let mutable globals: Global[] = [||]
     let mutable segments: Data list = []
+    let mutable dataCount: int option = None
     let mutable exports = [||]
-    let mutable memoryExported = false
     let mutable code = [||]
-    let mutable lastSection = 0
+    let mutable lastRank = 0
+    let sectionRank = function
+        | 12 -> 10
+        | 10 -> 11
+        | 11 -> 12
+        | s -> s
     let mutable compilationInputBytes = r.Position
     while r.Remaining > 0 do
         let start = r.Position
@@ -1033,8 +1181,10 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         compilationInputBytes <- compilationInputBytes + (r.Position - start) + (if section = 11 then 0 else length)
         let s = r.Slice(length)
         if section <> 0 then
-            if section > 11 || section <= lastSection then reject "Unsupported, duplicate, or unordered Wasm section"
-            lastSection <- section
+            if section > 12 then reject "Unsupported, duplicate, or unordered Wasm section"
+            let rank = sectionRank section
+            if rank <= lastRank then reject "Unsupported, duplicate, or unordered Wasm section"
+            lastRank <- rank
         match section with
         | 0 -> ignore (s.Name()); s.SkipRemaining() // Custom metadata is inert.
         | 1 ->
@@ -1055,17 +1205,25 @@ let private decode (mode: DecodeMode) (data: byte[]) =
             imports <- Array.init count (fun index ->
                 let moduleName = s.Name()
                 let name = s.Name()
-                if s.Byte() <> 0uy then reject "Only Wasm function imports are supported"
-                let ti = typeIndex types s
-                let signature = types.[ti]
-                if mode.Emits then
-                    // Implementation limits of this engine's JS import packet.
-                    ignore (boundarySignature signature)
-                functionTypes.[index] <- ti
-                { Module = moduleName; Name = name; Desc = ImportFunc ti })
+                let desc =
+                    match s.Byte() with
+                    | 0uy ->
+                        let ti = typeIndex types s
+                        if mode.Emits then ignore (boundarySignature types.[ti])
+                        functionTypes.[if memoryImportIndex < 0 then index else index - 1] <- ti
+                        ImportFunc ti
+                    | 2uy ->
+                        if memory.IsSome then reject "Multiple Wasm memories are not supported"
+                        let limits = s.Limits("memory", MaxMemoryPages)
+                        memory <- Some limits
+                        memoryImportIndex <- index
+                        ImportMem limits
+                    | _ -> reject "Only Wasm function and memory imports are supported"
+                { Module = moduleName; Name = name; Desc = desc })
+            if memoryImportIndex >= 0 then functionTypes <- Array.take (count - 1) functionTypes
         | 3 ->
             functions <- Array.init (s.Count(MaxFunctions, "function count")) (fun _ -> typeIndex types s)
-            functionTypes <- if imports.Length = 0 then functions else Array.append functionTypes functions
+            functionTypes <- if functionTypes.Length = 0 then functions else Array.append functionTypes functions
         | 4 ->
             tables <- vec s 1 (fun () ->
                 if s.Byte() <> 0x70uy then reject "Only Wasm funcref tables are supported"
@@ -1073,7 +1231,9 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 table <- Some (Array.create limits.Min -1)
                 { ElemType = 0x70uy; Limits = limits })
         | 5 ->
-            memories <- vec s 1 (fun () -> s.Limits("memory", MaxMemoryPages))
+            if s.Count(1) <> 0 then
+                if memory.IsSome then reject "Multiple Wasm memories are not supported"
+                memory <- Some (s.Limits("memory", MaxMemoryPages))
         | 6 ->
             globals <- Array.init (s.Count(MaxGlobals, "global count")) (fun _ ->
                 if s.Byte() <> 0x7fuy then reject "Only i32 globals are supported"
@@ -1097,8 +1257,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                         if index <> 0u || tables.Length = 0 then reject "Invalid Wasm table export index"
                         ExportTable 0
                     | 2uy ->
-                        if index <> 0u || memories.Length = 0 then reject "Invalid Wasm memory export index"
-                        memoryExported <- true
+                        if index <> 0u || memory.IsNone then reject "Invalid Wasm memory export index"
                         ExportMem 0
                     | _ -> reject "Only function, table and memory exports are supported"
                 { Name = name; Desc = desc })
@@ -1136,17 +1295,27 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                 s.Slice(length))
         | 11 ->
             segments <- List.init (s.Count(MaxDataSegments, "data segment count")) (fun _ ->
-                if memories.Length = 0 then reject "Active Wasm data requires a memory"
                 match s.U32() with
-                | 0u -> ()
-                | 2u -> if s.U32() <> 0u then reject "Invalid Wasm data memory index"
-                | _ -> reject "Only active Wasm data segments are supported"
-                let offset = s.I32ConstExpr()
-                { MemIdx = 0; Offset = offset; Init = s.ByteVector(mode.Emits) })
+                | 0u ->
+                    if memory.IsNone then reject "Active Wasm data requires a memory"
+                    let offset = s.I32ConstExpr()
+                    { MemIdx = 0; Offset = Some offset; Init = s.ByteVector(mode.Emits) }
+                | 1u ->
+                    { MemIdx = 0; Offset = None; Init = s.ByteVector(mode.Emits) }
+                | 2u ->
+                    if s.U32() <> 0u || memory.IsNone then reject "Invalid Wasm data memory index"
+                    let offset = s.I32ConstExpr()
+                    { MemIdx = 0; Offset = Some offset; Init = s.ByteVector(mode.Emits) }
+                | _ -> reject "Unsupported Wasm data segment mode")
             if mode.Emits then
                 compilationInputBytes <- compilationInputBytes + length - List.sumBy (fun s -> s.Init.Length) segments
+        | 12 ->
+            dataCount <- Some (s.Count(MaxDataSegments, "data count"))
         | _ -> reject (sprintf "Unsupported Wasm section %d" section)
         s.Finish()
+    match dataCount with
+    | Some expected when expected <> segments.Length -> reject "Wasm data count mismatch"
+    | _ -> ()
     if functions.Length <> code.Length then reject "Wasm function/code count mismatch"
     let callable = Array.create functionTypes.Length { Arity = -1; F32ParameterMask = 0u; F64ParameterMask = 0u; I64ParameterMask = 0u; Result = ValueNone }
     let expose index =
@@ -1164,7 +1333,8 @@ let private decode (mode: DecodeMode) (data: byte[]) =
             if index >= 0 then expose index
     | _ -> ()
     let charges = Array.zeroCreate<int> functionTypes.Length
-    for i = 0 to imports.Length - 1 do
+    let functionImports = functionTypes.Length - functions.Length
+    for i = 0 to functionImports - 1 do
         charges.[i] <- 1 + types.[functionTypes.[i]].Params.Length
     let mutable total = 0
     let mutable usesMemoryGrow = false
@@ -1173,9 +1343,9 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     let popOrder = if code.Length = 0 then [||] else Array.map (fun (t: FuncType) -> List.rev t.Params) types
     let functionLoops = Array.create functionTypes.Length ({ Sites = Array.empty; Shapes = Array.empty; Locals = Array.empty; Control = Array.empty; Cells = 0 }: FunctionLoops)
     let bodies = List.init code.Length (fun i ->
-        let index = imports.Length + i
+        let index = functionImports + i
         let struct (body, size, charge, grows, loops) =
-            decodeBody mode types popOrder functionTypes globals (memories.Length <> 0) memoryExported (tables.Length <> 0) index code.[i]
+            decodeBody mode types popOrder functionTypes globals memory.IsSome (tables.Length <> 0) dataCount index code.[i]
         usesMemoryGrow <- usesMemoryGrow || grows
         total <- total + size
         charges.[index] <- charge
@@ -1192,12 +1362,13 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     Functions = List.ofArray functions
                     Tables = List.ofArray tables
                     Elements = elements
-                    Memories = List.ofArray memories
+                    Memories = if memoryImportIndex < 0 then Option.toList memory else []
                     Globals = List.ofArray globals
                     Data = segments
+                    DataCount = dataCount
                     Exports = List.ofArray exports
                     Code = bodies }
-    WasmIR.Module(ast, table, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, controlFloors, metadataCells)
+    WasmIR.Module(ast, table, memory, memoryImportIndex, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, controlFloors, metadataCells)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<WasmIR.Module, string> =

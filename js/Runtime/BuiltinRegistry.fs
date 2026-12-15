@@ -817,7 +817,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else JsNumber.bits (JsNumber.header (toAbsolute v))
 
             let strict_eq_slow (a: Val) (b: Val) =
-                if a = b then
+                if int32 a = int32 b then
                     let tagA = int32 a &&& 7
                     if tagA = 0 && int32 a <> 0 then
                         let mutable absA = toAbsolute a
@@ -893,15 +893,32 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         4
 
             let js_same_value (a: Val) (b: Val) =
-                if a = b then
+                if int32 a = int32 b then
                     5
-                elif int32 a <> 0 && int32 b <> 0 && ((int32 a ||| int32 b) &&& 7) = 0
-                     && load32int (toAbsolute a) = Js.Runtime.BigInt.Header && load32int (toAbsolute b) = Js.Runtime.BigInt.Header then
-                    if bi_compare a b = 0L then 5 else 4
                 else
-                    if isNumericValue a = 1L && isNumericValue b = 1L then
-                        let bitsA = numericBits a
-                        let bitsB = numericBits b
+                    let mutable liveA = a
+                    let mutable absA = 0L
+                    if int32 liveA <> 0 && (int32 liveA &&& 7) = 0 then
+                        absA <- toAbsolute liveA
+                        let mutable tagA = int64 (JsString.tag (JsString.header absA))
+                        while tagA = 7L do
+                            liveA <- load32i (absA + 4L)
+                            absA <- toAbsolute liveA
+                            tagA <- int64 (JsString.tag (JsString.header absA))
+                    let mutable liveB = b
+                    let mutable absB = 0L
+                    if int32 liveB <> 0 && (int32 liveB &&& 7) = 0 then
+                        absB <- toAbsolute liveB
+                        let mutable tagB = int64 (JsString.tag (JsString.header absB))
+                        while tagB = 7L do
+                            liveB <- load32i (absB + 4L)
+                            absB <- toAbsolute liveB
+                            tagB <- int64 (JsString.tag (JsString.header absB))
+                    if int32 liveA = int32 liveB then
+                        5
+                    elif isNumericValue liveA = 1L && isNumericValue liveB = 1L then
+                        let bitsA = numericBits liveA
+                        let bitsB = numericBits liveB
                         let expA = (bitsA >>> 52) &&& 0x7FFL
                         let manA = bitsA &&& 0x000FFFFFFFFFFFFFL
                         let expB = (bitsB >>> 52) &&& 0x7FFL
@@ -916,6 +933,26 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if bitsA = bitsB then 5 else 4
                             elif bitsA = bitsB then 5
                             else 4
+                    elif int32 liveA <> 0 && int32 liveB <> 0 && ((int32 liveA ||| int32 liveB) &&& 7) = 0 then
+                        let hdrA = JsString.header absA
+                        let hdrB = JsString.header absB
+                        let objTagA = int64 (JsString.tag hdrA)
+                        let objTagB = int64 (JsString.tag hdrB)
+                        if objTagA = 1L && objTagB = 1L then
+                            let lenA = int64 (JsString.length hdrA)
+                            let lenB = int64 (JsString.length hdrB)
+                            if lenA <> lenB then 4
+                            else
+                                let mutable eq = 1L
+                                let mutable i = 0L
+                                while eq = 1L && i < lenA do
+                                    if Str.get absA i <> Str.get absB i then eq <- 0L
+                                    i <- i + 1L
+                                if eq = 1L then 5 else 4
+                        elif load32int absA = Js.Runtime.BigInt.Header && load32int absB = Js.Runtime.BigInt.Header then
+                            if bi_compare liveA liveB = 0L then 5 else 4
+                        else
+                            4
                     else
                         4
 
@@ -929,7 +966,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Boolean → convert to Smi, retry
         // Returns tagged boolean: 4=false, 5=true
         define "loose_eq" <@ fun (a: Val) (b: Val) ->
-            if a = b then
+            if int32 a = int32 b then
                 // Same bit pattern: true unless NaN
                 let tag = int32 a &&& 7
                 if tag = 0 && int32 a <> 0 then
@@ -956,7 +993,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     // Convert booleans to Smi: false(4)→Smi(0)=1, true(5)→Smi(1)=9
                     let a2 = if tagA = 4 then Val 1 elif tagA = 5 then Val 9 else a
                     let b2 = if tagB = 4 then Val 1 elif tagB = 5 then Val 9 else b
-                    if a2 = b2 then 5
+                    if int32 a2 = int32 b2 then 5
                     else
                         let tagA2 = int32 a2 &&& 7
                         let tagB2 = int32 b2 &&& 7
@@ -4245,6 +4282,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 group <- (group <<< 6) ||| v
                                 valid <- valid + 1L
                         i <- i + 1L
+                    if valid >= 2L && valid < 4L then
+                        group <- group <<< int32 ((4L - valid) * 6L)
                     if valid >= 2L then
                         Str.set out wi ((group >>> 16) &&& 255L)
                         wi <- wi + 1L
@@ -4955,6 +4994,119 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // RegExp builtins
         // =========================================================================
 
+        // Shared UCD property name -> packed ((propType <<< 32) ||| propParam) expression (-1L if unknown)
+        // and runtime code-point UCD property matcher spliced into both standalone \p{...} and BRACKET16.
+        let ucdPropSpecQ =
+            <@ fun (nLen: int64) (c0: int64) (c1: int64) (c2: int64) ->
+                let mutable propType = -1L
+                let mutable propParam = 0L
+                if nLen = 1L then
+                    if c0 = 76L then propType <- 0L; propParam <- 0L ||| (4L <<< 8)     // L: GC 0-4
+                    elif c0 = 78L then propType <- 0L; propParam <- 8L ||| (10L <<< 8)  // N: GC 8-10
+                    elif c0 = 80L then propType <- 0L; propParam <- 11L ||| (17L <<< 8) // P: GC 11-17
+                    elif c0 = 83L then propType <- 0L; propParam <- 18L ||| (21L <<< 8) // S: GC 18-21
+                    elif c0 = 90L then propType <- 0L; propParam <- 22L ||| (24L <<< 8) // Z: GC 22-24
+                    elif c0 = 67L then propType <- 0L; propParam <- 25L ||| (29L <<< 8) // C: GC 25-29
+                    elif c0 = 77L then propType <- 0L; propParam <- 5L ||| (7L <<< 8)   // M: GC 5-7
+                elif nLen = 2L then
+                    if c0 = 76L then  // L?
+                        if c1 = 117L then propType <- 0L; propParam <- 0L ||| (0L <<< 8)   // Lu
+                        elif c1 = 108L then propType <- 0L; propParam <- 1L ||| (1L <<< 8) // Ll
+                        elif c1 = 116L then propType <- 0L; propParam <- 2L ||| (2L <<< 8) // Lt
+                        elif c1 = 109L then propType <- 0L; propParam <- 3L ||| (3L <<< 8) // Lm
+                        elif c1 = 111L then propType <- 0L; propParam <- 4L ||| (4L <<< 8) // Lo
+                    elif c0 = 77L then  // M?
+                        if c1 = 110L then propType <- 0L; propParam <- 5L ||| (5L <<< 8)   // Mn
+                        elif c1 = 99L then propType <- 0L; propParam <- 6L ||| (6L <<< 8)  // Mc
+                        elif c1 = 101L then propType <- 0L; propParam <- 7L ||| (7L <<< 8) // Me
+                    elif c0 = 78L then  // N?
+                        if c1 = 100L then propType <- 0L; propParam <- 8L ||| (8L <<< 8)   // Nd
+                        elif c1 = 108L then propType <- 0L; propParam <- 9L ||| (9L <<< 8) // Nl
+                        elif c1 = 111L then propType <- 0L; propParam <- 10L ||| (10L <<< 8) // No
+                    elif c0 = 80L then  // P?
+                        if c1 = 99L then propType <- 0L; propParam <- 11L ||| (11L <<< 8)   // Pc
+                        elif c1 = 100L then propType <- 0L; propParam <- 12L ||| (12L <<< 8) // Pd
+                        elif c1 = 115L then propType <- 0L; propParam <- 13L ||| (13L <<< 8) // Ps
+                        elif c1 = 101L then propType <- 0L; propParam <- 14L ||| (14L <<< 8) // Pe
+                        elif c1 = 105L then propType <- 0L; propParam <- 15L ||| (15L <<< 8) // Pi
+                        elif c1 = 102L then propType <- 0L; propParam <- 16L ||| (16L <<< 8) // Pf
+                        elif c1 = 111L then propType <- 0L; propParam <- 17L ||| (17L <<< 8) // Po
+                    elif c0 = 83L then  // S?
+                        if c1 = 109L then propType <- 0L; propParam <- 18L ||| (18L <<< 8)   // Sm
+                        elif c1 = 99L then propType <- 0L; propParam <- 19L ||| (19L <<< 8)  // Sc
+                        elif c1 = 107L then propType <- 0L; propParam <- 20L ||| (20L <<< 8) // Sk
+                        elif c1 = 111L then propType <- 0L; propParam <- 21L ||| (21L <<< 8) // So
+                    elif c0 = 90L then  // Z?
+                        if c1 = 115L then propType <- 0L; propParam <- 22L ||| (22L <<< 8)   // Zs
+                        elif c1 = 108L then propType <- 0L; propParam <- 23L ||| (23L <<< 8) // Zl
+                        elif c1 = 112L then propType <- 0L; propParam <- 24L ||| (24L <<< 8) // Zp
+                    elif c0 = 67L then  // C?
+                        if c1 = 99L then propType <- 0L; propParam <- 25L ||| (25L <<< 8)    // Cc
+                        elif c1 = 102L then propType <- 0L; propParam <- 26L ||| (26L <<< 8) // Cf
+                        elif c1 = 115L then propType <- 0L; propParam <- 27L ||| (27L <<< 8) // Cs
+                        elif c1 = 111L then propType <- 0L; propParam <- 28L ||| (28L <<< 8) // Co
+                        elif c1 = 110L then propType <- 0L; propParam <- 29L ||| (29L <<< 8) // Cn
+                elif nLen >= 4L then
+                    if c0 = 76L && c1 = 101L && c2 = 116L then propType <- 0L; propParam <- 0L ||| (4L <<< 8)    // Letter
+                    elif c0 = 78L && c1 = 117L && c2 = 109L then propType <- 0L; propParam <- 8L ||| (10L <<< 8) // Number
+                    elif c0 = 65L && c1 = 108L && c2 = 112L then propType <- 1L; propParam <- 1L                 // Alphabetic
+                    elif c0 = 87L && c1 = 104L && c2 = 105L then propType <- 1L; propParam <- 2L                 // White_Space
+                    elif c0 = 85L && c1 = 112L && c2 = 112L then propType <- 1L; propParam <- 4096L              // Uppercase
+                    elif c0 = 76L && c1 = 111L && c2 = 119L then propType <- 1L; propParam <- 8192L              // Lowercase
+                    elif c0 = 77L && c1 = 97L && c2 = 114L then propType <- 0L; propParam <- 5L ||| (7L <<< 8)   // Mark
+                    elif c0 = 80L && c1 = 117L && c2 = 110L then propType <- 0L; propParam <- 11L ||| (17L <<< 8)// Punctuation
+                    elif c0 = 83L && c1 = 121L && c2 = 109L then propType <- 0L; propParam <- 18L ||| (21L <<< 8)// Symbol
+                    elif c0 = 83L && c1 = 101L && c2 = 112L then propType <- 0L; propParam <- 22L ||| (24L <<< 8)// Separator
+                    elif c0 = 68L && c1 = 101L && c2 = 99L then propType <- 0L; propParam <- 8L ||| (8L <<< 8)   // Decimal_Number
+                    elif (nLen = 14L || nLen = 7L) && c0 = 80L && c1 = 97L && c2 = 116L then
+                        propType <- 2L; propParam <- 0L  // Pattern_Syntax / Pat_Syn
+                if propType >= 0L then (propType <<< 32) ||| propParam else -1L
+            @>
+
+        let ucdPropMatchesQ =
+            <@ fun (cpVal: int64) (propTypeVal: int64) (pLo: int64) (pHi: int64) ->
+                let ucdBase = load64i (contextBase() + 328L)  // UcdBaseAddr
+                let mutable propMatch = 0L
+                if propTypeVal = 0L then
+                    let tableOff = load64i (contextBase() + 344L)  // UcdCoreOff
+                    let blockShift = load8i (ucdBase + tableOff)
+                    let stage1Len = load16i (ucdBase + tableOff + 1L)
+                    let defaultBlk = load16i (ucdBase + tableOff + 8L)
+                    let stage1Off = tableOff + 10L
+                    let stage2Off = stage1Off + stage1Len * 2L
+                    let s1idx = cpVal >>> (int32 blockShift)
+                    let blockIdx = if s1idx < stage1Len then load16i (ucdBase + stage1Off + s1idx * 2L) else defaultBlk
+                    let idx = blockIdx + (cpVal &&& ((1L <<< (int32 blockShift)) - 1L))
+                    let coreVal = signExtend32 (int64 (load32i (ucdBase + stage2Off + idx * 4L)))
+                    let gc = coreVal &&& 0x1FL
+                    if gc >= pLo && gc <= pHi then propMatch <- 1L
+                elif propTypeVal = 2L then
+                    if (cpVal >= 0x21L && cpVal <= 0x2FL) || (cpVal >= 0x3AL && cpVal <= 0x40L)
+                       || (cpVal >= 0x5BL && cpVal <= 0x5EL) || cpVal = 0x60L || (cpVal >= 0x7BL && cpVal <= 0x7EL)
+                       || (cpVal >= 0xA1L && cpVal <= 0xA7L) || cpVal = 0xA9L || (cpVal >= 0xABL && cpVal <= 0xACL)
+                       || cpVal = 0xAEL || (cpVal >= 0xB0L && cpVal <= 0xB1L) || cpVal = 0xB6L || cpVal = 0xBBL || cpVal = 0xBFL
+                       || cpVal = 0xD7L || cpVal = 0xF7L || (cpVal >= 0x2010L && cpVal <= 0x2027L) || (cpVal >= 0x2030L && cpVal <= 0x203EL)
+                       || (cpVal >= 0x2041L && cpVal <= 0x2053L) || (cpVal >= 0x2055L && cpVal <= 0x205EL) || (cpVal >= 0x2190L && cpVal <= 0x245FL)
+                       || (cpVal >= 0x2500L && cpVal <= 0x2775L) || (cpVal >= 0x2794L && cpVal <= 0x2BFFL) || (cpVal >= 0x2E00L && cpVal <= 0x2E7FL)
+                       || (cpVal >= 0x3001L && cpVal <= 0x3003L) || (cpVal >= 0x3008L && cpVal <= 0x3020L) || cpVal = 0x3030L
+                       || (cpVal >= 0xFD3EL && cpVal <= 0xFD3FL) || (cpVal >= 0xFE45L && cpVal <= 0xFE46L) then
+                        propMatch <- 1L
+                else
+                    let bitmask = pLo + pHi * 256L
+                    let tableOff = load64i (contextBase() + 352L)  // UcdBprpOff
+                    let blockShift = load8i (ucdBase + tableOff)
+                    let stage1Len = load16i (ucdBase + tableOff + 1L)
+                    let defaultBlk = load16i (ucdBase + tableOff + 8L)
+                    let stage1Off = tableOff + 10L
+                    let stage2Off = stage1Off + stage1Len * 2L
+                    let s1idx = cpVal >>> (int32 blockShift)
+                    let blockIdx = if s1idx < stage1Len then load16i (ucdBase + stage1Off + s1idx * 2L) else defaultBlk
+                    let idx = blockIdx + (cpVal &&& ((1L <<< (int32 blockShift)) - 1L))
+                    let bprpVal = load16i (ucdBase + stage2Off + idx * 2L)
+                    if bprpVal &&& bitmask <> 0L then propMatch <- 1L
+                propMatch
+            @>
+
         // __regex_compile: pattern (JsVal offset) -> flags (JsVal offset) -> RegExp (JsVal offset)
         // Parses pattern string into bytecode, builds RegExp heap object.
         // RegExp layout: [tag=6:1][flags:1][numGroups:2][lastIndex:4][bytecodeLen:4][sourceOff:4] = 16 bytes header,
@@ -4964,8 +5116,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Bytecode format (byte-oriented):
         //   Opcode byte encodes instruction in upper 6 bits, flags in lower 2 bits.
         //   Inst 0 (CHR): followed by 1-4 UTF-8 bytes of the character
-        //   Inst 1 (GOTO): [target: u16 big-endian]
-        //   Inst 2 (SPLIT): [target1: u16][target2: u16], flags bit0 = greedy hint
+        //   Branch displacements are native u16 relative to the opcode, modulo 65536.
+        //   A complete atom can therefore move (or repeat) without relocating its branches.
+        //   Consuming instructions use flag bit 1 to read backwards in lookbehind.
+        //   Inst 1 (GOTO): [target: u16]
+        //   Inst 2 (SPLIT): [target1: u16][target2: u16]
         //   Inst 3 (SAVE): [slot: u16]
         //   Inst 4 (ANY): matches any code point (s flag: also \n)
         //   Inst 5 (END/$):
@@ -4974,6 +5129,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         //   Inst 8 (BRACKET): [count: u16][ranges...] flags bit0=invert
         //   Inst 9 (BACKREF): [group: u16]
         //   Inst 10 (WBOUND): flags bit0=inverted (\B)
+        //   Inst 11 (ASSERT_START): [after: u16], flags bit0=negative
+        //   Inst 12 (ASSERT_END)
+        //   Inst 13 (UCD_PROP): [type: u8][param: u16], flags bit0=inverted
+        //   Inst 14 (CLEAR): [first group: u16][count: u16] at repeat entry
+        //   Inst 15/16 (BEGIN/END_ITERATION): reject empty optional iterations
+        //   Inst 17 (BRACKET16): [count: u16][16-bit big-endian lo/hi ranges...] flags bit0=invert
         let regexCompileScratchBaseOffset = Js.Runtime.Context.ContextOffsets.RegexScratchBase
         let regexCompileScratchSizeOffset = Js.Runtime.Context.ContextOffsets.RegexScratchSize
         let regexTracePerfEnabledAddr = regexCompileTraceEnabledAddr
@@ -5005,10 +5166,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable fi = 0L
             while fi < flagLen do
                 let fc = Str.get flagStr fi
-                if fc = 103L then flagBits <- flagBits ||| 1L    // 'g' = 0x01
+                if fc = 100L then flagBits <- flagBits ||| 128L     // 'd' = 0x80
+                elif fc = 103L then flagBits <- flagBits ||| 1L    // 'g' = 0x01
                 elif fc = 105L then flagBits <- flagBits ||| 2L  // 'i' = 0x02
                 elif fc = 109L then flagBits <- flagBits ||| 4L  // 'm' = 0x04
                 elif fc = 115L then flagBits <- flagBits ||| 8L  // 's' = 0x08
+                elif fc = 117L then flagBits <- flagBits ||| 32L // 'u' = 0x20
+                elif fc = 118L then flagBits <- flagBits ||| 64L // 'v' = 0x40
                 elif fc = 121L then flagBits <- flagBits ||| 16L // 'y' = 0x10
                 fi <- fi + 1L
             let mutable regexTraceHash = 1125899906842597L
@@ -5068,11 +5232,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable bpos = 16L   // write cursor (skip header)
             let mutable ppos = 0L    // parse cursor in pattern
             let mutable groupCount = 0L
-            let mutable compileFailed = 0L
+            let mutable compileFailed = 0L  // 1: resource limit; 2: invalid group syntax
             let bytecodeLimit = 65000L
 
-            // Emit helpers
-            let mutable _dummy = 0L  // side-effect variable for stores
+            let mutable backwards = 0L
 
             // Parse the pattern string and emit bytecode
             // We implement a simplified recursive-descent parser using a manual stack
@@ -5094,7 +5257,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let fixupBase = scratchBase
             let mutable fixupTop = 0L
 
-            // Group start stack: tracks bpos where each '(' group begins (for quantifiers on groups)
+            // Group entry: bytecode position, enclosing direction, preceding capture count.
+            // Each capture takes six bytes, so the count fits in the high 15 bits.
             let groupStartBase = fixupBase + fixupCapacity * 4L
             let mutable groupStartTop = 0L
             // Group type stack: tracks which group number each '(' has (0 = non-capturing)
@@ -5128,16 +5292,34 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif fixupTop >= fixupCapacity
                     || groupStartTop >= groupCapacity
                     || groupTypeTop >= groupCapacity
+                    || groupCount >= groupCapacity
                     || altStartTop >= altCapacity
                     || fixupBaseIdxTop >= fixupBaseIdxCapacity then
                     compileFailed <- 1L
                     parsing <- 0L
                 elif ppos >= patLen then
+                    if groupStartTop <> 0L then compileFailed <- 2L
                     parsing <- 0L
+                elif Str.get patStr ppos = 41L && groupStartTop = 0L then
+                    compileFailed <- 2L
                 else
                     atomStart <- bpos
+                    let mutable capturesBefore = groupCount
+                    let mutable closedLookbehind = false
                     let mutable allowQuantifier = 1L
                     let c = Str.get patStr ppos
+                    // In a backward alternative we reverse each completed atom's bytes,
+                    // then reverse the entire concatenation here. This reverses atom order
+                    // without reversing alternatives, quantifiers or nested assertions.
+                    if backwards <> 0L && (c = 124L || c = 41L) then
+                        let mutable lo = int64 (load32int (altStartBase + (altStartTop - 1L) * 4L))
+                        let mutable hi = bpos - 1L
+                        while lo < hi do
+                            let tmp = load8i (regexpAddr + lo)
+                            store8i (regexpAddr + lo) (load8i (regexpAddr + hi)) |> ignore
+                            store8i (regexpAddr + hi) tmp |> ignore
+                            lo <- lo + 1L
+                            hi <- hi - 1L
                     if c = 46L then  // '.'
                         store8i (regexpAddr + bpos) (4L * 4L) |> ignore  // ANY = inst 4, shifted <<2
                         bpos <- bpos + 1L
@@ -5163,60 +5345,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store8i (regexpAddr + altStart + 5L + si) (load8i (regexpAddr + altStart + si)) |> ignore
                             si <- si - 1L
                         bpos <- bpos + 5L
-                        // Fix up internal SPLIT/GOTO targets within shifted bytecode
-                        let mutable fp = altStart + 5L  // start of shifted code
-                        let shiftedEnd = altStart + 5L + altLen
-                        while fp < shiftedEnd do
-                            let fop = load8i (regexpAddr + fp)
-                            let finst = fop / 4L
-                            if finst = 1L then  // GOTO: 3 bytes
-                                let oldT = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
-                                let oldAbs = oldT + 16L
-                                if oldAbs >= altStart && oldAbs <= altStart + altLen then
-                                    let newT = oldT + 5L
-                                    store8i (regexpAddr + fp + 1L) (newT / 256L) |> ignore
-                                    store8i (regexpAddr + fp + 2L) (newT &&& 0xFFL) |> ignore
-                                fp <- fp + 3L
-                            elif finst = 2L then  // SPLIT: 5 bytes
-                                let oldT1 = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
-                                let oldA1 = oldT1 + 16L
-                                if oldA1 >= altStart && oldA1 <= altStart + altLen then
-                                    let newT1 = oldT1 + 5L
-                                    store8i (regexpAddr + fp + 1L) (newT1 / 256L) |> ignore
-                                    store8i (regexpAddr + fp + 2L) (newT1 &&& 0xFFL) |> ignore
-                                let oldT2 = load8i (regexpAddr + fp + 3L) * 256L + load8i (regexpAddr + fp + 4L)
-                                let oldA2 = oldT2 + 16L
-                                if oldA2 >= altStart && oldA2 <= altStart + altLen then
-                                    let newT2 = oldT2 + 5L
-                                    store8i (regexpAddr + fp + 3L) (newT2 / 256L) |> ignore
-                                    store8i (regexpAddr + fp + 4L) (newT2 &&& 0xFFL) |> ignore
-                                fp <- fp + 5L
-                            elif finst = 0L then  // CHR
-                                let bcD2 = Utf8.decode (regexpAddr + 16L) (fp - 16L + 1L)
-                                fp <- fp + 1L + (bcD2 &&& 7L)
-                            elif finst = 3L then fp <- fp + 3L  // SAVE
-                            elif finst = 8L then  // BRACKET
-                                let cnt = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
-                                fp <- fp + 3L + cnt * 2L
-                            elif finst = 9L then fp <- fp + 3L  // BACKREF
-                            elif finst = 11L then  // ASSERT_START
-                                let oldT = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
-                                let oldAbs = oldT + 16L
-                                if oldAbs >= altStart && oldAbs <= altStart + altLen then
-                                    let newT = oldT + 5L
-                                    store8i (regexpAddr + fp + 1L) (newT / 256L) |> ignore
-                                    store8i (regexpAddr + fp + 2L) (newT &&& 0xFFL) |> ignore
-                                fp <- fp + 3L
-                            elif finst = 13L then fp <- fp + 4L  // UCD_PROP
-                            else fp <- fp + 1L  // ANY, END, START, MATCH, WBOUND, ASSERT_END etc
-                        // Write SPLIT at altStart: t1 = altStart+5 (first alt), t2 = bpos+3 (second alt, past GOTO)
-                        let t1Pc = altStart + 5L - 16L
-                        let t2Pc = bpos + 3L - 16L
                         store8i (regexpAddr + altStart) (2L * 4L) |> ignore  // SPLIT
-                        store8i (regexpAddr + altStart + 1L) (t1Pc / 256L) |> ignore
-                        store8i (regexpAddr + altStart + 2L) (t1Pc &&& 0xFFL) |> ignore
-                        store8i (regexpAddr + altStart + 3L) (t2Pc / 256L) |> ignore
-                        store8i (regexpAddr + altStart + 4L) (t2Pc &&& 0xFFL) |> ignore
+                        store16i (regexpAddr + altStart + 1L) 5L |> ignore
+                        store16i (regexpAddr + altStart + 3L) (altLen + 8L) |> ignore
                         // Emit GOTO placeholder (patched to end later)
                         let gotoPos = bpos
                         store8i (regexpAddr + bpos) (1L * 4L) |> ignore  // GOTO
@@ -5229,67 +5360,47 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     elif c = 40L then  // '(' group
                         allowQuantifier <- 0L
                         ppos <- ppos + 1L
-                        // Push group start position (bpos before emitting anything for this group)
-                        store32i (groupStartBase + groupStartTop * 4L) (int32 bpos) |> ignore
+                        let entry = bpos ||| (backwards <<< 16) ||| (groupCount <<< 17)
+                        store32i (groupStartBase + groupStartTop * 4L) (int32 entry) |> ignore
                         groupStartTop <- groupStartTop + 1L
-                        // Check for (?:  non-capturing, (?= positive lookahead, (?! negative lookahead
+                        let mutable capturing = 1L
+                        let mutable groupType = 0L
                         if ppos < patLen && Str.get patStr ppos = 63L then  // '?'
                             ppos <- ppos + 1L
-                            if ppos < patLen && Str.get patStr ppos = 58L then  // ':'
+                            capturing <- 0L
+                            let prefix = if ppos < patLen then Str.get patStr ppos else 0L
+                            let behind =
+                                prefix = 60L && ppos + 1L < patLen
+                                && (Str.get patStr (ppos + 1L) = 61L || Str.get patStr (ppos + 1L) = 33L)
+                            if prefix = 58L then  // (?:...)
                                 ppos <- ppos + 1L
-                                // Non-capturing group: push 0
-                                store32i (groupTypeBase + groupTypeTop * 4L) 0 |> ignore
-                                groupTypeTop <- groupTypeTop + 1L
-                            elif ppos < patLen && Str.get patStr ppos = 61L then  // '='  positive lookahead
+                            elif behind || prefix = 61L || prefix = 33L then
+                                // Lookarounds set their own direction, even inside another assertion.
+                                backwards <- if behind then 1L else 0L
+                                ppos <- ppos + backwards
+                                let negative = if Str.get patStr ppos = 33L then 1L else 0L
                                 ppos <- ppos + 1L
-                                // Emit ASSERT_START positive: opcode = 11*4 + 0 = 44
-                                store8i (regexpAddr + bpos) 44L |> ignore
-                                store8i (regexpAddr + bpos + 1L) 0L |> ignore  // afterPC placeholder
-                                store8i (regexpAddr + bpos + 2L) 0L |> ignore
+                                groupType <- 0x7F01L
+                                store8i (regexpAddr + bpos) (44L + negative) |> ignore
                                 bpos <- bpos + 3L
-                                // Push 0x7F01 = positive lookahead sentinel
-                                store32i (groupTypeBase + groupTypeTop * 4L) 0x7F01 |> ignore
-                                groupTypeTop <- groupTypeTop + 1L
-                            elif ppos < patLen && Str.get patStr ppos = 33L then  // '!'  negative lookahead
-                                ppos <- ppos + 1L
-                                // Emit ASSERT_START negative: opcode = 11*4 + 1 = 45
-                                store8i (regexpAddr + bpos) 45L |> ignore
-                                store8i (regexpAddr + bpos + 1L) 0L |> ignore  // afterPC placeholder
-                                store8i (regexpAddr + bpos + 2L) 0L |> ignore
-                                bpos <- bpos + 3L
-                                // Push 0x7F02 = negative lookahead sentinel
-                                store32i (groupTypeBase + groupTypeTop * 4L) 0x7F02 |> ignore
-                                groupTypeTop <- groupTypeTop + 1L
-                            elif ppos + 1L < patLen && Str.get patStr ppos = 60L
-                                 && Str.get patStr (ppos + 1L) <> 61L && Str.get patStr (ppos + 1L) <> 33L then
-                                // (?<name>...): a capturing group. Its name is not kept here: the
-                                // groups object reads the names from the source (JsHeap.regexGroupsQuotation).
+                            elif prefix = 60L then
+                                // (?<name>...): names are recovered by JsHeap.regexGroupsQuotation.
                                 while ppos < patLen && Str.get patStr ppos <> 62L do
                                     ppos <- ppos + 1L
                                 ppos <- ppos + 1L
-                                groupCount <- groupCount + 1L
-                                store32i (groupTypeBase + groupTypeTop * 4L) (int32 groupCount) |> ignore
-                                groupTypeTop <- groupTypeTop + 1L
-                                let slot = groupCount * 2L
-                                store8i (regexpAddr + bpos) (3L * 4L) |> ignore  // SAVE
-                                store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
-                                store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
-                                bpos <- bpos + 3L
-                            else
-                                // Unknown (? sequence, treat as non-capturing
-                                store32i (groupTypeBase + groupTypeTop * 4L) 0 |> ignore
-                                groupTypeTop <- groupTypeTop + 1L
-                        else
-                            // Capturing group
+                                capturing <- 1L
+                        if capturing <> 0L then
                             groupCount <- groupCount + 1L
-                            store32i (groupTypeBase + groupTypeTop * 4L) (int32 groupCount) |> ignore
-                            groupTypeTop <- groupTypeTop + 1L
-                            let slot = groupCount * 2L
-                            // SAVE slot (start)
-                            store8i (regexpAddr + bpos) (3L * 4L) |> ignore  // SAVE
+                            groupType <- groupCount
+                            // Captures are numbered in source order, but save the end first
+                            // when matching backwards. The result always has start <= end.
+                            let slot = groupCount * 2L + backwards
+                            store8i (regexpAddr + bpos) (3L * 4L) |> ignore
                             store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
                             store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
                             bpos <- bpos + 3L
+                        store32i (groupTypeBase + groupTypeTop * 4L) (int32 groupType) |> ignore
+                        groupTypeTop <- groupTypeTop + 1L
                         // Push new alternation start for inside the group
                         store32i (altStartBase + altStartTop * 4L) (int32 bpos) |> ignore
                         altStartTop <- altStartTop + 1L
@@ -5298,76 +5409,43 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         fixupBaseIdxTop <- fixupBaseIdxTop + 1L
                     elif c = 41L then  // ')' end group
                         ppos <- ppos + 1L
-                        // Pop alternation start for this group
-                        if altStartTop > 0L then
-                            altStartTop <- altStartTop - 1L
-                        // Pop group type to determine if we need end SAVE
-                        let mutable grpNum = 0L
-                        if groupTypeTop > 0L then
-                            groupTypeTop <- groupTypeTop - 1L
-                            grpNum <- int64 (load32i (groupTypeBase + groupTypeTop * 4L))
-                        let mutable groupAltTargetPc = bpos - 16L
-                        if grpNum = 0x7F01L || grpNum = 0x7F02L then
-                            // Lookahead group: emit ASSERT_END (inst 12, opcode = 48)
-                            let assertEndPc = bpos - 16L
+                        altStartTop <- altStartTop - 1L
+                        groupTypeTop <- groupTypeTop - 1L
+                        groupStartTop <- groupStartTop - 1L
+                        let grpNum = int64 (load32int (groupTypeBase + groupTypeTop * 4L))
+                        let entry = int64 (load32int (groupStartBase + groupStartTop * 4L))
+                        atomStart <- entry &&& 0xFFFFL
+                        capturesBefore <- entry >>> 17
+                        // All alternatives converge before the closing SAVE / ASSERT_END.
+                        fixupBaseIdxTop <- fixupBaseIdxTop - 1L
+                        let grpFixupBase = int64 (load32int (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
+                        while fixupTop > grpFixupBase do
+                            fixupTop <- fixupTop - 1L
+                            let gotoAddr = int64 (load32int (fixupBase + fixupTop * 4L))
+                            store16i (regexpAddr + gotoAddr + 1L) (bpos - gotoAddr) |> ignore
+                        if grpNum = 0x7F01L then
+                            closedLookbehind <- backwards <> 0L
                             store8i (regexpAddr + bpos) 48L |> ignore
                             bpos <- bpos + 1L
-                            groupAltTargetPc <- assertEndPc
-                            // Patch ASSERT_START's afterPC to point here (after ASSERT_END)
-                            if groupStartTop > 0L then
-                                let gsPos = int64 (load32i (groupStartBase + (groupStartTop - 1L) * 4L))
-                                let assertAddr = gsPos
-                                let afterOff = bpos - 16L  // bytecode-relative offset
-                                store8i (regexpAddr + assertAddr + 1L) (afterOff / 256L) |> ignore
-                                store8i (regexpAddr + assertAddr + 2L) (afterOff &&& 0xFFL) |> ignore
+                            store16i (regexpAddr + atomStart + 1L) (bpos - atomStart) |> ignore
                         elif grpNum > 0L then
-                            // Capturing group: emit SAVE for end slot
-                            // Patch GOTOs BEFORE the SAVE so alternation branches
-                            // execute the end-SAVE (needed for correct capture groups)
-                            let savePc = bpos - 16L
-                            let slot = grpNum * 2L + 1L
-                            store8i (regexpAddr + bpos) (3L * 4L) |> ignore  // SAVE
+                            let slot = grpNum * 2L + 1L - backwards
+                            store8i (regexpAddr + bpos) (3L * 4L) |> ignore
                             store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
                             store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
                             bpos <- bpos + 3L
-                            // Patch GOTOs to SAVE position (not past it)
-                            if fixupBaseIdxTop > 0L then
-                                fixupBaseIdxTop <- fixupBaseIdxTop - 1L
-                                let grpFixupBase = int64 (load32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
-                                let mutable pi = grpFixupBase
-                                while pi < fixupTop do
-                                    let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
-                                    store8i (regexpAddr + gotoAddr + 1L) (savePc / 256L) |> ignore
-                                    store8i (regexpAddr + gotoAddr + 2L) (savePc &&& 0xFFL) |> ignore
-                                    pi <- pi + 1L
-                                fixupTop <- grpFixupBase
-                        // Patch group-local alternation GOTOs for non-capturing/lookahead groups
-                        if grpNum = 0L || grpNum = 0x7F01L || grpNum = 0x7F02L then
-                            if fixupBaseIdxTop > 0L then
-                                fixupBaseIdxTop <- fixupBaseIdxTop - 1L
-                                let grpFixupBase = int64 (load32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
-                                let mutable pi = grpFixupBase
-                                while pi < fixupTop do
-                                    let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
-                                    store8i (regexpAddr + gotoAddr + 1L) (groupAltTargetPc / 256L) |> ignore
-                                    store8i (regexpAddr + gotoAddr + 2L) (groupAltTargetPc &&& 0xFFL) |> ignore
-                                    pi <- pi + 1L
-                                fixupTop <- grpFixupBase  // remove patched entries
-                        // Pop group start and set atomStart so quantifiers wrap the whole group
-                        if groupStartTop > 0L then
-                            groupStartTop <- groupStartTop - 1L
-                            atomStart <- int64 (load32i (groupStartBase + groupStartTop * 4L))
+                        backwards <- (entry >>> 16) &&& 1L
                     elif c = 91L then  // '[' character class
                         ppos <- ppos + 1L
                         let mutable inverted = 0L
                         if ppos < patLen && Str.get patStr ppos = 94L then  // '^'
                             inverted <- 1L
                             ppos <- ppos + 1L
-                        // Collect ranges as pairs
+                        // Collect 16-bit ranges as [loHi, loLo, hiHi, hiLo] pairs
                         let rangeBase = bpos + 3L  // after opcode + count u16
                         let mutable rangeCount = 0L
                         let mutable classOpen = 1L
-                        while classOpen = 1L && ppos < patLen do
+                        while classOpen = 1L && ppos < patLen && rangeBase + rangeCount * 4L + 28L < bytecodeLimit do
                             let cc = Str.get patStr ppos
                             if cc = 93L then  // ']'
                                 classOpen <- 0L
@@ -5417,77 +5495,142 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
                                             atomVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
                                         else atomVal <- ec
-                                    elif ec = 110L then ppos <- ppos + 1L; atomVal <- 10L   // \n
-                                    elif ec = 114L then ppos <- ppos + 1L; atomVal <- 13L   // \r
-                                    elif ec = 116L then ppos <- ppos + 1L; atomVal <- 9L    // \t
+                                    elif ec = 48L then ppos <- ppos + 1L; atomVal <- 0L    // \0
+                                    elif ec = 98L then ppos <- ppos + 1L; atomVal <- 8L    // \b
+                                    elif ec = 102L then ppos <- ppos + 1L; atomVal <- 12L  // \f
+                                    elif ec = 110L then ppos <- ppos + 1L; atomVal <- 10L  // \n
+                                    elif ec = 114L then ppos <- ppos + 1L; atomVal <- 13L  // \r
+                                    elif ec = 116L then ppos <- ppos + 1L; atomVal <- 9L   // \t
+                                    elif ec = 118L then ppos <- ppos + 1L; atomVal <- 11L  // \v
                                     elif ec = 100L then  // \d → emit [0-9] directly
                                         ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 48L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 57L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 48L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 57L |> ignore
                                         rangeCount <- rangeCount + 1L
                                         atomVal <- -1L
-                                    elif ec = 68L then  // \D → non-digit = [0-47],[58-255]
+                                    elif ec = 68L then  // \D → non-digit = [0-47],[58-65535]
                                         ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 47L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 47L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 58L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 255L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 58L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
                                         rangeCount <- rangeCount + 1L
                                         atomVal <- -1L
                                     elif ec = 119L then  // \w → emit 4 ranges
                                         ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 48L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 57L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 48L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 57L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 65L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 90L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 65L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 90L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 97L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 122L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 97L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 122L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 95L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 95L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 95L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 95L |> ignore
                                         rangeCount <- rangeCount + 1L
                                         atomVal <- -1L
-                                    elif ec = 87L then  // \W → non-word = [0-47],[58-64],[91-94],[96],[123-255]
+                                    elif ec = 87L then  // \W → non-word = [0-47],[58-64],[91-94],[96],[123-65535]
                                         ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 47L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 47L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 58L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 64L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 58L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 64L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 91L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 94L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 91L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 94L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 96L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 96L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 96L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 96L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 123L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 255L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 123L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
                                         rangeCount <- rangeCount + 1L
                                         atomVal <- -1L
                                     elif ec = 115L then  // \s → emit space/tab/nl/cr
                                         ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 9L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 13L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 9L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 13L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 32L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 32L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 32L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 32L |> ignore
                                         rangeCount <- rangeCount + 1L
                                         atomVal <- -1L
                                     elif ec = 83L then  // \S → non-whitespace = [0-8],[14-31],[33-65535]
                                         ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 8L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 8L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 14L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 31L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 14L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 31L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 33L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 255L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 33L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
                                         rangeCount <- rangeCount + 1L
+                                        atomVal <- -1L
+                                    elif (ec = 112L || ec = 80L) && ppos + 1L < patLen && Str.get patStr (ppos + 1L) = 123L then
+                                        // \p{Name} or \P{Name} inside character class: 2-slot BRACKET16 sentinel
+                                        let invertProp = if ec = 80L then 1L else 0L
+                                        ppos <- ppos + 2L  // skip 'p'/'P' and '{'
+                                        let nameStart = ppos
+                                        while ppos < patLen && Str.get patStr ppos <> 125L do
+                                            ppos <- ppos + 1L
+                                        let nameLen = ppos - nameStart
+                                        if ppos < patLen then ppos <- ppos + 1L  // skip '}'
+                                        let nc0 = if nameLen >= 1L then Str.get patStr nameStart else 0L
+                                        let nc1 = if nameLen >= 2L then Str.get patStr (nameStart + 1L) else 0L
+                                        let nc2 = if nameLen >= 3L then Str.get patStr (nameStart + 2L) else 0L
+                                        let spec = (%ucdPropSpecQ) nameLen nc0 nc1 nc2
+                                        if spec >= 0L then
+                                            let propType = spec >>> 32
+                                            let propParam = spec &&& 0xFFFFL
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 255L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 255L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) ((invertProp <<< 1) ||| propType) |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (propParam &&& 0xFFL) |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) ((propParam >>> 8) &&& 0xFFL) |> ignore
+                                            rangeCount <- rangeCount + 1L
                                         atomVal <- -1L
                                     else ppos <- ppos + 1L; atomVal <- ec  // literal escape
                                 else
@@ -5542,26 +5685,37 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                                 if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
                                                     hiVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
                                                 else hiVal <- ec2
+                                            elif ec2 = 48L then ppos <- ppos + 1L; hiVal <- 0L
+                                            elif ec2 = 98L then ppos <- ppos + 1L; hiVal <- 8L
+                                            elif ec2 = 102L then ppos <- ppos + 1L; hiVal <- 12L
                                             elif ec2 = 110L then ppos <- ppos + 1L; hiVal <- 10L
                                             elif ec2 = 114L then ppos <- ppos + 1L; hiVal <- 13L
                                             elif ec2 = 116L then ppos <- ppos + 1L; hiVal <- 9L
+                                            elif ec2 = 118L then ppos <- ppos + 1L; hiVal <- 11L
                                             else ppos <- ppos + 1L; hiVal <- ec2
                                         else
                                             ppos <- ppos + 1L
                                             hiVal <- cc2
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) atomVal |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) hiVal |> ignore
-                                        rangeCount <- rangeCount + 1L
+                                        if atomVal <= hiVal then
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) (atomVal >>> 8) |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) (atomVal &&& 0xFFL) |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (hiVal >>> 8) |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) (hiVal &&& 0xFFL) |> ignore
+                                            rangeCount <- rangeCount + 1L
                                     else
                                         // Single char
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) atomVal |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) atomVal |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) (atomVal >>> 8) |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) (atomVal &&& 0xFFL) |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (atomVal >>> 8) |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) (atomVal &&& 0xFFL) |> ignore
                                         rangeCount <- rangeCount + 1L
-                        // Write BRACKET header
-                        store8i (regexpAddr + bpos) (8L * 4L + inverted) |> ignore  // BRACKET + invert flag
+                        if classOpen = 1L && rangeBase + rangeCount * 4L + 28L >= bytecodeLimit then
+                            compileFailed <- 1L
+                        // Write BRACKET16 header
+                        store8i (regexpAddr + bpos) (17L * 4L + inverted) |> ignore  // BRACKET16 + invert flag
                         store8i (regexpAddr + bpos + 1L) (rangeCount >>> 8) |> ignore
                         store8i (regexpAddr + bpos + 2L) (rangeCount &&& 0xFFL) |> ignore
-                        bpos <- rangeBase + rangeCount * 2L
+                        bpos <- rangeBase + rangeCount * 4L
                     elif c = 92L then  // '\' escape
                         ppos <- ppos + 1L
                         if ppos < patLen then
@@ -5656,6 +5810,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let nameLen = nameEnd - nameStart
                                 let mutable grp = 0L
                                 let mutable count = 0L
+                                let mutable hasNamed = false
                                 let mutable si = 0L
                                 let mutable inCls = false
                                 while grp = 0L && si < patLen do
@@ -5672,6 +5827,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                             if si + 3L < patLen && Str.get patStr (si + 2L) = 60L
                                                && Str.get patStr (si + 3L) <> 61L && Str.get patStr (si + 3L) <> 33L then
                                                 count <- count + 1L
+                                                hasNamed <- true
                                                 let mutable same = si + 3L + nameLen < patLen && Str.get patStr (si + 3L + nameLen) = 62L
                                                 let mutable k = 0L
                                                 while same && k < nameLen do
@@ -5683,11 +5839,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                             count <- count + 1L
                                             si <- si + 1L
                                     else si <- si + 1L
-                                store8i (regexpAddr + bpos) (9L * 4L) |> ignore  // BACKREF
-                                store8i (regexpAddr + bpos + 1L) (grp >>> 8) |> ignore
-                                store8i (regexpAddr + bpos + 2L) (grp &&& 0xFFL) |> ignore
-                                bpos <- bpos + 3L
-                                ppos <- nameEnd + 1L
+                                if hasNamed then
+                                    store8i (regexpAddr + bpos) (9L * 4L) |> ignore  // BACKREF
+                                    store8i (regexpAddr + bpos + 1L) (grp >>> 8) |> ignore
+                                    store8i (regexpAddr + bpos + 2L) (grp &&& 0xFFL) |> ignore
+                                    bpos <- bpos + 3L
+                                    ppos <- nameEnd + 1L
+                                else
+                                    // In legacy mode \k is an identity escape without named
+                                    // groups. A lookbehind's (?< does not introduce a name.
+                                    store8i (regexpAddr + bpos) 0L |> ignore
+                                    store8i (regexpAddr + bpos + 1L) ec |> ignore
+                                    bpos <- bpos + 2L
+                                    ppos <- ppos + 1L
                             elif ec >= 49L && ec <= 57L then  // \1-\9 backreference
                                 let grp = ec - 48L
                                 store8i (regexpAddr + bpos) (9L * 4L) |> ignore  // BACKREF
@@ -5748,90 +5912,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     ppos <- ppos + 1L
                                 let nameLen = ppos - nameStart
                                 if ppos < patLen then ppos <- ppos + 1L  // skip '}'
-                                // Match property name to type+param
-                                // UCD_PROP opcode = inst 13: [13<<2|invert : 1][type : 1][paramLo : 1][paramHi : 1]
-                                let mutable propType = -1L   // 0=GC range, 1=BPRP bitmask
-                                let mutable propParam = 0L
-                                // Get first char (and second if exists) for matching
                                 let nc0 = if nameLen >= 1L then Str.get patStr nameStart else 0L
                                 let nc1 = if nameLen >= 2L then Str.get patStr (nameStart + 1L) else 0L
                                 let nc2 = if nameLen >= 3L then Str.get patStr (nameStart + 2L) else 0L
-                                // Single char: L=Letter N=Number P=Punct S=Symbol Z=Sep C=Other M=Mark
-                                if nameLen = 1L then
-                                    if nc0 = 76L then propType <- 0L; propParam <- 0L ||| (4L <<< 8)  // L: GC 0-4
-                                    elif nc0 = 78L then propType <- 0L; propParam <- 8L ||| (10L <<< 8)  // N: GC 8-10
-                                    elif nc0 = 80L then propType <- 0L; propParam <- 11L ||| (17L <<< 8)  // P: GC 11-17
-                                    elif nc0 = 83L then propType <- 0L; propParam <- 18L ||| (21L <<< 8)  // S: GC 18-21
-                                    elif nc0 = 90L then propType <- 0L; propParam <- 22L ||| (24L <<< 8)  // Z: GC 22-24
-                                    elif nc0 = 67L then propType <- 0L; propParam <- 25L ||| (29L <<< 8)  // C: GC 25-29
-                                    elif nc0 = 77L then propType <- 0L; propParam <- 5L ||| (7L <<< 8)  // M: GC 5-7
-                                // Two-char General Categories (Lu=0, Ll=1, Lt=2, Lm=3, Lo=4, etc.)
-                                elif nameLen = 2L then
-                                    if nc0 = 76L then  // L?
-                                        if nc1 = 117L then propType <- 0L; propParam <- 0L ||| (0L <<< 8)   // Lu
-                                        elif nc1 = 108L then propType <- 0L; propParam <- 1L ||| (1L <<< 8) // Ll
-                                        elif nc1 = 116L then propType <- 0L; propParam <- 2L ||| (2L <<< 8) // Lt
-                                        elif nc1 = 109L then propType <- 0L; propParam <- 3L ||| (3L <<< 8) // Lm
-                                        elif nc1 = 111L then propType <- 0L; propParam <- 4L ||| (4L <<< 8) // Lo
-                                    elif nc0 = 77L then  // M?
-                                        if nc1 = 110L then propType <- 0L; propParam <- 5L ||| (5L <<< 8)   // Mn
-                                        elif nc1 = 99L then propType <- 0L; propParam <- 6L ||| (6L <<< 8)  // Mc
-                                        elif nc1 = 101L then propType <- 0L; propParam <- 7L ||| (7L <<< 8) // Me
-                                    elif nc0 = 78L then  // N?
-                                        if nc1 = 100L then propType <- 0L; propParam <- 8L ||| (8L <<< 8)   // Nd
-                                        elif nc1 = 108L then propType <- 0L; propParam <- 9L ||| (9L <<< 8) // Nl
-                                        elif nc1 = 111L then propType <- 0L; propParam <- 10L ||| (10L <<< 8) // No
-                                    elif nc0 = 80L then  // P?
-                                        if nc1 = 99L then propType <- 0L; propParam <- 11L ||| (11L <<< 8)   // Pc
-                                        elif nc1 = 100L then propType <- 0L; propParam <- 12L ||| (12L <<< 8) // Pd
-                                        elif nc1 = 115L then propType <- 0L; propParam <- 13L ||| (13L <<< 8) // Ps
-                                        elif nc1 = 101L then propType <- 0L; propParam <- 14L ||| (14L <<< 8) // Pe
-                                        elif nc1 = 105L then propType <- 0L; propParam <- 15L ||| (15L <<< 8) // Pi
-                                        elif nc1 = 102L then propType <- 0L; propParam <- 16L ||| (16L <<< 8) // Pf
-                                        elif nc1 = 111L then propType <- 0L; propParam <- 17L ||| (17L <<< 8) // Po
-                                    elif nc0 = 83L then  // S?
-                                        if nc1 = 109L then propType <- 0L; propParam <- 18L ||| (18L <<< 8)   // Sm
-                                        elif nc1 = 99L then propType <- 0L; propParam <- 19L ||| (19L <<< 8)  // Sc
-                                        elif nc1 = 107L then propType <- 0L; propParam <- 20L ||| (20L <<< 8) // Sk
-                                        elif nc1 = 111L then propType <- 0L; propParam <- 21L ||| (21L <<< 8) // So
-                                    elif nc0 = 90L then  // Z?
-                                        if nc1 = 115L then propType <- 0L; propParam <- 22L ||| (22L <<< 8)   // Zs
-                                        elif nc1 = 108L then propType <- 0L; propParam <- 23L ||| (23L <<< 8) // Zl
-                                        elif nc1 = 112L then propType <- 0L; propParam <- 24L ||| (24L <<< 8) // Zp
-                                    elif nc0 = 67L then  // C?
-                                        if nc1 = 99L then propType <- 0L; propParam <- 25L ||| (25L <<< 8)    // Cc
-                                        elif nc1 = 102L then propType <- 0L; propParam <- 26L ||| (26L <<< 8) // Cf
-                                        elif nc1 = 115L then propType <- 0L; propParam <- 27L ||| (27L <<< 8) // Cs
-                                        elif nc1 = 111L then propType <- 0L; propParam <- 28L ||| (28L <<< 8) // Co
-                                        elif nc1 = 110L then propType <- 0L; propParam <- 29L ||| (29L <<< 8) // Cn
-                                // Long names: "Letter", "Number", "Alphabetic", "White_Space", etc.
-                                elif nameLen >= 4L then
-                                    if nc0 = 76L && nc1 = 101L && nc2 = 116L then  // "Let..." → Letter
-                                        propType <- 0L; propParam <- 0L ||| (4L <<< 8)
-                                    elif nc0 = 78L && nc1 = 117L && nc2 = 109L then  // "Num..." → Number
-                                        propType <- 0L; propParam <- 8L ||| (10L <<< 8)
-                                    elif nc0 = 65L && nc1 = 108L && nc2 = 112L then  // "Alp..." → Alphabetic
-                                        propType <- 1L; propParam <- 1L  // BIT_ALPHABETIC = 0x0001
-                                    elif nc0 = 87L && nc1 = 104L && nc2 = 105L then  // "Whi..." → White_Space
-                                        propType <- 1L; propParam <- 2L  // BIT_WHITE_SPACE = 0x0002
-                                    elif nc0 = 85L && nc1 = 112L && nc2 = 112L then  // "Upp..." → Uppercase
-                                        propType <- 1L; propParam <- 4096L  // BIT_UPPERCASE = 0x1000
-                                    elif nc0 = 76L && nc1 = 111L && nc2 = 119L then  // "Low..." → Lowercase
-                                        propType <- 1L; propParam <- 8192L  // BIT_LOWERCASE = 0x2000
-                                    elif nc0 = 77L && nc1 = 97L && nc2 = 114L then  // "Mar..." → Mark
-                                        propType <- 0L; propParam <- 5L ||| (7L <<< 8)
-                                    elif nc0 = 80L && nc1 = 117L && nc2 = 110L then  // "Pun..." → Punctuation
-                                        propType <- 0L; propParam <- 11L ||| (17L <<< 8)
-                                    elif nc0 = 83L && nc1 = 121L && nc2 = 109L then  // "Sym..." → Symbol
-                                        propType <- 0L; propParam <- 18L ||| (21L <<< 8)
-                                    elif nc0 = 83L && nc1 = 101L && nc2 = 112L then  // "Sep..." → Separator
-                                        propType <- 0L; propParam <- 22L ||| (24L <<< 8)
-                                    elif nc0 = 68L && nc1 = 101L && nc2 = 99L then  // "Dec..." → Decimal_Number
-                                        propType <- 0L; propParam <- 8L ||| (8L <<< 8)
-                                    elif (nameLen = 14L || nameLen = 7L) && nc0 = 80L && nc1 = 97L && nc2 = 116L then  // Pattern_Syntax / Pat_Syn
-                                        propType <- 2L; propParam <- 0L
+                                let spec = (%ucdPropSpecQ) nameLen nc0 nc1 nc2
                                 // Emit UCD_PROP opcode if we matched
-                                if propType >= 0L then
+                                if spec >= 0L then
+                                    let propType = spec >>> 32
+                                    let propParam = spec &&& 0xFFFFL
                                     store8i (regexpAddr + bpos) (13L * 4L + invertProp) |> ignore
                                     store8i (regexpAddr + bpos + 1L) propType |> ignore
                                     store8i (regexpAddr + bpos + 2L) (propParam &&& 0xFFL) |> ignore
@@ -5856,224 +5944,132 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         bpos <- bpos + 1L + cuW
                         ppos <- ppos + 1L
 
-                    // Handle quantifiers after atom
-                    if parsing = 1L && allowQuantifier = 1L && ppos < patLen then
+                    if backwards <> 0L && allowQuantifier <> 0L && c <> 41L && bpos > atomStart then
+                        let op = load8i (regexpAddr + atomStart)
+                        store8i (regexpAddr + atomStart) (op ||| 2L) |> ignore
+
+                    // Quantifiers wrap an atom before the concatenation changes order.
+                    if allowQuantifier = 1L && ppos < patLen then
                         let q = Str.get patStr ppos
+                        let mutable minCount = 0L
+                        let mutable maxCount = 0L
+                        let mutable unbounded = 0L
+                        let mutable quantifier = 0L
                         if q = 42L || q = 43L || q = 63L then  // * + ?
                             ppos <- ppos + 1L
-                            let mutable isLazy = 0L
-                            if ppos < patLen && Str.get patStr ppos = 63L then  // '?' for non-greedy
-                                isLazy <- 1L
-                                ppos <- ppos + 1L
+                            quantifier <- 1L
+                            if q = 43L then minCount <- 1L
+                            if q = 63L then maxCount <- 1L else unbounded <- 1L
+                        elif q = 123L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) >= 48L && Str.get patStr (ppos + 1L) <= 57L then
+                            let mutable pos = ppos + 1L
+                            while pos < patLen && Str.get patStr pos >= 48L && Str.get patStr pos <= 57L do
+                                if minCount < bytecodeLimit then minCount <- minCount * 10L + Str.get patStr pos - 48L
+                                pos <- pos + 1L
+                            maxCount <- minCount
+                            if pos < patLen && Str.get patStr pos = 44L then
+                                pos <- pos + 1L
+                                maxCount <- 0L
+                                unbounded <- 1L
+                                while pos < patLen && Str.get patStr pos >= 48L && Str.get patStr pos <= 57L do
+                                    unbounded <- 0L
+                                    if maxCount < bytecodeLimit then maxCount <- maxCount * 10L + Str.get patStr pos - 48L
+                                    pos <- pos + 1L
+                            if pos < patLen && Str.get patStr pos = 125L then
+                                ppos <- pos + 1L
+                                quantifier <- 1L
+                        if quantifier <> 0L && closedLookbehind then
+                            compileFailed <- 2L
+                        elif quantifier <> 0L && bpos = atomStart then
+                            // An empty non-capturing group has no bytecode to repeat.
+                            if ppos < patLen && Str.get patStr ppos = 63L then ppos <- ppos + 1L
+                        elif quantifier <> 0L then
+                            let lazyRepeat = ppos < patLen && Str.get patStr ppos = 63L
+                            if lazyRepeat then ppos <- ppos + 1L
                             let atomLen = bpos - atomStart
-                            if q = 43L then  // '+' = body + SPLIT(body, after)
-                                // Append SPLIT after body
-                                let splitPos = bpos
-                                store8i (regexpAddr + bpos) (2L * 4L) |> ignore  // SPLIT
-                                if isLazy = 0L then
-                                    // greedy: t1=body (try again), t2=after (exit)
-                                    store8i (regexpAddr + bpos + 1L) ((atomStart - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 2L) ((atomStart - 16L) &&& 0xFFL) |> ignore
-                                    store8i (regexpAddr + bpos + 3L) ((splitPos + 5L - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 4L) ((splitPos + 5L - 16L) &&& 0xFFL) |> ignore
-                                else
-                                    // lazy: t1=after (exit first), t2=body (try again)
-                                    store8i (regexpAddr + bpos + 1L) ((splitPos + 5L - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 2L) ((splitPos + 5L - 16L) &&& 0xFFL) |> ignore
-                                    store8i (regexpAddr + bpos + 3L) ((atomStart - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 4L) ((atomStart - 16L) &&& 0xFFL) |> ignore
-                                bpos <- bpos + 5L
+                            let clear = groupCount > capturesBefore && (unbounded <> 0L || maxCount > 1L)
+                            let clearLen = if clear then 5L else 0L
+                            let bodyLen = atomLen + clearLen
+                            // A group or backreference may consume nothing. Only optional
+                            // iterations must make progress; a required one may be empty.
+                            let guard = c = 41L || load8i (regexpAddr + atomStart) / 4L = 9L
+                            let guardLen = if guard then 1L else 0L
+                            let compactLoop = unbounded <> 0L && minCount > 0L && not guard
+                            let optional = if compactLoop then 0L elif unbounded <> 0L then 1L else maxCount - minCount
+                            // Share the final required body with an unbounded loop. Jump
+                            // directly into it on first entry, bypassing the exit choice.
+                            let shared = unbounded <> 0L && minCount > 0L && guard
+                            let required = if shared then minCount - 1L else minCount
+                            let entryLen = if shared then 4L else 0L
+                            let loopLen = if compactLoop then 5L elif unbounded <> 0L then 3L else 0L
+                            let endPos = atomStart + required * bodyLen + entryLen
+                                         + optional * (5L + bodyLen + guardLen * 2L) + loopLen
+                            if optional < 0L || endPos >= bytecodeLimit then
+                                compileFailed <- 1L
+                            elif endPos = atomStart then
+                                bpos <- atomStart
                             else
-                                // '*' or '?' both need to insert SPLIT before body
-                                // Shift atom bytecode forward by 5 bytes to make room for SPLIT
-                                let mutable si = atomLen - 1L
-                                while si >= 0L do
-                                    store8i (regexpAddr + atomStart + 5L + si) (load8i (regexpAddr + atomStart + si)) |> ignore
-                                    si <- si - 1L
-                                bpos <- bpos + 5L  // account for inserted SPLIT
-                                // Fix up internal SPLIT/GOTO targets within shifted bytecode
-                                let mutable fp = atomStart + 5L  // start of shifted code
-                                let shiftedEnd = atomStart + 5L + atomLen
-                                while fp < shiftedEnd do
-                                    let fop = load8i (regexpAddr + fp)
-                                    let finst = fop / 4L
-                                    if finst = 1L then  // GOTO: 3 bytes
-                                        let oldT = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
-                                        let oldAbs = oldT + 16L
-                                        if oldAbs >= atomStart && oldAbs <= atomStart + atomLen then
-                                            let newT = oldT + 5L
-                                            store8i (regexpAddr + fp + 1L) (newT / 256L) |> ignore
-                                            store8i (regexpAddr + fp + 2L) (newT &&& 0xFFL) |> ignore
-                                        fp <- fp + 3L
-                                    elif finst = 2L then  // SPLIT: 5 bytes
-                                        let oldT1 = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
-                                        let oldA1 = oldT1 + 16L
-                                        if oldA1 >= atomStart && oldA1 <= atomStart + atomLen then
-                                            let newT1 = oldT1 + 5L
-                                            store8i (regexpAddr + fp + 1L) (newT1 / 256L) |> ignore
-                                            store8i (regexpAddr + fp + 2L) (newT1 &&& 0xFFL) |> ignore
-                                        let oldT2 = load8i (regexpAddr + fp + 3L) * 256L + load8i (regexpAddr + fp + 4L)
-                                        let oldA2 = oldT2 + 16L
-                                        if oldA2 >= atomStart && oldA2 <= atomStart + atomLen then
-                                            let newT2 = oldT2 + 5L
-                                            store8i (regexpAddr + fp + 3L) (newT2 / 256L) |> ignore
-                                            store8i (regexpAddr + fp + 4L) (newT2 &&& 0xFFL) |> ignore
-                                        fp <- fp + 5L
-                                    elif finst = 0L then  // CHR
-                                        let bcD2 = Utf8.decode (regexpAddr + 16L) (fp - 16L + 1L)
-                                        fp <- fp + 1L + (bcD2 &&& 7L)
-                                    elif finst = 3L then fp <- fp + 3L  // SAVE
-                                    elif finst = 8L then  // BRACKET
-                                        let cnt = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
-                                        fp <- fp + 3L + cnt * 2L
-                                    elif finst = 9L then fp <- fp + 3L  // BACKREF
-                                    elif finst = 11L then  // ASSERT_START: 3 bytes
-                                        let oldT = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
-                                        let oldAbs = oldT + 16L
-                                        if oldAbs >= atomStart && oldAbs <= atomStart + atomLen then
-                                            let newT = oldT + 5L
-                                            store8i (regexpAddr + fp + 1L) (newT / 256L) |> ignore
-                                            store8i (regexpAddr + fp + 2L) (newT &&& 0xFFL) |> ignore
-                                        fp <- fp + 3L
-                                    elif finst = 13L then fp <- fp + 4L  // UCD_PROP
-                                    else fp <- fp + 1L  // ANY, END, START, MATCH, WBOUND etc
-                                // Write SPLIT at atomStart
-                                let bodyPc = atomStart + 5L - 16L  // pc of body (after SPLIT)
-                                store8i (regexpAddr + atomStart) (2L * 4L) |> ignore  // SPLIT
-                                if q = 42L then  // '*'
-                                    // afterPc = past body + GOTO = bpos + 3 - 16
-                                    let afterPc = bpos + 3L - 16L
-                                    if isLazy = 0L then
-                                        // greedy: t1=body, t2=after
-                                        store8i (regexpAddr + atomStart + 1L) (bodyPc / 256L) |> ignore
-                                        store8i (regexpAddr + atomStart + 2L) (bodyPc &&& 0xFFL) |> ignore
-                                        store8i (regexpAddr + atomStart + 3L) (afterPc / 256L) |> ignore
-                                        store8i (regexpAddr + atomStart + 4L) (afterPc &&& 0xFFL) |> ignore
-                                    else
-                                        // lazy: t1=after, t2=body
-                                        store8i (regexpAddr + atomStart + 1L) (afterPc / 256L) |> ignore
-                                        store8i (regexpAddr + atomStart + 2L) (afterPc &&& 0xFFL) |> ignore
-                                        store8i (regexpAddr + atomStart + 3L) (bodyPc / 256L) |> ignore
-                                        store8i (regexpAddr + atomStart + 4L) (bodyPc &&& 0xFFL) |> ignore
-                                    // Append GOTO back to SPLIT
-                                    let splitPc = atomStart - 16L
-                                    store8i (regexpAddr + bpos) (1L * 4L) |> ignore  // GOTO
-                                    store8i (regexpAddr + bpos + 1L) (splitPc / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 2L) (splitPc &&& 0xFFL) |> ignore
-                                    bpos <- bpos + 3L
-                                else  // '?'
-                                    // afterPc = past body = bpos - 16
-                                    let afterPc = bpos - 16L
-                                    if isLazy = 0L then
-                                        // greedy: t1=body, t2=after
-                                        store8i (regexpAddr + atomStart + 1L) (bodyPc / 256L) |> ignore
-                                        store8i (regexpAddr + atomStart + 2L) (bodyPc &&& 0xFFL) |> ignore
-                                        store8i (regexpAddr + atomStart + 3L) (afterPc / 256L) |> ignore
-                                        store8i (regexpAddr + atomStart + 4L) (afterPc &&& 0xFFL) |> ignore
-                                    else
-                                        // lazy: t1=after, t2=body
-                                        store8i (regexpAddr + atomStart + 1L) (afterPc / 256L) |> ignore
-                                        store8i (regexpAddr + atomStart + 2L) (afterPc &&& 0xFFL) |> ignore
-                                        store8i (regexpAddr + atomStart + 3L) (bodyPc / 256L) |> ignore
-                                        store8i (regexpAddr + atomStart + 4L) (bodyPc &&& 0xFFL) |> ignore
-                        elif q = 123L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) >= 48L && Str.get patStr (ppos + 1L) <= 57L then  // '{' counted repetition
-                            ppos <- ppos + 1L  // skip '{'
-                            // Parse minimum count
-                            let mutable minCount = 0L
-                            while ppos < patLen && Str.get patStr ppos >= 48L && Str.get patStr ppos <= 57L do
-                                minCount <- minCount * 10L + (Str.get patStr ppos - 48L)
-                                ppos <- ppos + 1L
-                            let mutable maxCount = minCount
-                            let mutable unbounded = 0L
-                            if ppos < patLen && Str.get patStr ppos = 44L then  // ','
-                                ppos <- ppos + 1L
-                                if ppos < patLen && Str.get patStr ppos >= 48L && Str.get patStr ppos <= 57L then
-                                    maxCount <- 0L
-                                    while ppos < patLen && Str.get patStr ppos >= 48L && Str.get patStr ppos <= 57L do
-                                        maxCount <- maxCount * 10L + (Str.get patStr ppos - 48L)
-                                        ppos <- ppos + 1L
-                                else
-                                    unbounded <- 1L  // {n,}
-                            if ppos < patLen && Str.get patStr ppos = 125L then  // '}'
-                                ppos <- ppos + 1L
-                            let atomLen = bpos - atomStart
-                            // Check for lazy modifier '?'
-                            let mutable isLazy = 0L
-                            if ppos < patLen && Str.get patStr ppos = 63L then
-                                isLazy <- 1L
-                                ppos <- ppos + 1L
-                            let atomInstForBound = load8i (regexpAddr + atomStart) / 4L
-                            if minCount = 1L && unbounded = 0L && maxCount = 63L && atomInstForBound = 8L then
-                                // Common URL-host label form: [..]{1,63}. Keep it compact instead of
-                                // expanding 62 optional copies, which bloats bytecode and currently
-                                // interacts badly with capturing-group backtracking.
-                                let splitPos = bpos
-                                store8i (regexpAddr + bpos) (2L * 4L) |> ignore  // SPLIT
-                                if isLazy = 0L then
-                                    store8i (regexpAddr + bpos + 1L) ((atomStart - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 2L) ((atomStart - 16L) &&& 0xFFL) |> ignore
-                                    store8i (regexpAddr + bpos + 3L) ((splitPos + 5L - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 4L) ((splitPos + 5L - 16L) &&& 0xFFL) |> ignore
-                                else
-                                    store8i (regexpAddr + bpos + 1L) ((splitPos + 5L - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 2L) ((splitPos + 5L - 16L) &&& 0xFFL) |> ignore
-                                    store8i (regexpAddr + bpos + 3L) ((atomStart - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + bpos + 4L) ((atomStart - 16L) &&& 0xFFL) |> ignore
-                                bpos <- bpos + 5L
-                            else
-                                // Emit minCount-1 mandatory copies of the atom
-                                let mutable ci = 1L
-                                while ci < minCount do
-                                    let mutable cj = 0L
-                                    while cj < atomLen do
-                                        store8i (regexpAddr + bpos) (load8i(regexpAddr + atomStart + cj)) |> ignore
-                                        bpos <- bpos + 1L
-                                        cj <- cj + 1L
-                                    ci <- ci + 1L
-                                if unbounded = 1L then
-                                    // {n,}: after mandatory copies, add SPLIT that loops back
-                                    // to the last body copy (which starts at bpos - atomLen)
-                                    let lastBodyStart = bpos - atomLen
-                                    // Append SPLIT (like + quantifier on last copy)
-                                    store8i (regexpAddr + bpos) (2L * 4L) |> ignore  // SPLIT
-                                    let bodyPc = lastBodyStart - 16L
-                                    let afterPc = bpos + 5L - 16L
-                                    if isLazy = 0L then
-                                        store8i (regexpAddr + bpos + 1L) (bodyPc / 256L) |> ignore
-                                        store8i (regexpAddr + bpos + 2L) (bodyPc &&& 0xFFL) |> ignore
-                                        store8i (regexpAddr + bpos + 3L) (afterPc / 256L) |> ignore
-                                        store8i (regexpAddr + bpos + 4L) (afterPc &&& 0xFFL) |> ignore
-                                    else
-                                        store8i (regexpAddr + bpos + 1L) (afterPc / 256L) |> ignore
-                                        store8i (regexpAddr + bpos + 2L) (afterPc &&& 0xFFL) |> ignore
-                                        store8i (regexpAddr + bpos + 3L) (bodyPc / 256L) |> ignore
-                                        store8i (regexpAddr + bpos + 4L) (bodyPc &&& 0xFFL) |> ignore
-                                    bpos <- bpos + 5L
-                                elif maxCount > minCount then
-                                    // {n,m}: add maxCount-minCount optional copies
-                                    let mutable ci2 = 0L
-                                    while ci2 < maxCount - minCount do
-                                        let splitPos = bpos
-                                        store8i (regexpAddr + bpos) (2L * 4L) |> ignore  // SPLIT
-                                        let bodyPc = splitPos + 5L - 16L
+                                // Make room for the first copy's prefix, then use that
+                                // copy as the template for any further iterations.
+                                let prefixLen = if required > 0L then 0L else entryLen + 5L + guardLen
+                                let template = atomStart + prefixLen + clearLen
+                                if template <> atomStart then
+                                    let mutable j = atomLen
+                                    while j > 0L do
+                                        j <- j - 1L
+                                        store8i (regexpAddr + template + j) (load8i (regexpAddr + atomStart + j)) |> ignore
+                                bpos <- atomStart
+                                let mutable i = 0L
+                                while i < required + optional do
+                                    if i >= required then
+                                        if shared then
+                                            store8i (regexpAddr + bpos) 61L |> ignore  // required BEGIN_ITERATION
+                                            store8i (regexpAddr + bpos + 1L) 4L |> ignore
+                                            store16i (regexpAddr + bpos + 2L) 9L |> ignore
+                                            bpos <- bpos + 4L
+                                        // Skipping this copy skips the remaining optional
+                                        // copies too, rather than retrying the same lengths.
+                                        store8i (regexpAddr + bpos) 8L |> ignore
+                                        store16i (regexpAddr + bpos + 1L) (if lazyRepeat then endPos - bpos else 5L) |> ignore
+                                        store16i (regexpAddr + bpos + 3L) (if lazyRepeat then 5L else endPos - bpos) |> ignore
                                         bpos <- bpos + 5L
-                                        let mutable cj = 0L
-                                        while cj < atomLen do
-                                            store8i (regexpAddr + bpos) (load8i(regexpAddr + atomStart + cj)) |> ignore
+                                        if guard then
+                                            store8i (regexpAddr + bpos) 60L |> ignore  // optional BEGIN_ITERATION
                                             bpos <- bpos + 1L
-                                            cj <- cj + 1L
-                                        let afterPc = bpos - 16L
-                                        if isLazy = 0L then
-                                            store8i (regexpAddr + splitPos + 1L) (bodyPc / 256L) |> ignore
-                                            store8i (regexpAddr + splitPos + 2L) (bodyPc &&& 0xFFL) |> ignore
-                                            store8i (regexpAddr + splitPos + 3L) (afterPc / 256L) |> ignore
-                                            store8i (regexpAddr + splitPos + 4L) (afterPc &&& 0xFFL) |> ignore
-                                        else
-                                            store8i (regexpAddr + splitPos + 1L) (afterPc / 256L) |> ignore
-                                            store8i (regexpAddr + splitPos + 2L) (afterPc &&& 0xFFL) |> ignore
-                                            store8i (regexpAddr + splitPos + 3L) (bodyPc / 256L) |> ignore
-                                            store8i (regexpAddr + splitPos + 4L) (bodyPc &&& 0xFFL) |> ignore
-                                        ci2 <- ci2 + 1L
+                                    if clear then
+                                        store8i (regexpAddr + bpos) 56L |> ignore
+                                        store16i (regexpAddr + bpos + 1L) (capturesBefore + 1L) |> ignore
+                                        store16i (regexpAddr + bpos + 3L) (groupCount - capturesBefore) |> ignore
+                                        bpos <- bpos + 5L
+                                    if i <> 0L then
+                                        let mutable j = 0L
+                                        while j < atomLen do
+                                            store8i (regexpAddr + bpos + j) (load8i (regexpAddr + template + j)) |> ignore
+                                            j <- j + 1L
+                                    bpos <- bpos + atomLen
+                                    if i >= required && guard then
+                                        store8i (regexpAddr + bpos) 64L |> ignore  // END_ITERATION
+                                        bpos <- bpos + 1L
+                                    i <- i + 1L
+                                if compactLoop then
+                                    // A consuming atom needs only a trailing SPLIT for +.
+                                    store8i (regexpAddr + bpos) 8L |> ignore
+                                    store16i (regexpAddr + bpos + 1L) (if lazyRepeat then 5L else -bodyLen) |> ignore
+                                    store16i (regexpAddr + bpos + 3L) (if lazyRepeat then -bodyLen else 5L) |> ignore
+                                    bpos <- bpos + 5L
+                                elif unbounded <> 0L then
+                                    store8i (regexpAddr + bpos) 4L |> ignore
+                                    store16i (regexpAddr + bpos + 1L) (atomStart + required * bodyLen + entryLen - bpos) |> ignore
+                                    bpos <- bpos + 3L
+
+                    if backwards <> 0L && allowQuantifier <> 0L then
+                        let mutable lo = atomStart
+                        let mutable hi = bpos - 1L
+                        while lo < hi do
+                            let tmp = load8i (regexpAddr + lo)
+                            store8i (regexpAddr + lo) (load8i (regexpAddr + hi)) |> ignore
+                            store8i (regexpAddr + hi) tmp |> ignore
+                            lo <- lo + 1L
+                            hi <- hi - 1L
 
             if compileFailed <> 0L || bpos < 16L || bpos >= bytecodeLimit then
                 // Fail closed with a valid regex object. CHR U+10FFFF cannot
@@ -6095,37 +6091,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Patch alternation GOTOs to point to MATCH (before incrementing bpos past it)
                 let mutable pi = 0L
                 while pi < fixupTop do
-                    let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
-                    // Patch the GOTO target (u16 big-endian at gotoAddr+1)
-                    let gotoDest = bpos - 16L  // relative PC pointing to MATCH instruction
-                    store8i (regexpAddr + gotoAddr + 1L) (gotoDest / 256L) |> ignore
-                    store8i (regexpAddr + gotoAddr + 2L) (gotoDest &&& 0xFFL) |> ignore
+                    let gotoAddr = int64 (load32int (fixupBase + pi * 4L))
+                    store16i (regexpAddr + gotoAddr + 1L) (bpos - gotoAddr) |> ignore
                     pi <- pi + 1L
 
                 bpos <- bpos + 1L
-
-            // The managed linear regex fast path is retired from the modern
-            // runtime boundary. Keep regex execution inside JIT-compiled code.
-            let mutable linearCapable = 0L
-            let mutable scanPc = 16L
-            while scanPc < bpos && linearCapable = 1L do
-                let scanOp = load8i (regexpAddr + scanPc)
-                let scanInst = scanOp / 4L
-                if scanInst = 9L || scanInst = 11L || scanInst = 12L || scanInst = 13L then
-                    linearCapable <- 0L
-                elif scanInst = 0L then
-                    let scanDecoded = Utf8.decode regexpAddr (scanPc + 1L)
-                    let scanWidth = scanDecoded &&& 7L
-                    scanPc <- scanPc + 1L + scanWidth
-                elif scanInst = 1L || scanInst = 3L then
-                    scanPc <- scanPc + 3L
-                elif scanInst = 2L then
-                    scanPc <- scanPc + 5L
-                elif scanInst = 8L then
-                    let scanCount = load8i (regexpAddr + scanPc + 1L) * 256L + load8i (regexpAddr + scanPc + 2L)
-                    scanPc <- scanPc + 3L + scanCount * 2L
-                else
-                    scanPc <- scanPc + 1L
 
             // Fill in header
             let bcLen = bpos - 16L
@@ -6150,11 +6120,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let expandoSlot = (bpos + 7L) &&& ~~~7L
             store64i (regexpAddr + expandoSlot) 0L |> ignore
 
-            // Finalize: align and bump alloc pointer
-            let totalSize = expandoSlot + 8L
-            allocPtrSet (regexpAddr + totalSize) |> ignore
-
-            toOffset regexpAddr  // return as heap offset
+            if compileFailed = 2L then
+                // Null signals invalid syntax to the runtime. Do not publish the
+                // incomplete bytecode or invoke JS while building the object.
+                Val 2
+            else
+                allocPtrSet (regexpAddr + expandoSlot + 8L) |> ignore
+                toOffset regexpAddr
         @>
         let regexStepLimit =
             match System.Environment.GetEnvironmentVariable("JS_REGEX_STEP_LIMIT") with
@@ -6230,8 +6202,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let inst = op / 4L
                     let opFlags = op &&& 3L
 
-                    if inst = 11L then  // ASSERT_START (lookahead)
-                        let afterPC = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                    let charAt = sp - (opFlags >>> 1)
+                    let step = 1L - (opFlags &&& 2L)
+
+                    if inst = 11L then  // ASSERT_START (lookahead or lookbehind)
+                        let afterPC = pc + load16i (bcBase + pc + 1L)
                         let isNeg = opFlags &&& 1L
                         let markerValue = 0x7FFE0000L ||| (isNeg <<< 16) ||| afterPC
                         if stackTop < maxDepth then
@@ -6243,8 +6218,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 store32i (entry + 8L + j * 4L) (int32 (load32i (capsBase + j * 4L))) |> ignore
                                 j <- j + 1L
                             stackTop <- stackTop + 1L
-                        pc <- pc + 3L
-                    elif inst = 12L then  // ASSERT_END (lookahead matched)
+                            pc <- pc + 3L
+                        else
+                            running <- 0L
+                    elif inst = 12L then  // ASSERT_END (assertion body matched)
                         let mutable fi = stackTop - 1L
                         let mutable foundAssert = 0L
                         let mutable assertEntry = 0L
@@ -6260,56 +6237,41 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let assertAfterPC = markerVal &&& 0xFFFFL
                             let assertIsNeg = (markerVal >>> 16) &&& 1L
                             let assertSavedSp = int64 (load32i (stackBase + assertEntry * entrySize + 4L))
+                            stackTop <- assertEntry
                             if assertIsNeg = 0L then
-                                // ECMA-262 22.2.2.8: positive lookahead keeps inner captures,
-                                // restoring only sp and discarding inner backtrack points.
+                                // A positive assertion retains captures, but is zero-width
+                                // and atomic. Inner backtrack points cannot be revisited.
                                 sp <- assertSavedSp
-                                stackTop <- assertEntry
                                 pc <- assertAfterPC
                             else
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (int32 (load32i (stackBase + assertEntry * entrySize + 8L + ri * 4L))) |> ignore
-                                    ri <- ri + 1L
-                                sp <- assertSavedSp
-                                stackTop <- assertEntry
-                                if stackTop > 0L then
-                                    stackTop <- stackTop - 1L
-                                    let entry2 = stackBase + stackTop * entrySize
-                                    pc <- int64 (load32i entry2); sp <- int64 (load32i (entry2 + 4L))
-                                    let mutable ri2 = 0L
-                                    while ri2 < numSlots do
-                                        store32i (capsBase + ri2 * 4L) (int32 (load32i (entry2 + 8L + ri2 * 4L))) |> ignore
-                                        ri2 <- ri2 + 1L
-                                else running <- 0L
+                                needBacktrack <- 1L
                         else
                             pc <- pc + 1L
 
                     elif inst = 0L then  // CHR
-                        if sp < sLen then
+                        if charAt >= 0L && charAt < sLen then
                             let bcDecoded = Utf8.decode bcBase (pc + 1L)
                             let bcCp = bcDecoded / 8L
                             let bcWidth = bcDecoded &&& 7L
-                            let strCp = Str.get s sp
-                            let mutable sCp = strCp
+                            let mutable sCp = Str.get s charAt
                             let mutable bCp = bcCp
                             if flags &&& 2L <> 0L then
                                 if sCp >= 65L && sCp <= 90L then sCp <- sCp + 32L
                                 if bCp >= 65L && bCp <= 90L then bCp <- bCp + 32L
                             if sCp = bCp then
                                 pc <- pc + 1L + bcWidth
-                                sp <- sp + 1L
+                                sp <- sp + step
                             else
                                 needBacktrack <- 1L
                         else
                             needBacktrack <- 1L
 
                     elif inst = 1L then  // GOTO
-                        pc <- load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                        pc <- (pc + load16i (bcBase + pc + 1L)) &&& 0xFFFFL
 
                     elif inst = 2L then  // SPLIT
-                        let t1 = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                        let t2 = load8i (bcBase + pc + 3L) * 256L + load8i (bcBase + pc + 4L)
+                        let t1 = (pc + load16i (bcBase + pc + 1L)) &&& 0xFFFFL
+                        let t2 = (pc + load16i (bcBase + pc + 3L)) &&& 0xFFFFL
                         if stackTop < maxDepth then
                             let entry = stackBase + stackTop * entrySize
                             store32i entry (int32 t2) |> ignore
@@ -6327,26 +6289,23 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         pc <- pc + 3L
 
                     elif inst = 4L then  // ANY
-                        if sp < sLen then
-                            let cp = Str.get s sp
-                            if flags &&& 8L <> 0L || cp <> 10L then
-                                sp <- sp + 1L; pc <- pc + 1L
+                        if charAt >= 0L && charAt < sLen then
+                            let cp = Str.get s charAt
+                            if flags &&& 8L <> 0L || (cp <> 10L && cp <> 13L && cp <> 0x2028L && cp <> 0x2029L) then
+                                sp <- sp + step; pc <- pc + 1L
                             else
                                 needBacktrack <- 1L
                         else
                             needBacktrack <- 1L
 
-                    elif inst = 5L then  // END ($)
-                        if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && Str.get s sp = 10L) then
-                            pc <- pc + 1L
-                        else
-                            needBacktrack <- 1L
-
-                    elif inst = 6L then  // START (^)
-                        if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && Str.get s (sp - 1L) = 10L) then
-                            pc <- pc + 1L
-                        else
-                            needBacktrack <- 1L
+                    elif inst = 5L || inst = 6L then  // END ($) / START (^) are direction-independent
+                        let atEdge = if inst = 5L then sp = sLen else sp = 0L
+                        if atEdge then pc <- pc + 1L
+                        elif flags &&& 4L <> 0L then
+                            let cp = Str.get s (if inst = 5L then sp else sp - 1L)
+                            if cp = 10L || cp = 13L || cp = 0x2028L || cp = 0x2029L then pc <- pc + 1L
+                            else needBacktrack <- 1L
+                        else needBacktrack <- 1L
 
                     elif inst = 7L then  // MATCH
                         store32i (capsBase + 4L) (int32 sp) |> ignore
@@ -6354,9 +6313,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         running <- 0L
 
                     elif inst = 8L then  // BRACKET
-                        if sp < sLen then
+                        if charAt >= 0L && charAt < sLen then
                             let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                            let cp = Str.get s sp
+                            let cp = Str.get s charAt
                             let rangeStart = pc + 3L
                             let mutable found = 0L
                             let mutable ri = 0L
@@ -6375,8 +6334,49 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let inverted = opFlags &&& 1L
                             let matched' = if inverted = 1L then (if found = 0L then 1L else 0L) else found
                             if matched' = 1L then
-                                sp <- sp + 1L
+                                sp <- sp + step
                                 pc <- rangeStart + count * 2L
+                            else
+                                needBacktrack <- 1L
+                        else
+                            needBacktrack <- 1L
+
+                    elif inst = 17L then  // BRACKET16
+                        if charAt >= 0L && charAt < sLen then
+                            let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                            let cp = Str.get s charAt
+                            let rangeStart = pc + 3L
+                            let mutable found = 0L
+                            let mutable ri = 0L
+                            while ri < count do
+                                let baseOff = bcBase + rangeStart + ri * 4L
+                                let lo = load8i baseOff * 256L + load8i (baseOff + 1L)
+                                let hi = load8i (baseOff + 2L) * 256L + load8i (baseOff + 3L)
+                                if lo = 65535L && hi <= 3L && ri + 1L < count then
+                                    let pBase = bcBase + rangeStart + (ri + 1L) * 4L
+                                    let invertProp = (hi >>> 1) &&& 1L
+                                    let propTypeB = hi &&& 1L
+                                    let paramLo = load8i (pBase + 2L)
+                                    let paramHi = load8i (pBase + 3L)
+                                    let propMatch = (%ucdPropMatchesQ) cp propTypeB paramLo paramHi
+                                    let finalProp = if invertProp = 1L then (if propMatch = 0L then 1L else 0L) else propMatch
+                                    if finalProp = 1L then found <- 1L
+                                    ri <- ri + 2L
+                                else
+                                    let mutable cmpCp = cp
+                                    let mutable cmpLo = lo
+                                    let mutable cmpHi = hi
+                                    if flags &&& 2L <> 0L then
+                                        if cmpCp >= 65L && cmpCp <= 90L then cmpCp <- cmpCp + 32L
+                                        if cmpLo >= 65L && cmpLo <= 90L then cmpLo <- cmpLo + 32L
+                                        if cmpHi >= 65L && cmpHi <= 90L then cmpHi <- cmpHi + 32L
+                                    if cmpCp >= cmpLo && cmpCp <= cmpHi then found <- 1L
+                                    ri <- ri + 1L
+                            let inverted = opFlags &&& 1L
+                            let matched' = if inverted = 1L then (if found = 0L then 1L else 0L) else found
+                            if matched' = 1L then
+                                sp <- sp + step
+                                pc <- rangeStart + count * 4L
                             else
                                 needBacktrack <- 1L
                         else
@@ -6384,22 +6384,33 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
                     elif inst = 9L then  // BACKREF
                         let grp = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                        let refStart = int64 ((ptr<RegexCapture> (capsBase + grp * 8L) .*-> fun c -> c.Start) |> deref)
-                        let refEnd = int64 ((ptr<RegexCapture> (capsBase + grp * 8L) .*-> fun c -> c.End) |> deref)
-                        if refStart >= 0L && refEnd >= 0L then
-                            let refLen = refEnd - refStart
-                            let mutable k = 0L
-                            let mutable ok = 1L
-                            while k < refLen && ok = 1L do
-                                if sp + k >= sLen then ok <- 0L
-                                elif Str.get s (sp + k) <> Str.get s (refStart + k) then ok <- 0L
-                                k <- k + 1L
-                            if ok = 1L then
-                                sp <- sp + refLen; pc <- pc + 3L
-                            else
-                                needBacktrack <- 1L
-                        else
+                        if grp = 0L || grp * 2L >= numSlots then
                             needBacktrack <- 1L
+                        else
+                            let refStart = signExtend32 (int64 (load32int (capsBase + grp * 8L)))
+                            let refEnd = signExtend32 (int64 (load32int (capsBase + grp * 8L + 4L)))
+                            if refStart < 0L || refEnd < 0L then
+                                // A group not yet matched (including a self-reference)
+                                // contributes the empty string, in either direction.
+                                pc <- pc + 3L
+                            else
+                                let refLen = refEnd - refStart
+                                let pos = if step < 0L then sp - refLen else sp
+                                let mutable ok = pos >= 0L && pos + refLen <= sLen
+                                let mutable k = 0L
+                                while ok && k < refLen do
+                                    let mutable a = Str.get s (pos + k)
+                                    let mutable b = Str.get s (refStart + k)
+                                    if flags &&& 2L <> 0L then
+                                        if a >= 65L && a <= 90L then a <- a + 32L
+                                        if b >= 65L && b <= 90L then b <- b + 32L
+                                    if a <> b then ok <- false
+                                    k <- k + 1L
+                                if ok then
+                                    sp <- sp + step * refLen
+                                    pc <- pc + 3L
+                                else
+                                    needBacktrack <- 1L
 
                     elif inst = 10L then  // WBOUND
                         let mutable leftWord = 0L
@@ -6420,69 +6431,61 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             needBacktrack <- 1L
 
                     elif inst = 13L then  // UCD_PROP
-                        if sp < sLen then
-                            let cp = Str.get s sp
+                        if charAt >= 0L && charAt < sLen then
+                            let cp = Str.get s charAt
                             let invertFlag = opFlags &&& 1L
                             let propTypeB = load8i (bcBase + pc + 1L)
                             let paramLo = load8i (bcBase + pc + 2L)
                             let paramHi = load8i (bcBase + pc + 3L)
 
-                            let ucdBase = load64i (contextBase() + 328L)  // UcdBaseAddr
-                            let mutable propMatch = 0L
-
-                            if propTypeB = 0L then
-                                // GC range check: paramLo..paramHi
-                                let tableOff = load64i (contextBase() + 344L)  // UcdCoreOff
-                                let blockShift = load8i (ucdBase + tableOff)
-                                let stage1Len = load16i (ucdBase + tableOff + 1L)
-                                let defaultBlk = load16i (ucdBase + tableOff + 8L)
-                                let stage1Off = tableOff + 10L
-                                let stage2Off = stage1Off + stage1Len * 2L
-                                let s1idx = cp >>> (int32 blockShift)
-                                let blockIdx = if s1idx < stage1Len then load16i (ucdBase + stage1Off + s1idx * 2L) else defaultBlk
-                                let idx = blockIdx + (cp &&& ((1L <<< (int32 blockShift)) - 1L))
-                                let coreVal = signExtend32 (int64 (load32i (ucdBase + stage2Off + idx * 4L)))
-                                let gc = coreVal &&& 0x1FL
-                                if gc >= paramLo && gc <= paramHi then propMatch <- 1L
-                            elif propTypeB = 2L then
-                                if (cp >= 0x21L && cp <= 0x2FL) || (cp >= 0x3AL && cp <= 0x40L)
-                                   || (cp >= 0x5BL && cp <= 0x5EL) || cp = 0x60L || (cp >= 0x7BL && cp <= 0x7EL)
-                                   || (cp >= 0xA1L && cp <= 0xA7L) || cp = 0xA9L || (cp >= 0xABL && cp <= 0xACL)
-                                   || cp = 0xAEL || (cp >= 0xB0L && cp <= 0xB1L) || cp = 0xB6L || cp = 0xBBL || cp = 0xBFL
-                                   || cp = 0xD7L || cp = 0xF7L || (cp >= 0x2010L && cp <= 0x2027L) || (cp >= 0x2030L && cp <= 0x203EL)
-                                   || (cp >= 0x2041L && cp <= 0x2053L) || (cp >= 0x2055L && cp <= 0x205EL) || (cp >= 0x2190L && cp <= 0x245FL)
-                                   || (cp >= 0x2500L && cp <= 0x2775L) || (cp >= 0x2794L && cp <= 0x2BFFL) || (cp >= 0x2E00L && cp <= 0x2E7FL)
-                                   || (cp >= 0x3001L && cp <= 0x3003L) || (cp >= 0x3008L && cp <= 0x3020L) || cp = 0x3030L
-                                   || (cp >= 0xFD3EL && cp <= 0xFD3FL) || (cp >= 0xFE45L && cp <= 0xFE46L) then
-                                    propMatch <- 1L
-                            else
-                                // BPRP bitmask check: param = lo | (hi << 8)
-                                let bitmask = paramLo + paramHi * 256L
-                                let tableOff = load64i (contextBase() + 352L)  // UcdBprpOff
-                                let blockShift = load8i (ucdBase + tableOff)
-                                let stage1Len = load16i (ucdBase + tableOff + 1L)
-                                let defaultBlk = load16i (ucdBase + tableOff + 8L)
-                                let stage1Off = tableOff + 10L
-                                let stage2Off = stage1Off + stage1Len * 2L
-                                let s1idx = cp >>> (int32 blockShift)
-                                let blockIdx = if s1idx < stage1Len then load16i (ucdBase + stage1Off + s1idx * 2L) else defaultBlk
-                                let idx = blockIdx + (cp &&& ((1L <<< (int32 blockShift)) - 1L))
-                                let bprpVal = load16i (ucdBase + stage2Off + idx * 2L)
-                                if bprpVal &&& bitmask <> 0L then propMatch <- 1L
+                            let propMatch = (%ucdPropMatchesQ) cp propTypeB paramLo paramHi
 
                             let finalMatch = if invertFlag = 1L then (if propMatch = 0L then 1L else 0L) else propMatch
                             if finalMatch = 1L then
-                                sp <- sp + 1L
+                                sp <- sp + step
                                 pc <- pc + 4L
                             else
                                 needBacktrack <- 1L
                         else
                             needBacktrack <- 1L
 
+                    elif inst = 14L then  // CLEAR captures owned by a repeated atom
+                        let first = load16i (bcBase + pc + 1L)
+                        let count = load16i (bcBase + pc + 3L)
+                        let mutable j = first
+                        while j < first + count do
+                            store64i (capsBase + j * 8L) -1L |> ignore
+                            j <- j + 1L
+                        pc <- pc + 5L
+
+                    elif inst = 15L then  // BEGIN_ITERATION
+                        // Group zero's end is unused until MATCH. Thread the nested
+                        // progress checks through it, so SPLIT restores them too.
+                        if stackTop < maxDepth then
+                            let entry = stackBase + stackTop * entrySize
+                            store32i entry 0x7FFD0000 |> ignore
+                            store32i (entry + 4L) (if opFlags = 0L then int32 sp else -1) |> ignore
+                            store32i (entry + 8L) (load32int (capsBase + 4L)) |> ignore
+                            store32i (capsBase + 4L) (int32 stackTop) |> ignore
+                            stackTop <- stackTop + 1L
+                            pc <- pc + 1L
+                        else
+                            running <- 0L
+
+                    elif inst = 16L then  // END_ITERATION
+                        let index = int64 (load32int (capsBase + 4L))
+                        let entry = stackBase + index * entrySize
+                        store32i (capsBase + 4L) (load32int (entry + 8L)) |> ignore
+                        if index + 1L = stackTop then stackTop <- index
+                        if load32int (entry + 4L) = int32 sp then needBacktrack <- 1L
+                        else pc <- pc + 1L
+
                     else  // Unknown
                         pc <- pc + 1L
 
                 if running = 1L && needBacktrack = 1L then
+                    while stackTop > 0L && load32int (stackBase + (stackTop - 1L) * entrySize) = 0x7FFD0000 do
+                        stackTop <- stackTop - 1L
                     if stackTop > 0L then
                         stackTop <- stackTop - 1L
                         let entry = stackBase + stackTop * entrySize
@@ -6533,62 +6536,83 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
             let sticky = statefulMatch <> 0L && flags &&& 16L <> 0L
-            if flags &&& 128L <> 0L then
-                Val 2
-            else
-                let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
-                let bcLen = int64 (load32int (re + 8L))
-                let bcBase = re + 16L
-                let numSlots = (numGroups + 1L) * 2L
-                let entrySize = 8L + numSlots * 4L
+            let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
+            let bcLen = int64 (load32int (re + 8L))
+            let bcBase = re + 16L
+            let numSlots = (numGroups + 1L) * 2L
+            let entrySize = 8L + numSlots * 4L
 
-                let mutable resultVal = Val 2  // null
-                let mutable tryPos = if fromPos < 0 then 0L else int64 (fromPos >>> 3)
-                let mutable searching = 1L
-                let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
-                let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
-                let maxDepth = (%regexFitDepthQ) (scratchSize - numSlots * 4L) entrySize
-                let neededScratch = maxDepth * entrySize + numSlots * 4L
+            let mutable resultVal = Val 2  // null
+            let mutable tryPos = if fromPos < 0 then 0L else int64 (fromPos >>> 3)
+            let mutable searching = 1L
+            let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+            let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let maxDepth = (%regexFitDepthQ) (scratchSize - numSlots * 4L) entrySize
+            let neededScratch = maxDepth * entrySize + numSlots * 4L
 
-                while searching = 1L && tryPos <= sLen && neededScratch <= scratchSize do
-                    let scratch = scratchBase
-                    let stackBase = scratch
-                    let capsBase = stackBase + maxDepth * entrySize
-                    let mutable ci = 0L
-                    while ci < numSlots do
-                        store32i (capsBase + ci * 4L) (-1) |> ignore
-                        ci <- ci + 1L
-                    store32i capsBase (int32 tryPos) |> ignore
+            while searching = 1L && tryPos <= sLen && neededScratch <= scratchSize do
+                let scratch = scratchBase
+                let stackBase = scratch
+                let capsBase = stackBase + maxDepth * entrySize
+                let mutable ci = 0L
+                while ci < numSlots do
+                    store32i (capsBase + ci * 4L) (-1) |> ignore
+                    ci <- ci + 1L
+                store32i capsBase (int32 tryPos) |> ignore
 
-                    let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
+                let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
 
-                    if matched = 1L then
-                        let resultArr = Arr.create (numGroups + 1L)
-                        let arrSlots = numGroups + 1L
-                        allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
-                        let mutable gi = 0L
-                        while gi <= numGroups do
-                            let gs = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.Start) |> deref)
-                            let ge = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.End) |> deref)
+                if matched = 1L then
+                    let resultArr = Arr.create (numGroups + 1L)
+                    let arrSlots = numGroups + 1L
+                    allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
+                    let mutable gi = 0L
+                    while gi <= numGroups do
+                        let gs = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.Start) |> deref)
+                        let ge = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.End) |> deref)
+                        if gs >= 0L && ge >= 0L && ge >= gs then
+                            Arr.set resultArr gi (Str.sub s gs (ge - gs))
+                        else
+                            Arr.set resultArr gi (Val 3)  // undefined
+                        gi <- gi + 1L
+                    if statefulMatch <> 0L && flags &&& 17L <> 0L then
+                        let endPos = load32int (capsBase + 4L)
+                        store32i (re + 4L) endPos |> ignore
+                    // The backtracking stack is dead. Publish the start (and indices array
+                    // in RuntimeScratchRoot0 when hasIndices is set) without re-running.
+                    store32i scratchBase (int32 tryPos) |> ignore
+                    if flags &&& 128L <> 0L then
+                        let ctx = contextBase()
+                        store64i (ctx + ContextOffsets.RuntimeScratchRoot1) (int64 (toOffset resultArr)) |> ignore
+                        let indicesArr = Arr.create (numGroups + 1L)
+                        let mutable ii = 0L
+                        while ii <= numGroups do
+                            Arr.set indicesArr ii (Val 3)
+                            ii <- ii + 1L
+                        store64i (ctx + ContextOffsets.RuntimeScratchRoot0) (int64 (toOffset indicesArr)) |> ignore
+                        let mutable ci = 0L
+                        while ci <= numGroups do
+                            let gs = int64 ((ptr<RegexCapture> (capsBase + ci * 8L) .*-> fun c -> c.Start) |> deref)
+                            let ge = int64 ((ptr<RegexCapture> (capsBase + ci * 8L) .*-> fun c -> c.End) |> deref)
                             if gs >= 0L && ge >= 0L && ge >= gs then
-                                Arr.set resultArr gi (Str.sub s gs (ge - gs))
-                            else
-                                Arr.set resultArr gi (Val 3)  // undefined
-                            gi <- gi + 1L
-                        if statefulMatch <> 0L && flags &&& 17L <> 0L then
-                            let endPos = load32int (capsBase + 4L)
-                            store32i (re + 4L) endPos |> ignore
-                        // The backtracking stack is dead. Publish the start for the caller
-                        // alongside the captures, without running the regexp a second time.
-                        store32i scratchBase (int32 tryPos) |> ignore
-                        resultVal <- toOffset resultArr
-                        searching <- 0L
-                    elif sticky then
-                        searching <- 0L
+                                let pair = Arr.create 2L
+                                Arr.set pair 0L (mkSmi (int32 gs))
+                                Arr.set pair 1L (mkSmi (int32 ge))
+                                let pairOff = toOffset pair
+                                let liveIndices = toAbsolute (Val (int32 (load64i (ctx + ContextOffsets.RuntimeScratchRoot0))))
+                                Arr.set liveIndices ci pairOff
+                            ci <- ci + 1L
+                        resultVal <- Val (int32 (load64i (ctx + ContextOffsets.RuntimeScratchRoot1)))
+                        store64i (ctx + ContextOffsets.RuntimeScratchRoot1) 0L |> ignore
                     else
-                        tryPos <- tryPos + 1L
+                        resultVal <- toOffset resultArr
+                    searching <- 0L
+                elif sticky then
+                    searching <- 0L
+                else
+                    tryPos <- tryPos + 1L
 
-                if neededScratch > scratchSize then Val 2 else resultVal
+            if neededScratch > scratchSize then Val 2 else resultVal
         @>
 
         define "regex_exec_from" <@ fun (reOff: Val) (strOff: Val) (fromPos: int32) ->
@@ -6608,50 +6632,47 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let flags = load8i (re + 1L)
             let sticky = flags &&& 16L <> 0L
             let stateful = flags &&& 17L <> 0L
-            if flags &&& 128L <> 0L then
-                4
-            else
-                let bcLen = int64 (load32int (re + 8L))
-                let bcBase = re + 16L
-                let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
-                let numSlots = (numGroups + 1L) * 2L
-                let entrySize = 8L + numSlots * 4L
+            let bcLen = int64 (load32int (re + 8L))
+            let bcBase = re + 16L
+            let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
+            let numSlots = (numGroups + 1L) * 2L
+            let entrySize = 8L + numSlots * 4L
 
-                let mutable startPos = 0L
-                if stateful then
-                    let index = int64 (load32int (re + 4L))
-                    if index > 0L then startPos <- index
+            let mutable startPos = 0L
+            if stateful then
+                let index = int64 (load32int (re + 4L))
+                if index > 0L then startPos <- index
 
-                let mutable found = 0L
-                let mutable tryPos = startPos
-                let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
-                let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
-                let maxDepth = (%regexFitDepthQ) (scratchSize - numSlots * 4L) entrySize
-                let neededScratch = maxDepth * entrySize + numSlots * 4L
+            let mutable found = 0L
+            let mutable tryPos = startPos
+            let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+            let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let maxDepth = (%regexFitDepthQ) (scratchSize - numSlots * 4L) entrySize
+            let neededScratch = maxDepth * entrySize + numSlots * 4L
 
-                while found = 0L && tryPos <= sLen && neededScratch <= scratchSize do
-                    let scratch = scratchBase
-                    let stackBase = scratch
-                    let capsBase = stackBase + maxDepth * entrySize
-                    let mutable ci = 0L
-                    while ci < numSlots do
-                        store32i (capsBase + ci * 4L) (-1) |> ignore
-                        ci <- ci + 1L
-                    store32i capsBase (int32 tryPos) |> ignore
+            while found = 0L && tryPos <= sLen && neededScratch <= scratchSize do
+                let scratch = scratchBase
+                let stackBase = scratch
+                let capsBase = stackBase + maxDepth * entrySize
+                let mutable ci = 0L
+                while ci < numSlots do
+                    store32i (capsBase + ci * 4L) (-1) |> ignore
+                    ci <- ci + 1L
+                store32i capsBase (int32 tryPos) |> ignore
 
-                    let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
+                let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
 
-                    if matched = 1L then
-                        found <- 1L
-                        if stateful then
-                            let endPos = load32int (capsBase + 4L)
-                            store32i (re + 4L) endPos |> ignore
-                    elif sticky then tryPos <- sLen + 1L
-                    else tryPos <- tryPos + 1L
+                if matched = 1L then
+                    found <- 1L
+                    if stateful then
+                        let endPos = load32int (capsBase + 4L)
+                        store32i (re + 4L) endPos |> ignore
+                elif sticky then tryPos <- sLen + 1L
+                else tryPos <- tryPos + 1L
 
-                if found = 0L && stateful then
-                    store32i (re + 4L) 0 |> ignore
-                if found = 1L then 5 else 4
+            if found = 0L && stateful then
+                store32i (re + 4L) 0 |> ignore
+            if found = 1L then 5 else 4
         @>
 
         // __str_search_re: string offset -> RegExp offset -> Smi index of match or Smi(-1)
@@ -7585,6 +7606,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let arrayBufferHostLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
         let typedArrayBytesPerElementHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
         let typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
+        let proxyShapeIdToString = int64 Js.Object.Shape.registry.ProxyShape.Id
 
         // Object.prototype.toString: return "[object Type]" string literal
         define "method_obj_toString" <@ fun (obj: Val) ->
@@ -7624,30 +7646,33 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 found
             let hiddenSlotValue (abs: int64) (slotId: int64) =
                 let objHdr = JsObject.header abs
-                let hiddenRefSlot = JsObject.hiddenStorageSlot objHdr
-                let hiddenRef0 = (hiddenRefSlot .*-> fun slot -> slot.Value) |> deref
-                let hiddenRef = normalizeHeapBitsLocal (Val hiddenRef0)
-                if int32 hiddenRef <> hiddenRef0 then
-                    (hiddenRefSlot .*-> fun slot -> slot.Value) *<- int32 hiddenRef
-                if slotId <= 0L || int32 hiddenRef = 0 || (int32 hiddenRef &&& 7) <> 0 then
+                if int64 (JsObject.shapeId objHdr) = proxyShapeIdToString then
                     Val 3
                 else
-                    let hiddenAbs = toAbsolute hiddenRef
-                    let storageHdr = JsObject.header hiddenAbs
-                    let storageTag = int64 (JsObject.packed storageHdr &&& 0xFF)
-                    if storageTag <> 2L then
+                    let hiddenRefSlot = JsObject.hiddenStorageSlot objHdr
+                    let hiddenRef0 = (hiddenRefSlot .*-> fun slot -> slot.Value) |> deref
+                    let hiddenRef = normalizeHeapBitsLocal (Val hiddenRef0)
+                    if int32 hiddenRef <> hiddenRef0 then
+                        (hiddenRefSlot .*-> fun slot -> slot.Value) *<- int32 hiddenRef
+                    if slotId <= 0L || int32 hiddenRef = 0 || (int32 hiddenRef &&& 7) <> 0 then
                         Val 3
                     else
-                        let denseIndex = hiddenShapeSlotIndex (int64 (JsObject.shapeId storageHdr)) slotId
-                        if denseIndex < 0L || denseIndex >= JsObject.publicSlotCapacity storageHdr then
+                        let hiddenAbs = toAbsolute hiddenRef
+                        let storageHdr = JsObject.header hiddenAbs
+                        let storageTag = int64 (JsObject.packed storageHdr &&& 0xFF)
+                        if storageTag <> 2L then
                             Val 3
                         else
-                            let valueSlot = JsObject.slotPtr storageHdr denseIndex
-                            let value0 = (valueSlot .*-> fun slot -> slot.Value) |> deref
-                            let value = normalizeHeapBitsLocal (Val value0)
-                            if int32 value <> value0 then
-                                (valueSlot .*-> fun slot -> slot.Value) *<- int32 value
-                            value
+                            let denseIndex = hiddenShapeSlotIndex (int64 (JsObject.shapeId storageHdr)) slotId
+                            if denseIndex < 0L || denseIndex >= JsObject.publicSlotCapacity storageHdr then
+                                Val 3
+                            else
+                                let valueSlot = JsObject.slotPtr storageHdr denseIndex
+                                let value0 = (valueSlot .*-> fun slot -> slot.Value) |> deref
+                                let value = normalizeHeapBitsLocal (Val value0)
+                                if int32 value <> value0 then
+                                    (valueSlot .*-> fun slot -> slot.Value) *<- int32 value
+                                value
             let typedArrayTag (abs: int64) =
                 let elemBytesBits = hiddenSlotValue abs typedArrayBytesPerElementHiddenSlot
                 if (int32 elemBytesBits &&& 7) <> 1 then
@@ -7673,7 +7698,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                        && (int32 hostLengthBits &&& 7) = 1 then
                         Str.literal "[object ArrayBuffer]"
                     else
-                        Val 0
+                        let descBits = hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.sharedBufferDesc
+                        if heapTagOf descBits = 13L then
+                            Str.literal "[object SharedArrayBuffer]"
+                        else
+                            Val 0
             let objectTag (abs: int64) =
                 let typedTag = typedArrayTag abs
                 if int32 typedTag <> 0 then
@@ -7887,30 +7916,33 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 found
             let hiddenSlotValue (abs: int64) (slotId: int64) =
                 let objHdr = JsObject.header abs
-                let hiddenRefSlot = JsObject.hiddenStorageSlot objHdr
-                let hiddenRef0 = (hiddenRefSlot .*-> fun slot -> slot.Value) |> deref
-                let hiddenRef = normalizeHeapBitsLocal (Val hiddenRef0)
-                if int32 hiddenRef <> hiddenRef0 then
-                    (hiddenRefSlot .*-> fun slot -> slot.Value) *<- int32 hiddenRef
-                if slotId <= 0L || int32 hiddenRef = 0 || (int32 hiddenRef &&& 7) <> 0 then
+                if int64 (JsObject.shapeId objHdr) = proxyShapeIdToString then
                     Val 3
                 else
-                    let hiddenAbs = toAbsolute hiddenRef
-                    let storageHdr = JsObject.header hiddenAbs
-                    let storageTag = int64 (JsObject.packed storageHdr &&& 0xFF)
-                    if storageTag <> 2L then
+                    let hiddenRefSlot = JsObject.hiddenStorageSlot objHdr
+                    let hiddenRef0 = (hiddenRefSlot .*-> fun slot -> slot.Value) |> deref
+                    let hiddenRef = normalizeHeapBitsLocal (Val hiddenRef0)
+                    if int32 hiddenRef <> hiddenRef0 then
+                        (hiddenRefSlot .*-> fun slot -> slot.Value) *<- int32 hiddenRef
+                    if slotId <= 0L || int32 hiddenRef = 0 || (int32 hiddenRef &&& 7) <> 0 then
                         Val 3
                     else
-                        let denseIndex = hiddenShapeSlotIndex (int64 (JsObject.shapeId storageHdr)) slotId
-                        if denseIndex < 0L || denseIndex >= JsObject.publicSlotCapacity storageHdr then
+                        let hiddenAbs = toAbsolute hiddenRef
+                        let storageHdr = JsObject.header hiddenAbs
+                        let storageTag = int64 (JsObject.packed storageHdr &&& 0xFF)
+                        if storageTag <> 2L then
                             Val 3
                         else
-                            let valueSlot = JsObject.slotPtr storageHdr denseIndex
-                            let value0 = (valueSlot .*-> fun slot -> slot.Value) |> deref
-                            let value = normalizeHeapBitsLocal (Val value0)
-                            if int32 value <> value0 then
-                                (valueSlot .*-> fun slot -> slot.Value) *<- int32 value
-                            value
+                            let denseIndex = hiddenShapeSlotIndex (int64 (JsObject.shapeId storageHdr)) slotId
+                            if denseIndex < 0L || denseIndex >= JsObject.publicSlotCapacity storageHdr then
+                                Val 3
+                            else
+                                let valueSlot = JsObject.slotPtr storageHdr denseIndex
+                                let value0 = (valueSlot .*-> fun slot -> slot.Value) |> deref
+                                let value = normalizeHeapBitsLocal (Val value0)
+                                if int32 value <> value0 then
+                                    (valueSlot .*-> fun slot -> slot.Value) *<- int32 value
+                                value
             let typedArrayTag (abs: int64) =
                 let elemBytesBits = hiddenSlotValue abs typedArrayBytesPerElementHiddenSlot
                 if (int32 elemBytesBits &&& 7) <> 1 then
@@ -7936,7 +7968,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                        && (int32 hostLengthBits &&& 7) = 1 then
                         Str.literal "[object ArrayBuffer]"
                     else
-                        Val 0
+                        let descBits = hiddenSlotValue abs Js.QuoteLang.JsHeap.HiddenSlot.sharedBufferDesc
+                        if heapTagOf descBits = 13L then
+                            Str.literal "[object SharedArrayBuffer]"
+                        else
+                            Val 0
             let tag = int32 value &&& 7
             if tag = 1 then Str.literal "[object Number]"      // Smi
             elif tag = 2 then Str.literal "[object Null]"       // null
@@ -8461,8 +8497,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Private inline Proxy layout; ordinary object fields must not be read
-        // from it. Eight traced words cover the delete trap at +32.
-        // Slots: [0]=null, [1]=target, [2]=handler, [3..6]=legacy traps.
+        // from it. Nine traced words cover the hidden-storage slot at +36.
+        // Slots: [0]=null, [1]=target, [2]=handler, [3..6]=legacy traps, [7]=hiddenStorage.
         let proxyShapeId = int32 (Js.Object.Shape.registry.ProxyShape.Id)
 
         define "proxy_create" <@ fun (target: Val) (handler: Val) ->
@@ -8476,7 +8512,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else
                     objAddr0
             let objEnd = objAddr + 40L
-            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (8L <<< 16))) |> ignore
+            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (9L <<< 16))) |> ignore
             store32i (objAddr + 4L) proxyShapeId |> ignore
             store32i (objAddr + 8L) 2 |> ignore
             store32i (objAddr + 12L) (int32 target) |> ignore

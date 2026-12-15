@@ -400,6 +400,9 @@ let private engineErrorFramesCallback =
         lastEngineErrorFrames <- describeStackFrom low (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.EntryRBP))
         0L)
 let engineErrorFramesImportKey = "error:engine_error_frames"
+let engineTypeErrorImportKey = "error:engine_type_error"
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type EngineTypeErrorCallback = delegate of int64 * int64 -> int64
 let engineErrorFramesCallbackPtr () =
     int64 (Marshal.GetFunctionPointerForDelegate engineErrorFramesCallback)
 

@@ -304,6 +304,8 @@ let private coreGlobalSyncNames =
       "Set"
       "WeakMap"
       "WeakSet"
+      "WeakRef"
+      "FinalizationRegistry"
       "Proxy"
       "Reflect"
       "Math"

@@ -333,6 +333,20 @@ let private writeLeaf (w: Writer) (instr: Instr) =
     | I64Extend16S -> w.WriteByte(0xC3uy)
     | I64Extend32S -> w.WriteByte(0xC4uy)
 
+    // Misc (0xFC prefix)
+    | I32TruncSatF32S -> w.WriteByte(0xFCuy); w.WriteU32(0u)
+    | I32TruncSatF32U -> w.WriteByte(0xFCuy); w.WriteU32(1u)
+    | I32TruncSatF64S -> w.WriteByte(0xFCuy); w.WriteU32(2u)
+    | I32TruncSatF64U -> w.WriteByte(0xFCuy); w.WriteU32(3u)
+    | I64TruncSatF32S -> w.WriteByte(0xFCuy); w.WriteU32(4u)
+    | I64TruncSatF32U -> w.WriteByte(0xFCuy); w.WriteU32(5u)
+    | I64TruncSatF64S -> w.WriteByte(0xFCuy); w.WriteU32(6u)
+    | I64TruncSatF64U -> w.WriteByte(0xFCuy); w.WriteU32(7u)
+    | MemoryInit dataIdx -> w.WriteByte(0xFCuy); w.WriteU32(8u); w.WriteU32(uint32 dataIdx); w.WriteByte(0x00uy)
+    | DataDrop dataIdx -> w.WriteByte(0xFCuy); w.WriteU32(9u); w.WriteU32(uint32 dataIdx)
+    | MemoryCopy -> w.WriteByte(0xFCuy); w.WriteU32(10u); w.WriteByte(0x00uy); w.WriteByte(0x00uy)
+    | MemoryFill -> w.WriteByte(0xFCuy); w.WriteU32(11u); w.WriteByte(0x00uy)
+
 let private writeInstructions (w: Writer) (instrs: Instr list) =
     let pending = Collections.Generic.Stack<struct (byte * Instr list)>()
     let mutable code = instrs
@@ -477,6 +491,14 @@ let generate (m: Module) : byte[] =
             ew.WriteVec(elem.FuncIdxs, fun idx -> ew.WriteU32(uint32 idx)))
         writeSection w 9uy (ew.ToArray())
 
+    // DataCount section (12) — canonical order places it before Code (10)
+    match m.DataCount with
+    | Some count ->
+        let dcw = Writer()
+        dcw.WriteU32(uint32 count)
+        writeSection w 12uy (dcw.ToArray())
+    | None -> ()
+
     // Code section (10)
     if not (List.isEmpty m.Code) then
         let cw = Writer()
@@ -489,9 +511,17 @@ let generate (m: Module) : byte[] =
     if not (List.isEmpty m.Data) then
         let dw = Writer()
         dw.WriteVec(m.Data, fun d ->
-            dw.WriteU32(uint32 d.MemIdx)
-            for instr in d.Offset do writeInstr dw instr
-            dw.WriteByte(0x0Buy)
+            match d.Offset with
+            | None ->
+                dw.WriteU32(1u)
+            | Some offset ->
+                if d.MemIdx = 0 then
+                    dw.WriteU32(0u)
+                else
+                    dw.WriteU32(2u)
+                    dw.WriteU32(uint32 d.MemIdx)
+                for instr in offset do writeInstr dw instr
+                dw.WriteByte(0x0Buy)
             dw.WriteU32(uint32 d.Init.Length)
             dw.WriteBytes(d.Init))
         writeSection w 11uy (dw.ToArray())

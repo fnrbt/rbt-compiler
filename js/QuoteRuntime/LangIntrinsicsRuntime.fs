@@ -40,9 +40,8 @@ module Slot =
     /// arrayAppend(target, items) -> target; `items` is an array the compiler built,
     /// copied by index (no iterator is consulted)
     let arrayAppend = 52L
-    /// classCallCheck(self, ctor) -> undefined; TypeError unless `self` was created
-    /// for `ctor` (a class constructor invoked without `new`)
-    let classCallCheck = 53L
+    /// The [[Call]] entry of a class constructor always throws a TypeError.
+    let classCallError = 53L
     /// derivedConstructorCheck(superCalled, secondCall) -> undefined; ReferenceError when a
     /// derived constructor finishes without having called `super(...)`
     let derivedConstructorCheck = 54L
@@ -66,9 +65,9 @@ module MemberKind =
     let staticMethod = 1
     let accessor = 2
     let staticAccessor = 3
-    /// (4, "name", the class's name, undefined): the constructor's own `name`, a
-    /// non-writable, non-enumerable, configurable data property.
-    let className = 4
+    /// (4, "name", the class's name, constructor body): the constructor's own
+    /// `name` and the private [[Construct]] implementation.
+    let classDefinition = 4
     /// Bit 3, with a method kind: a computed key; the method's `name` is the key
     /// (SetFunctionName: a symbol gives "[description]"). With an accessor kind: the
     /// getter's is "get " + the key, the setter's "set " + the key.
@@ -233,6 +232,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 let second = JsHeap.arrayGetIndex members (i + 3L)
                 let target = if (kind &&& 1L) <> 0L then ctor else prototype
                 if kind = 4L then
+                    JsHeap.hiddenSet ctor JsHeap.HiddenSlot.constructImplementation second |> ignore
                     let descriptor = newDescriptor ()
                     JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") first |> ignore
                     JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool false) |> ignore
@@ -390,42 +390,22 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             target
 
-        /// OrdinaryHasInstance(ctor, self), without consulting @@hasInstance: is
-        /// `ctor.prototype` on the prototype chain of `self`?
-        and createdFor (self: JsHeap.Value) (ctor: JsHeap.Value) =
-            if isPrimitive self then
-                false
-            else
-                let prototype = JsHeap.getInvokingAccessors ctor (JsHeap.nameLiteral "prototype")
-                let mutable current = JsHeap.prototypeOf self
-                let mutable found = false
-                let mutable guard = 0L
-                while not found && not (isPrimitive current) && guard < 10000L do
-                    if current = prototype then found <- true
-                    else
-                        current <- JsHeap.prototypeOf current
-                        guard <- guard + 1L
-                found
+        and classCallError (_thisArg: JsHeap.Value) =
+            JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class constructor cannot be invoked without 'new'"))
 
-        and constructedFor (self: JsHeap.Value) (ctor: JsHeap.Value) =
-            if isPrimitive self then
-                false
-            else
-                let mutable current = JsHeap.hiddenGet self JsHeap.HiddenSlot.constructedTarget
-                let mutable found = false
-                let mutable guard = 0L
-                while not found && not (isPrimitive current) && guard < 10000L do
-                    if current = ctor then found <- true
-                    else
-                        current <- JsHeap.prototypeOf current
-                        guard <- guard + 1L
-                found
+        and superConstructor (_thisArg: JsHeap.Value) (parent: JsHeap.Value) =
+            // As in js_construct_apply, construction passes through a transparent
+            // proxy to the target, never through the proxy's ordinary call path.
+            let mutable target = parent
+            let mutable next = JsHeap.proxyTarget target
+            while not (isUndefined next) do
+                target <- next
+                next <- JsHeap.proxyTarget target
+            (%JsHeap.constructTargetQuotation) target
 
-        and classCallCheck (_thisArg: JsHeap.Value) (self: JsHeap.Value) (ctor: JsHeap.Value) =
-            if createdFor self ctor || constructedFor self ctor then
-                JsHeap.undefined()
-            else
-                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class constructor cannot be invoked without 'new'"))
+        and getNewTarget (_thisArg: JsHeap.Value) (receiver: JsHeap.Value) =
+            if isPrimitive receiver then JsHeap.undefined()
+            else JsHeap.hiddenGet receiver JsHeap.HiddenSlot.constructNewTarget
 
         /// `secondCall` true: the check of a `super(...)` call (`superCalled` is then
         /// "super(...) had not run before"), which fails with its own message.
@@ -640,8 +620,10 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
         /// FunctionBody; `scopes` (an array, innermost first, or undefined) are the object
         /// environments between the function and the global scope. Each part goes to the
         /// compiler on its own; a syntax error throws a SyntaxError.
-        and createDynamicFunction (_thisArg: JsHeap.Value) (name: JsHeap.Value) (parameters: JsHeap.Value) (body: JsHeap.Value) (scopes: JsHeap.Value) =
+        and createDynamicFunctionCore (isAsync: bool) (name: JsHeap.Value) (parameters: JsHeap.Value) (body: JsHeap.Value) (scopes: JsHeap.Value) =
             JsHeap.dynamicFunctionPart 0L (JsHeap.stringLiteral "") |> ignore
+            if isAsync then
+                JsHeap.dynamicFunctionPart 5L (JsHeap.stringLiteral "") |> ignore
             JsHeap.dynamicFunctionPart 1L (JsHeap.toString name) |> ignore
             if JsHeap.kind parameters = JsHeap.ValueKind.array then
                 let count = JsHeap.arrayLength parameters
@@ -657,6 +639,12 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             let compiled = JsHeap.compileDynamicFunction (JsHeap.int scopeCount) thrower
             if scopeCount = 0L then compiled
             else JsHeap.call compiled (JsHeap.undefined()) scopes
+
+        and createDynamicFunction (_thisArg: JsHeap.Value) (name: JsHeap.Value) (parameters: JsHeap.Value) (body: JsHeap.Value) (scopes: JsHeap.Value) =
+            createDynamicFunctionCore false name parameters body scopes
+
+        and createDynamicAsyncFunction (_thisArg: JsHeap.Value) (name: JsHeap.Value) (parameters: JsHeap.Value) (body: JsHeap.Value) (scopes: JsHeap.Value) =
+            createDynamicFunctionCore true name parameters body scopes
 
         and indirectEval (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
             if JsHeap.kind source <> JsHeap.ValueKind.string then source
@@ -687,6 +675,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue dynamicFunctionSyntaxError (JsHeap.nameLiteral "dynamicFunctionSyntaxError")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.createDynamicFunction
             (JsHeap.functionValue createDynamicFunction (JsHeap.nameLiteral "createDynamicFunction")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.createDynamicAsyncFunction
+            (JsHeap.functionValue createDynamicAsyncFunction (JsHeap.nameLiteral "createDynamicAsyncFunction")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateGet
             (JsHeap.functionValue privateGet (JsHeap.nameLiteral "privateGet")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateSet
@@ -699,6 +689,10 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue privateHas (JsHeap.nameLiteral "privateHas")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.privateNameAlloc
             (JsHeap.functionValue privateNameAlloc (JsHeap.nameLiteral "privateNameAlloc")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.superConstructor
+            (JsHeap.functionValue superConstructor (JsHeap.nameLiteral "superConstructor")) |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.getNewTarget
+            (JsHeap.functionValue getNewTarget (JsHeap.nameLiteral "getNewTarget")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.derivedConstructorReturn
             (JsHeap.functionValue derivedConstructorReturn (JsHeap.nameLiteral "derivedConstructorReturn")) |> ignore
         JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.definePropertyValidate
@@ -733,8 +727,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue arrayRest (JsHeap.nameLiteral "arrayRest")) |> ignore
         JsHeap.runtimeContextSet Slot.arrayAppend
             (JsHeap.functionValue arrayAppend (JsHeap.nameLiteral "arrayAppend")) |> ignore
-        JsHeap.runtimeContextSet Slot.classCallCheck
-            (JsHeap.functionValue classCallCheck (JsHeap.nameLiteral "classCallCheck")) |> ignore
+        JsHeap.runtimeContextSet Slot.classCallError
+            (JsHeap.functionValue classCallError (JsHeap.nameLiteral "classCallError")) |> ignore
         JsHeap.runtimeContextSet Slot.derivedConstructorCheck
             (JsHeap.functionValue derivedConstructorCheck (JsHeap.nameLiteral "derivedConstructorCheck"))
     @>

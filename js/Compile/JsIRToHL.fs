@@ -1194,7 +1194,7 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
             let keys = builtin "obj_keys_enum_proto" [HL.Var sourceTmp]
             let! assign = lowerAssignTargetValue ctx loopTarget (HL.Var valueTmp)
             let! iteration = iteration ()
-            // A key deleted before it is reached is not visited ([[HasProperty]]).
+            // Skip deleted ordinary keys without calling a proxy's `has` trap.
             return
                 HL.Let([sourceTmp], source,
                 HL.Let(
@@ -1216,7 +1216,7 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
                                             HL.Set(valueTmp, HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp))
                                             HL.Set(idxTmp, HL.JsOp(Js.IR.Types.JsAdd, [HL.Var idxTmp; one]))
                                             HL.IfTaggedBool(
-                                                builtin "js_in" [HL.Var valueTmp; HL.Var sourceTmp],
+                                                builtin "for_in_present" [HL.Var valueTmp; HL.Var sourceTmp],
                                                 HL.seqList [assign; iteration],
                                                 HL.Lit HL.LUndefined)
                                             HL.Continue 0

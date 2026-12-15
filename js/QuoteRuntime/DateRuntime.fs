@@ -7,6 +7,7 @@ module Js.QuoteLang.DateRuntime
 open Microsoft.FSharp.Quotations
 module Float = Js.QuoteLang.Float
 module HostDate = Js.QuoteLang.HostDate
+module JsArgs = Js.QuoteLang.JsArgs
 module JsClass = Js.QuoteLang.JsClass
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
@@ -42,23 +43,7 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             (bits &&& expMask) <> expMask
 
         and timeClipMs (ms: int64) =
-            let maxTimeMs = 8640000000000000L
-            if ms = invalidDateSentinel() || ms > maxTimeMs || ms < -maxTimeMs then
-                invalidDateSentinel()
-            else
-                ms
-
-        and finiteIntOrInvalid (value: JsHeap.Value) (nullToFallback: bool) (fallback: int64) =
-            if isUndefined value then
-                invalidDateSentinel()
-            elif JsHeap.kind value = JsHeap.ValueKind.null_ then
-                if nullToFallback then fallback else invalidDateSentinel()
-            else
-                let bits = JsHeap.float64Bits value
-                if isNanBits bits || not (isFiniteBits bits) then
-                    invalidDateSentinel()
-                else
-                    Float.toInt bits
+            if ms > 8640000000000000L || ms < -8640000000000000L then invalidDateSentinel() else ms
 
         and numberFromMs (ms: int64) =
             JsHeap.numberFromFloat64Bits (Float.fromInt ms)
@@ -66,12 +51,16 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
         and nanValue () =
             JsHeap.numberFromFloat64Bits (nanBits())
 
-        and intFromNumberOr (fallback: int64) (value: JsHeap.Value) =
-            if isUndefinedOrNull value then
+        and rangeError (message: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+            JsHeap.call1 ctor (JsHeap.undefined()) message
+
+        and finiteIntOrInvalid (value: JsHeap.Value) (provided: bool) (fallback: int64) =
+            if not provided then
                 fallback
             else
                 let bits = JsHeap.float64Bits value
-                if isNanBits bits then fallback else Float.toInt bits
+                if isNanBits bits || not (isFiniteBits bits) then invalidDateSentinel() else Float.toInt bits
 
         and publish (name: JsHeap.Name) (value: JsHeap.Value) =
             let globalObj = JsHeap.globalThis()
@@ -94,13 +83,17 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
 
         and setDateMs (target: JsHeap.Value) (ms: int64) =
             let result = JsObjectDef.ofValue<DateBrand> target |> JsObjectDef.value
-            JsHeap.hiddenSet result JsHeap.HiddenSlot.dateMs (numberFromMs ms) |> ignore
+            let clipped = if ms = invalidDateSentinel() then invalidDateSentinel() else timeClipMs ms
+            let stored = if clipped = invalidDateSentinel() then nanValue() else numberFromMs clipped
+            JsHeap.hiddenSet result JsHeap.HiddenSlot.dateMs stored |> ignore
             result
 
         and dateMs (thisArg: JsHeap.Value) =
             let stored = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.dateMs
             if JsHeap.kind stored = JsHeap.ValueKind.number then
-                Float.toInt (JsHeap.float64Bits stored)
+                let bits = JsHeap.float64Bits stored
+                if isNanBits bits || not (isFiniteBits bits) then invalidDateSentinel()
+                else Float.toInt bits
             else
                 0L
 
@@ -164,11 +157,11 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
         and normalizeYear (year: int64) =
             if year >= 0L && year <= 99L then year + 1900L else year
 
-        and makeUtcMillisExact (yearArg: int64) (monthArg: int64) (dayArg: int64) (hourArg: int64) (minuteArg: int64) (secondArg: int64) (msArg: int64) =
-            let year = yearArg + floorDiv monthArg 12L
+        and makeUtcMillisExact (year: int64) (monthArg: int64) (dayArg: int64) (hourArg: int64) (minuteArg: int64) (secondArg: int64) (msArg: int64) =
+            let yearAdj = year + floorDiv monthArg 12L
             let month0 = floorMod monthArg 12L
             let month = month0 + 1L
-            let adjustedYear = year - (if month <= 2L then 1L else 0L)
+            let adjustedYear = yearAdj - (if month <= 2L then 1L else 0L)
             let era = floorDiv adjustedYear 400L
             let yoe = adjustedYear - era * 400L
             let mp = month + (if month > 2L then -3L else 9L)
@@ -184,6 +177,14 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
         and makeUtcMillis (yearArg: int64) (monthArg: int64) (dayArg: int64) (hourArg: int64) (minuteArg: int64) (secondArg: int64) (msArg: int64) =
             makeUtcMillisExact (normalizeYear yearArg) monthArg dayArg hourArg minuteArg secondArg msArg
 
+        and isLeapYear (year: int64) =
+            (floorMod year 4L = 0L && floorMod year 100L <> 0L) || floorMod year 400L = 0L
+
+        and daysInMonth (year: int64) (month: int64) =
+            if month = 2L then (if isLeapYear year then 29L else 28L)
+            elif month = 4L || month = 6L || month = 9L || month = 11L then 30L
+            else 31L
+
         and digitAt (text: JsHeap.Value) (index: int64) =
             let c = JsHeap.stringCharCodeAt text index
             if c >= 48L && c <= 57L then c - 48L else -1L
@@ -191,97 +192,408 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
         and codeAtOr (text: JsHeap.Value) (index: int64) (fallback: int64) =
             if index < JsHeap.stringLength text then JsHeap.stringCharCodeAt text index else fallback
 
+        and toLowerAscii (c: int64) =
+            if c >= 65L && c <= 90L then c + 32L else c
+
+        and isSpace (c: int64) =
+            c = 32L || c = 9L || c = 10L || c = 13L
+
+        and isAlpha (c: int64) =
+            let lc = toLowerAscii c
+            lc >= 97L && lc <= 122L
+
+        and isDigit (c: int64) =
+            c >= 48L && c <= 57L
+
+        and skipSpaces (text: JsHeap.Value) (idx: int64) (limit: int64) =
+            let mutable i = idx
+            while i < limit && isSpace (JsHeap.stringCharCodeAt text i) do
+                i <- i + 1L
+            i
+
+        and trimEnd (text: JsHeap.Value) (startIdx: int64) (limit: int64) =
+            let mutable i = limit
+            while i > startIdx && isSpace (JsHeap.stringCharCodeAt text (i - 1L)) do
+                i <- i - 1L
+            i
+
+        and wordEnd (text: JsHeap.Value) (idx: int64) (limit: int64) =
+            let mutable i = idx
+            while i < limit && isAlpha (JsHeap.stringCharCodeAt text i) do
+                i <- i + 1L
+            i
+
+        and digitsEnd (text: JsHeap.Value) (idx: int64) (limit: int64) =
+            let mutable i = idx
+            while i < limit && isDigit (JsHeap.stringCharCodeAt text i) do
+                i <- i + 1L
+            i
+
+        and parseUintRange (text: JsHeap.Value) (startIdx: int64) (stopIdx: int64) =
+            let count = stopIdx - startIdx
+            if count <= 0L || count > 9L then -1L
+            else
+                let mutable acc = 0L
+                let mutable i = startIdx
+                let mutable ok = true
+                while i < stopIdx && ok do
+                    let d = digitAt text i
+                    if d < 0L then ok <- false
+                    else acc <- acc * 10L + d
+                    i <- i + 1L
+                if ok then acc else -1L
+
+        and matchWord3 (text: JsHeap.Value) (idx: int64) (a: int64) (b: int64) (c: int64) =
+            toLowerAscii (JsHeap.stringCharCodeAt text idx) = a
+            && toLowerAscii (JsHeap.stringCharCodeAt text (idx + 1L)) = b
+            && toLowerAscii (JsHeap.stringCharCodeAt text (idx + 2L)) = c
+
+        and monthFromWord (text: JsHeap.Value) (startIdx: int64) (stopIdx: int64) =
+            if stopIdx - startIdx < 3L then 0L
+            elif matchWord3 text startIdx 106L 97L 110L then 1L
+            elif matchWord3 text startIdx 102L 101L 98L then 2L
+            elif matchWord3 text startIdx 109L 97L 114L then 3L
+            elif matchWord3 text startIdx 97L 112L 114L then 4L
+            elif matchWord3 text startIdx 109L 97L 121L then 5L
+            elif matchWord3 text startIdx 106L 117L 110L then 6L
+            elif matchWord3 text startIdx 106L 117L 108L then 7L
+            elif matchWord3 text startIdx 97L 117L 103L then 8L
+            elif matchWord3 text startIdx 115L 101L 112L then 9L
+            elif matchWord3 text startIdx 111L 99L 116L then 10L
+            elif matchWord3 text startIdx 110L 111L 118L then 11L
+            elif matchWord3 text startIdx 100L 101L 99L then 12L
+            else 0L
+
+        and isWeekdayWord (text: JsHeap.Value) (startIdx: int64) (stopIdx: int64) =
+            if stopIdx - startIdx < 3L then false
+            else
+                matchWord3 text startIdx 109L 111L 110L
+                || matchWord3 text startIdx 116L 117L 101L
+                || matchWord3 text startIdx 119L 101L 100L
+                || matchWord3 text startIdx 116L 104L 117L
+                || matchWord3 text startIdx 102L 114L 105L
+                || matchWord3 text startIdx 115L 97L 116L
+                || matchWord3 text startIdx 115L 117L 110L
+
         and parse2 (text: JsHeap.Value) (index: int64) =
             let a = digitAt text index
             let b = digitAt text (index + 1L)
             if a < 0L || b < 0L then invalidDateSentinel() else a * 10L + b
 
-        and parse3 (text: JsHeap.Value) (index: int64) =
-            let a = digitAt text index
-            let b = digitAt text (index + 1L)
-            let c = digitAt text (index + 2L)
-            if a < 0L || b < 0L || c < 0L then invalidDateSentinel() else a * 100L + b * 10L + c
+        and parseGeneralTimezoneMs (text: JsHeap.Value) (startIdx: int64) (limit: int64) =
+            let idx = skipSpaces text startIdx limit
+            if idx >= limit then
+                0L
+            elif codeAtOr text idx 0L = 40L then
+                if codeAtOr text (limit - 1L) 0L = 41L then 0L else invalidDateSentinel()
+            else
+                let first = codeAtOr text idx 0L
+                if first = 90L || first = 122L then
+                    let after = skipSpaces text (idx + 1L) limit
+                    if after = limit then 0L
+                    elif codeAtOr text after 0L = 40L && codeAtOr text (limit - 1L) 0L = 41L then 0L
+                    else invalidDateSentinel()
+                else
+                    let mutable pos = idx
+                    let mutable hadZoneName = false
+                    if pos + 3L <= limit && (matchWord3 text pos 103L 109L 116L || matchWord3 text pos 117L 116L 99L) then
+                        if pos + 3L = limit || not (isAlpha (JsHeap.stringCharCodeAt text (pos + 3L))) then
+                            hadZoneName <- true
+                            pos <- skipSpaces text (pos + 3L) limit
+                    elif pos + 2L <= limit && toLowerAscii (JsHeap.stringCharCodeAt text pos) = 117L && toLowerAscii (JsHeap.stringCharCodeAt text (pos + 1L)) = 116L then
+                        if pos + 2L = limit || not (isAlpha (JsHeap.stringCharCodeAt text (pos + 2L))) then
+                            hadZoneName <- true
+                            pos <- skipSpaces text (pos + 2L) limit
 
-        and parse4 (text: JsHeap.Value) (index: int64) =
-            let a = digitAt text index
-            let b = digitAt text (index + 1L)
-            let c = digitAt text (index + 2L)
-            let d = digitAt text (index + 3L)
-            if a < 0L || b < 0L || c < 0L || d < 0L then invalidDateSentinel()
-            else ((a * 10L + b) * 10L + c) * 10L + d
+                    if pos >= limit then
+                        if hadZoneName then 0L else invalidDateSentinel()
+                    elif codeAtOr text pos 0L = 40L then
+                        if hadZoneName && codeAtOr text (limit - 1L) 0L = 41L then 0L else invalidDateSentinel()
+                    else
+                        let marker = codeAtOr text pos 0L
+                        if marker = 43L || marker = 45L then
+                            let dStart = pos + 1L
+                            let dEnd1 = digitsEnd text dStart limit
+                            let dLen1 = dEnd1 - dStart
+                            let mutable hours = -1L
+                            let mutable minutes = 0L
+                            let mutable afterOffset = dEnd1
+                            if dLen1 = 4L then
+                                hours <- parse2 text dStart
+                                minutes <- parse2 text (dStart + 2L)
+                            elif dLen1 = 2L then
+                                hours <- parse2 text dStart
+                                if dEnd1 < limit && codeAtOr text dEnd1 0L = 58L then
+                                    let mStart = dEnd1 + 1L
+                                    let mEnd = digitsEnd text mStart limit
+                                    if mEnd - mStart = 2L then
+                                        minutes <- parse2 text mStart
+                                        afterOffset <- mEnd
+                                    else
+                                        hours <- -1L
+                            elif dLen1 = 1L && dEnd1 < limit && codeAtOr text dEnd1 0L = 58L then
+                                hours <- digitAt text dStart
+                                let mStart = dEnd1 + 1L
+                                let mEnd = digitsEnd text mStart limit
+                                if mEnd - mStart = 2L then
+                                    minutes <- parse2 text mStart
+                                    afterOffset <- mEnd
+                                else
+                                    hours <- -1L
+                            if hours < 0L || hours > 23L || minutes < 0L || minutes > 59L then
+                                invalidDateSentinel()
+                            else
+                                let tail = skipSpaces text afterOffset limit
+                                if tail = limit || (codeAtOr text tail 0L = 40L && codeAtOr text (limit - 1L) 0L = 41L) then
+                                    let total = (hours * 60L + minutes) * msPerMinute()
+                                    if marker = 43L then total else -total
+                                else
+                                    invalidDateSentinel()
+                        else
+                            invalidDateSentinel()
 
-        and fractionDigitsEnd (text: JsHeap.Value) (index: int64) =
-            if index < JsHeap.stringLength text && digitAt text index >= 0L then fractionDigitsEnd text (index + 1L) else index
-
-        and parseTimezoneOffsetMs (text: JsHeap.Value) (index: int64) =
-            let len = JsHeap.stringLength text
-            if index >= len then
+        and parseTimeAndZoneDeltaMs (text: JsHeap.Value) (startIdx: int64) (limit: int64) =
+            let idx = skipSpaces text startIdx limit
+            if idx >= limit then
                 0L
             else
-                let marker = codeAtOr text index 0L
-                if marker = 90L then
-                    0L
-                elif (marker = 43L || marker = 45L) && index + 2L < len then
-                    // +HH:MM, +HHMM or +HH
-                    let hours = parse2 text (index + 1L)
-                    let minutes =
-                        if index + 3L >= len then 0L
-                        elif codeAtOr text (index + 3L) 0L = 58L then parse2 text (index + 4L)
-                        else parse2 text (index + 3L)
-                    if hours = invalidDateSentinel() || minutes = invalidDateSentinel()
-                       || hours > 23L || minutes > 59L then
+                let hEnd = digitsEnd text idx limit
+                let hLen = hEnd - idx
+                if (hLen = 1L || hLen = 2L) && hEnd < limit && JsHeap.stringCharCodeAt text hEnd = 58L then
+                    let hour = parseUintRange text idx hEnd
+                    let mStart = hEnd + 1L
+                    let mEnd = digitsEnd text mStart limit
+                    let minute = if mEnd - mStart = 2L then parseUintRange text mStart mEnd else -1L
+                    let hasSec = mEnd < limit && JsHeap.stringCharCodeAt text mEnd = 58L
+                    let sStart = mEnd + 1L
+                    let sEnd = if hasSec then digitsEnd text sStart limit else mEnd
+                    let second =
+                        if not hasSec then 0L
+                        elif sEnd - sStart = 2L then parseUintRange text sStart sEnd
+                        else -1L
+                    let hasFrac = hasSec && sEnd < limit && JsHeap.stringCharCodeAt text sEnd = 46L
+                    let fStart = sEnd + 1L
+                    let fEnd = if hasFrac then digitsEnd text fStart limit else sEnd
+                    let millis =
+                        if not hasFrac then 0L
+                        elif fEnd = fStart then -1L
+                        else
+                            let d1 = digitAt text fStart
+                            let d2 = if fEnd > fStart + 1L then digitAt text (fStart + 1L) else 0L
+                            let d3 = if fEnd > fStart + 2L then digitAt text (fStart + 2L) else 0L
+                            d1 * 100L + d2 * 10L + d3
+                    let afterTime = if hasFrac then fEnd else sEnd
+                    let validTime =
+                        ((hour >= 0L && hour <= 23L && minute >= 0L && minute <= 59L && second >= 0L && second <= 59L)
+                         || (hour = 24L && minute = 0L && second = 0L && millis = 0L))
+                        && millis >= 0L
+                    let zoneOffset = parseGeneralTimezoneMs text afterTime limit
+                    if not validTime || zoneOffset = invalidDateSentinel() then
                         invalidDateSentinel()
                     else
-                        let total = (hours * 60L + minutes) * msPerMinute()
-                        if marker = 43L then total else -total
+                        hour * msPerHour() + minute * msPerMinute() + second * msPerSecond() + millis - zoneOffset
                 else
-                    0L
+                    let zoneOffset = parseGeneralTimezoneMs text idx limit
+                    if zoneOffset = invalidDateSentinel() then invalidDateSentinel() else -zoneOffset
 
-        and parseIsoDateMs (value: JsHeap.Value) =
-            let text = JsHeap.toString value
-            let len = JsHeap.stringLength text
-            if len < 10L || codeAtOr text 4L 0L <> 45L || codeAtOr text 7L 0L <> 45L then
+        and parseDayMonthYearRestMs (text: JsHeap.Value) (dStart: int64) (dEnd: int64) (limit: int64) =
+            let day = parseUintRange text dStart dEnd
+            if dEnd - dStart > 2L || day < 1L || day > 31L then
                 invalidDateSentinel()
             else
-                let year = parse4 text 0L
-                let month = parse2 text 5L
-                let day = parse2 text 8L
-                if year = invalidDateSentinel() || month = invalidDateSentinel() || day = invalidDateSentinel() then
+                let mutable mPos = dEnd
+                if mPos < limit && codeAtOr text mPos 0L = 45L then mPos <- mPos + 1L
+                else mPos <- skipSpaces text mPos limit
+                let mEnd = wordEnd text mPos limit
+                let month = monthFromWord text mPos mEnd
+                if month < 1L || month > 12L then
                     invalidDateSentinel()
                 else
-                    // THH:MM, then :SS, then a fraction of any length (milliseconds from its first
-                    // three digits), then the zone.
-                    let hasTime = len >= 16L && (codeAtOr text 10L 0L = 84L || codeAtOr text 10L 0L = 32L)
-                                  && codeAtOr text 13L 0L = 58L
-                    let hasSeconds = hasTime && len >= 19L && codeAtOr text 16L 0L = 58L
-                    let hour = if hasTime then parse2 text 11L else 0L
-                    let minute = if hasTime then parse2 text 14L else 0L
-                    let second = if hasSeconds then parse2 text 17L else 0L
-                    let hasFraction = hasSeconds && len >= 21L && codeAtOr text 19L 0L = 46L && digitAt text 20L >= 0L
-                    let fractionEnd = if hasFraction then fractionDigitsEnd text 20L else 0L
-                    let millis =
-                        if hasFraction then
-                            let d1 = digitAt text 20L
-                            let d2 = if fractionEnd > 21L then digitAt text 21L else 0L
-                            let d3 = if fractionEnd > 22L then digitAt text 22L else 0L
-                            d1 * 100L + d2 * 10L + d3
-                        else
-                            0L
-                    let zoneIndex =
-                        if hasFraction then fractionEnd
-                        elif hasSeconds then 19L
-                        elif hasTime then 16L
-                        else 10L
-                    let zoneOffset = parseTimezoneOffsetMs text zoneIndex
-                    if month < 1L || month > 12L || day < 1L || day > 31L
-                       || hour = invalidDateSentinel() || minute = invalidDateSentinel()
-                       || second = invalidDateSentinel() || millis = invalidDateSentinel()
-                       || zoneOffset = invalidDateSentinel() then
+                    let mutable yPos = mEnd
+                    if yPos < limit && (codeAtOr text yPos 0L = 45L || codeAtOr text yPos 0L = 44L) then yPos <- yPos + 1L
+                    yPos <- skipSpaces text yPos limit
+                    let yEnd = digitsEnd text yPos limit
+                    let yLen = yEnd - yPos
+                    if yLen <> 4L && yLen <> 2L then
                         invalidDateSentinel()
                     else
-                        makeUtcMillis year (month - 1L) day hour minute second millis - zoneOffset
+                        let yRaw = parseUintRange text yPos yEnd
+                        let year = if yLen = 2L then normalizeYear yRaw else yRaw
+                        if day > daysInMonth year month then
+                            invalidDateSentinel()
+                        else
+                            let afterY = if yEnd < limit && codeAtOr text yEnd 0L = 44L then yEnd + 1L else yEnd
+                            if afterY < limit && not (isSpace (codeAtOr text afterY 0L)) then
+                                invalidDateSentinel()
+                            else
+                                let delta = parseTimeAndZoneDeltaMs text afterY limit
+                                if delta = invalidDateSentinel() then invalidDateSentinel()
+                                else makeUtcMillisExact year (month - 1L) day 0L 0L 0L 0L + delta
+
+        and parseMonthDayYearRestMs (text: JsHeap.Value) (mStart: int64) (mEnd: int64) (limit: int64) =
+            let month = monthFromWord text mStart mEnd
+            if month < 1L || month > 12L then
+                invalidDateSentinel()
+            else
+                let mutable dPos = mEnd
+                if dPos < limit && codeAtOr text dPos 0L = 45L then dPos <- dPos + 1L
+                else dPos <- skipSpaces text dPos limit
+                let dEnd = digitsEnd text dPos limit
+                let dLen = dEnd - dPos
+                if dLen < 1L || dLen > 2L then
+                    invalidDateSentinel()
+                else
+                    let day = parseUintRange text dPos dEnd
+                    if day < 1L || day > 31L then
+                        invalidDateSentinel()
+                    else
+                        let mutable yPos = dEnd
+                        if yPos < limit && (codeAtOr text yPos 0L = 44L || codeAtOr text yPos 0L = 45L) then yPos <- yPos + 1L
+                        yPos <- skipSpaces text yPos limit
+                        let yEnd = digitsEnd text yPos limit
+                        let yLen = yEnd - yPos
+                        if yLen <> 4L && yLen <> 2L then
+                            invalidDateSentinel()
+                        else
+                            let yRaw = parseUintRange text yPos yEnd
+                            let year = if yLen = 2L then normalizeYear yRaw else yRaw
+                            if day > daysInMonth year month then
+                                invalidDateSentinel()
+                            else
+                                let afterY = if yEnd < limit && codeAtOr text yEnd 0L = 44L then yEnd + 1L else yEnd
+                                if afterY < limit && not (isSpace (codeAtOr text afterY 0L)) then
+                                    invalidDateSentinel()
+                                else
+                                    let delta = parseTimeAndZoneDeltaMs text afterY limit
+                                    if delta = invalidDateSentinel() then invalidDateSentinel()
+                                    else makeUtcMillisExact year (month - 1L) day 0L 0L 0L 0L + delta
+
+        and parseDateStringMs (value: JsHeap.Value) =
+            let text = JsHeap.toString value
+            let rawLen = JsHeap.stringLength text
+            let startIdx = skipSpaces text 0L rawLen
+            let limit = trimEnd text startIdx rawLen
+            if startIdx >= limit then
+                invalidDateSentinel()
+            else
+                let firstChar = JsHeap.stringCharCodeAt text startIdx
+                if isDigit firstChar then
+                    let n1End = digitsEnd text startIdx limit
+                    let n1Len = n1End - startIdx
+                    let sep1 = codeAtOr text n1End 0L
+                    if n1Len = 4L && (n1End = limit || sep1 = 45L || sep1 = 90L || sep1 = 122L) then
+                        let year = parseUintRange text startIdx n1End
+                        if n1End = limit then
+                            makeUtcMillisExact year 0L 1L 0L 0L 0L 0L
+                        elif sep1 = 90L || sep1 = 122L then
+                            if n1End + 1L = limit then makeUtcMillisExact year 0L 1L 0L 0L 0L 0L else invalidDateSentinel()
+                        else
+                            let n2Start = n1End + 1L
+                            let n2End = digitsEnd text n2Start limit
+                            if n2End - n2Start = 2L then
+                                let month = parseUintRange text n2Start n2End
+                                if month < 1L || month > 12L then
+                                    invalidDateSentinel()
+                                elif n2End = limit then
+                                    makeUtcMillisExact year (month - 1L) 1L 0L 0L 0L 0L
+                                else
+                                    let sep2 = codeAtOr text n2End 0L
+                                    if sep2 = 90L || sep2 = 122L then
+                                        if n2End + 1L = limit then makeUtcMillisExact year (month - 1L) 1L 0L 0L 0L 0L else invalidDateSentinel()
+                                    elif sep2 = 45L then
+                                        let n3Start = n2End + 1L
+                                        let n3End = digitsEnd text n3Start limit
+                                        if n3End - n3Start = 2L then
+                                            let day = parseUintRange text n3Start n3End
+                                            if day < 1L || day > daysInMonth year month then
+                                                invalidDateSentinel()
+                                            elif n3End = limit then
+                                                makeUtcMillisExact year (month - 1L) day 0L 0L 0L 0L
+                                            else
+                                                let sep3 = codeAtOr text n3End 0L
+                                                if sep3 = 84L || sep3 = 116L || sep3 = 32L then
+                                                    let afterSep = skipSpaces text (n3End + 1L) limit
+                                                    let hasIsoTime =
+                                                        afterSep < limit && isDigit (JsHeap.stringCharCodeAt text afterSep)
+                                                    if (sep3 = 84L || sep3 = 116L) && not hasIsoTime then
+                                                        invalidDateSentinel()
+                                                    else
+                                                        let delta = parseTimeAndZoneDeltaMs text afterSep limit
+                                                        if delta = invalidDateSentinel() then invalidDateSentinel()
+                                                        else makeUtcMillisExact year (month - 1L) day 0L 0L 0L 0L + delta
+                                                elif sep3 = 90L || sep3 = 122L || sep3 = 43L || sep3 = 45L then
+                                                    let zoneOffset = parseGeneralTimezoneMs text n3End limit
+                                                    if zoneOffset = invalidDateSentinel() then invalidDateSentinel()
+                                                    else makeUtcMillisExact year (month - 1L) day 0L 0L 0L 0L - zoneOffset
+                                                else
+                                                    invalidDateSentinel()
+                                        else
+                                            invalidDateSentinel()
+                                    else
+                                        invalidDateSentinel()
+                            else
+                                invalidDateSentinel()
+                    elif n1End < limit && sep1 = 47L then
+                        let n2Start = n1End + 1L
+                        let n2End = digitsEnd text n2Start limit
+                        if n2End > n2Start && n2End < limit && codeAtOr text n2End 0L = 47L then
+                            let n3Start = n2End + 1L
+                            let n3End = digitsEnd text n3Start limit
+                            let n2Len = n2End - n2Start
+                            let n3Len = n3End - n3Start
+                            if n3Len > 0L then
+                                let v1 = parseUintRange text startIdx n1End
+                                let v2 = parseUintRange text n2Start n2End
+                                let v3 = parseUintRange text n3Start n3End
+                                let validShape =
+                                    if n1Len = 4L then n2Len <= 2L && n3Len <= 2L
+                                    else n1Len <= 2L && n2Len <= 2L && (n3Len = 4L || n3Len = 2L)
+                                let year = if n1Len = 4L then v1 elif n3Len = 2L then normalizeYear v3 else v3
+                                let month = if n1Len = 4L then v2 else v1
+                                let day = if n1Len = 4L then v3 else v2
+                                if not validShape || month < 1L || month > 12L || day < 1L || day > daysInMonth year month then
+                                    invalidDateSentinel()
+                                elif n3End = limit then
+                                    makeUtcMillisExact year (month - 1L) day 0L 0L 0L 0L
+                                else
+                                    let sep3 = codeAtOr text n3End 0L
+                                    if isSpace sep3 || sep3 = 44L || sep3 = 84L || sep3 = 116L then
+                                        let restStart = if sep3 = 44L || sep3 = 84L || sep3 = 116L then n3End + 1L else n3End
+                                        let delta = parseTimeAndZoneDeltaMs text restStart limit
+                                        if delta = invalidDateSentinel() then invalidDateSentinel()
+                                        else makeUtcMillisExact year (month - 1L) day 0L 0L 0L 0L + delta
+                                    else
+                                        invalidDateSentinel()
+                            else
+                                invalidDateSentinel()
+                        else
+                            invalidDateSentinel()
+                    else
+                        parseDayMonthYearRestMs text startIdx n1End limit
+                elif isAlpha firstChar then
+                    let w1End = wordEnd text startIdx limit
+                    let mutable pos = startIdx
+                    if isWeekdayWord text startIdx w1End then
+                        let mutable afterW = w1End
+                        if afterW < limit && codeAtOr text afterW 0L = 44L then afterW <- afterW + 1L
+                        pos <- skipSpaces text afterW limit
+                    if pos >= limit then
+                        invalidDateSentinel()
+                    else
+                        let nextChar = JsHeap.stringCharCodeAt text pos
+                        if isDigit nextChar then
+                            let dEnd = digitsEnd text pos limit
+                            parseDayMonthYearRestMs text pos dEnd limit
+                        elif isAlpha nextChar then
+                            let mEnd = wordEnd text pos limit
+                            parseMonthDayYearRestMs text pos mEnd limit
+                        else
+                            invalidDateSentinel()
+                else
+                    invalidDateSentinel()
 
         and dateMsFromValues
+            (argc: int64)
             (arg0: JsHeap.Value)
             (arg1: JsHeap.Value)
             (arg2: JsHeap.Value)
@@ -290,23 +602,31 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             (arg5: JsHeap.Value)
             (arg6: JsHeap.Value)
             =
-            if isUndefined arg0 && isUndefined arg1 then
+            if argc = 0L then
                 HostDate.nowUnixMs()
-            elif isUndefined arg1 then
-                if JsHeap.kind arg0 = JsHeap.ValueKind.string then
-                    let parsed = parseIsoDateMs arg0
-                    if parsed = invalidDateSentinel() then 0L else parsed
+            elif argc = 1L then
+                if isDateReceiver arg0 then
+                    dateMs arg0
+                elif JsHeap.kind arg0 = JsHeap.ValueKind.string then
+                    parseDateStringMs arg0
                 else
-                    intFromNumberOr 0L arg0
+                    let bits = JsHeap.float64Bits arg0
+                    if isNanBits bits || not (isFiniteBits bits) then invalidDateSentinel()
+                    else timeClipMs (Float.toInt bits)
             else
-                makeUtcMillis
-                    (intFromNumberOr 1970L arg0)
-                    (intFromNumberOr 0L arg1)
-                    (intFromNumberOr 1L arg2)
-                    (intFromNumberOr 0L arg3)
-                    (intFromNumberOr 0L arg4)
-                    (intFromNumberOr 0L arg5)
-                    (intFromNumberOr 0L arg6)
+                let y = finiteIntOrInvalid arg0 (argc >= 1L) 1970L
+                let mo = finiteIntOrInvalid arg1 (argc >= 2L) 0L
+                let d = finiteIntOrInvalid arg2 (argc >= 3L) 1L
+                let h = finiteIntOrInvalid arg3 (argc >= 4L) 0L
+                let mi = finiteIntOrInvalid arg4 (argc >= 5L) 0L
+                let s = finiteIntOrInvalid arg5 (argc >= 6L) 0L
+                let milli = finiteIntOrInvalid arg6 (argc >= 7L) 0L
+                if y = invalidDateSentinel() || mo = invalidDateSentinel() || d = invalidDateSentinel()
+                   || h = invalidDateSentinel() || mi = invalidDateSentinel() || s = invalidDateSentinel()
+                   || milli = invalidDateSentinel() then
+                    invalidDateSentinel()
+                else
+                    timeClipMs (makeUtcMillis y mo d h mi s milli)
 
         and digits2 (n: int64) =
             if n < 10L then
@@ -367,13 +687,16 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.stringLiteral "Z")
 
         and dateTimeStringFromMs (ms: int64) =
-            dateIsoStringFromMs ms
+            if ms = invalidDateSentinel() then JsHeap.stringLiteral "Invalid Date"
+            else dateIsoStringFromMs ms
 
         and dateOnlyStringFromMs (ms: int64) =
-            JsHeap.stringSlice (dateIsoStringFromMs ms) 0L 10L
+            if ms = invalidDateSentinel() then JsHeap.stringLiteral "Invalid Date"
+            else JsHeap.stringSlice (dateIsoStringFromMs ms) 0L 10L
 
         and timeOnlyStringFromMs (ms: int64) =
-            JsHeap.concat (JsHeap.stringSlice (dateIsoStringFromMs ms) 11L 12L) (JsHeap.stringLiteral " GMT+0000")
+            if ms = invalidDateSentinel() then JsHeap.stringLiteral "Invalid Date"
+            else JsHeap.concat (JsHeap.stringSlice (dateIsoStringFromMs ms) 11L 12L) (JsHeap.stringLiteral " GMT+0000")
 
         and dateConstructor
             (thisArg: JsHeap.Value)
@@ -386,7 +709,8 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             (arg6: JsHeap.Value)
             =
             if isDateReceiver thisArg then
-                setDateMs thisArg (dateMsFromValues arg0 arg1 arg2 arg3 arg4 arg5 arg6)
+                let argc = JsArgs.count (JsArgs.current())
+                setDateMs thisArg (dateMsFromValues argc arg0 arg1 arg2 arg3 arg4 arg5 arg6)
             else
                 dateTimeStringFromMs (HostDate.nowUnixMs())
 
@@ -394,7 +718,7 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             numberFromMs (HostDate.nowUnixMs())
 
         and dateParse (_thisArg: JsHeap.Value) (arg0: JsHeap.Value) =
-            let parsed = if isUndefined arg0 then invalidDateSentinel() else parseIsoDateMs arg0
+            let parsed = if isUndefined arg0 then invalidDateSentinel() else parseDateStringMs arg0
             if parsed = invalidDateSentinel() then nanValue() else numberFromMs parsed
 
         and dateUtc
@@ -407,51 +731,73 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             (arg5: JsHeap.Value)
             (arg6: JsHeap.Value)
             =
-            if isUndefined arg0 then
+            let argc = JsArgs.count (JsArgs.current())
+            if argc = 0L then
                 nanValue()
             else
-                numberFromMs
-                    (makeUtcMillis
-                        (intFromNumberOr 1970L arg0)
-                        (intFromNumberOr 0L arg1)
-                        (intFromNumberOr 1L arg2)
-                        (intFromNumberOr 0L arg3)
-                        (intFromNumberOr 0L arg4)
-                        (intFromNumberOr 0L arg5)
-                        (intFromNumberOr 0L arg6))
+                let y = finiteIntOrInvalid arg0 (argc >= 1L) 1970L
+                let mo = finiteIntOrInvalid arg1 (argc >= 2L) 0L
+                let d = finiteIntOrInvalid arg2 (argc >= 3L) 1L
+                let h = finiteIntOrInvalid arg3 (argc >= 4L) 0L
+                let mi = finiteIntOrInvalid arg4 (argc >= 5L) 0L
+                let s = finiteIntOrInvalid arg5 (argc >= 6L) 0L
+                let milli = finiteIntOrInvalid arg6 (argc >= 7L) 0L
+                if y = invalidDateSentinel() || mo = invalidDateSentinel() || d = invalidDateSentinel()
+                   || h = invalidDateSentinel() || mi = invalidDateSentinel() || s = invalidDateSentinel()
+                   || milli = invalidDateSentinel() then
+                    nanValue()
+                else
+                    let clipped = timeClipMs (makeUtcMillis y mo d h mi s milli)
+                    if clipped = invalidDateSentinel() then nanValue() else numberFromMs clipped
+
+        and intOrNanFromMs (thisArg: JsHeap.Value) (part: int64) =
+            let ms = dateMs thisArg
+            if ms = invalidDateSentinel() then nanValue()
+            elif part = 0L then JsHeap.int (yearFromMs ms)
+            elif part = 1L then JsHeap.int (monthFromMs ms)
+            elif part = 2L then JsHeap.int (dateFromMs ms)
+            elif part = 3L then JsHeap.int (hourFromMs ms)
+            elif part = 4L then JsHeap.int (minuteFromMs ms)
+            elif part = 5L then JsHeap.int (secondFromMs ms)
+            elif part = 6L then JsHeap.int (millisecondFromMs ms)
+            else JsHeap.int (dayOfWeekFromDay (dayFromMs ms))
 
         and getTime (thisArg: JsHeap.Value) =
             dateMsValue thisArg
 
         and getFullYear (thisArg: JsHeap.Value) =
-            JsHeap.int (yearFromMs (dateMs thisArg))
+            intOrNanFromMs thisArg 0L
 
         and getMonth (thisArg: JsHeap.Value) =
-            JsHeap.int (monthFromMs (dateMs thisArg))
+            intOrNanFromMs thisArg 1L
 
         and getDate (thisArg: JsHeap.Value) =
-            JsHeap.int (dateFromMs (dateMs thisArg))
+            intOrNanFromMs thisArg 2L
 
         and getHours (thisArg: JsHeap.Value) =
-            JsHeap.int (hourFromMs (dateMs thisArg))
+            intOrNanFromMs thisArg 3L
 
         and getMinutes (thisArg: JsHeap.Value) =
-            JsHeap.int (minuteFromMs (dateMs thisArg))
+            intOrNanFromMs thisArg 4L
 
         and getSeconds (thisArg: JsHeap.Value) =
-            JsHeap.int (secondFromMs (dateMs thisArg))
+            intOrNanFromMs thisArg 5L
 
         and getMilliseconds (thisArg: JsHeap.Value) =
-            JsHeap.int (millisecondFromMs (dateMs thisArg))
+            intOrNanFromMs thisArg 6L
 
         and getDay (thisArg: JsHeap.Value) =
-            JsHeap.int (dayOfWeekFromDay (dayFromMs (dateMs thisArg)))
+            intOrNanFromMs thisArg 7L
 
-        and getTimezoneOffset (_thisArg: JsHeap.Value) =
-            JsHeap.int 0L
+        and getTimezoneOffset (thisArg: JsHeap.Value) =
+            if dateMs thisArg = invalidDateSentinel() then nanValue() else JsHeap.int 0L
 
         and toISOString (thisArg: JsHeap.Value) =
-            dateIsoStringFromMs (dateMs thisArg)
+            let ms = dateMs thisArg
+            if ms = invalidDateSentinel() then
+                JsHeap.throwValue (rangeError (JsHeap.stringLiteral "Invalid time value"))
+            else
+                dateIsoStringFromMs ms
 
         and toDateString (thisArg: JsHeap.Value) =
             dateOnlyStringFromMs (dateMs thisArg)
@@ -463,7 +809,8 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             dateTimeStringFromMs (dateMs thisArg)
 
         and toJSON (thisArg: JsHeap.Value) =
-            toISOString thisArg
+            if dateMs thisArg = invalidDateSentinel() then JsHeap.null_()
+            else toISOString thisArg
 
         /// Date.prototype[Symbol.toPrimitive]: a Date converts to its string unless a
         /// number is asked for (so `date + 1` concatenates and `date - 1` subtracts).
@@ -640,6 +987,13 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setMinutes") (JsHeap.nameLiteral "Date.prototype.setMinutes") setMinutes
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setSeconds") (JsHeap.nameLiteral "Date.prototype.setSeconds") setSeconds
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setMilliseconds") (JsHeap.nameLiteral "Date.prototype.setMilliseconds") setMilliseconds
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setUTCFullYear") (JsHeap.nameLiteral "Date.prototype.setUTCFullYear") setFullYear
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setUTCMonth") (JsHeap.nameLiteral "Date.prototype.setUTCMonth") setMonth
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setUTCDate") (JsHeap.nameLiteral "Date.prototype.setUTCDate") setDate
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setUTCHours") (JsHeap.nameLiteral "Date.prototype.setUTCHours") setHours
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setUTCMinutes") (JsHeap.nameLiteral "Date.prototype.setUTCMinutes") setMinutes
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setUTCSeconds") (JsHeap.nameLiteral "Date.prototype.setUTCSeconds") setSeconds
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setUTCMilliseconds") (JsHeap.nameLiteral "Date.prototype.setUTCMilliseconds") setMilliseconds
             |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "now") (JsHeap.nameLiteral "Date.now") dateNow
             |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "parse") (JsHeap.nameLiteral "Date.parse") dateParse
             |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "UTC") (JsHeap.nameLiteral "Date.UTC") dateUtc

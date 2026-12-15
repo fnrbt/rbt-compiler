@@ -129,11 +129,15 @@ let parseLimits (r: Reader) : Limits =
     let tag = r.ReadByte()
     match tag with
     | 0x00uy ->
-        { Min = int (r.ReadU32()); Max = None }
+        { Min = int (r.ReadU32()); Max = None; Shared = false }
     | 0x01uy ->
         let min = int (r.ReadU32())
         let max = int (r.ReadU32())
-        { Min = min; Max = Some max }
+        { Min = min; Max = Some max; Shared = false }
+    | 0x03uy ->
+        let min = int (r.ReadU32())
+        let max = int (r.ReadU32())
+        { Min = min; Max = Some max; Shared = true }
     | _ -> failwithf "Unknown limits tag: 0x%02X" tag
 
 let parseTableType (r: Reader) : TableType =
@@ -152,6 +156,80 @@ let parseGlobalType (r: Reader) : GlobalType =
 
 let parseMemArg (r: Reader) : MemArg =
     { Align = int (r.ReadU32()); Offset = int (r.ReadU32()) }
+
+let private atomicVariant = function
+    | 0 -> I32, 4
+    | 1 -> I64, 8
+    | 2 -> I32, 1
+    | 3 -> I32, 2
+    | 4 -> I64, 1
+    | 5 -> I64, 2
+    | 6 -> I64, 4
+    | _ -> failwith "Invalid atomic variant"
+
+let private parseAtomic (r: Reader) : Instr =
+    let sub = r.ReadU32()
+    match sub with
+    | 0x00u -> MemoryAtomicNotify (parseMemArg r)
+    | 0x01u -> MemoryAtomicWait32 (parseMemArg r)
+    | 0x02u -> MemoryAtomicWait64 (parseMemArg r)
+    | 0x03u ->
+        if r.ReadByte() <> 0x00uy then failwith "Invalid atomic.fence immediate"
+        AtomicFence
+    | 0x10u -> I32AtomicLoad (parseMemArg r)
+    | 0x11u -> I64AtomicLoad (parseMemArg r)
+    | 0x12u -> I32AtomicLoad8U (parseMemArg r)
+    | 0x13u -> I32AtomicLoad16U (parseMemArg r)
+    | 0x14u -> I64AtomicLoad8U (parseMemArg r)
+    | 0x15u -> I64AtomicLoad16U (parseMemArg r)
+    | 0x16u -> I64AtomicLoad32U (parseMemArg r)
+    | 0x17u -> I32AtomicStore (parseMemArg r)
+    | 0x18u -> I64AtomicStore (parseMemArg r)
+    | 0x19u -> I32AtomicStore8 (parseMemArg r)
+    | 0x1Au -> I32AtomicStore16 (parseMemArg r)
+    | 0x1Bu -> I64AtomicStore8 (parseMemArg r)
+    | 0x1Cu -> I64AtomicStore16 (parseMemArg r)
+    | 0x1Du -> I64AtomicStore32 (parseMemArg r)
+    | sub when sub >= 0x1Eu && sub <= 0x47u ->
+        let idx = int (sub - 0x1Eu)
+        let op =
+            match idx / 7 with
+            | 0 -> AtomicRmwOp.Add
+            | 1 -> AtomicRmwOp.Sub
+            | 2 -> AtomicRmwOp.And
+            | 3 -> AtomicRmwOp.Or
+            | 4 -> AtomicRmwOp.Xor
+            | _ -> AtomicRmwOp.Xchg
+        let vt, width = atomicVariant (idx % 7)
+        AtomicRmw(op, vt, width, parseMemArg r)
+    | sub when sub >= 0x48u && sub <= 0x4Eu ->
+        let vt, width = atomicVariant (int (sub - 0x48u))
+        AtomicCmpXchg(vt, width, parseMemArg r)
+    | _ -> failwithf "Unknown atomic opcode: 0xFE 0x%02X at position %d" sub r.Position
+
+let private parseMisc (r: Reader) : Instr =
+    let sub = r.ReadU32()
+    match sub with
+    | 0u -> I32TruncSatF32S
+    | 1u -> I32TruncSatF32U
+    | 2u -> I32TruncSatF64S
+    | 3u -> I32TruncSatF64U
+    | 4u -> I64TruncSatF32S
+    | 5u -> I64TruncSatF32U
+    | 6u -> I64TruncSatF64S
+    | 7u -> I64TruncSatF64U
+    | 8u ->
+        let dataIdx = int (r.ReadU32())
+        if r.ReadByte() <> 0x00uy then failwith "Invalid memory.init memory index"
+        MemoryInit dataIdx
+    | 9u -> DataDrop (int (r.ReadU32()))
+    | 10u ->
+        if r.ReadByte() <> 0x00uy || r.ReadByte() <> 0x00uy then failwith "Invalid memory.copy memory index"
+        MemoryCopy
+    | 11u ->
+        if r.ReadByte() <> 0x00uy then failwith "Invalid memory.fill memory index"
+        MemoryFill
+    | _ -> failwithf "Unknown misc opcode: 0xFC 0x%02X at position %d" sub r.Position
 
 let private parseLeaf (r: Reader) opcode : Instr =
     match opcode with
@@ -363,6 +441,12 @@ let private parseLeaf (r: Reader) opcode : Instr =
     | 0xC3uy -> I64Extend16S
     | 0xC4uy -> I64Extend32S
 
+    // Misc (0xFC prefix: saturating truncations and bulk memory)
+    | 0xFCuy -> parseMisc r
+
+    // Atomics (0xFE prefix)
+    | 0xFEuy -> parseAtomic r
+
     | b -> failwithf "Unknown opcode: 0x%02X at position %d" b r.Position
 
 /// Frames retain the parent's reversed prefix; an else frame also retains
@@ -528,12 +612,30 @@ let parseSection (r: Reader) (m: Module) : Module =
         | 11uy ->
             // Data section
             let data = r.ReadVec(fun () ->
-                let memIdx = int (r.ReadU32())
-                let offset = parseInstrSeq r 0x0Buy
-                let len = int (r.ReadU32())
-                let init = r.ReadBytes(len)
-                { MemIdx = memIdx; Offset = offset; Init = init })
+                let mode = r.ReadU32()
+                match mode with
+                | 0u ->
+                    let offset = parseInstrSeq r 0x0Buy
+                    let len = int (r.ReadU32())
+                    let init = r.ReadBytes(len)
+                    { MemIdx = 0; Offset = Some offset; Init = init }
+                | 1u ->
+                    let len = int (r.ReadU32())
+                    let init = r.ReadBytes(len)
+                    { MemIdx = 0; Offset = None; Init = init }
+                | 2u ->
+                    let memIdx = int (r.ReadU32())
+                    let offset = parseInstrSeq r 0x0Buy
+                    let len = int (r.ReadU32())
+                    let init = r.ReadBytes(len)
+                    { MemIdx = memIdx; Offset = Some offset; Init = init }
+                | _ -> failwithf "Unknown data segment mode: %d" mode)
             { m with Data = data }
+
+        | 12uy ->
+            // DataCount section
+            let count = int (r.ReadU32())
+            { m with DataCount = Some count }
 
         | _ ->
             // Unknown section - skip

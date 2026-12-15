@@ -21,6 +21,7 @@
     <Compile Include="BaselineInteger.fs" />
     <Compile Include="BaselineFloat.fs" />
     <Compile Include="BaselineMemory.fs" />
+    <Compile Include="BaselineAtomic.fs" />
     <Compile Include="Baseline.fs" />
     <Compile Include="WasmGen.fs" />
     <Compile Include="Compile.fs" />

@@ -18,6 +18,7 @@
 /// their wasm signedness (i64.load32_s is a MOVSXD); stores truncate.
 module WasmEngine.BaselineMemory
 
+open System
 open Js.Asm.Encoding
 open Js.Asm.X64Codec
 open WasmEngine.Ast
@@ -105,7 +106,13 @@ let classify (instr: Instr) : OpInfo voption =
         ValueSome { Pops = 1; Pushes = 1; Result = ValueSome result }
     | ValueSome (_, Store _) ->
         ValueSome { Pops = 2; Pushes = 0; Result = ValueNone }
-    | ValueNone -> ValueNone
+    | ValueNone ->
+        match instr with
+        | MemoryCopy | MemoryFill | MemoryInit _ ->
+            ValueSome { Pops = 3; Pushes = 0; Result = ValueNone }
+        | DataDrop _ ->
+            ValueSome { Pops = 0; Pushes = 0; Result = ValueNone }
+        | _ -> ValueNone
 
 /// Native (private) bytes: one move of the requested width. An i32 result uses
 /// the 32-bit MOVSX/MOVZX form so RAX's upper half is architecturally zero even
@@ -162,12 +169,70 @@ let private taggedLoad (ctx: EmitContext) (width: int) (signed: bool) (result: V
 let private taggedStore (ctx: EmitContext) (width: int) =
     ctx.Chunk.Emit (WasmEngine.WasmPack.taggedStoreTail width)
 
-/// Emit one load/store. Returns false (context untouched) for instructions
-/// this helper does not own; otherwise applies exactly the classified pops and
-/// pushes and records the result type.
+let private emitBulkBridgeCall (ctx: EmitContext) (op: int64) (dataIdx: int) (hasOperands: bool) =
+    let chunk = ctx.Chunk
+    flushAll ctx
+    let opAndIdx = op ||| (int64 (uint32 dataIdx) <<< 32)
+    if hasOperands then
+        loadRaw32 ctx Reg.R10 (ctx.Depth - 3)
+        loadRaw32 ctx Reg.R11 (ctx.Depth - 2)
+        chunk.Emit(X64.shlImm Reg.R11 32)
+        chunk.Emit(orRegReg Reg.R10 Reg.R11)
+        loadRaw32 ctx Reg.R11 (ctx.Depth - 1)
+        popN ctx 3
+    if OperatingSystem.IsWindows() then
+        chunk.Emit(X64.movRegReg Reg.RCX ctx.Instance)
+        chunk.Emit(X64.movImm64 Reg.RDX (uint64 opAndIdx))
+        if hasOperands then
+            chunk.Emit(X64.movRegReg Reg.R8 Reg.R10)
+            chunk.Emit(X64.movRegReg Reg.R9 Reg.R11)
+        else
+            chunk.Emit(xorRegReg32 Reg.R8 Reg.R8)
+            chunk.Emit(xorRegReg32 Reg.R9 Reg.R9)
+    else
+        chunk.Emit(X64.movRegReg Reg.RDI ctx.Instance)
+        chunk.Emit(X64.movImm64 Reg.RSI (uint64 opAndIdx))
+        if hasOperands then
+            chunk.Emit(X64.movRegReg Reg.RDX Reg.R10)
+            chunk.Emit(X64.movRegReg Reg.RCX Reg.R11)
+        else
+            chunk.Emit(xorRegReg32 Reg.RDX Reg.RDX)
+            chunk.Emit(xorRegReg32 Reg.RCX Reg.RCX)
+    chunk.Emit(movRegMemDisp32 Reg.RAX ctx.Instance (int32 WasmEngine.ToIR.InstanceLayout.BulkBridgeOffset))
+    chunk.Emit(X64.movRegReg Reg.R10 Reg.RSP)
+    chunk.Emit(andImmBest Reg.RSP -16)
+    chunk.Emit(X64.subImmBest Reg.RSP 8)
+    chunk.Emit(X64.push Reg.R10)
+    if OperatingSystem.IsWindows() then
+        chunk.Emit(X64.subImmBest Reg.RSP 32)
+    chunk.Emit(X64.callReg Reg.RAX)
+    if OperatingSystem.IsWindows() then
+        chunk.Emit(X64.addImmBest Reg.RSP 32)
+    chunk.Emit(X64.pop Reg.RSP)
+    if hasOperands then
+        chunk.Emit(testRegReg Reg.RAX Reg.RAX)
+        chunk.Jump(X64.jneRel32 0, Traps.OutOfBounds)
+
+/// Emit one load/store or bulk memory instruction. Returns false (context
+/// untouched) for instructions this helper does not own; otherwise applies
+/// exactly the classified pops and pushes and records the result type.
 let emit (ctx: EmitContext) (instr: Instr) : bool =
     match parse instr with
-    | ValueNone -> false
+    | ValueNone ->
+        match instr with
+        | MemoryCopy ->
+            emitBulkBridgeCall ctx 0L 0 true
+            true
+        | MemoryFill ->
+            emitBulkBridgeCall ctx 1L 0 true
+            true
+        | MemoryInit dataIdx ->
+            emitBulkBridgeCall ctx 2L dataIdx true
+            true
+        | DataDrop dataIdx ->
+            emitBulkBridgeCall ctx 3L dataIdx false
+            true
+        | _ -> false
     | ValueSome (memArg, Load (width, signed, result)) ->
         if not ctx.Memory.Tagged && (result = F32 || result = F64) then
             ctx.Memory.CheckedBase memArg (ctx.Depth - 1) width

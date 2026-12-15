@@ -49,8 +49,10 @@ type Intrinsic =
     /// classDefineMembers(ctor, [kind, key, a, b, ...]) - groups of four, see
     /// LangIntrinsicsRuntime.MemberKind
     | ClassDefineMembers
-    /// classCallCheck(this, ctor)
-    | ClassCallCheck
+    /// TypeError for an ordinary call of a class constructor.
+    | ClassCallError
+    /// superConstructor(parent) -> the parent's construction entry.
+    | SuperConstructor
     /// derivedConstructorCheck(superCalled)
     | DerivedConstructorCheck
     /// derivedConstructorReturn(value, thisValue, superCalled) -> what `return value`
@@ -141,6 +143,8 @@ type Intrinsic =
     | DynamicImport
     /// Evaluate a module body once per URL in this realm, returning its namespace.
     | EvaluateModule
+    /// getNewTarget(thisValue) -> new.target if constructed via js_construct_apply, else undefined.
+    | NewTarget
 
 /// The binding of the function object being called (FuncDef.CalleeBinding): the
 /// `callee` the parser passes to makeArguments. A compiler-internal marker, not a
@@ -440,15 +444,13 @@ module FunctionInfo =
         | Some index -> body |> List.take index |> List.filter (isInfo >> not) |> List.length
         | None -> 0
 
-    let private isSpan (stmt: Stmt) =
-        match stmt with
-        | SExpr(EString text) -> text.StartsWith(spanPrefix, System.StringComparison.Ordinal)
-        | _ -> false
-
-    /// Drop the span statements (a class constructor's member span gives way to the
-    /// span of the whole class).
-    let withoutSpan (body: Stmt list) : Stmt list =
-        if List.exists isSpan body then List.filter (isSpan >> not) body else body
+    /// A class's public function has the constructor's length, but none of its
+    /// parameter initializers. Its source span is the whole class.
+    let classLengthInfo (body: Stmt list) : Stmt list =
+        body |> List.tryFind (function
+            | SExpr(EString text) -> text.StartsWith(lengthPrefix, System.StringComparison.Ordinal)
+            | _ -> false)
+        |> Option.toList
 
     /// (formalLength or -1, sourceId or -1, startOffset, endOffset, body without the
     /// info statements). The first statement of each kind wins.
@@ -553,6 +555,10 @@ and private collectDeclaredNames includeVar includeLexical (stmts: Stmt list) : 
 // Both rewrites copy the same syntax, but with different lexical boundaries.
 // Keep children on two typed result stacks; a finish frame records the first
 // child slot on each. No recursive callbacks, including inside list maps.
+type private ModuleImportTarget =
+    | ImportProp of modVar: string * prop: string
+    | ImportNamespace of modVar: string
+
 type private Rewrite =
     | Builtins of (DeferredBody -> Stmt list)
     | WithObject of string * Expr * (DeferredBody -> Stmt list)
@@ -561,6 +567,9 @@ type private Rewrite =
     /// `arguments`: each parameter (name -> index) is the element of the arguments
     /// array (the binding named here) at its index (a mapped arguments object).
     | MappedArguments of Map<string, int> * string * (DeferredBody -> Stmt list)
+    /// Live ES module imports rewritten to reads on the module namespace binding
+    /// (`%module_k.exported` or `%module_k` for namespace imports).
+    | ModuleImports of Map<string, ModuleImportTarget> * (DeferredBody -> Stmt list)
 type private RewriteFrame =
     | VisitExpr of Set<string> * Expr
     | VisitStmt of Set<string> * Stmt
@@ -593,12 +602,15 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
             | _, stmt -> [stmt])
     let lexicalScope scope body =
         match mode with
-        | EvalEnvironment _ ->
+        | EvalEnvironment _ | ModuleImports _ ->
+            let isModule = match mode with ModuleImports _ -> true | _ -> false
             let pending = System.Collections.Generic.Stack<Stmt>(body : Stmt list)
             let mutable names = scope
             while pending.Count <> 0 do
                 match pending.Pop() with
                 | SLet(n,_) | SConst(n,_) | SSyntheticDecl(n,_) -> names <- Set.add n names
+                | SFunction(n,_,_) | SAsyncFunction(n,_,_) | SGeneratorFunction(n,_,_) | SAsyncGeneratorFunction(n,_,_) when isModule ->
+                    names <- Set.add n names
                 | SDeferredBody span -> names <- Set.union names (Set.ofList span.LexicalNames)
                 | SSeq stmts | SIteratorGuard(stmts,_) -> List.iter pending.Push stmts
                 | _ -> ()
@@ -607,7 +619,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
     let functionScope scope name parms body =
         match mode with
         | Builtins _ -> scope
-        | WithObject _ | EvalEnvironment _ | MappedArguments _ ->
+        | WithObject _ | EvalEnvironment _ | MappedArguments _ | ModuleImports _ ->
             let locals = parms |> List.fold (fun st (p:string) -> Set.add (if p.StartsWith("...") then p.Substring 3 else p) st) scope
             let includeLexical = match mode with WithObject _ -> true | _ -> false
             let declared = collectDeclaredNamesInBody includeLexical body
@@ -618,22 +630,27 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
     | WithObject(n,obj,_) -> withName <- n; withObj <- obj
     | EvalEnvironment(n,_) -> withName <- n; withObj <- EVar n
     | MappedArguments(_,n,_) -> withName <- n; withObj <- EVar n
-    | Builtins _ -> ()
+    | Builtins _ | ModuleImports _ -> ()
     let free scope name =
         match mode with
         | Builtins _ -> false
         | MappedArguments(map,_,_) -> Map.containsKey name map && not (Set.contains name scope)
+        | ModuleImports(map,_) -> Map.containsKey name map && not (Set.contains name scope)
         | _ -> name <> withName && not (Set.contains name scope) && not (isSyntheticName name)
     let guard n yes no =
         match mode with
         | WithObject _ -> ETernary(ECall(EIntrinsic WithHasBinding, [withObj; EString n]), yes, no)
-        | MappedArguments _ -> yes
+        | MappedArguments _ | ModuleImports _ -> yes
         | _ -> ETernary(EBinary(In, EString n, withObj), yes, no)
     /// Where a free name lives: a property of the object, or (mapped arguments) the
-    /// element of the arguments array.
+    /// element of the arguments array, or an ES module namespace binding.
     let target n =
         match mode with
         | MappedArguments(map,_,_) -> EIndex(withObj, ENumber(float map.[n]))
+        | ModuleImports(map,_) ->
+            match map.[n] with
+            | ImportProp(m, p) -> EProperty(EVar m, p)
+            | ImportNamespace m -> EVar m
         | _ -> EProperty(withObj,n)
     let mutable nestedWiths = 0
     let reverseChildren start = if work.Count > start + 1 then work.Reverse(start, work.Count - start)
@@ -649,10 +666,19 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
             let ve x = push (VisitExpr(scope, x))
             match x with
             | EVar n when free scope n -> exprs.Add(guard n (target n) x)
-            | EUnary((TypeOf | PreInc | PostInc | PreDec | PostDec) as op,EVar n) when free scope n ->
-                exprs.Add(guard n (EUnary(op,target n)) x)
+            | EUnary(TypeOf,EVar n) when free scope n ->
+                exprs.Add(guard n (EUnary(TypeOf,target n)) x)
+            | EUnary((PreInc | PostInc | PreDec | PostDec) as op,EVar n) when free scope n ->
+                let mutated =
+                    match mode with
+                    | ModuleImports(map, _) ->
+                        match map.[n] with
+                        | ImportNamespace m -> ECall(EIntrinsic StrictFailure, [ENumber 0.0; EString n; EVar m])
+                        | ImportProp(m, p) -> EUnary(op, EProperty(EVar m, p))
+                    | _ -> EUnary(op, target n)
+                exprs.Add(guard n mutated x)
             | EUnary(Delete,EVar n) when free scope n ->
-                let bound = match mode with EvalEnvironment _ | MappedArguments _ -> EBool false | _ -> EUnary(Delete,target n)
+                let bound = match mode with EvalEnvironment _ | MappedArguments _ | ModuleImports _ -> EBool false | _ -> EUnary(Delete,target n)
                 exprs.Add(guard n bound x)
             | EAssign(EVar n,rhs) | ECompoundAssign(_,EVar n,rhs) when free scope n ->
                 push (FinishFreeAssign(x,n)); ve rhs
@@ -688,7 +714,15 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
             let i = exprs.Count - 1
             let rhs = exprs.[i]
             let assign target = match lhs with ECompoundAssign(op,_,_) -> ECompoundAssign(op,target,rhs) | _ -> EAssign(target,rhs)
-            exprs.[i] <- guard n (assign (target n)) (assign (EVar n))
+            match mode with
+            | ModuleImports(map, _) ->
+                match map.[n] with
+                | ImportNamespace m ->
+                    exprs.[i] <- EComma [rhs; ECall(EIntrinsic StrictFailure, [ENumber 0.0; EString n; EVar m])]
+                | ImportProp(m, p) ->
+                    exprs.[i] <- assign (EProperty(EVar m, p))
+            | _ ->
+                exprs.[i] <- guard n (assign (target n)) (assign (EVar n))
         | FinishFreeCall(n,start) ->
             let mutable args = []
             for i = exprs.Count - 1 downto start do args <- exprs.[i] :: args
@@ -698,6 +732,12 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
             | MappedArguments _ ->
                 // A plain call: `this` is undefined, not the arguments array.
                 exprs.Add(ECall(EIntrinsic CallWithThis, target :: EUndefined :: args))
+            | ModuleImports(map, _) ->
+                match map.[n] with
+                | ImportProp(m, p) ->
+                    exprs.Add(ECall(EIntrinsic CallWithThis, EProperty(EVar m, p) :: EUndefined :: args))
+                | ImportNamespace m ->
+                    exprs.Add(ECall(EVar m, args))
             | EvalEnvironment _ ->
                 // Select the reference, not two copies of the argument list.
                 // f(f(...)) must not double in size at every level.
@@ -779,7 +819,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 push (VisitStmt(scope, SSeq [ SVar(n, None); SExpr(EAssign(EVar n, named)) ]))
             // `for (a in o)` / `for (var a of xs)` with a mapped parameter `a`: the loop
             // binds a fresh name and assigns it to `a` (which the rewrite then maps).
-            | (SForIn((ForExisting n | ForVar n) as head, source, body) | SForOf((ForExisting n | ForVar n) as head, source, body)), MappedArguments _ when free scope n ->
+            | (SForIn((ForExisting n | ForVar n) as head, source, body) | SForOf((ForExisting n | ForVar n) as head, source, body)), (MappedArguments _ | ModuleImports _) when free scope n ->
                 let fresh = n + "%forTarget"
                 let assignBody = SBlock [ SExpr(EAssign(EVar n, EVar fresh)); body ]
                 let loop =
@@ -789,7 +829,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 let declare = match head with ForVar _ -> [ SVar(n, None) ] | _ -> []
                 push (VisitStmt(scope, SSeq(declare @ [ loop ])))
             | SDeferredBody span, Builtins materialize -> push (VisitStmt(scope,SSeq(materialize span)))
-            | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize) | MappedArguments(_,_,materialize))
+            | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize) | MappedArguments(_,_,materialize) | ModuleImports(_,materialize))
                 when span.HasDirectEval || List.exists (free scope) span.References ->
                 let body = materialize span
                 let sc = functionScope scope None [] body
@@ -810,7 +850,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 | SIf(c,t,f) -> ve c; vs t; Option.iter vs f
                 | SWhile(c,b) -> ve c; vs b
                 | SForIn(d,c,b) | SForOf(d,c,b) ->
-                    let sc = match mode,d with EvalEnvironment _,(ForLet n | ForConst n) -> Set.add n scope | _ -> scope
+                    let sc = match mode,d with (EvalEnvironment _ | ModuleImports _),(ForLet n | ForConst n) -> Set.add n scope | _ -> scope
                     ve c; push (VisitStmt(sc,b))
                 | SDoWhile(b,c) -> vs b; ve c
                 | SFor(i,c,p,b) ->
@@ -836,7 +876,7 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                     ve e
                     let sc =
                         match mode with
-                        | EvalEnvironment _ -> List.fold (fun names c -> lexicalScope names c.Body) scope cases
+                        | EvalEnvironment _ | ModuleImports _ -> List.fold (fun names c -> lexicalScope names c.Body) scope cases
                         | _ -> scope
                     for c in cases do
                         c.Test |> Option.iter (fun e -> push (VisitExpr(sc,e)))
@@ -893,6 +933,17 @@ let desugarWithBody materialize (withVarName: string) (enclosingScope: Set<strin
 let mapParametersToArguments materialize (argumentsName: string) (parameters: string list) (body: Stmt list) : Stmt list =
     let map = parameters |> List.mapi (fun i p -> p, i) |> Map.ofList
     rewriteSyntax (MappedArguments(map,argumentsName,materialize)) Set.empty body
+
+/// Rewrite ES module import references into live property reads on the dependency namespace objects.
+let rewriteModuleImports materialize (imports: Map<string, string * string option>) (body: Stmt list) : Stmt list =
+    if imports.IsEmpty then body
+    else
+        let map =
+            imports |> Map.map (fun _ (modVar, propOpt) ->
+                match propOpt with
+                | Some prop -> ImportProp(modVar, prop)
+                | None -> ImportNamespace modVar)
+        rewriteSyntax (ModuleImports(map, materialize)) Set.empty body
 
 /// Classify a program as Script or Module based on presence of import/export
 let classifySource (program: Program) : SourceType =

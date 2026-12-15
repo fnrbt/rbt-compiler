@@ -53,8 +53,10 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
             JsHeap.regexGetFlagsBits thisArg
 
         and regexFlagsTextFromBits (flagValue: JsHeap.Value) =
-            let flags = JsHeap.intValue flagValue &&& 127L
+            let flags = JsHeap.intValue flagValue &&& 255L
             let mutable text = JsHeap.stringLiteral ""
+            if flags &&& 128L <> 0L then
+                text <- JsHeap.concat text (JsHeap.stringLiteral "d")
             if flags &&& 1L <> 0L then
                 text <- JsHeap.concat text (JsHeap.stringLiteral "g")
             if flags &&& 2L <> 0L then
@@ -63,6 +65,10 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 text <- JsHeap.concat text (JsHeap.stringLiteral "m")
             if flags &&& 8L <> 0L then
                 text <- JsHeap.concat text (JsHeap.stringLiteral "s")
+            if flags &&& 32L <> 0L then
+                text <- JsHeap.concat text (JsHeap.stringLiteral "u")
+            if flags &&& 64L <> 0L then
+                text <- JsHeap.concat text (JsHeap.stringLiteral "v")
             if flags &&& 16L <> 0L then
                 text <- JsHeap.concat text (JsHeap.stringLiteral "y")
             text
@@ -71,7 +77,13 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
             regexFlagsTextFromBits (regexFlagsValue thisArg)
 
         and regexCompile (source: JsHeap.Value) (flags: JsHeap.Value) =
-            JsHeap.regexCompile source flags
+            let compiled = JsHeap.regexCompile source flags
+            if compiled = JsHeap.null_() then
+                let realm = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+                let error = JsHeap.newObjectWithPrototype (JsHeap.arrayGet realm JsHeap.IteratorIntrinsic.errorSyntaxPrototype)
+                JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "Invalid regular expression group or assertion") |> ignore
+                JsHeap.throwValue error
+            else compiled
 
         and regExpConstructor (_thisArg: JsHeap.Value) (pattern: JsHeap.Value) (flagsArg: JsHeap.Value) =
             let flagsProvided = not (isUndefined flagsArg)
@@ -79,7 +91,7 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
             let source =
                 if isUndefined pattern then
                     JsHeap.stringLiteral "(?:)"
-                elif patternIsRegex && not flagsProvided then
+                elif patternIsRegex then
                     regexSource pattern
                 else
                     JsHeap.toString pattern
@@ -269,11 +281,46 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
 
             let sourceGetter = JsHeap.functionValue regexSource (JsHeap.nameLiteral "RegExp.prototype.source.get")
             let flagsGetter = JsHeap.functionValue regexFlagsText (JsHeap.nameLiteral "RegExp.prototype.flags.get")
+            let regexGlobal (receiver: JsHeap.Value) =
+                if receiver = regExpProto then JsHeap.undefined()
+                elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 1L <> 0L)
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.global called on incompatible receiver"))
+            let globalGetter = JsHeap.functionValue regexGlobal (JsHeap.nameLiteral "RegExp.prototype.global.get")
+            let regexIgnoreCase (receiver: JsHeap.Value) =
+                if receiver = regExpProto then JsHeap.undefined()
+                elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 2L <> 0L)
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.ignoreCase called on incompatible receiver"))
+            let ignoreCaseGetter = JsHeap.functionValue regexIgnoreCase (JsHeap.nameLiteral "RegExp.prototype.ignoreCase.get")
+            let regexMultiline (receiver: JsHeap.Value) =
+                if receiver = regExpProto then JsHeap.undefined()
+                elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 4L <> 0L)
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.multiline called on incompatible receiver"))
+            let multilineGetter = JsHeap.functionValue regexMultiline (JsHeap.nameLiteral "RegExp.prototype.multiline.get")
+            let regexDotAll (receiver: JsHeap.Value) =
+                if receiver = regExpProto then JsHeap.undefined()
+                elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 8L <> 0L)
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.dotAll called on incompatible receiver"))
+            let dotAllGetter = JsHeap.functionValue regexDotAll (JsHeap.nameLiteral "RegExp.prototype.dotAll.get")
+            let regexHasIndices (receiver: JsHeap.Value) =
+                if receiver = regExpProto then JsHeap.undefined()
+                elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 128L <> 0L)
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.hasIndices called on incompatible receiver"))
+            let hasIndicesGetter = JsHeap.functionValue regexHasIndices (JsHeap.nameLiteral "RegExp.prototype.hasIndices.get")
             let regexSticky (receiver: JsHeap.Value) =
                 if receiver = regExpProto then JsHeap.undefined()
                 elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 16L <> 0L)
                 else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.sticky called on incompatible receiver"))
             let stickyGetter = JsHeap.functionValue regexSticky (JsHeap.nameLiteral "RegExp.prototype.sticky.get")
+            let regexUnicode (receiver: JsHeap.Value) =
+                if receiver = regExpProto then JsHeap.undefined()
+                elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 32L <> 0L)
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.unicode called on incompatible receiver"))
+            let unicodeGetter = JsHeap.functionValue regexUnicode (JsHeap.nameLiteral "RegExp.prototype.unicode.get")
+            let regexUnicodeSets (receiver: JsHeap.Value) =
+                if receiver = regExpProto then JsHeap.undefined()
+                elif isRegex receiver then JsHeap.bool (JsHeap.intValue (regexFlagsValue receiver) &&& 64L <> 0L)
+                else JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.unicodeSets called on incompatible receiver"))
+            let unicodeSetsGetter = JsHeap.functionValue regexUnicodeSets (JsHeap.nameLiteral "RegExp.prototype.unicodeSets.get")
             JsObjectDef.ofValue<RegExpPrototypeBrand> regExpProto
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "toString")
@@ -296,6 +343,48 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineAccessor
                 (JsHeap.nameLiteral "flags")
                 flagsGetter
+                (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "global")
+                globalGetter
+                (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "ignoreCase")
+                ignoreCaseGetter
+                (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "multiline")
+                multilineGetter
+                (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "dotAll")
+                dotAllGetter
+                (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "hasIndices")
+                hasIndicesGetter
+                (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "unicode")
+                unicodeGetter
+                (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "unicodeSets")
+                unicodeSetsGetter
                 (JsHeap.undefined())
                 false
                 true

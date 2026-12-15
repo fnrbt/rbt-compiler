@@ -232,8 +232,7 @@ type private ScanState =
       Calls: CallInfo[]
       /// Types, canonical ids and fixed table length for indirect calls.
       Shape: ModuleShape
-      /// Declared globals in module index order; only function imports are
-      /// admitted, so they never shift this index space.
+      /// Declared globals in module index order; global imports are not admitted.
       Globals: GlobalType[]
       /// Whether the module declares linear memory.
       HasMemory: bool
@@ -294,9 +293,12 @@ let private opInfo (instr: Instr) : OpInfo voption =
     match BaselineMemory.classify instr with
     | ValueSome info -> ValueSome info
     | ValueNone ->
-        match BaselineInteger.classify instr with
+        match BaselineAtomic.classify instr with
         | ValueSome info -> ValueSome info
-        | ValueNone -> BaselineFloat.classify instr
+        | ValueNone ->
+            match BaselineInteger.classify instr with
+            | ValueSome info -> ValueSome info
+            | ValueNone -> BaselineFloat.classify instr
 
 /// Admissibility of a single dead instruction; the sequence walker still
 /// visits every nested dead instruction and records its loops in preorder.
@@ -453,11 +455,17 @@ let private scanSeq (state: ScanState) (paramCount: int) (declared: int) (incomi
                     d <- d - info.Pops + info.Pushes
                     if info.Pushes > 0 then bumpDepth state d
                 | ValueNone ->
-                    match opInfo other with
+                    match BaselineAtomic.classify other with
                     | ValueSome info ->
+                        if BaselineAtomic.usesMemory other then state.UsesMemory <- true
                         d <- d - info.Pops + info.Pushes
                         if info.Pushes > 0 then bumpDepth state d
-                    | ValueNone -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
+                    | ValueNone ->
+                        match opInfo other with
+                        | ValueSome info ->
+                            d <- d - info.Pops + info.Pushes
+                            if info.Pushes > 0 then bumpDepth state d
+                        | ValueNone -> reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
     d, live
 
 let private analyzeBody (paramCount: int) (declared: int) (sites: LoopSite[]) (calls: CallInfo[])
@@ -543,7 +551,7 @@ type private EmitState =
       /// Set when this body actually enters a `call_indirect`; gating keeps the
       /// three indirect trap stubs out of bodies that cannot reach them.
       mutable IndirectUsed: bool
-      /// Import-trampoline call sites emitted inside this body (exported memory.grow).
+      /// Import-trampoline call sites emitted inside this body (host memory.grow).
       Patches: ResizeArray<BaselinePatch>
       /// Opt-in tiering plan for this body; ValueNone emits ordinary bytes.
       Hot: HotEmit voption }
@@ -637,8 +645,11 @@ let private emitGlobalSet (state: EmitState) index =
 
 /// Load the instance's current page count into RAX: length in bytes, shifted.
 /// Kept in one place for `memory.size` and `memory.grow`.
-let private emitCurrentPages (chunk: Chunk) (cacheMem: bool) =
-    if cacheMem then
+let private emitCurrentPages (chunk: Chunk) (cacheMem: bool) (isShared: bool) =
+    if isShared then
+        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.SharedLengthPtrOffset))
+        chunk.Emit(movRegMem Reg.RAX Reg.RAX)
+    elif cacheMem then
         chunk.Emit(X64.movRegReg Reg.RAX Reg.R13)
     else
         chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset))
@@ -648,7 +659,7 @@ let private emitCurrentPages (chunk: Chunk) (cacheMem: bool) =
 /// the same invocation is visible to the very next size and the length is
 /// always the one published for *this* instance.
 let private emitMemorySize (state: EmitState) =
-    emitCurrentPages state.Ctx.Chunk state.CacheMem
+    emitCurrentPages state.Ctx.Chunk state.CacheMem state.Ctx.Memory.IsShared
     pushRax state.Ctx I32
 
 let private emitReloadMemCache (chunk: Chunk) (cacheMem: bool) =
@@ -667,7 +678,35 @@ let private emitReloadMemCache (chunk: Chunk) (cacheMem: bool) =
 /// instantiation, so the newly visible suffix is zero even if a later access in
 /// this same invocation traps.
 let private emitMemoryGrow (state: EmitState) =
-    if state.Ctx.Memory.Exported then
+    if state.Ctx.Memory.IsShared then
+        let maxPages = state.Ctx.Memory.MaxPages
+        let retry = newLabel state "grow_cas_retry"
+        let fail = newLabel state "grow_fail"
+        let doneLabel = newLabel state "grow_done"
+        let chunk = state.Ctx.Chunk
+        flushAll state.Ctx
+        loadRaw32 state.Ctx Reg.RCX (state.Ctx.Depth - 1)
+        chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.SharedLengthPtrOffset))
+        chunk.Emit(movRegMem Reg.RAX Reg.R11)
+        chunk.Label retry
+        chunk.Emit(X64.movRegReg Reg.R10 Reg.RAX)
+        chunk.Emit(X64.shrImm Reg.R10 16)
+        chunk.Emit(X64.movRegReg Reg.RDX Reg.R10)
+        chunk.Emit(X64.addRegReg Reg.RDX Reg.RCX)
+        chunk.Emit(X64.cmpImm32 Reg.RDX (int32 maxPages))
+        chunk.Jump(jaRel32 (), fail)
+        chunk.Emit(X64.shlImm Reg.RDX 16)
+        chunk.Emit(lockCmpxchgMemReg 8 Reg.R11 Reg.RDX)
+        chunk.Jump(X64.jneRel32 0, retry)
+        chunk.Emit(X64.movRegReg Reg.RAX Reg.R10)
+        chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryLengthOffset) Reg.RDX)
+        chunk.Jump(X64.jmpRel32 0, doneLabel)
+        chunk.Label fail
+        chunk.Emit(X64.movImm32 Reg.RAX 0xFFFFFFFFu)
+        chunk.Label doneLabel
+        popN state.Ctx 1
+        pushRax state.Ctx I32
+    elif state.Ctx.Memory.HostMemory then
         let chunk = state.Ctx.Chunk
         flushAll state.Ctx
         chunk.Emit(movRegMemDisp8 Reg.R9 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.ArgsOffset))
@@ -698,7 +737,7 @@ let private emitMemoryGrow (state: EmitState) =
         let chunk = state.Ctx.Chunk
         flushAll state.Ctx
         // RAX keeps the previous page count to return on success.
-        emitCurrentPages chunk state.CacheMem
+        emitCurrentPages chunk state.CacheMem false
         loadRaw32 state.Ctx Reg.RCX (state.Ctx.Depth - 1)
         chunk.Emit(X64.movRegReg Reg.RDX Reg.RAX)
         chunk.Emit(X64.addRegReg Reg.RDX Reg.RCX)
@@ -725,7 +764,8 @@ let private checkedEndAndLength =
     Array.init 9 (fun width -> Array.append [| 0x48uy; 0x8Duy; 0x48uy; byte width |] lengthAgainstEnd) // lea rcx,[rax+width]; cmp
 
 /// Compute the effective logical address and prove it before touching memory.
-let private emitCheckedBase (ctx: EmitContext) (cacheMem: bool) (tagged: bool) (memArg: MemArg) (addressSlot: int) (widthBytes: int) =
+let private emitCheckedBaseCore (ctx: EmitContext) (cacheMem: bool) (tagged: bool) (isShared: bool) (checkAlign: bool)
+                                (memArg: MemArg) (addressSlot: int) (widthBytes: int) =
     let chunk = ctx.Chunk
     match ctx.Locs.[addressSlot] with
     | Const32 c ->
@@ -738,8 +778,21 @@ let private emitCheckedBase (ctx: EmitContext) (cacheMem: bool) (tagged: bool) (
         elif memArg.Offset <> 0 then
             chunk.Emit(X64.movImm32 Reg.R11 (uint32 memArg.Offset))
             chunk.Emit(X64.addRegReg Reg.RAX Reg.R11)
+    if checkAlign && widthBytes > 1 then
+        chunk.Emit [| 0xA8uy; byte (widthBytes - 1) |] // test al, (width - 1)
+        chunk.Jump(X64.jneRel32 0, Traps.UnalignedAtomic)
     // RCX = last byte exclusive; RAX stays the logical address for the access.
-    if cacheMem then
+    if isShared then
+        chunk.Emit leaRcxRaxWidth.[widthBytes]
+        chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.SharedLengthPtrOffset))
+        chunk.Emit [| 0x49uy; 0x39uy; 0x0Buy |] // cmp [r11], rcx
+        chunk.Jump(jbRel32 (), Traps.OutOfBounds)
+        if cacheMem then
+            chunk.Emit(X64.movRegReg Reg.R11 Reg.R12)
+        else
+            chunk.Emit(movRegMemDisp8 Reg.R11 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.MemoryOffset))
+        chunk.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    elif cacheMem then
         chunk.Emit leaRcxRaxWidth.[widthBytes]
         chunk.Emit(X64.cmpRegReg Reg.R13 Reg.RCX)
         chunk.Jump(jbRel32 (), Traps.OutOfBounds)
@@ -1128,7 +1181,8 @@ let private emitCallIndirect (state: EmitState) (typeIdx: int) (tableIdx: int) =
     // unsigned compare rejects 0xFFFFFFFF and every index at or past the end
     // of a zero-length table.
     loadRaw32 state.Ctx Reg.RAX (state.Ctx.Depth - 1)
-    state.Ctx.Chunk.Emit(X64.cmpImm32 Reg.RAX (int32 state.Shape.TableLength))
+    state.Ctx.Chunk.Emit(mov32RegMemDisp32 Reg.RCX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.TableLengthOffset))
+    state.Ctx.Chunk.Emit(X64.cmpRegReg32 Reg.RAX Reg.RCX)
     state.Ctx.Chunk.Jump(X64.jaeRel32 0, "trapTableBounds")
     state.Ctx.Chunk.Emit(movRegMemDisp32 Reg.RCX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.TableOffset))
     state.Ctx.Chunk.Emit(movsxdRegMemSibDisp8 Reg.R10 Reg.RCX Reg.RAX 4 0y)
@@ -1497,6 +1551,7 @@ let private emitSeq (state: EmitState) (initialTop: int) (instrs: Instr list) : 
                     live <- false
                 | other ->
                     if BaselineMemory.emit state.Ctx other then ()
+                    elif BaselineAtomic.emit state.Ctx other then ()
                     elif BaselineInteger.emit state.Ctx other then ()
                     elif BaselineFloat.emit state.Ctx other then ()
                     else reject (sprintf "instruction %A is not admitted by the baseline emitter" other)
@@ -1565,13 +1620,59 @@ let private emitImportUnit (charge: int) (index: int) (parameters: ValType[]) (r
         | ValueNone -> labels.["body"]
     struct (bytes, labels.["body"], main, patches)
 
+/// Emit a native stub for an external table callback under the checked internal
+/// call convention. Writes callbackIndex to args[0], arguments to args[1..arity],
+/// publishes depth-1, invokes [RBX + ExternalTableBridgeOffset], checks trap,
+/// and returns RAX (or 0 for void).
+let internal emitExternalTableStub (charge: int) (callbackIndex: int) (parameters: ValType[]) (result: ValType voption) : byte[] =
+    let chunk = Chunk()
+    emitBodyPrologue chunk false 0
+    emitEntryGuard chunk charge
+    chunk.Emit(movRegMemDisp8 Reg.R9 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.ArgsOffset))
+    chunk.Emit(X64.movImm32 Reg.RAX (uint32 callbackIndex))
+    chunk.Emit(movMemDisp32Reg Reg.R9 0 Reg.RAX)
+    for argument in 0 .. parameters.Length - 1 do
+        let src = paramOffset argument
+        if widthOf parameters.[argument] = 4 then
+            chunk.Emit(mov32RegMemRbp Reg.R10 src)
+        else
+            chunk.Emit(movRegMemRbp Reg.R10 src)
+        chunk.Emit(movMemDisp32Reg Reg.R9 (int32 (8 * (argument + 1))) Reg.R10)
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBP 32y)
+    chunk.Emit(X64.subImmBest Reg.R10 1)
+    chunk.Emit(movMemDisp8Reg Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.DepthOffset) Reg.R10)
+    let argReg = contextRegister ()
+    chunk.Emit(X64.movRegReg argReg Reg.RBX)
+    chunk.Emit(andImm32 Reg.RSP -16)
+    if OperatingSystem.IsWindows() then chunk.Emit(X64.subImmBest Reg.RSP 32)
+    chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBX (int32 WasmEngine.ToIR.InstanceLayout.ExternalTableBridgeOffset))
+    chunk.Emit(X64.callReg Reg.RAX)
+    chunk.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    chunk.Emit(X64.subImmBest Reg.RSP 8)
+    let returned = "extReturned"
+    chunk.Emit(movRegMemDisp8 Reg.R10 Reg.RBX (int8 WasmEngine.ToIR.InstanceLayout.TrapOffset))
+    chunk.Emit(movReg32MemDisp8 Reg.R11 Reg.R10 0y)
+    chunk.Emit(testRegReg Reg.R11 Reg.R11)
+    chunk.Jump(X64.jeRel32 0, returned)
+    chunk.Jump(X64.jmpRel32 0, "trapPropagate")
+    chunk.Label returned
+    if result.IsNone then chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    emitEpilogue chunk false 0
+    emitTrap chunk false 0 "trapDepth" WasmEngine.ToIR.TrapReason.CallDepth
+    emitTrap chunk false 0 "trapFuel" WasmEngine.ToIR.TrapReason.FuelExhausted
+    chunk.Label "trapPropagate"
+    chunk.Emit(xorRegReg32 Reg.RAX Reg.RAX)
+    emitEpilogue chunk false 0
+    let _, bytes = chunk.Finish()
+    bytes
+
 /// The operand, local, and optional R12/R13 memory-cache save slots below saved RBX, 16-byte aligned.
 let private frameBytesOf (analysis: Analysis) (cacheMem: bool) =
     ((8 * (analysis.MaxDepth + analysis.DeclaredLocals) + (if cacheMem then 16 else 0) + 15) / 16) * 16
 
 let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (localTypes: ValType[])
                          (resultType: ValType voption) (hostArity: int voption) (calls: CallInfo[])
-                         (shape: ModuleShape) (globals: GlobalType[]) (hasMemory: bool) (exported: bool) (tagged: bool) (maxPages: int)
+                         (shape: ModuleShape) (globals: GlobalType[]) (hasMemory: bool) (hostMemory: bool) (isShared: bool) (tagged: bool) (maxPages: int)
                          (analysis: Analysis) (hot: HotEmit voption) (body: Instr list) : BaselineUnit =
     let cacheMem = analysis.UsesMemory && hasMemory && not tagged
     let frameBytes = frameBytesOf analysis cacheMem
@@ -1588,9 +1689,11 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
           LocalOffset = (fun idx -> localOffsetOf paramCount analysis.MaxDepth idx)
           Instance = Reg.RBX
           Memory = { Tagged = tagged
-                     Exported = exported
+                     HostMemory = hostMemory
+                     IsShared = isShared
                      MaxPages = maxPages
-                     CheckedBase = (fun memArg addressSlot width -> emitCheckedBase ctx cacheMem tagged memArg addressSlot width) } }
+                     CheckedBase = (fun memArg addressSlot width -> emitCheckedBaseCore ctx cacheMem tagged isShared false memArg addressSlot width)
+                     CheckedAtomicBase = (fun memArg addressSlot width -> emitCheckedBaseCore ctx cacheMem tagged isShared true memArg addressSlot width) } }
     let state =
         { Ctx = ctx
           MaxDepth = analysis.MaxDepth
@@ -1655,6 +1758,8 @@ let private emitFunction (maxFrameBytes: int) (charge: int) (paramCount: int) (l
     emitTrap chunk cacheMem frameBytes Traps.DivideByZero WasmEngine.ToIR.TrapReason.DivideByZero
     emitTrap chunk cacheMem frameBytes Traps.IntegerOverflow WasmEngine.ToIR.TrapReason.IntegerOverflow
     emitTrap chunk cacheMem frameBytes Traps.InvalidConversion WasmEngine.ToIR.TrapReason.InvalidConversion
+    emitTrap chunk cacheMem frameBytes Traps.UnalignedAtomic WasmEngine.ToIR.TrapReason.UnalignedAtomic
+    emitTrap chunk cacheMem frameBytes Traps.ExpectedSharedMemory WasmEngine.ToIR.TrapReason.ExpectedSharedMemory
     if state.IndirectUsed then
         emitTrap chunk cacheMem frameBytes "trapTableBounds" WasmEngine.ToIR.TrapReason.TableBounds
         emitTrap chunk cacheMem frameBytes "trapNullElement" WasmEngine.ToIR.TrapReason.NullElement
@@ -1692,18 +1797,18 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
     let types = List.toArray module'.Types
     // Function imports populate the front of the module function index space
     // and the descriptor table. Every numeric parameter and single result of
-    // any numeric type is admitted; a non-function import or a bad type index
-    // fails closed here.
+    // any numeric type is admitted. Memory imports have their own index space.
     let importSignatures =
         module'.Imports
-        |> List.map (fun import ->
+        |> List.choose (fun import ->
             match import.Desc with
+            | ImportMem _ -> None
             | ImportFunc typeIdx ->
                 if typeIdx < 0 || typeIdx >= types.Length then
                     reject (sprintf "import %s.%s names type index %d out of range" import.Module import.Name typeIdx)
                 let signature = types.[typeIdx]
                 resultType signature.Results |> ignore
-                signature
+                Some signature
             | _ -> reject (sprintf "import %s.%s is not a function" import.Module import.Name))
         |> List.toArray
     // MVP has at most one funcref table, already enforced by the decoder. The
@@ -1721,12 +1826,8 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
         match element.Offset with
         | [ I32Const _ ] -> ()
         | _ -> reject "only constant element segment offsets are admitted"
-    // MVP allows at most one memory; a second would make every access ambiguous.
-    if module'.Memories.Length > 1 then
-        reject "multiple memories are not admitted by the baseline emitter"
-    let hasMemory = not module'.Memories.IsEmpty
-    // Exported and private memory both use direct packed bytes in linear memory.
-    let exported = module'.Exports |> List.exists (fun export -> export.Desc = ExportMem 0)
+    let hasMemory = validated.Memory.IsSome
+    // Host and private memory both use direct packed bytes in linear memory.
     let tagged = false
     // The same page maximum the checked tier uses, and the same one Compile
     // reserves backing for when the module grows: the declared maximum clamped
@@ -1835,7 +1936,7 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
         largestFrame <- max largestFrame (frameBytesOf analysis (analysis.UsesMemory && hasMemory && not tagged))
         let unit =
             emitFunction maxFrameBytes charge paramCount localTypes result hostArity calls shape globals
-                         hasMemory exported tagged maxPages analysis hotFor func.Body
+                         hasMemory validated.HostMemory validated.IsSharedMemory tagged maxPages analysis hotFor func.Body
         let struct (bytes, _, _, _) = unit
         total <- total + bytes.Length
         if total > maxEmittedBytes then

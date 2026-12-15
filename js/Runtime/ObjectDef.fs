@@ -451,6 +451,9 @@ let private defineNativeFunctionCode2 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr
 let private defineNativeFunctionCode3 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
     Compile.compileJsBuiltinAdapter3 jit builtinAddr
 
+let private defineNativeFunctionCode4 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
+    Compile.compileJsBuiltinAdapter4 jit builtinAddr
+
 let private builtinAddress (name: string) =
     Js.Runtime.BuiltinRegistry.getAddress name
 
@@ -469,8 +472,14 @@ let private defineBuiltinFunctionValue2 (jit: Js.Asm.Jit.JitCompiler) (builtinNa
 let private defineBuiltinFunctionValue3 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
     int64 (BridgeClass.createFunction (defineNativeFunctionCode3 jit (builtinAddress builtinName)))
 
+let private defineBuiltinFunctionValue4 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
+    int64 (BridgeClass.createFunction (defineNativeFunctionCode4 jit (builtinAddress builtinName)))
+
 let private defineBuiltinMethodValue0 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
     int64 (BridgeClass.createFunction (defineNativeMethodCode0 jit (builtinAddress builtinName)))
+
+let private defineBuiltinMethodValue2 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
+    int64 (BridgeClass.createFunction (defineNativeMethodCode2 jit (builtinAddress builtinName)))
 
 let private defineBuiltinFunctionProperty1
     (jit: Js.Asm.Jit.JitCompiler)
@@ -502,6 +511,17 @@ let private defineBuiltinFunctionProperty3
     (builtinName: string)
     =
     let methodBits = defineBuiltinFunctionValue3 jit builtinName
+    defineProperty targetBits { Name = name; Value = methodBits; Flags = flags }
+    methodBits
+
+let private defineBuiltinFunctionProperty4
+    (jit: Js.Asm.Jit.JitCompiler)
+    (targetBits: int64)
+    (name: string)
+    (flags: PropertyFlags)
+    (builtinName: string)
+    =
+    let methodBits = defineBuiltinFunctionValue4 jit builtinName
     defineProperty targetBits { Name = name; Value = methodBits; Flags = flags }
     methodBits
 
@@ -870,6 +890,7 @@ let private registerRuntimeHostLocalePrimitives (jit: Js.Asm.Jit.JitCompiler) =
 let installStringRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     registerRuntimeHostCollationPrimitive jit
     registerRuntimeHostLocalePrimitives jit
+    Compile.registerSharedBufferPrimitives jit
     let quotation = Js.QuoteLang.StringRuntime.prototypeMethodsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
     let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
@@ -1024,6 +1045,7 @@ let registerProcessLocalRuntimePrimitives (jit: Js.Asm.Jit.JitCompiler) =
     registerRuntimeHostDatePrimitive jit
     registerRuntimeHostCollationPrimitive jit
     registerRuntimeHostLocalePrimitives jit
+    Compile.registerSharedBufferPrimitives jit
 
 let installDateRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     registerRuntimeHostDatePrimitive jit
@@ -1097,6 +1119,25 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
     installSpecGapsRuntime jit
+    let sabSpeciesQuotation =
+        <@
+            let rec speciesGetter (thisArg: Js.QuoteLang.JsHeap.Value) = thisArg
+            let globalObj = Js.QuoteLang.JsHeap.globalThis()
+            let symbolCtor = Js.QuoteLang.JsHeap.get globalObj (Js.QuoteLang.JsHeap.nameLiteral "Symbol")
+            let sabCtor = Js.QuoteLang.JsHeap.get globalObj (Js.QuoteLang.JsHeap.nameLiteral "SharedArrayBuffer")
+            if Js.QuoteLang.JsHeap.kind symbolCtor <> Js.QuoteLang.JsHeap.ValueKind.undefined
+               && Js.QuoteLang.JsHeap.kind sabCtor <> Js.QuoteLang.JsHeap.ValueKind.undefined then
+                let species = Js.QuoteLang.JsHeap.get symbolCtor (Js.QuoteLang.JsHeap.nameLiteral "species")
+                if Js.QuoteLang.JsHeap.kind species <> Js.QuoteLang.JsHeap.ValueKind.undefined then
+                    let descriptor = Js.QuoteLang.JsHeap.newObject()
+                    let getter = Js.QuoteLang.JsHeap.functionValue speciesGetter (Js.QuoteLang.JsHeap.nameLiteral "get [Symbol.species]")
+                    Js.QuoteLang.JsHeap.set descriptor (Js.QuoteLang.JsHeap.nameLiteral "get") getter |> ignore
+                    Js.QuoteLang.JsHeap.set descriptor (Js.QuoteLang.JsHeap.nameLiteral "configurable") (Js.QuoteLang.JsHeap.bool true) |> ignore
+                    Js.QuoteLang.JsHeap.defineProperty sabCtor species descriptor |> ignore
+            Js.QuoteLang.JsHeap.undefined()
+        @>
+    let sabSpeciesThunk = compileObjectDefThunk jit "quotelang-sab-species-install" sabSpeciesQuotation
+    runObjectDefThunk "quotelang-sab-species-install" sabSpeciesThunk [||] |> ignore
     installTypedArrayIntrinsicRuntime jit
     installFunctionMetaTable jit
 
@@ -1705,6 +1746,68 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let arrayBufferCtor, arrayBufferProto = realizeClassDef jit arrayBufferClass
     ignore (defineNativeBuiltinMethodProperty2 jit arrayBufferProto "slice" PropertyFlags.method_ "js_array_buffer_slice")
     publishGlobal "ArrayBuffer" arrayBufferCtor
+
+    let symbolToStringTagBits = (3L <<< 3) ||| Tag.Symbol
+    let toStringTagFlags = PropertyFlags.create false false true
+    let sabCtor =
+        let ctorBits = defineBuiltinFunctionValue2 jit "js_shared_array_buffer_constructor_call"
+        let constructBits = defineBuiltinMethodValue2 jit "js_shared_array_buffer_constructor"
+        setConstructImplementation ctorBits constructBits
+        let protoBits =
+            defineObjectRaw {
+                DebugName = Some "SharedArrayBuffer.prototype"
+                Prototype = Some objectProto
+                SlotCapacity = Some 16
+                Properties = []
+            }
+        defineKeyedProperty protoBits { Key = SymbolKey symbolToStringTagBits; Value = stringValue "SharedArrayBuffer"; Flags = toStringTagFlags }
+        realizeAccessorDef jit protoBits {
+            Key = Js.Runtime.JsEntityDef.StringKey "byteLength"
+            Getter = Some (Js.Runtime.JsEntityDef.Constant (defineBuiltinMethodValue0 jit "js_shared_array_buffer_byte_length"))
+            Setter = None
+            Attrs = Js.Runtime.JsEntityDef.PropertyAttrs.create false false true
+        }
+        realizeAccessorDef jit protoBits {
+            Key = Js.Runtime.JsEntityDef.StringKey "maxByteLength"
+            Getter = Some (Js.Runtime.JsEntityDef.Constant (defineBuiltinMethodValue0 jit "js_shared_array_buffer_max_byte_length"))
+            Setter = None
+            Attrs = Js.Runtime.JsEntityDef.PropertyAttrs.create false false true
+        }
+        realizeAccessorDef jit protoBits {
+            Key = Js.Runtime.JsEntityDef.StringKey "growable"
+            Getter = Some (Js.Runtime.JsEntityDef.Constant (defineBuiltinMethodValue0 jit "js_shared_array_buffer_growable"))
+            Setter = None
+            Attrs = Js.Runtime.JsEntityDef.PropertyAttrs.create false false true
+        }
+        ignore (defineNativeBuiltinMethodProperty1 jit protoBits "grow" PropertyFlags.method_ "js_shared_array_buffer_grow")
+        ignore (defineNativeBuiltinMethodProperty2 jit protoBits "slice" PropertyFlags.method_ "js_shared_array_buffer_slice")
+        linkConstructorAndPrototype ctorBits protoBits
+        ctorBits
+    setPrototypeBits sabCtor functionProto
+    publishGlobal "SharedArrayBuffer" sabCtor
+
+    let atomicsObj =
+        defineObjectRaw {
+            DebugName = Some "Atomics"
+            Prototype = Some objectProto
+            SlotCapacity = Some 24
+            Properties = []
+        }
+    defineKeyedProperty atomicsObj { Key = SymbolKey symbolToStringTagBits; Value = stringValue "Atomics"; Flags = toStringTagFlags }
+    ignore (defineBuiltinFunctionProperty2 jit atomicsObj "load" PropertyFlags.method_ "js_atomics_load")
+    ignore (defineBuiltinFunctionProperty3 jit atomicsObj "store" PropertyFlags.method_ "js_atomics_store")
+    ignore (defineBuiltinFunctionProperty3 jit atomicsObj "add" PropertyFlags.method_ "js_atomics_add")
+    ignore (defineBuiltinFunctionProperty3 jit atomicsObj "sub" PropertyFlags.method_ "js_atomics_sub")
+    ignore (defineBuiltinFunctionProperty3 jit atomicsObj "and" PropertyFlags.method_ "js_atomics_and")
+    ignore (defineBuiltinFunctionProperty3 jit atomicsObj "or" PropertyFlags.method_ "js_atomics_or")
+    ignore (defineBuiltinFunctionProperty3 jit atomicsObj "xor" PropertyFlags.method_ "js_atomics_xor")
+    ignore (defineBuiltinFunctionProperty3 jit atomicsObj "exchange" PropertyFlags.method_ "js_atomics_exchange")
+    ignore (defineBuiltinFunctionProperty4 jit atomicsObj "compareExchange" PropertyFlags.method_ "js_atomics_compare_exchange")
+    ignore (defineBuiltinFunctionProperty1 jit atomicsObj "isLockFree" PropertyFlags.method_ "js_atomics_is_lock_free")
+    ignore (defineBuiltinFunctionProperty4 jit atomicsObj "wait" PropertyFlags.method_ "js_atomics_wait")
+    ignore (defineBuiltinFunctionProperty3 jit atomicsObj "notify" PropertyFlags.method_ "js_atomics_notify")
+    ignore (defineBuiltinFunctionProperty1 jit atomicsObj "pause" PropertyFlags.method_ "js_atomics_pause")
+    publishGlobal "Atomics" atomicsObj
 
     defineTypedArrayCtor "Uint8Array" "js_uint8_array_constructor"
     defineTypedArrayCtor "Uint16Array" "js_uint16_array_constructor"

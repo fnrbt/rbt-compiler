@@ -17,6 +17,8 @@ type MapBrand = MapBrand
 type SetBrand = SetBrand
 type WeakMapBrand = WeakMapBrand
 type WeakSetBrand = WeakSetBrand
+type WeakRefBrand = WeakRefBrand
+type FinalizationRegistryBrand = FinalizationRegistryBrand
 
 let collectionGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -41,9 +43,33 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and isArray (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.array
 
+        and isRegExp (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.other && JsHeap.isRegex value = JsHeap.bool true
+
         and isObjectLike (value: JsHeap.Value) =
             let kind = JsHeap.kind value
-            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_
+            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_ || isRegExp value
+
+        and isSymbol (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.other && JsHeap.isRegex value <> JsHeap.bool true
+
+        and isNonRegisteredSymbol (value: JsHeap.Value) =
+            if not (isSymbol value) then false
+            else
+                let registryValues = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.symbolForValues
+                if not (isArray registryValues) then true
+                else
+                    let len = JsHeap.arrayLength registryValues
+                    let mutable i = 0L
+                    let mutable found = false
+                    while i < len && not found do
+                        if JsHeap.strictEquals (JsHeap.arrayGetIndex registryValues i) value = JsHeap.bool true then
+                            found <- true
+                        i <- i + 1L
+                    not found
+
+        and canBeHeldWeakly (value: JsHeap.Value) =
+            isObjectLike value || isNonRegisteredSymbol value
 
         and truthy (value: JsHeap.Value) =
             if isUndefinedOrNull value || value = JsHeap.bool false then
@@ -961,6 +987,70 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 |> ignore
             thisArg
 
+        and weakRefCtor (thisArg: JsHeap.Value) (target: JsHeap.Value) =
+            if not (canBeHeldWeakly target) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid value used as weak ref target"))
+            else
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.weakRefTarget target |> ignore
+                thisArg
+
+        and weakRefDeref (thisArg: JsHeap.Value) =
+            if JsHeap.kind thisArg <> JsHeap.ValueKind.object then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Method WeakRef.prototype.deref called on incompatible receiver"))
+            else
+                let target = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.weakRefTarget
+                if JsHeap.kind target = JsHeap.ValueKind.undefined then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Method WeakRef.prototype.deref called on incompatible receiver"))
+                else
+                    target
+
+        and requireFinalizationRegistryCells (thisArg: JsHeap.Value) (methodName: JsHeap.Value) =
+            if JsHeap.kind thisArg <> JsHeap.ValueKind.object
+               || not (isFunction (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.finalizationRegistryCallback)) then
+                JsHeap.throwValue (typeError (JsHeap.concat (JsHeap.stringLiteral "Method FinalizationRegistry.prototype.") (JsHeap.concat methodName (JsHeap.stringLiteral " called on incompatible receiver"))))
+            else
+                let cells = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.finalizationRegistryCells
+                if isArray cells then cells else JsHeap.newArray 0L
+
+        and finalizationRegistryCtor (thisArg: JsHeap.Value) (cleanupCallback: JsHeap.Value) =
+            if not (isFunction cleanupCallback) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "FinalizationRegistry cleanup callback must be callable"))
+            else
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.finalizationRegistryCallback cleanupCallback |> ignore
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.finalizationRegistryCells (JsHeap.newArray 0L) |> ignore
+                thisArg
+
+        and finalizationRegistryRegister (thisArg: JsHeap.Value) (target: JsHeap.Value) (heldValue: JsHeap.Value) (unregisterToken: JsHeap.Value) =
+            let cells = requireFinalizationRegistryCells thisArg (JsHeap.stringLiteral "register")
+            if not (canBeHeldWeakly target) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid value used as FinalizationRegistry target"))
+            elif truthy (JsHeap.sameValue target heldValue) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "FinalizationRegistry target and heldValue cannot be the same"))
+            elif JsHeap.kind unregisterToken <> JsHeap.ValueKind.undefined && not (canBeHeldWeakly unregisterToken) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid value used as FinalizationRegistry unregisterToken"))
+            else
+                let cell = JsHeap.newArray 3L
+                JsHeap.arraySet cell 0L target |> ignore
+                JsHeap.arraySet cell 1L heldValue |> ignore
+                JsHeap.arraySet cell 2L unregisterToken |> ignore
+                JsHeap.arrayPush cells cell |> ignore
+                JsHeap.undefined()
+
+        and finalizationRegistryUnregister (thisArg: JsHeap.Value) (unregisterToken: JsHeap.Value) =
+            let cells = requireFinalizationRegistryCells thisArg (JsHeap.stringLiteral "unregister")
+            if not (canBeHeldWeakly unregisterToken) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid value used as FinalizationRegistry unregisterToken"))
+            else
+                let mutable removed = false
+                let mutable i = JsHeap.arrayLength cells - 1L
+                while i >= 0L do
+                    let cell = JsHeap.arrayGetIndex cells i
+                    if truthy (JsHeap.sameValue (JsHeap.arrayGetIndex cell 2L) unregisterToken) then
+                        removeAt cells i |> ignore
+                        removed <- true
+                    i <- i - 1L
+                JsHeap.bool removed
+
         // The tombstone must exist before the first collection is used; the
         // iteration protocol module (installed later) keeps the one it finds.
         if JsHeap.kind (tombstone ()) <> JsHeap.ValueKind.object then
@@ -1114,8 +1204,56 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.get (JsClass.prototypeValue (JsClass.classPrototype weakSetClass)) (JsHeap.nameLiteral "add"))
         |> ignore
 
+        let weakRefClass =
+            JsClass.defineNamedClass<WeakRefBrand, _>
+                (JsHeap.nameLiteral "WeakRef")
+                (JsHeap.nameLiteral "WeakRef")
+                weakRefCtor
+                (objectPrototypeValue())
+
+        weakRefClass
+        |> JsClass.classPrototype
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "deref") (JsHeap.nameLiteral "deref") weakRefDeref
+        |> JsClass.prototypeValue
+        |> ignore
+
+        let weakRefProto = JsClass.prototypeValue (JsClass.classPrototype weakRefClass)
+        JsObjectDef.ofValue<WeakRefBrand> weakRefProto
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "WeakRef") false false true
+        |> JsObjectDef.value
+        |> ignore
+
+        let finalizationRegistryClass =
+            JsClass.defineNamedClass<FinalizationRegistryBrand, _>
+                (JsHeap.nameLiteral "FinalizationRegistry")
+                (JsHeap.nameLiteral "FinalizationRegistry")
+                finalizationRegistryCtor
+                (objectPrototypeValue())
+
+        finalizationRegistryClass
+        |> JsClass.classPrototype
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "register") (JsHeap.nameLiteral "register") finalizationRegistryRegister
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "unregister") (JsHeap.nameLiteral "unregister") finalizationRegistryUnregister
+        |> JsClass.prototypeValue
+        |> ignore
+
+        let finalizationRegistryProto = JsClass.prototypeValue (JsClass.classPrototype finalizationRegistryClass)
+        JsObjectDef.ofValue<FinalizationRegistryBrand> finalizationRegistryProto
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "FinalizationRegistry") false false true
+        |> JsObjectDef.value
+        |> ignore
+        let registerFn = JsHeap.get finalizationRegistryProto (JsHeap.nameLiteral "register")
+        if isFunction registerFn then
+            let metaTriple = JsHeap.newArray 0L
+            JsHeap.arrayPush metaTriple registerFn |> ignore
+            JsHeap.arrayPush metaTriple (JsHeap.stringLiteral "register") |> ignore
+            JsHeap.arrayPush metaTriple (JsHeap.int 2L) |> ignore
+            JsHeap.functionMetaSet metaTriple |> ignore
+
         publish (JsHeap.nameLiteral "Map") (JsClass.classConstructor mapClass) |> ignore
         publish (JsHeap.nameLiteral "Set") (JsClass.classConstructor setClass) |> ignore
         publish (JsHeap.nameLiteral "WeakMap") (JsClass.classConstructor weakMapClass) |> ignore
-        publish (JsHeap.nameLiteral "WeakSet") (JsClass.classConstructor weakSetClass)
+        publish (JsHeap.nameLiteral "WeakSet") (JsClass.classConstructor weakSetClass) |> ignore
+        publish (JsHeap.nameLiteral "WeakRef") (JsClass.classConstructor weakRefClass) |> ignore
+        publish (JsHeap.nameLiteral "FinalizationRegistry") (JsClass.classConstructor finalizationRegistryClass)
     @>

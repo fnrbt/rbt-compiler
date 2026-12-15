@@ -246,6 +246,10 @@ module Traps =
     let IntegerOverflow = "trapOverflow"
     [<Literal>]
     let InvalidConversion = "trapInvalidConversion"
+    [<Literal>]
+    let UnalignedAtomic = "trapUnalignedAtomic"
+    [<Literal>]
+    let ExpectedSharedMemory = "trapExpectedSharedMemory"
 
 /// Linear-memory services supplied by the baseline emitter. `CheckedBase`
 /// proves `u32 address + u32 static offset + width <= current length` in
@@ -254,10 +258,12 @@ module Traps =
 /// for private memory, preserving RDX (store value). `addressSlot` is absolute.
 type MemoryContext =
     { Tagged: bool
-      Exported: bool
+      HostMemory: bool
+      IsShared: bool
       /// This module's checked page maximum (Validation.memoryMaxPages).
       MaxPages: int
-      CheckedBase: MemArg -> int -> int -> unit }
+      CheckedBase: MemArg -> int -> int -> unit
+      CheckedAtomicBase: MemArg -> int -> int -> unit }
 
 /// Mutable per-body emission context. Operand slot types and virtual locations
 /// live here so helpers read operands without spilling to stack frames.
