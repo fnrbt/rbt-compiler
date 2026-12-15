@@ -35,6 +35,14 @@ let isRegisteredBuiltin (mi: MethodInfo) : bool =
 let registerBuiltinMethod (mi: MethodInfo) : unit =
     registeredBuiltins.Add(mi) |> ignore
 
+/// Register an external assembly's [<QuoteBuiltin>] stub methods with QuoteLang.
+/// Safe to call either before or after BuiltinRegistry initialization.
+let registerBuiltinAssembly (asm: Assembly) : unit =
+    if not (isNull asm) then
+        Js.QuoteLang.QuoteLang.registerBuiltinAssembly asm
+        for mi in Js.QuoteLang.QuoteLang.discoverQuoteBuiltinsInAssembly asm do
+            registerBuiltinMethod mi
+
 // Markers are defined in QuoteLang.fs - compiler recognizes them by name
 
 // ============================================================================

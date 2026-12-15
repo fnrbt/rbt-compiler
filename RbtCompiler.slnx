@@ -1,0 +1,9 @@
+<Solution>
+  <Project Path="compiler/Asm/Asm.fsproj" />
+  <Project Path="compiler/Compiler.fsproj" />
+  <Project Path="compiler/FSharp/Compiler.FSharp.fsproj" />
+  <Project Path="compiler/JavaScript/Compiler.JavaScript.fsproj" />
+  <Project Path="js/Js.fsproj" />
+  <Project Path="js/FSharpRuntime/Js.FSharpRuntime.fsproj" />
+  <Project Path="wasm/Wasm.fsproj" />
+</Solution>

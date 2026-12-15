@@ -25,14 +25,41 @@ let private quoteBuiltinAttrType = typeof<QuoteBuiltinAttribute>
 [<AttributeUsage(AttributeTargets.Parameter, Inherited = false)>]
 type JsCallableAttribute() = inherit System.Attribute()
 
-/// Discover all methods decorated with [<QuoteBuiltin>] in this assembly.
+let private registeredBuiltinAssemblies = System.Collections.Generic.HashSet<Assembly>()
+let private builtinAssemblyLock = obj ()
+
+/// Discover all methods decorated with [<QuoteBuiltin>] in a given assembly.
+let discoverQuoteBuiltinsInAssembly (asm: Assembly) : System.Reflection.MethodInfo list =
+    if isNull asm then []
+    else
+        let flags = BindingFlags.Public ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly
+        asm.GetTypes()
+        |> Seq.collect (fun ty -> ty.GetMethods(flags))
+        |> Seq.filter (fun mi ->
+               mi.GetCustomAttributes(false) |> Seq.exists (fun a -> quoteBuiltinAttrType = a.GetType()))
+        |> List.ofSeq
+
+/// Register an external assembly containing [<QuoteBuiltin>] marker methods.
+let registerBuiltinAssembly (asm: Assembly) : unit =
+    if not (isNull asm) then
+        lock builtinAssemblyLock (fun () ->
+            registeredBuiltinAssemblies.Add(asm) |> ignore)
+
+/// Discover all methods decorated with [<QuoteBuiltin>] in this assembly
+/// and any registered external assemblies.
 /// Called once at startup to populate the registration set.
 let discoverQuoteBuiltins () : System.Reflection.MethodInfo list =
-    let flags = BindingFlags.Public ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly
-    System.Reflection.Assembly.GetExecutingAssembly().GetTypes()
-    |> Seq.collect (fun ty -> ty.GetMethods(flags))
-    |> Seq.filter (fun mi ->
-           mi.GetCustomAttributes(false) |> Seq.exists (fun a -> quoteBuiltinAttrType = a.GetType()))
+    let assemblies =
+        lock builtinAssemblyLock (fun () ->
+            let list = ResizeArray<Assembly>()
+            list.Add(Assembly.GetExecutingAssembly())
+            for asm in registeredBuiltinAssemblies do
+                if not (list.Contains(asm)) then
+                    list.Add(asm)
+            list.ToArray())
+    assemblies
+    |> Seq.collect discoverQuoteBuiltinsInAssembly
+    |> Seq.distinct
     |> List.ofSeq
 
 // ============================================================================

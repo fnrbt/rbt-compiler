@@ -37,6 +37,29 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             let mantissaMask = 4503599627370495L
             (bits &&& expMask) = expMask && (bits &&& mantissaMask) <> 0L
 
+        and isFiniteBits (bits: int64) =
+            let expMask = 9218868437227405312L
+            (bits &&& expMask) <> expMask
+
+        and timeClipMs (ms: int64) =
+            let maxTimeMs = 8640000000000000L
+            if ms = invalidDateSentinel() || ms > maxTimeMs || ms < -maxTimeMs then
+                invalidDateSentinel()
+            else
+                ms
+
+        and finiteIntOrInvalid (value: JsHeap.Value) (nullToFallback: bool) (fallback: int64) =
+            if isUndefined value then
+                invalidDateSentinel()
+            elif JsHeap.kind value = JsHeap.ValueKind.null_ then
+                if nullToFallback then fallback else invalidDateSentinel()
+            else
+                let bits = JsHeap.float64Bits value
+                if isNanBits bits || not (isFiniteBits bits) then
+                    invalidDateSentinel()
+                else
+                    Float.toInt bits
+
         and numberFromMs (ms: int64) =
             JsHeap.numberFromFloat64Bits (Float.fromInt ms)
 
@@ -141,9 +164,8 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
         and normalizeYear (year: int64) =
             if year >= 0L && year <= 99L then year + 1900L else year
 
-        and makeUtcMillis (yearArg: int64) (monthArg: int64) (dayArg: int64) (hourArg: int64) (minuteArg: int64) (secondArg: int64) (msArg: int64) =
-            let baseYear = normalizeYear yearArg
-            let year = baseYear + floorDiv monthArg 12L
+        and makeUtcMillisExact (yearArg: int64) (monthArg: int64) (dayArg: int64) (hourArg: int64) (minuteArg: int64) (secondArg: int64) (msArg: int64) =
+            let year = yearArg + floorDiv monthArg 12L
             let month0 = floorMod monthArg 12L
             let month = month0 + 1L
             let adjustedYear = year - (if month <= 2L then 1L else 0L)
@@ -158,6 +180,9 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             + minuteArg * (msPerMinute())
             + secondArg * (msPerSecond())
             + msArg
+
+        and makeUtcMillis (yearArg: int64) (monthArg: int64) (dayArg: int64) (hourArg: int64) (minuteArg: int64) (secondArg: int64) (msArg: int64) =
+            makeUtcMillisExact (normalizeYear yearArg) monthArg dayArg hourArg minuteArg secondArg msArg
 
         and digitAt (text: JsHeap.Value) (index: int64) =
             let c = JsHeap.stringCharCodeAt text index
