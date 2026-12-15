@@ -827,3 +827,27 @@ let lockCmpxchgMemReg (width: int) (baseReg: Reg) (replacementReg: Reg) : byte[]
 
 /// PAUSE — spin-wait hint (F3 90)
 let pause () : byte[] = [| 0xF3uy; 0x90uy |]
+
+// ============================================================================
+// Agent extension sections (AArch64 port). An emitter that needs an x64
+// instruction with no named encoder here adds one ONLY directly above its own
+// marker (Edit anchored on that marker line). Each new encoder keeps x64
+// semantics and must implement both targets:
+//     if Target.isArm64 () then <AArch64 sequence via Arm64Asm> else <x64 bytes>
+// See docs/AARCH64-PORT.md.
+// ============================================================================
+
+// --- section: isa ---
+// --- end section: isa ---
+// --- section: runtime ---
+// --- end section: runtime ---
+// --- section: lowcodegen ---
+// --- end section: lowcodegen ---
+// --- section: fsharp ---
+// --- end section: fsharp ---
+// --- section: jscompile ---
+// --- end section: jscompile ---
+// --- section: baselinev4 ---
+// --- end section: baselinev4 ---
+// --- section: wasm ---
+// --- end section: wasm ---

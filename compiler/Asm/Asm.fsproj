@@ -9,12 +9,16 @@
 
   <ItemGroup>
     <Compile Include="BinaryWriter.fs" />
+    <Compile Include="Target.fs" />
+    <Compile Include="Arm64Asm.fs" />
+    <Compile Include="CodePatch.fs" />
     <Compile Include="Encoding.fs" />
     <Compile Include="X64Codec.fs" />
     <Compile Include="BackendInterface.fs" />
     <Compile Include="Backend.fs" />
     <Compile Include="StructuredAsm.fs" />
     <Compile Include="Memory.fs" />
+    <Compile Include="NativeAbi.fs" />
     <Compile Include="LinuxIpc.fs" />
     <Compile Include="Jit.fs" />
   </ItemGroup>
