@@ -108,6 +108,39 @@ let loadFromBase (dst: Reg) (baseReg: Reg) (disp: int) : S =
 ///
 /// An entry frame (managed -> JIT) uses the save-slot reading; a JS frame uses
 /// the local-parameter reading. They never coexist.
+/// ENTRY FRAME CONTRACT (binding; the ONLY entry-frame layout, every tier and
+/// target — do not reimplement it, call these helpers):
+///
+///  * An *entry* frame is the frame of JIT code called from native code
+///    (main / module entry, BaselineV4 entry). Its prologue is, in order:
+///      `Frame.enter ()`                 -- [FP] = caller FP, [FP+8] = return address
+///      `Frame.saveManagedPreserved ()`  -- ONE batched push of `managedPreserved`
+///      frame allocation (spills from `Frame.firstSpillSlot ()` downward), sized
+///        so SP is 16-byte aligned in the body (x64: + Abi.callAlignPad of the
+///        save area, i.e. 8 bytes for the 5 saves; AArch64: 0)
+///      store FP into RuntimeContext.EntryRBP when it is 0 (outermost entry only).
+///  * RuntimeContext.EntryRBP holds that entry frame's FP (its `framePtr` after
+///    `Frame.enter`), or 0 when no JS entry frame is active (protected/runtime
+///    callback calls clear it).
+///  * The saved registers are `managedPreserved` = Abi.calleeSaved () minus FP
+///    = [R3; R12; R13; R14; R15], register i at `FP + managedSaveSlot i`:
+///        reg    x64 (8-byte pushes)   AArch64 (pushSize rounds to 16)
+///        R3        FP-8                  FP-16
+///        R12       FP-16                 FP-24
+///        R13       FP-24                 FP-32
+///        R14       FP-32                 FP-40
+///        R15       FP-40                 FP-48
+///        (pad)     -                     FP-8
+///        first spill (firstSpillSlot)  FP-48   FP-56
+///    Always use `managedSaveSlot` / `firstSpillSlot`; the table is illustrative.
+///  * Who restores: the entry's normal return (result moved to `Abi.ret ()`,
+///    `Frame.restoreManagedPreserved ()`, `Frame.leave ()`, Ret), and the
+///    uncaught-throw abort path from ANY depth: load EntryRBP into a register r,
+///    `Frame.restoreManagedPreservedFrom r`, FP := r, `Frame.leave ()`, Ret —
+///    which returns to the entry's native caller. Both rely on this exact layout.
+///  * Internal (JIT-to-JIT) frames save nothing: `Frame.enter ()` only, spills
+///    from `firstInternalSpillSlot`; `jitPreserved` registers are simply not
+///    clobbered (or are pushed/popped around clobbering code).
 module Frame =
 
     /// Displacement of the `index`'th slot the caller pushed before the call.

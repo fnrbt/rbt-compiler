@@ -58,16 +58,18 @@ open Js.Compile.JsIR
 //   `leaveFrame` before every return; inside it the JS frame pointer is [FP]
 //   (`B4Asm.JsFp`). Leaf words are frameless and never touch SP.
 //
-//   The same frame layout serves function bodies and the program entry:
-//   enterFrame, Masm.push [R12; R13; R14; R15] ([FP-8] .. [FP-32]), the
-//   frame-size reservation (a patched immediate), the B4Frame slots below.
+//   Function bodies and the program body share one frame layout: enterFrame,
+//   Masm.push [R12; R13; R14; R15] ([FP-8] .. [FP-32]), the frame-size
+//   reservation (a patched immediate), the B4Frame slots below.
 //   Epilogue: SP := FP - 32, pop, leaveFrame, ret.
 //
 // NATIVE BOUNDARY
 //   Program entry (from .NET) and calls to .NET callbacks / native functions
 //   use `Abi.arg i` / `Abi.ret ()` (on AArch64 `Abi.ret () = Abi.arg 0`), an
-//   aligned SP, and no thunks. The program entry is an ordinary native
-//   function (context in Abi.arg 0; saves the callee-saved R12..R15 it uses).
+//   aligned SP, and no thunks. The program entry is a JitConvention ENTRY
+//   frame (context in Abi.arg 0; JitConvention.managedPreserved saved with one
+//   push; recorded in Context.EntryRBP) that calls the program body; every
+//   uncaught-throw unwinder restores it with JitConvention.Frame helpers.
 //   The GC trampoline and the lazy-compile / engine-frames callbacks are .NET
 //   function pointers called like any native function.
 //

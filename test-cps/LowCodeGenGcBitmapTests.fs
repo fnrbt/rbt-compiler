@@ -740,9 +740,11 @@ let private testFreshHeapRefStoreSkipsDestinationGuard () =
     let code = compileLowProgramBytes (program main)
     let oldHeapStoreTagGuard =
         [| 0x48uy; 0x89uy; 0xC2uy; 0x48uy; 0x83uy; 0xE2uy; 0x07uy |]
-    require
-        (not (containsBytes oldHeapStoreTagGuard code))
-        (sprintf "%s: fresh heap-ref store still emits destination tag guard" name)
+    // Encoding check: x64 only.
+    if Js.Asm.Target.current = Js.Asm.Target.X64 then
+        require
+            (not (containsBytes oldHeapStoreTagGuard code))
+            (sprintf "%s: fresh heap-ref store still emits destination tag guard" name)
     printfn "  [gc-bitmap] %-34s ok code=%d" name code.Length
 
 let private testSharedGcTrampolineHelperShape () =

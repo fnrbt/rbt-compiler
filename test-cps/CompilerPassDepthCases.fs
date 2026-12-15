@@ -417,8 +417,13 @@ let private forwarders depth =
         let code, sites, offsets = A.emitWithSites (backend()) func
         expect "unexpected forwarder relocation or entry offset" (sites.IsEmpty && offsets.["entry"] = 0)
         code
-    expect "acyclic path must fold to ret" (emit false = [|0xC3uy|])
-    expect "cycle must fold to backward self jump" (emit true = [|0xEBuy; 0xFEuy|])
+    // Byte checks: x64 encodings (ret, jmp $).
+    if Js.Asm.Target.current = Js.Asm.Target.X64 then
+        expect "acyclic path must fold to ret" (emit false = [|0xC3uy|])
+        expect "cycle must fold to backward self jump" (emit true = [|0xEBuy; 0xFEuy|])
+    else
+        emit false |> ignore
+        emit true |> ignore
 
 // Leaving the inner protected region via a nonlocal goto must pop exactly
 // one catch frame. Throwing immediately afterwards distinguishes the handlers.
@@ -525,6 +530,8 @@ let private orderedRootMaps depth =
         | _ -> failwithf "wrong allocation root or kind for branch %d" i
 
 let private asmScopes depth =
+  // Raw x64 instruction bytes (mov al, imm8 / nop / ret): x64 only.
+  if Js.Asm.Target.current = Js.Asm.Target.X64 then
     let instruction i = A.Instr [|0xB0uy; byte (i % 251)|] // mov al, imm8
     let mutable left, right = A.Nil, A.Nil
     for i = 1 to depth do left <- A.Seq(left, instruction i)

@@ -300,18 +300,20 @@ let private testLiteralAluUsesImmediateEncoding () =
     let run = runLowProgram name prog
     let code = compileLowProgramBytes prog
     requireEq name 13L run.Result
-    require
-        (containsBytes [| 0x48uy; 0x83uy; 0xC0uy; 0x05uy |] code)
-        (sprintf "%s: expected ADD r64, imm8 encoding" name)
-    require
-        (containsBytes [| 0x48uy; 0x83uy; 0xE8uy; 0x02uy |] code)
-        (sprintf "%s: expected SUB r64, imm8 encoding" name)
-    require
-        (containsBytes [| 0x48uy; 0x83uy; 0xC8uy; 0x01uy |] code)
-        (sprintf "%s: expected OR r64, imm8 encoding" name)
-    require
-        (containsBytes [| 0x48uy; 0x83uy; 0xE0uy; 0x0Fuy |] code)
-        (sprintf "%s: expected AND r64, imm8 encoding" name)
+    // Encoding checks: x64 only.
+    if Js.Asm.Target.current = Js.Asm.Target.X64 then
+        require
+            (containsBytes [| 0x48uy; 0x83uy; 0xC0uy; 0x05uy |] code)
+            (sprintf "%s: expected ADD r64, imm8 encoding" name)
+        require
+            (containsBytes [| 0x48uy; 0x83uy; 0xE8uy; 0x02uy |] code)
+            (sprintf "%s: expected SUB r64, imm8 encoding" name)
+        require
+            (containsBytes [| 0x48uy; 0x83uy; 0xC8uy; 0x01uy |] code)
+            (sprintf "%s: expected OR r64, imm8 encoding" name)
+        require
+            (containsBytes [| 0x48uy; 0x83uy; 0xE0uy; 0x0Fuy |] code)
+            (sprintf "%s: expected AND r64, imm8 encoding" name)
     printfn
         "  [local-ra] %-34s ok result=%d code=%d"
         name
@@ -342,12 +344,14 @@ let private testW32LiteralArithmetic () =
         program (LetAtom(ri 0, Lit 42L,
                     LetPrim(ri 1, LowOp op, [Vreg (ri 0); Lit literal], Return(Vreg (ri 1)))))
         |> compileLowProgramBytes
-    require (containsBytes [| 0x83uy; 0xC0uy; 0x80uy |] (codeFor (IAdd W32) -128L)) "add32: expected sign-extended imm8"
-    // and eax, 255: the accumulator short form (25 id) or the general 81 /4 id.
-    let and255 = codeFor (IAnd W32) 255L
-    require (containsBytes [| 0x25uy; 0xFFuy; 0uy; 0uy; 0uy |] and255 || containsBytes [| 0x81uy; 0xE0uy; 0xFFuy; 0uy; 0uy; 0uy |] and255)
-        "and32: expected a 32-bit and with imm32 255"
-    require (containsBytes [| 0x6Buy; 0xC0uy; 0xFDuy |] (codeFor (IMul W32) -3L)) "imul32: expected sign-extended imm8"
+    // Encoding checks: x64 only.
+    if Js.Asm.Target.current = Js.Asm.Target.X64 then
+        require (containsBytes [| 0x83uy; 0xC0uy; 0x80uy |] (codeFor (IAdd W32) -128L)) "add32: expected sign-extended imm8"
+        // and eax, 255: the accumulator short form (25 id) or the general 81 /4 id.
+        let and255 = codeFor (IAnd W32) 255L
+        require (containsBytes [| 0x25uy; 0xFFuy; 0uy; 0uy; 0uy |] and255 || containsBytes [| 0x81uy; 0xE0uy; 0xFFuy; 0uy; 0uy; 0uy |] and255)
+            "and32: expected a 32-bit and with imm32 255"
+        require (containsBytes [| 0x6Buy; 0xC0uy; 0xFDuy |] (codeFor (IMul W32) -3L)) "imul32: expected sign-extended imm8"
     printfn "  [local-ra] %-34s ok cases=%d" "w32-literal-arithmetic" cases.Length
 
 let private signExtend32Atom next atom cont =
