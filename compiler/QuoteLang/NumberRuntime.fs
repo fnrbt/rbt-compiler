@@ -139,8 +139,21 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     JsHeap.numberToStringRadix (thisNumber thisArg) (JsHeap.int r)
 
-        and numberToLocaleString (thisArg: JsHeap.Value) =
-            JsHeap.toString (thisNumber thisArg)
+        and numberToLocaleString (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
+            let num = thisNumber thisArg
+            let intl = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Intl")
+            let intlKind = JsHeap.kind intl
+            let nfCtor =
+                if intlKind <> JsHeap.ValueKind.undefined && intlKind <> JsHeap.ValueKind.null_ then
+                    JsHeap.get intl (JsHeap.nameLiteral "NumberFormat")
+                else JsHeap.undefined()
+            if JsHeap.kind nfCtor = JsHeap.ValueKind.function_ then
+                let fmt = JsHeap.call2 nfCtor intl locales options
+                let fmtFn = JsHeap.get fmt (JsHeap.nameLiteral "format")
+                if JsHeap.kind fmtFn = JsHeap.ValueKind.function_ then JsHeap.call1 fmtFn fmt num
+                else JsHeap.toString num
+            else
+                JsHeap.toString num
 
         and numberToFixed (thisArg: JsHeap.Value) (digits: JsHeap.Value) =
             let fractionDigits = integerArgument digits
@@ -274,10 +287,13 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.numberFromFloat64Bits 9218868437227405312L
             else
                 let mutable intPart = 0L
+                let mutable intDigits = 0L
                 let mutable valid = false
                 while i < len do
                     let d = digitValue (JsHeap.stringCharCodeAt text i)
                     if d >= 0L then
+                        if intPart > 0L || d > 0L then
+                            intDigits <- intDigits + 1L
                         intPart <- intPart * 10L + d
                         valid <- true
                         i <- i + 1L
@@ -288,13 +304,16 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
 
                 let mutable fracPart = 0L
                 let mutable fracDiv = 1L
+                let mutable fracDigits = 0L
                 if i < len && JsHeap.stringCharCodeAt text i = 46L then
                     i <- i + 1L
                     while i < len do
                         let d = digitValue (JsHeap.stringCharCodeAt text i)
                         if d >= 0L then
-                            fracPart <- fracPart * 10L + d
-                            fracDiv <- fracDiv * 10L
+                            if fracDigits < 15L then
+                                fracPart <- fracPart * 10L + d
+                                fracDiv <- fracDiv * 10L
+                            fracDigits <- fracDigits + 1L
                             valid <- true
                             i <- i + 1L
                         else
@@ -305,9 +324,14 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 if not valid then
                     JsHeap.numberFromFloat64Bits 9221120237041090560L
                 else
-                    let mutable result = Float.fromInt intPart
-                    if fracDiv > 1L then
-                        result <- Float.add result (Float.div (Float.fromInt fracPart) (Float.fromInt fracDiv))
+                    let mutable result =
+                        if fracDiv > 1L && intDigits + fracDigits <= 15L then
+                            Float.div (Float.fromInt (intPart * fracDiv + fracPart)) (Float.fromInt fracDiv)
+                        else
+                            let mutable r = Float.fromInt intPart
+                            if fracDiv > 1L then
+                                r <- Float.add r (Float.div (Float.fromInt fracPart) (Float.fromInt fracDiv))
+                            r
 
                     if i < len then
                         let marker = JsHeap.stringCharCodeAt text i

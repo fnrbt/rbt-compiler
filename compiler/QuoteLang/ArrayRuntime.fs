@@ -1072,6 +1072,26 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     write <- write + 1L
             thisArg
 
+        and arrayToSorted (thisArg: JsHeap.Value) (compareFn: JsHeap.Value) =
+            let len = lengthOf thisArg
+            if compareFn <> JsHeap.undefined() && not (isFunction compareFn) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "The comparison function must be either a function or undefined")) |> ignore
+            let copy = JsHeap.newArray len
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arraySet copy i (itemAt thisArg i) |> ignore
+                i <- i + 1L
+            arraySort copy compareFn
+
+        and arrayToReversed (thisArg: JsHeap.Value) =
+            let len = lengthOf thisArg
+            let copy = JsHeap.newArray len
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arraySet copy i (itemAt thisArg (len - 1L - i)) |> ignore
+                i <- i + 1L
+            copy
+
         let globalObj = JsHeap.globalThis()
         let arrayCtor = JsHeap.functionValue arrayConstructor (JsHeap.nameLiteral "Array")
         let arrayProtoValue = JsHeap.intrinsicArrayPrototype()
@@ -1265,6 +1285,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "sort")
                     (JsHeap.nameLiteral "Array.prototype.sort")
                     arraySort
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toSorted")
+                    (JsHeap.nameLiteral "Array.prototype.toSorted")
+                    arrayToSorted
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toReversed")
+                    (JsHeap.nameLiteral "Array.prototype.toReversed")
+                    arrayToReversed
                 |> ignore
             publishValue globalObj (JsHeap.nameLiteral "Array") arrayCtor |> ignore
             arrayProtoValue

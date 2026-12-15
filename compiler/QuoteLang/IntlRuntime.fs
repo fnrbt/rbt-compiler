@@ -18,6 +18,8 @@ type DateTimeFormatBrand = DateTimeFormatBrand
 type DateTimeFormatOptionsBrand = DateTimeFormatOptionsBrand
 type NumberFormatBrand = NumberFormatBrand
 type NumberFormatOptionsBrand = NumberFormatOptionsBrand
+type DisplayNamesBrand = DisplayNamesBrand
+type DisplayNamesOptionsBrand = DisplayNamesOptionsBrand
 type SupportedLocalesBrand = SupportedLocalesBrand
 type PluralRulesBrand = PluralRulesBrand
 type PluralRulesOptionsBrand = PluralRulesOptionsBrand
@@ -442,6 +444,9 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
         and numberFormatConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
             let target = constructorTarget thisArg (JsHeap.nameLiteral "NumberFormat")
             storeLocale target locales |> ignore
+            let style = optionString options (JsHeap.nameLiteral "style") (JsHeap.stringLiteral "decimal")
+            JsHeap.set target (JsHeap.nameLiteral "__style") style |> ignore
+            let isPercent = sameString style (JsHeap.stringLiteral "percent")
             let minDigits =
                 if usable options then
                     clampIntegerDigits (JsHeap.get options (JsHeap.nameLiteral "minimumIntegerDigits"))
@@ -453,12 +458,13 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     let value = JsHeap.get options name
                     if usable value then
                         let raw = Float.toInt (JsHeap.float64Bits value)
-                        if raw < 0L then 0L elif raw > 3L then 3L else raw
+                        if raw < 0L then 0L elif raw > 20L then 20L else raw
                     else fallback
                 else fallback
             let minFraction = fractionOption (JsHeap.nameLiteral "minimumFractionDigits") 0L
+            let defaultMaxFraction = if isPercent then 0L else 3L
             let maxFraction =
-                let m = fractionOption (JsHeap.nameLiteral "maximumFractionDigits") 3L
+                let m = fractionOption (JsHeap.nameLiteral "maximumFractionDigits") defaultMaxFraction
                 if m < minFraction then minFraction else m
             JsHeap.set target (JsHeap.nameLiteral "__minimumFractionDigits") (JsHeap.int minFraction) |> ignore
             JsHeap.set target (JsHeap.nameLiteral "__maximumFractionDigits") (JsHeap.int maxFraction) |> ignore
@@ -536,6 +542,11 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 let storedMaxFraction = storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L
                 let minFraction = storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L
+                let style =
+                    let s = JsHeap.get thisArg (JsHeap.nameLiteral "__style")
+                    if usable s then s else JsHeap.stringLiteral "decimal"
+                let isPercent = sameString style (JsHeap.stringLiteral "percent")
+                let workAbsBits = if isPercent then Float.mul absBits (Float.fromInt 100L) else absBits
                 let half = Float.div (Float.fromInt 1L) (Float.fromInt 2L)
                 let notation = JsHeap.get thisArg (JsHeap.nameLiteral "__notation")
                 let isCompact = sameString notation (JsHeap.stringLiteral "compact")
@@ -543,7 +554,9 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     let mutable fractionText =
                         if effMaxFraction = 0L then JsHeap.stringLiteral ""
                         else padInteger (JsHeap.toString (JsHeap.int fraction)) effMaxFraction
-                    let mutable keep = effMaxFraction
+                    while JsHeap.stringLength fractionText < minFraction do
+                        fractionText <- JsHeap.concat fractionText (JsHeap.stringLiteral "0")
+                    let mutable keep = JsHeap.stringLength fractionText
                     while keep > minFraction && sameString (JsHeap.stringSlice fractionText (keep - 1L) 1L) (JsHeap.stringLiteral "0") do
                         keep <- keep - 1L
                     fractionText <- JsHeap.stringSlice fractionText 0L keep
@@ -555,17 +568,17 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     let t6 = million
                     let t3 = Float.fromInt 1000L
                     let mutable tier =
-                        if Float.cmp absBits t12 >= 0L then 4L
-                        elif Float.cmp absBits t9 >= 0L then 3L
-                        elif Float.cmp absBits t6 >= 0L then 2L
-                        elif Float.cmp absBits t3 >= 0L then 1L
+                        if Float.cmp workAbsBits t12 >= 0L then 4L
+                        elif Float.cmp workAbsBits t9 >= 0L then 3L
+                        elif Float.cmp workAbsBits t6 >= 0L then 2L
+                        elif Float.cmp workAbsBits t3 >= 0L then 1L
                         else 0L
                     let scaledVal =
-                        if tier = 4L then Float.div absBits t12
-                        elif tier = 3L then Float.div absBits t9
-                        elif tier = 2L then Float.div absBits t6
-                        elif tier = 1L then Float.div absBits t3
-                        else absBits
+                        if tier = 4L then Float.div workAbsBits t12
+                        elif tier = 3L then Float.div workAbsBits t9
+                        elif tier = 2L then Float.div workAbsBits t6
+                        elif tier = 1L then Float.div workAbsBits t3
+                        else workAbsBits
                     let hasMaxFraction = isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__hasMaxFraction"))
                     let effMaxFraction0 =
                         if hasMaxFraction then storedMaxFraction
@@ -573,10 +586,18 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                         elif Float.cmp scaledVal (Float.fromInt 10L) >= 0L then 0L
                         else 1L
                     let effMaxFraction = if effMaxFraction0 < minFraction then minFraction else effMaxFraction0
-                    let scale = if effMaxFraction = 0L then 1L elif effMaxFraction = 1L then 10L elif effMaxFraction = 2L then 100L else 1000L
-                    let scaled = Float.toInt (Float.add (Float.mul scaledVal (Float.fromInt scale)) half)
-                    let mutable integerPart = scaled / scale
-                    let mutable fraction = scaled % scale
+                    let effFrac = if effMaxFraction > 9L then 9L else effMaxFraction
+                    let mutable scale = 1L
+                    let mutable si = 0L
+                    while si < effFrac do
+                        scale <- scale * 10L
+                        si <- si + 1L
+                    let mutable integerPart = Float.toInt scaledVal
+                    let fracBits = Float.sub scaledVal (Float.fromInt integerPart)
+                    let mutable fraction = Float.toInt (Float.add (Float.mul fracBits (Float.fromInt scale)) half)
+                    if fraction >= scale then
+                        fraction <- 0L
+                        integerPart <- integerPart + 1L
                     if integerPart >= 1000L && tier < 4L then
                         tier <- tier + 1L
                         integerPart <- 1L
@@ -584,7 +605,7 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     let digits = padInteger (JsHeap.toString (JsHeap.int integerPart)) (minimumIntegerDigits thisArg)
                     let grouped =
                         if tier = 0L && isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping")) then groupDigits digits else digits
-                    let fracPart = formatFraction fraction effMaxFraction
+                    let fracPart = formatFraction fraction effFrac
                     let compactDisplay = JsHeap.get thisArg (JsHeap.nameLiteral "__compactDisplay")
                     let isLong = sameString compactDisplay (JsHeap.stringLiteral "long")
                     let suffix =
@@ -593,17 +614,26 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                         elif tier = 2L then (if isLong then JsHeap.stringLiteral " million" else JsHeap.stringLiteral "M")
                         elif tier = 1L then (if isLong then JsHeap.stringLiteral " thousand" else JsHeap.stringLiteral "K")
                         else JsHeap.stringLiteral ""
-                    let body = JsHeap.concat (JsHeap.concat grouped fracPart) suffix
+                    let body0 = JsHeap.concat (JsHeap.concat grouped fracPart) suffix
+                    let body = if isPercent then JsHeap.concat body0 (JsHeap.stringLiteral "%") else body0
                     if negative then JsHeap.concat (JsHeap.stringLiteral "-") body else body
                 else
                     let maxFraction = storedMaxFraction
-                    let scale = if maxFraction = 0L then 1L elif maxFraction = 1L then 10L elif maxFraction = 2L then 100L else 1000L
-                    let mutable hi = Float.toInt (Float.div absBits million)
-                    let loBits0 = Float.sub absBits (Float.mul (Float.fromInt hi) million)
+                    let effFrac = if maxFraction > 9L then 9L else maxFraction
+                    let mutable scale = 1L
+                    let mutable si = 0L
+                    while si < effFrac do
+                        scale <- scale * 10L
+                        si <- si + 1L
+                    let mutable hi = Float.toInt (Float.div workAbsBits million)
+                    let loBits0 = Float.sub workAbsBits (Float.mul (Float.fromInt hi) million)
                     let loBits = if Float.cmp loBits0 zero < 0L then zero else loBits0
-                    let loScaled = Float.toInt (Float.add (Float.mul loBits (Float.fromInt scale)) half)
-                    let mutable loInt = loScaled / scale
-                    let fraction = loScaled % scale
+                    let mutable loInt = Float.toInt loBits
+                    let fracBits = Float.sub loBits (Float.fromInt loInt)
+                    let mutable fraction = Float.toInt (Float.add (Float.mul fracBits (Float.fromInt scale)) half)
+                    if fraction >= scale then
+                        fraction <- 0L
+                        loInt <- loInt + 1L
                     if loInt >= 1000000L then
                         hi <- hi + 1L
                         loInt <- loInt - 1000000L
@@ -613,8 +643,92 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     let digits = padInteger rawDigits (minimumIntegerDigits thisArg)
                     let grouped =
                         if isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping")) then groupDigits digits else digits
-                    let body = JsHeap.concat grouped (formatFraction fraction maxFraction)
+                    let body0 = JsHeap.concat grouped (formatFraction fraction effFrac)
+                    let body = if isPercent then JsHeap.concat body0 (JsHeap.stringLiteral "%") else body0
                     if negative then JsHeap.concat (JsHeap.stringLiteral "-") body else body
+
+        and throwIntlError (ctorName: JsHeap.Name) (msg: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) ctorName
+            let err =
+                if isFunction ctor then JsHeap.call1 ctor (JsHeap.undefined()) msg
+                else msg
+            JsHeap.throwValue err
+
+        and displayNamesConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
+            if not (isObjectLike options) then
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Intl.DisplayNames requires an options object with a 'type' property") |> ignore
+            let target = constructorTarget thisArg (JsHeap.nameLiteral "DisplayNames")
+            storeLocale target locales |> ignore
+            let dnTypeRaw = JsHeap.get options (JsHeap.nameLiteral "type")
+            if not (usable dnTypeRaw) then
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Intl.DisplayNames options.type is required") |> ignore
+            let dnType = JsHeap.toString dnTypeRaw
+            if not (sameString dnType (JsHeap.stringLiteral "language")
+                    || sameString dnType (JsHeap.stringLiteral "region")
+                    || sameString dnType (JsHeap.stringLiteral "script")
+                    || sameString dnType (JsHeap.stringLiteral "currency")
+                    || sameString dnType (JsHeap.stringLiteral "calendar")
+                    || sameString dnType (JsHeap.stringLiteral "dateTimeField")) then
+                throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Invalid DisplayNames type: ") dnType) |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__type") dnType |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__style")
+                (optionString options (JsHeap.nameLiteral "style") (JsHeap.stringLiteral "long")) |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__fallback")
+                (optionString options (JsHeap.nameLiteral "fallback") (JsHeap.stringLiteral "code")) |> ignore
+            target
+
+        and findMappedDisplayName (table: JsHeap.Value) (code: JsHeap.Value) =
+            let needle = JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "|") code) (JsHeap.stringLiteral "=")
+            let idxFn = JsHeap.get table (JsHeap.nameLiteral "indexOf")
+            let idx = Float.toInt (JsHeap.float64Bits (JsHeap.call1 idxFn table needle))
+            if idx < 0L then JsHeap.undefined()
+            else
+                let valStart = idx + JsHeap.stringLength needle
+                let nextBar = Float.toInt (JsHeap.float64Bits (JsHeap.call2 idxFn table (JsHeap.stringLiteral "|") (JsHeap.int valStart)))
+                let valEnd = if nextBar < 0L then JsHeap.stringLength table else nextBar
+                JsHeap.stringSlice table valStart (valEnd - valStart)
+
+        and primarySubtagLower (codeStr: JsHeap.Value) =
+            let idxFn = JsHeap.get codeStr (JsHeap.nameLiteral "indexOf")
+            let dashIdx = Float.toInt (JsHeap.float64Bits (JsHeap.call1 idxFn codeStr (JsHeap.stringLiteral "-")))
+            let underIdx = Float.toInt (JsHeap.float64Bits (JsHeap.call1 idxFn codeStr (JsHeap.stringLiteral "_")))
+            let cut =
+                if dashIdx >= 0L && underIdx >= 0L then (if dashIdx < underIdx then dashIdx else underIdx)
+                elif dashIdx >= 0L then dashIdx
+                else underIdx
+            let tagPart = if cut >= 0L then JsHeap.stringSlice codeStr 0L cut else codeStr
+            JsHeap.call0 (JsHeap.get tagPart (JsHeap.nameLiteral "toLowerCase")) tagPart
+
+        and displayNamesOf (thisArg: JsHeap.Value) (codeArg: JsHeap.Value) =
+            let codeStr = JsHeap.toString codeArg
+            let dnType = JsHeap.get thisArg (JsHeap.nameLiteral "__type")
+            let fallback = JsHeap.get thisArg (JsHeap.nameLiteral "__fallback")
+            let resolved =
+                if sameString dnType (JsHeap.stringLiteral "language") then
+                    let langTable = JsHeap.stringLiteral "|en=English|es=Spanish|fr=French|de=German|it=Italian|pt=Portuguese|nl=Dutch|sv=Swedish|no=Norwegian|nb=Norwegian|nn=Norwegian Nynorsk|da=Danish|fi=Finnish|pl=Polish|ru=Russian|ja=Japanese|ko=Korean|zh=Chinese|ar=Arabic|tr=Turkish|cs=Czech|el=Greek|he=Hebrew|hi=Hindi|th=Thai|vi=Vietnamese|id=Indonesian|uk=Ukrainian|ro=Romanian|hu=Hungarian|bg=Bulgarian|hr=Croatian|sk=Slovak|sl=Slovenian|et=Estonian|lv=Latvian|lt=Lithuanian|is=Icelandic|ms=Malay|ta=Tamil|te=Telugu|bn=Bengali|ur=Urdu|fa=Persian|sw=Swahili|"
+                    findMappedDisplayName langTable (primarySubtagLower codeStr)
+                elif sameString dnType (JsHeap.stringLiteral "region") then
+                    let regTable = JsHeap.stringLiteral "|US=United States|GB=United Kingdom|UK=United Kingdom|CA=Canada|AU=Australia|DE=Germany|FR=France|ES=Spain|IT=Italy|PT=Portugal|NL=Netherlands|BE=Belgium|CH=Switzerland|AT=Austria|SE=Sweden|NO=Norway|DK=Denmark|FI=Finland|PL=Poland|CZ=Czechia|IE=Ireland|NZ=New Zealand|JP=Japan|CN=China|TW=Taiwan|HK=Hong Kong|KR=South Korea|IN=India|SG=Singapore|BR=Brazil|MX=Mexico|AR=Argentina|CL=Chile|CO=Colombia|ZA=South Africa|AE=United Arab Emirates|SA=Saudi Arabia|IL=Israel|TR=Türkiye|UA=Ukraine|"
+                    let upper = JsHeap.call0 (JsHeap.get codeStr (JsHeap.nameLiteral "toUpperCase")) codeStr
+                    findMappedDisplayName regTable upper
+                elif sameString dnType (JsHeap.stringLiteral "currency") then
+                    let curTable = JsHeap.stringLiteral "|USD=US Dollar|EUR=Euro|GBP=British Pound|JPY=Japanese Yen|CAD=Canadian Dollar|AUD=Australian Dollar|CHF=Swiss Franc|SEK=Swedish Krona|NOK=Norwegian Krone|DKK=Danish Krone|NZD=New Zealand Dollar|CNY=Chinese Yuan|HKD=Hong Kong Dollar|SGD=Singapore Dollar|KRW=South Korean Won|INR=Indian Rupee|BRL=Brazilian Real|MXN=Mexican Peso|PLN=Polish Zloty|"
+                    let upper = JsHeap.call0 (JsHeap.get codeStr (JsHeap.nameLiteral "toUpperCase")) codeStr
+                    findMappedDisplayName curTable upper
+                else
+                    JsHeap.undefined()
+            if usable resolved then resolved
+            elif sameString fallback (JsHeap.stringLiteral "none") then JsHeap.undefined()
+            else codeStr
+
+        and displayNamesResolvedOptions (thisArg: JsHeap.Value) =
+            JsObjectDef.defineDefault<DisplayNamesOptionsBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
+                JsObjectDef.data (JsHeap.nameLiteral "type") (JsHeap.get thisArg (JsHeap.nameLiteral "__type"))
+                JsObjectDef.data (JsHeap.nameLiteral "style") (JsHeap.get thisArg (JsHeap.nameLiteral "__style"))
+                JsObjectDef.data (JsHeap.nameLiteral "fallback") (JsHeap.get thisArg (JsHeap.nameLiteral "__fallback"))
+            ]
+            |> JsObjectDef.value
 
         and optionString (options: JsHeap.Value) (name: JsHeap.Name) (fallback: JsHeap.Value) =
             if usable options then
@@ -788,12 +902,17 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             let notation =
                 let n = JsHeap.get thisArg (JsHeap.nameLiteral "__notation")
                 if usable n then n else JsHeap.stringLiteral "standard"
+            let style =
+                let s = JsHeap.get thisArg (JsHeap.nameLiteral "__style")
+                if usable s then s else JsHeap.stringLiteral "decimal"
             JsObjectDef.defineDefault<NumberFormatOptionsBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
                 JsObjectDef.data (JsHeap.nameLiteral "numberingSystem") (JsHeap.stringLiteral "latn")
-                JsObjectDef.data (JsHeap.nameLiteral "style") (JsHeap.stringLiteral "decimal")
+                JsObjectDef.data (JsHeap.nameLiteral "style") style
                 JsObjectDef.data (JsHeap.nameLiteral "notation") notation
                 JsObjectDef.data (JsHeap.nameLiteral "minimumIntegerDigits") (JsHeap.int (minimumIntegerDigits thisArg))
+                JsObjectDef.data (JsHeap.nameLiteral "minimumFractionDigits") (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L))
+                JsObjectDef.data (JsHeap.nameLiteral "maximumFractionDigits") (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L))
             ]
             |> JsObjectDef.value
 
@@ -856,6 +975,25 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "Intl.NumberFormat.supportedLocalesOf")
                 supportedLocalesOf
 
+        let displayNamesClass =
+            JsClass.defineNamedClass<DisplayNamesBrand, _>
+                (JsHeap.nameLiteral "DisplayNames")
+                (JsHeap.nameLiteral "Intl.DisplayNames")
+                displayNamesConstructor
+                (objectPrototype())
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "of")
+                (JsHeap.nameLiteral "Intl.DisplayNames.prototype.of")
+                displayNamesOf
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "resolvedOptions")
+                (JsHeap.nameLiteral "Intl.DisplayNames.prototype.resolvedOptions")
+                displayNamesResolvedOptions
+            |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "supportedLocalesOf")
+                (JsHeap.nameLiteral "Intl.DisplayNames.supportedLocalesOf")
+                supportedLocalesOf
+
         let pluralRulesClass =
             JsClass.defineNamedClass<PluralRulesBrand, _>
                 (JsHeap.nameLiteral "PluralRules")
@@ -909,6 +1047,7 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             JsObjectDef.defineDefault<IntlBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "DateTimeFormat") (JsClass.classConstructor dateTimeFormatClass)
                 JsObjectDef.data (JsHeap.nameLiteral "NumberFormat") (JsClass.classConstructor numberFormatClass)
+                JsObjectDef.data (JsHeap.nameLiteral "DisplayNames") (JsClass.classConstructor displayNamesClass)
                 JsObjectDef.data (JsHeap.nameLiteral "PluralRules") (JsClass.classConstructor pluralRulesClass)
                 JsObjectDef.data (JsHeap.nameLiteral "ListFormat") (JsClass.classConstructor listFormatClass)
                 JsObjectDef.data (JsHeap.nameLiteral "RelativeTimeFormat") (JsClass.classConstructor relativeTimeFormatClass)

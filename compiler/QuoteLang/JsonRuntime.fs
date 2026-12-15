@@ -222,7 +222,11 @@ let objectQuotation : Expr<JsHeap.Value> =
             if not ok then
                 errorResult i
             elif plainInteger && integerDigits <= 15L && not (negative && value = 0L) then
-                okResult (JsHeap.int (if negative then 0L - value else value)) i
+                let signedVal = if negative then 0L - value else value
+                if signedVal >= -268435456L && signedVal <= 268435455L then
+                    okResult (JsHeap.int signedVal) i
+                else
+                    okResult (JsHeap.numberFromFloat64Bits (Float.fromInt signedVal)) i
             elif not plainInteger && not hasExponent && integerDigits + fracDigits <= 15L && fracDigits >= 1L && fracDigits <= 6L && not (negative && value = 0L) then
                 let mutable pow10 = 10L
                 let mutable fi = 1L

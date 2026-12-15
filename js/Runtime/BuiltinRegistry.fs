@@ -6158,19 +6158,23 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let regexStepLimit =
             match System.Environment.GetEnvironmentVariable("JS_REGEX_STEP_LIMIT") with
             | null
-            | "" -> 100000L
+            | "" -> 500000L
             | raw ->
                 match Int64.TryParse(raw) with
                 | true, n when n >= 0L -> n
-                | _ -> 100000L
+                | _ -> 500000L
         let regexMaxDepth =
             match System.Environment.GetEnvironmentVariable("JS_REGEX_MAX_DEPTH") with
             | null
-            | "" -> 8192L
+            | "" -> 65536L
             | raw ->
                 match Int64.TryParse(raw) with
                 | true, n when n > 0L -> n
-                | _ -> 8192L
+                | _ -> 65536L
+        let regexFitDepthQ =
+            <@ fun (availBytes: int64) (entrySize: int64) ->
+                let cap = if availBytes > 0L then availBytes / entrySize else 0L
+                if cap < regexMaxDepth then cap else regexMaxDepth @>
         let regexScratchBaseOffset = Js.Runtime.Context.ContextOffsets.RegexScratchBase
         let regexScratchSizeOffset = Js.Runtime.Context.ContextOffsets.RegexScratchSize
         let regexLegacyInput = Js.Runtime.Context.ContextOffsets.RegexLegacyInput
@@ -6182,7 +6186,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let s = Str.open_ strOff
             let sLen = Str.length s
             let entrySize = 8L + numSlots * 4L
-            let maxDepth = regexMaxDepth
+            let maxDepth = (capsBase - stackBase) / entrySize
             let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
             let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
             let scratchEnd = scratchBase + scratchSize
@@ -6540,9 +6544,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable resultVal = Val 2  // null
                 let mutable tryPos = if fromPos < 0 then 0L else int64 (fromPos >>> 3)
                 let mutable searching = 1L
-                let maxDepth = regexMaxDepth
                 let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
                 let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+                let maxDepth = (%regexFitDepthQ) (scratchSize - numSlots * 4L) entrySize
                 let neededScratch = maxDepth * entrySize + numSlots * 4L
 
                 while searching = 1L && tryPos <= sLen && neededScratch <= scratchSize do
@@ -6619,9 +6623,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
                 let mutable found = 0L
                 let mutable tryPos = startPos
-                let maxDepth = regexMaxDepth
                 let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
                 let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+                let maxDepth = (%regexFitDepthQ) (scratchSize - numSlots * 4L) entrySize
                 let neededScratch = maxDepth * entrySize + numSlots * 4L
 
                 while found = 0L && tryPos <= sLen && neededScratch <= scratchSize do
@@ -6659,9 +6663,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
-            let maxDepth = regexMaxDepth
             let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
             let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let maxDepth = (%regexFitDepthQ) (scratchSize - numSlots * 4L) entrySize
             let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             let mutable foundAt = -1L
@@ -6699,9 +6703,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
             let isGlobal = flags &&& 1L
-            let maxDepth = regexMaxDepth
+            let maxMatches = 1024L
             let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
             let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let maxDepth = (%regexFitDepthQ) (scratchSize - maxMatches * 8L - numSlots * 4L) entrySize
             let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             if isGlobal = 0L then
@@ -6714,7 +6719,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Global: collect all group-0 match strings into result array
                 let mutable matchCount = 0L
                 let mutable tryPos = 0L
-                let maxMatches = 1024L
                 let posBase = scratchBase
                 let scratch = posBase + maxMatches * 8L
                 let neededGlobalScratch = maxMatches * 8L + neededScratch
@@ -6767,12 +6771,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
-            let maxDepth = regexMaxDepth
             let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
             let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
             let maxMatches = 1024L
             let capsStoreBase = scratchBase
             let capsStoreBytes = maxMatches * numSlots * 4L
+            let maxDepth = (%regexFitDepthQ) (scratchSize - capsStoreBytes - numSlots * 4L) entrySize
             let scratch = capsStoreBase + capsStoreBytes
             let neededScratch = capsStoreBytes + maxDepth * entrySize + numSlots * 4L
             let mutable matchCount = 0L
@@ -6838,16 +6842,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
             let isGlobal = flags &&& 1L
-            let maxDepth = regexMaxDepth
+            let maxMatches = if isGlobal = 1L then 1024L else 1L
             let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
             let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let maxDepth = (%regexFitDepthQ) (scratchSize - maxMatches * 8L - numSlots * 4L) entrySize
             let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             let replStr = Str.open_ replOff
             let replLen = Str.length replStr
 
             // Collect match positions first (start, end pairs)
-            let maxMatches = if isGlobal = 1L then 1024L else 1L
             let posBase = scratchBase
             let scratch = posBase + maxMatches * 8L
             let neededReplaceScratch = maxMatches * 8L + neededScratch
@@ -6926,13 +6930,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
             let isGlobal = flags &&& 1L
-            let maxDepth = regexMaxDepth
+            let maxMatches = if isGlobal = 1L then 1024L else 1L
             let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
             let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let maxDepth = (%regexFitDepthQ) (scratchSize - maxMatches * 8L - numSlots * 4L) entrySize
             let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             // Collect match positions
-            let maxMatches = if isGlobal = 1L then 1024L else 1L
             let posBase = scratchBase
             let scratch = posBase + maxMatches * 8L
             let neededPosScratch = maxMatches * 8L + neededScratch

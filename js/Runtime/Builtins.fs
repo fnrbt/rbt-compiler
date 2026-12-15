@@ -572,9 +572,16 @@ let gcPauseRingAddr = int64 gcPauseRing
 let gcPauseLogRecords () : int64[][] =
     let count = Marshal.ReadInt64 gcPauseRing
     let first = max 0L (count - int64 GcPauseRecordCapacity)
-    [| for n in first .. count - 1L ->
+    let len = if count > first then int (count - first) else 0
+    let result = Array.zeroCreate<int64[]> len
+    for i = 0 to len - 1 do
+        let n = first + int64 i
         let at = gcPauseRing + nativeint (((n % int64 GcPauseRecordCapacity) + 1L) * int64 GcPauseRecordWords * 8L)
-        Array.init GcPauseRecordWords (fun w -> Marshal.ReadInt64(at + nativeint (w * 8))) |]
+        let row = Array.zeroCreate<int64> GcPauseRecordWords
+        for w = 0 to GcPauseRecordWords - 1 do
+            row.[w] <- Marshal.ReadInt64(at + nativeint (w * 8))
+        result.[i] <- row
+    result
 
 let gcPauseLogWrite (path: string) =
     use out = new System.IO.StreamWriter(path)
