@@ -2347,6 +2347,10 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         (JsHeap.functionValue defaultCheckedGetter (JsHeap.nameLiteral "HTMLInputElement.defaultChecked.get"))
         (JsHeap.functionValue defaultCheckedSetter (JsHeap.nameLiteral "HTMLInputElement.defaultChecked.set"))
         true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "innerText")
+        (JsHeap.functionValue textContentGetter (JsHeap.nameLiteral "HTMLElement.innerText.get"))
+        (JsHeap.functionValue textContentSetter (JsHeap.nameLiteral "HTMLElement.innerText.set"))
+        true true
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "focus") (JsHeap.nameLiteral "HTMLElement.focus") elementFocusNoop
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "blur") (JsHeap.nameLiteral "HTMLElement.blur") elementFocusNoop
     |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "id")
@@ -4003,13 +4007,111 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let mediaQueryRemoveEventListener (_thisArg: JsHeap.Value) (_typeName: JsHeap.Value) (_listener: JsHeap.Value) =
         JsHeap.undefined()
 
+    let sameString (a: JsHeap.Value) (b: JsHeap.Value) =
+        JsHeap.kind (JsHeap.strictEquals a b) = JsHeap.ValueKind.true_
+
+    let isMediaBranchValid (branch: JsHeap.Value) =
+        let lower = JsHeap.call0 (JsHeap.get branch (JsHeap.nameLiteral "toLowerCase")) branch
+        let trimmed = JsHeap.call0 (JsHeap.get lower (JsHeap.nameLiteral "trim")) lower
+        let len = JsHeap.stringLength trimmed
+        if len = 0L then false
+        else
+            let mutable i = 0L
+            let mutable hasParen = false
+            let mutable ok = true
+            let mutable parenDepth = 0L
+            let mutable openPos = -1L
+            let mutable firstParenPos = -1L
+            while i < len && ok do
+                let c = JsHeap.stringCharCodeAt trimmed i
+                if c = 40L then
+                    hasParen <- true
+                    if firstParenPos < 0L then firstParenPos <- i
+                    parenDepth <- parenDepth + 1L
+                    openPos <- i
+                elif c = 41L then
+                    if parenDepth <= 0L || openPos + 1L = i then ok <- false
+                    parenDepth <- parenDepth - 1L
+                elif parenDepth = 0L && (c = 91L || c = 93L || c = 123L || c = 125L || c = 59L || c = 34L || c = 39L) then
+                    ok <- false
+                i <- i + 1L
+            if not ok || parenDepth <> 0L then false
+            elif hasParen then
+                // Prefix before first '(' must only contain optional not/only/media-type/and.
+                let prefixRaw = JsHeap.stringSlice trimmed 0L firstParenPos
+                let prefix0 = JsHeap.call0 (JsHeap.get prefixRaw (JsHeap.nameLiteral "trim")) prefixRaw
+                if JsHeap.stringLength prefix0 = 0L then true
+                else
+                    let prefix1 =
+                        if JsHeap.stringLength prefix0 >= 4L && sameString (JsHeap.stringSlice prefix0 0L 4L) (JsHeap.stringLiteral "not ") then
+                            let rest = JsHeap.stringSlice prefix0 4L (JsHeap.stringLength prefix0 - 4L)
+                            JsHeap.call0 (JsHeap.get rest (JsHeap.nameLiteral "trim")) rest
+                        elif JsHeap.stringLength prefix0 >= 5L && sameString (JsHeap.stringSlice prefix0 0L 5L) (JsHeap.stringLiteral "only ") then
+                            let rest = JsHeap.stringSlice prefix0 5L (JsHeap.stringLength prefix0 - 5L)
+                            JsHeap.call0 (JsHeap.get rest (JsHeap.nameLiteral "trim")) rest
+                        else prefix0
+                    let plen = JsHeap.stringLength prefix1
+                    if plen = 0L then true
+                    elif sameString prefix1 (JsHeap.stringLiteral "not") then true
+                    elif plen >= 4L && sameString (JsHeap.stringSlice prefix1 (plen - 4L) 4L) (JsHeap.stringLiteral " and") then
+                        let mtype = JsHeap.call0 (JsHeap.get (JsHeap.stringSlice prefix1 0L (plen - 4L)) (JsHeap.nameLiteral "trim")) (JsHeap.stringSlice prefix1 0L (plen - 4L))
+                        sameString mtype (JsHeap.stringLiteral "all")
+                        || sameString mtype (JsHeap.stringLiteral "screen")
+                        || sameString mtype (JsHeap.stringLiteral "print")
+                        || sameString mtype (JsHeap.stringLiteral "speech")
+                    else false
+            else
+                let core =
+                    if len >= 4L && sameString (JsHeap.stringSlice trimmed 0L 4L) (JsHeap.stringLiteral "not ") then
+                        let rest = JsHeap.stringSlice trimmed 4L (len - 4L)
+                        JsHeap.call0 (JsHeap.get rest (JsHeap.nameLiteral "trim")) rest
+                    elif len >= 5L && sameString (JsHeap.stringSlice trimmed 0L 5L) (JsHeap.stringLiteral "only ") then
+                        let rest = JsHeap.stringSlice trimmed 5L (len - 5L)
+                        JsHeap.call0 (JsHeap.get rest (JsHeap.nameLiteral "trim")) rest
+                    else trimmed
+                sameString core (JsHeap.stringLiteral "all")
+                || sameString core (JsHeap.stringLiteral "screen")
+                || sameString core (JsHeap.stringLiteral "print")
+                || sameString core (JsHeap.stringLiteral "speech")
+
+    let isValidMediaQueryText (text: JsHeap.Value) =
+        let trimmed = JsHeap.call0 (JsHeap.get text (JsHeap.nameLiteral "trim")) text
+        let len = JsHeap.stringLength trimmed
+        if len = 0L then true
+        else
+            let mutable i = 0L
+            let mutable start = 0L
+            let mutable depth = 0L
+            let mutable allValid = true
+            while i < len && allValid do
+                let c = JsHeap.stringCharCodeAt trimmed i
+                if c = 40L then depth <- depth + 1L
+                elif c = 41L then
+                    if depth <= 0L then allValid <- false
+                    depth <- depth - 1L
+                elif c = 44L && depth = 0L then
+                    if not (isMediaBranchValid (JsHeap.stringSlice trimmed start (i - start))) then
+                        allValid <- false
+                    start <- i + 1L
+                i <- i + 1L
+            if allValid && depth = 0L then
+                isMediaBranchValid (JsHeap.stringSlice trimmed start (len - start))
+            else false
+
     let windowMatchMedia (_thisArg: JsHeap.Value) (query: JsHeap.Value) =
-        let matches =
-            vmCall1 (JsHeap.nameLiteral "matchMedia") query = JsHeap.bool true
+        let queryText = JsHeap.toString query
+        let trimmed = JsHeap.call0 (JsHeap.get queryText (JsHeap.nameLiteral "trim")) queryText
+        let matches, media =
+            if JsHeap.stringLength trimmed = 0L then
+                true, JsHeap.stringLiteral ""
+            elif not (isValidMediaQueryText trimmed) then
+                false, JsHeap.stringLiteral "not all"
+            else
+                (vmCall1 (JsHeap.nameLiteral "matchMedia") queryText = JsHeap.bool true), queryText
         let list =
             JsObjectDef.defineDefault<ThinMediaQueryListBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "matches") (JsHeap.bool matches)
-                JsObjectDef.data (JsHeap.nameLiteral "media") (JsHeap.toString query)
+                JsObjectDef.data (JsHeap.nameLiteral "media") media
                 JsObjectDef.data (JsHeap.nameLiteral "onchange") (JsHeap.null_())
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "addListener") (JsHeap.nameLiteral "MediaQueryList.addListener") mediaQueryAddListener
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "removeListener") (JsHeap.nameLiteral "MediaQueryList.removeListener") mediaQueryRemoveListener

@@ -5827,6 +5827,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         propType <- 0L; propParam <- 22L ||| (24L <<< 8)
                                     elif nc0 = 68L && nc1 = 101L && nc2 = 99L then  // "Dec..." → Decimal_Number
                                         propType <- 0L; propParam <- 8L ||| (8L <<< 8)
+                                    elif (nameLen = 14L || nameLen = 7L) && nc0 = 80L && nc1 = 97L && nc2 = 116L then  // Pattern_Syntax / Pat_Syn
+                                        propType <- 2L; propParam <- 0L
                                 // Emit UCD_PROP opcode if we matched
                                 if propType >= 0L then
                                     store8i (regexpAddr + bpos) (13L * 4L + invertProp) |> ignore
@@ -6437,6 +6439,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let coreVal = signExtend32 (int64 (load32i (ucdBase + stage2Off + idx * 4L)))
                                 let gc = coreVal &&& 0x1FL
                                 if gc >= paramLo && gc <= paramHi then propMatch <- 1L
+                            elif propTypeB = 2L then
+                                if (cp >= 0x21L && cp <= 0x2FL) || (cp >= 0x3AL && cp <= 0x40L)
+                                   || (cp >= 0x5BL && cp <= 0x5EL) || cp = 0x60L || (cp >= 0x7BL && cp <= 0x7EL)
+                                   || (cp >= 0xA1L && cp <= 0xA7L) || cp = 0xA9L || (cp >= 0xABL && cp <= 0xACL)
+                                   || cp = 0xAEL || (cp >= 0xB0L && cp <= 0xB1L) || cp = 0xB6L || cp = 0xBBL || cp = 0xBFL
+                                   || cp = 0xD7L || cp = 0xF7L || (cp >= 0x2010L && cp <= 0x2027L) || (cp >= 0x2030L && cp <= 0x203EL)
+                                   || (cp >= 0x2041L && cp <= 0x2053L) || (cp >= 0x2055L && cp <= 0x205EL) || (cp >= 0x2190L && cp <= 0x245FL)
+                                   || (cp >= 0x2500L && cp <= 0x2775L) || (cp >= 0x2794L && cp <= 0x2BFFL) || (cp >= 0x2E00L && cp <= 0x2E7FL)
+                                   || (cp >= 0x3001L && cp <= 0x3003L) || (cp >= 0x3008L && cp <= 0x3020L) || cp = 0x3030L
+                                   || (cp >= 0xFD3EL && cp <= 0xFD3FL) || (cp >= 0xFE45L && cp <= 0xFE46L) then
+                                    propMatch <- 1L
                             else
                                 // BPRP bitmask check: param = lo | (hi << 8)
                                 let bitmask = paramLo + paramHi * 256L

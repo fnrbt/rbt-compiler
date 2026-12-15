@@ -468,6 +468,13 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     not (JsHeap.kind value = JsHeap.ValueKind.false_)
                 else true
             JsHeap.set target (JsHeap.nameLiteral "__useGrouping") (JsHeap.bool grouping) |> ignore
+            let notation = optionString options (JsHeap.nameLiteral "notation") (JsHeap.stringLiteral "standard")
+            JsHeap.set target (JsHeap.nameLiteral "__notation") notation |> ignore
+            let compactDisplay = optionString options (JsHeap.nameLiteral "compactDisplay") (JsHeap.stringLiteral "short")
+            JsHeap.set target (JsHeap.nameLiteral "__compactDisplay") compactDisplay |> ignore
+            let hasMaxFraction =
+                usable options && usable (JsHeap.get options (JsHeap.nameLiteral "maximumFractionDigits"))
+            JsHeap.set target (JsHeap.nameLiteral "__hasMaxFraction") (JsHeap.bool hasMaxFraction) |> ignore
             target
 
         and storedInt (thisArg: JsHeap.Value) (name: JsHeap.Name) (fallback: int64) =
@@ -523,32 +530,91 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             let zero = Float.fromInt 0L
             let negative = Float.cmp bits zero < 0L
             let absBits = if negative then Float.sub zero bits else bits
-            if not (isPlainDecimal plain) || Float.cmp absBits (Float.fromInt 1000000000000L) > 0 then plain
+            let million = Float.fromInt 1000000L
+            let limit = Float.mul million (Float.fromInt 1000000000L)
+            if not (isPlainDecimal plain) || Float.cmp absBits limit > 0L then plain
             else
-                let maxFraction = storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L
+                let storedMaxFraction = storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L
                 let minFraction = storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L
-                let scale = if maxFraction = 0L then 1L elif maxFraction = 1L then 10L elif maxFraction = 2L then 100L else 1000L
                 let half = Float.div (Float.fromInt 1L) (Float.fromInt 2L)
-                let scaled = Float.toInt (Float.add (Float.mul absBits (Float.fromInt scale)) half)
-                let integerPart = scaled / scale
-                let fraction = scaled % scale
-                let digits = padInteger (JsHeap.toString (JsHeap.numberFromFloat64Bits (Float.fromInt integerPart))) (minimumIntegerDigits thisArg)
-                let grouped =
-                    if isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping")) then groupDigits digits else digits
-                // The fraction's digits, zero-padded to maxFraction, then trailing zeros dropped
-                // down to minFraction.
-                let mutable fractionText =
-                    if maxFraction = 0L then JsHeap.stringLiteral ""
-                    else padInteger (JsHeap.toString (JsHeap.int fraction)) maxFraction
-                let mutable keep = maxFraction
-                while keep > minFraction && sameString (JsHeap.stringSlice fractionText (keep - 1L) 1L) (JsHeap.stringLiteral "0") do
-                    keep <- keep - 1L
-                fractionText <- JsHeap.stringSlice fractionText 0L keep
-                let body =
-                    if keep = 0L then grouped
-                    else JsHeap.concat (JsHeap.concat grouped (JsHeap.stringLiteral ".")) fractionText
-                if negative then JsHeap.concat (JsHeap.stringLiteral "-") body
-                else body
+                let notation = JsHeap.get thisArg (JsHeap.nameLiteral "__notation")
+                let isCompact = sameString notation (JsHeap.stringLiteral "compact")
+                let formatFraction (fraction: int64) (effMaxFraction: int64) =
+                    let mutable fractionText =
+                        if effMaxFraction = 0L then JsHeap.stringLiteral ""
+                        else padInteger (JsHeap.toString (JsHeap.int fraction)) effMaxFraction
+                    let mutable keep = effMaxFraction
+                    while keep > minFraction && sameString (JsHeap.stringSlice fractionText (keep - 1L) 1L) (JsHeap.stringLiteral "0") do
+                        keep <- keep - 1L
+                    fractionText <- JsHeap.stringSlice fractionText 0L keep
+                    if keep = 0L then JsHeap.stringLiteral ""
+                    else JsHeap.concat (JsHeap.stringLiteral ".") fractionText
+                if isCompact then
+                    let t12 = Float.mul million million
+                    let t9 = Float.mul (Float.fromInt 1000L) million
+                    let t6 = million
+                    let t3 = Float.fromInt 1000L
+                    let mutable tier =
+                        if Float.cmp absBits t12 >= 0L then 4L
+                        elif Float.cmp absBits t9 >= 0L then 3L
+                        elif Float.cmp absBits t6 >= 0L then 2L
+                        elif Float.cmp absBits t3 >= 0L then 1L
+                        else 0L
+                    let scaledVal =
+                        if tier = 4L then Float.div absBits t12
+                        elif tier = 3L then Float.div absBits t9
+                        elif tier = 2L then Float.div absBits t6
+                        elif tier = 1L then Float.div absBits t3
+                        else absBits
+                    let hasMaxFraction = isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__hasMaxFraction"))
+                    let effMaxFraction0 =
+                        if hasMaxFraction then storedMaxFraction
+                        elif tier = 0L then 3L
+                        elif Float.cmp scaledVal (Float.fromInt 10L) >= 0L then 0L
+                        else 1L
+                    let effMaxFraction = if effMaxFraction0 < minFraction then minFraction else effMaxFraction0
+                    let scale = if effMaxFraction = 0L then 1L elif effMaxFraction = 1L then 10L elif effMaxFraction = 2L then 100L else 1000L
+                    let scaled = Float.toInt (Float.add (Float.mul scaledVal (Float.fromInt scale)) half)
+                    let mutable integerPart = scaled / scale
+                    let mutable fraction = scaled % scale
+                    if integerPart >= 1000L && tier < 4L then
+                        tier <- tier + 1L
+                        integerPart <- 1L
+                        fraction <- 0L
+                    let digits = padInteger (JsHeap.toString (JsHeap.int integerPart)) (minimumIntegerDigits thisArg)
+                    let grouped =
+                        if tier = 0L && isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping")) then groupDigits digits else digits
+                    let fracPart = formatFraction fraction effMaxFraction
+                    let compactDisplay = JsHeap.get thisArg (JsHeap.nameLiteral "__compactDisplay")
+                    let isLong = sameString compactDisplay (JsHeap.stringLiteral "long")
+                    let suffix =
+                        if tier = 4L then (if isLong then JsHeap.stringLiteral " trillion" else JsHeap.stringLiteral "T")
+                        elif tier = 3L then (if isLong then JsHeap.stringLiteral " billion" else JsHeap.stringLiteral "B")
+                        elif tier = 2L then (if isLong then JsHeap.stringLiteral " million" else JsHeap.stringLiteral "M")
+                        elif tier = 1L then (if isLong then JsHeap.stringLiteral " thousand" else JsHeap.stringLiteral "K")
+                        else JsHeap.stringLiteral ""
+                    let body = JsHeap.concat (JsHeap.concat grouped fracPart) suffix
+                    if negative then JsHeap.concat (JsHeap.stringLiteral "-") body else body
+                else
+                    let maxFraction = storedMaxFraction
+                    let scale = if maxFraction = 0L then 1L elif maxFraction = 1L then 10L elif maxFraction = 2L then 100L else 1000L
+                    let mutable hi = Float.toInt (Float.div absBits million)
+                    let loBits0 = Float.sub absBits (Float.mul (Float.fromInt hi) million)
+                    let loBits = if Float.cmp loBits0 zero < 0L then zero else loBits0
+                    let loScaled = Float.toInt (Float.add (Float.mul loBits (Float.fromInt scale)) half)
+                    let mutable loInt = loScaled / scale
+                    let fraction = loScaled % scale
+                    if loInt >= 1000000L then
+                        hi <- hi + 1L
+                        loInt <- loInt - 1000000L
+                    let rawDigits =
+                        if hi = 0L then JsHeap.toString (JsHeap.int loInt)
+                        else JsHeap.concat (JsHeap.toString (JsHeap.int hi)) (padInteger (JsHeap.toString (JsHeap.int loInt)) 6L)
+                    let digits = padInteger rawDigits (minimumIntegerDigits thisArg)
+                    let grouped =
+                        if isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping")) then groupDigits digits else digits
+                    let body = JsHeap.concat grouped (formatFraction fraction maxFraction)
+                    if negative then JsHeap.concat (JsHeap.stringLiteral "-") body else body
 
         and optionString (options: JsHeap.Value) (name: JsHeap.Name) (fallback: JsHeap.Value) =
             if usable options then
@@ -719,10 +785,14 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 else JsHeap.concat (JsHeap.stringLiteral "in ") phrase
 
         and numberFormatResolvedOptions (thisArg: JsHeap.Value) =
+            let notation =
+                let n = JsHeap.get thisArg (JsHeap.nameLiteral "__notation")
+                if usable n then n else JsHeap.stringLiteral "standard"
             JsObjectDef.defineDefault<NumberFormatOptionsBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
                 JsObjectDef.data (JsHeap.nameLiteral "numberingSystem") (JsHeap.stringLiteral "latn")
                 JsObjectDef.data (JsHeap.nameLiteral "style") (JsHeap.stringLiteral "decimal")
+                JsObjectDef.data (JsHeap.nameLiteral "notation") notation
                 JsObjectDef.data (JsHeap.nameLiteral "minimumIntegerDigits") (JsHeap.int (minimumIntegerDigits thisArg))
             ]
             |> JsObjectDef.value

@@ -5186,7 +5186,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 if perfEnabled then
                     store64i objSetPropNamedPreExistingCallsCounterAddr (load64i objSetPropNamedPreExistingCallsCounterAddr + 1L) |> ignore
                 let existingN = objSetNamedObjectPropExisting liveObjOff liveNameStr value
-                if existingN >= 0L then existingN
+                if existingN <> -1L then existingN
                 else
                     // Cross-tier check: if the key already lives in the dynamic map
                     // (e.g. it was first written via o[expr]), update it there instead
@@ -5222,7 +5222,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let liveFlagsD = int64 (load32int(liveDescD + flagsFieldOffset))
                             if not isGlobalThis && (liveFlagsD &&& 0x306L) = 0L && Str.length (Str.open_ liveNameStr) <> 9L then
                                 let protoSetter = objSetNamedObjectPropProtoSetter liveObjOff liveNameStr value
-                                if protoSetter >= 0L then protoSetter
+                                if protoSetter <> -1L then protoSetter
                                 else int64 (objDynMapSet liveObjOff liveNameStr value)
                             else
                                 objSetNamedObjectPropAfterOwnMiss liveObjOff liveNameStr value
@@ -7006,9 +7006,9 @@ let createObjSetNamedObjectPropExistingBuiltin (ctxAddr: int64) : Builtin =
                                     store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
                                     store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
                                     0x7L
-                                else int64 value
+                                else ((int64 value) &&& 0xFFFFFFFFL)
                             else
-                                if (propFlags &&& 0x80L) <> 0L && (propFlags &&& 1L) = 0L then int64 value
+                                if (propFlags &&& 0x80L) <> 0L && (propFlags &&& 1L) = 0L then ((int64 value) &&& 0xFFFFFFFFL)
                                 else
                                     let slotAddr = int64 (load32i(rawAbsPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L
                                     store32i slotAddr (int32 value) |> ignore
@@ -7016,7 +7016,7 @@ let createObjSetNamedObjectPropExistingBuiltin (ctxAddr: int64) : Builtin =
                                     if cellIdx > 0L then
                                         let vcBase = load64i(ctxAddr + validityCellBaseOffset)
                                         store32i(vcBase + cellIdx) 0 |> ignore
-                                    int64 value
+                                    ((int64 value) &&& 0xFFFFFFFFL)
                         else scanExisting blk (bj + 1L) (j + 1L)
                 else -1L
             scanExisting curDescHdr 0L 0L
@@ -7307,7 +7307,7 @@ let createObjSetNamedObjectPropProtoWriteBuiltin (ctxAddr: int64) : Builtin =
                     if cellIdx > 0L then
                         let vcBase = load64i(ctxAddr + validityCellBaseOffset)
                         store32i(vcBase + cellIdx) 0 |> ignore
-                    int64 value
+                    ((int64 value) &&& 0xFFFFFFFFL)
     @>
     defineBuiltin "objSetNamedObjectPropProtoWrite" quot.Raw
 
@@ -7327,7 +7327,7 @@ let createObjSetNamedObjectPropFrontBuiltin (ctxAddr: int64) : Builtin =
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
             if (int64 obj &&& 7L) <> 0L || int32 obj = 0 then
-                int64 value
+                ((int64 value) &&& 0xFFFFFFFFL)
             else
             let mutable rawAbsPtr = int64 obj + QMarkers.heapBase()
             let mutable headerTag = int64 (load32int rawAbsPtr) &&& 0xFFL
@@ -7341,7 +7341,7 @@ let createObjSetNamedObjectPropFrontBuiltin (ctxAddr: int64) : Builtin =
             let mayBeProtoName = Str.length s = 9L && Str.get s 0L = 95L && Str.get s 1L = 95L
             let protoWrite =
                 if mayBeProtoName then objSetNamedObjectPropProtoWrite liveObjOff nameStr value else -1L
-            if protoWrite >= 0L then protoWrite
+            if protoWrite <> -1L then protoWrite
             else
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
             let curShapeId = int64 (load32i(absPtr + 4L))
@@ -7364,7 +7364,7 @@ let createObjSetNamedObjectPropFrontBuiltin (ctxAddr: int64) : Builtin =
             let curPropCount2 = int64 (load32int(curDescAddr + propCountFieldOffset))
             let existing =
                 if curPropCount2 > 0L then objSetNamedObjectPropExisting liveObjOff nameStr value else -1L
-            if existing >= 0L then existing
+            if existing <> -1L then existing
             else
                 let dynMapRef2 = int64 ((JsObject.dynMapSlot (JsObject.header absPtr) .*-> fun s -> s.Value) |> deref)
                 let dynFlags =
@@ -7382,11 +7382,11 @@ let createObjSetNamedObjectPropFrontBuiltin (ctxAddr: int64) : Builtin =
                             store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
                             0x7L
                         else
-                            int64 value
+                            ((int64 value) &&& 0xFFFFFFFFL)
                     elif (dynFlags &&& 1L) <> 0L then
-                        int64 (objDynMapSet liveObjOff nameStr value)
+                        ((int64 (objDynMapSet liveObjOff nameStr value)) &&& 0xFFFFFFFFL)
                     else
-                        int64 value
+                        ((int64 value) &&& 0xFFFFFFFFL)
                 else
                     objSetNamedObjectPropProtoSetter liveObjOff nameStr value
     @>
@@ -7418,7 +7418,7 @@ let createObjSetNamedObjectPropAfterOwnMissBuiltin (ctxAddr: int64) : Builtin =
             let mayBeProtoName = Str.length sAfter = 9L && Str.get sAfter 0L = 95L && Str.get sAfter 1L = 95L
             let protoWrite =
                 if mayBeProtoName then objSetNamedObjectPropProtoWrite liveObjOff nameStr value else -1L
-            if protoWrite >= 0L then protoWrite
+            if protoWrite <> -1L then protoWrite
             else
             let objHdr = JsObject.header rawAbsPtr
             let curShapeId = int64 (JsObject.shapeId objHdr)
@@ -7440,10 +7440,10 @@ let createObjSetNamedObjectPropAfterOwnMissBuiltin (ctxAddr: int64) : Builtin =
                 else 3L
             else
                 let protoSetter = objSetNamedObjectPropProtoSetter liveObjOff nameStr value
-                if protoSetter >= 0L then protoSetter
+                if protoSetter <> -1L then protoSetter
                 else
                     let cachedWrite = objSetNamedObjectPropCachedChild liveObjOff nameStr value
-                    if cachedWrite >= 0L then
+                    if cachedWrite <> -1L then
                         cachedWrite
                     else
                         int64 (objSetNamedObjectPropNewShape liveObjOff nameStr value)
@@ -7674,7 +7674,7 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
                                (absPtr >= oldGenBaseF && absPtr < oldAllocPtrF) then
                                 store32i(absPtr + 4L) (int32 childShapeId) |> ignore
                                 store32i(curPropsOffFast + heapBaseFast + 4L + slotIdxC * 4L) (int32 value) |> ignore
-                            int64 value
+                            ((int64 value) &&& 0xFFFFFFFFL)
                         else
                         // New layout: grow the out-of-line props array (object stays put).
                         // This can collect: everything below is read after it.
@@ -7705,7 +7705,7 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
                             let slotAddrC = int64 (load32i(absPtrWriteC + 8L)) + QMarkers.heapBase() + 4L + slotIdxC * 4L
                             maybeMarkWriteC slotAddrC (int64 value)
                             store32i slotAddrC (int32 value) |> ignore
-                        int64 value
+                        ((int64 value) &&& 0xFFFFFFFFL)
     @>
     defineBuiltin "objSetNamedObjectPropCachedChild" quot.Raw
 
@@ -9764,7 +9764,7 @@ let createObjSetNamedObjectPropBuiltin (ctxAddr: int64) : Builtin =
                         Val (int32 compFront)
                     else
                         let compCached = objSetNamedObjectPropCachedChild companionOff nameStr value
-                        if compCached >= 0L then
+                        if compCached <> -1L then
                             Val (int32 compCached)
                         else
                             objSetNamedObjectPropNewShape companionOff nameStr value
@@ -9777,7 +9777,7 @@ let createObjSetNamedObjectPropBuiltin (ctxAddr: int64) : Builtin =
                         frontResult
                     else
                         let cachedWrite = objSetNamedObjectPropCachedChild liveObjOff nameStr value
-                        if cachedWrite >= 0L then
+                        if cachedWrite <> -1L then
                             cachedWrite
                         else
                             int64 (objSetNamedObjectPropNewShape liveObjOff nameStr value)

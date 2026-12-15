@@ -3672,7 +3672,7 @@ and private parseClassDecl state = parseTask {
     expect state TClass
     let name = match tryConsumeClassName state with Some n -> n | None -> failAt state "Expected class name"
     registerLexical state name LexicalBinding
-    bindVar state name
+    bindName state name
     let! stmts = parseClassBody state name (EString name)
     return emitStmt state (fun () -> SSeq stmts)
 }
@@ -4127,7 +4127,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
 
         let allStmts =
             privateSymbolDecls
-            @ [SFunction(className, constructorParams, fullBody); SSyntheticDecl(homeName, EVar className)]
+            @ [SLet(className, Some(EFunction(None, constructorParams, fullBody))); SSyntheticDecl(homeName, EVar className)]
             @ inheritStmts
             @ (computedFieldKeys |> List.map (fun (name, key) -> SSyntheticDecl(name, key)))
             @ memberStmts
