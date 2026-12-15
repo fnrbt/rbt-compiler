@@ -22,7 +22,15 @@ type SharedCodeImage =
 let PreferredCodeBase = 0x460000000000L
 
 /// Simple JIT compiler (W^X compliant via dual mapping)
-type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedImages: SharedCodeImage list) =
+/// AArch64 `b`/`bl` reach +/-128 MiB. On arm64 all JIT code lives in ONE segment
+/// of at most this size, so every JIT<->JIT direct branch/call reaches.
+[<Literal>]
+let Arm64MaxCodeRegion = 134217728  // 128 MiB
+
+type JitCompiler(requestedRegionSize: int, segmentSizes: (int * nativeint) list, sharedImages: SharedCodeImage list) =
+    // arm64: a single code segment of <= 128 MiB (see Arm64MaxCodeRegion); never a second one.
+    let singleSegment = Target.isArm64 ()
+    let regionSize = if singleSegment then min requestedRegionSize Arm64MaxCodeRegion else requestedRegionSize
     static let execIntervalCapacity = 65536
     // Keep generated-code interval metadata out of the 0x500... heap/stable-data
     // address family. fn_apply and indirect-call guards bake these addresses into
@@ -75,6 +83,8 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
         if List.isEmpty segmentSizes then
             segments.Add(regionPreferring regionSize PreferredCodeBase)
         else
+            if singleSegment && (List.length segmentSizes > 1 || segmentSizes |> List.exists (fun (sz, _) -> sz > Arm64MaxCodeRegion)) then
+                failwithf "AArch64: JIT code must be one segment of at most %d bytes (got %A)" Arm64MaxCodeRegion (segmentSizes |> List.map fst)
             // Snapshot/restore path: a segment with a desired base must be mapped
             // there (DualMappedRegion fails otherwise); zero lets the kernel choose.
             for (sz, desiredBase) in segmentSizes do
@@ -84,6 +94,9 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
     let ensureCapacity (neededBytes: int) =
         let cur = segments.[activeSegment]
         if cur.Position + neededBytes + (Memory.codeAlignment () - 1) > cur.Size then
+            if singleSegment then
+                failwithf "JIT code region full: %d of %d bytes used, %d more needed (AArch64 keeps all JIT code in one segment of at most %d bytes so direct branches reach)"
+                    cur.Position cur.Size neededBytes Arm64MaxCodeRegion
             let newSize = max regionSize neededBytes
             // Next to the full one, so rel32 calls between them stay in range.
             segments.Add(regionPreferring newSize (int64 cur.ExecPtr + int64 cur.Size))
