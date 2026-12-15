@@ -69,6 +69,7 @@
   <ItemGroup>
     <ProjectReference Include="../compiler/Compiler.fsproj" />
     <ProjectReference Include="../compiler/JavaScript/Compiler.JavaScript.fsproj" />
+    <ProjectReference Include="QuoteRuntime/Js.QuoteRuntime.fsproj" />
     <PackageReference Include="Rbt.Unicode.Core" Version="0.1.6" />
   </ItemGroup>
 

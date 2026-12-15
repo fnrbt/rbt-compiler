@@ -777,6 +777,7 @@ let resetEngineForTesting () =
 
 /// Initialize JIT and heap for tests
 let ensureJitInitialized() =
+    Js.QuoteLang.Compile.registerBuiltinAssembly (typeof<Js.QuoteLang.ArrayRuntime.ArrayPrototypeBrand>.Assembly)
     Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack
     // Inject the runtime-context offsets of the pre-built TypeError singletons so
     // the HL/CPS lowering can throw a catchable TypeError on a nullish property

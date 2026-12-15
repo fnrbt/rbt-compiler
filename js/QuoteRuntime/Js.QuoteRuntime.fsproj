@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="ArrayRuntime.fs" />
+    <Compile Include="StringRuntime.fs" />
+    <Compile Include="JsonRuntime.fs" />
+    <Compile Include="JsonRuntimeRegistration.fs" />
+    <Compile Include="CollectionRuntime.fs" />
+    <Compile Include="CorePrototypeRuntime.fs" />
+    <Compile Include="FunctionRuntime.fs" />
+    <Compile Include="SpecGapsRuntime.fs" />
+    <Compile Include="TypedArrayIntrinsicRuntime.fs" />
+    <Compile Include="FunctionMetaRuntime.fs" />
+    <Compile Include="ForOfRuntime.fs" />
+    <Compile Include="CoroutineRuntime.fs" />
+    <Compile Include="LangIntrinsicsRuntime.fs" />
+    <Compile Include="NumberRuntime.fs" />
+    <Compile Include="IntlRuntime.fs" />
+    <Compile Include="MathRuntime.fs" />
+    <Compile Include="ConsoleRuntime.fs" />
+    <Compile Include="PerformanceRuntime.fs" />
+    <Compile Include="DateRuntime.fs" />
+    <Compile Include="RegExpRuntime.fs" />
+    <Compile Include="ErrorRuntime.fs" />
+    <Compile Include="SymbolRuntime.fs" />
+    <Compile Include="UriRuntime.fs" />
+    <Compile Include="BrowserPromiseRuntime.fs" />
+    <Compile Include="BrowserMessageRuntime.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../compiler/Compiler.fsproj" />
+  </ItemGroup>
+
+</Project>

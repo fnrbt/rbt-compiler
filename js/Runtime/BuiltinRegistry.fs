@@ -618,6 +618,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         backend <- Some (X64Backend() :> IBackend)
 
         // Auto-discover [<QuoteBuiltin>] stubs BEFORE any define calls
+        Js.QuoteLang.QuoteLang.registerBuiltinAssembly (typeof<Js.QuoteLang.ArrayRuntime.ArrayPrototypeBrand>.Assembly)
         discoverQuoteBuiltins ()
         |> Seq.iter (fun mi -> QLang.registerBuiltinMethod mi)
 
