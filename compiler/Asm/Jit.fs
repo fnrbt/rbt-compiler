@@ -22,15 +22,15 @@ type SharedCodeImage =
 let PreferredCodeBase = 0x460000000000L
 
 /// Simple JIT compiler (W^X compliant via dual mapping)
-/// AArch64 `b`/`bl` reach +/-128 MiB. On arm64 all JIT code lives in ONE segment
-/// of at most this size, so every JIT<->JIT direct branch/call reaches.
-[<Literal>]
-let Arm64MaxCodeRegion = 134217728  // 128 MiB
-
-type JitCompiler(requestedRegionSize: int, segmentSizes: (int * nativeint) list, sharedImages: SharedCodeImage list) =
-    // arm64: a single code segment of <= 128 MiB (see Arm64MaxCodeRegion); never a second one.
-    let singleSegment = Target.isArm64 ()
-    let regionSize = if singleSegment then min requestedRegionSize Arm64MaxCodeRegion else requestedRegionSize
+///
+/// Code size is unbounded on every target: the code heap grows by segments, each
+/// at most the backend's `LongReach` in size (A64: just under 128 MiB), placed next
+/// to the previous one when possible. An out-of-buffer `LongBranch` site whose
+/// target it cannot reach is redirected through a veneer (`IMasm.JumpAbs` to the
+/// target) in the site's own segment, deduplicated per (segment, target); every
+/// site of a segment reaches every veneer of that segment. `Imm64` sites always
+/// reach; `ShortBranch` / `AddressOf` sites are for in-buffer labels only.
+type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedImages: SharedCodeImage list) =
     static let execIntervalCapacity = 65536
     // Keep generated-code interval metadata out of the 0x500... heap/stable-data
     // address family. fn_apply and indirect-call guards bake these addresses into
@@ -61,10 +61,22 @@ type JitCompiler(requestedRegionSize: int, segmentSizes: (int * nativeint) list,
             execIntervalCount <- 0
             Marshal.WriteInt64(execIntervalCountPtr, 0L))
 
+    static let mutable segmentPlacement : Func<int, int64, int64> = null
+
     let segments = ResizeArray<DualMappedRegion>()
     let shared = sharedImages |> List.toArray
     let syncRoot = obj()
     let mutable activeSegment = 0
+
+    /// Largest segment: every site of a segment must reach a veneer anywhere in it.
+    let maxSegmentSize =
+        let reach = (Js.Asm.Masm.current ()).LongReach
+        int (min (int64 Int32.MaxValue) reach &&& ~~~0xFFFFL)
+    let veneerChunkBytes = 4096
+    /// The top of every segment that code blocks never use: veneer chunks (which
+    /// otherwise come from the free space after the code) can always be placed,
+    /// also for live patches of code in a full segment.
+    let veneerReserve (segSize: int) = max 65536 (min (4 * 1024 * 1024) (segSize / 64))
 
     /// A region at `desired` when that address is free, else wherever the kernel puts it.
     let regionPreferring (size: int) (desired: int64) =
@@ -81,10 +93,8 @@ type JitCompiler(requestedRegionSize: int, segmentSizes: (int * nativeint) list,
 
     do
         if List.isEmpty segmentSizes then
-            segments.Add(regionPreferring regionSize PreferredCodeBase)
+            segments.Add(regionPreferring (min regionSize maxSegmentSize) PreferredCodeBase)
         else
-            if singleSegment && (List.length segmentSizes > 1 || segmentSizes |> List.exists (fun (sz, _) -> sz > Arm64MaxCodeRegion)) then
-                failwithf "AArch64: JIT code must be one segment of at most %d bytes (got %A)" Arm64MaxCodeRegion (segmentSizes |> List.map fst)
             // Snapshot/restore path: a segment with a desired base must be mapped
             // there (DualMappedRegion fails otherwise); zero lets the kernel choose.
             for (sz, desiredBase) in segmentSizes do
@@ -93,13 +103,17 @@ type JitCompiler(requestedRegionSize: int, segmentSizes: (int * nativeint) list,
 
     let ensureCapacity (neededBytes: int) =
         let cur = segments.[activeSegment]
-        if cur.Position + neededBytes + (Memory.codeAlignment () - 1) > cur.Size then
-            if singleSegment then
-                failwithf "JIT code region full: %d of %d bytes used, %d more needed (AArch64 keeps all JIT code in one segment of at most %d bytes so direct branches reach)"
-                    cur.Position cur.Size neededBytes Arm64MaxCodeRegion
-            let newSize = max regionSize neededBytes
-            // Next to the full one, so rel32 calls between them stay in range.
-            segments.Add(regionPreferring newSize (int64 cur.ExecPtr + int64 cur.Size))
+        if cur.Position + neededBytes + (Memory.codeAlignment () - 1) > cur.Size - veneerReserve cur.Size then
+            if neededBytes > maxSegmentSize - veneerReserve maxSegmentSize then
+                failwithf "JIT code block of %d bytes exceeds the largest code segment (%d bytes, the backend's long branch reach)" neededBytes maxSegmentSize
+            let newSize = min (max regionSize (neededBytes + veneerReserve (neededBytes * 2) + 65536)) maxSegmentSize
+            // Next to the full one, so direct calls between them usually reach (veneers otherwise).
+            let adjacent = int64 cur.ExecPtr + int64 cur.Size
+            let desired =
+                match segmentPlacement with
+                | null -> adjacent
+                | f -> f.Invoke(segments.Count, adjacent)
+            segments.Add(regionPreferring newSize desired)
             activeSegment <- segments.Count - 1
 
     let recordedSites = ResizeArray<int64 * Js.Asm.Masm.ExternalSite[]>()
@@ -120,21 +134,102 @@ type JitCompiler(requestedRegionSize: int, segmentSizes: (int * nativeint) list,
     let writeBlock (code: byte[]) : DualMappedRegion * int * nativeint =
         writeBlockSlice code code.Length
 
-    /// AArch64: reserve a code-aligned block, let `fill` produce its final bytes for
-    /// the block's exec address (patches applied), then write them once.
-    let writeBlockPatched (length: int) (fill: nativeint -> byte[]) : nativeint =
+    /// Reserve a code-aligned block (with `headroom` more bytes free in its segment,
+    /// for veneers), let `fill` produce its final bytes for the block's segment index
+    /// and exec address (sites applied), then write them once.
+    let writeBlockPatched (length: int) (headroom: int) (fill: int -> nativeint -> byte[]) : nativeint =
         lock syncRoot (fun () ->
-            ensureCapacity length
+            ensureCapacity (length + headroom)
             let seg = segments.[activeSegment]
             if not printedBase then
                 eprintfn "[jit-region] exec base = 0x%X" seg.ExecPtr
                 printedBase <- true
             let startOffset = seg.Reserve length
             let execAddr = seg.ExecPtr + nativeint startOffset
-            let bytes = fill execAddr
+            let bytes = fill activeSegment execAddr
             seg.WriteAt(startOffset, bytes, 0, length)
             registerExecInterval (int64 execAddr) length
             execAddr)
+
+    // ---- veneers ----
+    let veneers = System.Collections.Generic.Dictionary<struct (int * int64), int64>()
+    let veneerChunks = System.Collections.Generic.Dictionary<int, struct (int * int)>()
+    let mutable veneerCount = 0
+
+    let segmentIndexOf (addr: int64) =
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < segments.Count do
+            let b = int64 segments.[i].ExecPtr
+            if addr >= b && addr < b + int64 segments.[i].Size then found <- i
+            i <- i + 1
+        found
+
+    /// The veneer (JumpAbs to `target`) of segment `segIdx`, created on first use.
+    /// Caller holds syncRoot.
+    let veneerFor (segIdx: int) (target: int64) : int64 =
+        match veneers.TryGetValue(struct (segIdx, target)) with
+        | true, v -> v
+        | _ ->
+            let masm = Js.Asm.Masm.current ()
+            let (bytes, site) = masm.JumpAbs()
+            let size = (bytes.Length + 15) &&& ~~~15
+            let seg = segments.[segIdx]
+            let struct (next0, stop0) =
+                match veneerChunks.TryGetValue segIdx with
+                | true, c -> c
+                | _ -> struct (0, 0)
+            let struct (next, stop) =
+                if next0 + size <= stop0 then struct (next0, stop0)
+                else
+                    let chunk = max veneerChunkBytes size
+                    let start =
+                        try seg.Reserve chunk
+                        with _ -> failwithf "JIT code segment %d (0x%X) has no room for a veneer to 0x%X" segIdx seg.ExecPtr target
+                    registerExecInterval (int64 seg.ExecPtr + int64 start) chunk
+                    struct (start, start + chunk)
+            let addr = int64 seg.ExecPtr + int64 next
+            masm.PatchSite(bytes, 0, site, addr + int64 site.Pos, target)
+            seg.WriteAt(next, bytes, 0, bytes.Length)
+            veneerChunks.[segIdx] <- struct (next + size, stop)
+            veneers.[struct (segIdx, target)] <- addr
+            veneerCount <- veneerCount + 1
+            lock recordedSitesSync (fun () ->
+                recordedSites.Add((addr, [| ({ Site = site; Target = target } : Js.Asm.Masm.ExternalSite) |])))
+            addr
+
+    /// Apply `sites` (Pos relative to `blockAddr`) to `bytes` for a block in segment
+    /// `segIdx`, through veneers where needed; returns the sites as patched (target =
+    /// the veneer when one is used). Caller holds syncRoot.
+    let applySites (bytes: byte[]) (length: int) (segIdx: int) (blockAddr: int64) (sites: System.Collections.Generic.IReadOnlyList<Js.Asm.Masm.ExternalSite>) =
+        let masm = Js.Asm.Masm.current ()
+        Array.init sites.Count (fun i ->
+            let s = sites.[i]
+            if s.Site.Pos < 0 || s.Site.Pos >= length then
+                failwithf "JitCompiler: external site at %d outside the %d-byte block" s.Site.Pos length
+            let siteAddr = blockAddr + int64 s.Site.Pos
+            let target =
+                match s.Site.Kind with
+                | Js.Asm.BackendInterface.SiteKind.Imm64 -> s.Target
+                | _ when masm.SiteReaches(s.Site, siteAddr, s.Target) -> s.Target
+                | Js.Asm.BackendInterface.SiteKind.LongBranch ->
+                    if segIdx < 0 then
+                        failwithf "JitCompiler: long branch site at 0x%X cannot reach 0x%X and is not in a JIT segment (no veneer possible)" siteAddr s.Target
+                    let v = veneerFor segIdx s.Target
+                    if not (masm.SiteReaches(s.Site, siteAddr, v)) then
+                        failwithf "JitCompiler: long branch site at 0x%X cannot reach its veneer at 0x%X" siteAddr v
+                    v
+                | kind ->
+                    failwithf "JitCompiler: %A site at 0x%X cannot reach out-of-buffer target 0x%X (ShortBranch/AddressOf sites are for in-buffer labels only)" kind siteAddr s.Target
+            masm.PatchSite(bytes, 0, s.Site, siteAddr, target)
+            ({ Site = s.Site; Target = target } : Js.Asm.Masm.ExternalSite))
+
+
+    /// Test hook: desired base of a new segment, given its index and the default
+    /// (adjacent) base. Null: the default.
+    static member SegmentPlacement
+        with get () = segmentPlacement
+        and set (f: Func<int, int64, int64>) = segmentPlacement <- f
 
     static member ExecIntervalTableAddress : nativeint = execIntervalTable
     static member ExecIntervalCountAddress : nativeint = execIntervalCountPtr
@@ -271,17 +366,15 @@ type JitCompiler(requestedRegionSize: int, segmentSizes: (int * nativeint) list,
     /// at a multiple of the code alignment (AArch64: 16). A target out of the
     /// site's reach fails in PatchSite.
     member _.WriteCodeSliceWithSites(code: byte[], length: int, sites: System.Collections.Generic.IReadOnlyList<Js.Asm.Masm.ExternalSite>) : nativeint =
-        writeBlockPatched length (fun execAddr ->
+        writeBlockPatched length 0 (fun segIdx execAddr ->
             let bytes = Array.sub code 0 length
-            let masm = Js.Asm.Masm.current ()
-            for i = 0 to sites.Count - 1 do
-                let s = sites.[i]
-                if s.Site.Pos < 0 || s.Site.Pos >= length then
-                    failwithf "JitCompiler: external site at %d outside the %d-byte block" s.Site.Pos length
-                masm.PatchSite(bytes, 0, s.Site, int64 execAddr + int64 s.Site.Pos, s.Target)
-            if sites.Count > 0 then
-                lock recordedSitesSync (fun () -> recordedSites.Add((int64 execAddr, Seq.toArray sites)))
+            let applied = applySites bytes length segIdx (int64 execAddr) sites
+            if applied.Length > 0 then
+                lock recordedSitesSync (fun () -> recordedSites.Add((int64 execAddr, applied)))
             bytes)
+
+    /// Number of veneers created (all segments).
+    member _.VeneerCount = lock syncRoot (fun () -> veneerCount)
 
     /// Every block written with external sites: (block exec address, its sites;
     /// site address = block address + Site.Pos). For snapshot relocation.
@@ -306,6 +399,17 @@ type JitCompiler(requestedRegionSize: int, segmentSizes: (int * nativeint) list,
     member this.PatchLiveCode(execAddr: int64, bytes: byte[]) =
         if not (this.TryPatchExecAddress(execAddr, bytes)) then
             failwithf "JitCompiler.PatchLiveCode: [0x%X, +%d) is not inside writable JIT code" execAddr bytes.Length
+
+    /// Live-code patch with out-of-buffer sites (Pos relative to `execAddr`):
+    /// the sites are applied to a copy of `bytes` like WriteCodeWithSites does
+    /// (veneers in the patched code's segment where needed), then written as above.
+    member this.PatchLiveCode(execAddr: int64, bytes: byte[], sites: Js.Asm.Masm.ExternalSite list) =
+        lock syncRoot (fun () ->
+            let copy = Array.copy bytes
+            let applied = applySites copy copy.Length (segmentIndexOf execAddr) execAddr (ResizeArray<Js.Asm.Masm.ExternalSite>(sites))
+            this.PatchLiveCode(execAddr, copy)
+            if applied.Length > 0 then
+                lock recordedSitesSync (fun () -> recordedSites.Add((execAddr, applied))))
 
     /// Write code bytes with address patches (for direct calls)
     /// Patches are applied after loading: rel32 = target - (rip_after_call)
