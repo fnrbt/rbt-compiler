@@ -109,16 +109,38 @@ let mutable packPassesBeforeCse : FunctionPass list = []
 /// Pack passes run, in list order, on each function body right after the generic CSE.
 let mutable packPassesAfterCse : FunctionPass list = []
 
-/// Rewrite rules that live inside the generic CSE walk (they share its alias,
-/// range and effect state) and so cannot be lifted out as whole passes. They
-/// only act on pack-specific IR, and are switched on by the pack that emits it.
-type PackRules = {
-    /// Forward fields / lengths / proven-in-range reads of a fresh packed
-    /// aggregate (LetHeapRecord) to its constructor operands.
-    ForwardPackedAggregateFields: bool
+/// Inclusive integer interval tracked by CSE range propagation and pack CSE rules.
+type IntRange = {
+    Min: int64
+    Max: int64
 }
 
-let mutable packRules : PackRules = { ForwardPackedAggregateFields = false }
+let rangeIsWithin lower upper (range: IntRange) =
+    range.Min >= lower && range.Max < upper
+
+type CseBuiltinRewrite =
+    | ForwardAtom of replacement: Atom * updateStats: (OptimizeStats -> OptimizeStats)
+    | RewritePrim of prim: Primop * args: Atom list * updateStats: (OptimizeStats -> OptimizeStats)
+
+type CseBuiltinContext = {
+    BuiltinName: string
+    Prim: Primop
+    Args: Atom list
+    TryGetAggregate: VReg -> Atom array option
+    AtomRange: Atom -> IntRange option
+}
+
+type CseBuiltinRule = CseBuiltinContext -> CseBuiltinRewrite option
+
+/// Rewrite rules that live inside the generic CSE walk (they share its alias,
+/// range and effect state) and so cannot be lifted out as whole passes. They
+/// only act on pack-specific IR, and are supplied by the pack that emits it.
+type PackRules = {
+    /// Rules consulted on `LetPrim` builtin calls during the generic CSE walk.
+    CseBuiltinRules: CseBuiltinRule list
+}
+
+let mutable packRules : PackRules = { CseBuiltinRules = [] }
 
 [<Struct>]
 type private ScopedChange<'K, 'V when 'K: equality> =
@@ -298,58 +320,6 @@ let private purePrimitiveCanDrop = function
 let private pureCseBuiltin (name: string) =
     BuiltinMetadata.isLowIrCseBuiltinName name
 
-let private fsharpArrayReadBuiltinName valueMode bounds =
-    BuiltinMetadata.fSharpArrayReadBuiltinName {
-        ValueMode = valueMode
-        Bounds = bounds
-    }
-    |> Option.defaultWith (fun () -> failwith "unsupported F# array read semantics")
-
-let private hasFSharpArrayReadSemantics valueMode bounds name =
-    match BuiltinMetadata.tryFSharpArrayReadBuiltinName name with
-    | Some semantics ->
-        semantics.ValueMode = valueMode && semantics.Bounds = bounds
-    | None ->
-        false
-
-let fsharpByteArrayReadBuiltinName width bounds =
-    BuiltinMetadata.fSharpByteArrayReadBuiltinName {
-        Width = width
-        Bounds = bounds
-    }
-    |> Option.defaultWith (fun () -> failwith "unsupported F# byte-array read semantics")
-
-let private hasFSharpByteArrayReadSemantics width bounds name =
-    match BuiltinMetadata.tryFSharpByteArrayReadBuiltinName name with
-    | Some semantics ->
-        semantics.Width = width && semantics.Bounds = bounds
-    | None ->
-        false
-
-let private tryFSharpByteArrayLiteralByte (fields: Atom array) index =
-    if index >= 0L && index < int64 fields.Length then
-        match fields.[int index] with
-        | Lit value -> Some(value &&& 0xFFL)
-        | _ -> None
-    else
-        None
-
-let private tryFSharpByteArrayLiteralU16BE fields index =
-    match tryFSharpByteArrayLiteralByte fields index, tryFSharpByteArrayLiteralByte fields (index + 1L) with
-    | Some b0, Some b1 -> Some((b0 <<< 8) ||| b1)
-    | _ -> None
-
-let private tryFSharpByteArrayLiteralU32BE fields index =
-    match
-        tryFSharpByteArrayLiteralByte fields index,
-        tryFSharpByteArrayLiteralByte fields (index + 1L),
-        tryFSharpByteArrayLiteralByte fields (index + 2L),
-        tryFSharpByteArrayLiteralByte fields (index + 3L) with
-    | Some b0, Some b1, Some b2, Some b3 ->
-        Some((b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3)
-    | _ ->
-        None
-
 let private purePrimitiveCanCse = function
     | LowOp _ as prim -> purePrimitiveCanDrop prim
     | LowIntrinsic _
@@ -411,11 +381,6 @@ type private PrimitiveCseKey = {
     Args: Atom list
 }
 
-type private IntRange = {
-    Min: int64
-    Max: int64
-}
-
 let private newAliasFacts () =
     ScopedDictionary<VReg, Atom>(fun _ atom visit ->
         match atom with Vreg v -> visit v | Lit _ -> ())
@@ -435,9 +400,6 @@ let private newRangeFacts () =
     ScopedDictionary<VReg, IntRange>(fun _ _ _ -> ())
 
 let private exactRange n = { Min = n; Max = n }
-
-let private rangeIsWithin lower upper range =
-    range.Min >= lower && range.Max < upper
 
 let private checkedAdd a b =
     try Some(Checked.(+) a b) with :? System.OverflowException -> None
@@ -464,18 +426,6 @@ let private atomRange (ranges: System.Collections.Generic.Dictionary<VReg, IntRa
         match ranges.TryGetValue v with
         | true, range -> Some range
         | false, _ -> None
-
-let private tryFSharpByteArrayForwardedU8 ranges (fields: Atom array) index =
-    if index >= 0L && index < int64 fields.Length then
-        match fields.[int index] with
-        | Lit value ->
-            Some(Lit(value &&& 0xFFL))
-        | Vreg _ as atom ->
-            match atomRange ranges atom with
-            | Some range when rangeIsWithin 0L 0x100L range -> Some atom
-            | _ -> None
-    else
-        None
 
 let private bindRange (ranges: ScopedDictionary<VReg, IntRange>) v range =
     match range with
@@ -769,10 +719,6 @@ let private primitiveCseEnabled () =
 let private signCleanFoldEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_SIGN_CLEAN") <> "0"
 
-let private fsharpAggregateFieldForwardEnabled () =
-    packRules.ForwardPackedAggregateFields
-    && System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FSHARP_AGG_FIELD_FORWARD") <> "0"
-
 /// A record no collector-visible slot depends on can go when nothing reads it.
 let private canRemoveDeadHeapRecord (record: HeapRecord) =
     match record.Kind with
@@ -959,8 +905,9 @@ let private invalidateVReg
     aggregateState.Remove target
     aggregateState.Invalidate target
 
-let private cseExpr forwardFSharpAggregateFields foldSignClean expr =
+let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
     let mutable stats = emptyStats
+    let activeCseRules = not (List.isEmpty cseBuiltinRules)
     let mutable uncountedRewrite = false
     let factGroups = lazy (System.Collections.Generic.Dictionary<Expr, bool>(HashIdentity.Reference))
 
@@ -1078,181 +1025,26 @@ let private cseExpr forwardFSharpAggregateFields foldSignClean expr =
                 | Some x ->
                     forwardAtom x (fun s -> { s with PrimitiveBindingsRemoved = s.PrimitiveBindingsRemoved + 1L })
                 | None ->
-                match primopBuiltinName prim, args' with
-                | Some "fsharp_array_len_smi", [Vreg aggregate]
-                    when forwardFSharpAggregateFields ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields ->
-                        let replacement = Lit((int64 fields.Length <<< 3) ||| Tag.Smi)
-                        forwardAtom replacement (fun s -> { s with FSharpAggregateLengthsForwarded = s.FSharpAggregateLengthsForwarded + 1L })
-                    | _ ->
+                match (if activeCseRules then primopBuiltinName prim else None) with
+                | Some builtinName ->
+                    let ctx : CseBuiltinContext =
+                        { BuiltinName = builtinName
+                          Prim = prim
+                          Args = args'
+                          TryGetAggregate = fun v ->
+                              match aggregateState.Data.TryGetValue v with
+                              | true, fields -> Some fields
+                              | false, _ -> None
+                          AtomRange = atomRange ranges }
+                    match cseBuiltinRules |> List.tryPick (fun rule -> rule ctx) with
+                    | Some(ForwardAtom(replacement, updateStats)) ->
+                        forwardAtom replacement updateStats
+                    | Some(RewritePrim(prim', args'', updateStats)) ->
+                        stats <- updateStats stats
+                        continueWithLetPrim prim' args''
+                    | None ->
                         continueWithLetPrim prim args'
-                | Some "fsharp_byte_array_len_smi", [Vreg aggregate]
-                    when forwardFSharpAggregateFields ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields ->
-                        let replacement = Lit((int64 fields.Length <<< 3) ||| Tag.Smi)
-                        forwardAtom replacement (fun s -> { s with FSharpAggregateLengthsForwarded = s.FSharpAggregateLengthsForwarded + 1L })
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; Lit index]
-                    when forwardFSharpAggregateFields
-                         && BuiltinMetadata.isFSharpImmutableFieldGetBuiltinName name
-                         && index >= 0L ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields when index < int64 fields.Length ->
-                        let replacement = fields.[int index]
-                        forwardAtom replacement (fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L })
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; Lit index]
-                    when forwardFSharpAggregateFields
-                         && BuiltinMetadata.isFSharpByteArrayGetU8RawOrUncheckedBuiltinName name
-                         && index >= 0L ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields ->
-                        match tryFSharpByteArrayForwardedU8 ranges fields index with
-                        | Some replacement ->
-                            forwardAtom replacement (fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L })
-                        | None ->
-                            continueWithLetPrim prim args'
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; Lit index; Lit length]
-                    when forwardFSharpAggregateFields
-                         && BuiltinMetadata.isFSharpByteArrayGetU8KnownLengthBuiltinName name
-                         && index >= 0L
-                         && length >= 0L ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields when length = int64 fields.Length ->
-                        match tryFSharpByteArrayForwardedU8 ranges fields index with
-                        | Some replacement ->
-                            forwardAtom replacement (fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L })
-                        | None ->
-                            continueWithLetPrim prim args'
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; Lit index]
-                    when forwardFSharpAggregateFields
-                         && hasFSharpByteArrayReadSemantics
-                             BuiltinMetadata.ByteArrayReadU16BE
-                             BuiltinMetadata.ByteArrayUncheckedBounds
-                             name ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields ->
-                        match tryFSharpByteArrayLiteralU16BE fields index with
-                        | Some replacement ->
-                            forwardAtom (Lit replacement) (fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L })
-                        | None ->
-                            continueWithLetPrim prim args'
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; Lit index]
-                    when forwardFSharpAggregateFields
-                         && hasFSharpByteArrayReadSemantics
-                             BuiltinMetadata.ByteArrayReadU32BE
-                             BuiltinMetadata.ByteArrayUncheckedBounds
-                             name ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields ->
-                        match tryFSharpByteArrayLiteralU32BE fields index with
-                        | Some replacement ->
-                            forwardAtom (Lit replacement) (fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L })
-                        | None ->
-                            continueWithLetPrim prim args'
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; index]
-                    when forwardFSharpAggregateFields
-                         && hasFSharpArrayReadSemantics
-                             BuiltinMetadata.ArrayReadRawValue
-                             BuiltinMetadata.ArrayRawBounds
-                             name ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields ->
-                        let length = int64 fields.Length
-                        match atomRange ranges index with
-                        | Some range when rangeIsWithin 0L length range ->
-                            stats <- { stats with FSharpArrayReadsUnchecked = stats.FSharpArrayReadsUnchecked + 1L }
-                            continueWithLetPrim
-                                (lowBuiltinLike
-                                    prim
-                                    (fsharpArrayReadBuiltinName BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayUncheckedBounds))
-                                [Vreg aggregate; index]
-                        | _ ->
-                            stats <- { stats with FSharpArrayReadsKnownLength = stats.FSharpArrayReadsKnownLength + 1L }
-                            continueWithLetPrim
-                                (lowBuiltinLike
-                                    prim
-                                    (fsharpArrayReadBuiltinName BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayKnownLengthBounds))
-                                [Vreg aggregate; index; Lit length]
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; index; Lit length]
-                    when forwardFSharpAggregateFields
-                         && length >= 0L
-                         && hasFSharpArrayReadSemantics
-                             BuiltinMetadata.ArrayReadRawValue
-                             BuiltinMetadata.ArrayKnownLengthBounds
-                             name ->
-                    match aggregateState.Data.TryGetValue aggregate, atomRange ranges index with
-                    | (true, fields), Some range
-                        when int64 fields.Length = length
-                             && rangeIsWithin 0L length range ->
-                        stats <- { stats with FSharpArrayReadsUnchecked = stats.FSharpArrayReadsUnchecked + 1L }
-                        continueWithLetPrim
-                            (lowBuiltinLike
-                                prim
-                                (fsharpArrayReadBuiltinName BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayUncheckedBounds))
-                            [Vreg aggregate; index]
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; index]
-                    when forwardFSharpAggregateFields
-                         && hasFSharpByteArrayReadSemantics
-                             BuiltinMetadata.ByteArrayReadU8
-                             BuiltinMetadata.ByteArrayRawBounds
-                             name ->
-                    match aggregateState.Data.TryGetValue aggregate with
-                    | true, fields ->
-                        let length = int64 fields.Length
-                        match atomRange ranges index with
-                        | Some range when rangeIsWithin 0L length range ->
-                            stats <- { stats with FSharpArrayReadsUnchecked = stats.FSharpArrayReadsUnchecked + 1L }
-                            continueWithLetPrim
-                                (lowBuiltinLike
-                                    prim
-                                    (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayUncheckedBounds))
-                                [Vreg aggregate; index]
-                        | _ ->
-                            stats <- { stats with FSharpArrayReadsKnownLength = stats.FSharpArrayReadsKnownLength + 1L }
-                            continueWithLetPrim
-                                (lowBuiltinLike
-                                    prim
-                                    (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayKnownLengthBounds))
-                                [Vreg aggregate; index; Lit length]
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | Some name, [Vreg aggregate; index; Lit length]
-                    when forwardFSharpAggregateFields
-                         && length >= 0L
-                         && hasFSharpByteArrayReadSemantics
-                             BuiltinMetadata.ByteArrayReadU8
-                             BuiltinMetadata.ByteArrayKnownLengthBounds
-                             name ->
-                    match aggregateState.Data.TryGetValue aggregate, atomRange ranges index with
-                    | (true, fields), Some range
-                        when int64 fields.Length = length
-                             && rangeIsWithin 0L length range ->
-                        stats <- { stats with FSharpArrayReadsUnchecked = stats.FSharpArrayReadsUnchecked + 1L }
-                        continueWithLetPrim
-                            (lowBuiltinLike
-                                prim
-                                (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayUncheckedBounds))
-                            [Vreg aggregate; index]
-                    | _ ->
-                        continueWithLetPrim prim args'
-                | _ ->
+                | None ->
                     continueWithLetPrim prim args'
 
             | LetPtrAdd(v, ptr, offset, body) ->
@@ -1380,7 +1172,7 @@ let private cseExpr forwardFSharpAggregateFields foldSignClean expr =
                 let elems' = substList elems
                 clearEffectFacts()
                 bind v
-                if forwardFSharpAggregateFields && (match record.Kind with BuiltinMetadata.ClosureSlots _ -> false | _ -> true) then
+                if activeCseRules && (match record.Kind with BuiltinMetadata.ClosureSlots _ -> false | _ -> true) then
                     addAggregate v (elems' |> List.toArray)
                 frames.Add(fun b -> LetHeapRecord(v, record, elems', b))
                 current <- body
@@ -2794,7 +2586,7 @@ type private BodyPassSwitches =
     { FoldBranches: bool
       PurePrimDce: bool
       PrimitiveCse: bool
-      ForwardPackedAggregateFields: bool
+      CseBuiltinRules: CseBuiltinRule list
       FoldSignClean: bool
       BoolLabelParams: bool
       LiteralAtoms: bool
@@ -2805,7 +2597,7 @@ let private readBodyPassSwitches () =
     { FoldBranches = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FOLD_BRANCHES") <> "0"
       PurePrimDce = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_PRIM_DCE") <> "0"
       PrimitiveCse = primitiveCseEnabled()
-      ForwardPackedAggregateFields = fsharpAggregateFieldForwardEnabled()
+      CseBuiltinRules = packRules.CseBuiltinRules
       FoldSignClean = signCleanFoldEnabled()
       BoolLabelParams = labelBoolParamSpecializationEnabled()
       LiteralAtoms = literalAtomForwardingEnabled()
@@ -2816,7 +2608,7 @@ let private optimizeBodyOnce (switches: BodyPassSwitches) body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
     let cseBody, cseStats =
         if switches.PrimitiveCse then
-            cseExpr switches.ForwardPackedAggregateFields switches.FoldSignClean preCseBody
+            cseExpr switches.CseBuiltinRules switches.FoldSignClean preCseBody
         else
             preCseBody, emptyStats
     let postCseBody, postCseStats = runPackPasses packPassesAfterCse cseBody

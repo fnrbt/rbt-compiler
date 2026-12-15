@@ -20,6 +20,73 @@ let private smiRepackFoldEnabled () =
 let private byteArrayLaneFoldEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_BYTE_ARRAY_LANES") <> "0"
 
+let private fsharpAggregateFieldForwardEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FSHARP_AGG_FIELD_FORWARD") <> "0"
+
+let private fsharpArrayReadBuiltinName valueMode bounds =
+    BuiltinMetadata.fSharpArrayReadBuiltinName {
+        ValueMode = valueMode
+        Bounds = bounds
+    }
+    |> Option.defaultWith (fun () -> failwith "unsupported F# array read semantics")
+
+let private hasFSharpArrayReadSemantics valueMode bounds name =
+    match BuiltinMetadata.tryFSharpArrayReadBuiltinName name with
+    | Some semantics ->
+        semantics.ValueMode = valueMode && semantics.Bounds = bounds
+    | None ->
+        false
+
+let private fsharpByteArrayReadBuiltinName width bounds =
+    BuiltinMetadata.fSharpByteArrayReadBuiltinName {
+        Width = width
+        Bounds = bounds
+    }
+    |> Option.defaultWith (fun () -> failwith "unsupported F# byte-array read semantics")
+
+let private hasFSharpByteArrayReadSemantics width bounds name =
+    match BuiltinMetadata.tryFSharpByteArrayReadBuiltinName name with
+    | Some semantics ->
+        semantics.Width = width && semantics.Bounds = bounds
+    | None ->
+        false
+
+let private tryFSharpByteArrayLiteralByte (fields: Atom array) index =
+    if index >= 0L && index < int64 fields.Length then
+        match fields.[int index] with
+        | Lit value -> Some(value &&& 0xFFL)
+        | _ -> None
+    else
+        None
+
+let private tryFSharpByteArrayLiteralU16BE fields index =
+    match tryFSharpByteArrayLiteralByte fields index, tryFSharpByteArrayLiteralByte fields (index + 1L) with
+    | Some b0, Some b1 -> Some((b0 <<< 8) ||| b1)
+    | _ -> None
+
+let private tryFSharpByteArrayLiteralU32BE fields index =
+    match
+        tryFSharpByteArrayLiteralByte fields index,
+        tryFSharpByteArrayLiteralByte fields (index + 1L),
+        tryFSharpByteArrayLiteralByte fields (index + 2L),
+        tryFSharpByteArrayLiteralByte fields (index + 3L) with
+    | Some b0, Some b1, Some b2, Some b3 ->
+        Some((b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3)
+    | _ ->
+        None
+
+let private tryFSharpByteArrayForwardedU8 atomRange (fields: Atom array) index =
+    if index >= 0L && index < int64 fields.Length then
+        match fields.[int index] with
+        | Lit value ->
+            Some(Lit(value &&& 0xFFL))
+        | Vreg _ as atom ->
+            match atomRange atom with
+            | Some range when rangeIsWithin 0L 0x100L range -> Some atom
+            | _ -> None
+    else
+        None
+
 let private tryTaggedSmiDelta op left right =
     match op, left, right with
     | IAdd W64, Vreg raw, Lit delta
@@ -316,3 +383,124 @@ let beforeCse : FunctionPass list =
 let afterCse : FunctionPass list =
     [ { Name = "fsharp-byte-array-lane-fold"
         Run = fun body -> if byteArrayLaneFoldEnabled() then foldByteArrayLaneReads body else body, emptyStats } ]
+
+let private forwardFSharpAggregateCse (ctx: CseBuiltinContext) : CseBuiltinRewrite option =
+    if not (fsharpAggregateFieldForwardEnabled ()) then
+        None
+    else
+        match ctx.BuiltinName, ctx.Args with
+        | "fsharp_array_len_smi", [Vreg aggregate]
+        | "fsharp_byte_array_len_smi", [Vreg aggregate] ->
+            match ctx.TryGetAggregate aggregate with
+            | Some fields ->
+                let replacement = Lit((int64 fields.Length <<< 3) ||| Tag.Smi)
+                Some(ForwardAtom(replacement, fun s -> { s with FSharpAggregateLengthsForwarded = s.FSharpAggregateLengthsForwarded + 1L }))
+            | None ->
+                None
+        | name, [Vreg aggregate; Lit index]
+            when BuiltinMetadata.isFSharpImmutableFieldGetBuiltinName name && index >= 0L ->
+            match ctx.TryGetAggregate aggregate with
+            | Some fields when index < int64 fields.Length ->
+                Some(ForwardAtom(fields.[int index], fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L }))
+            | _ ->
+                None
+        | name, [Vreg aggregate; Lit index]
+            when BuiltinMetadata.isFSharpByteArrayGetU8RawOrUncheckedBuiltinName name && index >= 0L ->
+            match ctx.TryGetAggregate aggregate with
+            | Some fields ->
+                tryFSharpByteArrayForwardedU8 ctx.AtomRange fields index
+                |> Option.map (fun replacement ->
+                    ForwardAtom(replacement, fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L }))
+            | None ->
+                None
+        | name, [Vreg aggregate; Lit index; Lit length]
+            when BuiltinMetadata.isFSharpByteArrayGetU8KnownLengthBuiltinName name && index >= 0L && length >= 0L ->
+            match ctx.TryGetAggregate aggregate with
+            | Some fields when length = int64 fields.Length ->
+                tryFSharpByteArrayForwardedU8 ctx.AtomRange fields index
+                |> Option.map (fun replacement ->
+                    ForwardAtom(replacement, fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L }))
+            | _ ->
+                None
+        | name, [Vreg aggregate; Lit index]
+            when hasFSharpByteArrayReadSemantics BuiltinMetadata.ByteArrayReadU16BE BuiltinMetadata.ByteArrayUncheckedBounds name ->
+            match ctx.TryGetAggregate aggregate with
+            | Some fields ->
+                tryFSharpByteArrayLiteralU16BE fields index
+                |> Option.map (fun replacement ->
+                    ForwardAtom(Lit replacement, fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L }))
+            | None ->
+                None
+        | name, [Vreg aggregate; Lit index]
+            when hasFSharpByteArrayReadSemantics BuiltinMetadata.ByteArrayReadU32BE BuiltinMetadata.ByteArrayUncheckedBounds name ->
+            match ctx.TryGetAggregate aggregate with
+            | Some fields ->
+                tryFSharpByteArrayLiteralU32BE fields index
+                |> Option.map (fun replacement ->
+                    ForwardAtom(Lit replacement, fun s -> { s with FSharpAggregateFieldsForwarded = s.FSharpAggregateFieldsForwarded + 1L }))
+            | None ->
+                None
+        | name, [Vreg aggregate; index]
+            when hasFSharpArrayReadSemantics BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayRawBounds name ->
+            match ctx.TryGetAggregate aggregate with
+            | Some fields ->
+                let length = int64 fields.Length
+                match ctx.AtomRange index with
+                | Some range when rangeIsWithin 0L length range ->
+                    Some(RewritePrim(
+                        lowBuiltinLike ctx.Prim (fsharpArrayReadBuiltinName BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayUncheckedBounds),
+                        [Vreg aggregate; index],
+                        fun s -> { s with FSharpArrayReadsUnchecked = s.FSharpArrayReadsUnchecked + 1L }))
+                | _ ->
+                    Some(RewritePrim(
+                        lowBuiltinLike ctx.Prim (fsharpArrayReadBuiltinName BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayKnownLengthBounds),
+                        [Vreg aggregate; index; Lit length],
+                        fun s -> { s with FSharpArrayReadsKnownLength = s.FSharpArrayReadsKnownLength + 1L }))
+            | None ->
+                None
+        | name, [Vreg aggregate; index; Lit length]
+            when length >= 0L
+                 && hasFSharpArrayReadSemantics BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayKnownLengthBounds name ->
+            match ctx.TryGetAggregate aggregate, ctx.AtomRange index with
+            | Some fields, Some range when int64 fields.Length = length && rangeIsWithin 0L length range ->
+                Some(RewritePrim(
+                    lowBuiltinLike ctx.Prim (fsharpArrayReadBuiltinName BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayUncheckedBounds),
+                    [Vreg aggregate; index],
+                    fun s -> { s with FSharpArrayReadsUnchecked = s.FSharpArrayReadsUnchecked + 1L }))
+            | _ ->
+                None
+        | name, [Vreg aggregate; index]
+            when hasFSharpByteArrayReadSemantics BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayRawBounds name ->
+            match ctx.TryGetAggregate aggregate with
+            | Some fields ->
+                let length = int64 fields.Length
+                match ctx.AtomRange index with
+                | Some range when rangeIsWithin 0L length range ->
+                    Some(RewritePrim(
+                        lowBuiltinLike ctx.Prim (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayUncheckedBounds),
+                        [Vreg aggregate; index],
+                        fun s -> { s with FSharpArrayReadsUnchecked = s.FSharpArrayReadsUnchecked + 1L }))
+                | _ ->
+                    Some(RewritePrim(
+                        lowBuiltinLike ctx.Prim (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayKnownLengthBounds),
+                        [Vreg aggregate; index; Lit length],
+                        fun s -> { s with FSharpArrayReadsKnownLength = s.FSharpArrayReadsKnownLength + 1L }))
+            | None ->
+                None
+        | name, [Vreg aggregate; index; Lit length]
+            when length >= 0L
+                 && hasFSharpByteArrayReadSemantics BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayKnownLengthBounds name ->
+            match ctx.TryGetAggregate aggregate, ctx.AtomRange index with
+            | Some fields, Some range when int64 fields.Length = length && rangeIsWithin 0L length range ->
+                Some(RewritePrim(
+                    lowBuiltinLike ctx.Prim (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayUncheckedBounds),
+                    [Vreg aggregate; index],
+                    fun s -> { s with FSharpArrayReadsUnchecked = s.FSharpArrayReadsUnchecked + 1L }))
+            | _ ->
+                None
+        | _ ->
+            None
+
+/// Builtin-specific rules consulted inside the generic LowIR CSE walk.
+let cseBuiltinRules : CseBuiltinRule list =
+    [ forwardFSharpAggregateCse ]

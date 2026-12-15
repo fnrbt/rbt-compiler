@@ -60,7 +60,7 @@ let generic : LanguagePack =
       LinearPasses = []
       LowIrPassesBeforeCse = []
       LowIrPassesAfterCse = []
-      LowIrRules = { ForwardPackedAggregateFields = false } }
+      LowIrRules = { CseBuiltinRules = [] } }
 
 let mutable private installed : LanguagePack list = []
 let private installGate = obj()
@@ -84,8 +84,8 @@ let private combined (packs: LanguagePack list) : LanguagePack =
           LowIrPassesBeforeCse = packs |> List.collect _.LowIrPassesBeforeCse
           LowIrPassesAfterCse = packs |> List.collect _.LowIrPassesAfterCse
           LowIrRules =
-            { ForwardPackedAggregateFields =
-                packs |> List.exists _.LowIrRules.ForwardPackedAggregateFields } }
+            { CseBuiltinRules =
+                packs |> List.collect _.LowIrRules.CseBuiltinRules } }
 
 /// The installed configuration (`generic` until a front-end installs a pack).
 let current () : LanguagePack = combined (System.Threading.Volatile.Read(&installed))
