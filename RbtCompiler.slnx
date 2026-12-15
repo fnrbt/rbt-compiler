@@ -7,4 +7,5 @@
   <Project Path="js/QuoteRuntime/Js.QuoteRuntime.fsproj" />
   <Project Path="js/FSharpRuntime/Js.FSharpRuntime.fsproj" />
   <Project Path="wasm/Wasm.fsproj" />
+  <Project Path="test-cps/Test.fsproj" />
 </Solution>

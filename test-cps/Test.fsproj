@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="TestRegs.fs" />
+    <Compile Include="StructuredAsmTests.fs" />
+    <Compile Include="LowCodeGenGcBitmapTests.fs" />
+    <Compile Include="LowCodeGenSafepointPassTests.fs" />
+    <Compile Include="LowCodeGenStringBuiltinTests.fs" />
+    <Compile Include="LowCodeGenFSharpAggregateTests.fs" />
+    <Compile Include="LowCodeGenArrayBuiltinTests.fs" />
+    <Compile Include="LowCodeGenLocalRaTests.fs" />
+    <Compile Include="HighLangScopeTests.fs" />
+    <Compile Include="HighLangOptimizeTests.fs" />
+    <Compile Include="LowIROptimizeTests.fs" />
+    <Compile Include="CpsOptimizeTests.fs" />
+    <Compile Include="LinearCpsOptimizeTests.fs" />
+    <Compile Include="SsaDeadPhiTests.fs" />
+    <Compile Include="CfgAssemblyTests.fs" />
+    <Compile Include="CpsEmitTests.fs" />
+    <Compile Include="ClosureConvertRawFloatTests.fs" />
+    <Compile Include="FunConvTests.fs" />
+    <Compile Include="CompilerPassDepthCases.fs" />
+    <Compile Include="HighLowerStackChecks.fs" />
+    <Compile Include="OptimizerStackChecks.fs" />
+    <Compile Include="LinearStackChecks.fs" />
+    <Compile Include="JsSyntaxStackChecks.fs" />
+    <Compile Include="FSharpHighStackChecks.fs" />
+    <Compile Include="NativeStackChecks.fs" />
+    <Compile Include="JsTierStackChecks.fs" />
+    <Compile Include="ParserStackChecks.fs" />
+    <Compile Include="QuoteStackChecks.fs" />
+    <Compile Include="ParserNestedStackChecks.fs" />
+    <Compile Include="CompilerStackTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\compiler\Compiler.fsproj" />
+    <ProjectReference Include="..\js\Js.fsproj" />
+    <ProjectReference Include="..\compiler\FSharp\Compiler.FSharp.fsproj" />
+    <ProjectReference Include="..\js\FSharpRuntime\Js.FSharpRuntime.fsproj" />
+  </ItemGroup>
+
+</Project>
