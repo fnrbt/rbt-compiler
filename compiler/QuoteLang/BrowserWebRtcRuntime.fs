@@ -320,21 +320,46 @@ let webRtcGlobalsQuotation : Expr<JsHeap.Value> =
 
         // --- ring → JS dispatch trampoline ---
 
-        and browserRtcDispatch (arrowThis: JsHeap.Value) (pcIdValue: JsHeap.Value) (subTypeValue: JsHeap.Value) =
+        and browserRtcRpc (arrowThis: JsHeap.Value) (pcIdValue: JsHeap.Value) (opValue: JsHeap.Value) (argJsonValue: JsHeap.Value) =
             let pcId = JsHeap.intValue pcIdValue
-            let subType = JsHeap.intValue subTypeValue
-            let pc = JsHeap.getByValue (rtcRegistry()) (JsHeap.int pcId)
-            if usable pc then
-                if subType = 2L then
-                    JsHeap.set pc (JsHeap.nameLiteral "connectionState") (JsHeap.stringLiteral "connected") |> ignore
-                    rtcDispatchEvent pc (rtcEvent (JsHeap.stringLiteral "connectionstatechange")) |> ignore
-                elif subType = 3L then
-                    JsHeap.set pc (JsHeap.nameLiteral "iceConnectionState") (JsHeap.stringLiteral "connected") |> ignore
-                    rtcDispatchEvent pc (rtcEvent (JsHeap.stringLiteral "iceconnectionstatechange")) |> ignore
-                elif subType = 1L then
-                    rtcDispatchEvent pc (rtcEvent (JsHeap.stringLiteral "icecandidate")) |> ignore
-                elif subType = 7L then
-                    rtcDispatchEvent pc (rtcEvent (JsHeap.stringLiteral "error")) |> ignore
+            let opChain = buildTextChain (textOrEmpty opValue)
+            let argChain = buildTextChain (textOrEmpty argJsonValue)
+            let resChainId = HostWebRtc.rpc (HostWebRtc.pcId pcId) opChain argChain
+            if resChainId > 0L then
+                let s = readChainUtf8 resChainId
+                HostBuffer.release (HostBuffer.ofInt resChainId) |> ignore
+                s
+            else
+                JsHeap.stringLiteral ""
+
+        and browserRtcTakeEvent (arrowThis: JsHeap.Value) =
+            let chainId = HostWebRtc.takeEvent ()
+            if chainId > 0L then
+                let s = readChainUtf8 chainId
+                HostBuffer.release (HostBuffer.ofInt chainId) |> ignore
+                s
+            else
+                JsHeap.stringLiteral ""
+
+        and browserRtcDispatch (arrowThis: JsHeap.Value) (pcIdValue: JsHeap.Value) (subTypeValue: JsHeap.Value) =
+            let custom = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserRtcDispatch")
+            if isFunction custom then
+                JsHeap.call2 custom (JsHeap.undefined()) pcIdValue subTypeValue |> ignore
+            else
+                let pcId = JsHeap.intValue pcIdValue
+                let subType = JsHeap.intValue subTypeValue
+                let pc = JsHeap.getByValue (rtcRegistry()) (JsHeap.int pcId)
+                if usable pc then
+                    if subType = 2L then
+                        JsHeap.set pc (JsHeap.nameLiteral "connectionState") (JsHeap.stringLiteral "connected") |> ignore
+                        rtcDispatchEvent pc (rtcEvent (JsHeap.stringLiteral "connectionstatechange")) |> ignore
+                    elif subType = 3L then
+                        JsHeap.set pc (JsHeap.nameLiteral "iceConnectionState") (JsHeap.stringLiteral "connected") |> ignore
+                        rtcDispatchEvent pc (rtcEvent (JsHeap.stringLiteral "iceconnectionstatechange")) |> ignore
+                    elif subType = 1L then
+                        rtcDispatchEvent pc (rtcEvent (JsHeap.stringLiteral "icecandidate")) |> ignore
+                    elif subType = 7L then
+                        rtcDispatchEvent pc (rtcEvent (JsHeap.stringLiteral "error")) |> ignore
             JsHeap.undefined()
 
         let pcProto =
@@ -356,6 +381,8 @@ let webRtcGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.defineOwnData pcProto (JsHeap.nameLiteral "constructor") pcCtorValue |> ignore
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.webRtcRegistry (JsHeap.newObject()) |> ignore
         publish (JsHeap.nameLiteral "RTCPeerConnection") pcCtorValue |> ignore
+        publish (JsHeap.nameLiteral "__browserRtcRpc") (JsHeap.functionValue browserRtcRpc (JsHeap.nameLiteral "__browserRtcRpc")) |> ignore
+        publish (JsHeap.nameLiteral "__browserRtcTakeEvent") (JsHeap.functionValue browserRtcTakeEvent (JsHeap.nameLiteral "__browserRtcTakeEvent")) |> ignore
         HostWebRtc.setDispatchHandler (JsHeap.functionValue browserRtcDispatch (JsHeap.nameLiteral "__browserRtcDispatch")) |> ignore
         JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RTCPeerConnection")
     @>

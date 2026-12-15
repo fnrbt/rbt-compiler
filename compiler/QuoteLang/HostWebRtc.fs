@@ -65,3 +65,9 @@ let sendDataChannel (_pc: PcId) (_dc: DcId) (_data: Js.QuoteLang.HostBuffer.Chai
 /// from the host event ring.
 let dispatchHandler () : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"
 let setDispatchHandler (_handler: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"
+
+/// Generic WebRTC/media JSON RPC call. Returns an owned UTF-8 buffer chain id (>0) or 0.
+let rpc (_pc: PcId) (_op: Js.QuoteLang.HostBuffer.Chain) (_argJson: Js.QuoteLang.HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
+
+/// Pop the next serialized JSON RTC event as an owned UTF-8 buffer chain id (>0), or 0 when empty.
+let takeEvent () : int64 = failwith "QuoteLang marker"

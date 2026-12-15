@@ -43,6 +43,7 @@ type ThinMutationObserverBrand = ThinMutationObserverBrand
 type ThinIntersectionObserverBrand = ThinIntersectionObserverBrand
 type ThinIntersectionObserverEntryBrand = ThinIntersectionObserverEntryBrand
 type ThinNodeFilterBrand = ThinNodeFilterBrand
+type ThinTreeWalkerBrand = ThinTreeWalkerBrand
 type ThinLocationBrand = ThinLocationBrand
 type ThinHistoryBrand = ThinHistoryBrand
 type ThinScreenBrand = ThinScreenBrand
@@ -50,7 +51,6 @@ type ThinNavigatorBrand = ThinNavigatorBrand
 type ThinMediaCapabilitiesBrand = ThinMediaCapabilitiesBrand
 type ThinBatteryManagerBrand = ThinBatteryManagerBrand
 type ThinUserActivationBrand = ThinUserActivationBrand
-type ThinStorageBrand = ThinStorageBrand
 type ThinCacheStorageBrand = ThinCacheStorageBrand
 type ThinCacheBrand = ThinCacheBrand
 type ThinTrustedTypesBrand = ThinTrustedTypesBrand
@@ -59,11 +59,13 @@ type ThinMediaQueryListBrand = ThinMediaQueryListBrand
 type ThinYtcsiBrand = ThinYtcsiBrand
 type ThinDOMParserBrand = ThinDOMParserBrand
 type ThinImageDataBrand = ThinImageDataBrand
+type ThinCSSStyleDeclarationBrand = ThinCSSStyleDeclarationBrand
 
 /// The operations table is published before this installer runs. Its closures
 /// retain the shared table after the temporary global is removed.
 let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let vmOperations = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserVmDomOperations")
+    let nativePromiseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
     // An exception reported and not canceled, for the host's diagnostics (VM documents): one
     // console-buffer line, `\u0001uncaught <script URL>\u0001<prefix><error>`, which the host takes
     // out of the page's console output and reports as an uncaught error
@@ -863,7 +865,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             |> JsObjectDef.defineData (JsHeap.nameLiteral "videoWidth") (JsHeap.int 0L)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "videoHeight") (JsHeap.int 0L)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "error") (JsHeap.null_())
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "srcObject") (JsHeap.null_())
             |> JsObjectDef.defineData (JsHeap.nameLiteral "disableRemotePlayback") (JsHeap.bool false)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "disablePictureInPicture") (JsHeap.bool false)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "webkitCurrentPlaybackTargetIsWireless") (JsHeap.bool false)
@@ -938,7 +939,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         let dispatch = JsHeap.get target (JsHeap.nameLiteral "dispatchEvent")
         if isFunction ctor && isFunction dispatch then
             let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
-            let created = JsHeap.call2Protected ctor (JsHeap.newObjectWithPrototype proto) eventType (JsHeap.newObject())
+            let created = JsHeap.call2Protected ((%JsHeap.constructTargetQuotation) ctor) (JsHeap.newObjectWithPrototype proto) eventType (JsHeap.newObject())
             if JsHeap.hasException() then reportDomError (JsHeap.takeException()) |> ignore
             else
                 JsHeap.call1Protected dispatch target created |> ignore
@@ -1349,13 +1350,13 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if isFunction domExceptionCtor then
             let proto = JsHeap.get domExceptionCtor (JsHeap.nameLiteral "prototype")
             let obj = if isObjectLike proto then JsHeap.newObjectWithPrototype proto else JsHeap.newObject()
-            let result = JsHeap.call2 domExceptionCtor obj message name
+            let result = JsHeap.call2 ((%JsHeap.constructTargetQuotation) domExceptionCtor) obj message name
             if isObjectLike result then result else obj
         else
             let errorCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Error")
             let proto = JsHeap.get errorCtor (JsHeap.nameLiteral "prototype")
             let obj = if isObjectLike proto then JsHeap.newObjectWithPrototype proto else JsHeap.newObject()
-            let created = JsHeap.call1 errorCtor obj message
+            let created = JsHeap.call1 ((%JsHeap.constructTargetQuotation) errorCtor) obj message
             let err = if isObjectLike created then created else obj
             JsHeap.set err (JsHeap.nameLiteral "name") name |> ignore
             JsHeap.set err (JsHeap.nameLiteral "code") (JsHeap.int code) |> ignore
@@ -1365,7 +1366,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "TypeError")
         let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
         let obj = if isObjectLike proto then JsHeap.newObjectWithPrototype proto else JsHeap.newObject()
-        let created = JsHeap.call1 ctor obj message
+        let created = JsHeap.call1 ((%JsHeap.constructTargetQuotation) ctor) obj message
         if isObjectLike created then created else obj
 
     let clampedArrayCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Uint8ClampedArray")
@@ -1585,7 +1586,9 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if isFunction resolve then
             JsHeap.call1 resolve promiseCtor value
         else
-            JsHeap.undefined()
+            let fallback = JsHeap.get nativePromiseCtor (JsHeap.nameLiteral "resolve")
+            if isFunction fallback then JsHeap.call1 fallback nativePromiseCtor value
+            else JsHeap.undefined()
 
     let rejectedPromise (reason: JsHeap.Value) =
         let promiseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
@@ -1593,7 +1596,17 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if isFunction reject then
             JsHeap.call1 reject promiseCtor reason
         else
-            JsHeap.undefined()
+            let fallback = JsHeap.get nativePromiseCtor (JsHeap.nameLiteral "reject")
+            if isFunction fallback then JsHeap.call1 fallback nativePromiseCtor reason
+            else JsHeap.undefined()
+
+    let promiseWithResolvers () =
+        let promiseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
+        let withResolvers = JsHeap.get promiseCtor (JsHeap.nameLiteral "withResolvers")
+        if isFunction withResolvers then
+            JsHeap.call0 withResolvers promiseCtor
+        else
+            JsHeap.call0 (JsHeap.get nativePromiseCtor (JsHeap.nameLiteral "withResolvers")) nativePromiseCtor
 
     let mediaElementLoopGet (thisArg: JsHeap.Value) =
         JsHeap.bool (usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "loop")))
@@ -1609,6 +1622,9 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if truthyValue value then elementSetAttribute thisArg (JsHeap.stringLiteral "autoplay") (JsHeap.stringLiteral "")
         else elementRemoveAttribute thisArg (JsHeap.stringLiteral "autoplay")
 
+    let mediaElementNodeId (thisArg: JsHeap.Value) =
+        vmCall1 (JsHeap.nameLiteral "mediaNodeId") thisArg
+
     let mediaNotSupported () =
         notSupportedErrorValue (JsHeap.stringLiteral "The element has no supported sources.")
 
@@ -1623,7 +1639,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     let settleMediaPlay (pending: JsHeap.Value) (succeeded: bool) (reason: JsHeap.Value) =
         let callback = JsHeap.get pending (if succeeded then JsHeap.nameLiteral "resolve" else JsHeap.nameLiteral "reject")
-        JsHeap.call1 callback (JsHeap.undefined()) reason |> ignore
+        JsHeap.call1Protected callback (JsHeap.undefined()) reason |> ignore
+        if JsHeap.hasException() then reportDomError (JsHeap.takeException()) |> ignore
 
     let abortMediaPlay (thisArg: JsHeap.Value) =
         let pending = takeMediaPlay thisArg
@@ -1633,7 +1650,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     let resetMediaElement (thisArg: JsHeap.Value) (source: JsHeap.Value) (networkState: int64) =
         abortMediaPlay thisArg
-        JsHeap.set thisArg (JsHeap.nameLiteral "currentSrc") source |> ignore
+        JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "__browserMediaCurrentSrc") source |> ignore
         JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int networkState) |> ignore
         JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
         JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "error") (JsHeap.null_()) |> ignore
@@ -1663,6 +1680,12 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 dispatchSimpleEvent thisArg (JsHeap.stringLiteral "emptied") |> ignore
         JsHeap.undefined()
 
+    let startPendingMediaPlay (thisArg: JsHeap.Value) =
+        let resolvers = promiseWithResolvers ()
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay resolvers |> ignore
+        vmCall1 (JsHeap.nameLiteral "mediaPlay") thisArg |> ignore
+        JsHeap.get resolvers (JsHeap.nameLiteral "promise")
+
     let mediaElementPlay (thisArg: JsHeap.Value) =
         let pending = pendingMediaPlay thisArg
         if isObjectLike pending then JsHeap.get pending (JsHeap.nameLiteral "promise")
@@ -1671,39 +1694,41 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             if usable (JsHeap.get thisArg (JsHeap.nameLiteral "error")) then
                 rejectedPromise (mediaNotSupported())
             else
-                let promiseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
-                let resolvers = JsHeap.call0 (JsHeap.get promiseCtor (JsHeap.nameLiteral "withResolvers")) promiseCtor
-                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay resolvers |> ignore
-                vmCall1 (JsHeap.nameLiteral "mediaPlay") thisArg |> ignore
-                JsHeap.get resolvers (JsHeap.nameLiteral "promise")
+                startPendingMediaPlay thisArg
         else
             let selection = vmCall1 (JsHeap.nameLiteral "mediaSelectSource") thisArg
             if not (isObjectLike selection) then rejectedPromise (mediaNotSupported())
             else
                 let source = JsHeap.arrayGetIndex selection 0L
-                if not (stringValueEquals source (JsHeap.get thisArg (JsHeap.nameLiteral "currentSrc")))
+                if not (stringValueEquals source (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "currentSrc")))
                    || JsHeap.get thisArg (JsHeap.nameLiteral "networkState") = JsHeap.int 0L then
                     loadDirectMedia thisArg source
                 if JsHeap.arrayGetIndex selection 1L <> JsHeap.bool true || usable (JsHeap.get thisArg (JsHeap.nameLiteral "error")) then
                     rejectedPromise (mediaNotSupported())
                 else
-                    let promiseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
-                    let resolvers = JsHeap.call0 (JsHeap.get promiseCtor (JsHeap.nameLiteral "withResolvers")) promiseCtor
-                    JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay resolvers |> ignore
-                    vmCall1 (JsHeap.nameLiteral "mediaPlay") thisArg |> ignore
-                    JsHeap.get resolvers (JsHeap.nameLiteral "promise")
+                    startPendingMediaPlay thisArg
 
     let suppressAutoplayRejection (_thisArg: JsHeap.Value) (_reason: JsHeap.Value) =
         JsHeap.undefined()
+
+    let autoplayPlay (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
+        mediaElementPlay node
 
     let autoplayMedia (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
         if mediaElementAutoplayGet node = JsHeap.bool true
            && truthyValue (JsHeap.get node (JsHeap.nameLiteral "muted"))
            && JsHeap.get node (JsHeap.nameLiteral "paused") = JsHeap.bool true then
-            let promise = mediaElementPlay node
-            // The browser, not page script, initiated this play request.
-            JsHeap.call1 (JsHeap.get promise (JsHeap.nameLiteral "catch")) promise
-                (JsHeap.functionValue suppressAutoplayRejection (JsHeap.nameLiteral "BrowserDom.autoplayRejection")) |> ignore
+            let playFn = JsHeap.functionValue autoplayPlay (JsHeap.nameLiteral "BrowserDom.autoplayPlay")
+            let promise = JsHeap.call1Protected playFn (JsHeap.undefined()) node
+            if JsHeap.hasException() then
+                reportDomError (JsHeap.takeException()) |> ignore
+            elif isObjectLike promise then
+                let catchFn = JsHeap.get promise (JsHeap.nameLiteral "catch")
+                if isFunction catchFn then
+                    JsHeap.call1Protected catchFn promise
+                        (JsHeap.functionValue suppressAutoplayRejection (JsHeap.nameLiteral "BrowserDom.autoplayRejection")) |> ignore
+                    if JsHeap.hasException() then
+                        reportDomError (JsHeap.takeException()) |> ignore
         JsHeap.undefined()
 
     let mediaElementPause (thisArg: JsHeap.Value) =
@@ -1867,13 +1892,24 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let thinStyleHas (_thisArg: JsHeap.Value) (_target: JsHeap.Value) (_prop: JsHeap.Value) =
         JsHeap.bool true
 
+    let thinCssStyleDeclarationCtor (thisArg: JsHeap.Value) = thisArg
+    let cssStyleDeclarationClass =
+        JsClass.defineClass<ThinCSSStyleDeclarationBrand, _> (JsHeap.nameLiteral "CSSStyleDeclaration") thinCssStyleDeclarationCtor objectPrototype
+    let cssStyleDeclarationProtoValue = cssStyleDeclarationClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinCSSStyleDeclarationBrand> cssStyleDeclarationProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.setProperty") thinStyleSetProperty
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getPropertyValue") (JsHeap.nameLiteral "CSSStyleDeclaration.getPropertyValue") thinStyleGetPropertyValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.removeProperty") thinStyleRemoveProperty
+    |> JsObjectDef.value
+    |> ignore
+
     // Cache the style object on the node.
     let styleGetter (thisArg: JsHeap.Value) =
         let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.styleOwner
         if isObjectLike existing then existing
         else
             let target =
-                JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObject ())
+                JsObjectDef.ofValue<ThinCSSStyleDeclarationBrand> (JsHeap.newObjectWithPrototype cssStyleDeclarationProtoValue)
                 |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.setProperty") thinStyleSetProperty
                 |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getPropertyValue") (JsHeap.nameLiteral "CSSStyleDeclaration.getPropertyValue") thinStyleGetPropertyValue
                 |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.removeProperty") thinStyleRemoveProperty
@@ -2297,6 +2333,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         (JsHeap.functionValue mediaElementAutoplayGet (JsHeap.nameLiteral "HTMLMediaElement.autoplay.get"))
         (JsHeap.functionValue mediaElementAutoplaySet (JsHeap.nameLiteral "HTMLMediaElement.autoplay.set"))
         true true
+    |> JsObjectDef.defineData (JsHeap.nameLiteral "srcObject") (JsHeap.null_())
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "__browserNodeId") (JsHeap.nameLiteral "HTMLMediaElement.__browserNodeId") mediaElementNodeId
     |> JsObjectDef.value
     |> ignore
 
@@ -2381,6 +2419,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentUrlGetter (_thisArg: JsHeap.Value) =
         locationComponent 1L
 
+    let documentDomainGetter (_thisArg: JsHeap.Value) = locationComponent 10L
+
     let documentReferrerGetter (_thisArg: JsHeap.Value) = JsHeap.stringLiteral ""
 
     let documentDefaultViewGetter (_thisArg: JsHeap.Value) =
@@ -2421,9 +2461,31 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentTitleElement (document: JsHeap.Value) =
         elementQuerySelector document (JsHeap.stringLiteral "title")
 
+    let isAsciiWhitespace (code: int64) =
+        code = 9L || code = 10L || code = 12L || code = 13L || code = 32L
+
+    let collapseAsciiWhitespace (raw: JsHeap.Value) =
+        let len = JsHeap.stringLength raw
+        let mutable i = 0L
+        let mutable out = JsHeap.stringLiteral ""
+        let mutable needSpace = false
+        while i < len do
+            while i < len && isAsciiWhitespace (JsHeap.stringCharCodeAt raw i) do
+                i <- i + 1L
+            if i < len then
+                let start = i
+                while i < len && not (isAsciiWhitespace (JsHeap.stringCharCodeAt raw i)) do
+                    i <- i + 1L
+                if needSpace then
+                    out <- JsHeap.concat out (JsHeap.stringLiteral " ")
+                out <- JsHeap.concat out (JsHeap.stringSlice raw start (i - start))
+                needSpace <- true
+        out
+
     let documentTitleGetter (thisArg: JsHeap.Value) =
         let title = documentTitleElement thisArg
-        if usable title then textContentGetter title else JsHeap.stringLiteral ""
+        if usable title then collapseAsciiWhitespace (textContentGetter title)
+        else JsHeap.stringLiteral ""
 
     let documentTitleSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
         let title = documentTitleElement thisArg
@@ -2456,7 +2518,17 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentContains (thisArg: JsHeap.Value) (node: JsHeap.Value) =
         vmCall2 (JsHeap.nameLiteral "contains") thisArg node
     let documentWrite (thisArg: JsHeap.Value) (html: JsHeap.Value) =
-        vmCall2 (JsHeap.nameLiteral "documentWrite") thisArg (JsHeap.toString html) |> ignore
+        if JsHeap.kind html <> JsHeap.ValueKind.undefined then
+            vmCall2 (JsHeap.nameLiteral "documentWrite") thisArg (JsHeap.toString html) |> ignore
+        JsHeap.undefined()
+    let documentOpen (thisArg: JsHeap.Value) =
+        vmCall1 (JsHeap.nameLiteral "documentOpen") thisArg |> ignore
+        thisArg
+    let documentWriteln (thisArg: JsHeap.Value) (html: JsHeap.Value) =
+        let s = if JsHeap.kind html = JsHeap.ValueKind.undefined then JsHeap.stringLiteral "" else JsHeap.toString html
+        documentWrite thisArg (JsHeap.concat s (JsHeap.stringLiteral "\n"))
+    let documentClose (thisArg: JsHeap.Value) =
+        vmCall1 (JsHeap.nameLiteral "documentClose") thisArg |> ignore
         JsHeap.undefined()
 
     let documentObj =
@@ -2485,6 +2557,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "URL") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentURI") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.documentURI.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "domain") (JsHeap.functionValue documentDomainGetter (JsHeap.nameLiteral "Document.domain.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "referrer") (JsHeap.functionValue documentReferrerGetter (JsHeap.nameLiteral "Document.referrer.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
         |> JsObjectDef.defineData (JsHeap.nameLiteral "implementation") implementationObj
@@ -2523,6 +2596,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "URL") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentURI") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.documentURI.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "domain") (JsHeap.functionValue documentDomainGetter (JsHeap.nameLiteral "Document.domain.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "referrer") (JsHeap.functionValue documentReferrerGetter (JsHeap.nameLiteral "Document.referrer.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
@@ -2531,7 +2605,10 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.value
     |> ignore
     JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "open") (JsHeap.nameLiteral "Document.open") documentOpen
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "write") (JsHeap.nameLiteral "Document.write") documentWrite
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "writeln") (JsHeap.nameLiteral "Document.writeln") documentWriteln
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "close") (JsHeap.nameLiteral "Document.close") documentClose
     |> JsObjectDef.value
     |> ignore
 
@@ -2676,7 +2753,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if isObjectLike element && isFunction ctor && not (customElementIsUpgraded element) then
             JsHeap.setPrototype element (customElementPrototypeForCtor ctor) |> ignore
             customElementMarkUpgraded element
-            JsHeap.call0 ctor element |> ignore
+            JsHeap.call0 ((%JsHeap.constructTargetQuotation) ctor) element |> ignore
             customElementInvokeExistingAttributeCallbacks element ctor |> ignore
             if isConnectedGetter element = JsHeap.bool true then
                 customElementConnected element |> ignore
@@ -3466,7 +3543,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     let windowGetComputedStyle (_thisArg: JsHeap.Value) (element: JsHeap.Value) (_pseudo: JsHeap.Value) =
         let style =
-            JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObject())
+            JsObjectDef.ofValue<ThinCSSStyleDeclarationBrand> (JsHeap.newObjectWithPrototype cssStyleDeclarationProtoValue)
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getPropertyValue") (JsHeap.nameLiteral "CSSStyleDeclaration.getPropertyValue") computedStyleGetPropertyValue
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.setProperty") thinStyleSetProperty
             |> JsObjectDef.value
@@ -3495,9 +3572,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     let returnFalse0 (_thisArg: JsHeap.Value) =
         JsHeap.bool false
-
-    let identity1 (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-        value
 
     let quoteLangInstanceOf (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (ctor: JsHeap.Value) =
         if not (isObjectLike obj) || not (isObjectLike ctor) then
@@ -3619,91 +3693,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     let windowBtoa (_thisArg: JsHeap.Value) (inputValue: JsHeap.Value) =
         JsHeap.base64EncodeLatin1 (JsHeap.toString inputValue)
-
-    let storageData (thisArg: JsHeap.Value) =
-        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.storageData
-        if isObjectLike existing then
-            existing
-        else
-            let created = JsHeap.newObject()
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.storageData created |> ignore
-            created
-
-    let storageGetItem (thisArg: JsHeap.Value) (keyValue: JsHeap.Value) =
-        let value = JsHeap.getOwnValueByKey (storageData thisArg) (JsHeap.toString keyValue)
-        if usable value then value else JsHeap.null_()
-
-    let storageSetItem (thisArg: JsHeap.Value) (keyValue: JsHeap.Value) (value: JsHeap.Value) =
-        let key = JsHeap.toString keyValue
-        let text = JsHeap.toString value
-        JsHeap.setByValue (storageData thisArg) key text |> ignore
-        JsHeap.setByValue thisArg key text |> ignore
-        JsHeap.undefined()
-
-    let storageRemoveItem (thisArg: JsHeap.Value) (keyValue: JsHeap.Value) =
-        let key = JsHeap.toString keyValue
-        JsHeap.setByValue (storageData thisArg) key (JsHeap.undefined()) |> ignore
-        JsHeap.setByValue thisArg key (JsHeap.undefined()) |> ignore
-        JsHeap.undefined()
-
-    let storageClear (thisArg: JsHeap.Value) =
-        let data = storageData thisArg
-        let keys = JsHeap.ownEnumerableStringKeys data
-        let len = JsHeap.arrayLength keys
-        let mutable i = 0L
-        while i < len do
-            let key = JsHeap.arrayGetIndex keys i
-            JsHeap.setByValue data key (JsHeap.undefined()) |> ignore
-            JsHeap.setByValue thisArg key (JsHeap.undefined()) |> ignore
-            i <- i + 1L
-        JsHeap.undefined()
-
-    let storageLengthGetter (thisArg: JsHeap.Value) =
-        let data = storageData thisArg
-        let keys = JsHeap.ownEnumerableStringKeys data
-        let len = JsHeap.arrayLength keys
-        let mutable i = 0L
-        let mutable count = 0L
-        while i < len do
-            if usable (JsHeap.getOwnValueByKey data (JsHeap.arrayGetIndex keys i)) then
-                count <- count + 1L
-            i <- i + 1L
-        JsHeap.int count
-
-    let storageKey (thisArg: JsHeap.Value) (index: JsHeap.Value) =
-        let target = numericInt index
-        let data = storageData thisArg
-        let keys = JsHeap.ownEnumerableStringKeys data
-        let len = JsHeap.arrayLength keys
-        let mutable i = 0L
-        let mutable count = 0L
-        let mutable found = JsHeap.null_()
-        while i < len do
-            let key = JsHeap.arrayGetIndex keys i
-            if usable (JsHeap.getOwnValueByKey data key) then
-                if count = target then
-                    found <- key
-                count <- count + 1L
-            i <- i + 1L
-        found
-
-    let createStorageObject () =
-        let storage =
-            JsObjectDef.defineDefault<ThinStorageBrand> [
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "getItem") (JsHeap.nameLiteral "Storage.getItem") storageGetItem
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "setItem") (JsHeap.nameLiteral "Storage.setItem") storageSetItem
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeItem") (JsHeap.nameLiteral "Storage.removeItem") storageRemoveItem
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "clear") (JsHeap.nameLiteral "Storage.clear") storageClear
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "key") (JsHeap.nameLiteral "Storage.key") storageKey
-            ]
-            |> JsObjectDef.defineGetter
-                (JsHeap.nameLiteral "length")
-                (JsHeap.functionValue storageLengthGetter (JsHeap.nameLiteral "Storage.length.get"))
-                true
-                true
-            |> JsObjectDef.value
-        JsHeap.hiddenSet storage JsHeap.HiddenSlot.storageData (JsHeap.newObject()) |> ignore
-        storage
 
     let cacheEntries (thisArg: JsHeap.Value) =
         let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.cacheEntries
@@ -4216,19 +4205,27 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 searching <- false
         walkerMove thisArg result
 
+    let thinTreeWalkerCtor (thisArg: JsHeap.Value) = thisArg
+    let treeWalkerClass =
+        JsClass.defineClass<ThinTreeWalkerBrand, _> (JsHeap.nameLiteral "TreeWalker") thinTreeWalkerCtor objectPrototype
+    let treeWalkerProtoValue = treeWalkerClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinTreeWalkerBrand> treeWalkerProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "parentNode") (JsHeap.nameLiteral "TreeWalker.parentNode") treeWalkerParentNode
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "firstChild") (JsHeap.nameLiteral "TreeWalker.firstChild") treeWalkerFirstChild
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "lastChild") (JsHeap.nameLiteral "TreeWalker.lastChild") treeWalkerLastChild
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "nextSibling") (JsHeap.nameLiteral "TreeWalker.nextSibling") treeWalkerNextSibling
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "previousSibling") (JsHeap.nameLiteral "TreeWalker.previousSibling") treeWalkerPreviousSibling
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "nextNode") (JsHeap.nameLiteral "TreeWalker.nextNode") treeWalkerNextNode
+    |> JsObjectDef.value
+    |> ignore
+
     let documentCreateTreeWalker (_thisArg: JsHeap.Value) (root: JsHeap.Value) (whatToShow: JsHeap.Value) (_filter: JsHeap.Value) (_expand: JsHeap.Value) =
         let mask =
             if JsHeap.kind whatToShow = JsHeap.ValueKind.number then JsHeap.intValue whatToShow else -1L
-        JsObjectDef.ofValue<ThinDocumentBrand> (JsHeap.newObject ())
+        JsObjectDef.ofValue<ThinTreeWalkerBrand> (JsHeap.newObjectWithPrototype treeWalkerProtoValue)
         |> JsObjectDef.defineData (JsHeap.nameLiteral "root") root
         |> JsObjectDef.defineData (JsHeap.nameLiteral "currentNode") root
         |> JsObjectDef.defineData (JsHeap.nameLiteral "whatToShow") (JsHeap.int mask)
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "parentNode") (JsHeap.nameLiteral "TreeWalker.parentNode") treeWalkerParentNode
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "firstChild") (JsHeap.nameLiteral "TreeWalker.firstChild") treeWalkerFirstChild
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "lastChild") (JsHeap.nameLiteral "TreeWalker.lastChild") treeWalkerLastChild
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "nextSibling") (JsHeap.nameLiteral "TreeWalker.nextSibling") treeWalkerNextSibling
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "previousSibling") (JsHeap.nameLiteral "TreeWalker.previousSibling") treeWalkerPreviousSibling
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "nextNode") (JsHeap.nameLiteral "TreeWalker.nextNode") treeWalkerNextNode
         |> JsObjectDef.value
 
     JsObjectDef.ofValue<ThinDocumentBrand> documentObj
@@ -4331,9 +4328,16 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 JsHeap.set node (JsHeap.nameLiteral "paused") (JsHeap.bool true) |> ignore
             JsHeap.bool true
 
+    let completeMediaPlayFail (_thisArg: JsHeap.Value) (pending: JsHeap.Value) =
+        settleMediaPlay pending false (mediaNotSupported())
+        JsHeap.undefined()
+
     let completeMediaPlay (_thisArg: JsHeap.Value) (pending: JsHeap.Value) (succeeded: JsHeap.Value) =
         if succeeded = JsHeap.bool true then settleMediaPlay pending true (JsHeap.undefined())
-        else settleMediaPlay pending false (mediaNotSupported())
+        else
+            let failFn = JsHeap.functionValue completeMediaPlayFail (JsHeap.nameLiteral "BrowserDom.completeMediaPlayFail")
+            JsHeap.call1Protected failFn (JsHeap.undefined()) pending |> ignore
+            if JsHeap.hasException() then reportDomError (JsHeap.takeException()) |> ignore
         JsHeap.undefined()
 
     let executeScript (_thisArg: JsHeap.Value) (source: JsHeap.Value) =
@@ -4404,7 +4408,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         noteUncaughtWith error source prefix
     // The resolved-module-set entries of the module scripts run since the last call, as JSON.
     let takeResolvedModules (_thisArg: JsHeap.Value) =
-        textFromChain (HostDom.takeResolvedModules ())
+        // The VM owns the returned chain and decodes it in bulk.
+        JsHeap.int (HostDom.takeResolvedModules ())
     let navigationPending (_thisArg: JsHeap.Value) =
         JsHeap.bool (HostTimer.vmHasNavigation() <> 0L)
 
@@ -4546,8 +4551,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.value
     publish (JsHeap.nameLiteral "navigator") navigatorObj |> ignore
 
-    publish (JsHeap.nameLiteral "localStorage") (createStorageObject()) |> ignore
-    publish (JsHeap.nameLiteral "sessionStorage") (createStorageObject()) |> ignore
     publish (JsHeap.nameLiteral "caches") (createCacheStorageObject()) |> ignore
     publish (JsHeap.nameLiteral "alert") (JsHeap.functionValue noop1 (JsHeap.nameLiteral "window.alert")) |> ignore
     publish (JsHeap.nameLiteral "confirm") (JsHeap.functionValue returnTrue0 (JsHeap.nameLiteral "window.confirm")) |> ignore
@@ -4560,7 +4563,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     publish (JsHeap.nameLiteral "stop") (JsHeap.functionValue noop0 (JsHeap.nameLiteral "window.stop")) |> ignore
     publish (JsHeap.nameLiteral "atob") (JsHeap.functionValue windowAtob (JsHeap.nameLiteral "window.atob")) |> ignore
     publish (JsHeap.nameLiteral "btoa") (JsHeap.functionValue windowBtoa (JsHeap.nameLiteral "window.btoa")) |> ignore
-    publish (JsHeap.nameLiteral "structuredClone") (JsHeap.functionValue identity1 (JsHeap.nameLiteral "window.structuredClone")) |> ignore
     publish (JsHeap.nameLiteral "trustedTypes") (createTrustedTypesObject()) |> ignore
     publish (JsHeap.nameLiteral "matchMedia") (JsHeap.functionValue windowMatchMedia (JsHeap.nameLiteral "window.matchMedia")) |> ignore
     let widthGetter (_thisArg: JsHeap.Value) = vmCall0 (JsHeap.nameLiteral "viewportWidth")
@@ -4679,6 +4681,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
     JsHeap.setGlobal (JsHeap.nameLiteral "NodeFilter") nodeFilterObj |> ignore
     JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "NodeFilter") nodeFilterObj |> ignore
+    publishCtor (JsHeap.nameLiteral "TreeWalker") (JsClass.classConstructor treeWalkerClass)
+    publishCtor (JsHeap.nameLiteral "CSSStyleDeclaration") (JsClass.classConstructor cssStyleDeclarationClass)
     let getComputedStyleFn = JsHeap.functionValue windowGetComputedStyle (JsHeap.nameLiteral "window.getComputedStyle")
     JsHeap.setGlobal (JsHeap.nameLiteral "getComputedStyle") getComputedStyleFn |> ignore
     JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "getComputedStyle") getComputedStyleFn |> ignore
@@ -4691,6 +4695,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 /// the core surface's compilation independent of the interface list.
 let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let globalObj = JsHeap.globalThis ()
+    let nativePromiseCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Promise")
     let vmOperations = JsHeap.get globalObj (JsHeap.nameLiteral "__browserVmDomOperations")
     let htmlElementProto = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "HTMLElement")) (JsHeap.nameLiteral "prototype")
     let table = JsHeap.newObject ()
@@ -4729,7 +4734,7 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     JsHeap.defineOwnData table (JsHeap.nameLiteral "li") protoLI |> ignore
     // new Image(width, height): an <img> element (detached), as document.createElement('img').
     let ctorImage (_thisArg: JsHeap.Value) (width: JsHeap.Value) (height: JsHeap.Value) =
-        let document = JsHeap.get globalObj (JsHeap.nameLiteral "document")
+        let document = JsHeap.getInvokingAccessors globalObj (JsHeap.nameLiteral "document")
         let createElement = JsHeap.get document (JsHeap.nameLiteral "createElement")
         let img = JsHeap.call1 createElement document (JsHeap.stringLiteral "img")
         let setAttribute = JsHeap.get img (JsHeap.nameLiteral "setAttribute")
@@ -4764,7 +4769,7 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
             let obj =
                 if JsHeap.kind proto = JsHeap.ValueKind.object then JsHeap.newObjectWithPrototype proto
                 else JsHeap.newObject()
-            let result = JsHeap.call2 ctor obj message name
+            let result = JsHeap.call2 ((%JsHeap.constructTargetQuotation) ctor) obj message name
             if JsHeap.kind result = JsHeap.ValueKind.object then result else obj
         else
             let err = JsHeap.newObject()
@@ -4772,12 +4777,18 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
             JsHeap.set err (JsHeap.nameLiteral "message") message |> ignore
             err
     let imageDecode (thisArg: JsHeap.Value) =
-        let promiseCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Promise")
+        let promiseMethod (name: JsHeap.Name) =
+            let promiseCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Promise")
+            let methodFn = JsHeap.get promiseCtor name
+            if JsHeap.kind methodFn = JsHeap.ValueKind.function_ then promiseCtor, methodFn
+            else nativePromiseCtor, JsHeap.get nativePromiseCtor name
         let status = imageStateOf thisArg >>> 40
         if status = 2L then
-            JsHeap.call1 (JsHeap.get promiseCtor (JsHeap.nameLiteral "resolve")) promiseCtor (JsHeap.undefined())
+            let ctor, resolveFn = promiseMethod (JsHeap.nameLiteral "resolve")
+            JsHeap.call1 resolveFn ctor (JsHeap.undefined())
         elif status = 1L then
-            let resolvers = JsHeap.call0 (JsHeap.get promiseCtor (JsHeap.nameLiteral "withResolvers")) promiseCtor
+            let ctor, withResolversFn = promiseMethod (JsHeap.nameLiteral "withResolvers")
+            let resolvers = JsHeap.call0 withResolversFn ctor
             let resolve = JsHeap.get resolvers (JsHeap.nameLiteral "resolve")
             let reject = JsHeap.get resolvers (JsHeap.nameLiteral "reject")
             let onLoad (_target: JsHeap.Value) (_event: JsHeap.Value) =
@@ -4795,7 +4806,8 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
                 (JsHeap.functionValue onError (JsHeap.nameLiteral "HTMLImageElement.decode.error")) options |> ignore
             JsHeap.get resolvers (JsHeap.nameLiteral "promise")
         else
-            JsHeap.call1 (JsHeap.get promiseCtor (JsHeap.nameLiteral "reject")) promiseCtor (imageEncodingError ())
+            let ctor, rejectFn = promiseMethod (JsHeap.nameLiteral "reject")
+            JsHeap.call1 rejectFn ctor (imageEncodingError ())
     JsObjectDef.ofValue<ThinHTMLElementBrand> protoImage
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "complete") (JsHeap.functionValue imageComplete (JsHeap.nameLiteral "HTMLImageElement.complete.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "naturalWidth") (JsHeap.functionValue imageNaturalWidth (JsHeap.nameLiteral "HTMLImageElement.naturalWidth.get")) true true
@@ -4865,6 +4877,18 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let ctorLink (thisArg: JsHeap.Value) = thisArg
     let htmlLink = JsHeap.functionValue ctorLink (JsHeap.nameLiteral "HTMLLinkElement")
     let protoLink = linkInterface htmlLink
+    let resolveUrl = JsHeap.get vmOperations (JsHeap.nameLiteral "resolveUrl")
+    let linkHrefGet (thisArg: JsHeap.Value) =
+        let raw = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "href")
+        if raw = JsHeap.null_() then JsHeap.stringLiteral ""
+        else JsHeap.call1 resolveUrl vmOperations raw
+    let linkHrefSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        JsHeap.call2 setAttr thisArg (JsHeap.stringLiteral "href") value
+    JsObjectDef.ofValue<ThinHTMLElementBrand> protoLink
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "href")
+        (JsHeap.functionValue linkHrefGet (JsHeap.nameLiteral "HTMLLinkElement.href.get"))
+        (JsHeap.functionValue linkHrefSet (JsHeap.nameLiteral "HTMLLinkElement.href.set")) true true
+    |> JsObjectDef.value |> ignore
     publishInterface (JsHeap.nameLiteral "HTMLLinkElement") htmlLink
     JsHeap.defineOwnData table (JsHeap.nameLiteral "link") protoLink |> ignore
     let ctorStyle (thisArg: JsHeap.Value) = thisArg

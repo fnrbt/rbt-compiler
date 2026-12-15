@@ -3487,6 +3487,15 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (handlerImp, _, env') = child env handlerExpr
         return (hostBuiltin "browser_rtc_dispatch_set" [handlerImp], TInt64, env')
 
+    | Call(None, mi, [pcExpr; opExpr; argExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "rpc" ->
+        let! (pcImp, _, env') = child env pcExpr
+        let! (opImp, _, env'') = child env' opExpr
+        let! (argImp, _, env''') = child env'' argExpr
+        return (hostBuiltin "browser_rtc_rpc" [mkSmiExpr pcImp; mkSmiExpr opImp; mkSmiExpr argImp] |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, []) when isModuleCall "HostWebRtc" mi && mi.Name = "takeEvent" ->
+        return (hostBuiltin "browser_rtc_take_event" [] |> decodeSmiExpr, TInt64, env)
+
     // ========================================================================
     // HostEvent module: primitive current ring-event payload reads
     // ========================================================================
