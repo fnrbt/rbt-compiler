@@ -1,6 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <PackageId>Rbt.Compiler.Js</PackageId>
+    <Description>Rbt JavaScript VM, shape object model, baseline JIT, and snapshotting runtime.</Description>
+    <IsPackable>true</IsPackable>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

@@ -1,6 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <PackageId>Rbt.Compiler.Wasm</PackageId>
+    <Description>Rbt WebAssembly parser, validator, tiered JIT compiler, and execution engine.</Description>
+    <IsPackable>true</IsPackable>
     <TargetFramework>net10.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

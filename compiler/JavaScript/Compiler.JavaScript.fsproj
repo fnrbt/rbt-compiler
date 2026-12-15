@@ -5,6 +5,8 @@
        cannot name anything in here. The JS engine (js/) installs it. -->
 
   <PropertyGroup>
+    <PackageId>Rbt.Compiler.JavaScript</PackageId>
+    <Description>JavaScript front-end LanguagePack for the Rbt compiler backend.</Description>
     <TargetFramework>net10.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>

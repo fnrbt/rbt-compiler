@@ -5,6 +5,8 @@
        reference it, so it cannot carry or run anything in here. -->
 
   <PropertyGroup>
+    <PackageId>Rbt.Compiler.FSharp</PackageId>
+    <Description>F# front-end LanguagePack for the Rbt compiler backend.</Description>
     <TargetFramework>net10.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>

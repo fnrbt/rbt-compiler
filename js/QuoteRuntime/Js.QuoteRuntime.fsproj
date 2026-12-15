@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <PackageId>Rbt.Compiler.JsQuoteRuntime</PackageId>
+    <Description>QuoteLang JavaScript standard library and browser intrinsic quotations for the Rbt JS engine.</Description>
     <TargetFramework>net10.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>

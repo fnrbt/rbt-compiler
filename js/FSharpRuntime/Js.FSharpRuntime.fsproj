@@ -5,6 +5,8 @@
        purpose: the JS engine does not reference it. -->
 
   <PropertyGroup>
+    <PackageId>Rbt.Compiler.FSharpRuntime</PackageId>
+    <Description>Runtime builtins and F# LanguagePack installer for running F# programs on the Rbt engine.</Description>
     <TargetFramework>net10.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
