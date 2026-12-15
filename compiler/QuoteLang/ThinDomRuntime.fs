@@ -1768,40 +1768,110 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.set thisArg (JsHeap.nameLiteral "cues") (removeArrayItem cues cue) |> ignore
         JsHeap.undefined()
 
-    let mediaElementTextTracks (thisArg: JsHeap.Value) =
+    let makeTextTrackObject (kindVal: JsHeap.Value) (labelVal: JsHeap.Value) (langVal: JsHeap.Value) (idVal: JsHeap.Value) (modeVal: JsHeap.Value) =
+        JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObjectWithPrototype eventTargetProtoValue)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "kind") kindVal
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "label") labelVal
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "language") langVal
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "id") idVal
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "mode") modeVal
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "cues") (JsHeap.newArray 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "activeCues") (JsHeap.newArray 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "oncuechange") (JsHeap.null_())
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addCue") (JsHeap.nameLiteral "TextTrack.addCue") textTrackAddCue
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeCue") (JsHeap.nameLiteral "TextTrack.removeCue") textTrackRemoveCue
+        |> JsObjectDef.value
+
+    let trackElementTrack (thisArg: JsHeap.Value) =
         let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaTextTracks
         if usable existing then existing
         else
+            let rawKind = attributeValueOrNullNode thisArg (JsHeap.stringLiteral "kind")
+            let kindVal =
+                if usable rawKind && JsHeap.stringLength rawKind > 0L then rawKind
+                else JsHeap.stringLiteral "subtitles"
+            let rawLabel = attributeValueOrNullNode thisArg (JsHeap.stringLiteral "label")
+            let labelVal = if usable rawLabel then rawLabel else JsHeap.stringLiteral ""
+            let rawLang = attributeValueOrNullNode thisArg (JsHeap.stringLiteral "srclang")
+            let langVal = if usable rawLang then rawLang else JsHeap.stringLiteral ""
+            let rawId = attributeValueOrNullNode thisArg (JsHeap.stringLiteral "id")
+            let idVal = if usable rawId then rawId else JsHeap.stringLiteral ""
+            let hasDefault = usable (attributeValueOrNullNode thisArg (JsHeap.stringLiteral "default"))
+            let modeVal = if hasDefault then JsHeap.stringLiteral "showing" else JsHeap.stringLiteral "disabled"
+            let track = makeTextTrackObject kindVal labelVal langVal idVal modeVal
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaTextTracks track |> ignore
+            track
+
+    let textTrackListGetTrackById (thisArg: JsHeap.Value) (idArg: JsHeap.Value) =
+        let want = JsHeap.toString idArg
+        let len = JsHeap.intValue (JsHeap.get thisArg (JsHeap.nameLiteral "length"))
+        let mutable i = 0L
+        let mutable found = JsHeap.null_()
+        while i < len && JsHeap.kind found = JsHeap.ValueKind.null_ do
+            let tr = JsHeap.getByValue thisArg (JsHeap.int i)
+            if isObjectLike tr && stringValueEquals (JsHeap.get tr (JsHeap.nameLiteral "id")) want then
+                found <- tr
+            i <- i + 1L
+        found
+
+    let syncMediaTextTracks (mediaEl: JsHeap.Value) (tracks: JsHeap.Value) (addedTracks: JsHeap.Value) =
+        let prevLen = JsHeap.intValue (JsHeap.get tracks (JsHeap.nameLiteral "length"))
+        let mutable count = 0L
+        let mutable child = JsHeap.getInvokingAccessors mediaEl (JsHeap.nameLiteral "firstElementChild")
+        while isObjectLike child do
+            if stringValueEquals (nodeTagLowerValue child) (JsHeap.stringLiteral "track") then
+                let protoTr = JsHeap.getInvokingAccessors child (JsHeap.nameLiteral "track")
+                let tr = if isObjectLike protoTr then protoTr else trackElementTrack child
+                JsHeap.setByValue tracks (JsHeap.int count) tr |> ignore
+                count <- count + 1L
+            child <- JsHeap.getInvokingAccessors child (JsHeap.nameLiteral "nextElementSibling")
+        if JsHeap.kind addedTracks = JsHeap.ValueKind.array then
+            let addedLen = JsHeap.arrayLength addedTracks
+            let mutable k = 0L
+            while k < addedLen do
+                let tr = JsHeap.arrayGet addedTracks k
+                JsHeap.setByValue tracks (JsHeap.int count) tr |> ignore
+                count <- count + 1L
+                k <- k + 1L
+        let mutable j = count
+        while j < prevLen do
+            JsHeap.setByValue tracks (JsHeap.int j) (JsHeap.undefined()) |> ignore
+            j <- j + 1L
+        JsHeap.set tracks (JsHeap.nameLiteral "length") (JsHeap.int count) |> ignore
+        tracks
+
+    let mediaElementTextTracks (thisArg: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaTextTracks
+        if usable existing then
+            let added = JsHeap.hiddenGet existing JsHeap.HiddenSlot.mediaTextTracks
+            syncMediaTextTracks thisArg existing added
+        else
+            let added = JsHeap.newArray 0L
             let tracks =
                 JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObjectWithPrototype eventTargetProtoValue)
                 |> JsObjectDef.defineData (JsHeap.nameLiteral "length") (JsHeap.int 0L)
                 |> JsObjectDef.defineData (JsHeap.nameLiteral "onchange") (JsHeap.null_())
                 |> JsObjectDef.defineData (JsHeap.nameLiteral "onaddtrack") (JsHeap.null_())
                 |> JsObjectDef.defineData (JsHeap.nameLiteral "onremovetrack") (JsHeap.null_())
+                |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getTrackById") (JsHeap.nameLiteral "TextTrackList.getTrackById") textTrackListGetTrackById
                 |> JsObjectDef.value
+            let iterFn = JsHeap.getByValue (JsHeap.newArray 0L) (JsHeap.wellKnownSymbol 1L)
+            if usable iterFn then
+                JsHeap.defineOwnDataByValue tracks (JsHeap.wellKnownSymbol 1L) iterFn |> ignore
+            JsHeap.hiddenSet tracks JsHeap.HiddenSlot.mediaTextTracks added |> ignore
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaTextTracks tracks |> ignore
-            tracks
+            syncMediaTextTracks thisArg tracks added
 
     let mediaElementAddTextTrack (thisArg: JsHeap.Value) (kind: JsHeap.Value) (label: JsHeap.Value) (language: JsHeap.Value) =
         let tracks = mediaElementTextTracks thisArg
-        let len = JsHeap.intValue (JsHeap.get tracks (JsHeap.nameLiteral "length"))
+        let added = JsHeap.hiddenGet tracks JsHeap.HiddenSlot.mediaTextTracks
         let kindStr = if usable kind then JsHeap.toString kind else JsHeap.stringLiteral "subtitles"
         let labelStr = if usable label then JsHeap.toString label else JsHeap.stringLiteral ""
         let langStr = if usable language then JsHeap.toString language else JsHeap.stringLiteral ""
-        let track =
-            JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObjectWithPrototype eventTargetProtoValue)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "kind") kindStr
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "label") labelStr
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "language") langStr
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "mode") (JsHeap.stringLiteral "hidden")
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "cues") (JsHeap.newArray 0L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "activeCues") (JsHeap.newArray 0L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "oncuechange") (JsHeap.null_())
-            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addCue") (JsHeap.nameLiteral "TextTrack.addCue") textTrackAddCue
-            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeCue") (JsHeap.nameLiteral "TextTrack.removeCue") textTrackRemoveCue
-            |> JsObjectDef.value
-        JsHeap.setByValue tracks (JsHeap.int len) track |> ignore
-        JsHeap.set tracks (JsHeap.nameLiteral "length") (JsHeap.int (len + 1L)) |> ignore
+        let track = makeTextTrackObject kindStr labelStr langStr (JsHeap.stringLiteral "") (JsHeap.stringLiteral "hidden")
+        if JsHeap.kind added = JsHeap.ValueKind.array then
+            JsHeap.arrayPush added track |> ignore
+        syncMediaTextTracks thisArg tracks added |> ignore
         track
 
     let elementSrcGetter (thisArg: JsHeap.Value) =
@@ -5124,6 +5194,109 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let ctorTrack (thisArg: JsHeap.Value) = thisArg
     let htmlTrack = JsHeap.functionValue ctorTrack (JsHeap.nameLiteral "HTMLTrackElement")
     let protoTrack = linkInterface htmlTrack
+    let eventTargetProto = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "EventTarget")) (JsHeap.nameLiteral "prototype")
+    let trackCueAdd (thisArg: JsHeap.Value) (cue: JsHeap.Value) =
+        let cues = JsHeap.get thisArg (JsHeap.nameLiteral "cues")
+        if JsHeap.kind cues = JsHeap.ValueKind.array then
+            JsHeap.arrayPush cues cue |> ignore
+        JsHeap.undefined()
+    let trackCueRemove (thisArg: JsHeap.Value) (cue: JsHeap.Value) =
+        let cues = JsHeap.get thisArg (JsHeap.nameLiteral "cues")
+        if JsHeap.kind cues = JsHeap.ValueKind.array then
+            let filtered = JsHeap.newArray 0L
+            let n = JsHeap.arrayLength cues
+            let mutable i = 0L
+            while i < n do
+                let item = JsHeap.arrayGet cues i
+                if JsHeap.kind (JsHeap.strictEquals item cue) <> JsHeap.ValueKind.true_ then
+                    JsHeap.arrayPush filtered item |> ignore
+                i <- i + 1L
+            JsHeap.set thisArg (JsHeap.nameLiteral "cues") filtered |> ignore
+        JsHeap.undefined()
+    let trackGetter (thisArg: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaTextTracks
+        let kExisting = JsHeap.kind existing
+        if kExisting <> JsHeap.ValueKind.undefined && kExisting <> JsHeap.ValueKind.null_ then
+            existing
+        else
+            let rawKind = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "kind")
+            let kindVal =
+                if JsHeap.kind rawKind = JsHeap.ValueKind.string && JsHeap.stringLength rawKind > 0L then rawKind
+                else JsHeap.stringLiteral "subtitles"
+            let rawLabel = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "label")
+            let labelVal = if JsHeap.kind rawLabel = JsHeap.ValueKind.string then rawLabel else JsHeap.stringLiteral ""
+            let rawLang = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "srclang")
+            let langVal = if JsHeap.kind rawLang = JsHeap.ValueKind.string then rawLang else JsHeap.stringLiteral ""
+            let rawId = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "id")
+            let idVal = if JsHeap.kind rawId = JsHeap.ValueKind.string then rawId else JsHeap.stringLiteral ""
+            let rawDefault = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "default")
+            let modeVal =
+                if JsHeap.kind rawDefault <> JsHeap.ValueKind.null_ && JsHeap.kind rawDefault <> JsHeap.ValueKind.undefined then
+                    JsHeap.stringLiteral "showing"
+                else JsHeap.stringLiteral "disabled"
+            let track =
+                JsObjectDef.ofValue<ThinHTMLElementBrand> (JsHeap.newObjectWithPrototype eventTargetProto)
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "kind") kindVal
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "label") labelVal
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "language") langVal
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "id") idVal
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "mode") modeVal
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "cues") (JsHeap.newArray 0L)
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "activeCues") (JsHeap.newArray 0L)
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "oncuechange") (JsHeap.null_())
+                |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addCue") (JsHeap.nameLiteral "TextTrack.addCue") trackCueAdd
+                |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeCue") (JsHeap.nameLiteral "TextTrack.removeCue") trackCueRemove
+                |> JsObjectDef.value
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaTextTracks track |> ignore
+            track
+    let trackReadyStateGet (_thisArg: JsHeap.Value) = JsHeap.int 0L
+    let trackDefaultGet (thisArg: JsHeap.Value) =
+        let v = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "default")
+        JsHeap.bool (JsHeap.kind v <> JsHeap.ValueKind.null_ && JsHeap.kind v <> JsHeap.ValueKind.undefined)
+    let trackDefaultSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        if JsHeap.call1 booleanCtor (JsHeap.undefined()) value = JsHeap.bool true then
+            JsHeap.call2 setAttr thisArg (JsHeap.stringLiteral "default") (JsHeap.stringLiteral "")
+        else
+            JsHeap.call1 removeAttr thisArg (JsHeap.stringLiteral "default")
+    let trackKindGet (thisArg: JsHeap.Value) =
+        let v = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "kind")
+        if JsHeap.kind v = JsHeap.ValueKind.string then v else JsHeap.stringLiteral ""
+    let trackKindSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        JsHeap.call2 setAttr thisArg (JsHeap.stringLiteral "kind") value
+    let trackLabelGet (thisArg: JsHeap.Value) =
+        let v = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "label")
+        if JsHeap.kind v = JsHeap.ValueKind.string then v else JsHeap.stringLiteral ""
+    let trackLabelSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        JsHeap.call2 setAttr thisArg (JsHeap.stringLiteral "label") value
+    let trackSrclangGet (thisArg: JsHeap.Value) =
+        let v = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "srclang")
+        if JsHeap.kind v = JsHeap.ValueKind.string then v else JsHeap.stringLiteral ""
+    let trackSrclangSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        JsHeap.call2 setAttr thisArg (JsHeap.stringLiteral "srclang") value
+    JsObjectDef.ofValue<ThinHTMLElementBrand> protoTrack
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "track")
+        (JsHeap.functionValue trackGetter (JsHeap.nameLiteral "HTMLTrackElement.track.get"))
+        true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState")
+        (JsHeap.functionValue trackReadyStateGet (JsHeap.nameLiteral "HTMLTrackElement.readyState.get"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "default")
+        (JsHeap.functionValue trackDefaultGet (JsHeap.nameLiteral "HTMLTrackElement.default.get"))
+        (JsHeap.functionValue trackDefaultSet (JsHeap.nameLiteral "HTMLTrackElement.default.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "kind")
+        (JsHeap.functionValue trackKindGet (JsHeap.nameLiteral "HTMLTrackElement.kind.get"))
+        (JsHeap.functionValue trackKindSet (JsHeap.nameLiteral "HTMLTrackElement.kind.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "label")
+        (JsHeap.functionValue trackLabelGet (JsHeap.nameLiteral "HTMLTrackElement.label.get"))
+        (JsHeap.functionValue trackLabelSet (JsHeap.nameLiteral "HTMLTrackElement.label.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "srclang")
+        (JsHeap.functionValue trackSrclangGet (JsHeap.nameLiteral "HTMLTrackElement.srclang.get"))
+        (JsHeap.functionValue trackSrclangSet (JsHeap.nameLiteral "HTMLTrackElement.srclang.set"))
+        true true
+    |> JsObjectDef.value |> ignore
     publishInterface (JsHeap.nameLiteral "HTMLTrackElement") htmlTrack
     JsHeap.defineOwnData table (JsHeap.nameLiteral "track") protoTrack |> ignore
     let ctorMenu (thisArg: JsHeap.Value) = thisArg

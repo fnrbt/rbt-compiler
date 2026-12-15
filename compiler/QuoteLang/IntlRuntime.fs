@@ -138,6 +138,7 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             dtfCopyOpt target options (JsHeap.nameLiteral "__hour") (JsHeap.nameLiteral "hour")
             dtfCopyOpt target options (JsHeap.nameLiteral "__minute") (JsHeap.nameLiteral "minute")
             dtfCopyOpt target options (JsHeap.nameLiteral "__second") (JsHeap.nameLiteral "second")
+            dtfCopyOpt target options (JsHeap.nameLiteral "__timeZoneName") (JsHeap.nameLiteral "timeZoneName")
             if usable options then
                 let h12 = JsHeap.get options (JsHeap.nameLiteral "hour12")
                 if JsHeap.kind h12 = JsHeap.ValueKind.false_ then
@@ -228,10 +229,10 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
 
         and timeZoneOffsetHours (tz: JsHeap.Value) =
             if not (usable tz) then 0L
-            elif sameString tz (JsHeap.stringLiteral "America/New_York") || sameString tz (JsHeap.stringLiteral "US/Eastern") then -5L
-            elif sameString tz (JsHeap.stringLiteral "America/Chicago") || sameString tz (JsHeap.stringLiteral "US/Central") then -6L
-            elif sameString tz (JsHeap.stringLiteral "America/Denver") || sameString tz (JsHeap.stringLiteral "US/Mountain") then -7L
-            elif sameString tz (JsHeap.stringLiteral "America/Los_Angeles") || sameString tz (JsHeap.stringLiteral "US/Pacific") then -8L
+            elif sameString tz (JsHeap.stringLiteral "America/New_York") || sameString tz (JsHeap.stringLiteral "US/Eastern") || sameString tz (JsHeap.stringLiteral "America/Toronto") then -5L
+            elif sameString tz (JsHeap.stringLiteral "America/Chicago") || sameString tz (JsHeap.stringLiteral "US/Central") || sameString tz (JsHeap.stringLiteral "America/Winnipeg") then -6L
+            elif sameString tz (JsHeap.stringLiteral "America/Denver") || sameString tz (JsHeap.stringLiteral "US/Mountain") || sameString tz (JsHeap.stringLiteral "America/Edmonton") then -7L
+            elif sameString tz (JsHeap.stringLiteral "America/Los_Angeles") || sameString tz (JsHeap.stringLiteral "US/Pacific") || sameString tz (JsHeap.stringLiteral "America/Vancouver") then -8L
             elif sameString tz (JsHeap.stringLiteral "Europe/Berlin") || sameString tz (JsHeap.stringLiteral "Europe/Paris") then 1L
             elif sameString tz (JsHeap.stringLiteral "Asia/Tokyo") then 9L
             else 0L
@@ -347,6 +348,15 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 elif sameString optWeekday (JsHeap.stringLiteral "narrow") then JsHeap.stringSlice (weekdayShortName dow) 0L 1L
                 else weekdayShortName dow
 
+            let loc = storedLocale thisArg
+            let isIsoLocale =
+                (JsHeap.stringLength loc >= 5L
+                 && (sameString (JsHeap.stringSlice loc 0L 5L) (JsHeap.stringLiteral "en-CA")
+                     || sameString (JsHeap.stringSlice loc 0L 5L) (JsHeap.stringLiteral "en-ca")
+                     || sameString (JsHeap.stringSlice loc 0L 5L) (JsHeap.stringLiteral "sv-SE")
+                     || sameString (JsHeap.stringSlice loc 0L 5L) (JsHeap.stringLiteral "sv-se")))
+                || (JsHeap.stringLength loc >= 2L && sameString (JsHeap.stringSlice loc 0L 2L) (JsHeap.stringLiteral "sv"))
+
             let mutable datePart = JsHeap.stringLiteral ""
             if wordMonth then
                 let mutable md = monthText
@@ -358,6 +368,19 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     datePart <- JsHeap.concat weekdayText (JsHeap.concat (JsHeap.stringLiteral ", ") md)
                 else
                     datePart <- md
+            elif isIsoLocale then
+                let mutable numDate = JsHeap.stringLiteral ""
+                if usable optYear then numDate <- yearText
+                if usable optMonth then
+                    numDate <- if JsHeap.stringLength numDate > 0L then JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "-") monthText) else monthText
+                if usable optDay then
+                    numDate <- if JsHeap.stringLength numDate > 0L then JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "-") dayText) else dayText
+                if usable optWeekday then
+                    datePart <-
+                        if JsHeap.stringLength numDate > 0L then JsHeap.concat weekdayText (JsHeap.concat (JsHeap.stringLiteral ", ") numDate)
+                        else weekdayText
+                else
+                    datePart <- numDate
             else
                 let mutable numDate = JsHeap.stringLiteral ""
                 if usable optMonth then numDate <- monthText
@@ -372,8 +395,27 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     datePart <- numDate
 
+            let tzNameOpt = JsHeap.get thisArg (JsHeap.nameLiteral "__timeZoneName")
+            let tzSuffix =
+                if not (usable tzNameOpt) then JsHeap.stringLiteral ""
+                else
+                    let abbr =
+                        if effectiveOff = -4L then JsHeap.stringLiteral "EDT"
+                        elif effectiveOff = -5L then
+                            if stdOff = -5L then JsHeap.stringLiteral "EST" else JsHeap.stringLiteral "CDT"
+                        elif effectiveOff = -6L then
+                            if stdOff = -6L then JsHeap.stringLiteral "CST" else JsHeap.stringLiteral "MDT"
+                        elif effectiveOff = -7L then
+                            if stdOff = -7L then JsHeap.stringLiteral "MST" else JsHeap.stringLiteral "PDT"
+                        elif effectiveOff = -8L then JsHeap.stringLiteral "PST"
+                        else JsHeap.stringLiteral "UTC"
+                    JsHeap.concat (JsHeap.stringLiteral " ") abbr
+
             let hasTime = usable optHour || usable optMinute || usable optSecond
-            if not hasTime then datePart
+            if not hasTime then
+                if JsHeap.stringLength tzSuffix > 0L && JsHeap.stringLength datePart > 0L then
+                    JsHeap.concat datePart tzSuffix
+                else datePart
             else
                 let h12Flag = JsHeap.get thisArg (JsHeap.nameLiteral "__hour12")
                 let use12 = JsHeap.kind h12Flag <> JsHeap.ValueKind.false_
@@ -393,7 +435,7 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     timePart <- if JsHeap.stringLength timePart > 0L then JsHeap.concat timePart (JsHeap.concat (JsHeap.stringLiteral ":") (pad2 minute)) else pad2 minute
                 if usable optSecond then
                     timePart <- if JsHeap.stringLength timePart > 0L then JsHeap.concat timePart (JsHeap.concat (JsHeap.stringLiteral ":") (pad2 second)) else pad2 second
-                timePart <- JsHeap.concat timePart ampm
+                timePart <- JsHeap.concat timePart (JsHeap.concat ampm tzSuffix)
                 if JsHeap.stringLength datePart > 0L then JsHeap.concat datePart (JsHeap.concat (JsHeap.stringLiteral ", ") timePart)
                 else timePart
 
