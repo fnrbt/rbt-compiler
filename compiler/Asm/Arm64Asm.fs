@@ -2,9 +2,7 @@
 ///
 /// Pure functions: registers are plain ints 0..31 (31 = XZR or SP depending on
 /// the instruction, exactly as in the ARM ARM), results are 32-bit instruction
-/// words. Nothing here knows about x64; the x64-semantics layer (Encoding.fs,
-/// X64Codec.fs) maps `Reg` to these numbers with `Arm64Asm.Regs.ofX64` and builds
-/// sequences. See docs/AARCH64-PORT.md for the register map and conventions.
+/// words. Used only by the AArch64 backend (Arm64Masm.fs); see docs/BACKENDS.md.
 ///
 /// Encodings were checked against clang/objdump (test-cps/Arm64EncodingTests.fs).
 module Js.Asm.Arm64Asm
@@ -37,25 +35,22 @@ module Regs =
     let FP = 29
     [<Literal>]
     let LR = 30
-    /// The emulated x64 stack pointer (x64 RSP maps here). See "Stack" in the doc.
-    [<Literal>]
-    let SSP = 28
     /// x18 is the platform register on macOS/Windows: never touched.
     [<Literal>]
     let Platform = 18
 
-    /// x64 register number (Reg enum value 0..15) -> AArch64 register number.
-    ///   RAX→x8  RCX→x3  RDX→x2  RBX→x19 RSP→x28 RBP→x29 RSI→x1  RDI→x0
-    ///   R8 →x4  R9 →x5  R10→x9  R11→x10 R12→x20 R13→x21 R14→x22 R15→x23
-    /// Caller-saved x64 registers map to AAPCS64 caller-saved registers and
-    /// callee-saved to callee-saved, so a native call clobbers the same set on
-    /// both targets. The SysV integer argument registers RDI,RSI,RDX,RCX,R8,R9
-    /// map to x0..x5, the AAPCS64 argument registers, in order.
-    let x64Map = [| 8; 3; 2; 19; 28; 29; 1; 0; 4; 5; 9; 10; 20; 21; 22; 23 |]
-    let inline ofX64 (x64RegNumber: int) = x64Map.[x64RegNumber]
+    /// Abstract register (Machine.Reg, 0..15) -> AArch64 register number.
+    ///   R0→x8  R1→x3  R2→x2  R3→x19 SP→sp(31) FP→x29 R6→x1  R7→x0
+    ///   R8→x4  R9→x5  R10→x9 R11→x10 R12→x20 R13→x21 R14→x22 R15→x23
+    /// Caller-saved abstract registers map to AAPCS64 caller-saved registers and
+    /// callee-saved to callee-saved (see Abi.fs). 31 means SP here: encoders
+    /// must use the SP-capable instruction forms for it (add/sub imm or
+    /// extended register, load/store base), never a form where 31 is XZR.
+    let abstractMap = [| 8; 3; 2; 19; 31; 29; 1; 0; 4; 5; 9; 10; 20; 21; 22; 23 |]
+    let inline ofAbstract (r: int) = abstractMap.[r]
 
-    /// XMM n -> Vn (n = 0..15). Encoder FP scratch: V16, V17.
-    let inline ofXmm (xmm: int) = xmm
+    /// Abstract FReg n -> Vn (n = 0..15). Backend FP scratch: V16, V17.
+    let inline ofFReg (f: int) = f
     [<Literal>]
     let VTMP0 = 16
     [<Literal>]
@@ -71,29 +66,6 @@ type Cond =
 
 module Cond =
     let inline invert (c: Cond) : Cond = enum (int c ^^^ 1)
-
-    /// x64 condition-code nibble (the low 4 bits of Jcc/SETcc/CMOVcc opcodes)
-    /// -> AArch64 condition, under the flag model of docs/AARCH64-PORT.md:
-    /// x64 ZF↔Z, SF↔N, OF↔V, CF↔NOT C (CF is a borrow after CMP/SUB), and after
-    /// a float compare PF↔V (unordered).
-    let ofX64 (cc: int) : Cond =
-        match cc &&& 0xF with
-        | 0x0 -> Cond.VS   // O
-        | 0x1 -> Cond.VC   // NO
-        | 0x2 -> Cond.LO   // B / C / NAE
-        | 0x3 -> Cond.HS   // AE / NC / NB
-        | 0x4 -> Cond.EQ   // E / Z
-        | 0x5 -> Cond.NE   // NE / NZ
-        | 0x6 -> Cond.LS   // BE
-        | 0x7 -> Cond.HI   // A
-        | 0x8 -> Cond.MI   // S
-        | 0x9 -> Cond.PL   // NS
-        | 0xA -> Cond.VS   // P  (float compare: unordered)
-        | 0xB -> Cond.VC   // NP
-        | 0xC -> Cond.LT   // L
-        | 0xD -> Cond.GE   // GE
-        | 0xE -> Cond.LE   // LE
-        | _   -> Cond.GT   // G
 
 // ============================================================================
 // Word helpers
@@ -786,6 +758,20 @@ let fmovToHighD vd rn = 0x9EAF0000u ||| (r5 rn <<< 5) ||| r5 vd
 // ============================================================================
 
 // --- section: isa ---
+
+/// Extend option of the extended-register ADD/SUB forms.
+type Extend =
+    | UXTB = 0 | UXTH = 1 | UXTW = 2 | UXTX = 3 | SXTB = 4 | SXTH = 5 | SXTW = 6 | SXTX = 7
+
+let private addSubExt (base64: uint32) (is64: bool) rd rn rm (ext: Extend) (amount: int) =
+    let b = if is64 then base64 else base64 &&& 0x7FFFFFFFu
+    b ||| (r5 rm <<< 16) ||| (u (int ext) <<< 13) ||| (u (amount &&& 7) <<< 10) ||| (r5 rn <<< 5) ||| r5 rd
+/// ADDS/SUBS (extended register): Rd = 31 is XZR, Rn = 31 is SP.
+let addsRegExt is64 rd rn rm ext amount = addSubExt 0xAB200000u is64 rd rn rm ext amount
+let subsRegExt is64 rd rn rm ext amount = addSubExt 0xEB200000u is64 rd rn rm ext amount
+/// CMP Rn, Rm, <ext> (e.g. `cmp x16, w16, sxtw`: does x16 fit in int32?)
+let cmpRegExt is64 rn rm ext = subsRegExt is64 31 rn rm ext 0
+
 // --- end section: isa ---
 // --- section: runtime ---
 // --- end section: runtime ---
@@ -794,6 +780,8 @@ let fmovToHighD vd rn = 0x9EAF0000u ||| (r5 rn <<< 5) ||| r5 vd
 // --- section: fsharp ---
 // --- end section: fsharp ---
 // --- section: jscompile ---
+/// PRFM PLDL1KEEP, [Xn] (the x64 PREFETCHT0 equivalent; a hint, never faults).
+let prfmPldl1keep rn = 0xF9800000u ||| (r5 rn <<< 5)
 // --- end section: jscompile ---
 // --- section: baselinev4 ---
 // --- end section: baselinev4 ---

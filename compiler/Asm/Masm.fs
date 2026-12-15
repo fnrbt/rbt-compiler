@@ -1,0 +1,174 @@
+/// The macro-assembler front door: target-neutral code emission.
+///
+/// `Masm.current ()` is the IMasm of `Target.current`; the lowercase functions
+/// below are shorthands for its members. Emitters use ONLY this module (and
+/// `Asm` for label-based emission, `Abi` for roles); never Encoding/X64Codec
+/// or Arm64Asm. See docs/BACKENDS.md.
+module Js.Asm.Masm
+
+open Js.Asm.Machine
+open Js.Asm.BackendInterface
+
+let forTarget (arch: Target.Arch) : IMasm =
+    match arch with
+    | Target.X64 -> X64Masm.instance
+    | Target.Arm64 -> Arm64Masm.instance
+
+let inline current () : IMasm = forTarget Target.current
+
+let name () = (current ()).Name
+let mov w dst src = (current ()).Mov(w, dst, src)
+let movImm w dst imm = (current ()).MovImm(w, dst, imm)
+let movImm64Fixed dst imm = (current ()).MovImm64Fixed(dst, imm)
+let load w signed dst mem = (current ()).Load(w, signed, dst, mem)
+let store w mem src = (current ()).Store(w, mem, src)
+let storeImm w mem imm = (current ()).StoreImm(w, mem, imm)
+let lea dst mem = (current ()).Lea(dst, mem)
+let aluMem op w mem b = (current ()).AluMem(op, w, mem, b)
+let alu op w dst a b = (current ()).Alu(op, w, dst, a, b)
+let unary op w dst src = (current ()).Unary(op, w, dst, src)
+let mulHigh signed dst a b = (current ()).MulHigh(signed, dst, a, b)
+let divRem signed w quot rem a b = (current ()).DivRem(signed, w, quot, rem, a, b)
+let extend signed from dst src = (current ()).Extend(signed, from, dst, src)
+let setCond cond dst = (current ()).SetCond(cond, dst)
+let select cond w dst ifTrue ifFalse = (current ()).Select(cond, w, dst, ifTrue, ifFalse)
+let fMov p dst src = (current ()).FMov(p, dst, src)
+let fLoad p dst mem = (current ()).FLoad(p, dst, mem)
+let fStore p mem src = (current ()).FStore(p, mem, src)
+let fBin op p dst a b = (current ()).FBin(op, p, dst, a, b)
+let fUnary op p dst src = (current ()).FUnary(op, p, dst, src)
+let fConvert toPrec dst src = (current ()).FConvert(toPrec, dst, src)
+let intToFloat signed w p dst src = (current ()).IntToFloat(signed, w, p, dst, src)
+let floatToInt mode signed w p dst src = (current ()).FloatToInt(mode, signed, w, p, dst, src)
+let fBitsToReg p dst src = (current ()).FBitsToReg(p, dst, src)
+let regToFBits p dst src = (current ()).RegToFBits(p, dst, src)
+let atomicLoad w dst mem = (current ()).AtomicLoad(w, dst, mem)
+let atomicStore w mem src = (current ()).AtomicStore(w, mem, src)
+let atomicRmw op w old mem src = (current ()).AtomicRmw(op, w, old, mem, src)
+let compareExchange w old mem expected desired = (current ()).CompareExchange(w, old, mem, expected, desired)
+let fence () = (current ()).Fence()
+let push regs = (current ()).Push(regs)
+let pop regs = (current ()).Pop(regs)
+let adjustSp delta = (current ()).AdjustSp(delta)
+let enterFrame () = (current ()).EnterFrame()
+let leaveFrame () = (current ()).LeaveFrame()
+let callReg target = (current ()).CallReg(target)
+let jumpReg target = (current ()).JumpReg(target)
+let ret () = (current ()).Ret()
+let branch cond long = (current ()).Branch(cond, long)
+let jump long = (current ()).Jump(long)
+let callRel () = (current ()).CallRel()
+let callAbs () = (current ()).CallAbs()
+let jumpAbs () = (current ()).JumpAbs()
+let leaRel dst = (current ()).LeaRel(dst)
+let patchSite code codeOffset site siteAddr targetAddr = (current ()).PatchSite(code, codeOffset, site, siteAddr, targetAddr)
+let readSite code codeOffset site siteAddr = (current ()).ReadSite(code, codeOffset, site, siteAddr)
+let shortReach () = (current ()).ShortReach
+let longReach () = (current ()).LongReach
+let leaReach () = (current ()).LeaReach
+let trap code = (current ()).Trap(code)
+let breakpoint () = (current ()).Breakpoint()
+let nops bytes = (current ()).Nops(bytes)
+let instrAlign () = (current ()).InstrAlign
+let spinHint () = (current ()).SpinHint()
+let readCycleCounter dst = (current ()).ReadCycleCounter(dst)
+let copyBytes dstPtr srcPtr count = (current ()).CopyBytes(dstPtr, srcPtr, count)
+let fillBytes dstPtr value count = (current ()).FillBytes(dstPtr, value, count)
+
+// ============================================================================
+// Label-based emission
+// ============================================================================
+
+/// A code position inside one `Asm`, bound once.
+type Label internal (id: int) =
+    member val Pos = -1 with get, set
+    member _.Id = id
+    member l.IsBound = l.Pos >= 0
+
+/// A target the emitted code refers to that is outside the buffer (an absolute
+/// address: a runtime routine, another code blob, a native function). Applied
+/// when the code is written to its final address (JitCompiler).
+[<Struct>]
+type ExternalSite = { Site: Site; Target: int64 }
+
+/// Imperative, label-based emitter over a CodeBuffer. Branches/calls/LEAs to
+/// labels are patched by the backend when the label is bound (or immediately,
+/// for bound labels); nobody computes displacements by hand.
+///
+///   let a = Asm(buf)
+///   let slow = a.NewLabel()
+///   a.Branch(CCmp(Eq, W64, Reg.R1, Imm 0L), slow)
+///   a.Emit(Masm.alu Add W64 Reg.R0 Reg.R0 (Imm 1L))
+///   a.Bind slow
+type Asm(buf: Encoding.CodeBuffer) =
+    let masm = current ()
+    let mutable nextId = 0
+    let pending = System.Collections.Generic.List<Label * Site>()
+    let external = System.Collections.Generic.List<ExternalSite>()
+
+    let place (bytes: byte[], site: Site) =
+        let start = buf.Position
+        buf.Emit bytes
+        { site with Pos = start + site.Pos }
+
+    let patch (site: Site) (target: int) =
+        masm.PatchSite(buf.RawBuffer, 0, site, int64 site.Pos, int64 target)
+
+    let refer (l: Label) (site: Site) =
+        if l.IsBound then patch site l.Pos else pending.Add((l, site))
+
+    new() = Asm(new Encoding.CodeBuffer())
+
+    member _.Buffer = buf
+    member _.Masm = masm
+    member _.Position = buf.Position
+    member _.Emit(bytes: byte[]) = buf.Emit bytes
+
+    member _.NewLabel() =
+        nextId <- nextId + 1
+        Label(nextId)
+
+    /// Bind `l` at the current position and resolve every reference to it.
+    member _.Bind(l: Label) =
+        if l.IsBound then invalidOp (sprintf "label %d bound twice" l.Id)
+        l.Pos <- buf.Position
+        let mutable i = 0
+        while i < pending.Count do
+            let (pl, site) = pending.[i]
+            if obj.ReferenceEquals(pl, l) then
+                patch site l.Pos
+                pending.RemoveAt i
+            else i <- i + 1
+
+    /// Conditional branch to `l`. `long` = false uses the short reach
+    /// (`IMasm.ShortReach`); use it only when the distance is known small.
+    member _.Branch(cond: Cond, l: Label, ?long: bool) =
+        refer l (place (masm.Branch(cond, defaultArg long true)))
+
+    member _.Jump(l: Label, ?long: bool) =
+        refer l (place (masm.Jump(defaultArg long true)))
+
+    member _.Call(l: Label) = refer l (place (masm.CallRel()))
+
+    /// dst := address of `l`.
+    member _.LeaLabel(dst: Reg, l: Label) = refer l (place (masm.LeaRel dst))
+
+    /// Call / jump to an absolute address, resolved when the code is written.
+    member _.CallAbs(target: int64) = external.Add({ Site = place (masm.CallAbs()); Target = target })
+    member _.JumpAbs(target: int64) = external.Add({ Site = place (masm.JumpAbs()); Target = target })
+
+    /// dst := absolute address `value`, as a patchable fixed-size immediate
+    /// recorded as an external site (relocated on snapshot reload / write).
+    member _.MovAddr(dst: Reg, value: int64) =
+        external.Add({ Site = place (masm.MovImm64Fixed(dst, uint64 value)); Target = value })
+
+    /// Record a site the caller emitted itself, to be resolved to `target` at write time.
+    member _.AddExternal(site: Site, target: int64) = external.Add({ Site = site; Target = target })
+
+    member _.ExternalSites : ExternalSite list = List.ofSeq external
+
+    /// Throws if a referenced label was never bound.
+    member _.CheckResolved() =
+        if pending.Count > 0 then
+            let (l, _) = pending.[0]
+            failwithf "Asm: %d unresolved label reference(s) (first: label %d)" pending.Count l.Id

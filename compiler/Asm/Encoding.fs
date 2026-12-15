@@ -1,16 +1,16 @@
-/// x86-64 instruction encoding
+/// x86-64 instruction encoding (x64 backend internals)
 module Js.Asm.Encoding
 
 open Js.Asm.BinaryWriter
 open System
 open System.Buffers.Binary
 
-/// x64 registers
-type Reg =
-    | RAX = 0  | RCX = 1  | RDX = 2  | RBX = 3
-    | RSP = 4  | RBP = 5  | RSI = 6  | RDI = 7
-    | R8  = 8  | R9  = 9  | R10 = 10 | R11 = 11
-    | R12 = 12 | R13 = 13 | R14 = 14 | R15 = 15
+/// The register type is the target-neutral abstract register file
+/// (Machine.Reg). This module is the x64 backend's encoder library: on x64 the
+/// abstract numbering equals the hardware numbering, so these encoders take
+/// abstract registers directly. Emitters must not use this module: they use
+/// `Masm` (see docs/BACKENDS.md).
+type Reg = Js.Asm.Machine.Reg
 
 module Reg =
     let inline code (r: Reg) = int r

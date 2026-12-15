@@ -1,20 +1,39 @@
-/// Backend interface and shared types for multiarch support
+/// The backend interface: conditions, patch sites and the macro-assembler
+/// (`IMasm`) every target implements. See docs/BACKENDS.md.
 module Js.Asm.BackendInterface
 
-open Js.Asm.Encoding
+open Js.Asm.Machine
 
-/// Portable condition (shared between StructuredAsm and backends)
+// ============================================================================
+// Conditions
+// ============================================================================
+
+/// A fused test: the backend emits whatever compare/test the condition needs
+/// together with the consumer (branch, set, select). No flags state is visible
+/// to emitters and nothing may assume flags survive between instructions.
 type Cond =
-    /// Branch on flags already produced by an instruction in the same block.
-    | CFlagsBelowEqual
-    | CZero of Reg          // reg == 0?
-    | CNotZero of Reg       // reg != 0?
-    | CEqual of Reg * Reg   // reg1 == reg2?
+    // ---- general forms ----
+    /// a CMP b (signed/unsigned per Cmp) at the given width.
+    | CCmp of Cmp * Width * Reg * Operand
+    /// (a AND b) == 0 when `zero`, else (a AND b) != 0.
+    | CTest of zero: bool * Width * Reg * Operand
+    /// Float comparison (see FCmp for NaN semantics).
+    | CFloat of FCmp * Prec * FReg * FReg
+    /// dst := a + b (width); the condition is "signed overflow occurred".
+    | CAddOverflows of Width * dst: Reg * a: Reg * b: Operand
+    /// dst := a - b; true on signed overflow.
+    | CSubOverflows of Width * dst: Reg * a: Reg * b: Operand
+    /// dst := a * b (low half); true when the signed result does not fit the width.
+    | CMulOverflows of Width * dst: Reg * a: Reg * b: Operand
+    // ---- shorthands (64-bit unless suffixed 32) ----
+    | CZero of Reg          // reg == 0
+    | CNotZero of Reg       // reg != 0
+    | CEqual of Reg * Reg
     | CNotEqual of Reg * Reg
-    | CLess of Reg * Reg    // reg1 < reg2 (signed)
+    | CLess of Reg * Reg    // signed
     | CGreater of Reg * Reg
-    | CBelow of Reg * Reg   // reg1 < reg2 (unsigned)
-    | CAbove of Reg * Reg   // reg1 > reg2 (unsigned)
+    | CBelow of Reg * Reg   // unsigned
+    | CAbove of Reg * Reg
     | CEqual32 of Reg * Reg
     | CNotEqual32 of Reg * Reg
     | CLess32 of Reg * Reg
@@ -27,6 +46,211 @@ type Cond =
     | CGreaterImm32 of Reg * int32
     | CBelowImm32 of Reg * int32
     | CAboveImm32 of Reg * int32
+    /// LEGACY, x64-only: branch on flags left by a preceding instruction.
+    /// Not supported by any other backend; to be removed by the wasm migration
+    /// (WasmPack.fs). Do not use.
+    | CFlagsBelowEqual
+
+module Cond =
+    /// Rewrite shorthands into general forms.
+    let normalize (c: Cond) : Cond =
+        match c with
+        | CZero r -> CTest(true, W64, r, Rg r)
+        | CNotZero r -> CTest(false, W64, r, Rg r)
+        | CEqual(a, b) -> CCmp(Eq, W64, a, Rg b)
+        | CNotEqual(a, b) -> CCmp(Ne, W64, a, Rg b)
+        | CLess(a, b) -> CCmp(Lt, W64, a, Rg b)
+        | CGreater(a, b) -> CCmp(Gt, W64, a, Rg b)
+        | CBelow(a, b) -> CCmp(LtU, W64, a, Rg b)
+        | CAbove(a, b) -> CCmp(GtU, W64, a, Rg b)
+        | CEqual32(a, b) -> CCmp(Eq, W32, a, Rg b)
+        | CNotEqual32(a, b) -> CCmp(Ne, W32, a, Rg b)
+        | CLess32(a, b) -> CCmp(Lt, W32, a, Rg b)
+        | CGreater32(a, b) -> CCmp(Gt, W32, a, Rg b)
+        | CBelow32(a, b) -> CCmp(LtU, W32, a, Rg b)
+        | CAbove32(a, b) -> CCmp(GtU, W32, a, Rg b)
+        | CEqualImm32(r, i) -> CCmp(Eq, W32, r, Imm(int64 i))
+        | CNotEqualImm32(r, i) -> CCmp(Ne, W32, r, Imm(int64 i))
+        | CLessImm32(r, i) -> CCmp(Lt, W32, r, Imm(int64 i))
+        | CGreaterImm32(r, i) -> CCmp(Gt, W32, r, Imm(int64 i))
+        | CBelowImm32(r, i) -> CCmp(LtU, W32, r, Imm(int64 i))
+        | CAboveImm32(r, i) -> CCmp(GtU, W32, r, Imm(int64 i))
+        | other -> other
+
+    /// The condition that is true exactly when `c` is false. Overflow
+    /// conditions cannot be negated (they have a side effect): branch on them
+    /// with both targets instead.
+    let negate (c: Cond) : Cond =
+        match normalize c with
+        | CCmp(cmp, w, a, b) -> CCmp(Cmp.negate cmp, w, a, b)
+        | CTest(z, w, a, b) -> CTest(not z, w, a, b)
+        | CFloat(f, p, a, b) -> CFloat(FCmp.negate f, p, a, b)
+        | CAddOverflows _ | CSubOverflows _ | CMulOverflows _ | CFlagsBelowEqual ->
+            invalidArg "c" "overflow / flags conditions cannot be negated"
+        | other -> other
+
+// ============================================================================
+// Patch sites
+// ============================================================================
+
+/// A position-dependent field left in emitted code, to be filled once the
+/// target (or the code's final address) is known. Only the backend that
+/// emitted a site knows its encoding; callers keep the (kind, site) pair the
+/// emitting operation returned and hand it back to `IMasm.PatchSite`.
+type SiteKind =
+    /// Branch with the short reach (`IMasm.ShortReach`).
+    | ShortBranch
+    /// Branch / jump / call with the long reach (`IMasm.LongReach`).
+    | LongBranch
+    /// PC-relative address materialization (`IMasm.LeaRel`): reach `LeaReach`.
+    | AddressOf
+    /// A fixed-size 64-bit immediate load (`MovImm64Fixed`); site = its start.
+    | Imm64
+
+/// A site inside a code byte array: `Pos` is the offset the emitting
+/// operation reported, relative to the start of the bytes it returned plus
+/// wherever those bytes were placed.
+[<Struct>]
+type Site = { Kind: SiteKind; Pos: int }
+
+// ============================================================================
+// The macro-assembler
+// ============================================================================
+
+/// One target's encoder for the neutral machine model. Every member returns
+/// the bytes of a self-contained instruction sequence for the CURRENT target.
+/// Semantics are defined in docs/BACKENDS.md; the essentials:
+///   * Registers are abstract (`Machine.Reg`); a backend may additionally use
+///     its reserved scratch registers inside a sequence, never an abstract one
+///     that is not an operand (x64 has no reserved scratch: it saves/restores
+///     around a sequence when it needs one).
+///   * W32 results are zero-extended to 64 bits.
+///   * No flags survive a sequence; conditions are fused (`Cond`).
+///   * Stack: SP moves only by multiples of `Abi.current().StackGranule`;
+///     `Push`/`Pop` handle padding.
+type IMasm =
+    abstract Name: string
+
+    // ---- moves and immediates ----
+    abstract Mov: w: Width * dst: Reg * src: Reg -> byte[]
+    /// Shortest sequence loading `imm` (W32: low 32 bits, zero-extended).
+    abstract MovImm: w: Width * dst: Reg * imm: int64 -> byte[]
+    /// Fixed-size, patchable 64-bit load; returns bytes and the Imm64 site.
+    abstract MovImm64Fixed: dst: Reg * imm: uint64 -> byte[] * Site
+
+    // ---- memory ----
+    /// Load `w` bytes; W8/W16/W32 zero-extend unless `signed` (then sign-extend to 64).
+    abstract Load: w: Width * signed: bool * dst: Reg * mem: Mem -> byte[]
+    abstract Store: w: Width * mem: Mem * src: Reg -> byte[]
+    abstract StoreImm: w: Width * mem: Mem * imm: int64 -> byte[]
+    /// dst := effective address of mem.
+    abstract Lea: dst: Reg * mem: Mem -> byte[]
+    /// Non-atomic read-modify-write of memory: [mem] := [mem] op b (Add/Sub/And/Or/Xor).
+    abstract AluMem: op: AluOp * w: Width * mem: Mem * b: Operand -> byte[]
+
+    // ---- integer arithmetic ----
+    /// dst := a op b. Any of dst, a, b may alias.
+    abstract Alu: op: AluOp * w: Width * dst: Reg * a: Reg * b: Operand -> byte[]
+    abstract Unary: op: UnaryOp * w: Width * dst: Reg * src: Reg -> byte[]
+    /// dst := high 64 bits of the 128-bit product a * b.
+    abstract MulHigh: signed: bool * dst: Reg * a: Reg * b: Reg -> byte[]
+    /// quot := a / b, rem := a % b (truncating). Division by zero and
+    /// MIN / -1 are UNDEFINED: emitters check before dividing (x64 traps,
+    /// AArch64 does not). quot and rem must differ when both are given.
+    abstract DivRem: signed: bool * w: Width * quot: Reg voption * rem: Reg voption * a: Reg * b: Reg -> byte[]
+    /// dst := sign- or zero-extension of the low `from` bits of src, to 64 bits.
+    abstract Extend: signed: bool * from: Width * dst: Reg * src: Reg -> byte[]
+
+    // ---- conditions ----
+    /// dst := cond ? 1 : 0 (full register).
+    abstract SetCond: cond: Cond * dst: Reg -> byte[]
+    /// dst := cond ? ifTrue : ifFalse.
+    abstract Select: cond: Cond * w: Width * dst: Reg * ifTrue: Reg * ifFalse: Reg -> byte[]
+
+    // ---- floating point ----
+    abstract FMov: p: Prec * dst: FReg * src: FReg -> byte[]
+    abstract FLoad: p: Prec * dst: FReg * mem: Mem -> byte[]
+    abstract FStore: p: Prec * mem: Mem * src: FReg -> byte[]
+    abstract FBin: op: FBinOp * p: Prec * dst: FReg * a: FReg * b: FReg -> byte[]
+    abstract FUnary: op: FUnaryOp * p: Prec * dst: FReg * src: FReg -> byte[]
+    /// Convert between precisions: dst (toPrec) := src (the other precision).
+    abstract FConvert: toPrec: Prec * dst: FReg * src: FReg -> byte[]
+    abstract IntToFloat: signed: bool * w: Width * p: Prec * dst: FReg * src: Reg -> byte[]
+    abstract FloatToInt: mode: TruncMode * signed: bool * w: Width * p: Prec * dst: Reg * src: FReg -> byte[]
+    /// Bit moves: Single <-> low 32 bits, Double <-> 64 bits.
+    abstract FBitsToReg: p: Prec * dst: Reg * src: FReg -> byte[]
+    abstract RegToFBits: p: Prec * dst: FReg * src: Reg -> byte[]
+
+    // ---- atomics (all sequentially consistent) ----
+    abstract AtomicLoad: w: Width * dst: Reg * mem: Mem -> byte[]
+    abstract AtomicStore: w: Width * mem: Mem * src: Reg -> byte[]
+    /// old := [mem]; [mem] := old op src. `old` may not alias src or the address registers.
+    abstract AtomicRmw: op: AtomicOp * w: Width * old: Reg * mem: Mem * src: Reg -> byte[]
+    /// old := [mem]; if old == expected then [mem] := desired.
+    abstract CompareExchange: w: Width * old: Reg * mem: Mem * expected: Reg * desired: Reg -> byte[]
+    abstract Fence: unit -> byte[]
+
+    // ---- stack and frames ----
+    /// Push registers; afterwards regs.[k] is at [SP + 8 * (n-1-k)] (the last
+    /// listed is at [SP]), exactly as n successive x64 pushes. Occupies
+    /// `Abi.pushSize n` bytes (padding above the registers).
+    abstract Push: regs: Reg list -> byte[]
+    /// Inverse of `Push` with the same list.
+    abstract Pop: regs: Reg list -> byte[]
+    /// SP := SP + delta (delta a multiple of the stack granule).
+    abstract AdjustSp: delta: int -> byte[]
+    /// Establish a frame: afterwards [FP] = caller's FP, [FP + 8] = return
+    /// address, [FP + 16 + 8i] = the i-th 8-byte slot the caller pushed before
+    /// the call, and SP = FP.
+    abstract EnterFrame: unit -> byte[]
+    /// Undo EnterFrame (SP := FP, restore FP and the return address).
+    abstract LeaveFrame: unit -> byte[]
+
+    // ---- control flow ----
+    abstract CallReg: target: Reg -> byte[]
+    abstract JumpReg: target: Reg -> byte[]
+    /// Return to the caller (after LeaveFrame, or from a frameless leaf that
+    /// has not changed SP or made calls).
+    abstract Ret: unit -> byte[]
+    /// Conditional branch: bytes and the site to patch with the target.
+    abstract Branch: cond: Cond * long: bool -> byte[] * Site
+    abstract Jump: long: bool -> byte[] * Site
+    /// Direct call with the long reach (target patched later).
+    abstract CallRel: unit -> byte[] * Site
+    /// Call / jump to an absolute address (any distance): bytes and the site to
+    /// patch with the address (kind Imm64 or LongBranch, backend's choice).
+    abstract CallAbs: unit -> byte[] * Site
+    abstract JumpAbs: unit -> byte[] * Site
+    /// dst := address of a code position (patched later; reach `LeaReach`).
+    abstract LeaRel: dst: Reg -> byte[] * Site
+    /// Fill a site: `siteAddr` is the address (or buffer offset) where the
+    /// site's bytes are placed, `targetAddr` the target in the same space.
+    abstract PatchSite: code: byte[] * codeOffset: int * site: Site * siteAddr: int64 * targetAddr: int64 -> unit
+    /// Read back the target of a filled site (inverse of PatchSite).
+    abstract ReadSite: code: byte[] * codeOffset: int * site: Site * siteAddr: int64 -> int64
+    abstract ShortReach: int
+    abstract LongReach: int64
+    abstract LeaReach: int64
+
+    // ---- misc ----
+    /// Unconditional trap (illegal instruction); `code` is a diagnostic id.
+    abstract Trap: code: int -> byte[]
+    abstract Breakpoint: unit -> byte[]
+    /// Padding: exactly `bytes` long (a multiple of `InstrAlign`).
+    abstract Nops: bytes: int -> byte[]
+    /// Code alignment unit: 1 on x64, 4 on AArch64.
+    abstract InstrAlign: int
+    abstract SpinHint: unit -> byte[]
+    abstract ReadCycleCounter: dst: Reg -> byte[]
+    /// memcpy of `count` bytes; clobbers dstPtr, srcPtr and count.
+    abstract CopyBytes: dstPtr: Reg * srcPtr: Reg * count: Reg -> byte[]
+    /// memset of `count` bytes to the low byte of `value`; clobbers dstPtr and count.
+    abstract FillBytes: dstPtr: Reg * value: Reg * count: Reg -> byte[]
+
+// ============================================================================
+// Legacy structured-assembly backend handle (StructuredAsm). Being replaced by
+// IMasm; implementations must be target-driven (Backend.current ()).
+// ============================================================================
 
 /// Backend for a specific architecture
 /// Only handles control flow encoding - instruction bytes come from caller
