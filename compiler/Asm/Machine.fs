@@ -150,9 +150,13 @@ type FUnaryOp =
 /// of range. Language semantics choose; each backend implements both.
 type TruncMode =
     /// Clamp to the integer range, NaN -> 0 (Wasm trunc_sat, Java).
+    /// Signed: [MIN, MAX]; unsigned: [0, 2^w - 1].
     | Saturate
-    /// The minimum integer of the width (0x80000000 / 0x8000000000000000) on
-    /// NaN or out of range, so callers can test for it (JS ToInt32 fast paths).
+    /// The bit pattern 0x80000000 / 0x8000000000000000 when the value is NaN
+    /// or trunc(v) is outside the destination range (signed: [MIN, MAX];
+    /// unsigned: [0, 2^w)), so callers can test for it (JS ToInt32 fast
+    /// paths). For signed conversions that pattern is also the valid result
+    /// for v = MIN exactly; callers that care must range-check.
     | MinOnInvalid
 
 type AtomicOp =

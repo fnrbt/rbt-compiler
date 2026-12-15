@@ -136,8 +136,18 @@ See the member docs in `BackendInterface.fs`; the contract in brief:
   written; snapshot relocation uses the same records. Never rediscover sites
   by scanning code bytes.
 * Reach: `ShortReach` (x64 ±127 B, A64 ±1 MiB), `LongReach` (x64 ±2 GiB, A64
-  ±128 MiB), `LeaReach` (A64 `adr`: ±1 MiB). JIT↔JIT direct calls between
-  segments must stay within `LongReach`; anything else uses `CallAbs`.
+  ±128 MiB), `LeaReach` (A64 `adr`: ±1 MiB); exact test: `SiteReaches`.
+* **Code size is unbounded on every target.** JitCompiler grows the code heap by
+  segments (each at most `LongReach` in size). An out-of-buffer site that does not reach its
+  target is redirected through a **veneer**: an `IMasm.JumpAbs` stub that
+  JitCompiler allocates in the site's own segment (deduplicated per target)
+  and patches the site to. Live patching uses the same path. So:
+  - out-of-buffer targets may be used only by `LongBranch` sites (Jump,
+    CallRel, long Branch) or `Imm64` sites (MovImm64Fixed, CallAbs, JumpAbs);
+    `ShortBranch` and `AddressOf` (A64 `b.cond`/`adr`, ±1 MiB) are for
+    in-buffer labels only;
+  - veneers clobber backend scratch only (A64 x16/x17, as AAPCS64 allows;
+    x64 `jmp [rip+0]; dq` clobbers nothing).
 * Live-code patching (ICs, lazy stubs, tier-up): build the replacement with
   Masm/`PatchSite`, write through `JitCompiler`'s patch API (aligned words +
   I-cache flush on A64). `IMasm.InstrAlign` = 4 on A64: every code start,

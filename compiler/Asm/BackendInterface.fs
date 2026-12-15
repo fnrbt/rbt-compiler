@@ -172,9 +172,12 @@ type IMasm =
     abstract Extend: signed: bool * from: Width * dst: Reg * src: Reg -> byte[]
 
     // ---- conditions ----
-    /// dst := cond ? 1 : 0 (full register).
+    /// dst := cond ? 1 : 0 (full register). dst may alias any input operand
+    /// of the condition (the condition is evaluated before dst is written).
+    /// For CAdd/Sub/MulOverflows, dst must differ from the condition's own dst.
     abstract SetCond: cond: Cond * dst: Reg -> byte[]
-    /// dst := cond ? ifTrue : ifFalse.
+    /// dst := cond ? ifTrue : ifFalse. dst may alias ifTrue, ifFalse and any
+    /// input operand of the condition (same overflow-cond restriction as SetCond).
     abstract Select: cond: Cond * w: Width * dst: Reg * ifTrue: Reg * ifFalse: Reg -> byte[]
 
     // ---- floating point ----

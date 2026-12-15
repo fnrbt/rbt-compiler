@@ -266,6 +266,14 @@ let private emitFlags (c: Code) (cond: Cond) : AC =
                 c.E(A.cmpReg is64 ra X16)
         | Rg rb -> c.E(A.cmpReg is64 ra (gp rb))
         cmpCode cmp
+    | CCmpMem(cmp, w, a, m) ->
+        let is64 = is64of w
+        let ra = gp a
+        let acc = if is64 then 8 else 4
+        let am = address c acc m
+        ldst c A.LdSt.Load acc X16 am   // x16 may be the address base: fine for a plain load
+        c.E(A.cmpReg is64 ra X16)
+        cmpCode cmp
     | CTest(zero, w, a, b) ->
         let is64 = is64of w
         let ra = gp a
