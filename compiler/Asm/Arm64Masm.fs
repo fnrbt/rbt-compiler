@@ -275,21 +275,40 @@ let private emitFlags (c: Code) (cond: Cond) : AC =
         c.E(A.cmpReg is64 ra X16)
         cmpCode cmp
     | CTest(zero, w, a, b) ->
-        let is64 = is64of w
         let ra = gp a
-        match b with
-        | Rg rb -> c.E(A.tstReg is64 ra (gp rb))
-        | Imm i ->
-            let ones = if is64 then UInt64.MaxValue else 0xFFFFFFFFUL
-            let v = uint64 i &&& ones
-            if v = 0UL then c.E(A.tstReg is64 R31 R31)   // always zero
-            elif v = ones then c.E(A.tstReg is64 ra ra)
-            else
-                match A.tryEncodeBitmask is64 v with
-                | Some _ -> c.E(A.tstImm is64 ra v)
-                | None ->
-                    c.EA(A.movImm is64 X16 v)
-                    c.E(A.tstReg is64 ra X16)
+        match w with
+        | W8 | W16 ->
+            // (a AND b) restricted to the low byte / halfword
+            let m = if w = W8 then 0xFFUL else 0xFFFFUL
+            match b with
+            | Rg rb when rb = a -> c.E(A.tstImm false ra m)
+            | Rg rb ->
+                c.E(A.andReg false X16 ra (gp rb))
+                c.E(A.tstImm false X16 m)
+            | Imm i ->
+                let v = uint64 i &&& m
+                if v = 0UL then c.E(A.tstReg false R31 R31)
+                else
+                    match A.tryEncodeBitmask false v with
+                    | Some _ -> c.E(A.tstImm false ra v)
+                    | None ->
+                        c.EA(A.movImm false X16 v)
+                        c.E(A.tstReg false ra X16)
+        | _ ->
+            let is64 = is64of w
+            match b with
+            | Rg rb -> c.E(A.tstReg is64 ra (gp rb))
+            | Imm i ->
+                let ones = if is64 then UInt64.MaxValue else 0xFFFFFFFFUL
+                let v = uint64 i &&& ones
+                if v = 0UL then c.E(A.tstReg is64 R31 R31)   // always zero
+                elif v = ones then c.E(A.tstReg is64 ra ra)
+                else
+                    match A.tryEncodeBitmask is64 v with
+                    | Some _ -> c.E(A.tstImm is64 ra v)
+                    | None ->
+                        c.EA(A.movImm is64 X16 v)
+                        c.E(A.tstReg is64 ra X16)
         if zero then AC.EQ else AC.NE
     | CFloat(f, p, a, b) ->
         c.E(A.fcmp (p = Double) (fpr a) (fpr b))
@@ -354,6 +373,40 @@ let private reaches (kind: SiteKind) (off: int64) =
 let private pushBytes (n: int) = (n * 8 + 15) / 16 * 16
 
 let private single (w: uint32) = A.word w
+
+/// Push words (registers or immediates): ops.[k] at [SP + 8(n-1-k)], padded
+/// to 16 bytes above. Immediates go through x16/x17 (zero = xzr); a pushed SP
+/// is its value before the push (via x14). One SP update in total.
+let private pushCore (c: Code) (ops: Operand list) =
+    let n = List.length ops
+    if n > 0 then
+        let size = pushBytes n
+        if ops |> List.contains (Rg Reg.SP) then c.E(A.movSp X14 R31)
+        // slot j (at [sp + 8j]) holds ops.[n-1-j]
+        let rs = ops |> List.rev |> Array.ofList
+        let reg j tmp =
+            match rs.[j] with
+            | Rg r when r = Reg.SP -> X14
+            | Rg r -> phys r
+            | Imm 0L -> R31
+            | Imm i ->
+                c.EA(A.movImm true tmp (uint64 i))
+                tmp
+        let pre = size <= 512
+        if not pre then addConst c true R31 R31 (int64 -size) X17
+        let mutable j = 0
+        while j < n do
+            let off = 8 * j
+            let ra = reg j X16
+            let rb = if j + 1 < n then reg (j + 1) X17 else -1
+            if j = 0 && pre then
+                if n >= 2 then c.E(A.stpX A.PairMode.Pre ra rb R31 -size)
+                else c.E(A.ldstPre A.LdSt.Store 8 ra R31 -size)
+            elif rb >= 0 && off <= 504 then c.E(A.stpX A.PairMode.Offset ra rb R31 off)
+            else
+                c.E(A.strX ra R31 off)
+                if rb >= 0 then c.E(A.strX rb R31 (off + 8))
+            j <- j + 2
 
 // ============================================================================
 // The backend
@@ -687,28 +740,14 @@ type Arm64Masm() =
         member _.Fence() = single (A.dmbIsh ())
 
         // ---- stack and frames ----
+        member _.PushOps(ops) =
+            let c = Code()
+            pushCore c ops
+            c.Bytes
+
         member _.Push(regs) =
             let c = Code()
-            let n = List.length regs
-            if n > 0 then
-                let size = pushBytes n
-                let hasSp = regs |> List.contains Reg.SP
-                if hasSp then c.E(A.movSp X16 R31)   // the value of SP before the push
-                // slot j (at [sp + 8j]) holds regs.[n-1-j]
-                let rs = regs |> List.rev |> List.map (fun r -> if r = Reg.SP then X16 else phys r) |> Array.ofList
-                let pre = size <= 256
-                if not pre then addConst c true R31 R31 (int64 -size) X17
-                let mutable j = 0
-                while j < n do
-                    let off = 8 * j
-                    if j = 0 && pre then
-                        if n >= 2 then c.E(A.stpX A.PairMode.Pre rs.[0] rs.[1] R31 -size)
-                        else c.E(A.ldstPre A.LdSt.Store 8 rs.[0] R31 -size)
-                    elif j + 1 < n && off + 8 <= 504 then c.E(A.stpX A.PairMode.Offset rs.[j] rs.[j + 1] R31 off)
-                    else
-                        c.E(A.strX rs.[j] R31 off)
-                        if j + 1 < n then c.E(A.strX rs.[j + 1] R31 (off + 8))
-                    j <- j + 2
+            pushCore c (regs |> List.map Rg)
             c.Bytes
 
         member _.Pop(regs) =

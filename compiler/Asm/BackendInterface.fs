@@ -208,6 +208,10 @@ type IMasm =
     /// listed is at [SP]), exactly as n successive x64 pushes. Occupies
     /// `Abi.pushSize n` bytes (padding above the registers).
     abstract Push: regs: Reg list -> byte[]
+    /// As Push, but each word is a register or any 64-bit immediate (same
+    /// layout and size). Clobbers no abstract register. Undo with Pop of
+    /// registers or AdjustSp(Abi.pushSize n).
+    abstract PushOps: ops: Operand list -> byte[]
     /// Inverse of `Push` with the same list.
     abstract Pop: regs: Reg list -> byte[]
     /// SP := SP + delta (delta a multiple of the stack granule).

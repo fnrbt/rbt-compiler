@@ -10,6 +10,10 @@
 /// saves a non-operand register with push/pop (flags are preserved by
 /// push/pop/mov), adjusting SP-based memory operands for the push.
 ///
+/// CPU baseline: x86-64 with LZCNT, BMI1 (tzcnt), POPCNT and SSE4.1 (roundsd/ss).
+/// lzcnt/tzcnt would silently execute as bsr/bsf on older CPUs, so the backend
+/// refuses to start on an x64 host without them (`checkCpuBaseline`).
+///
 /// Site conventions (private to this backend):
 ///   ShortBranch: Pos = the rel8 field (last byte of the sequence); rel = target - (site + 1).
 ///   LongBranch / AddressOf: Pos = the rel32 field; rel = target - (site + 4).
@@ -846,7 +850,20 @@ let private jmpSite (e: E) (long: bool) =
         e.Byte 0xEB
         e.Byte 0
 
+/// Throws when the host is x64 but lacks the instructions this backend emits.
+let private checkCpuBaseline =
+    lazy
+        (if System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture = System.Runtime.InteropServices.Architecture.X64 then
+            let missing =
+                [ if not System.Runtime.Intrinsics.X86.Lzcnt.IsSupported then "LZCNT"
+                  if not System.Runtime.Intrinsics.X86.Bmi1.IsSupported then "BMI1"
+                  if not System.Runtime.Intrinsics.X86.Popcnt.IsSupported then "POPCNT"
+                  if not System.Runtime.Intrinsics.X86.Sse41.IsSupported then "SSE4.1" ]
+            if not missing.IsEmpty then
+                failwithf "x64 backend requires LZCNT, BMI1, POPCNT, SSE4.1; this CPU lacks %s" (String.concat ", " missing))
+
 type X64Masm() =
+    do checkCpuBaseline.Force()
     interface IMasm with
         member _.Name = "x64"
 
@@ -1058,6 +1075,23 @@ type X64Masm() =
 
         // ---- stack and frames ----
         member _.Push(regs) = bytesOf (fun e -> for r in regs do push e r)
+        member _.PushOps(ops) =
+            bytesOf (fun e ->
+                for op in ops do
+                    match op with
+                    | Rg r -> push e r
+                    | Imm i when fits8 i ->
+                        e.Byte 0x6A
+                        e.Byte(int i)
+                    | Imm i when fits32 i ->
+                        e.Byte 0x68
+                        e.I32(int i)
+                    | Imm i ->
+                        // push imm32(lo) ; mov dword [rsp+4], hi32
+                        e.Byte 0x68
+                        e.I32(int (uint32 i))
+                        ins e [] false [ 0xC7 ] 0 (Rm.M(Mem.at RSP 4))
+                        e.I32(int (i >>> 32)))
         member _.Pop(regs) = bytesOf (fun e -> for r in List.rev regs do pop e r)
         member _.AdjustSp(delta) =
             bytesOf (fun e ->
