@@ -83,21 +83,319 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             let locale = JsHeap.get target (JsHeap.nameLiteral "__locale")
             if usable locale then locale else JsHeap.stringLiteral "en-US"
 
-        and dateTimeFormatConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (_options: JsHeap.Value) =
-            constructorTarget thisArg (JsHeap.nameLiteral "DateTimeFormat")
-            |> fun target -> storeLocale target locales
+        and isFunction (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.function_
+
+        and sameString (left: JsHeap.Value) (right: JsHeap.Value) =
+            JsHeap.kind (JsHeap.strictEquals left right) = JsHeap.ValueKind.true_
+
+        and dtfOptStr (options: JsHeap.Value) (name: JsHeap.Name) =
+            if usable options then
+                let v = JsHeap.get options name
+                if usable v then JsHeap.toString v else JsHeap.undefined()
+            else JsHeap.undefined()
+
+        and dtfCopyOpt (target: JsHeap.Value) (options: JsHeap.Value) (dst: JsHeap.Name) (src: JsHeap.Name) =
+            let v = dtfOptStr options src
+            if usable v then JsHeap.set target dst v |> ignore
+
+        and dtfResolveStyle (options: JsHeap.Value) (target: JsHeap.Value) =
+            let dStyle = dtfOptStr options (JsHeap.nameLiteral "dateStyle")
+            if usable dStyle then
+                if sameString dStyle (JsHeap.stringLiteral "full") then
+                    JsHeap.set target (JsHeap.nameLiteral "__weekday") (JsHeap.stringLiteral "long") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__month") (JsHeap.stringLiteral "long") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__day") (JsHeap.stringLiteral "numeric") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__year") (JsHeap.stringLiteral "numeric") |> ignore
+                elif sameString dStyle (JsHeap.stringLiteral "long") then
+                    JsHeap.set target (JsHeap.nameLiteral "__month") (JsHeap.stringLiteral "long") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__day") (JsHeap.stringLiteral "numeric") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__year") (JsHeap.stringLiteral "numeric") |> ignore
+                elif sameString dStyle (JsHeap.stringLiteral "medium") then
+                    JsHeap.set target (JsHeap.nameLiteral "__month") (JsHeap.stringLiteral "short") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__day") (JsHeap.stringLiteral "numeric") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__year") (JsHeap.stringLiteral "numeric") |> ignore
+                elif sameString dStyle (JsHeap.stringLiteral "short") then
+                    JsHeap.set target (JsHeap.nameLiteral "__month") (JsHeap.stringLiteral "numeric") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__day") (JsHeap.stringLiteral "numeric") |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "__year") (JsHeap.stringLiteral "2-digit") |> ignore
+            let tStyle = dtfOptStr options (JsHeap.nameLiteral "timeStyle")
+            if usable tStyle then
+                JsHeap.set target (JsHeap.nameLiteral "__hour") (JsHeap.stringLiteral "numeric") |> ignore
+                JsHeap.set target (JsHeap.nameLiteral "__minute") (JsHeap.stringLiteral "2-digit") |> ignore
+                if not (sameString tStyle (JsHeap.stringLiteral "short")) then
+                    JsHeap.set target (JsHeap.nameLiteral "__second") (JsHeap.stringLiteral "2-digit") |> ignore
+
+        and dateTimeFormatConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
+            let target = constructorTarget thisArg (JsHeap.nameLiteral "DateTimeFormat")
+            storeLocale target locales |> ignore
+            let tz = dtfOptStr options (JsHeap.nameLiteral "timeZone")
+            JsHeap.set target (JsHeap.nameLiteral "__timeZone") (if usable tz then tz else JsHeap.stringLiteral "UTC") |> ignore
+            dtfCopyOpt target options (JsHeap.nameLiteral "__weekday") (JsHeap.nameLiteral "weekday")
+            dtfCopyOpt target options (JsHeap.nameLiteral "__year") (JsHeap.nameLiteral "year")
+            dtfCopyOpt target options (JsHeap.nameLiteral "__month") (JsHeap.nameLiteral "month")
+            dtfCopyOpt target options (JsHeap.nameLiteral "__day") (JsHeap.nameLiteral "day")
+            dtfCopyOpt target options (JsHeap.nameLiteral "__hour") (JsHeap.nameLiteral "hour")
+            dtfCopyOpt target options (JsHeap.nameLiteral "__minute") (JsHeap.nameLiteral "minute")
+            dtfCopyOpt target options (JsHeap.nameLiteral "__second") (JsHeap.nameLiteral "second")
+            if usable options then
+                let h12 = JsHeap.get options (JsHeap.nameLiteral "hour12")
+                if JsHeap.kind h12 = JsHeap.ValueKind.false_ then
+                    JsHeap.set target (JsHeap.nameLiteral "__hour12") (JsHeap.bool false) |> ignore
+                elif JsHeap.kind h12 = JsHeap.ValueKind.true_ then
+                    JsHeap.set target (JsHeap.nameLiteral "__hour12") (JsHeap.bool true) |> ignore
+            dtfResolveStyle options target
+            target
 
         and dateTimeFormatResolvedOptions (thisArg: JsHeap.Value) =
-            JsObjectDef.defineDefault<DateTimeFormatOptionsBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
-                JsObjectDef.data (JsHeap.nameLiteral "calendar") (JsHeap.stringLiteral "gregory")
-                JsObjectDef.data (JsHeap.nameLiteral "numberingSystem") (JsHeap.stringLiteral "latn")
-                JsObjectDef.data (JsHeap.nameLiteral "timeZone") (JsHeap.stringLiteral "UTC")
-            ]
-            |> JsObjectDef.value
+            let tz = JsHeap.get thisArg (JsHeap.nameLiteral "__timeZone")
+            let opts =
+                JsObjectDef.defineDefault<DateTimeFormatOptionsBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
+                    JsObjectDef.data (JsHeap.nameLiteral "calendar") (JsHeap.stringLiteral "gregory")
+                    JsObjectDef.data (JsHeap.nameLiteral "numberingSystem") (JsHeap.stringLiteral "latn")
+                    JsObjectDef.data (JsHeap.nameLiteral "timeZone") (if usable tz then tz else JsHeap.stringLiteral "UTC")
+                ]
+                |> JsObjectDef.value
+            let copyResolved (dst: JsHeap.Name) (src: JsHeap.Name) =
+                let v = JsHeap.get thisArg src
+                if usable v then JsHeap.set opts dst v |> ignore
+            copyResolved (JsHeap.nameLiteral "weekday") (JsHeap.nameLiteral "__weekday")
+            copyResolved (JsHeap.nameLiteral "year") (JsHeap.nameLiteral "__year")
+            copyResolved (JsHeap.nameLiteral "month") (JsHeap.nameLiteral "__month")
+            copyResolved (JsHeap.nameLiteral "day") (JsHeap.nameLiteral "__day")
+            copyResolved (JsHeap.nameLiteral "hour") (JsHeap.nameLiteral "__hour")
+            copyResolved (JsHeap.nameLiteral "minute") (JsHeap.nameLiteral "__minute")
+            copyResolved (JsHeap.nameLiteral "second") (JsHeap.nameLiteral "__second")
+            opts
 
-        and dateTimeFormatFormat (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            JsHeap.toString value
+        and floorDivI64 (a: int64) (b: int64) =
+            if a >= 0L then a / b
+            else -(((-a) + b - 1L) / b)
+
+        and pad2 (n: int64) =
+            let s = JsHeap.toString (JsHeap.numberFromFloat64Bits (Float.fromInt n))
+            if n < 10L && n >= 0L then JsHeap.concat (JsHeap.stringLiteral "0") s else s
+
+        and numStr (n: int64) =
+            JsHeap.toString (JsHeap.numberFromFloat64Bits (Float.fromInt n))
+
+        and weekdayShortName (dow: int64) =
+            if dow = 0L then JsHeap.stringLiteral "Sun"
+            elif dow = 1L then JsHeap.stringLiteral "Mon"
+            elif dow = 2L then JsHeap.stringLiteral "Tue"
+            elif dow = 3L then JsHeap.stringLiteral "Wed"
+            elif dow = 4L then JsHeap.stringLiteral "Thu"
+            elif dow = 5L then JsHeap.stringLiteral "Fri"
+            else JsHeap.stringLiteral "Sat"
+
+        and weekdayLongName (dow: int64) =
+            if dow = 0L then JsHeap.stringLiteral "Sunday"
+            elif dow = 1L then JsHeap.stringLiteral "Monday"
+            elif dow = 2L then JsHeap.stringLiteral "Tuesday"
+            elif dow = 3L then JsHeap.stringLiteral "Wednesday"
+            elif dow = 4L then JsHeap.stringLiteral "Thursday"
+            elif dow = 5L then JsHeap.stringLiteral "Friday"
+            else JsHeap.stringLiteral "Saturday"
+
+        and monthShortName (m: int64) =
+            if m = 1L then JsHeap.stringLiteral "Jan"
+            elif m = 2L then JsHeap.stringLiteral "Feb"
+            elif m = 3L then JsHeap.stringLiteral "Mar"
+            elif m = 4L then JsHeap.stringLiteral "Apr"
+            elif m = 5L then JsHeap.stringLiteral "May"
+            elif m = 6L then JsHeap.stringLiteral "Jun"
+            elif m = 7L then JsHeap.stringLiteral "Jul"
+            elif m = 8L then JsHeap.stringLiteral "Aug"
+            elif m = 9L then JsHeap.stringLiteral "Sep"
+            elif m = 10L then JsHeap.stringLiteral "Oct"
+            elif m = 11L then JsHeap.stringLiteral "Nov"
+            else JsHeap.stringLiteral "Dec"
+
+        and monthLongName (m: int64) =
+            if m = 1L then JsHeap.stringLiteral "January"
+            elif m = 2L then JsHeap.stringLiteral "February"
+            elif m = 3L then JsHeap.stringLiteral "March"
+            elif m = 4L then JsHeap.stringLiteral "April"
+            elif m = 5L then JsHeap.stringLiteral "May"
+            elif m = 6L then JsHeap.stringLiteral "June"
+            elif m = 7L then JsHeap.stringLiteral "July"
+            elif m = 8L then JsHeap.stringLiteral "August"
+            elif m = 9L then JsHeap.stringLiteral "September"
+            elif m = 10L then JsHeap.stringLiteral "October"
+            elif m = 11L then JsHeap.stringLiteral "November"
+            else JsHeap.stringLiteral "December"
+
+        and timeZoneOffsetHours (tz: JsHeap.Value) =
+            if not (usable tz) then 0L
+            elif sameString tz (JsHeap.stringLiteral "America/New_York") || sameString tz (JsHeap.stringLiteral "US/Eastern") then -5L
+            elif sameString tz (JsHeap.stringLiteral "America/Chicago") || sameString tz (JsHeap.stringLiteral "US/Central") then -6L
+            elif sameString tz (JsHeap.stringLiteral "America/Denver") || sameString tz (JsHeap.stringLiteral "US/Mountain") then -7L
+            elif sameString tz (JsHeap.stringLiteral "America/Los_Angeles") || sameString tz (JsHeap.stringLiteral "US/Pacific") then -8L
+            elif sameString tz (JsHeap.stringLiteral "Europe/Berlin") || sameString tz (JsHeap.stringLiteral "Europe/Paris") then 1L
+            elif sameString tz (JsHeap.stringLiteral "Asia/Tokyo") then 9L
+            else 0L
+
+        and extractEpochMs (value: JsHeap.Value) =
+            let msBits =
+                if JsHeap.kind value = JsHeap.ValueKind.undefined then
+                    let dateCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Date")
+                    let nowFn = JsHeap.get dateCtor (JsHeap.nameLiteral "now")
+                    if isFunction nowFn then JsHeap.float64Bits (JsHeap.call0 nowFn dateCtor)
+                    else Float.fromInt 0L
+                elif isObjectLike value then
+                    let getTimeFn = JsHeap.get value (JsHeap.nameLiteral "getTime")
+                    if isFunction getTimeFn then JsHeap.float64Bits (JsHeap.call0 getTimeFn value)
+                    else JsHeap.float64Bits value
+                else
+                    JsHeap.float64Bits value
+            Float.toInt msBits
+
+        and isUsDstUtcMs (epochMs: int64) (stdOffsetHrs: int64) =
+            // Approximate US DST window (March..Nov) using standard-time month/day/weekday
+            let shifted = epochMs + stdOffsetHrs * 3600000L
+            let dayIdx = floorDivI64 shifted 86400000L
+            let z = dayIdx + 719468L
+            let era = (if z >= 0L then z else z - 146096L) / 146097L
+            let doe = z - era * 146097L
+            let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+            let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+            let mp = (5L * doy + 2L) / 153L
+            let d = doy - (153L * mp + 2L) / 5L + 1L
+            let m = mp + (if mp < 10L then 3L else -9L)
+            let dowRaw = (dayIdx + 4L) % 7L
+            let dow = if dowRaw < 0L then dowRaw + 7L else dowRaw
+            if m > 3L && m < 11L then true
+            elif m = 3L then
+                // Second Sunday in March: d - dow >= 8
+                let firstSundayOrBefore = d - dow
+                firstSundayOrBefore > 7L
+            elif m = 11L then
+                // Before first Sunday in November: d - dow <= 0
+                let prevSunday = d - dow
+                prevSunday <= 0L
+            else false
+
+        and dateTimeFormatFormat (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let rawMs = extractEpochMs value
+            let tz = JsHeap.get thisArg (JsHeap.nameLiteral "__timeZone")
+            let stdOff = timeZoneOffsetHours tz
+            let effectiveOff =
+                if stdOff <= -5L && stdOff >= -8L && isUsDstUtcMs rawMs stdOff then stdOff + 1L
+                else stdOff
+            let adjustedMs = rawMs + effectiveOff * 3600000L
+            let msPerDay = 86400000L
+            let dayIdx = floorDivI64 adjustedMs msPerDay
+            let remMs = adjustedMs - dayIdx * msPerDay
+            let dowRaw = (dayIdx + 4L) % 7L
+            let dow = if dowRaw < 0L then dowRaw + 7L else dowRaw
+            let z = dayIdx + 719468L
+            let era = (if z >= 0L then z else z - 146096L) / 146097L
+            let doe = z - era * 146097L
+            let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+            let y0 = yoe + era * 400L
+            let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+            let mp = (5L * doy + 2L) / 153L
+            let day = doy - (153L * mp + 2L) / 5L + 1L
+            let month = mp + (if mp < 10L then 3L else -9L)
+            let year = y0 + (if month <= 2L then 1L else 0L)
+            let hour = remMs / 3600000L
+            let minute = (remMs % 3600000L) / 60000L
+            let second = (remMs % 60000L) / 1000L
+
+            let optWeekday = JsHeap.get thisArg (JsHeap.nameLiteral "__weekday")
+            let mutable optYear = JsHeap.get thisArg (JsHeap.nameLiteral "__year")
+            let mutable optMonth = JsHeap.get thisArg (JsHeap.nameLiteral "__month")
+            let mutable optDay = JsHeap.get thisArg (JsHeap.nameLiteral "__day")
+            let optHour = JsHeap.get thisArg (JsHeap.nameLiteral "__hour")
+            let optMinute = JsHeap.get thisArg (JsHeap.nameLiteral "__minute")
+            let optSecond = JsHeap.get thisArg (JsHeap.nameLiteral "__second")
+
+            if not (usable optWeekday) && not (usable optYear) && not (usable optMonth) && not (usable optDay)
+               && not (usable optHour) && not (usable optMinute) && not (usable optSecond) then
+                optYear <- JsHeap.stringLiteral "numeric"
+                optMonth <- JsHeap.stringLiteral "numeric"
+                optDay <- JsHeap.stringLiteral "numeric"
+
+            let wordMonth =
+                usable optMonth &&
+                (sameString optMonth (JsHeap.stringLiteral "long")
+                 || sameString optMonth (JsHeap.stringLiteral "short")
+                 || sameString optMonth (JsHeap.stringLiteral "narrow"))
+
+            let monthText =
+                if not (usable optMonth) then JsHeap.stringLiteral ""
+                elif sameString optMonth (JsHeap.stringLiteral "long") then monthLongName month
+                elif sameString optMonth (JsHeap.stringLiteral "short") then monthShortName month
+                elif sameString optMonth (JsHeap.stringLiteral "narrow") then JsHeap.stringSlice (monthShortName month) 0L 1L
+                elif sameString optMonth (JsHeap.stringLiteral "2-digit") then pad2 month
+                else numStr month
+
+            let dayText =
+                if not (usable optDay) then JsHeap.stringLiteral ""
+                elif sameString optDay (JsHeap.stringLiteral "2-digit") then pad2 day
+                else numStr day
+
+            let yearText =
+                if not (usable optYear) then JsHeap.stringLiteral ""
+                elif sameString optYear (JsHeap.stringLiteral "2-digit") then pad2 (year % 100L)
+                else numStr year
+
+            let weekdayText =
+                if not (usable optWeekday) then JsHeap.stringLiteral ""
+                elif sameString optWeekday (JsHeap.stringLiteral "long") then weekdayLongName dow
+                elif sameString optWeekday (JsHeap.stringLiteral "narrow") then JsHeap.stringSlice (weekdayShortName dow) 0L 1L
+                else weekdayShortName dow
+
+            let mutable datePart = JsHeap.stringLiteral ""
+            if wordMonth then
+                let mutable md = monthText
+                if usable optDay then
+                    md <- JsHeap.concat md (JsHeap.concat (JsHeap.stringLiteral " ") dayText)
+                if usable optYear then
+                    md <- JsHeap.concat md (JsHeap.concat (JsHeap.stringLiteral ", ") yearText)
+                if usable optWeekday then
+                    datePart <- JsHeap.concat weekdayText (JsHeap.concat (JsHeap.stringLiteral ", ") md)
+                else
+                    datePart <- md
+            else
+                let mutable numDate = JsHeap.stringLiteral ""
+                if usable optMonth then numDate <- monthText
+                if usable optDay then
+                    numDate <- if JsHeap.stringLength numDate > 0L then JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "/") dayText) else dayText
+                if usable optYear then
+                    numDate <- if JsHeap.stringLength numDate > 0L then JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "/") yearText) else yearText
+                if usable optWeekday then
+                    datePart <-
+                        if JsHeap.stringLength numDate > 0L then JsHeap.concat weekdayText (JsHeap.concat (JsHeap.stringLiteral ", ") numDate)
+                        else weekdayText
+                else
+                    datePart <- numDate
+
+            let hasTime = usable optHour || usable optMinute || usable optSecond
+            if not hasTime then datePart
+            else
+                let h12Flag = JsHeap.get thisArg (JsHeap.nameLiteral "__hour12")
+                let use12 = JsHeap.kind h12Flag <> JsHeap.ValueKind.false_
+                let mutable hVal = hour
+                let ampm =
+                    if not use12 then JsHeap.stringLiteral ""
+                    elif hour >= 12L then
+                        hVal <- if hour > 12L then hour - 12L else 12L
+                        JsHeap.stringLiteral " PM"
+                    else
+                        hVal <- if hour = 0L then 12L else hour
+                        JsHeap.stringLiteral " AM"
+                let mutable timePart = JsHeap.stringLiteral ""
+                if usable optHour then
+                    timePart <- if sameString optHour (JsHeap.stringLiteral "2-digit") then pad2 hVal else numStr hVal
+                if usable optMinute then
+                    timePart <- if JsHeap.stringLength timePart > 0L then JsHeap.concat timePart (JsHeap.concat (JsHeap.stringLiteral ":") (pad2 minute)) else pad2 minute
+                if usable optSecond then
+                    timePart <- if JsHeap.stringLength timePart > 0L then JsHeap.concat timePart (JsHeap.concat (JsHeap.stringLiteral ":") (pad2 second)) else pad2 second
+                timePart <- JsHeap.concat timePart ampm
+                if JsHeap.stringLength datePart > 0L then JsHeap.concat datePart (JsHeap.concat (JsHeap.stringLiteral ", ") timePart)
+                else timePart
 
         and numberFormatConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
             let target = constructorTarget thisArg (JsHeap.nameLiteral "NumberFormat")
@@ -135,8 +433,6 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             if usable value then Float.toInt (JsHeap.float64Bits value) else fallback
 
         and isTrue (value: JsHeap.Value) = JsHeap.kind value = JsHeap.ValueKind.true_
-
-        and sameString (left: JsHeap.Value) (right: JsHeap.Value) = isTrue (JsHeap.strictEquals left right)
 
         // "1234567" -> "1,234,567"
         and groupDigits (digits: JsHeap.Value) =
@@ -194,7 +490,7 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 let scaled = Float.toInt (Float.add (Float.mul absBits (Float.fromInt scale)) half)
                 let integerPart = scaled / scale
                 let fraction = scaled % scale
-                let digits = padInteger (JsHeap.toString (JsHeap.int integerPart)) (minimumIntegerDigits thisArg)
+                let digits = padInteger (JsHeap.toString (JsHeap.numberFromFloat64Bits (Float.fromInt integerPart))) (minimumIntegerDigits thisArg)
                 let grouped =
                     if isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping")) then groupDigits digits else digits
                 // The fraction's digits, zero-padded to maxFraction, then trailing zeros dropped

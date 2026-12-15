@@ -1923,6 +1923,12 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.styleOwner proxy |> ignore
             proxy
 
+    let styleSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        let styleObj = styleGetter thisArg
+        if isObjectLike styleObj then
+            JsHeap.set styleObj (JsHeap.nameLiteral "cssText") value |> ignore
+        JsHeap.undefined ()
+
     // dataset (DOMStringMap): a proxy over the element's data-* attributes, so
     // `el.dataset.fooBar` and `el.getAttribute('data-foo-bar')` always agree.
     // The proxy target carries the owner's node id; the proxy is cached
@@ -2306,11 +2312,17 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> ignore
 
     JsObjectDef.ofValue<ThinHTMLElementBrand> htmlElementProtoValue
-    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "style") (JsHeap.functionValue styleGetter (JsHeap.nameLiteral "HTMLElement.style.get")) true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "style")
+        (JsHeap.functionValue styleGetter (JsHeap.nameLiteral "HTMLElement.style.get"))
+        (JsHeap.functionValue styleSetter (JsHeap.nameLiteral "HTMLElement.style.set"))
+        true true
     |> JsObjectDef.value
     |> ignore
     JsObjectDef.ofValue<ThinElementBrand> elementProtoChainValue
-    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "style") (JsHeap.functionValue styleGetter (JsHeap.nameLiteral "Element.style.get")) true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "style")
+        (JsHeap.functionValue styleGetter (JsHeap.nameLiteral "Element.style.get"))
+        (JsHeap.functionValue styleSetter (JsHeap.nameLiteral "Element.style.set"))
+        true true
     |> JsObjectDef.value
     |> ignore
 
@@ -2459,7 +2471,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.bool false
 
     let documentTitleElement (document: JsHeap.Value) =
-        elementQuerySelector document (JsHeap.stringLiteral "title")
+        vmNode (vmCall1 (JsHeap.nameLiteral "htmlTitleElement") document)
 
     let isAsciiWhitespace (code: int64) =
         code = 9L || code = 10L || code = 12L || code = 13L || code = 32L

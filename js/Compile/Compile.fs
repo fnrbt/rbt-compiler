@@ -5948,6 +5948,7 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         let arrAllocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
         let methodArrPushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
         let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
+        let stackCallAddr = Js.Runtime.BuiltinRegistry.getAddress Js.Compile.BaselineV4.rootedStackCallEntry
         let buf = CodeBuffer()
 
         // Rooted locals (see "GC roots of the hand-assembled JS-call adapters"):
@@ -5989,34 +5990,62 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         buf.Emit(movReg32MemDisp8 Reg.R10 Reg.RAX 24y)
         buf.Emit(movMemDisp8Reg Reg.RBP boundArgsDisp Reg.R10)
 
-        // result = arr_alloc(0)
+        // Check whether boundArgs is empty (non-array or length 0). When empty, bypass
+        // temporary array allocation and forward stack arguments directly via rootedStackCallEntry.
+        buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP boundArgsDisp)
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
+        buf.Emit(andImm32 Reg.RAX 7)
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        let jnzFastZeroPos = buf.Position
+        buf.Emit(X64.jneRel32 0)
+        buf.Emit(X64.testRegReg Reg.RBX Reg.RBX)
+        let jzFastZeroPos = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
+        emitAbsoluteFollowingForwards ()
+        buf.Emit([| 0x80uy; 0x38uy; 0x04uy |])          // cmp byte ptr [rax], 4
+        let jneFastZeroNonArrayPos = buf.Position
+        buf.Emit(X64.jneRel32 0)
+        buf.Emit(movReg32MemDisp8 Reg.RDI Reg.RAX 0y)   // RDI = array header
+        buf.Emit(X64.shrImm Reg.RDI 16)                 // RDI = length (or 0xFFFF sentinel)
+        buf.Emit(movMemDisp8Reg Reg.RBP lenDisp Reg.RDI)
+        buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+        let jnzSlowHasBoundPos = buf.Position
+        buf.Emit(X64.jneRel32 0)
+
+        let fastZeroPos = buf.Position
+        buf.PatchInt32(jnzFastZeroPos + 2, fastZeroPos - (jnzFastZeroPos + 6))
+        buf.PatchInt32(jzFastZeroPos + 2, fastZeroPos - (jzFastZeroPos + 6))
+        buf.PatchInt32(jneFastZeroNonArrayPos + 2, fastZeroPos - (jneFastZeroNonArrayPos + 6))
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBP 24y)    // RDI = raw argCount (1 + userCount)
+        buf.Emit(X64.subImm32 Reg.RDI 1)
+        buf.Emit([| 0x48uy; 0x85uy; 0xFFuy |])          // test rdi, rdi
+        let jnsCountNonNegPos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x89uy; 0uy; 0uy; 0uy; 0uy |]) // jns count_non_neg
+        buf.Emit(X64.xorRegReg Reg.RDI Reg.RDI)
+        let countNonNegPos = buf.Position
+        buf.PatchInt32(jnsCountNonNegPos + 2, countNonNegPos - (jnsCountNonNegPos + 6))
+        buf.Emit(X64.movRegReg Reg.R9 Reg.RDI)
+        buf.Emit(X64.shlImm Reg.R9 3)
+        buf.Emit(X64.addRegReg Reg.R9 Reg.RBP)
+        buf.Emit(X64.addImm32 Reg.R9 40)                // R9 = end of incoming user args
+        buf.Emit(movRegMemDisp8 Reg.R10 Reg.RBP fnDisp)
+        buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP boundThisDisp)
+        emitAdapterSaveR13BeforeRawArgs buf 0
+        emitAdapterRawCallAfterArgs buf stackCallAddr 0
+        let jmpEpilogueFromFastPos = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+
+        let slowHasBoundPos = buf.Position
+        buf.PatchInt32(jnzSlowHasBoundPos + 2, slowHasBoundPos - (jnzSlowHasBoundPos + 6))
+
+        // Slow path (1+ bound args): allocate array, copy bound args, append user args, call fn_apply.
         buf.Emit(X64.movImm64 Reg.RAX 0UL)
         emitAdapterSaveR13BeforeRawArgs buf 1
         buf.Emit(X64.push Reg.RAX)
         emitAdapterRawCallAfterArgs buf arrAllocAddr 1
         buf.Emit(movMemDisp8Reg Reg.RBP resultDisp Reg.RAX)
 
-        // Copy bound args array into result if it is a valid array.
-        buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP boundArgsDisp)
-        buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
-        buf.Emit(andImm32 Reg.RAX 7)
-        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
-        let jnzSkipBoundArgsPos = buf.Position
-        buf.Emit(X64.jneRel32 0)
-        buf.Emit(X64.testRegReg Reg.RBX Reg.RBX)
-        let jzSkipBoundArgsPos = buf.Position
-        buf.Emit(X64.jeRel32 0)
-        buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
-        emitAbsoluteFollowingForwards ()
-        buf.Emit([| 0x80uy; 0x38uy; 0x04uy |])          // cmp byte ptr [rax], 4
-        let jneSkipBoundArgsNonArrayPos = buf.Position
-        buf.Emit(X64.jneRel32 0)
-        buf.Emit(movReg32MemDisp8 Reg.RDI Reg.RAX 0y)   // RDI = array header
-        buf.Emit(X64.shrImm Reg.RDI 16)                 // RDI = length
-        buf.Emit(movMemDisp8Reg Reg.RBP lenDisp Reg.RDI)
-        buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
-        let jzSkipBoundArgsZeroLenPos = buf.Position
-        buf.Emit(X64.jeRel32 0)
         buf.Emit(X64.movImm64 Reg.R8 0UL)               // R8 = index
         buf.Emit(movMemDisp8Reg Reg.RBP indexDisp Reg.R8)
         let boundLoopPos = buf.Position
@@ -6045,11 +6074,6 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         buf.Emit(X64.jmpRel32 (boundLoopPos - (buf.Position + 5)))
         let boundDonePos = buf.Position
         buf.PatchInt32(jgeBoundDonePos + 2, boundDonePos - (jgeBoundDonePos + 6))
-        let skipBoundArgsPos = buf.Position
-        buf.PatchInt32(jnzSkipBoundArgsPos + 2, skipBoundArgsPos - (jnzSkipBoundArgsPos + 6))
-        buf.PatchInt32(jzSkipBoundArgsPos + 2, skipBoundArgsPos - (jzSkipBoundArgsPos + 6))
-        buf.PatchInt32(jneSkipBoundArgsNonArrayPos + 2, skipBoundArgsPos - (jneSkipBoundArgsNonArrayPos + 6))
-        buf.PatchInt32(jzSkipBoundArgsZeroLenPos + 2, skipBoundArgsPos - (jzSkipBoundArgsZeroLenPos + 6))
 
         // Append incoming user args (indices 1..argCount-1), read from the frame.
         buf.Emit(X64.movImm64 Reg.R8 1UL)               // first user arg index
@@ -6085,6 +6109,8 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         buf.Emit(X64.push Reg.RDI)
         emitAdapterRawCallAfterArgs buf fnApplyAddr 3
 
+        let epiloguePos = buf.Position
+        buf.PatchInt32(jmpEpilogueFromFastPos + 1, epiloguePos - (jmpEpilogueFromFastPos + 5))
         emitAdapterUnlinkRootFrames buf savedBytes
         buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
         buf.Emit(X64.subImm32 Reg.RSP savedBytes)

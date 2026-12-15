@@ -449,31 +449,127 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 toString thisArg
 
+        and toLocaleFormatted (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) (mode: int64) =
+            let ms = dateMs thisArg
+            if ms = invalidDateSentinel() then
+                JsHeap.stringLiteral "Invalid Date"
+            else
+                let intl = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Intl")
+                let dtfCtor = if usable intl then JsHeap.get intl (JsHeap.nameLiteral "DateTimeFormat") else JsHeap.undefined()
+                if JsHeap.kind dtfCtor = JsHeap.ValueKind.function_ then
+                    let effOpts =
+                        if usable options then options
+                        else
+                            let d = JsHeap.newObject()
+                            if mode = 0L || mode = 2L then
+                                JsHeap.set d (JsHeap.nameLiteral "year") (JsHeap.stringLiteral "numeric") |> ignore
+                                JsHeap.set d (JsHeap.nameLiteral "month") (JsHeap.stringLiteral "numeric") |> ignore
+                                JsHeap.set d (JsHeap.nameLiteral "day") (JsHeap.stringLiteral "numeric") |> ignore
+                            if mode = 1L || mode = 2L then
+                                JsHeap.set d (JsHeap.nameLiteral "hour") (JsHeap.stringLiteral "numeric") |> ignore
+                                JsHeap.set d (JsHeap.nameLiteral "minute") (JsHeap.stringLiteral "2-digit") |> ignore
+                                JsHeap.set d (JsHeap.nameLiteral "second") (JsHeap.stringLiteral "2-digit") |> ignore
+                            d
+                    let fmt = JsHeap.call2 dtfCtor intl locales effOpts
+                    let fmtFn = JsHeap.get fmt (JsHeap.nameLiteral "format")
+                    if JsHeap.kind fmtFn = JsHeap.ValueKind.function_ then JsHeap.call1 fmtFn fmt thisArg
+                    else dateTimeStringFromMs ms
+                elif mode = 0L then toDateString thisArg
+                elif mode = 1L then toTimeString thisArg
+                else dateTimeStringFromMs ms
+
+        and toLocaleDateString (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
+            toLocaleFormatted thisArg locales options 0L
+
+        and toLocaleTimeString (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
+            toLocaleFormatted thisArg locales options 1L
+
+        and toLocaleString (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
+            toLocaleFormatted thisArg locales options 2L
+
         and setTime (thisArg: JsHeap.Value) (arg0: JsHeap.Value) =
-            let next = intFromNumberOr 0L arg0
-            setDateMs thisArg next |> ignore
-            numberFromMs next
+            let bits = JsHeap.float64Bits arg0
+            if isNanBits bits || not (isFiniteBits bits) then
+                setDateMs thisArg (invalidDateSentinel()) |> ignore
+                nanValue()
+            else
+                let next = timeClipMs (Float.toInt bits)
+                setDateMs thisArg next |> ignore
+                if next = invalidDateSentinel() then nanValue() else numberFromMs next
 
-        and setPart (thisArg: JsHeap.Value) (part: int64) (arg0: JsHeap.Value) =
+        and setDateParts (thisArg: JsHeap.Value) (y: int64) (mo: int64) (d: int64) (h: int64) (mi: int64) (s: int64) (milli: int64) =
+            if y = invalidDateSentinel() || mo = invalidDateSentinel() || d = invalidDateSentinel()
+               || h = invalidDateSentinel() || mi = invalidDateSentinel() || s = invalidDateSentinel()
+               || milli = invalidDateSentinel() then
+                setDateMs thisArg (invalidDateSentinel()) |> ignore
+                nanValue()
+            else
+                let next = timeClipMs (makeUtcMillisExact y mo d h mi s milli)
+                setDateMs thisArg next |> ignore
+                if next = invalidDateSentinel() then nanValue() else numberFromMs next
+
+        and setFullYear (thisArg: JsHeap.Value) (arg0: JsHeap.Value) (arg1: JsHeap.Value) (arg2: JsHeap.Value) =
+            let rawCurrent = dateMs thisArg
+            let current = if rawCurrent = invalidDateSentinel() then 0L else rawCurrent
+            let y = finiteIntOrInvalid arg0 true 0L
+            let mo = if isUndefined arg1 then monthFromMs current else finiteIntOrInvalid arg1 true 0L
+            let d = if isUndefined arg2 then dateFromMs current else finiteIntOrInvalid arg2 true 0L
+            setDateParts thisArg y mo d (hourFromMs current) (minuteFromMs current) (secondFromMs current) (millisecondFromMs current)
+
+        and setMonth (thisArg: JsHeap.Value) (arg0: JsHeap.Value) (arg1: JsHeap.Value) =
             let current = dateMs thisArg
-            let y = if part = 0L then intFromNumberOr (yearFromMs current) arg0 else yearFromMs current
-            let mo = if part = 1L then intFromNumberOr (monthFromMs current) arg0 else monthFromMs current
-            let d = if part = 2L then intFromNumberOr (dateFromMs current) arg0 else dateFromMs current
-            let h = if part = 3L then intFromNumberOr (hourFromMs current) arg0 else hourFromMs current
-            let mi = if part = 4L then intFromNumberOr (minuteFromMs current) arg0 else minuteFromMs current
-            let s = if part = 5L then intFromNumberOr (secondFromMs current) arg0 else secondFromMs current
-            let milli = if part = 6L then intFromNumberOr (millisecondFromMs current) arg0 else millisecondFromMs current
-            let next = makeUtcMillis y mo d h mi s milli
-            setDateMs thisArg next |> ignore
-            numberFromMs next
+            if current = invalidDateSentinel() then
+                nanValue()
+            else
+                let mo = finiteIntOrInvalid arg0 true 0L
+                let d = if isUndefined arg1 then dateFromMs current else finiteIntOrInvalid arg1 true 0L
+                setDateParts thisArg (yearFromMs current) mo d (hourFromMs current) (minuteFromMs current) (secondFromMs current) (millisecondFromMs current)
 
-        and setFullYear (thisArg: JsHeap.Value) (arg0: JsHeap.Value) = setPart thisArg 0L arg0
-        and setMonth (thisArg: JsHeap.Value) (arg0: JsHeap.Value) = setPart thisArg 1L arg0
-        and setDate (thisArg: JsHeap.Value) (arg0: JsHeap.Value) = setPart thisArg 2L arg0
-        and setHours (thisArg: JsHeap.Value) (arg0: JsHeap.Value) = setPart thisArg 3L arg0
-        and setMinutes (thisArg: JsHeap.Value) (arg0: JsHeap.Value) = setPart thisArg 4L arg0
-        and setSeconds (thisArg: JsHeap.Value) (arg0: JsHeap.Value) = setPart thisArg 5L arg0
-        and setMilliseconds (thisArg: JsHeap.Value) (arg0: JsHeap.Value) = setPart thisArg 6L arg0
+        and setDate (thisArg: JsHeap.Value) (arg0: JsHeap.Value) =
+            let current = dateMs thisArg
+            if current = invalidDateSentinel() then
+                nanValue()
+            else
+                let d = finiteIntOrInvalid arg0 true 0L
+                setDateParts thisArg (yearFromMs current) (monthFromMs current) d (hourFromMs current) (minuteFromMs current) (secondFromMs current) (millisecondFromMs current)
+
+        and setHours (thisArg: JsHeap.Value) (arg0: JsHeap.Value) (arg1: JsHeap.Value) (arg2: JsHeap.Value) (arg3: JsHeap.Value) =
+            let current = dateMs thisArg
+            if current = invalidDateSentinel() then
+                nanValue()
+            else
+                let h = finiteIntOrInvalid arg0 true 0L
+                let mi = if isUndefined arg1 then minuteFromMs current else finiteIntOrInvalid arg1 true 0L
+                let s = if isUndefined arg2 then secondFromMs current else finiteIntOrInvalid arg2 true 0L
+                let milli = if isUndefined arg3 then millisecondFromMs current else finiteIntOrInvalid arg3 true 0L
+                setDateParts thisArg (yearFromMs current) (monthFromMs current) (dateFromMs current) h mi s milli
+
+        and setMinutes (thisArg: JsHeap.Value) (arg0: JsHeap.Value) (arg1: JsHeap.Value) (arg2: JsHeap.Value) =
+            let current = dateMs thisArg
+            if current = invalidDateSentinel() then
+                nanValue()
+            else
+                let mi = finiteIntOrInvalid arg0 true 0L
+                let s = if isUndefined arg1 then secondFromMs current else finiteIntOrInvalid arg1 true 0L
+                let milli = if isUndefined arg2 then millisecondFromMs current else finiteIntOrInvalid arg2 true 0L
+                setDateParts thisArg (yearFromMs current) (monthFromMs current) (dateFromMs current) (hourFromMs current) mi s milli
+
+        and setSeconds (thisArg: JsHeap.Value) (arg0: JsHeap.Value) (arg1: JsHeap.Value) =
+            let current = dateMs thisArg
+            if current = invalidDateSentinel() then
+                nanValue()
+            else
+                let s = finiteIntOrInvalid arg0 true 0L
+                let milli = if isUndefined arg1 then millisecondFromMs current else finiteIntOrInvalid arg1 true 0L
+                setDateParts thisArg (yearFromMs current) (monthFromMs current) (dateFromMs current) (hourFromMs current) (minuteFromMs current) s milli
+
+        and setMilliseconds (thisArg: JsHeap.Value) (arg0: JsHeap.Value) =
+            let current = dateMs thisArg
+            if current = invalidDateSentinel() then
+                nanValue()
+            else
+                let milli = finiteIntOrInvalid arg0 true 0L
+                setDateParts thisArg (yearFromMs current) (monthFromMs current) (dateFromMs current) (hourFromMs current) (minuteFromMs current) (secondFromMs current) milli
 
         let dateClass =
             JsClass.defineNamedClass<DateBrand, _>
@@ -508,9 +604,9 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toDateString") (JsHeap.nameLiteral "Date.prototype.toDateString") toDateString
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toTimeString") (JsHeap.nameLiteral "Date.prototype.toTimeString") toTimeString
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toJSON") (JsHeap.nameLiteral "Date.prototype.toJSON") toJSON
-            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toLocaleDateString") (JsHeap.nameLiteral "Date.prototype.toLocaleDateString") toDateString
-            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toLocaleTimeString") (JsHeap.nameLiteral "Date.prototype.toLocaleTimeString") toTimeString
-            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toLocaleString") (JsHeap.nameLiteral "Date.prototype.toLocaleString") toString
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toLocaleDateString") (JsHeap.nameLiteral "Date.prototype.toLocaleDateString") toLocaleDateString
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toLocaleTimeString") (JsHeap.nameLiteral "Date.prototype.toLocaleTimeString") toLocaleTimeString
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "toLocaleString") (JsHeap.nameLiteral "Date.prototype.toLocaleString") toLocaleString
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setTime") (JsHeap.nameLiteral "Date.prototype.setTime") setTime
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setFullYear") (JsHeap.nameLiteral "Date.prototype.setFullYear") setFullYear
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "setMonth") (JsHeap.nameLiteral "Date.prototype.setMonth") setMonth
