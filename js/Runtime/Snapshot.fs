@@ -28,12 +28,16 @@
 ///   zero padding to the next page; then per segment its used_size bytes of code,
 ///   padded with int3 to whole pages (the shared code image: docs/SHARED-CODE-IMAGE.md)
 ///
-///   jit_relocation_count : u32   (used only by the private-copy fallback)
+///   jit_relocation_count : u32   (applied by the private-copy fallback; the
+///                                 site records are also re-registered on load)
 ///   per relocation:
+///     kind           : u8    = 1 site (JitCompiler.RecordedSites: re-filled with
+///                              IMasm.PatchSite), 0 legacy x64 movabs imm64 found by scan
+///     site_kind      : u8    = SiteKind (0 ShortBranch, 1 LongBranch, 2 AddressOf, 3 Imm64)
 ///     source_segment : u32
-///     source_offset  : u64   = byte offset of an embedded absolute JIT address
-///     target_segment : u32
-///     target_offset  : u64   = address target as segment-relative offset
+///     source_offset  : u64   = segment offset of the site (kind 1) / of the imm64 (kind 0)
+///     target_segment : i32   = -1: target_offset is an absolute address outside JIT code
+///     target_offset  : u64   = target as segment-relative offset (or absolute)
 ///
 ///   import_slot_count : u32
 ///   per slot (in slot order):
@@ -82,7 +86,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 14u
+let private VERSION = 15u
 
 /// Start-up phase marks: the host sets it to time snapshot loading (no-op by default).
 let mutable phaseProbe: string -> unit = ignore
@@ -101,10 +105,29 @@ type private JitSegmentSnapshot =
       Bytes: byte[] }
 
 type private JitRelocationSnapshot =
-    { SourceSegment: int
+    { /// 1: a recorded site (re-filled with IMasm.PatchSite); 0: legacy x64 movabs imm64 (8 raw bytes).
+      Kind: byte
+      SiteKind: byte
+      SourceSegment: int
       SourceOffset: int
+      /// -1: TargetOffset is an absolute address outside JIT code (kind 1 only).
       TargetSegment: int
       TargetOffset: int64 }
+
+let private siteKindByte (k: Js.Asm.BackendInterface.SiteKind) =
+    match k with
+    | Js.Asm.BackendInterface.SiteKind.ShortBranch -> 0uy
+    | Js.Asm.BackendInterface.SiteKind.LongBranch -> 1uy
+    | Js.Asm.BackendInterface.SiteKind.AddressOf -> 2uy
+    | Js.Asm.BackendInterface.SiteKind.Imm64 -> 3uy
+
+let private siteKindOfByte (b: byte) =
+    match b with
+    | 0uy -> Js.Asm.BackendInterface.SiteKind.ShortBranch
+    | 1uy -> Js.Asm.BackendInterface.SiteKind.LongBranch
+    | 2uy -> Js.Asm.BackendInterface.SiteKind.AddressOf
+    | 3uy -> Js.Asm.BackendInterface.SiteKind.Imm64
+    | b -> failwithf "Snapshot: unknown site kind %d" b
 
 
 /// The build identity of the running engine: the module version id of every
@@ -348,8 +371,6 @@ let private reportEmbeddedAddressInventory (segs: JitSegmentSnapshot[]) =
                             else sprintf "anonymous mapping at 0x%X (%s)" m.Start m.Perms
                         bump (sprintf "%s -> %s" form label) (fun () -> sprintf "%s imm=0x%X" (describe segIdx i) imm)
                     | None -> constants <- constants + 1
-    eprintfn "[snapshot-inventory] rel32 operands patched to a target outside JIT code (this process): %d"
-        Js.Asm.Jit.JitCompiler.ExternalRel32PatchCount
     eprintfn "[snapshot-inventory] code bytes: %d in %d segment(s); unmapped movabs immediates (constants): %d"
         (segs |> Array.sumBy (fun s -> s.Bytes.Length)) segs.Length constants
     for kv in counts |> Seq.sortByDescending (fun kv -> kv.Value) do
@@ -357,11 +378,38 @@ let private reportEmbeddedAddressInventory (segs: JitSegmentSnapshot[]) =
         for example in examples.[kv.Key] do
             eprintfn "[snapshot-inventory]          e.g. %s" example
 
-let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnapshot[] =
+/// The relocations of the captured code: every site the JitCompiler recorded
+/// (WriteCodeWithSites, PatchLiveCode, veneers; the last record of a position
+/// wins), plus, on x64 only and until the last AddrPatch/raw-byte writer is gone,
+/// the legacy scan for `movabs r64, imm64` whose immediate points into JIT code.
+let private buildJitRelocations (jit: Js.Asm.Jit.JitCompiler) (segs: JitSegmentSnapshot[]) : JitRelocationSnapshot[] =
     let relocs = System.Collections.Generic.List<JitRelocationSnapshot>()
+    let siteRelocs = System.Collections.Generic.Dictionary<struct (int * int), JitRelocationSnapshot>()
+    let mutable outside = 0
+    for (blockAddr, sites) in jit.RecordedSites do
+        for es in sites do
+            let siteAddr = blockAddr + int64 es.Site.Pos
+            match locateAddressInCapturedSegments segs siteAddr with
+            | Some (srcIdx, srcOff) ->
+                let tgtSeg, tgtOff =
+                    match locateAddressInCapturedSegments segs es.Target with
+                    | Some (t, o) -> t, o
+                    | None -> -1, es.Target
+                siteRelocs.[struct (srcIdx, int srcOff)] <-
+                    { Kind = 1uy
+                      SiteKind = siteKindByte es.Site.Kind
+                      SourceSegment = srcIdx
+                      SourceOffset = int srcOff
+                      TargetSegment = tgtSeg
+                      TargetOffset = tgtOff }
+            | None -> outside <- outside + 1
+    relocs.AddRange siteRelocs.Values
+    if relocDebugEnabled () then
+        eprintfn "[snapshot-reloc] recorded sites: %d, %d of them with a target outside JIT code (this process); sites outside the captured code: %d"
+            siteRelocs.Count (siteRelocs.Values |> Seq.filter (fun r -> r.TargetSegment < 0) |> Seq.length) outside
     for sourceIdx = 0 to segs.Length - 1 do
         let bytes = segs.[sourceIdx].Bytes
-        if bytes.Length >= 10 then
+        if Js.Asm.Target.isX64 () && bytes.Length >= 10 then
             for instrOffset = 0 to bytes.Length - 10 do
                 let rex = bytes.[instrOffset]
                 let opcode = bytes.[instrOffset + 1]
@@ -374,7 +422,9 @@ let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnap
                     match locateAddressInCapturedSegments segs candidate with
                     | Some(targetIdx, targetOff) ->
                         relocs.Add(
-                            { SourceSegment = sourceIdx
+                            { Kind = 0uy
+                              SiteKind = 3uy
+                              SourceSegment = sourceIdx
                               SourceOffset = offset
                               TargetSegment = targetIdx
                               TargetOffset = targetOff })
@@ -386,7 +436,7 @@ let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnap
     | "1" | "true" | "True" | "TRUE" ->
         let counts = System.Collections.Generic.Dictionary<string, int>()
         // Labels are looked up linearly through every code block: only a sample.
-        for reloc in Seq.truncate 2000 result do
+        for reloc in result |> Seq.filter (fun r -> r.TargetSegment >= 0) |> Seq.truncate 2000 do
             let instrAddr = int64 segs.[reloc.SourceSegment].ExecBase + int64 (reloc.SourceOffset - 2)
             let sourceLabel =
                 match Js.Compile.Compile.tryDescribeCodeAddress instrAddr with
@@ -410,9 +460,11 @@ let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnap
 let private writeJitRelocations (w: BinaryWriter) (relocs: JitRelocationSnapshot[]) =
     writeU32 w (uint32 relocs.Length)
     for reloc in relocs do
+        writeU8 w reloc.Kind
+        writeU8 w reloc.SiteKind
         writeU32 w (uint32 reloc.SourceSegment)
         writeU64 w (uint64 reloc.SourceOffset)
-        writeU32 w (uint32 reloc.TargetSegment)
+        writeI32 w reloc.TargetSegment
         writeU64 w (uint64 reloc.TargetOffset)
 
 /// The import table's slot assignment, and a check that no process-local call
@@ -492,17 +544,39 @@ let private patchJitRelocationsInSegments
     (newSegmentBases: nativeint[])
     : int =
     let mutable patched = 0
+    let masm = Js.Asm.Masm.current ()
     for reloc in relocs do
         if reloc.SourceSegment >= 0
            && reloc.SourceSegment < segData.Length
-           && reloc.TargetSegment >= 0
            && reloc.TargetSegment < newSegmentBases.Length then
             let (_, sourceBytes) = segData.[reloc.SourceSegment]
-            if reloc.SourceOffset >= 0 && reloc.SourceOffset <= sourceBytes.Length - 8 then
-                let newAddr = int64 newSegmentBases.[reloc.TargetSegment] + reloc.TargetOffset
-                Buffer.BlockCopy(BitConverter.GetBytes(newAddr), 0, sourceBytes, reloc.SourceOffset, 8)
+            let newTarget =
+                if reloc.TargetSegment >= 0 then int64 newSegmentBases.[reloc.TargetSegment] + reloc.TargetOffset
+                else reloc.TargetOffset
+            if reloc.Kind = 1uy then
+                if reloc.SourceOffset >= 0 && reloc.SourceOffset < sourceBytes.Length then
+                    let site : Js.Asm.BackendInterface.Site = { Kind = siteKindOfByte reloc.SiteKind; Pos = reloc.SourceOffset }
+                    let siteAddr = int64 newSegmentBases.[reloc.SourceSegment] + int64 reloc.SourceOffset
+                    masm.PatchSite(sourceBytes, 0, site, siteAddr, newTarget)
+                    patched <- patched + 1
+            elif reloc.TargetSegment >= 0 && reloc.SourceOffset >= 0 && reloc.SourceOffset <= sourceBytes.Length - 8 then
+                Buffer.BlockCopy(BitConverter.GetBytes(newTarget), 0, sourceBytes, reloc.SourceOffset, 8)
                 patched <- patched + 1
     patched
+
+/// Register the site relocations of loaded code with the new JitCompiler (at the
+/// segment bases the code now runs at), so a snapshot taken later records them.
+let private reRecordSites (jit: Js.Asm.Jit.JitCompiler) (relocs: JitRelocationSnapshot[]) (bases: nativeint[]) =
+    for group in relocs |> Array.filter (fun r -> r.Kind = 1uy && r.SourceSegment < bases.Length) |> Array.groupBy (fun r -> r.SourceSegment) do
+        let (segIdx, rs) = group
+        let sites =
+            rs
+            |> Array.map (fun r ->
+                let target =
+                    if r.TargetSegment >= 0 && r.TargetSegment < bases.Length then int64 bases.[r.TargetSegment] + r.TargetOffset
+                    else r.TargetOffset
+                ({ Site = { Kind = siteKindOfByte r.SiteKind; Pos = r.SourceOffset }; Target = target } : Js.Asm.Masm.ExternalSite))
+        jit.AddRecordedSites(int64 bases.[segIdx], sites)
 
 let private relocateFuncTableSnapshot
     (savedSegments: (nativeint * int64)[])
@@ -672,7 +746,7 @@ let saveWithRuntimeExtension
     let jitSegments = captureJitSegments jit
     eprintfn "[snap-size] (jit segments: %d, total code %.1f MB)" jitSegments.Length (mb (jitSegments |> Array.sumBy (fun s -> int64 s.Bytes.Length)))
     writeJitSegments w fs jitSegments; p <- mark "jitCode" p
-    writeJitRelocations w (buildJitRelocations jitSegments); p <- mark "relocations" p
+    writeJitRelocations w (buildJitRelocations jit jitSegments); p <- mark "relocations" p
     writeImportSlots w jitSegments; p <- mark "importSlots" p
     writeCompileTimeAddrs w; p <- mark "compileTimeAddrs" p
     writeBuiltinRegistry w jit; p <- mark "builtinRegistry" p
@@ -706,9 +780,11 @@ let private readImportSlots (r: BinaryReader) : (string * int)[] =
 let private readJitRelocations (r: BinaryReader) : JitRelocationSnapshot[] =
     let count = int (readU32 r)
     Array.init count (fun _ ->
-        { SourceSegment = int (readU32 r)
+        { Kind = readU8 r
+          SiteKind = readU8 r
+          SourceSegment = int (readU32 r)
           SourceOffset = int (readU64 r)
-          TargetSegment = int (readU32 r)
+          TargetSegment = readI32 r
           TargetOffset = int64 (readU64 r) })
 
 let private readByteArray (r: BinaryReader) : byte[] =
@@ -938,6 +1014,7 @@ let load (path: string) : LoadedSnapshot =
                     let execAddr = segs.[i].Write(bytes)
                     Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 execAddr, bytes.Length)
             jit, segBases
+    reRecordSites jit jitRelocations segBases
     phaseProbe "snapshot.load.map-code"
     let segData = savedRanges
     // Compile-time mutable cells (IC slow path, TypeError throw, GC

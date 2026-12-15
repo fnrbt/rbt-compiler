@@ -1,4 +1,4 @@
-/// Linear-memory load/store classification and x64 emission for the direct
+/// Linear-memory load/store classification and emission for the direct
 /// (baseline) Wasm emitter.
 ///
 /// This helper owns only the width/signedness assembly of an access. The
@@ -6,7 +6,7 @@
 /// the u32 address operand at the given slot, adds the full unsigned static
 /// offset, proves `address + offset + width <= current length` in 64 bits,
 /// scales the logical address by four for an exported tagged backing, and
-/// leaves the byte address in RAX for tagged memory or R11 for private memory,
+/// leaves the physical address in `BaselineCore.addressReg`,
 /// jumping to the shared `trapOutOfBounds` stub on failure. This module never
 /// recomputes bounds or a base pointer.
 ///
@@ -15,54 +15,16 @@
 /// private memory is addressed directly. An exported memory stores one 32-bit
 /// Smi slot `(byte << 3) | 1` per logical byte. Shared tagged tails preserve
 /// byte order and leave neighbouring slots untouched. Narrow loads widen by
-/// their wasm signedness (i64.load32_s is a MOVSXD); stores truncate.
+/// their wasm signedness; stores truncate.
 module WasmEngine.BaselineMemory
 
 open System
-open Js.Asm.Encoding
-open Js.Asm.X64Codec
+open Js.Asm
+open Js.Asm.Machine
+open Js.Asm.BackendInterface
 open WasmEngine.Ast
 open WasmEngine.BaselineCore
-
-/// MOVSXD r64, r/m32 at [base], no displacement (REX.W 63 /r). Used for
-/// `i64.load32_s`, whose widening to 64 bits a 32-bit move cannot express.
-let private movsxdRegMem (dst: Reg) (baseReg: Reg) =
-    let rexByte =
-        0x48uy
-        ||| (if int dst >= 8 then 0x04uy else 0uy)
-        ||| (if int baseReg >= 8 then 0x01uy else 0uy)
-    let rm = Reg.low3 baseReg
-    if rm = 4 then
-        // RSP/R12 has no [base] form; an empty SIB byte keeps base=rm.
-        [| rexByte; 0x63uy; modrm 0b00 (Reg.low3 dst) 4; 0x24uy |]
-    elif rm = 5 then
-        // RBP/R13 with mod=00 encodes RIP-relative; force a zero displacement.
-        [| rexByte; 0x63uy; modrm 0b01 (Reg.low3 dst) rm; 0uy |]
-    else
-        [| rexByte; 0x63uy; modrm 0b00 (Reg.low3 dst) rm |]
-
-/// MOVSX/MOVZX r32, r/m8|r/m16 at [base] (no REX.W). Writing the 32-bit
-/// destination clears the architectural upper half, so an i32 result leaves
-/// RAX canonical even when the loaded byte or word is negative.
-let private extendRegMem32 (opcode: byte) (dst: Reg) (baseReg: Reg) =
-    let rexByte =
-        if int dst >= 8 || int baseReg >= 8 then
-            0x40uy
-            ||| (if int dst >= 8 then 0x04uy else 0uy)
-            ||| (if int baseReg >= 8 then 0x01uy else 0uy)
-        else 0uy
-    let prefix = if rexByte <> 0uy then [| rexByte |] else [||]
-    let rm = Reg.low3 baseReg
-    let modrmSib =
-        if rm = 4 then [| modrm 0b00 (Reg.low3 dst) 4; 0x24uy |]
-        elif rm = 5 then [| modrm 0b01 (Reg.low3 dst) rm; 0uy |]
-        else [| modrm 0b00 (Reg.low3 dst) rm |]
-    Array.concat [prefix; [| 0x0Fuy; opcode |]; modrmSib]
-
-let private movsxRegMemByte32 (dst: Reg) (baseReg: Reg) = extendRegMem32 0xBEuy dst baseReg
-let private movzxRegMemByte32 (dst: Reg) (baseReg: Reg) = extendRegMem32 0xB6uy dst baseReg
-let private movsxRegMemWord32 (dst: Reg) (baseReg: Reg) = extendRegMem32 0xBFuy dst baseReg
-let private movzxRegMemWord32 (dst: Reg) (baseReg: Reg) = extendRegMem32 0xB7uy dst baseReg
+open WasmEngine.WasmConvention
 
 /// One memory instruction's shape.
 type private MemOp =
@@ -114,104 +76,58 @@ let classify (instr: Instr) : OpInfo voption =
             ValueSome { Pops = 0; Pushes = 0; Result = ValueNone }
         | _ -> ValueNone
 
-/// Native (private) bytes: one move of the requested width. An i32 result uses
-/// the 32-bit MOVSX/MOVZX form so RAX's upper half is architecturally zero even
-/// for a negative narrow load; a 64-bit result (i64/f64, and i64.load32_s)
-/// widens in RAX by its signedness.
-let private nativeLoad (ctx: EmitContext) (width: int) (signed: bool) (result: ValType) =
-    let emit = ctx.Chunk.Emit
-    if result = I32 then
-        match width, signed with
-        | 4, _ -> emit (movReg32Mem Reg.RAX Reg.R11)
-        | 2, true -> emit (movsxRegMemWord32 Reg.RAX Reg.R11)
-        | 2, false -> emit (movzxRegMemWord32 Reg.RAX Reg.R11)
-        | 1, true -> emit (movsxRegMemByte32 Reg.RAX Reg.R11)
-        | 1, false -> emit (movzxRegMemByte32 Reg.RAX Reg.R11)
-        | _ -> invalidArg "width" "unreachable i32 memory width"
-    else
-        match width, signed with
-        | 8, _ -> emit (movRegMem Reg.RAX Reg.R11)
-        | 4, true -> emit (movsxdRegMem Reg.RAX Reg.R11)
-        | 4, false -> emit (movReg32Mem Reg.RAX Reg.R11)
-        | 2, true -> emit (movsxRegMemWord Reg.RAX Reg.R11)
-        | 2, false -> emit (movzxRegMemWord Reg.RAX Reg.R11)
-        | 1, true -> emit (movsxRegMemByte Reg.RAX Reg.R11)
-        | 1, false -> emit (movzxRegMemByte Reg.RAX Reg.R11)
-        | _ -> invalidArg "width" "unreachable memory width"
-
-/// Native (private) store: write the low `width` bytes of RDX.
-let private nativeStore (ctx: EmitContext) (width: int) =
-    let emit = ctx.Chunk.Emit
+/// One access of `width` bytes at [addressReg]: narrow loads extend by their
+/// wasm signedness (an i32 result is re-canonicalised by `pushResult`'s W32
+/// move); stores write the low `width` bytes of `scratch2`.
+let private widthOfBytes (width: int) =
     match width with
-    | 8 -> emit (movMemReg Reg.R11 Reg.RDX)
-    | 4 -> emit (movMemReg32 Reg.R11 Reg.RDX)
-    | 2 -> emit (movMemReg16 Reg.R11 Reg.RDX)
-    | 1 -> emit (movMemReg8 Reg.R11 Reg.RDX)
+    | 1 -> W8
+    | 2 -> W16
+    | 4 -> W32
+    | 8 -> W64
     | _ -> invalidArg "width" "unreachable memory width"
 
-/// The shared tail decodes the checked tagged address in RAX into raw bits.
-/// Widen signed narrow results after decoding, preserving canonical i32s.
-let private taggedLoad (ctx: EmitContext) (width: int) (signed: bool) (result: ValType) =
-    let emit = ctx.Chunk.Emit
-    emit (WasmEngine.WasmPack.taggedLoadTail width)
+let private nativeLoad (ctx: EmitContext) (width: int) (signed: bool) =
+    ctx.Chunk.Emit(Masm.load (widthOfBytes width) signed result (Mem.at addressReg 0))
+
+let private nativeStore (ctx: EmitContext) (width: int) =
+    ctx.Chunk.Emit(Masm.store (widthOfBytes width) (Mem.at addressReg 0) scratch2)
+
+/// Exported (tagged) memory: one Smi slot per logical byte (WasmPack owns the
+/// encoding). Signed narrow results are sign-extended after decoding.
+let private taggedLoad (ctx: EmitContext) (width: int) (signed: bool) =
+    ctx.Chunk.Emit(WasmEngine.WasmPack.taggedLoadBytes width addressReg result scratch1)
     if signed && width < 8 then
-        if result = I32 then
-            // 32-bit shifts keep RAX's upper half zero for a canonical i32.
-            let shift = 32 - 8 * width
-            emit (shlRegImm8_32 Reg.RAX (byte shift))
-            emit (sarRegImm8_32 Reg.RAX (byte shift))
-        else
-            let shift = 64 - 8 * width
-            emit (X64.shlImm Reg.RAX shift)
-            emit (X64.sarImm Reg.RAX shift)
+        ctx.Chunk.Emit(Masm.extend true (widthOfBytes width) result result)
 
-/// The shared tail encodes the low bytes of RDX at the checked address in RAX.
 let private taggedStore (ctx: EmitContext) (width: int) =
-    ctx.Chunk.Emit (WasmEngine.WasmPack.taggedStoreTail width)
+    ctx.Chunk.Emit(WasmEngine.WasmPack.taggedStoreBytes width addressReg scratch2 scratch1)
 
+/// memory.copy / fill / init and data.drop through the instance's bulk bridge:
+/// bridge(instance, op | dataIdx << 32, dst | src << 32, len) -> 0 or a trap.
 let private emitBulkBridgeCall (ctx: EmitContext) (op: int64) (dataIdx: int) (hasOperands: bool) =
     let chunk = ctx.Chunk
     flushAll ctx
     let opAndIdx = op ||| (int64 (uint32 dataIdx) <<< 32)
     if hasOperands then
-        loadRaw32 ctx Reg.R10 (ctx.Depth - 3)
-        loadRaw32 ctx Reg.R11 (ctx.Depth - 2)
-        chunk.Emit(X64.shlImm Reg.R11 32)
-        chunk.Emit(orRegReg Reg.R10 Reg.R11)
-        loadRaw32 ctx Reg.R11 (ctx.Depth - 1)
+        loadRaw32 ctx scratch3 (ctx.Depth - 3)
+        loadRaw32 ctx scratch4 (ctx.Depth - 2)
+        chunk.Emit(Masm.alu Shl W64 scratch4 scratch4 (Imm 32L))
+        chunk.Emit(Masm.alu Or W64 scratch3 scratch3 (Rg scratch4))
+        loadRaw32 ctx scratch4 (ctx.Depth - 1)
         popN ctx 3
-    if OperatingSystem.IsWindows() then
-        chunk.Emit(X64.movRegReg Reg.RCX ctx.Instance)
-        chunk.Emit(X64.movImm64 Reg.RDX (uint64 opAndIdx))
-        if hasOperands then
-            chunk.Emit(X64.movRegReg Reg.R8 Reg.R10)
-            chunk.Emit(X64.movRegReg Reg.R9 Reg.R11)
-        else
-            chunk.Emit(xorRegReg32 Reg.R8 Reg.R8)
-            chunk.Emit(xorRegReg32 Reg.R9 Reg.R9)
     else
-        chunk.Emit(X64.movRegReg Reg.RDI ctx.Instance)
-        chunk.Emit(X64.movImm64 Reg.RSI (uint64 opAndIdx))
-        if hasOperands then
-            chunk.Emit(X64.movRegReg Reg.RDX Reg.R10)
-            chunk.Emit(X64.movRegReg Reg.RCX Reg.R11)
-        else
-            chunk.Emit(xorRegReg32 Reg.RDX Reg.RDX)
-            chunk.Emit(xorRegReg32 Reg.RCX Reg.RCX)
-    chunk.Emit(movRegMemDisp32 Reg.RAX ctx.Instance (int32 WasmEngine.ToIR.InstanceLayout.BulkBridgeOffset))
-    chunk.Emit(X64.movRegReg Reg.R10 Reg.RSP)
-    chunk.Emit(andImmBest Reg.RSP -16)
-    chunk.Emit(X64.subImmBest Reg.RSP 8)
-    chunk.Emit(X64.push Reg.R10)
-    if OperatingSystem.IsWindows() then
-        chunk.Emit(X64.subImmBest Reg.RSP 32)
-    chunk.Emit(X64.callReg Reg.RAX)
-    if OperatingSystem.IsWindows() then
-        chunk.Emit(X64.addImmBest Reg.RSP 32)
-    chunk.Emit(X64.pop Reg.RSP)
+        chunk.Emit(Masm.movImm W64 scratch3 0L)
+        chunk.Emit(Masm.movImm W64 scratch4 0L)
+    // scratch3/scratch4 are never argument registers; the pools are flushed.
+    chunk.Emit(moveToArg 0 ctx.Instance)
+    chunk.Emit(Masm.movImm W64 (Abi.arg 1) opAndIdx)
+    chunk.Emit(moveToArg 2 scratch3)
+    chunk.Emit(moveToArg 3 scratch4)
+    chunk.Emit(Masm.load W64 false result (Mem.at ctx.Instance WasmEngine.ToIR.InstanceLayout.BulkBridgeOffset))
+    chunk.Emit(nativeCallInFrame result ctx.SpBelowFp)
     if hasOperands then
-        chunk.Emit(testRegReg Reg.RAX Reg.RAX)
-        chunk.Jump(X64.jneRel32 0, Traps.OutOfBounds)
+        trapIf ctx (CTest(false, W64, Abi.ret (), Rg(Abi.ret ()))) Traps.OutOfBounds
 
 /// Emit one load/store or bulk memory instruction. Returns false (context
 /// untouched) for instructions this helper does not own; otherwise applies
@@ -220,44 +136,35 @@ let emit (ctx: EmitContext) (instr: Instr) : bool =
     match parse instr with
     | ValueNone ->
         match instr with
-        | MemoryCopy ->
-            emitBulkBridgeCall ctx 0L 0 true
-            true
-        | MemoryFill ->
-            emitBulkBridgeCall ctx 1L 0 true
-            true
-        | MemoryInit dataIdx ->
-            emitBulkBridgeCall ctx 2L dataIdx true
-            true
-        | DataDrop dataIdx ->
-            emitBulkBridgeCall ctx 3L dataIdx false
-            true
+        | MemoryCopy -> emitBulkBridgeCall ctx 0L 0 true; true
+        | MemoryFill -> emitBulkBridgeCall ctx 1L 0 true; true
+        | MemoryInit dataIdx -> emitBulkBridgeCall ctx 2L dataIdx true; true
+        | DataDrop dataIdx -> emitBulkBridgeCall ctx 3L dataIdx false; true
         | _ -> false
-    | ValueSome (memArg, Load (width, signed, result)) ->
-        if not ctx.Memory.Tagged && (result = F32 || result = F64) then
-            ctx.Memory.CheckedBase memArg (ctx.Depth - 1) width
-            ctx.Chunk.Emit(if result = F64 then movsdXmmMemReg Xmm.Xmm0 Reg.R11 else movssXmmMemReg Xmm.Xmm0 Reg.R11)
+    | ValueSome (memArg, Load (width, signed, valType)) ->
+        // The address is the top operand and its slot is reused for the value.
+        ctx.Memory.CheckedBase memArg (ctx.Depth - 1) width
+        if not ctx.Memory.Tagged && (valType = F32 || valType = F64) then
+            ctx.Chunk.Emit(Masm.fLoad (precOf (valType = F64)) fscratch0 (Mem.at addressReg 0))
             popN ctx 1
-            pushXmm0 ctx result
+            pushFResult ctx valType
         else
-            // The address is the top operand and its slot is reused for the value.
-            ctx.Memory.CheckedBase memArg (ctx.Depth - 1) width
-            if ctx.Memory.Tagged then taggedLoad ctx width signed result
-            else nativeLoad ctx width signed result
+            if ctx.Memory.Tagged then taggedLoad ctx width signed
+            else nativeLoad ctx width signed
             popN ctx 1
-            pushRax ctx result
+            pushResult ctx valType
         true
     | ValueSome (memArg, Store width) ->
         let valType = ctx.Types.[ctx.Depth - 1]
         if not ctx.Memory.Tagged && (valType = F32 || valType = F64) then
-            loadToXmm ctx Xmm.Xmm0 (ctx.Depth - 1) (width = 8)
+            loadToFp ctx fscratch1 (ctx.Depth - 1) (width = 8)
             ctx.Memory.CheckedBase memArg (ctx.Depth - 2) width
-            ctx.Chunk.Emit(if width = 8 then movsdMemRegXmm Reg.R11 Xmm.Xmm0 else movssMemRegXmm Reg.R11 Xmm.Xmm0)
+            ctx.Chunk.Emit(Masm.fStore (precOf (width = 8)) (Mem.at addressReg 0) fscratch1)
         else
             // Value on top, address below it. Read the value first: the address
             // computation and bound proof need no value register, and the store
             // happens only after `width` bytes are proven in bounds.
-            loadValue ctx Reg.RDX (ctx.Depth - 1)
+            loadValue ctx scratch2 (ctx.Depth - 1)
             ctx.Memory.CheckedBase memArg (ctx.Depth - 2) width
             if ctx.Memory.Tagged then taggedStore ctx width
             else nativeStore ctx width

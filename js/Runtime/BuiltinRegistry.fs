@@ -393,12 +393,9 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
         |> Map.map (fun _ b ->
             ({ Address = b.Address; Effect = callEffectOfMode b.Mode } : Js.IR.Types.BuiltinInfo))
         |> Js.IR.Types.BuiltinRegistry.fromInfoMap
-    let (code, addrPatches, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
+    let (code, sites, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithSites be registry lowModule false
     let tCodegen = sw.ElapsedMilliseconds
-    let codeBase =
-        match addrPatches with
-        | [] -> jitCompiler.WriteCode(code)
-        | patches -> jitCompiler.WriteCodeWithPatches(code, patches)
+    let codeBase = jitCompiler.WriteCodeWithSites(code, sites)
     let tWrite = sw.ElapsedMilliseconds
     // JS_PERFMAP: retain the full per-label offset table of the CPS-compiled
     // builtin batch.  getAllNames() exposes only top-level builtins; the bulk of
@@ -615,7 +612,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
     if initialized then ()
     else
         jit <- Some jitCompiler
-        backend <- Some (X64Backend() :> IBackend)
+        backend <- Some (Js.Asm.Backend.current ())
 
         // Auto-discover [<QuoteBuiltin>] stubs BEFORE any define calls
         Js.QuoteLang.QuoteLang.registerBuiltinAssembly (typeof<Js.QuoteLang.ArrayRuntime.ArrayPrototypeBrand>.Assembly)

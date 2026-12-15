@@ -1,27 +1,25 @@
 /// The JIT's own frame, register and heap-addressing convention.
 ///
-/// This is NOT an ABI. Inside JIT-compiled code the compiler chooses its own
-/// register roles and its own frame layout, and is bound by nothing external.
-/// The single contract we owe anyone is at the managed(.NET) -> JIT boundary:
-/// the registers the managed caller expects to survive a call must survive it
-/// (see `managedPreserved`). Everything below that line is our own invention.
+/// This is NOT a native ABI. Inside JIT-compiled code the compiler chooses its
+/// own register roles and frame layout. The contracts we owe the outside are:
+///   * managed (.NET) -> JIT entry: the native callee-saved registers
+///     (`Abi.calleeSaved ()`) survive, the context arrives in `Abi.arg 0`, the
+///     result leaves in `Abi.ret ()` (see `managedPreserved`, `entryContext`);
+///   * JIT -> native calls: ordinary `Abi` calls (args `Abi.arg i`, result
+///     `Abi.ret ()`, aligned SP).
+/// Everything else below is our own invention and is the SAME on every target:
+/// all roles are abstract registers (`Machine.Reg`), all layouts are stated here
+/// once, and every helper is a Masm operation.
 ///
-/// The point of this module is that the code generator never writes a raw
-/// `Reg.RBP`, `Reg.R12`, `Reg.R14` or a bare byte displacement again. A
-/// `movRegMemDisp8 dst Reg.RBP 24y` buried in an emitter is a layout fact
-/// smuggled into an instruction, restated at every site and checkable at none.
-/// `Frame.loadArgCount dst` is the same fact stated once — here.
-///
-/// Every helper is byte-for-byte the instruction the emitters used to write by
-/// hand; this module adds names, not encodings.
+/// Emitters never write a frame/context/heap displacement themselves: they ask
+/// for `Frame.argSlot i`, `Context.mem Context.AllocPtr`, ...
 module Js.IR.JitConvention
 
-open Js.Asm.Encoding
+open Js.Asm.Machine
 open Js.Asm.StructuredAsm
-open Js.Asm.X64Codec
 
 // ============================================================================
-// Register roles
+// Register roles (JIT-internal; identical on every target)
 // ============================================================================
 
 /// Bump-allocation pointer. Pinned across all JIT code; mirrored back into
@@ -35,36 +33,54 @@ let allocPtr = Reg.R12
 let heapBase = Reg.R14
 
 /// Frame pointer and stack pointer.
-let framePtr = Reg.RBP
-let stackPtr = Reg.RSP
+let framePtr = Reg.FP
+let stackPtr = Reg.SP
 
-/// The register holding the RuntimeContext pointer on entry from managed code.
-let entryContext = Reg.RDI
+/// Result register of every JIT -> JIT call (JS functions, internal functions,
+/// LowCodeGen/QuoteLang builtins, runtime stubs) on every target. NOT the
+/// native return register: on AArch64 `Abi.ret ()` is x0 (= `Abi.arg 0`),
+/// while this is abstract R0. Native entry stubs move `result` to `Abi.ret ()`
+/// before returning; code after a native call moves `Abi.ret ()` to wherever
+/// it needs the value.
+let result = Reg.R0
 
-/// Registers the managed (.NET) caller expects to survive a call into JIT code.
-/// This is the whole of our external register contract. Saved by
-/// `Frame.saveManagedPreserved` in this order, so the register at index `i`
-/// lives at `Frame.managedSaveSlot i`.
-let managedPreserved = [ Reg.R12; Reg.R13; Reg.R14; Reg.R15 ]
+/// Inline-builtin contract (LowCodeGen `InlineBuiltin` emitters, F# pack):
+/// the result is produced in `inlineResult`; `inlineScratch1/2` are free
+/// scratch inside an inline sequence (not live across it).
+let inlineResult = Reg.R0
+let inlineScratch1 = Reg.R1
+let inlineScratch2 = Reg.R2
+/// Float scratch inside an inline sequence (JIT code keeps no value in a float
+/// register across primops, so every F register is free scratch there).
+let inlineFScratch = FReg.F0
+
+/// Registers every JIT -> JIT callee preserves (besides SP): the frame pointer,
+/// the pinned `allocPtr`/`heapBase`, and R3 / R15, which JIT code saves before
+/// using. Everything else (R0-R2, R6-R11, R13) is clobbered by a call.
+let jitPreserved = [ Reg.R3; Reg.FP; Reg.R12; Reg.R14; Reg.R15 ]
+
+/// The register holding the RuntimeContext pointer on entry from managed code:
+/// the first native argument.
+let entryContext () = Js.Asm.Abi.arg 0
+
+/// Registers the managed (.NET) caller expects to survive a call into JIT
+/// code: the native callee-saved set minus the frame pointer (which
+/// `Frame.enter` saves). Saved by `Frame.saveManagedPreserved` with one batched
+/// push, so register `i` lives at `Frame.managedSaveSlot i`.
+let managedPreserved =
+    Js.Asm.Abi.calleeSaved () |> List.filter (fun r -> r <> Reg.FP)
 
 // ============================================================================
-// Displacement encoding
+// Base + displacement access
 // ============================================================================
-
-/// x64 picks the short (disp8) form when the displacement fits in a signed
-/// byte. Every base+displacement accessor below routes through these two, so
-/// the choice is made once rather than re-derived at each emission site.
-let inline private fitsDisp8 (disp: int) = disp >= -128 && disp <= 127
 
 /// mov dst, [base + disp]
 let loadFromBaseBytes (dst: Reg) (baseReg: Reg) (disp: int) : byte[] =
-    if fitsDisp8 disp then movRegMemDisp8 dst baseReg (int8 disp)
-    else movRegMemDisp32 dst baseReg disp
+    Js.Asm.Masm.load W64 false dst (Mem.at baseReg disp)
 
 /// mov [base + disp], src
 let storeToBaseBytes (baseReg: Reg) (disp: int) (src: Reg) : byte[] =
-    if fitsDisp8 disp then movMemDisp8Reg baseReg (int8 disp) src
-    else movMemDisp32Reg baseReg disp src
+    Js.Asm.Masm.store W64 (Mem.at baseReg disp) src
 
 let loadFromBase (dst: Reg) (baseReg: Reg) (disp: int) : S =
     Instr(loadFromBaseBytes dst baseReg disp)
@@ -73,30 +89,28 @@ let loadFromBase (dst: Reg) (baseReg: Reg) (disp: int) : S =
 // Frame
 // ============================================================================
 
-/// Frame layout, relative to `framePtr` after `Frame.enter`:
+/// Frame layout, relative to `framePtr` after `Frame.enter` (Masm.enterFrame,
+/// identical on every target):
 ///
-///   [framePtr + 32 + 8i] = JS call argument i        (pushed by the caller)
-///   [framePtr + 24]      = JS call argument count
-///   [framePtr + 16]      = JS call `this`
+///   [framePtr + 16 + 8k] = caller-pushed slot k. The caller pushes with ONE
+///                          batched `Masm.push` (last listed = slot 0 = [SP]) or
+///                          `adjustSp` + stores at [SP + 8k], and releases
+///                          `Abi.pushSize n` bytes after the call. Any padding
+///                          (AArch64) is ABOVE the last slot.
+///       JS convention: slot 0 = this, slot 1 = argCount, slot 2+i = arg i
+///       internal convention: slot i = argument i
 ///   [framePtr +  8]      = return address
 ///   [framePtr +  0]      = caller's framePtr
-///   [framePtr -  8]      = managed-preserved save slot 0  (entry frames)
-///   [framePtr - 16]      = managed-preserved save slot 1
-///   ...                                              (or, in a JS frame:)
+///   [framePtr - pushSize(n) + 8(n-1-i)] = managed-preserved register i (entry frames)
+///   or, in a JS frame:
 ///   [framePtr -  8 - 8i] = local slot for declared parameter i
-///   below that           = spill slots (`loadSlot`/`storeSlot`)
+///   below that           = spill slots
 ///
 /// An entry frame (managed -> JIT) uses the save-slot reading; a JS frame uses
-/// the local-parameter reading. They never coexist: only entry stubs save the
-/// managed-preserved registers.
+/// the local-parameter reading. They never coexist.
 module Frame =
 
     /// Displacement of the `index`'th slot the caller pushed before the call.
-    /// Slot 0 sits just above the return address, at [framePtr + 16].
-    ///
-    /// Both calling conventions build on this:
-    ///   internal  — slot i is argument i
-    ///   JS        — slot 0 is `this`, slot 1 is argCount, slot 2+ are the args
     let callerSlot (index: int) = 16 + index * 8
 
     /// JS convention: incoming `this`.
@@ -112,28 +126,29 @@ module Frame =
     let internalArgSlot (index: int) = callerSlot index
 
     /// Displacement of the local slot holding declared parameter `index`.
-    /// The JS prologue copies the incoming args down into these.
     let localParamSlot (index: int) = -8 - index * 8
 
-    /// Displacement of the save slot for `managedPreserved.[index]`.
-    let managedSaveSlot (index: int) = -8 * (index + 1)
+    /// Displacement of the save slot for `managedPreserved.[index]` (index =
+    /// length gives the first word below the save area).
+    let managedSaveSlot (index: int) =
+        let n = List.length managedPreserved
+        -(Js.Asm.Abi.pushSize n) + 8 * (n - 1 - index)
 
     /// First displacement below the managed-preserved save area — where an
     /// *entry* frame's spill slots start.
-    let firstSpillSlot = managedSaveSlot (List.length managedPreserved)
+    let firstSpillSlot () = managedSaveSlot (List.length managedPreserved)
 
-    /// Where an *internal* function's spill slots start. Internal frames save
-    /// no registers — the managed-preserved save area exists only in entry
-    /// frames — so the first free slot sits directly below the saved framePtr.
+    /// Where an *internal* function's spill slots start (no save area).
     let firstInternalSpillSlot = -8
+
+    /// [framePtr + disp]
+    let mem (disp: int) = Mem.at framePtr disp
 
     // ---- slot access -------------------------------------------------------
 
-    /// mov dst, [framePtr + disp]
     let loadSlotBytes (dst: Reg) (disp: int) : byte[] = loadFromBaseBytes dst framePtr disp
     let loadSlot (dst: Reg) (disp: int) : S = Instr(loadSlotBytes dst disp)
 
-    /// mov [framePtr + disp], src
     let storeSlotBytes (disp: int) (src: Reg) : byte[] = storeToBaseBytes framePtr disp src
     let storeSlot (disp: int) (src: Reg) : S = Instr(storeSlotBytes disp src)
 
@@ -145,37 +160,26 @@ module Frame =
 
     // ---- prologue / epilogue ----------------------------------------------
 
-    /// push framePtr ; mov framePtr, stackPtr
-    let enter : S =
-        seqList [
-            Instr(X64.push framePtr)
-            Instr(X64.movRegReg framePtr stackPtr)
-        ]
+    let enterBytes () = Js.Asm.Masm.enterFrame ()
+    let leaveBytesOne () = Js.Asm.Masm.leaveFrame ()
 
-    /// mov stackPtr, framePtr ; pop framePtr
-    let leave : S =
-        seqList [
-            Instr(X64.movRegReg stackPtr framePtr)
-            Instr(X64.pop framePtr)
-        ]
+    /// Establish the frame (see the layout above).
+    let enter () : S = Instr(Js.Asm.Masm.enterFrame ())
+
+    /// Undo `enter` (SP := framePtr, restore the caller's framePtr / return address).
+    let leave () : S = Instr(Js.Asm.Masm.leaveFrame ())
 
     /// Byte form of `leave`, for emitters that append raw instructions.
-    let leaveBytes : byte[] list =
-        [ X64.movRegReg stackPtr framePtr
-          X64.pop framePtr ]
+    /// (A lazily re-evaluated sequence: encoded for the current target on each use.)
+    let leaveBytes : seq<byte[]> = seq { yield Js.Asm.Masm.leaveFrame () }
 
-    /// Save the registers the managed caller expects to survive, in the order
-    /// that defines `managedSaveSlot`.
-    let saveManagedPreserved : S =
-        seqList [ for reg in managedPreserved -> Instr(X64.push reg) ]
+    /// Save the registers the managed caller expects to survive (one batched
+    /// push; defines `managedSaveSlot`).
+    let saveManagedPreserved () : S = Instr(Js.Asm.Masm.push managedPreserved)
 
     /// Reload the managed-preserved registers from the save area of the frame
-    /// based at `frameBase`. Emitted in reverse push order, mirroring the
-    /// pops this replaces.
-    ///
-    /// `frameBase` is `framePtr` on a normal return, but the throw-unwind path
-    /// restores through the *entry* frame recorded in RuntimeContext.EntryRBP,
-    /// which by then lives in a scratch register — hence the parameter.
+    /// based at `frameBase` (`framePtr`, or the entry frame recorded in
+    /// RuntimeContext.EntryRBP on the throw-unwind path). Does not move SP.
     let restoreManagedPreservedFromBytes (frameBase: Reg) : byte[] list =
         managedPreserved
         |> List.mapi (fun i reg -> loadFromBaseBytes reg frameBase (managedSaveSlot i))
@@ -184,20 +188,21 @@ module Frame =
     let restoreManagedPreservedFrom (frameBase: Reg) : S =
         seqList [ for bytes in restoreManagedPreservedFromBytes frameBase -> Instr bytes ]
 
-    let restoreManagedPreserved : S = restoreManagedPreservedFrom framePtr
+    let restoreManagedPreserved () : S = restoreManagedPreservedFrom framePtr
 
 // ============================================================================
 // Exception catch frames
 // ============================================================================
 
-/// A catch frame is a 24-byte record pushed on the stack and linked into
-/// RuntimeContext.ExceptionHandlerChain. The unwinder walks the chain, reloads
-/// `SavedFramePtr` and `HandlerAddr` out of the frame it stops at, and sets the
-/// stack pointer back to the frame base.
+/// A catch frame is a three-word record reserved at the stack top and linked
+/// into RuntimeContext.ExceptionHandlerChain. The unwinder walks the chain,
+/// reloads `SavedFramePtr` and `HandlerAddr` out of the frame it stops at, and
+/// sets the stack pointer back to the frame base.
 module CatchFrame =
 
-    /// Bytes of stack reserved for one frame.
-    let size = 24
+    /// Bytes of stack reserved for one frame (24 rounded to the stack granule:
+    /// 24 on x64, 32 on AArch64). Slots are at the same offsets on both.
+    let size () = Js.Asm.Abi.roundStack 24
 
     /// [frameBase + 0] — previous frame in the handler chain.
     let prevSlot = 0
@@ -208,17 +213,19 @@ module CatchFrame =
     /// [frameBase + 16] — the frame pointer to restore before jumping.
     let savedFramePtrSlot = 16
 
+    /// Reserve / release a frame at the stack top.
+    let reserveBytes () = Js.Asm.Masm.adjustSp (-(size ()))
+    let releaseBytes () = Js.Asm.Masm.adjustSp (size ())
+
     /// The frame under construction is addressed through the stack pointer.
     let storeAtStackTopBytes (slot: int) (src: Reg) : byte[] =
-        if slot = 0 then movMemReg stackPtr src
-        else storeToBaseBytes stackPtr slot src
+        storeToBaseBytes stackPtr slot src
 
     let storeAtStackTop (slot: int) (src: Reg) : S = Instr(storeAtStackTopBytes slot src)
 
     /// Once found by the unwinder, the frame is addressed through a scratch reg.
     let loadFromBytes (dst: Reg) (frameReg: Reg) (slot: int) : byte[] =
-        if slot = 0 then movRegMem dst frameReg
-        else loadFromBaseBytes dst frameReg slot
+        loadFromBaseBytes dst frameReg slot
 
     let loadFrom (dst: Reg) (frameReg: Reg) (slot: int) : S =
         Instr(loadFromBytes dst frameReg slot)
@@ -240,51 +247,52 @@ module ExecInterval =
     /// [entry + 8] — one past the last address of the interval.
     let endSlot = 8
 
-    let loadStartBytes (dst: Reg) (entryReg: Reg) : byte[] = movRegMem dst entryReg
+    let loadStartBytes (dst: Reg) (entryReg: Reg) : byte[] = loadFromBaseBytes dst entryReg startSlot
     let loadEndBytes (dst: Reg) (entryReg: Reg) : byte[] = loadFromBaseBytes dst entryReg endSlot
 
     /// Step the cursor to the next entry.
-    let advanceBytes (entryReg: Reg) : byte[] = X64.addImmBest entryReg entrySize
+    let advanceBytes (entryReg: Reg) : byte[] =
+        Js.Asm.Masm.alu Add W64 entryReg entryReg (Imm(int64 entrySize))
 
 // ============================================================================
 // Heap addressing
 // ============================================================================
 
 /// A JS heap reference is a 32-bit offset from `heapBase`. These are the only
-/// three operations that convert between a reference and a machine address.
+/// operations that convert between a reference and a machine address.
 module Heap =
 
     /// dst = heapBase + offsetReg  (heap reference -> absolute address)
-    /// lea dst, [heapBase + offsetReg*1]
     let absFromOffsetBytes (dst: Reg) (offsetReg: Reg) : byte[] =
-        leaRegSib dst heapBase offsetReg 1
+        Js.Asm.Masm.lea dst (Mem.idx heapBase offsetReg 1 0)
 
     let absFromOffset (dst: Reg) (offsetReg: Reg) : S =
         Instr(absFromOffsetBytes dst offsetReg)
 
+    /// [heapBase + offsetReg + disp]: a field of the object referenced by offsetReg.
+    let field (offsetReg: Reg) (disp: int) = Mem.idx heapBase offsetReg 1 disp
+
     /// reg += heapBase  (heap reference -> absolute address, in place)
-    let addBaseBytes (reg: Reg) : byte[] = X64.addRegReg reg heapBase
+    let addBaseBytes (reg: Reg) : byte[] = Js.Asm.Masm.alu Add W64 reg reg (Rg heapBase)
     let addBase (reg: Reg) : S = Instr(addBaseBytes reg)
 
     /// reg -= heapBase  (absolute address -> heap reference, in place)
-    let subBaseBytes (reg: Reg) : byte[] = subRegReg reg heapBase
+    let subBaseBytes (reg: Reg) : byte[] = Js.Asm.Masm.alu Sub W64 reg reg (Rg heapBase)
     let subBase (reg: Reg) : S = Instr(subBaseBytes reg)
 
 // ============================================================================
 // Boxed float (HeapNumber)
 // ============================================================================
 
-/// A boxed float — the JS HeapNumber, and the representation an F# `float`
-/// takes when it is not a raw f64 in a register. Sixteen bytes:
+/// A boxed float — the JS HeapNumber. Sixteen bytes:
 ///
 ///   [abs + 0] : uint32 header word (0x4200); its low byte is the heap type
 ///               tag, and `HeapTag.Number` (0) is what says "boxed float"
 ///   [abs + 4] : float64 payload      <- note: offset FOUR, not eight
 ///   [abs + 12]: 4 bytes of slack to the 16-byte object size
 ///
-/// Three sites already agree on this and must keep agreeing: `Heap.allocNumber`
-/// (js/Runtime/Heap.fs), the `Num.create`/`Num.bits` lowering
-/// (compiler/QuoteLang/Compile.fs), and the inline emitters here.
+/// `Heap.allocNumber` (js/Runtime/Heap.fs), the `Num.create`/`Num.bits`
+/// lowering (compiler/QuoteLang/Compile.fs) and the emitters here agree on it.
 module HeapNumber =
 
     /// Displacement of the float64 payload from the object's absolute address.
@@ -293,10 +301,10 @@ module HeapNumber =
     /// Total size in bytes.
     let size = 16
 
-    /// movzx dst, byte [absReg]  — the header's heap type tag.
-    let loadTagByte (dst: Reg) (absReg: Reg) : S = Instr(movzxRegMemByte dst absReg)
+    /// dst := the header's heap type tag (byte [absReg]).
+    let loadTagByte (dst: Reg) (absReg: Reg) : S = Instr(Js.Asm.Masm.load W8 false dst (Mem.at absReg 0))
 
-    /// mov dst, qword [absReg + 4]  — the float64 payload.
+    /// dst := the float64 payload bits.
     let loadBits (dst: Reg) (absReg: Reg) : S = loadFromBase dst absReg bitsSlot
 
 // ============================================================================
@@ -308,21 +316,18 @@ module HeapNumber =
 /// reference (i.e. relative to `heapBase`), never as an absolute address.
 module Alloc =
 
-    /// mov dword [allocPtr + disp], src  — write a 32-bit header word.
-    /// Always the disp32 form, matching what the allocation emitters encode.
+    /// dword [allocPtr + disp] := src  — write a 32-bit header word.
     let storeHeaderWord32 (disp: int) (src: Reg) : S =
-        Instr(movMemDisp32Reg allocPtr disp src)
+        Instr(Js.Asm.Masm.store W32 (Mem.at allocPtr disp) src)
 
     /// dst = allocPtr - heapBase — the heap reference for the object just
     /// written at the bump pointer.
-    let takeRef (dst: Reg) : S =
-        seqList [
-            Instr(X64.movRegReg dst allocPtr)
-            Heap.subBase dst
-        ]
+    let takeRefBytes (dst: Reg) : byte[] = Js.Asm.Masm.alu Sub W64 dst allocPtr (Rg heapBase)
+    let takeRef (dst: Reg) : S = Instr(takeRefBytes dst)
 
     /// allocPtr += size
-    let bump (size: int) : S = Instr(X64.addImmBest allocPtr size)
+    let bumpBytes (size: int) : byte[] = Js.Asm.Masm.alu Add W64 allocPtr allocPtr (Imm(int64 size))
+    let bump (size: int) : S = Instr(bumpBytes size)
 
 // ============================================================================
 // RuntimeContext
@@ -366,33 +371,37 @@ module Context =
     /// Displacement from `heapBase` of RuntimeContext field at `offset`.
     let disp (offset: int) = offset - size
 
-    /// mov dst, [heapBase + (offset - ContextSize)]
+    /// The memory operand of RuntimeContext field `offset`.
+    let mem (offset: int) = Mem.at heapBase (disp offset)
+
+    /// dst := [context field]
     let loadFieldBytes (dst: Reg) (offset: int) : byte[] =
         loadFromBaseBytes dst heapBase (disp offset)
 
     let loadField (dst: Reg) (offset: int) : S = Instr(loadFieldBytes dst offset)
 
-    /// mov [heapBase + (offset - ContextSize)], src
+    /// [context field] := src
     let storeFieldBytes (offset: int) (src: Reg) : byte[] =
         storeToBaseBytes heapBase (disp offset) src
 
     let storeField (offset: int) (src: Reg) : S = Instr(storeFieldBytes offset src)
 
+    /// dst := address of the RuntimeContext (heapBase - ContextSize).
+    let addressBytes (dst: Reg) : byte[] = Js.Asm.Masm.lea dst (Mem.at heapBase (-size))
+
     /// Mirror the pinned bump pointer back into the context. Emitted wherever
     /// control can leave JIT code and the managed side may walk the heap.
-    let syncAllocPtr : S = storeField AllocPtr allocPtr
+    let syncAllocPtr () : S = storeField AllocPtr allocPtr
 
     /// Reload the pinned bump pointer from the context. Emitted after any call
     /// that may itself have allocated, so the caller's `allocPtr` is not stale.
-    let reloadAllocPtr : S = loadField allocPtr AllocPtr
-    let reloadAllocPtrBytes : byte[] = loadFieldBytes allocPtr AllocPtr
+    let reloadAllocPtr () : S = loadField allocPtr AllocPtr
+    let reloadAllocPtrBytes () : byte[] = loadFieldBytes allocPtr AllocPtr
 
     // ---- entry stub --------------------------------------------------------
 
     /// Load the pinned registers from the RuntimeContext pointer the managed
-    /// caller passed in `ctxReg`. Displacements here are off the raw context
-    /// pointer, not off `heapBase` — at entry the pinned registers are exactly
-    /// what we are in the middle of establishing.
+    /// caller passed in `ctxReg` (displacements off the raw context pointer).
     let loadPinnedRegsFrom (ctxReg: Reg) : S =
         seqList [
             loadFromBase heapBase ctxReg HeapBase

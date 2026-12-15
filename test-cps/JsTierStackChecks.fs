@@ -32,7 +32,7 @@ let private compileAndRun label program =
     let result = B4.compileProgramWithOptions jit B4.defaultCompileOptions program
     expect "baseline emitted an unsupported word" (result.UnsupportedCount = 0)
     printfn "  completed eager BaselineV4 layouts and emission (%s)" label
-    let addr = jit.WriteCodeWithPatches(result.Code,result.AddrPatches)
+    let addr = jit.WriteCodeWithSites(result.Code,result.Sites)
     let entry = Marshal.GetDelegateForFunctionPointer<Engine.CompiledFuncWithHeap>(addr)
     Engine.runWithHeapNamedWithoutCheckpoint label entry
 
@@ -227,7 +227,7 @@ let private compilerThread depth =
     let old = Js.IR.Linearity.packProgramPasses
     try
         Js.IR.Linearity.packProgramPasses <- old @ [observer]
-        let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+        let backend = Js.Asm.Backend.current ()
         let addr = Engine.compileIRToMachineCode backend jit body
         expect "JS compilation not performed on caller's thread" (caller = observed)
         let entry = Marshal.GetDelegateForFunctionPointer<Engine.CompiledFuncWithHeap>(addr)

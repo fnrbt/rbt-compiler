@@ -299,7 +299,7 @@ let private followsCall (block: CodePositions) (pc: int64) =
 /// baseline call word (compileCallFromStackWord and its kin) publishes the caller's
 /// value-stack root frame right below the return address it keeps (the chain at the
 /// context's GcRootSpillBase, [prev, kind BaselineFrame.Kind, frame pointer, value-stack
-/// end], then the return address).
+/// end], then up to 8 bytes of alignment padding, then the return address).
 let describeStack (low: int64) (high: int64) (limit: int) : string =
     let text = System.Text.StringBuilder()
     lock codeBlocks (fun () ->
@@ -322,7 +322,16 @@ let describeStack (low: int64) (high: int64) (limit: int) : string =
             let mutable steps = 0
             while d >= low && d + 32L <= high && steps < 100000 do
                 if Marshal.ReadInt64(nativeint (d + 8L)) = Js.Runtime.Context.BaselineFrame.Kind then
-                    accepted.Add(d + 32L) |> ignore
+                    // The return address is the first one above the 32-byte descriptor:
+                    // alignment padding may sit between them, so not necessarily at d + 32.
+                    let mutable k = 0
+                    let mutable hit = false
+                    while not hit && k < candidates.Count do
+                        let struct(slot, _, _) = candidates.[k]
+                        if slot >= d + 32L && slot < d + 48L then
+                            accepted.Add slot |> ignore
+                            hit <- true
+                        k <- k + 1
                 let prev = Marshal.ReadInt64(nativeint d)
                 d <- if prev > d then prev else 0L
                 steps <- steps + 1

@@ -7,10 +7,29 @@ open Js.IR
 open Js.IR.LowIR
 open Js.IR.BuiltinMetadata
 open Js.IR.LowCodeGen
-open Js.Asm.Encoding
+open Js.Asm
+open Js.Asm.Machine
+open Js.Asm.BackendInterface
 open Js.Asm.StructuredAsm
-open Js.Asm.X64Codec
 open WasmEngine.Ast
+
+// Inline builtins compute in LowCodeGen's inline scratch registers and leave
+// their result in the inline result register (JitConvention: R0, R1, R2).
+let private rRes = Reg.R0
+let private rS1 = Reg.R1
+let private rS2 = Reg.R2
+
+let private ins (bytes: byte[]) = Instr bytes
+
+/// Self-contained code with internal labels, as one instruction run.
+let private local (build: Masm.Asm -> unit) =
+    let a = Masm.Asm()
+    build a
+    a.CheckResolved()
+    Instr(a.Buffer.ToArray())
+
+/// Zero-extend an i32 operand held in `reg` (its upper half is not part of the value).
+let private zx32 (reg: Reg) = ins (Masm.mov W32 reg reg)
 
 let effectiveBuiltinName = "wasm_checked_effective"
 let inBoundsBuiltinName = "wasm_checked_in_bounds"
@@ -36,66 +55,55 @@ let atomicFenceBuiltinName = "wasm_atomic_fence"
 let atomicBridgeBuiltinName = "wasm_atomic_bridge"
 let bulkBridgeBuiltinName = "wasm_bulk_bridge"
 
-// MOV eax,eax discards the upper half of an i32 operand before the 64-bit
-// static offset is added. ADD r64,imm32 sign-extends, so large u32 offsets
-// instead need MOV r32,imm32 (zero-extended) and a register ADD.
+// An i32 operand's upper half is discarded before the 64-bit static offset
+// (any u32) is added.
 let private emitEffective (args: InlineEmitArgs) =
     match args.Args with
     | [dynamic; Lit offset] when offset >= 0L && offset <= int64 System.UInt32.MaxValue ->
         Some (seqList [
-            yield loadAtomTo args.Ctx dynamic Reg.RAX
-            yield Instr [| 0x89uy; 0xC0uy |] // mov eax,eax
-            if offset <> 0L then
-                if offset <= int64 System.Int32.MaxValue then
-                    yield Instr(X64.addImmBest Reg.RAX (int32 offset))
-                else
-                    yield Instr(X64.movImm32 Reg.RDX (uint32 offset))
-                    yield Instr(X64.addRegReg Reg.RAX Reg.RDX)
+            yield loadAtomTo args.Ctx dynamic rRes
+            yield zx32 rRes
+            if offset <> 0L then yield ins (Masm.alu Add W64 rRes rRes (Imm offset))
         ])
     | _ -> invalidOp "Invalid Wasm effective-address operands"
 
 // The length field is read for every access, not cached across memory.grow
-// or imported calls. CMP r64,[base+disp8] avoids a separate length register.
-// Both the value and branch paths use this comparison exactly once.
+// or imported calls. The compare against the length in memory is fused into
+// the condition: in bounds <=> end <= length (unsigned).
 let private emitInBoundsCompare baseIsI32 ctx = function
     | [instance; effective; Lit width; Lit displacement]
         when (width = 1L || width = 2L || width = 4L || width = 8L)
              && displacement >= -128L && displacement <= 127L ->
         Some (seqList [
-            loadAtomTo ctx instance Reg.RDX
-            loadAtomTo ctx effective Reg.RCX
-            if baseIsI32 then Instr [| 0x89uy; 0xC9uy |] // mov ecx,ecx
-            Instr(X64.addImmBest Reg.RCX (int32 width))
-            Instr [| 0x48uy; 0x3Buy; modrm 0b01 (int Reg.RCX) (int Reg.RDX)
-                     byte (int8 displacement) |] // cmp rcx,[rdx+disp8]
-        ])
+                loadAtomTo ctx instance rS2
+                loadAtomTo ctx effective rS1
+                if baseIsI32 then zx32 rS1
+                ins (Masm.alu Add W64 rS1 rS1 (Imm width))
+              ],
+              CCmpMem(LeU, W64, rS1, Mem.at rS2 (int displacement)))
     | _ -> invalidOp "Invalid Wasm bounds-check operands"
 
+/// Value form of a fused predicate: 0/1 in the result register.
+let private predicateValue (compare: (S * Cond) option) =
+    compare |> Option.map (fun (code, cond) -> seqList [ code; ins (Masm.setCond cond rRes) ])
+
 let private emitInBounds baseIsI32 (args: InlineEmitArgs) =
-    emitInBoundsCompare baseIsI32 args.Ctx args.Args
-    |> Option.map (fun compare ->
-        seqList [
-            compare
-            Instr(setbe Reg.RAX)
-            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax,al
-        ])
+    predicateValue (emitInBoundsCompare baseIsI32 args.Ctx args.Args)
 
 let private emitInBoundsBranch baseIsI32 ctx args =
     emitInBoundsCompare baseIsI32 ctx args
-    |> Option.map (fun compare -> compare, Js.Asm.BackendInterface.Cond.CFlagsBelowEqual)
 
-// Called only on the success arm. Reload the backing pointer after the guard;
-// LEA uses the fixed physical slot scale without shifts or another ADD.
+// Called only on the success arm. Reload the backing pointer after the guard.
 let private emitAddress baseIsI32 (args: InlineEmitArgs) =
     match args.Args with
     | [instance; effective; Lit displacement; Lit scale]
         when displacement >= -128L && displacement <= 127L && (scale = 1L || scale = 4L) ->
         Some (seqList [
-            loadAtomTo args.Ctx instance Reg.RDX
-            loadAtomTo args.Ctx effective Reg.RAX
-            if baseIsI32 then Instr [| 0x89uy; 0xC0uy |] // mov eax,eax
-            Instr(movRegMemDisp8 Reg.RDX Reg.RDX (int8 displacement))
-            Instr(leaRegSib Reg.RAX Reg.RDX Reg.RAX (int scale))
+            loadAtomTo args.Ctx instance rS2
+            loadAtomTo args.Ctx effective rRes
+            if baseIsI32 then zx32 rRes
+            ins (Masm.load W64 false rS2 (Mem.at rS2 (int displacement)))
+            ins (Masm.lea rRes (Mem.idx rS2 rRes (int scale) 0))
         ])
     | _ -> invalidOp "Invalid Wasm backing-address operands"
 
@@ -131,26 +139,19 @@ let private emitInBoundsCachedCompare baseIsI32 ctx = function
     | [memLen; effective; Lit width]
         when width = 1L || width = 2L || width = 4L || width = 8L ->
         Some (seqList [
-            loadAtomTo ctx memLen Reg.RDX
-            loadAtomTo ctx effective Reg.RCX
-            if baseIsI32 then Instr [| 0x89uy; 0xC9uy |] // mov ecx,ecx
-            Instr(X64.addImmBest Reg.RCX (int32 width))
-            Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-        ])
+                loadAtomTo ctx memLen rS2
+                loadAtomTo ctx effective rS1
+                if baseIsI32 then zx32 rS1
+                ins (Masm.alu Add W64 rS1 rS1 (Imm width))
+              ],
+              CCmp(LeU, W64, rS1, Rg rS2))
     | _ -> invalidOp "Invalid cached Wasm bounds-check operands"
 
 let private emitInBoundsCached baseIsI32 (args: InlineEmitArgs) =
-    emitInBoundsCachedCompare baseIsI32 args.Ctx args.Args
-    |> Option.map (fun compare ->
-        seqList [
-            compare
-            Instr(setbe Reg.RAX)
-            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax,al
-        ])
+    predicateValue (emitInBoundsCachedCompare baseIsI32 args.Ctx args.Args)
 
 let private emitInBoundsCachedBranch baseIsI32 ctx args =
     emitInBoundsCachedCompare baseIsI32 ctx args
-    |> Option.map (fun compare -> compare, Js.Asm.BackendInterface.Cond.CFlagsBelowEqual)
 
 let private inBoundsCached baseIsI32 =
     { checkedInline
@@ -163,10 +164,10 @@ let private emitAddressCached baseIsI32 (args: InlineEmitArgs) =
     match args.Args with
     | [memBase; effective] ->
         Some (seqList [
-            loadAtomTo args.Ctx memBase Reg.RDX
-            loadAtomTo args.Ctx effective Reg.RAX
-            if baseIsI32 then Instr [| 0x89uy; 0xC0uy |] // mov eax,eax
-            Instr(leaRegSib Reg.RAX Reg.RDX Reg.RAX 1)
+            loadAtomTo args.Ctx memBase rS2
+            loadAtomTo args.Ctx effective rRes
+            if baseIsI32 then zx32 rRes
+            ins (Masm.alu Add W64 rRes rS2 (Rg rRes))
         ])
     | _ -> invalidOp "Invalid cached Wasm backing-address operands"
 
@@ -176,17 +177,16 @@ let private addressCached baseIsI32 =
           (emitAddressCached baseIsI32) false with
         IsInlineOnly = (function [_; _] -> true | _ -> false) }
 
+// Fuel: the result register holds the fuel read; a nonzero read is charged
+// (stored back decremented), a zero read is stored back unchanged.
 let private emitChargeFuelCore ctx instance (displacement: int64) =
-    let leaDec = [| 0x48uy; 0x8Duy; 0x48uy; 0xFFuy |] // lea rcx, [rax - 1]
-    let store = movMemDisp8Reg Reg.RDX (int8 displacement) Reg.RCX
-    let skip = [| 0x74uy; byte (leaDec.Length + store.Length) |] // je short +skip
+    let fuel = Mem.at rS2 (int displacement)
     seqList [
-        loadAtomTo ctx instance Reg.RDX
-        Instr(movRegMemDisp8 Reg.RAX Reg.RDX (int8 displacement))
-        Instr(X64.testRegReg Reg.RAX Reg.RAX)
-        Instr skip
-        Instr leaDec
-        Instr store
+        loadAtomTo ctx instance rS2
+        ins (Masm.load W64 false rRes fuel)
+        ins (Masm.alu Sub W64 rS1 rRes (Imm 1L))
+        ins (Masm.select (CTest(false, W64, rRes, Rg rRes)) W64 rS1 rS1 rRes)
+        ins (Masm.store W64 fuel rS1)
     ]
 
 let private emitChargeFuel (args: InlineEmitArgs) =
@@ -194,15 +194,13 @@ let private emitChargeFuel (args: InlineEmitArgs) =
     | [instance; Lit displacement] when displacement >= -128L && displacement <= 127L ->
         Some (seqList [
             emitChargeFuelCore args.Ctx instance displacement
-            Instr(X64.testRegReg Reg.RAX Reg.RAX)
-            Instr [| 0x0Fuy; 0x95uy; 0xC0uy |] // setne al
-            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax, al
+            ins (Masm.setCond (CTest(false, W64, rRes, Rg rRes)) rRes)
         ])
     | _ -> invalidOp "Invalid Wasm fuel-charge operands"
 
 let private emitChargeFuelBranch ctx = function
     | [instance; Lit displacement] when displacement >= -128L && displacement <= 127L ->
-        Some (emitChargeFuelCore ctx instance displacement, Js.Asm.BackendInterface.Cond.CNotZero Reg.RAX)
+        Some (emitChargeFuelCore ctx instance displacement, CTest(false, W64, rRes, Rg rRes))
     | _ -> invalidOp "Invalid Wasm fuel-charge operands"
 
 let private chargeFuelInline : InlineBuiltin =
@@ -274,112 +272,66 @@ let storeBaseBuiltinName widthBytes =
     | 8 -> "wasm_tagged_store_8_base"
     | _ -> invalidArg (nameof widthBytes) "Unsupported tagged Wasm store width"
 
-// SSE2 is always available on x64. The XMM registers are scratch, just like
-// RAX/RCX/RDX in the inline emitter; no live vreg resides in either XMM lane.
-let private packedReg opcode (dst: Xmm) (src: Xmm) =
-    [| 0x66uy; 0x0Fuy; opcode; modrm 0b11 (int dst) (int src) |]
+// ============================================================================
+// Tagged (exported) memory: one 32-bit Smi slot `(byte << 3) | 1` per logical
+// byte, little-endian byte order. Shared with the baseline emitter.
+// ============================================================================
 
-let private shiftWordsLeft (dst: Xmm) (bits: byte) =
-    [| 0x66uy; 0x0Fuy; 0x71uy; modrm 0b11 6 (int dst); bits |]
-let private shiftDwordsRight (dst: Xmm) (bits: byte) =
-    [| 0x66uy; 0x0Fuy; 0x72uy; modrm 0b11 2 (int dst); bits |]
+let private checkTaggedWidth (width: int) =
+    if width <> 1 && width <> 2 && width <> 4 && width <> 8 then
+        invalidArg (nameof width) "Unsupported tagged Wasm width"
 
-let private encodeStoreTail widthBytes =
-    if widthBytes <= 2 then
-        // A narrow store touches precisely its one or two tagged slots.
-        [| for i = 0 to widthBytes - 1 do
-               yield [| 0x0Fuy; 0xB6uy; 0xCAuy |] // movzx ecx,dl
-               yield X64.shlImm Reg.RCX 3
-               yield X64.orImmBest Reg.RCX 1
-               if i = 0 then
-                   yield movMemReg32 Reg.RAX Reg.RCX
-               else
-                   yield movMemDisp8Reg32 Reg.RAX 4y Reg.RCX
-               if i = 0 && widthBytes = 2 then
-                   yield X64.shrImm Reg.RDX 8 |]
-        |> Array.concat
-    else
-        // Form up to eight tagged words together, then widen them to slots.
-        // (255 << 3) + 1 fits in 16 bits. No constant pool or optional ISA.
-        [| yield movqXmmReg Xmm.Xmm0 Reg.RDX
-           yield packedReg 0xEFuy Xmm.Xmm1 Xmm.Xmm1 // pxor: zero
-           yield packedReg 0x60uy Xmm.Xmm0 Xmm.Xmm1 // punpcklbw: u8 -> u16
-           yield shiftWordsLeft Xmm.Xmm0 3uy
-           yield packedReg 0x75uy Xmm.Xmm1 Xmm.Xmm1 // pcmpeqw: all -1
-           yield packedReg 0xF9uy Xmm.Xmm0 Xmm.Xmm1 // psubw: add one to each lane
-           if widthBytes = 8 then
-               // Use xmm1 for the upper lanes without destroying xmm0.
-               // Each dword is [source word : ffff]; discard its low half.
-               yield packedReg 0x69uy Xmm.Xmm1 Xmm.Xmm0 // punpckhwd
-               yield [| 0x66uy; 0x0Fuy; 0x72uy; 0xD1uy; 16uy |] // psrld xmm1,16
-               yield [| 0xF3uy; 0x0Fuy; 0x7Fuy; 0x48uy; 16uy |] // movdqu [rax+16],xmm1
-           yield packedReg 0xEFuy Xmm.Xmm1 Xmm.Xmm1 // zero for u16 -> u32
-           yield packedReg 0x61uy Xmm.Xmm0 Xmm.Xmm1 // punpcklwd
-           // All slots contain Smis. Unaligned stores must cover exactly
-           // the checked range: no GC barrier, no padding written.
-           yield [| 0xF3uy; 0x0Fuy; 0x7Fuy; 0x00uy |] |] // movdqu [rax], xmm0
-        |> Array.concat
+/// dst := the `width` logical bytes at the tagged slots [addr], zero-extended.
+/// `dst`, `addr` and `tmp` must be distinct.
+let taggedLoadBytes (width: int) (addr: Reg) (dst: Reg) (tmp: Reg) : byte[] =
+    checkTaggedWidth width
+    if dst = addr || tmp = addr || tmp = dst then invalidArg (nameof dst) "tagged load registers must differ"
+    Array.concat [
+        yield Masm.load W32 false dst (Mem.at addr 0)
+        yield Masm.alu Shr W32 dst dst (Imm 3L)
+        for i in 1 .. width - 1 do
+            yield Masm.load W32 false tmp (Mem.at addr (4 * i))
+            yield Masm.alu Shr W32 tmp tmp (Imm 3L)
+            yield Masm.alu Shl W64 tmp tmp (Imm(int64 (8 * i)))
+            yield Masm.alu Or W64 dst dst (Rg tmp) ]
 
-let private encodeLoadTail widthBytes =
-    if widthBytes <= 2 then
-        [| if widthBytes = 2 then
-               yield movReg32MemDisp8 Reg.RCX Reg.RAX 4y
-               yield X64.shrImm Reg.RCX 3
-               yield X64.shlImm Reg.RCX 8
-           yield movReg32Mem Reg.RAX Reg.RAX
-           yield X64.shrImm Reg.RAX 3
-           if widthBytes = 2 then
-               yield orRegReg Reg.RAX Reg.RCX |]
-        |> Array.concat
-    else
-        // Each 16-byte load covers exactly four tagged slots. After removing
-        // the Smi tag, signed word packing cannot saturate values 0..255;
-        // unsigned byte packing retains zero bytes and every high byte.
-        [| yield [| 0xF3uy; 0x0Fuy; 0x6Fuy; 0x00uy |] // movdqu xmm0,[rax]
-           yield shiftDwordsRight Xmm.Xmm0 3uy
-           if widthBytes = 8 then
-               yield [| 0xF3uy; 0x0Fuy; 0x6Fuy; 0x48uy; 16uy |] // movdqu xmm1,[rax+16]
-               yield shiftDwordsRight Xmm.Xmm1 3uy
-               yield packedReg 0x6Buy Xmm.Xmm0 Xmm.Xmm1 // packssdw
-           else
-               yield packedReg 0x6Buy Xmm.Xmm0 Xmm.Xmm0
-           yield packedReg 0x67uy Xmm.Xmm0 Xmm.Xmm0 // packuswb
-           if widthBytes = 8 then
-               yield movqRegXmm Reg.RAX Xmm.Xmm0
-           else
-               yield movdReg32Xmm Reg.RAX Xmm.Xmm0 |]
-        |> Array.concat
+/// Store the low `width` bytes of `value` to the tagged slots [addr]. Writes
+/// exactly the `width` checked slots (all Smis: no GC barrier). `value` is
+/// preserved; `tmp` must differ from both.
+let taggedStoreBytes (width: int) (addr: Reg) (value: Reg) (tmp: Reg) : byte[] =
+    checkTaggedWidth width
+    if tmp = addr || tmp = value then invalidArg (nameof tmp) "tagged store registers must differ"
+    Array.concat [
+        for i in 0 .. width - 1 do
+            yield (if i = 0 then Masm.mov W64 tmp value
+                   else Masm.alu Shr W64 tmp value (Imm(int64 (8 * i))))
+            yield Masm.alu And W32 tmp tmp (Imm 0xFFL)
+            yield Masm.alu Shl W32 tmp tmp (Imm 3L)
+            yield Masm.alu Or W32 tmp tmp (Imm 1L)
+            yield Masm.store W32 (Mem.at addr (4 * i)) tmp ]
 
-// Reuse the same immutable instruction bytes from the inline pack and other
-// clients; constructing a tail at each access would allocate during codegen.
-let private loadTails = [| for width in [| 1; 2; 4; 8 |] -> encodeLoadTail width |]
-let private storeTails = [| for width in [| 1; 2; 4; 8 |] -> encodeStoreTail width |]
+let private loadTails = [| for width in [| 1; 2; 4; 8 |] -> taggedLoadBytes width rRes rS2 rS1 |]
+let private storeTails = [| for width in [| 1; 2; 4; 8 |] -> taggedStoreBytes width rRes rS2 rS1 |]
 
-let internal taggedLoadTail (width: int) : byte[] =
-    match width with
-    | 1 -> loadTails.[0]
-    | 2 -> loadTails.[1]
-    | 4 -> loadTails.[2]
-    | 8 -> loadTails.[3]
-    | _ -> invalidArg (nameof width) "Unsupported tagged Wasm load width"
+/// Inline tails: address in the result register; a load leaves the value in
+/// the result register, a store writes the low bytes of R2.
+let private taggedLoadTail (width: int) : byte[] =
+    checkTaggedWidth width
+    Array.append loadTails.[System.Numerics.BitOperations.Log2(uint32 width)] (Masm.mov W64 rRes rS2)
 
-let internal taggedStoreTail (width: int) : byte[] =
-    match width with
-    | 1 -> storeTails.[0]
-    | 2 -> storeTails.[1]
-    | 4 -> storeTails.[2]
-    | 8 -> storeTails.[3]
-    | _ -> invalidArg (nameof width) "Unsupported tagged Wasm store width"
+let private taggedStoreTail (width: int) : byte[] =
+    checkTaggedWidth width
+    storeTails.[System.Numerics.BitOperations.Log2(uint32 width)]
 
 // Called only after the bounds guard. Reload the backing pointer from the
 // instance on each access so memory.grow and imported calls cannot stale it.
 let private emitTaggedAddress baseIsI32 ctx instance effective displacement =
     seqList [
-        loadAtomTo ctx instance Reg.RAX
-        loadAtomTo ctx effective Reg.RCX
-        if baseIsI32 then Instr [| 0x89uy; 0xC9uy |] // mov ecx,ecx
-        Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 displacement))
-        Instr(leaRegSib Reg.RAX Reg.RAX Reg.RCX 4)
+        loadAtomTo ctx instance rRes
+        loadAtomTo ctx effective rS1
+        if baseIsI32 then zx32 rS1
+        ins (Masm.load W64 false rRes (Mem.at rRes (int displacement)))
+        ins (Masm.lea rRes (Mem.idx rRes rS1 4 0))
     ]
 
 let private emitLoad baseIsI32 (tail: byte[]) (args: InlineEmitArgs) =
@@ -394,14 +346,14 @@ let private emitLoad baseIsI32 (tail: byte[]) (args: InlineEmitArgs) =
 let private emitStore baseIsI32 (tail: byte[]) writeResult (args: InlineEmitArgs) =
     match args.Args with
     | [instance; effective; Lit displacement; value] when displacement >= -128L && displacement <= 127L ->
-        // RAX, RCX and RDX are scratch registers, not allocatable vreg homes.
-        // Keep the value in RDX while instance and effective form the address.
+        // R0, R1 and R2 are scratch registers, not allocatable vreg homes.
+        // Keep the value in R2 while instance and effective form the address.
         Some (seqList [
-            yield loadAtomTo args.Ctx value Reg.RDX
+            yield loadAtomTo args.Ctx value rS2
             yield emitTaggedAddress baseIsI32 args.Ctx instance effective displacement
             yield Instr tail
             // Defined raw integer result if a caller retains it.
-            if writeResult then yield Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+            if writeResult then yield ins (Masm.movImm W64 rRes 0L)
         ])
     | _ -> invalidOp "Invalid tagged Wasm store operands"
 
@@ -437,10 +389,10 @@ let private load baseIsI32 widthBytes : InlineBuiltin =
 
 let private emitTaggedAddressCached baseIsI32 ctx memBase effective =
     seqList [
-        loadAtomTo ctx memBase Reg.RAX
-        loadAtomTo ctx effective Reg.RCX
-        if baseIsI32 then Instr [| 0x89uy; 0xC9uy |] // mov ecx,ecx
-        Instr(leaRegSib Reg.RAX Reg.RAX Reg.RCX 4)
+        loadAtomTo ctx memBase rRes
+        loadAtomTo ctx effective rS1
+        if baseIsI32 then zx32 rS1
+        ins (Masm.lea rRes (Mem.idx rRes rS1 4 0))
     ]
 
 let private emitLoadCached baseIsI32 (tail: byte[]) (args: InlineEmitArgs) =
@@ -456,10 +408,10 @@ let private emitStoreCached baseIsI32 (tail: byte[]) writeResult (args: InlineEm
     match args.Args with
     | [memBase; effective; value] ->
         Some (seqList [
-            yield loadAtomTo args.Ctx value Reg.RDX
+            yield loadAtomTo args.Ctx value rS2
             yield emitTaggedAddressCached baseIsI32 args.Ctx memBase effective
             yield Instr tail
-            if writeResult then yield Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+            if writeResult then yield ins (Masm.movImm W64 rRes 0L)
         ])
     | _ -> invalidOp "Invalid cached tagged Wasm store operands"
 
@@ -530,27 +482,20 @@ let private emitInBoundsSharedCompare baseIsI32 ctx = function
         when (width = 1L || width = 2L || width = 4L || width = 8L)
              && displacement >= -128L && displacement <= 127L ->
         Some (seqList [
-            loadAtomTo ctx instance Reg.RDX
-            Instr(movRegMemDisp8 Reg.RDX Reg.RDX (int8 displacement))
-            loadAtomTo ctx effective Reg.RCX
-            if baseIsI32 then Instr [| 0x89uy; 0xC9uy |] // mov ecx,ecx
-            Instr(X64.addImmBest Reg.RCX (int32 width))
-            Instr [| 0x48uy; 0x3Buy; 0x0Auy |] // cmp rcx,[rdx]
-        ])
+                loadAtomTo ctx instance rS2
+                ins (Masm.load W64 false rS2 (Mem.at rS2 (int displacement)))
+                loadAtomTo ctx effective rS1
+                if baseIsI32 then zx32 rS1
+                ins (Masm.alu Add W64 rS1 rS1 (Imm width))
+              ],
+              CCmpMem(LeU, W64, rS1, Mem.at rS2 0))
     | _ -> invalidOp "Invalid shared Wasm bounds-check operands"
 
 let private emitInBoundsShared baseIsI32 (args: InlineEmitArgs) =
-    emitInBoundsSharedCompare baseIsI32 args.Ctx args.Args
-    |> Option.map (fun compare ->
-        seqList [
-            compare
-            Instr(setbe Reg.RAX)
-            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |]
-        ])
+    predicateValue (emitInBoundsSharedCompare baseIsI32 args.Ctx args.Args)
 
 let private emitInBoundsSharedBranch baseIsI32 ctx args =
     emitInBoundsSharedCompare baseIsI32 ctx args
-    |> Option.map (fun compare -> compare, Js.Asm.BackendInterface.Cond.CFlagsBelowEqual)
 
 let private inBoundsShared baseIsI32 =
     { checkedInline
@@ -562,48 +507,57 @@ let private emitSharedMemoryLength (args: InlineEmitArgs) =
     match args.Args with
     | [instance; Lit displacement] when displacement >= -128L && displacement <= 127L ->
         Some (seqList [
-            loadAtomTo args.Ctx instance Reg.RAX
-            Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 displacement))
-            Instr(movRegMem Reg.RAX Reg.RAX)
+            loadAtomTo args.Ctx instance rRes
+            ins (Masm.load W64 false rRes (Mem.at rRes (int displacement)))
+            ins (Masm.atomicLoad W64 rRes (Mem.at rRes 0))
         ])
     | _ -> invalidOp "Invalid shared memory length operands"
 
 let private sharedMemoryLengthInline =
     checkedInline sharedMemoryLengthBuiltinName emitSharedMemoryLength false
 
+/// Registers an inline builtin may borrow if it saves and restores them
+/// itself (JitConvention: preserved by JIT callees, not holding pinned state
+/// LowCodeGen reads inside a primop).
+let private borrowA = Reg.R3
+let private borrowB = Reg.R15
+
+/// Shared memory.grow: a seq-cst compare-exchange loop on the shared length
+/// word. Returns the previous page count, or -1 (u32) when the requested size
+/// passes `maxPages`.
 let private emitSharedMemoryGrow (args: InlineEmitArgs) =
     match args.Args with
     | [instance; delta; Lit maxPages; Lit displacement]
         when maxPages >= 0L && maxPages <= 65536L && displacement >= -128L && displacement <= 127L ->
-        let loopCode = ResizeArray<byte>()
-        let retryAt = loopCode.Count
-        loopCode.AddRange(X64.movRegReg Reg.RDX Reg.RAX)
-        loopCode.AddRange(X64.shrImm Reg.RDX 16)
-        loopCode.AddRange [| 0x48uy; 0x03uy; 0x14uy; 0x24uy |] // add rdx, [rsp]
-        loopCode.AddRange(X64.cmpImmBest Reg.RDX (int32 maxPages))
-        let jaPatch = loopCode.Count
-        loopCode.AddRange [| 0x77uy; 0uy |] // ja fail
-        loopCode.AddRange(X64.shlImm Reg.RDX 16)
-        loopCode.AddRange(lockCmpxchgMemReg 8 Reg.RCX Reg.RDX)
-        let jnzDisp = retryAt - (loopCode.Count + 2)
-        loopCode.AddRange [| 0x75uy; byte (int8 jnzDisp) |]
-        loopCode.AddRange(X64.shrImm Reg.RAX 16)
-        let jmpPatch = loopCode.Count
-        loopCode.AddRange [| 0xEBuy; 0uy |] // jmp done
-        let failAt = loopCode.Count
-        loopCode.AddRange(X64.movImm32 Reg.RAX 0xFFFFFFFFu)
-        let doneAt = loopCode.Count
-        loopCode.AddRange(X64.addImmBest Reg.RSP 8)
-        loopCode.[jaPatch + 1] <- byte (int8 (failAt - (jaPatch + 2)))
-        loopCode.[jmpPatch + 1] <- byte (int8 (doneAt - (jmpPatch + 2)))
+        let lengthWord = Mem.at rS1 0
         Some (seqList [
-            loadAtomTo args.Ctx delta Reg.RAX
-            Instr [| 0x89uy; 0xC0uy |] // mov eax, eax
-            Instr(X64.push Reg.RAX)
-            loadAtomTo args.Ctx instance Reg.RCX
-            Instr(movRegMemDisp8 Reg.RCX Reg.RCX (int8 displacement))
-            Instr(movRegMem Reg.RAX Reg.RCX)
-            Instr(loopCode.ToArray())
+            ins (Masm.push [ borrowA; borrowB ])
+            loadAtomTo args.Ctx delta borrowA
+            loadAtomTo args.Ctx instance rS1
+            zx32 borrowA
+            ins (Masm.load W64 false rS1 (Mem.at rS1 (int displacement)))
+            ins (Masm.atomicLoad W64 rRes lengthWord)
+            local (fun a ->
+                let retry = a.NewLabel()
+                let success = a.NewLabel()
+                let fail = a.NewLabel()
+                let finished = a.NewLabel()
+                a.Bind retry
+                a.Emit(Masm.alu Shr W64 rS2 rRes (Imm 16L))
+                a.Emit(Masm.alu Add W64 rS2 rS2 (Rg borrowA))
+                a.Branch(CCmp(GtU, W64, rS2, Imm maxPages), fail)
+                a.Emit(Masm.alu Shl W64 rS2 rS2 (Imm 16L))
+                a.Emit(Masm.compareExchange W64 borrowB lengthWord rRes rS2)
+                a.Branch(CCmp(Eq, W64, borrowB, Rg rRes), success)
+                a.Emit(Masm.mov W64 rRes borrowB)
+                a.Jump retry
+                a.Bind success
+                a.Emit(Masm.alu Shr W64 rRes rRes (Imm 16L))
+                a.Jump finished
+                a.Bind fail
+                a.Emit(Masm.movImm W32 rRes 0xFFFFFFFFL)
+                a.Bind finished)
+            ins (Masm.pop [ borrowA; borrowB ])
         ])
     | _ -> invalidOp "Invalid shared memory grow operands"
 
@@ -613,54 +567,46 @@ let private sharedMemoryGrowInline =
 let private emitAtomicAlignedTest ctx = function
     | [effective; Lit width] when width = 1L || width = 2L || width = 4L || width = 8L ->
         Some (seqList [
-            loadAtomTo ctx effective Reg.RAX
-            if width > 1L then Instr(andImmBest Reg.RAX (int32 (width - 1L)))
-            else Instr(X64.xorRegReg Reg.RAX Reg.RAX)
-        ])
+                loadAtomTo ctx effective rRes
+                ins (Masm.alu And W64 rRes rRes (Imm(width - 1L)))
+              ],
+              CTest(true, W64, rRes, Rg rRes))
     | _ -> invalidOp "Invalid atomic alignment check operands"
 
 let private emitAtomicAligned (args: InlineEmitArgs) =
-    emitAtomicAlignedTest args.Ctx args.Args
-    |> Option.map (fun test ->
-        seqList [
-            test
-            Instr(sete Reg.RAX)
-            Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |]
-        ])
+    predicateValue (emitAtomicAlignedTest args.Ctx args.Args)
 
 let private emitAtomicAlignedBranch ctx args =
     emitAtomicAlignedTest ctx args
-    |> Option.map (fun test -> test, Js.Asm.BackendInterface.Cond.CZero Reg.RAX)
 
 let private atomicAlignedInline =
     { checkedInline atomicAlignedBuiltinName emitAtomicAligned true with
         EmitBranch = emitAtomicAlignedBranch }
 
 let private atomicFenceInline =
-    { checkedInline atomicFenceBuiltinName (fun _ -> Some(Instr(mfence ()))) false with
+    { checkedInline atomicFenceBuiltinName (fun _ -> Some(ins (Masm.fence ()))) false with
         IsInlineOnly = (function [] -> true | _ -> false) }
 
-let private emitZeroExtendRax widthBytes =
+let private atomicWidth widthBytes =
     match widthBytes with
-    | 1 -> Instr [| 0x0Fuy; 0xB6uy; 0xC0uy |] // movzx eax, al
-    | 2 -> Instr [| 0x0Fuy; 0xB7uy; 0xC0uy |] // movzx eax, ax
-    | 4 -> Instr [| 0x89uy; 0xC0uy |]         // mov eax, eax
-    | _ -> Nil
+    | 1 -> W8
+    | 2 -> W16
+    | 4 -> W32
+    | 8 -> W64
+    | _ -> invalidArg (nameof widthBytes) "Unsupported atomic width"
 
-let private emitLoadPhysToRax widthBytes baseReg =
-    match widthBytes with
-    | 1 -> Instr(movzxRegMemByte Reg.RAX baseReg)
-    | 2 -> Instr(movzxRegMemWord Reg.RAX baseReg)
-    | 4 -> Instr(movReg32Mem Reg.RAX baseReg)
-    | _ -> Instr(movRegMem Reg.RAX baseReg)
+/// Narrow atomic results are zero-extended to the register.
+let private zeroExtendResult widthBytes =
+    if widthBytes < 4 then ins (Masm.extend false (atomicWidth widthBytes) rRes rRes) else Nil
 
 let private atomicLoad widthBytes =
     let emit (args: InlineEmitArgs) =
         match args.Args with
         | [physAddr] ->
             Some (seqList [
-                loadAtomTo args.Ctx physAddr Reg.RCX
-                emitLoadPhysToRax widthBytes Reg.RCX
+                loadAtomTo args.Ctx physAddr rS1
+                ins (Masm.atomicLoad (atomicWidth widthBytes) rRes (Mem.at rS1 0))
+                zeroExtendResult widthBytes
             ])
         | _ -> invalidOp "Invalid atomic load operands"
     checkedInline (atomicLoadBuiltinName widthBytes) emit false
@@ -670,63 +616,32 @@ let private atomicStore widthBytes =
         match args.Args with
         | [physAddr; value] ->
             Some (seqList [
-                loadAtomTo args.Ctx physAddr Reg.RCX
-                loadAtomTo args.Ctx value Reg.RDX
-                Instr(xchgMemReg widthBytes Reg.RCX Reg.RDX)
-                if writeResult then Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                loadAtomTo args.Ctx physAddr rS1
+                loadAtomTo args.Ctx value rS2
+                ins (Masm.atomicStore (atomicWidth widthBytes) (Mem.at rS1 0) rS2)
+                if writeResult then ins (Masm.movImm W64 rRes 0L)
             ])
         | _ -> invalidOp "Invalid atomic store operands"
     { checkedInline (atomicStoreBuiltinName widthBytes) (emit true) false with
         EmitEffectOnly = emit false }
 
 let private atomicRmw (op: AtomicRmwOp) widthBytes =
-    let casLoopBytes opByte =
-        let code = ResizeArray<byte>()
-        let loopAt = code.Count
-        code.AddRange(X64.movRegReg Reg.RDX Reg.RAX)
-        code.AddRange [| 0x48uy; opByte; 0x14uy; 0x24uy |] // op rdx, [rsp]
-        code.AddRange(lockCmpxchgMemReg widthBytes Reg.RCX Reg.RDX)
-        let disp = loopAt - (code.Count + 2)
-        code.AddRange [| 0x75uy; byte (int8 disp) |]
-        code.AddRange(X64.addImmBest Reg.RSP 8)
-        code.ToArray()
+    let aop =
+        match op with
+        | AtomicRmwOp.Add -> AAdd
+        | AtomicRmwOp.Sub -> ASub
+        | AtomicRmwOp.And -> AAnd
+        | AtomicRmwOp.Or -> AOr
+        | AtomicRmwOp.Xor -> AXor
+        | _ -> AXchg
     let emit (args: InlineEmitArgs) =
         match args.Args with
         | [physAddr; value] ->
-            let body =
-                match op with
-                | AtomicRmwOp.Xchg ->
-                    seqList [
-                        Instr(xchgMemReg widthBytes Reg.RCX Reg.RAX)
-                        if widthBytes < 4 then emitZeroExtendRax widthBytes
-                    ]
-                | AtomicRmwOp.Add ->
-                    seqList [
-                        Instr(lockXaddMemReg widthBytes Reg.RCX Reg.RAX)
-                        if widthBytes < 4 then emitZeroExtendRax widthBytes
-                    ]
-                | AtomicRmwOp.Sub ->
-                    seqList [
-                        Instr(if widthBytes = 8 then [| 0x48uy; 0xF7uy; 0xD8uy |] else [| 0xF7uy; 0xD8uy |])
-                        Instr(lockXaddMemReg widthBytes Reg.RCX Reg.RAX)
-                        if widthBytes < 4 then emitZeroExtendRax widthBytes
-                    ]
-                | AtomicRmwOp.And | AtomicRmwOp.Or | AtomicRmwOp.Xor ->
-                    let opByte =
-                        match op with
-                        | AtomicRmwOp.And -> 0x23uy
-                        | AtomicRmwOp.Or -> 0x0Buy
-                        | _ -> 0x33uy
-                    seqList [
-                        Instr(X64.push Reg.RAX)
-                        emitLoadPhysToRax widthBytes Reg.RCX
-                        Instr(casLoopBytes opByte)
-                        if widthBytes < 4 then emitZeroExtendRax widthBytes
-                    ]
             Some (seqList [
-                loadAtomTo args.Ctx physAddr Reg.RCX
-                loadAtomTo args.Ctx value Reg.RAX
-                body
+                loadAtomTo args.Ctx physAddr rS1
+                loadAtomTo args.Ctx value rS2
+                ins (Masm.atomicRmw aop (atomicWidth widthBytes) rRes (Mem.at rS1 0) rS2)
+                zeroExtendResult widthBytes
             ])
         | _ -> invalidOp "Invalid atomic RMW operands"
     checkedInline (atomicRmwBuiltinName op widthBytes) emit false
@@ -735,57 +650,60 @@ let private atomicCmpXchg widthBytes =
     let emit (args: InlineEmitArgs) =
         match args.Args with
         | [physAddr; expected; replacement] ->
+            let w = atomicWidth widthBytes
             Some (seqList [
-                loadAtomTo args.Ctx physAddr Reg.RCX
-                loadAtomTo args.Ctx replacement Reg.RDX
-                loadAtomTo args.Ctx expected Reg.RAX
-                Instr(lockCmpxchgMemReg widthBytes Reg.RCX Reg.RDX)
-                emitZeroExtendRax widthBytes
+                loadAtomTo args.Ctx physAddr rS1
+                loadAtomTo args.Ctx replacement rS2
+                loadAtomTo args.Ctx expected rRes
+                // Only the low `width` bytes of expected take part.
+                if widthBytes < 8 then ins (Masm.extend false w rRes rRes)
+                ins (Masm.push [ borrowA ])
+                ins (Masm.compareExchange w borrowA (Mem.at rS1 0) rRes rS2)
+                ins (Masm.mov W64 rRes borrowA)
+                ins (Masm.pop [ borrowA ])
+                zeroExtendResult widthBytes
             ])
         | _ -> invalidOp "Invalid atomic cmpxchg operands"
     checkedInline (atomicCmpXchgBuiltinName widthBytes) emit false
+
+/// A native call from inline code: fn(a0, a1, a2, a3) where the function
+/// pointer is at [instance + displacement]. The caller's live caller-saved
+/// registers are saved around it; SP is aligned per Abi (`Masm.alignSp`) and
+/// restored from the borrowed callee-saved register. The four argument
+/// values are staged on the stack first, so an operand living in an
+/// argument register is never overwritten before it is read.
+let private emitNativeBridge (args: InlineEmitArgs) (instance: Atom) (displacement: int64) (values: Atom list) =
+    let saved =
+        defaultArg args.CallerSavedRegs [ Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7; Reg.R13 ]
+        |> List.filter (fun r -> r <> rRes && r <> borrowA)
+    let pushed = saved @ [ borrowA ]
+    let staging = Abi.roundStack (8 * values.Length)
+    let shadow = Abi.shadowSpace ()
+    seqList [
+        yield ins (Masm.push pushed)
+        yield ins (Masm.adjustSp -staging)
+        for index, value in List.indexed values do
+            yield loadAtomTo args.Ctx value rRes
+            yield ins (Masm.store W64 (Mem.at Reg.SP (8 * index)) rRes)
+        yield loadAtomTo args.Ctx instance rRes
+        yield ins (Masm.load W64 false rRes (Mem.at rRes (int displacement)))
+        for index in 0 .. values.Length - 1 do
+            yield ins (Masm.load W64 false (Abi.arg index) (Mem.at Reg.SP (8 * index)))
+        yield ins (Masm.adjustSp staging)
+        yield ins (Masm.mov W64 borrowA Reg.SP)
+        yield ins (Masm.alignSp ())
+        if shadow > 0 then yield ins (Masm.adjustSp -shadow)
+        yield ins (Masm.callReg rRes)
+        yield ins (Masm.mov W64 Reg.SP borrowA)
+        if Abi.ret () <> rRes then yield ins (Masm.mov W64 rRes (Abi.ret ()))
+        yield ins (Masm.pop pushed)
+    ]
 
 let private emitAtomicBridge (args: InlineEmitArgs) =
     match args.Args with
     | [instance; op; physAddr; arg1; arg2; Lit displacement]
         when displacement >= -128L && displacement <= 127L ->
-        let saved =
-            defaultArg args.CallerSavedRegs [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.R13]
-        Some (seqList [
-            yield! saved |> List.map (fun reg -> Instr(X64.push reg))
-            yield loadAtomTo args.Ctx arg2 Reg.RAX
-            yield Instr(X64.push Reg.RAX)
-            yield loadAtomTo args.Ctx arg1 Reg.RAX
-            yield Instr(X64.push Reg.RAX)
-            yield loadAtomTo args.Ctx physAddr Reg.RAX
-            yield Instr(X64.push Reg.RAX)
-            yield loadAtomTo args.Ctx op Reg.RAX
-            yield Instr(X64.push Reg.RAX)
-            yield loadAtomTo args.Ctx instance Reg.RAX
-            yield Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 displacement))
-            if System.OperatingSystem.IsWindows() then
-                yield Instr(X64.pop Reg.RCX)
-                yield Instr(X64.pop Reg.RDX)
-                yield Instr(X64.pop Reg.R8)
-                yield Instr(X64.pop Reg.R9)
-            else
-                yield Instr(X64.pop Reg.RDI)
-                yield Instr(X64.pop Reg.RSI)
-                yield Instr(X64.pop Reg.RDX)
-                yield Instr(X64.pop Reg.RCX)
-            // Align RSP to 16 bytes before call while preserving original RSP at [rsp].
-            yield Instr(X64.movRegReg Reg.R11 Reg.RSP)
-            yield Instr(andImmBest Reg.RSP -16)
-            yield Instr(X64.subImmBest Reg.RSP 8)
-            yield Instr(X64.push Reg.R11)
-            if System.OperatingSystem.IsWindows() then
-                yield Instr(X64.subImmBest Reg.RSP 32)
-            yield Instr(X64.callReg Reg.RAX)
-            if System.OperatingSystem.IsWindows() then
-                yield Instr(X64.addImmBest Reg.RSP 32)
-            yield Instr(X64.pop Reg.RSP)
-            yield! saved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-        ])
+        Some (emitNativeBridge args instance displacement [ op; physAddr; arg1; arg2 ])
     | _ -> invalidOp "Invalid atomic bridge operands"
 
 let private atomicBridgeInline =
@@ -795,42 +713,7 @@ let private emitBulkBridge (args: InlineEmitArgs) =
     match args.Args with
     | [instance; opAndIdx; dstAndSrc; len; Lit displacement]
         when displacement >= -128L && displacement <= 127L ->
-        let saved =
-            defaultArg args.CallerSavedRegs [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.R13]
-        Some (seqList [
-            yield! saved |> List.map (fun reg -> Instr(X64.push reg))
-            yield loadAtomTo args.Ctx len Reg.RAX
-            yield Instr(X64.push Reg.RAX)
-            yield loadAtomTo args.Ctx dstAndSrc Reg.RAX
-            yield Instr(X64.push Reg.RAX)
-            yield loadAtomTo args.Ctx opAndIdx Reg.RAX
-            yield Instr(X64.push Reg.RAX)
-            yield loadAtomTo args.Ctx instance Reg.RAX
-            yield Instr(X64.push Reg.RAX)
-            yield Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 displacement))
-            if System.OperatingSystem.IsWindows() then
-                yield Instr(X64.pop Reg.RCX)
-                yield Instr(X64.pop Reg.RDX)
-                yield Instr(X64.pop Reg.R8)
-                yield Instr(X64.pop Reg.R9)
-            else
-                yield Instr(X64.pop Reg.RDI)
-                yield Instr(X64.pop Reg.RSI)
-                yield Instr(X64.pop Reg.RDX)
-                yield Instr(X64.pop Reg.RCX)
-            // Align RSP to 16 bytes before call while preserving original RSP at [rsp].
-            yield Instr(X64.movRegReg Reg.R11 Reg.RSP)
-            yield Instr(andImmBest Reg.RSP -16)
-            yield Instr(X64.subImmBest Reg.RSP 8)
-            yield Instr(X64.push Reg.R11)
-            if System.OperatingSystem.IsWindows() then
-                yield Instr(X64.subImmBest Reg.RSP 32)
-            yield Instr(X64.callReg Reg.RAX)
-            if System.OperatingSystem.IsWindows() then
-                yield Instr(X64.addImmBest Reg.RSP 32)
-            yield Instr(X64.pop Reg.RSP)
-            yield! saved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-        ])
+        Some (emitNativeBridge args instance displacement [ instance; opAndIdx; dstAndSrc; len ])
     | _ -> invalidOp "Invalid bulk bridge operands"
 
 let private bulkBridgeInline =

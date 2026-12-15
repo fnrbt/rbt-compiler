@@ -414,8 +414,8 @@ let private forwarders depth =
         let labels = Dictionary<string,int>()
         labels.Add("entry", 0)
         let func : A.CFunc = { Blocks = blocks; Entry = 0; LabelMap = labels; PlacementRoots = Set.empty }
-        let code, patches, offsets = A.emitWithAddrPatches (backend()) func
-        expect "unexpected forwarder relocation or entry offset" (patches.IsEmpty && offsets.["entry"] = 0)
+        let code, sites, offsets = A.emitWithSites (backend()) func
+        expect "unexpected forwarder relocation or entry offset" (sites.IsEmpty && offsets.["entry"] = 0)
         code
     expect "acyclic path must fold to ret" (emit false = [|0xC3uy|])
     expect "cycle must fold to backward self jump" (emit true = [|0xEBuy; 0xFEuy|])
@@ -435,7 +435,7 @@ let private nativeCatch structured depth =
     let bytes =
         if structured then LowCodeGen.compileProgramToBytes (backend()) builtins program true
         else
-            let bytes, _, _ = LowCodeGen.compileProgramToBytesWithLabels (backend()) builtins program true
+            let bytes, _, _ = LowCodeGen.compileProgramToBytesWithSites (backend()) builtins program true
             bytes
     boundary (if structured then "structured native emission" else "primary native emission")
     // AddrPatch slots already hold their full-width target. The optional rel32

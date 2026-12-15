@@ -21,7 +21,7 @@ per target decides *how*.
 emitters (LowCodeGen, FSharpCodeGen, js/Compile, BaselineV4, wasm/Baseline*)
    │  Machine types, Masm.* ops, Asm (labels), Abi roles, StructuredAsm (S trees)
    ▼
-IMasm  (compiler/Asm/BackendInterface.fs) ── X64Masm   (on Encoding.fs / X64Codec.fs)
+IMasm  (compiler/Asm/BackendInterface.fs) ── X64Masm   (own private x64 encoder)
                                           └─ Arm64Masm (on Arm64Asm.fs)
 ```
 
@@ -29,13 +29,13 @@ IMasm  (compiler/Asm/BackendInterface.fs) ── X64Masm   (on Encoding.fs / X64
 |---|---|
 | `Machine.fs` | abstract `Reg` (R0..R15, SP, FP), `FReg`, `Width`, `Prec`, `Mem`, `Operand`, op enums, `Cmp`/`FCmp`, `TruncMode` |
 | `Abi.fs` | per-target register file (abstract→physical), native call convention roles, stack granule |
-| `BackendInterface.fs` | `Cond` (fused conditions), `Site`/`SiteKind`, `IMasm`; legacy `IBackend` |
+| `BackendInterface.fs` | `Cond` (fused conditions), `Site`/`SiteKind`, `IMasm`; `IBackend` (thin handle: `Backend.current ()`) |
 | `Masm.fs` | `Masm.current ()`, lowercase op shorthands, `Asm` label-based emitter, `ExternalSite` |
 | `X64Masm.fs`, `Arm64Masm.fs` | the two backends |
-| `Encoding.fs`, `X64Codec.fs` | x64 encoder library — **backend-private** |
+| `Encoding.fs` | `CodeBuffer` (plain byte buffer); last `rex`/`modrm` helpers go with Jit's legacy AddrPatch writer |
 | `Arm64Asm.fs` | raw A64 encoder library (clang-verified) — **backend-private** |
 
-**Rule: emitters never open `Js.Asm.Encoding`, `Js.Asm.X64Codec` or
+**Rule: emitters never use x64 encoder helpers or
 `Js.Asm.Arm64Asm`, never write byte literals, never compute a displacement or
 an instruction length.** When migration is complete those modules become
 `internal` to the backends.
@@ -152,8 +152,10 @@ See the member docs in `BackendInterface.fs`; the contract in brief:
   Masm/`PatchSite`, write through `JitCompiler`'s patch API (aligned words +
   I-cache flush on A64). `IMasm.InstrAlign` = 4 on A64: every code start,
   padding and embedded datum keeps that alignment.
-* `CodePatch.fs` (x64-style rel32 helpers) is superseded by `PatchSite`;
-  removed once Jit.fs stops using it.
+* `CodePatch.fs`, `X64Codec.fs`, `BinaryWriter.fs` and `Encoding.X64` are
+  deleted; `StructuredAsm.emitWithAddrPatches`/`AddrPatch` and
+  `JitCompiler.WriteCode(Slice)WithPatches` remain only until their last
+  callers move to `emitWithSites`/`WriteCodeWithSites`.
 
 ## Cleanups this boundary requires (part of every migration)
 

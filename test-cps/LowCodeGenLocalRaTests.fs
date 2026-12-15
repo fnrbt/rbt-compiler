@@ -56,7 +56,7 @@ let private compileLabels main =
     Js.Program.ensureJitInitialized() |> ignore
     let backend = X64Backend() :> IBackend
     let (_, _, labels) =
-        Js.IR.LowCodeGen.compileProgramToBytesWithLabels
+        Js.IR.LowCodeGen.compileProgramToBytesWithSites
             backend
             (Js.Compile.Compile.getBuiltinRegistry())
             (program main)
@@ -277,15 +277,17 @@ let private testLiteralShiftsUseImmediateEncoding () =
     let run = runLowProgram name prog
     let code = compileLowProgramBytes prog
     requireEq name 14L run.Result
-    require
-        (containsBytes [| 0x48uy; 0xC1uy; 0xE0uy; 0x03uy |] code)
-        (sprintf "%s: expected SHL r64, imm8 encoding" name)
-    require
-        (containsBytes [| 0x48uy; 0xC1uy; 0xF8uy; 0x01uy |] code)
-        (sprintf "%s: expected SAR r64, imm8 encoding" name)
-    require
-        (containsBytes [| 0x48uy; 0xC1uy; 0xE8uy; 0x01uy |] code)
-        (sprintf "%s: expected SHR r64, imm8 encoding" name)
+    // Encoding checks: x64 only.
+    if Js.Asm.Target.current = Js.Asm.Target.X64 then
+        require
+            (containsBytes [| 0x48uy; 0xC1uy; 0xE0uy; 0x03uy |] code)
+            (sprintf "%s: expected SHL r64, imm8 encoding" name)
+        require
+            (containsBytes [| 0x48uy; 0xC1uy; 0xF8uy; 0x01uy |] code)
+            (sprintf "%s: expected SAR r64, imm8 encoding" name)
+        require
+            (containsBytes [| 0x48uy; 0xC1uy; 0xE8uy; 0x01uy |] code)
+            (sprintf "%s: expected SHR r64, imm8 encoding" name)
     printfn
         "  [local-ra] %-34s ok result=%d code=%d"
         name
@@ -341,7 +343,10 @@ let private testW32LiteralArithmetic () =
                     LetPrim(ri 1, LowOp op, [Vreg (ri 0); Lit literal], Return(Vreg (ri 1)))))
         |> compileLowProgramBytes
     require (containsBytes [| 0x83uy; 0xC0uy; 0x80uy |] (codeFor (IAdd W32) -128L)) "add32: expected sign-extended imm8"
-    require (containsBytes [| 0x25uy; 0xFFuy; 0uy; 0uy; 0uy |] (codeFor (IAnd W32) 255L)) "and32: expected accumulator imm32 for 255"
+    // and eax, 255: the accumulator short form (25 id) or the general 81 /4 id.
+    let and255 = codeFor (IAnd W32) 255L
+    require (containsBytes [| 0x25uy; 0xFFuy; 0uy; 0uy; 0uy |] and255 || containsBytes [| 0x81uy; 0xE0uy; 0xFFuy; 0uy; 0uy; 0uy |] and255)
+        "and32: expected a 32-bit and with imm32 255"
     require (containsBytes [| 0x6Buy; 0xC0uy; 0xFDuy |] (codeFor (IMul W32) -3L)) "imul32: expected sign-extended imm8"
     printfn "  [local-ra] %-34s ok cases=%d" "w32-literal-arithmetic" cases.Length
 
@@ -771,7 +776,7 @@ let private testColoredJoinSpills () =
     requireEq name expected run
     require (gcDelta > 0L) (sprintf "%s: expected a collection" name)
     let mutable largest = 0
-    Js.IR.LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes
+    Js.IR.LowCodeGen.compileProgramToBytesWithSitesAndFrameSizes
         (X64Backend() :> IBackend) (Js.Compile.Compile.getBuiltinRegistry()) prog true
         (ValueSome (fun size -> largest <- max largest size)) |> ignore
     require (largest <= 512) (sprintf "%s: disjoint parameters reserved a %d-byte frame" name largest)

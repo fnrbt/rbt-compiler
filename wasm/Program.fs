@@ -4340,9 +4340,9 @@ let private testBulkMemoryAndTruncSat () =
     bothTiers "trunc_sat" truncSatMod (fun tier compiled ->
         use inst = compiled.Instantiate()
         let checkI32 fn idx arg (expected: int32) =
-            assertEqual (sprintf "%s %s(%d)" tier fn idx) (int64 expected) (inst.Invoke(idx, [| arg |]))
+            assertEqual (sprintf "%s %s(%d) bits=0x%x" tier fn idx arg) (int64 expected) (inst.Invoke(idx, [| arg |]))
         let checkI64 fn idx arg (expected: int64) =
-            assertEqual (sprintf "%s %s(%d)" tier fn idx) expected (inst.Invoke(idx, [| arg |]))
+            assertEqual (sprintf "%s %s(%d) bits=0x%x" tier fn idx arg) expected (inst.Invoke(idx, [| arg |]))
 
         // i32.trunc_sat_f32_s
         for x, exp in [
@@ -4535,6 +4535,37 @@ let private testBulkMemoryAndTruncSat () =
             assertEqual "fiddle baseline tier" "baseline" compiled.CompilationTier)
         printfn "PASS fiddle-module.wasm validated & baseline-compiled (%d funcs, %d data segments)"
             ast.Functions.Length ast.Data.Length
+
+/// i64.and with masks outside the signed 32-bit immediate range (u32 zero
+/// extension, the f64 sign bit): every tier must keep all 64 mask bits.
+let private testWideMasks () =
+    let sleb (value: int64) =
+        let mutable v = value
+        let mutable more = true
+        [ while more do
+            let b = byte (v &&& 0x7FL)
+            v <- v >>> 7
+            if (v = 0L && b &&& 0x40uy = 0uy) || (v = -1L && b &&& 0x40uy <> 0uy) then
+                more <- false
+                yield b
+            else yield b ||| 0x80uy ]
+    let masks = [ 0xFFFFFFFFL; Int64.MinValue; Int64.MaxValue; 0x100000000L; 0x80000000L ]
+    for mask in masks do
+        let bytes =
+            binary [ ([0x7euy], [0x7euy]) ] [0] false "and" 0
+                [ [ 0x20uy; 0uy; 0x42uy ] @ sleb mask @ [ 0x83uy ] ]
+        let validated =
+            match WasmEngine.Validation.validate bytes with
+            | Ok m -> m
+            | Error e -> failwithf "wide masks: invalid fixture: %A" e
+        for tier in [ "cps"; "baseline" ] do
+            withTier tier (fun () ->
+                use compiled = new WasmCompile.CompiledModule(validated)
+                use inst = compiled.Instantiate()
+                for x in [ -1L; 0xC1E0000000000000L; 0x123456789ABCDEF0L; 0L ] do
+                    assertEqual (sprintf "%s and(0x%x, 0x%x)" tier x mask) (x &&& mask)
+                        (inst.Invoke(0, [| x |])))
+    printfn "PASS i64.and wide masks"
 
 let testExecution() =
     let i32 = 0x7fuy
@@ -5176,6 +5207,7 @@ let testExecution() =
     finally
         Marshal.FreeHGlobal context
         WasmCompile.freeRuntime runtime
+    testWideMasks()
     testBulkMemoryAndTruncSat()
     testAdmissionLimits()
     // Last: it forces WASM_TIER per compilation and restores the environment.

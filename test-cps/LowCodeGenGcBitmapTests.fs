@@ -127,7 +127,7 @@ let private compileLowProgramBytes prog =
 let private compileLowProgramWithLabels prog =
     Js.Program.ensureJitInitialized() |> ignore
     let backend = X64Backend() :> IBackend
-    Js.IR.LowCodeGen.compileProgramToBytesWithLabels
+    Js.IR.LowCodeGen.compileProgramToBytesWithSites
         backend
         (Js.Compile.Compile.getBuiltinRegistry())
         prog
@@ -760,11 +760,7 @@ let private testSharedGcTrampolineHelperShape () =
         (sprintf "%s: missing shared helper label" name)
     let gcCallSlots =
         patches
-        |> List.filter (fun patch ->
-            patch.Target = gcAddr &&
-            match patch.Kind with
-            | Js.Asm.StructuredAsm.CallRaxSlot -> true
-            | _ -> false)
+        |> List.filter (fun (site: Js.Asm.Masm.ExternalSite) -> site.Target = gcAddr)
         |> List.length
     require (gcCallSlots = 1)
         (sprintf "%s: expected one shared GC trampoline call slot, got %d" name gcCallSlots)
@@ -781,12 +777,14 @@ let private testCompactBitmapFramePushShape () =
     let code = compileLowProgramBytes (program main)
     let oldSubFrameHeader = [| 0x48uy; 0x83uy; 0xECuy; 0x38uy |]
     let pushRbpThenBitmapSentinel = [| 0x55uy; 0x6Auy; 0xFFuy |]
-    require
-        (not (containsBytes oldSubFrameHeader code))
-        (sprintf "%s: bitmap frame still uses sub+store header construction" name)
-    require
-        (containsBytes pushRbpThenBitmapSentinel code)
-        (sprintf "%s: expected push-built bitmap frame header shape" name)
+    // Encoding checks: x64 only.
+    if Js.Asm.Target.current = Js.Asm.Target.X64 then
+        require
+            (not (containsBytes oldSubFrameHeader code))
+            (sprintf "%s: bitmap frame still uses sub+store header construction" name)
+        require
+            (containsBytes pushRbpThenBitmapSentinel code)
+            (sprintf "%s: expected push-built bitmap frame header shape" name)
     printfn "  [gc-bitmap] %-34s ok code=%d" name code.Length
 
 let private testAllocationSlowPathLiveCallerSaves () =

@@ -41,6 +41,7 @@
 
     <!-- CodeGen: HighLang → machine code -->
     <Compile Include="CodeGen\JitConvention.fs" />
+    <Compile Include="CodeGen\HeapCodegen.fs" />
     <Compile Include="CodeGen\LowCodeGen.fs" />
 
     <!-- QuoteLang: F# quotations support -->

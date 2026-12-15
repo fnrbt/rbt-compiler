@@ -374,7 +374,7 @@ let private testQuoteLangTransitiveHelperCaptures () =
                 else JsHeap.get result (JsHeap.nameLiteral "payload")
             @>
     let jit = Js.Program.ensureJitInitialized ()
-    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let backend = Js.Asm.Backend.current ()
     // The full compiler configures and patches function-table entries used by
     // closure calls; the LowIR-only test compiler does neither.
     let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
@@ -404,7 +404,7 @@ let private testNestedLateBoxCapture () =
                     // identifier that states its kind.
                     HL.Let([read], HL.PlainClosureCall(HL.Var callback, []), HL.Var read)))
         let jit = Js.Program.ensureJitInitialized ()
-        let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+        let backend = Js.Asm.Backend.current ()
         let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
         let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
         let result = Js.Compile.Compile.runWithHeapNamed "cps-nested-late-box-capture" fn
@@ -508,7 +508,7 @@ let private testNestedClassicScriptEntry () =
             JsHeap.int checks
         @>
     let main = compileQuotation quotation
-    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let backend = Js.Asm.Backend.current ()
     let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
     let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
     let result = Js.Compile.Compile.runWithHeapNamed "cps-classic-script-nested-entry" fn
@@ -641,7 +641,7 @@ let private testCurrentStackModuleEntry () =
                         ||| (if reused then 512L else 0L))
         @>
     let main = compileQuotation quotation
-    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let backend = Js.Asm.Backend.current ()
     let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
     let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
     let result = Js.Compile.Compile.runWithHeapNamed "cps-module-current-stack-entry" fn
@@ -700,7 +700,7 @@ let private testHlLiteralsAcrossWorldResets () =
                             JsHeap.int (Js.QuoteLang.QuoteLang.Arr.length array)
                         else JsHeap.int -1L
                     @>
-                let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+                let backend = Js.Asm.Backend.current ()
                 let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
                 let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
                 let result = Js.Compile.Compile.runWithHeapNamed "cps-old-allocation-after-reset" fn

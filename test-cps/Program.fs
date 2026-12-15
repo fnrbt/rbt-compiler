@@ -1,28 +1,37 @@
 /// CPS Pipeline Test Runner
 module TestCps.Program
 
+/// Run one test group; an exception counts as a failure of that group only.
+let private guard (name: string) (run: unit -> int) =
+    try run ()
+    with ex ->
+        printfn "  FAIL: %s crashed: %s" name (ex.ToString())
+        1
+
 let private runTests () =
     // These tests exercise the generic backend together with the F# language pack
     // (F# aggregates, F# LowIR passes, raw-f64 boxes), so install it up front.
     Js.Runtime.FSharpRuntimeBuiltins.install ()
-    let cfgAssemblyFailures = TestCps.CfgAssemblyTests.runAll ()
-    let cpsEmitFailures = TestCps.CpsEmitTests.runAll ()
-    let structuredAsmFailures = TestCps.StructuredAsmTests.runAll ()
-    let gcBitmapFailures = TestCps.LowCodeGenGcBitmapTests.runAll ()
-    let safepointPassFailures = TestCps.LowCodeGenSafepointPassTests.runAll ()
-    let stringBuiltinFailures = TestCps.LowCodeGenStringBuiltinTests.runAll ()
-    let fsharpAggregateFailures = TestCps.LowCodeGenFSharpAggregateTests.runAll ()
-    let arrayBuiltinFailures = TestCps.LowCodeGenArrayBuiltinTests.runAll ()
-    let localRaFailures = TestCps.LowCodeGenLocalRaTests.runAll ()
-    let highLangScopeFailures = TestCps.HighLangScopeTests.runAll ()
-    let highLangOptimizeFailures = TestCps.HighLangOptimizeTests.runAll ()
-    let lowIROptimizeFailures = TestCps.LowIROptimizeTests.runAll ()
-    let cpsOptimizeFailures = TestCps.CpsOptimizeTests.runAll ()
-    let linearCpsOptimizeFailures = TestCps.LinearCpsOptimizeTests.runAll ()
-    let ssaFailures = TestCps.SsaDeadPhiTests.runAll ()
-    let rawFloatBoxFailures = TestCps.ClosureConvertRawFloatTests.runAll ()
-    let funConvFailures = TestCps.FunConvTests.runAll ()
-    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 then 0 else 1
+    let cfgAssemblyFailures = guard "CfgAssemblyTests" TestCps.CfgAssemblyTests.runAll
+    let cpsEmitFailures = guard "CpsEmitTests" TestCps.CpsEmitTests.runAll
+    let structuredAsmFailures = guard "StructuredAsmTests" TestCps.StructuredAsmTests.runAll
+    let gcBitmapFailures = guard "LowCodeGenGcBitmapTests" TestCps.LowCodeGenGcBitmapTests.runAll
+    let safepointPassFailures = guard "LowCodeGenSafepointPassTests" TestCps.LowCodeGenSafepointPassTests.runAll
+    let stringBuiltinFailures = guard "LowCodeGenStringBuiltinTests" TestCps.LowCodeGenStringBuiltinTests.runAll
+    let fsharpAggregateFailures = guard "LowCodeGenFSharpAggregateTests" TestCps.LowCodeGenFSharpAggregateTests.runAll
+    let arrayBuiltinFailures = guard "LowCodeGenArrayBuiltinTests" TestCps.LowCodeGenArrayBuiltinTests.runAll
+    let localRaFailures = guard "LowCodeGenLocalRaTests" TestCps.LowCodeGenLocalRaTests.runAll
+    let highLangScopeFailures = guard "HighLangScopeTests" TestCps.HighLangScopeTests.runAll
+    let highLangOptimizeFailures = guard "HighLangOptimizeTests" TestCps.HighLangOptimizeTests.runAll
+    let lowIROptimizeFailures = guard "LowIROptimizeTests" TestCps.LowIROptimizeTests.runAll
+    let cpsOptimizeFailures = guard "CpsOptimizeTests" TestCps.CpsOptimizeTests.runAll
+    let linearCpsOptimizeFailures = guard "LinearCpsOptimizeTests" TestCps.LinearCpsOptimizeTests.runAll
+    let ssaFailures = guard "SsaDeadPhiTests" TestCps.SsaDeadPhiTests.runAll
+    let rawFloatBoxFailures = guard "ClosureConvertRawFloatTests" TestCps.ClosureConvertRawFloatTests.runAll
+    let funConvFailures = guard "FunConvTests" TestCps.FunConvTests.runAll
+    let masmFailures = guard "MasmTests" TestCps.MasmTests.runAll
+    let arm64EncodingFailures = guard "Arm64EncodingTests" TestCps.Arm64EncodingTests.runAll
+    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 then 0 else 1
 
 [<EntryPoint>]
 let main args =
@@ -32,6 +41,8 @@ let main args =
     elif args.Length = 2 && args.[0] = "--compiler-stack-test" then
         TestCps.CompilerStackTests.runIsolated (int args.[1])
         0
+    elif args = [| "--masm-test" |] then
+        TestCps.MasmTests.runAll ()
     elif args = [| "--lowir-optimize-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
         TestCps.LowIROptimizeTests.runAll ()

@@ -29,7 +29,10 @@ type Cond =
     | CSubOverflows of Width * dst: Reg * a: Reg * b: Operand
     /// dst := a * b (low half); true when the signed result does not fit the width.
     | CMulOverflows of Width * dst: Reg * a: Reg * b: Operand
-    // ---- shorthands (64-bit unless suffixed 32) ----
+    // ---- shorthands ----
+    // CEqual..CAbove: 64-bit register compares. CEqual32..CAbove32: 32-bit
+    // register compares. CxxxImm32: 64-BIT compare of the register against a
+    // sign-extended 32-bit immediate ("Imm32" names the immediate, not the width).
     | CZero of Reg          // reg == 0
     | CNotZero of Reg       // reg != 0
     | CEqual of Reg * Reg
@@ -50,10 +53,6 @@ type Cond =
     | CGreaterImm32 of Reg * int32
     | CBelowImm32 of Reg * int32
     | CAboveImm32 of Reg * int32
-    /// LEGACY, x64-only: branch on flags left by a preceding instruction.
-    /// Not supported by any other backend; to be removed by the wasm migration
-    /// (WasmPack.fs). Do not use.
-    | CFlagsBelowEqual
 
 module Cond =
     /// Rewrite shorthands into general forms.
@@ -73,12 +72,12 @@ module Cond =
         | CGreater32(a, b) -> CCmp(Gt, W32, a, Rg b)
         | CBelow32(a, b) -> CCmp(LtU, W32, a, Rg b)
         | CAbove32(a, b) -> CCmp(GtU, W32, a, Rg b)
-        | CEqualImm32(r, i) -> CCmp(Eq, W32, r, Imm(int64 i))
-        | CNotEqualImm32(r, i) -> CCmp(Ne, W32, r, Imm(int64 i))
-        | CLessImm32(r, i) -> CCmp(Lt, W32, r, Imm(int64 i))
-        | CGreaterImm32(r, i) -> CCmp(Gt, W32, r, Imm(int64 i))
-        | CBelowImm32(r, i) -> CCmp(LtU, W32, r, Imm(int64 i))
-        | CAboveImm32(r, i) -> CCmp(GtU, W32, r, Imm(int64 i))
+        | CEqualImm32(r, i) -> CCmp(Eq, W64, r, Imm(int64 i))
+        | CNotEqualImm32(r, i) -> CCmp(Ne, W64, r, Imm(int64 i))
+        | CLessImm32(r, i) -> CCmp(Lt, W64, r, Imm(int64 i))
+        | CGreaterImm32(r, i) -> CCmp(Gt, W64, r, Imm(int64 i))
+        | CBelowImm32(r, i) -> CCmp(LtU, W64, r, Imm(int64 i))
+        | CAboveImm32(r, i) -> CCmp(GtU, W64, r, Imm(int64 i))
         | other -> other
 
     /// The condition that is true exactly when `c` is false. Overflow
@@ -90,7 +89,7 @@ module Cond =
         | CCmpMem(cmp, w, a, m) -> CCmpMem(Cmp.negate cmp, w, a, m)
         | CTest(z, w, a, b) -> CTest(not z, w, a, b)
         | CFloat(f, p, a, b) -> CFloat(FCmp.negate f, p, a, b)
-        | CAddOverflows _ | CSubOverflows _ | CMulOverflows _ | CFlagsBelowEqual ->
+        | CAddOverflows _ | CSubOverflows _ | CMulOverflows _ ->
             invalidArg "c" "overflow / flags conditions cannot be negated"
         | other -> other
 
@@ -274,42 +273,12 @@ type IMasm =
     abstract FillBytes: dstPtr: Reg * value: Reg * count: Reg -> byte[]
 
 // ============================================================================
-// Legacy structured-assembly backend handle (StructuredAsm). Being replaced by
-// IMasm; implementations must be target-driven (Backend.current ()).
+// Structured-assembly backend handle (StructuredAsm). Target-driven: the one
+// implementation (`Backend.MasmBackend`) wraps the target's IMasm; obtain it
+// with `Backend.current ()`. All encoding goes through IMasm.
 // ============================================================================
 
-/// Backend for a specific architecture
-/// Only handles control flow encoding - instruction bytes come from caller
+/// Backend handle passed through the code generators to StructuredAsm.
 type IBackend =
-    /// Name of the backend (e.g., "x86-64", "ARM64")
+    /// Name of the backend's target (the IMasm name, e.g. "x64").
     abstract member Name : string
-
-    /// Encode condition test (TEST or CMP instruction)
-    abstract member EncodeCondTest : Cond -> byte[]
-
-    /// Encode conditional jump with rel32 offset
-    abstract member EncodeJccRel32 : Cond -> int32 -> byte[]
-
-    /// Encode conditional jump with rel8 offset
-    abstract member EncodeJccRel8 : Cond -> int8 -> byte[]
-
-    /// Encode unconditional jump with rel32 offset
-    abstract member EncodeJmpRel32 : int32 -> byte[]
-
-    /// Encode unconditional jump with rel8 offset
-    abstract member EncodeJmpRel8 : int8 -> byte[]
-
-    /// Encode return instruction
-    abstract member EncodeRet : unit -> byte[]
-
-    /// Size of Jcc rel32 instruction (for patching)
-    abstract member JccRel32Size : int
-
-    /// Size of Jcc rel8 instruction (for patching)
-    abstract member JccRel8Size : int
-
-    /// Size of Jmp rel32 instruction (for patching)
-    abstract member JmpRel32Size : int
-
-    /// Size of Jmp rel8 instruction (for patching)
-    abstract member JmpRel8Size : int

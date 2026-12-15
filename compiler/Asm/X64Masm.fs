@@ -257,7 +257,12 @@ let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: R
         | Imm i ->
             if not (bigImm i) then
                 if dst <> a then movRR e w dst a
-                aluRI e w ext (Rm.R(ri dst)) i
+                let v = if w = W32 then int64 (int32 i) else i
+                if w = W32 && dst = RAX && not (fits8 v) then
+                    // accumulator form (05/0D/25/2D/35 id), as the emitters' aluEaxImm
+                    e.Byte(opc + 4)
+                    e.I32(int v)
+                else aluRI e w ext (Rm.R(ri dst)) i
             elif dst = RSP then invalidArg "b" "X64Masm.Alu: SP adjustment beyond 32 bits"
             elif dst <> a && commut then
                 movabs e dst (uint64 i)
@@ -429,7 +434,6 @@ let private condTest (e: E) (c: Cond) : CC =
     | CMulOverflows(w, d, a, b) ->
         alu e true Mul w d a b
         CC.Simple 0x0
-    | CFlagsBelowEqual -> CC.Simple 0x6
     | other -> failwithf "X64Masm: unnormalized condition %A" other
 
 /// Jump to internal label `l` when the tested condition holds.

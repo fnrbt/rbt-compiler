@@ -38,6 +38,8 @@
     <Compile Include="QuoteStackChecks.fs" />
     <Compile Include="ParserNestedStackChecks.fs" />
     <Compile Include="CompilerStackTests.fs" />
+    <Compile Include="MasmTests.fs" />
+    <Compile Include="Arm64EncodingTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

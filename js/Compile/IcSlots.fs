@@ -8,9 +8,6 @@ module Js.Compile.IcSlots
 open System.Runtime.InteropServices
 open Js.Runtime.Context
 
-[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
-extern nativeint private icArenaMmap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
-
 /// Allocates polymorphic IC data slots in a chunked bump arena.
 /// Absolute addresses are baked into compiled code, so the arena base must never move.
 /// Keep IC data in one contiguous native reservation so runtime bounds checks and GC
@@ -21,7 +18,9 @@ type ICDataAllocator() =
     let arenaSlots = int (arenaReservationSize / int64 slotSize)
 
     let arenaBase =
-        let p = icArenaMmap(nativeint 0, unativeint arenaReservationSize, 1 ||| 2, 0x02 ||| 0x20, -1, 0L)
+        let flags =
+            Js.Asm.Memory.Unix.MAP_PRIVATE ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG
+        let p = Js.Asm.Memory.Unix.mmap(nativeint 0, unativeint arenaReservationSize, 1 ||| 2, flags, -1, 0L)
         if p = nativeint -1 then
             failwithf "IC arena mmap failed: %d" (Marshal.GetLastWin32Error())
         // Touch only the currently-used slot pages; the rest stays virtual.

@@ -1,5 +1,5 @@
 /// WASM Compiler - Main compilation pipeline
-/// WASM binary -> Parse -> IR -> LinearCPS -> LowIR -> x64
+/// WASM binary -> Parse -> IR -> LinearCPS -> LowIR -> machine code (Masm)
 module WasmEngine.Compile
 
 // Bounded per-invocation Wasm argument and trap slots live on the managed stack.
@@ -10,9 +10,7 @@ open System.IO
 open System.Security.Cryptography
 open System.Runtime.InteropServices
 open Microsoft.FSharp.NativeInterop
-open Js.Asm.Encoding
-open Js.Asm.X64Codec
-open Js.Asm.Backend
+open Js.Asm
 open Js.Asm.BackendInterface
 open Js.Asm.Jit
 open WasmEngine.Parser
@@ -21,6 +19,8 @@ open WasmEngine.Validation
 open WasmEngine.WasmIR
 open WasmEngine.TierUp
 open Js.IR.Types
+// After Js.IR.Types: W32/W64 in emitted code are machine widths.
+open Js.Asm.Machine
 module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
 module LowIR = Js.IR.LowIR
@@ -123,14 +123,6 @@ let private HostStackReserveBytes = 2L * 1024L * 1024L
 let private MaxCallDepth = 200000L
 
 module private StackNative =
-    [<DllImport("libc", EntryPoint = "pthread_self")>]
-    extern unativeint pthreadSelf()
-    [<DllImport("libc", EntryPoint = "pthread_getattr_np")>]
-    extern int pthreadGetattr(unativeint thread, nativeint attr)
-    [<DllImport("libc", EntryPoint = "pthread_attr_getstack")>]
-    extern int pthreadAttrGetstack(nativeint attr, nativeint& address, unativeint& size)
-    [<DllImport("libc", EntryPoint = "pthread_attr_destroy")>]
-    extern int pthreadAttrDestroy(nativeint attr)
     [<DllImport("kernel32", EntryPoint = "GetCurrentThreadStackLimits")>]
     extern void getCurrentThreadStackLimits(nativeint& low, nativeint& high)
 
@@ -141,24 +133,15 @@ type private ThreadStack =
     static val mutable private low: nativeint
     static member private Query() =
         try
-            if OperatingSystem.IsLinux() then
-                // pthread_attr_t is 56 bytes on x86-64 glibc; allocate more.
-                let attr = Marshal.AllocHGlobal 256
-                try
-                    if StackNative.pthreadGetattr(StackNative.pthreadSelf(), attr) <> 0 then -1n
-                    else
-                        try
-                            let mutable address = 0n
-                            let mutable size = 0un
-                            if StackNative.pthreadAttrGetstack(attr, &address, &size) = 0 then address else -1n
-                        finally StackNative.pthreadAttrDestroy attr |> ignore
-                finally Marshal.FreeHGlobal attr
-            elif OperatingSystem.IsWindows() then
+            if OperatingSystem.IsWindows() then
                 let mutable low = 0n
                 let mutable high = 0n
                 StackNative.getCurrentThreadStackLimits(&low, &high)
                 low
-            else -1n
+            else
+                match Js.Asm.Memory.ThreadStack.bounds () with
+                | 0L, _ -> -1n
+                | low, _ -> nativeint low
         with _ -> -1n
     /// The lowest usable address of this thread's stack, or -1 when unknown.
     static member Low =
@@ -166,14 +149,17 @@ type private ThreadStack =
         ThreadStack.low
 
 /// How many nested Wasm calls fit below `stackPointer` on this thread when each
-/// costs `perCallBytes`, keeping HostStackReserveBytes free. Unknown stack
-/// bounds allow 1 MiB, the smallest default thread stack of the platforms.
+/// costs `perCallBytes`, keeping HostStackReserveBytes (at most half the
+/// stack) free. Unknown stack bounds allow 1 MiB, about the smallest default
+/// thread stack of the platforms.
 let private stackDepthAllowance (stackPointer: nativeint) (perCallBytes: int64) =
     let low = ThreadStack.Low
     let available =
         if low <= 0n || stackPointer <= low then 1024L * 1024L
         else int64 stackPointer - int64 low
-    let usable = available - HostStackReserveBytes
+    // Small stacks (macOS and Windows secondary threads: 0.5-1.5 MiB) keep
+    // half for the host instead of a reserve larger than the whole stack.
+    let usable = available - min HostStackReserveBytes (available / 2L)
     if usable <= 0L then 0L else min MaxCallDepth (usable / max 64L perCallBytes)
 
 let inline private timed profile (ticks: int64[]) i ([<InlineIfLambda>] run: unit -> 'a) =
@@ -184,12 +170,29 @@ let inline private timed profile (ticks: int64[]) i ([<InlineIfLambda>] run: uni
         result
     else run ()
 
-let private checkAdapterSlot (bytes: byte[]) offset target =
-    if uint offset > uint bytes.Length || bytes.Length - offset < 12 ||
-       bytes.[offset] <> 0x48uy || bytes.[offset + 1] <> 0xB8uy ||
-       BitConverter.ToInt64(bytes, offset + 2) <> target ||
-       bytes.[offset + 10] <> 0xFFuy || bytes.[offset + 11] <> 0xD0uy then
-        invalidOp "Invalid Wasm adapter call slot"
+/// The recorded site of an adapter call: StructuredAsm emits `CallAddr` as a
+/// fixed Imm64 load (an absolute, position-independent `Imm64` site), so cold
+/// artifacts store only the site's position. Only the backend interprets the
+/// site; nothing here compares code bytes.
+let private adapterSite (offset: int) : Site = { Kind = SiteKind.Imm64; Pos = offset }
+
+/// Check that a recorded adapter site lies in the code and names `target`.
+let private checkAdapterSite (bytes: byte[]) (offset: int) (target: int64) =
+    if offset < 0 || offset >= bytes.Length ||
+       Masm.readSite bytes 0 (adapterSite offset) 0L <> target then
+        invalidOp "Invalid Wasm adapter call site"
+
+/// The only external site checked CPS code may carry: an absolute Imm64 call
+/// slot naming one of the two fixed adapters.
+let private checkAdapterSites (what: string) (bytes: byte[]) linkAddr importAddr (sites: Masm.ExternalSite list) =
+    for s in sites do
+        if s.Site.Kind <> SiteKind.Imm64 || (s.Target <> linkAddr && s.Target <> importAddr) then
+            invalidOp (sprintf "Unexpected external Wasm %srelocation" what)
+        checkAdapterSite bytes s.Site.Pos s.Target
+
+/// Point a recorded adapter site at `target` (before the bytes are mapped).
+let private retargetAdapterSite (bytes: byte[]) (offset: int) (target: int64) =
+    Masm.patchSite bytes 0 (adapterSite offset) 0L target
 
 // The largest frame is always recorded: the call depth of an entry depends on it.
 let private frameObserverFor (_profile: bool) (maxFrameBytes: int ref) =
@@ -203,7 +206,7 @@ let private frameObserverFor (_profile: bool) (maxFrameBytes: int ref) =
 [<NoComparison; NoEquality>]
 type private CompiledUnit =
     { Bytes: byte[]
-      Patches: Js.Asm.StructuredAsm.AddrPatch list
+      Sites: Masm.ExternalSite list
       Labels: Map<string, int>
       Root: string }
 
@@ -252,9 +255,9 @@ let private lowerUnit profile (ticks: int64[]) (types: Wasm.FuncType[]) (typeIds
 
 [<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
 let private generateUnit profile (ticks: int64[]) frameObserver backend builtins root low =
-    let bytes, patches, labels =
-        timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver)
-    { Bytes = bytes; Patches = patches; Labels = labels; Root = root }
+    let bytes, sites, labels =
+        timed profile ticks 4 (fun () -> LowCodeGen.compileProgramToBytesWithSitesAndFrameSizes backend builtins low false frameObserver)
+    { Bytes = bytes; Sites = sites; Labels = labels; Root = root }
 
 /// One closed unit, translated here, through the checked CPS pipeline to
 /// native code. Everything checked here depends on the unit alone, so units
@@ -275,15 +278,12 @@ let private compileUnitCode profile (ticks: int64[]) frameObserver backend built
 /// In unit order: charge the module's native code budget, check the unit's
 /// relocations and entries, and emit it. Returns the new total.
 let private emitUnit (output: BinaryWriter option) (chunks: struct (byte[] * int * int)[]) linkAddr importAddr total i (compiled: CompiledUnit) =
-    let bytes, patches = compiled.Bytes, compiled.Patches
+    let bytes, sites = compiled.Bytes, compiled.Sites
     if bytes.Length > MaxEmittedBytes - total then invalidOp "WebAssembly native code limit exceeded"
     // Intra-unit branches are already resolved. The only permissible
-    // external relocation is a fully encoded far call to a fixed adapter.
-    for patch in patches do
-        if patch.Kind <> Js.Asm.StructuredAsm.CallRaxSlot ||
-           (patch.Target <> linkAddr && patch.Target <> importAddr) then
-            invalidOp "Unexpected external Wasm relocation"
-        checkAdapterSlot bytes patch.Offset patch.Target
+    // external site is an absolute (Imm64) call slot naming a fixed adapter,
+    // filled at emission, so the bytes need no relocation when mapped.
+    checkAdapterSites "" bytes linkAddr importAddr sites
     let entry label =
         match Map.tryFind label compiled.Labels with
         | Some offset when uint offset < uint bytes.Length -> offset
@@ -297,8 +297,9 @@ let private emitUnit (output: BinaryWriter option) (chunks: struct (byte[] * int
         w.Write(body)
         w.Write(main)
         w.Write(bytes)
-        w.Write(patches.Length)
-        for patch in patches do w.Write(patch.Offset)
+        let positions = sites |> List.map (fun s -> s.Site.Pos) |> List.sort
+        w.Write(positions.Length)
+        for pos in positions do w.Write(pos)
     total + bytes.Length
 
 /// Threads that compile the units of one module in a process with server GC
@@ -357,7 +358,7 @@ let private processCounters () =
             Threading.Monitor.LockContentionCount)
 
 let private printStageProfile (ticks: int64[]) total maxFrameBytes workers (wallMs: float) (struct (cpu0: float, pause0: float, contention0: int64)) =
-    let stages = [| "translateValidatedUnit"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgramWithOptimizationContract"; "LowCodeGen.compileProgramToBytesWithLabels" |]
+    let stages = [| "translateValidatedUnit"; "Pipeline.compile"; "Linearity.linearizeProgram"; "LowerToLowIR.lowerProgramWithOptimizationContract"; "LowCodeGen.compileProgramToBytesWithSitesAndFrameSizes" |]
     for i = 0 to stages.Length - 1 do
         eprintfn "[wasm-compile] stage=%s ms=%.3f" stages.[i] (System.Diagnostics.Stopwatch.GetElapsedTime(0L, ticks.[i]).TotalMilliseconds)
     eprintfn "[wasm-compile] workers=%d wall_ms=%.3f (stage times are summed over workers)" workers wallMs
@@ -402,7 +403,7 @@ let private parallelUnits profile (ticks: int64[]) (started: int64) workers (uni
             let ticks = workerTicks.[w]
             let maxFrame = ref 0
             let observer = frameObserverFor profile maxFrame
-            let backend = X64Backend() :> IBackend
+            let backend = Js.Asm.Backend.current ()
             let mutable running = true
             while running do
                 let slot = Threading.Interlocked.Increment(&next.contents) - 1
@@ -502,7 +503,7 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
     let workers = min compileWorkers (max 1 count)
     let total, maxFrameBytes =
         if workers = 1 then
-            let backend = X64Backend() :> IBackend
+            let backend = Js.Asm.Backend.current ()
             let maxFrame = ref 0
             let frameObserver = frameObserverFor profile maxFrame
             let mutable total = 0
@@ -568,7 +569,9 @@ let private artifactStamp (tier: ArtifactTier) =
         [| artifactTag tier |]
         typeof<WasmIR.Module>.Module.ModuleVersionId.ToByteArray()
         typeof<LowIR.VReg>.Module.ModuleVersionId.ToByteArray()
-        typeof<X64Backend>.Module.ModuleVersionId.ToByteArray() ]
+        typeof<IMasm>.Module.ModuleVersionId.ToByteArray()
+        // Native code is target-specific.
+        Text.Encoding.ASCII.GetBytes((Abi.current ()).Name) ]
 
 let private tierName (tier: WasmEngine.Baseline.Tier voption) =
     match tier with
@@ -576,8 +579,8 @@ let private tierName (tier: WasmEngine.Baseline.Tier voption) =
     | _ -> "cps"
 
 /// Write one unit record in the format `readColdUnits` consumes. Patches name
-/// only symbolic immediates present in `bytes`; each offset is the start of the
-/// fixed adapter call slot.
+/// only symbolic adapter targets present in `bytes`; each offset is the
+/// recorded adapter call site.
 let private writeColdUnit (w: BinaryWriter) (bytes: byte[]) (body: int) (main: int) (patches: struct (int * int64)[]) =
     if bytes.Length <= 0 || uint body >= uint bytes.Length || uint main >= uint bytes.Length then
         invalidOp "Invalid cold Wasm body"
@@ -587,9 +590,9 @@ let private writeColdUnit (w: BinaryWriter) (bytes: byte[]) (body: int) (main: i
     w.Write(bytes)
     w.Write(patches.Length)
     for struct (offset, symbol) in patches do
-        if offset < 0 || offset > bytes.Length - 12 then invalidOp "Invalid cold Wasm relocation offset"
+        if offset < 0 || offset >= bytes.Length then invalidOp "Invalid cold Wasm relocation offset"
         if symbol <> linkSymbol && symbol <> importSymbol then invalidOp "Unknown cold Wasm adapter"
-        checkAdapterSlot bytes offset symbol
+        checkAdapterSite bytes offset symbol
         w.Write(offset)
 
 /// Host compiler job only. Write checked units to the artifact as soon as they
@@ -617,8 +620,8 @@ let writeColdModule (source: byte[]) (output: Stream) =
             let importCount = ids.Length - ast.Functions.Length
             WasmEngine.Baseline.compileUnitsTo validated MaxNativeFrameBytes MaxEmittedBytes (fun index unit ->
                 let struct (bytes, body, main, patches) = unit
-                if index < importCount && patches.Length <> 1 then
-                    invalidOp "Baseline import unit must carry exactly one trampoline relocation"
+                if patches.Length <> 0 then
+                    invalidOp "Baseline units carry no external relocations"
                 writeColdUnit w bytes body main patches)
         | _ ->
             let builtins = BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.LinkBuiltin, linkSymbol; InstanceLayout.ImportBuiltin, importSymbol])
@@ -634,7 +637,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
 
 /// Compile WASM bytes with test arguments, using a specific memory pointer baked into the IR
 let compileWasmWithArgs (jit: JitCompiler) (wasmBytes: byte[]) (testArgs: int64 list) (memPtr: int64) : CompiledFunc =
-    let backend = X64Backend() :> IBackend
+    let backend = Js.Asm.Backend.current ()
 
     // Parse WASM binary
     let wasmModule = parse wasmBytes
@@ -656,31 +659,41 @@ let compileWasm (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) : Compile
 /// Arguments are read from a pinned int64[] buffer at argsPtr:
 ///   slot 0 = function index to call, slots 1..N = arguments
 let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (argsPtr: int64) : CompiledFunc =
-    let backend = X64Backend() :> IBackend
+    let backend = Js.Asm.Backend.current ()
     let wasmModule = parse wasmBytes
     let irProgram = translateModuleCallable wasmModule memPtr argsPtr
     let addr = compileProgramToMachineCode backend jit irProgram
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
-/// Process-wide immutable, private builtins. The link adapter tail-jumps to
-/// the compiler-loaded descriptor entry without changing its argument area.
+/// Process-wide immutable, private builtins used by checked (CPS) code.
+///   * import adapter: a JIT function under the checked internal convention
+///     (its one call word, the instance, at caller slot 0). It calls the
+///     instance's native host bridge, bridge(instance), as an ordinary native
+///     call per `Abi` and returns the bridge's result in the JIT result register.
+///   * link adapter: tail-jumps to the descriptor entry the caller passed as
+///     call word 0, leaving the call words and return address untouched.
 let private checkedBuiltins = lazy (
-    let arg = if System.OperatingSystem.IsWindows() then Reg.RCX else Reg.RDI
-    let bytes = Array.concat [
-        X64.push Reg.RBX
-        X64.movRegReg Reg.RBX Reg.RSP
-        movRegMemDisp8 arg Reg.RBX 16y // caller's sole stack argument: instance
-        movRegMemDisp32 Reg.RAX arg InstanceLayout.ImportBridgeOffset
-        andImm32 Reg.RSP -16
-        if System.OperatingSystem.IsWindows() then X64.subImmBest Reg.RSP 32
-        X64.callReg Reg.RAX
-        X64.movRegReg Reg.RSP Reg.RBX
-        X64.pop Reg.RBX
-        X64.ret () ]
+    let import =
+        let shadow = Abi.shadowSpace ()
+        Array.concat [
+            Masm.enterFrame ()
+            Masm.load W64 false (Abi.arg 0) (Mem.at Reg.FP (WasmEngine.WasmConvention.callerSlot 0))
+            Masm.load W64 false Reg.R0 (Mem.at (Abi.arg 0) InstanceLayout.ImportBridgeOffset)
+            Masm.alignSp ()
+            (if shadow > 0 then Masm.adjustSp -shadow else [||])
+            Masm.callReg Reg.R0
+            (if Abi.ret () <> WasmEngine.WasmConvention.result
+             then Masm.mov W64 WasmEngine.WasmConvention.result (Abi.ret ()) else [||])
+            Masm.leaveFrame ()
+            Masm.ret () ]
+    let link =
+        Array.append
+            (Masm.load W64 false Reg.R0 (Mem.at Reg.SP (WasmEngine.WasmConvention.entrySpSlot 0)))
+            (Masm.jumpReg Reg.R0)
     let region = new Js.Asm.Memory.DualMappedRegion(4096)
     try
-        let importAddr = int64 (region.Write(bytes))
-        let linkAddr = int64 (region.Write(Array.append (movRegMemDisp8 Reg.RAX Reg.RSP 8y) (jmpReg Reg.RAX)))
+        let importAddr = int64 (region.Write(import))
+        let linkAddr = int64 (region.Write(link))
         let builtins = BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.ImportBuiltin, importAddr; InstanceLayout.LinkBuiltin, linkAddr])
         region, builtins, linkAddr, importAddr
     with _ ->
@@ -761,7 +774,7 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
   LowerToLowIR.isolatedProgramTables (fun () ->
     WasmEngine.WasmPack.install ()
     let _, builtins, linkAddr, importAddr = checkedBuiltins.Value
-    let backend = X64Backend() :> IBackend
+    let backend = Js.Asm.Backend.current ()
     let cps = Pipeline.compile unit
     let linear = Linearity.linearizeProgram cps
     let root =
@@ -797,13 +810,9 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
         ValueSome (fun bytes ->
             if bytes > TierUpFrameBytes then
                 invalidOp (sprintf "WebAssembly tier-up frame limit exceeded: %d bytes (limit %d)" bytes TierUpFrameBytes))
-    let bytes, patches, labels =
-        LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes backend builtins low false frameObserver
-    for patch in patches do
-        if patch.Kind <> Js.Asm.StructuredAsm.CallRaxSlot ||
-           (patch.Target <> linkAddr && patch.Target <> importAddr) then
-            invalidOp "Unexpected external Wasm tier-up relocation"
-        checkAdapterSlot bytes patch.Offset patch.Target
+    let bytes, sites, labels =
+        LowCodeGen.compileProgramToBytesWithSitesAndFrameSizes backend builtins low false frameObserver
+    checkAdapterSites "tier-up " bytes linkAddr importAddr sites
     let offset =
         match Map.tryFind root labels with
         | Some offset when uint offset < uint bytes.Length -> offset
@@ -871,92 +880,82 @@ let private tierEnterPrefix (trace: bool) (enter: TierEnter) (bodyOffset: int) (
     let chunk = WasmEngine.BaselineCore.Chunk()
     let through = "tier_enter_through"
     let firstEnter = "tier_enter_first"
-    // Frame of a main entry: [rbp+8]=return address, [rbp+16]=target,
-    // [rbp+24]=instance, [rbp+32]=depth, [rbp+40+8i]=argument i; the
-    // managed-preserved registers at Frame.managedSaveSlot, the caller's
-    // EntryRBP in the slot below them.
-    let instanceSlot = 24
-    let depthSlot = 32
-    let targetSlot = 16
-    let argumentSlot index = 40 + 8 * index
-    let savedEntrySlot = Js.IR.JitConvention.Frame.managedSaveSlot Js.IR.JitConvention.managedPreserved.Length
-    let enterDisp = int32 (enter.RecordWord * 8 + TierUp.EnterWord * 8)
-    chunk.Emit(X64.push Reg.RBP)
-    chunk.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    for reg in Js.IR.JitConvention.managedPreserved do chunk.Emit(X64.push reg)
-    chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBP (int8 instanceSlot))
-    chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RAX (int32 WasmEngine.ToIR.InstanceLayout.HotOffset))
-    chunk.Emit(testRegReg Reg.RAX Reg.RAX)
-    chunk.Jump(X64.jeRel32 0, through)
-    // Fast path once EnterWord > 0: plain increment avoids a per-call lock stall.
-    chunk.Emit(movRegMemDisp32 Reg.RCX Reg.RAX enterDisp)
-    chunk.Emit(testRegReg Reg.RCX Reg.RCX)
-    chunk.Jump(X64.jeRel32 0, firstEnter)
-    chunk.Emit(X64.addImmBest Reg.RCX 1)
-    chunk.Emit(movMemDisp32Reg Reg.RAX enterDisp Reg.RCX)
-    chunk.Jump(X64.jmpRel32 0, through)
+    let instanceSlot = WasmEngine.WasmConvention.instanceSlot
+    let preserved = Js.IR.JitConvention.managedPreserved
+    // Frame of a main entry: the caller's call words at WasmConvention.callerSlot,
+    // the managed-preserved registers at Frame.managedSaveSlot, the caller's
+    // EntryRBP in the word below them.
+    let savedEntrySlot = Js.IR.JitConvention.Frame.managedSaveSlot preserved.Length
+    let heapBase = Js.IR.JitConvention.heapBase
+    let allocPtr = Js.IR.JitConvention.allocPtr
+    let contextField (offset: int) = Mem.at heapBase (Js.IR.JitConvention.Context.disp offset)
+    let fp (disp: int) = Mem.at Reg.FP disp
+    let enterWord = Mem.at Reg.R0 (enter.RecordWord * 8 + TierUp.EnterWord * 8)
+    chunk.Emit(Masm.enterFrame ())
+    chunk.Emit(Masm.push preserved)
+    chunk.Emit(Masm.adjustSp -(Abi.roundStack 8))
+    chunk.Emit(Masm.load W64 false Reg.R0 (fp instanceSlot))
+    chunk.Emit(Masm.load W64 false Reg.R0 (Mem.at Reg.R0 WasmEngine.ToIR.InstanceLayout.HotOffset))
+    chunk.Branch(CTest(true, W64, Reg.R0, Rg Reg.R0), through)
+    // Fast path once EnterWord > 0: a plain increment avoids a per-call
+    // atomic; only the first entry needs the atomic 0 -> 1 decision.
+    chunk.Emit(Masm.load W64 false Reg.R1 enterWord)
+    chunk.Branch(CTest(true, W64, Reg.R1, Rg Reg.R1), firstEnter)
+    chunk.Emit(Masm.alu Add W64 Reg.R1 Reg.R1 (Imm 1L))
+    chunk.Emit(Masm.store W64 enterWord Reg.R1)
+    chunk.Jump through
     chunk.Label firstEnter
-    // lock xadd qword [rax+disp32], rcx: rcx receives the pre-increment value.
-    chunk.Emit(X64.movImm32 Reg.RCX 1u)
-    chunk.Emit(Array.append [| 0xF0uy; 0x48uy; 0x0Fuy; 0xC1uy; 0x88uy |]
-                           (BitConverter.GetBytes enterDisp))
-    chunk.Emit(testRegReg Reg.RCX Reg.RCX)
-    chunk.Jump(X64.jneRel32 0, through)
+    chunk.Emit(Masm.movImm W64 Reg.R1 1L)
+    chunk.Emit(Masm.atomicRmw AAdd W64 Reg.R2 enterWord Reg.R1)
+    chunk.Branch(CTest(false, W64, Reg.R2, Rg Reg.R2), through)
     if trace then
-        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBP (int8 instanceSlot))
-        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RAX (int8 WasmEngine.ToIR.InstanceLayout.HotHookOffset))
-        chunk.Emit(testRegReg Reg.RAX Reg.RAX)
-        chunk.Jump(X64.jeRel32 0, through)
+        chunk.Emit(Masm.load W64 false Reg.R0 (fp instanceSlot))
+        chunk.Emit(Masm.load W64 false Reg.R0 (Mem.at Reg.R0 WasmEngine.ToIR.InstanceLayout.HotHookOffset))
+        chunk.Branch(CTest(true, W64, Reg.R0, Rg Reg.R0), through)
         let request =
             (int64 (enter.Kind &&& 3))
             ||| (int64 (enter.FunctionIndex &&& 0x3FFFFFFF) <<< 2)
             ||| (int64 enter.Ordinal <<< 32)
-        if OperatingSystem.IsWindows() then
-            chunk.Emit(movRegMemDisp8 Reg.RCX Reg.RBP (int8 instanceSlot))
-            chunk.Emit(X64.movImm64 Reg.RDX (uint64 request))
-        else
-            chunk.Emit(movRegMemDisp8 Reg.RDI Reg.RBP (int8 instanceSlot))
-            chunk.Emit(X64.movImm64 Reg.RSI (uint64 request))
-        // The hook thunk aligns the stack itself.
-        chunk.Emit(X64.callReg Reg.RAX)
+        chunk.Emit(Masm.load W64 false (Abi.arg 0) (fp instanceSlot))
+        chunk.Emit(Masm.movImm W64 (Abi.arg 1) request)
+        // R13 is managed-preserved (saved above) and dead here.
+        chunk.Emit(WasmEngine.WasmConvention.nativeCall Reg.R0 Reg.R13)
     chunk.Label through
-    // Pinned registers from the instance, the CPS code's runtime context
-    // (`Context.loadPinnedRegsFrom`), then EntryRBP as a main entry sets it.
-    let context = Js.IR.JitConvention.Context.loadFieldBytes
-    chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBP (int8 instanceSlot))
-    chunk.Emit(Js.IR.JitConvention.loadFromBaseBytes Js.IR.JitConvention.heapBase Reg.RAX Js.IR.JitConvention.Context.HeapBase)
-    chunk.Emit(Js.IR.JitConvention.loadFromBaseBytes Js.IR.JitConvention.allocPtr Reg.RAX Js.IR.JitConvention.Context.AllocPtr)
-    chunk.Emit(context Reg.RAX Js.IR.JitConvention.Context.EntryRBP)
-    chunk.Emit(X64.push Reg.RAX)
-    chunk.Emit(X64.cmpImmBest Reg.RAX 0)
-    chunk.Emit(X64.cmove Reg.RAX Reg.RBP)
-    chunk.Emit(Js.IR.JitConvention.Context.storeFieldBytes Js.IR.JitConvention.Context.EntryRBP Reg.RAX)
-    // The copied frame: the body is called with rsp 16-byte aligned before
-    // the call, as a main entry calls it.
-    chunk.Emit(andImm32 Reg.RSP -16)
-    if (argumentWords + 3) % 2 = 1 then chunk.Emit(X64.subImmBest Reg.RSP 8)
-    for index in argumentWords - 1 .. -1 .. 0 do
-        chunk.Emit(movRegMemDisp32 Reg.RAX Reg.RBP (int32 (argumentSlot index)))
-        chunk.Emit(X64.push Reg.RAX)
-    for slot in [ depthSlot; instanceSlot; targetSlot ] do
-        chunk.Emit(movRegMemDisp8 Reg.RAX Reg.RBP (int8 slot))
-        chunk.Emit(X64.push Reg.RAX)
-    let callAt = chunk.Position
-    chunk.Emit(X64.callRel32 0)
-    // RAX holds the result from here on.
-    chunk.Emit(Js.IR.JitConvention.Context.storeFieldBytes Js.IR.JitConvention.Context.AllocPtr Js.IR.JitConvention.allocPtr)
-    chunk.Emit(movRegMemDisp8 Reg.RCX Reg.RBP (int8 savedEntrySlot))
-    chunk.Emit(Js.IR.JitConvention.Context.storeFieldBytes Js.IR.JitConvention.Context.EntryRBP Reg.RCX)
-    for bytes in Js.IR.JitConvention.Frame.restoreManagedPreservedFromBytes Js.IR.JitConvention.framePtr do
+    // Pinned registers from the instance, the CPS code's runtime context,
+    // then EntryRBP as a main entry sets it.
+    chunk.Emit(Masm.load W64 false Reg.R0 (fp instanceSlot))
+    chunk.Emit(Masm.load W64 false heapBase (Mem.at Reg.R0 Js.IR.JitConvention.Context.HeapBase))
+    chunk.Emit(Masm.load W64 false allocPtr (Mem.at Reg.R0 Js.IR.JitConvention.Context.AllocPtr))
+    chunk.Emit(Masm.load W64 false Reg.R0 (contextField Js.IR.JitConvention.Context.EntryRBP))
+    chunk.Emit(Masm.store W64 (fp savedEntrySlot) Reg.R0)
+    chunk.Emit(Masm.select (CTest(true, W64, Reg.R0, Rg Reg.R0)) W64 Reg.R0 Reg.FP Reg.R0)
+    chunk.Emit(Masm.store W64 (contextField Js.IR.JitConvention.Context.EntryRBP) Reg.R0)
+    // The copied call words: the body is called with SP aligned as a main
+    // entry calls it (any padding sits above the copied words).
+    let words = argumentWords + WasmEngine.WasmConvention.headerWords
+    let copyBytes = (8 * words + (Abi.current ()).StackAlign - 1) / (Abi.current ()).StackAlign * (Abi.current ()).StackAlign
+    chunk.Emit(Masm.alignSp ())
+    chunk.Emit(Masm.adjustSp -copyBytes)
+    for index in 0 .. words - 1 do
+        chunk.Emit(Masm.load W64 false Reg.R0 (fp (WasmEngine.WasmConvention.callerSlot index)))
+        chunk.Emit(Masm.store W64 (Mem.at Reg.SP (8 * index)) Reg.R0)
+    let callBytes, callSite = Masm.callRel ()
+    let callAt = chunk.Position + callSite.Pos
+    chunk.Emit callBytes
+    // The result register holds the result from here on.
+    chunk.Emit(Masm.store W64 (contextField Js.IR.JitConvention.Context.AllocPtr) allocPtr)
+    chunk.Emit(Masm.load W64 false Reg.R1 (fp savedEntrySlot))
+    chunk.Emit(Masm.store W64 (contextField Js.IR.JitConvention.Context.EntryRBP) Reg.R1)
+    for bytes in Js.IR.JitConvention.Frame.restoreManagedPreservedFromBytes Reg.FP do
         chunk.Emit bytes
-    for bytes in Js.IR.JitConvention.Frame.leaveBytes do chunk.Emit bytes
-    chunk.Emit(X64.ret ())
+    chunk.Emit(Masm.leaveFrame ())
+    chunk.Emit(Masm.ret ())
     let _, bytes = chunk.Finish()
     // The prefix is prepended to the whole unit image, so the entry lives at
-    // `bytes.Length + bodyOffset`; the displacement is independent of the
-    // mapping base.
-    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
-        bytes.AsSpan(callAt + 1, 4), int32 (bytes.Length + bodyOffset - (callAt + 5)))
+    // `bytes.Length + bodyOffset`; the site is relative, so it does not depend
+    // on the mapping base.
+    let site = { callSite with Pos = callAt }
+    Masm.patchSite bytes 0 site (int64 callAt) (int64 (bytes.Length + bodyOffset))
     bytes
 
 /// What a root entry (a call from the host, not from inside an import) may spend.
@@ -976,16 +975,16 @@ type EntryPolicy =
 /// touch, so a large maximum costs address space, not memory. Bounds checks
 /// use the current length; growth only exposes more of the zeroed reservation.
 module private LinearMemory =
-    [<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
-    extern nativeint private mmap(nativeint address, unativeint length, int protection, int flags, int fd, nativeint offset)
-    [<DllImport("libc", EntryPoint = "munmap")>]
-    extern int private munmap(nativeint address, unativeint length)
+    module Unix = Js.Asm.Memory.Unix
+
+    let private usesMmap = OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()
 
     let reserve (bytes: int64) : nativeint =
         if bytes <= 0L then 0n
-        elif OperatingSystem.IsLinux() then
-            // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
-            let address = mmap(0n, unativeint bytes, 3, 0x02 ||| 0x20 ||| 0x4000, -1, 0n)
+        elif usesMmap then
+            let address =
+                Unix.mmap(0n, unativeint bytes, Unix.PROT_READ ||| Unix.PROT_WRITE,
+                          Unix.MAP_PRIVATE ||| Unix.MAP_ANON_FLAG ||| Unix.MAP_NORESERVE_FLAG, -1, 0L)
             if address = -1n then raise (OutOfMemoryException(sprintf "Cannot reserve %d bytes of WebAssembly memory" bytes))
             address
         else
@@ -996,7 +995,7 @@ module private LinearMemory =
 
     let release (address: nativeint) (bytes: int64) =
         if address <> 0n then
-            if OperatingSystem.IsLinux() then munmap(address, unativeint bytes) |> ignore
+            if usesMmap then Unix.munmap(address, unativeint bytes) |> ignore
             else NativeMemory.Free(address.ToPointer())
 
 /// One executable region shared by a module and all of its live instances.
@@ -1063,8 +1062,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
             table
         else 0n
     let mutable hookDelegate : TierHook = null
-    let mutable hookThunk : Js.Asm.Memory.DualMappedRegion option = None
-    let mutable hookThunkAddress = 0L
+    let mutable hookAddress = 0L
     let promoted = ResizeArray<Js.Asm.Memory.DualMappedRegion>()
     let mutable promotedBytes = 0
     let mutable publicationCount = 0
@@ -1307,31 +1305,17 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
             if traceTier then eprintfn "[wasm-tier] hook failure: %s" ex.Message
             0L
 
-    /// Native thunk called by opted-in baseline code. It aligns the stack for
-    /// the managed callback and preserves the caller's argument registers.
+    /// Native function pointer of the managed tier hook, called by opted-in
+    /// baseline code as an ordinary native call (it aligns the stack itself).
     member this.TierHookAddress =
         lock sync (fun () ->
             if not hotEnabled then 0L
-            elif hookThunkAddress <> 0L then hookThunkAddress
+            elif hookAddress <> 0L then hookAddress
             else
                 let handler = TierHook(fun instance request -> this.HandleTierHook(instance, request))
                 hookDelegate <- handler
-                let target = Marshal.GetFunctionPointerForDelegate handler
-                let bytes =
-                    Array.concat [
-                        X64.push Reg.RBX
-                        X64.movRegReg Reg.RBX Reg.RSP
-                        andImm32 Reg.RSP -16
-                        if System.OperatingSystem.IsWindows() then X64.subImmBest Reg.RSP 32
-                        X64.movImm64 Reg.RAX (uint64 (int64 target))
-                        X64.callReg Reg.RAX
-                        X64.movRegReg Reg.RSP Reg.RBX
-                        X64.pop Reg.RBX
-                        X64.ret () ]
-                let thunk = new Js.Asm.Memory.DualMappedRegion(4096)
-                hookThunk <- Some thunk
-                hookThunkAddress <- int64 (thunk.Write(bytes))
-                hookThunkAddress)
+                hookAddress <- int64 (Marshal.GetFunctionPointerForDelegate handler)
+                hookAddress)
 
     member _.AddReference() =
         lock sync (fun () ->
@@ -1347,7 +1331,6 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                 // retained wrappers can reach them; they die with the code.
                 for mapped in promoted do (mapped :> System.IDisposable).Dispose()
                 promoted.Clear()
-                match hookThunk with Some thunk -> (thunk :> System.IDisposable).Dispose() | None -> ()
                 hookDelegate <- null
                 if tierTable <> 0n then Marshal.FreeHGlobal tierTable
                 match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ())
@@ -1501,7 +1484,7 @@ type SharedMemoryBacking =
 let internal allocateSharedBacking (initialPages: int) (maxPages: int) : SharedMemoryBacking =
     let totalSize = SharedMemoryHeaderBytes + (int64 maxPages <<< 16)
     let initialBytes = int64 initialPages <<< 16
-    if OperatingSystem.IsLinux() then
+    if OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() then
         let fd = Js.Asm.LinuxIpc.createMemfd "wasm-shared" totalSize
         try
             let headerPtr = Js.Asm.LinuxIpc.mmapShared fd totalSize 0L
@@ -1551,7 +1534,7 @@ let internal adoptSharedDescriptorBacking (memfd: int) (headerPtr: nativeint) (l
 
 let internal releaseSharedBacking (backing: SharedMemoryBacking) =
     if backing.OwnsMapping && backing.HeaderPtr <> 0n then
-        if OperatingSystem.IsLinux() then
+        if OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() then
             Js.Asm.LinuxIpc.munmapShared backing.HeaderPtr backing.TotalSize
             Js.Asm.LinuxIpc.closeFd backing.Memfd
         else
@@ -1968,7 +1951,9 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             let region =
                 if extStubRegions.Count > 0 then
                     let last = extStubRegions.[extStubRegions.Count - 1]
-                    if last.Position + stubBytes.Length <= last.Size then last
+                    let align = Js.Asm.Memory.codeAlignment ()
+                    let start = (last.Position + align - 1) / align * align
+                    if start + stubBytes.Length <= last.Size then last
                     else
                         let r = new Js.Asm.Memory.DualMappedRegion(max 4096 stubBytes.Length)
                         extStubRegions.Add r
@@ -2260,7 +2245,9 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
         let frameBytes = if hot.IsSome then max largestFrame TierUpFrameBytes else largestFrame
         let perCallStackBytes = int64 frameBytes + 8L * int64 (maxParameters + 3) + 128L
         let entries = Array.zeroCreate<CompiledFunc> typeIds.Length
-        let region = if size = 0 then None else Some(new Js.Asm.Memory.DualMappedRegion(size))
+        // Each unit starts at the target's code alignment (AArch64: 16).
+        let padding = chunks.Length * (Js.Asm.Memory.codeAlignment () - 1)
+        let region = if size = 0 then None else Some(new Js.Asm.Memory.DualMappedRegion(size + padding))
         let mutable descriptors = 0n
         try
             match region with
@@ -2405,19 +2392,18 @@ let private readColdUnits (path: string) (expectedDigest: string) =
         let bytes = r.ReadBytes(length)
         if bytes.Length <> length then raise (EndOfStreamException())
         let n = r.ReadInt32()
-        if n < 0 || n > length / 12 then invalidOp "Invalid cold Wasm relocation count"
+        if n < 0 || n > length / 4 then invalidOp "Invalid cold Wasm relocation count"
         let mutable next = 0
         for _ = 1 to n do
             let offset = r.ReadInt32()
-            if offset < next || offset > length - 12 then invalidOp "Invalid cold Wasm relocation offset"
-            next <- offset + 12
-            let symbol = BitConverter.ToInt64(bytes, offset + 2)
+            if offset < next || offset >= length then invalidOp "Invalid cold Wasm relocation offset"
+            next <- offset + 1
+            let symbol = Masm.readSite bytes 0 (adapterSite offset) 0L
             let target =
                 if symbol = linkSymbol then link
                 elif symbol = importSymbol then bridge
                 else invalidOp "Unknown cold Wasm adapter"
-            checkAdapterSlot bytes offset symbol
-            Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(offset + 2, 8), target)
+            retargetAdapterSite bytes offset target
         chunks.[i] <- struct (bytes, body, main)
         size <- size + length
     if stream.ReadByte() <> -1 || Convert.ToHexString(hash.Hash) <> expectedDigest then

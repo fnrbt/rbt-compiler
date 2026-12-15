@@ -1,11 +1,16 @@
-/// Atomic (0xFE) instruction classification and x64 emission for the direct
-/// (baseline) Wasm emitter.
+/// Atomic (0xFE) instruction classification and emission for the direct
+/// (baseline) Wasm emitter. Every access is a sequentially consistent Masm
+/// atomic (AtomicLoad / AtomicStore / AtomicRmw / CompareExchange / Fence);
+/// narrow results are zero-extended (`Masm.atomic*` load/return the old value
+/// zero-extended to the register).
 module WasmEngine.BaselineAtomic
 
-open Js.Asm.Encoding
-open Js.Asm.X64Codec
+open Js.Asm
+open Js.Asm.Machine
+open Js.Asm.BackendInterface
 open WasmEngine.Ast
 open WasmEngine.BaselineCore
+open WasmEngine.WasmConvention
 
 /// Static operand-stack effect of one 0xFE instruction, or ValueNone.
 let classify (instr: Instr) : OpInfo voption =
@@ -29,141 +34,100 @@ let usesMemory = function
     | AtomicFence -> false
     | instr -> (classify instr).IsSome
 
-let private loadPhysToRax (chunk: Chunk) (width: int) (baseReg: Reg) =
+let private widthOfBytes (width: int) =
     match width with
-    | 1 -> chunk.Emit(movzxRegMemByte Reg.RAX baseReg)
-    | 2 -> chunk.Emit(movzxRegMemWord Reg.RAX baseReg)
-    | 4 -> chunk.Emit(movReg32Mem Reg.RAX baseReg)
-    | _ -> chunk.Emit(movRegMem Reg.RAX baseReg)
+    | 1 -> W8
+    | 2 -> W16
+    | 4 -> W32
+    | _ -> W64
 
-let private zeroExtendRax (chunk: Chunk) (width: int) =
-    match width with
-    | 1 -> chunk.Emit [| 0x0Fuy; 0xB6uy; 0xC0uy |]
-    | 2 -> chunk.Emit [| 0x0Fuy; 0xB7uy; 0xC0uy |]
-    | _ -> ()
+let private at = Mem.at addressReg 0
 
+/// atomic bridge(op, address, arg1, arg2): op 0 = notify(count in arg1),
+/// 1 = wait32(expected, timeout), 2 = wait64(expected, timeout). The address
+/// is in `addressReg`, arg1 in `scratch2`, arg2 in `scratch1`. Pools are
+/// flushed by the caller.
 let private emitAtomicBridgeCall (ctx: EmitContext) (op: int32) =
     let chunk = ctx.Chunk
-    chunk.Emit(X64.movRegReg Reg.RSI Reg.R11)
-    if op = 0 then
-        chunk.Emit(xorRegReg32 Reg.RDI Reg.RDI)
-        chunk.Emit(xorRegReg32 Reg.RCX Reg.RCX)
-    else
-        chunk.Emit(X64.movImm32 Reg.RDI (uint32 op))
-    chunk.Emit(movRegMemDisp8 Reg.RAX ctx.Instance (int8 WasmEngine.ToIR.InstanceLayout.AtomicBridgeOffset))
-    chunk.Emit(X64.movRegReg Reg.R10 Reg.RSP)
-    chunk.Emit(andImmBest Reg.RSP -16)
-    chunk.Emit(X64.subImmBest Reg.RSP 8)
-    chunk.Emit(X64.push Reg.R10)
-    chunk.Emit(X64.callReg Reg.RAX)
-    chunk.Emit(X64.pop Reg.RSP)
+    // Stage everything outside the argument registers first.
+    chunk.Emit(Masm.mov W64 scratch3 scratch2)
+    if op = 0 then chunk.Emit(Masm.movImm W64 scratch1 0L)
+    chunk.Emit(Masm.mov W64 result scratch1)
+    chunk.Emit(Masm.movImm W32 (Abi.arg 0) (int64 op))
+    chunk.Emit(moveToArg 1 addressReg)
+    chunk.Emit(moveToArg 2 scratch3)
+    chunk.Emit(moveToArg 3 result)
+    chunk.Emit(Masm.load W64 false scratch3 (Mem.at ctx.Instance WasmEngine.ToIR.InstanceLayout.AtomicBridgeOffset))
+    chunk.Emit(nativeCallInFrame scratch3 ctx.SpBelowFp)
+    chunk.Emit(nativeResultToResult ())
 
 let private emitRmw (ctx: EmitContext) (op: AtomicRmwOp) (vt: ValType) (width: int) (memArg: MemArg) =
-    let chunk = ctx.Chunk
-    if width = 8 then loadRaw ctx Reg.RDX (ctx.Depth - 1)
-    else loadRaw32 ctx Reg.RDX (ctx.Depth - 1)
+    let w = widthOfBytes width
+    if width = 8 then loadRaw ctx scratch2 (ctx.Depth - 1)
+    else loadRaw32 ctx scratch2 (ctx.Depth - 1)
     ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 2) width
-    match op with
-    | AtomicRmwOp.Xchg ->
-        chunk.Emit(if width = 8 then X64.movRegReg Reg.RAX Reg.RDX else movRegReg32 Reg.RAX Reg.RDX)
-        chunk.Emit(xchgMemReg width Reg.R11 Reg.RAX)
-        zeroExtendRax chunk width
-    | AtomicRmwOp.Add ->
-        chunk.Emit(if width = 8 then X64.movRegReg Reg.RAX Reg.RDX else movRegReg32 Reg.RAX Reg.RDX)
-        chunk.Emit(lockXaddMemReg width Reg.R11 Reg.RAX)
-        zeroExtendRax chunk width
-    | AtomicRmwOp.Sub ->
-        chunk.Emit(if width = 8 then X64.movRegReg Reg.RAX Reg.RDX else movRegReg32 Reg.RAX Reg.RDX)
-        chunk.Emit(if width = 8 then [| 0x48uy; 0xF7uy; 0xD8uy |] else [| 0xF7uy; 0xD8uy |])
-        chunk.Emit(lockXaddMemReg width Reg.R11 Reg.RAX)
-        zeroExtendRax chunk width
-    | AtomicRmwOp.And | AtomicRmwOp.Or | AtomicRmwOp.Xor ->
-        let opByte =
-            match op with
-            | AtomicRmwOp.And -> 0x21uy
-            | AtomicRmwOp.Or -> 0x09uy
-            | _ -> 0x31uy
-        let loopLabel = sprintf "atomic_cas_%d" chunk.Position
-        loadPhysToRax chunk width Reg.R11
-        chunk.Label loopLabel
-        chunk.Emit(X64.movRegReg Reg.RCX Reg.RAX)
-        chunk.Emit [| 0x48uy; opByte; 0xD1uy |] // op rcx, rdx
-        chunk.Emit(lockCmpxchgMemReg width Reg.R11 Reg.RCX)
-        chunk.Jump(X64.jneRel32 0, loopLabel)
-        zeroExtendRax chunk width
+    let aop =
+        match op with
+        | AtomicRmwOp.Add -> AAdd
+        | AtomicRmwOp.Sub -> ASub
+        | AtomicRmwOp.And -> AAnd
+        | AtomicRmwOp.Or -> AOr
+        | AtomicRmwOp.Xor -> AXor
+        | _ -> AXchg
+    ctx.Chunk.Emit(Masm.atomicRmw aop w result at scratch2)
     popN ctx 2
-    pushRax ctx vt
+    pushResult ctx vt
+
+let private atomicLoad (ctx: EmitContext) (width: int) (t: ValType) (memArg: MemArg) =
+    ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 1) width
+    ctx.Chunk.Emit(Masm.atomicLoad (widthOfBytes width) result at)
+    popN ctx 1
+    pushResult ctx t
+
+let private atomicStore (ctx: EmitContext) (width: int) (memArg: MemArg) =
+    if width = 8 then loadRaw ctx scratch2 (ctx.Depth - 1)
+    else loadRaw32 ctx scratch2 (ctx.Depth - 1)
+    ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 2) width
+    ctx.Chunk.Emit(Masm.atomicStore (widthOfBytes width) at scratch2)
+    popN ctx 2
 
 /// Emit one 0xFE atomic instruction. Returns false (context untouched) for
 /// instructions owned by other families.
 let emit (ctx: EmitContext) (instr: Instr) : bool =
     match instr with
     | AtomicFence ->
-        ctx.Chunk.Emit(mfence ())
+        ctx.Chunk.Emit(Masm.fence ())
         true
-    | I32AtomicLoad memArg ->
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 1) 4
-        loadPhysToRax ctx.Chunk 4 Reg.R11
-        popN ctx 1; pushRax ctx I32; true
-    | I64AtomicLoad memArg ->
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 1) 8
-        loadPhysToRax ctx.Chunk 8 Reg.R11
-        popN ctx 1; pushRax ctx I64; true
-    | I32AtomicLoad8U memArg ->
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 1) 1
-        loadPhysToRax ctx.Chunk 1 Reg.R11
-        popN ctx 1; pushRax ctx I32; true
-    | I32AtomicLoad16U memArg ->
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 1) 2
-        loadPhysToRax ctx.Chunk 2 Reg.R11
-        popN ctx 1; pushRax ctx I32; true
-    | I64AtomicLoad8U memArg ->
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 1) 1
-        loadPhysToRax ctx.Chunk 1 Reg.R11
-        popN ctx 1; pushRax ctx I64; true
-    | I64AtomicLoad16U memArg ->
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 1) 2
-        loadPhysToRax ctx.Chunk 2 Reg.R11
-        popN ctx 1; pushRax ctx I64; true
-    | I64AtomicLoad32U memArg ->
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 1) 4
-        loadPhysToRax ctx.Chunk 4 Reg.R11
-        popN ctx 1; pushRax ctx I64; true
-    | I32AtomicStore memArg | I64AtomicStore32 memArg ->
-        loadRaw32 ctx Reg.RDX (ctx.Depth - 1)
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 2) 4
-        ctx.Chunk.Emit(xchgMemReg 4 Reg.R11 Reg.RDX)
-        popN ctx 2; true
-    | I64AtomicStore memArg ->
-        loadRaw ctx Reg.RDX (ctx.Depth - 1)
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 2) 8
-        ctx.Chunk.Emit(xchgMemReg 8 Reg.R11 Reg.RDX)
-        popN ctx 2; true
-    | I32AtomicStore8 memArg | I64AtomicStore8 memArg ->
-        loadRaw32 ctx Reg.RDX (ctx.Depth - 1)
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 2) 1
-        ctx.Chunk.Emit(xchgMemReg 1 Reg.R11 Reg.RDX)
-        popN ctx 2; true
-    | I32AtomicStore16 memArg | I64AtomicStore16 memArg ->
-        loadRaw32 ctx Reg.RDX (ctx.Depth - 1)
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 2) 2
-        ctx.Chunk.Emit(xchgMemReg 2 Reg.R11 Reg.RDX)
-        popN ctx 2; true
+    | I32AtomicLoad memArg -> atomicLoad ctx 4 I32 memArg; true
+    | I64AtomicLoad memArg -> atomicLoad ctx 8 I64 memArg; true
+    | I32AtomicLoad8U memArg -> atomicLoad ctx 1 I32 memArg; true
+    | I32AtomicLoad16U memArg -> atomicLoad ctx 2 I32 memArg; true
+    | I64AtomicLoad8U memArg -> atomicLoad ctx 1 I64 memArg; true
+    | I64AtomicLoad16U memArg -> atomicLoad ctx 2 I64 memArg; true
+    | I64AtomicLoad32U memArg -> atomicLoad ctx 4 I64 memArg; true
+    | I32AtomicStore memArg | I64AtomicStore32 memArg -> atomicStore ctx 4 memArg; true
+    | I64AtomicStore memArg -> atomicStore ctx 8 memArg; true
+    | I32AtomicStore8 memArg | I64AtomicStore8 memArg -> atomicStore ctx 1 memArg; true
+    | I32AtomicStore16 memArg | I64AtomicStore16 memArg -> atomicStore ctx 2 memArg; true
     | AtomicRmw(op, vt, width, memArg) ->
         emitRmw ctx op vt width memArg
         true
     | AtomicCmpXchg(vt, width, memArg) ->
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 3) width
+        let w = widthOfBytes width
+        // replacement -> scratch2, expected -> scratch3 (before the checked
+        // base, which clobbers result and scratch1).
         if width = 8 then
-            loadRaw ctx Reg.RDX (ctx.Depth - 1)
-            loadRaw ctx Reg.RAX (ctx.Depth - 2)
+            loadRaw ctx scratch2 (ctx.Depth - 1)
+            loadRaw ctx scratch3 (ctx.Depth - 2)
         else
-            loadRaw32 ctx Reg.RDX (ctx.Depth - 1)
-            loadRaw32 ctx Reg.RAX (ctx.Depth - 2)
-        ctx.Chunk.Emit(lockCmpxchgMemReg width Reg.R11 Reg.RDX)
-        zeroExtendRax ctx.Chunk width
+            loadRaw32 ctx scratch2 (ctx.Depth - 1)
+            loadRaw32 ctx scratch3 (ctx.Depth - 2)
+        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 3) width
+        // Only the low `width` bytes of expected take part in the compare.
+        if width < 8 then ctx.Chunk.Emit(Masm.extend false w scratch3 scratch3)
+        ctx.Chunk.Emit(Masm.compareExchange w result at scratch3 scratch2)
         popN ctx 3
-        pushRax ctx vt
+        pushResult ctx vt
         true
     | MemoryAtomicNotify memArg ->
         flushAll ctx
@@ -172,37 +136,25 @@ let emit (ctx: EmitContext) (instr: Instr) : bool =
             popN ctx 2
             pushConst32 ctx I32 0u
         else
-            loadRaw32 ctx Reg.RDX (ctx.Depth - 1)
+            loadRaw32 ctx scratch2 (ctx.Depth - 1)
             emitAtomicBridgeCall ctx 0
             popN ctx 2
-            pushRax ctx I32
+            pushResult ctx I32
         true
-    | MemoryAtomicWait32 memArg ->
+    | MemoryAtomicWait32 memArg | MemoryAtomicWait64 memArg ->
+        let is64 = (match instr with MemoryAtomicWait64 _ -> true | _ -> false)
         flushAll ctx
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 3) 4
+        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 3) (if is64 then 8 else 4)
         if not ctx.Memory.IsShared then
             trap ctx Traps.ExpectedSharedMemory
             popN ctx 3
             pushConst32 ctx I32 0u
         else
-            loadRaw32 ctx Reg.RDX (ctx.Depth - 2)
-            loadRaw ctx Reg.RCX (ctx.Depth - 1)
-            emitAtomicBridgeCall ctx 1
+            if is64 then loadRaw ctx scratch2 (ctx.Depth - 2)
+            else loadRaw32 ctx scratch2 (ctx.Depth - 2)
+            loadRaw ctx scratch1 (ctx.Depth - 1)
+            emitAtomicBridgeCall ctx (if is64 then 2 else 1)
             popN ctx 3
-            pushRax ctx I32
-        true
-    | MemoryAtomicWait64 memArg ->
-        flushAll ctx
-        ctx.Memory.CheckedAtomicBase memArg (ctx.Depth - 3) 8
-        if not ctx.Memory.IsShared then
-            trap ctx Traps.ExpectedSharedMemory
-            popN ctx 3
-            pushConst32 ctx I32 0u
-        else
-            loadRaw ctx Reg.RDX (ctx.Depth - 2)
-            loadRaw ctx Reg.RCX (ctx.Depth - 1)
-            emitAtomicBridgeCall ctx 2
-            popN ctx 3
-            pushRax ctx I32
+            pushResult ctx I32
         true
     | _ -> false

@@ -4,7 +4,7 @@
 module Js.Asm.StructuredAsm
 
 open System.Collections.Generic
-open Js.Asm.Encoding
+open Js.Asm.Machine
 open Js.Asm.BackendInterface
 
 // ============================================================================
@@ -31,17 +31,9 @@ type S =
     | LeaLabel of Reg * string  // Load address of label into register (LEA with RIP-relative)
 
 /// Encode the JIT's RBP-relative spill accesses at the point of emission.
-let spillLoadBytes (dst: Reg) (offset: int) =
-    if offset >= -128 && offset <= 127 then
-        Js.Asm.X64Codec.movRegMemDisp8 dst Reg.RBP (int8 offset)
-    else
-        Js.Asm.X64Codec.movRegMemDisp32 dst Reg.RBP offset
+let spillLoadBytes (dst: Reg) (offset: int) = Masm.load W64 false dst (Mem.at Reg.FP offset)
 
-let spillStoreBytes (offset: int) (src: Reg) =
-    if offset >= -128 && offset <= 127 then
-        Js.Asm.X64Codec.movMemDisp8Reg Reg.RBP (int8 offset) src
-    else
-        Js.Asm.X64Codec.movMemDisp32Reg Reg.RBP offset src
+let spillStoreBytes (offset: int) (src: Reg) = Masm.store W64 (Mem.at Reg.FP offset) src
 
 /// Helper: sequence statements, dropping Nil
 let seqList (stmts: S list) : S =
@@ -464,7 +456,7 @@ let private blockPlacement (func: CFunc) : BlockOrder =
 
     { Order = orderArr; FallsThrough = fallsThrough }
 
-/// P3: Jump relaxation (rel8 vs rel32)
+/// P3: Jump relaxation (short vs long reach)
 [<Struct>]
 type private JumpSize = Short | Near
 
@@ -474,34 +466,38 @@ type private BranchJumpSizes = {
     Secondary: JumpSize
 }
 
-let private jumpSizeBytes (backend: IBackend) size =
-    match size with
-    | Short -> backend.JmpRel8Size
-    | Near -> backend.JmpRel32Size
+/// One encoded control transfer: bytes plus its site (Pos relative to the bytes).
+[<Struct>]
+type private Encoded = { Bytes: byte[]; Site: Site }
 
-let private jccSizeBytes (backend: IBackend) size =
-    match size with
-    | Short -> backend.JccRel8Size
-    | Near -> backend.JccRel32Size
+let private encoded (bytes: byte[], site: Site) = { Bytes = bytes; Site = site }
+
+/// Short and long encodings of a block's conditional branch (sizes never change).
+[<Struct>]
+type private BranchForms = { ShortForm: Encoded; LongForm: Encoded }
 
 let private checkedCodeSize size length =
     if length < 0 || size > System.Int32.MaxValue - length then
         failwith "Structured assembly code size overflow"
     size + length
 
-let private instrSize instr =
+/// Register receiving the absolute call target in a `CallAddr` slot (the
+/// callee may rely on it holding its own address).
+let private callAddrReg = Reg.R0
+
+let private instrSize (masm: IMasm) instr =
     match instr with
     | CRaw bytes -> bytes.Length
-    | CCallSym _ -> 1
-    | CCallLabel _ -> 5
-    | CCallAddr _ -> 12
-    | CMovAddrSlot _ -> 10
-    | CLeaLabel _ -> 7
+    | CCallSym _ -> masm.InstrAlign
+    | CCallLabel _ -> (fst (masm.CallRel())).Length
+    | CCallAddr _ -> (fst (masm.MovImm64Fixed(callAddrReg, 0UL))).Length + (masm.CallReg callAddrReg).Length
+    | CMovAddrSlot(reg, _) -> (fst (masm.MovImm64Fixed(reg, 0UL))).Length
+    | CLeaLabel(reg, _) -> (fst (masm.LeaRel reg)).Length
 
-let private blockInsnSize (block: CBlock) =
+let private blockInsnSize (masm: IMasm) (block: CBlock) =
     let mutable size = 0
     for instr in block.Insns do
-        size <- checkedCodeSize size (instrSize instr)
+        size <- checkedCodeSize size (instrSize masm instr)
     size
 
 let private getJumpSizes (sizes: BranchJumpSizes[]) blockIdx =
@@ -514,17 +510,28 @@ let private setJumpSizes (sizes: BranchJumpSizes[]) blockIdx next =
     else
         false
 
-let private rel8Fits offset =
-    offset >= -128 && offset <= 127
+/// Does `enc` placed at `start` reach `target` (backend-defined reach)?
+let private reaches (masm: IMasm) (enc: Encoded) (start: int) (target: int) =
+    masm.SiteReaches(enc.Site, int64 (start + enc.Site.Pos), int64 target)
+
+type private Forms =
+    { Masm: IMasm
+      Ret: byte[]
+      JmpShort: Encoded
+      JmpLong: Encoded
+      Branches: BranchForms voption[] }
+
+let private jmpForm (forms: Forms) size = match size with Short -> forms.JmpShort | Near -> forms.JmpLong
+let private branchForm (forms: Forms) idx size =
+    let b = forms.Branches.[idx].Value
+    match size with Short -> b.ShortForm | Near -> b.LongForm
 
 let private computeBlockOffsets
-    (backend: IBackend)
-    (retSize: int)
+    (forms: Forms)
     (func: CFunc)
     (ordering: BlockOrder)
     (sizes: BranchJumpSizes[])
     (bodySizes: int[])
-    (condSizes: int[])
     =
     let blockOffsets = Array.create func.Blocks.Length -1
     let mutable pos = 0
@@ -538,19 +545,20 @@ let private computeBlockOffsets
         let j = getJumpSizes sizes idx
         let termSize =
             match block.Term with
-            | Some CRet -> retSize
+            | Some CRet -> forms.Ret.Length
             | Some (CJmp tgt) ->
                 if ordering.FallsThrough.[i] && Some tgt = nextBlock then 0
-                else jumpSizeBytes backend j.Primary
+                else (jmpForm forms j.Primary).Bytes.Length
             | Some (CJcc(_, _, f)) ->
                 let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
-                let falseJumpSize = if useFallThrough then 0 else jumpSizeBytes backend j.Secondary
-                checkedCodeSize (checkedCodeSize condSizes.[idx] (jccSizeBytes backend j.Primary)) falseJumpSize
-            | None -> retSize
+                let falseJumpSize = if useFallThrough then 0 else (jmpForm forms j.Secondary).Bytes.Length
+                checkedCodeSize (branchForm forms idx j.Primary).Bytes.Length falseJumpSize
+            | None -> forms.Ret.Length
         pos <- checkedCodeSize pos termSize
     blockOffsets, pos
 
-let private jumpRelaxation (backend: IBackend) (retSize: int) (func: CFunc) (ordering: BlockOrder) (bodySizes: int[]) (condSizes: int[]) =
+let private jumpRelaxation (forms: Forms) (func: CFunc) (ordering: BlockOrder) (bodySizes: int[]) =
+    let masm = forms.Masm
     let sizes = Array.create func.Blocks.Length { Primary = Near; Secondary = Near }
 
     let mutable changed = true
@@ -558,7 +566,7 @@ let private jumpRelaxation (backend: IBackend) (retSize: int) (func: CFunc) (ord
     while changed && pass < 20 do
         pass <- pass + 1
         changed <- false
-        let blockOffsets, _ = computeBlockOffsets backend retSize func ordering sizes bodySizes condSizes
+        let blockOffsets, _ = computeBlockOffsets forms func ordering sizes bodySizes
         for i = 0 to ordering.Order.Length - 1 do
             let idx = ordering.Order.[i]
             let block = func.Blocks.[idx]
@@ -569,72 +577,53 @@ let private jumpRelaxation (backend: IBackend) (retSize: int) (func: CFunc) (ord
             match block.Term with
             | Some (CJmp tgt) ->
                 if not (ordering.FallsThrough.[i] && Some tgt = nextBlock) then
-                    let targetOffset = blockOffsets.[tgt]
-                    let shortOffset = targetOffset - (termStart + backend.JmpRel8Size)
-                    let primary = if rel8Fits shortOffset then Short else Near
+                    let primary = if reaches masm forms.JmpShort termStart blockOffsets.[tgt] then Short else Near
                     if setJumpSizes sizes idx { Primary = primary; Secondary = Near } then
                         changed <- true
             | Some (CJcc(_, t, f)) ->
-                let jccStart = checkedCodeSize termStart condSizes.[idx]
-                let trueTarget = blockOffsets.[t]
-                let trueShortOffset = trueTarget - (jccStart + backend.JccRel8Size)
-                let primary = if rel8Fits trueShortOffset then Short else Near
+                let primary = if reaches masm (branchForm forms idx Short) termStart blockOffsets.[t] then Short else Near
                 let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
                 let secondary =
                     if useFallThrough then Near
                     else
-                        let falseJmpStart = jccStart + jccSizeBytes backend primary
-                        let falseTarget = blockOffsets.[f]
-                        let falseShortOffset = falseTarget - (falseJmpStart + backend.JmpRel8Size)
-                        if rel8Fits falseShortOffset then Short else Near
+                        let falseJmpStart = termStart + (branchForm forms idx primary).Bytes.Length
+                        if reaches masm forms.JmpShort falseJmpStart blockOffsets.[f] then Short else Near
                 if setJumpSizes sizes idx { Primary = primary; Secondary = secondary } then
                     changed <- true
             | _ -> ()
     sizes
 
 // ============================================================================
-// Emitter - CFG → bytes using X64 encoder
+// Emitter - CFG → bytes through the current target's IMasm
 // ============================================================================
 
-type private AddrCallPatch = {
-    Pos: int          // Position in code buffer (after E8 opcode)
-    TargetAddr: int64 // Absolute target address
-    TargetReg: Reg option
-}
-
-/// Address patch to be applied after loading code
-type AddrPatchKind =
-    | Rel32Operand
-    | CallRaxSlot
-    | MovRegSlot of Reg
-
-type AddrPatch = {
-    Offset: int      // Offset in code where to patch
-    Target: int64    // Absolute target address
-    Kind: AddrPatchKind
-}
-
-let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> =
+let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Masm.ExternalSite> * Map<string, int> =
+    let masm = Backend.masmOf backend
     // Run optimization passes
     let sw = System.Diagnostics.Stopwatch.StartNew()
     runBranchFolding func
     let t0 = sw.ElapsedMilliseconds
-    let retBytes = backend.EncodeRet()
     let ordering = blockPlacement func
-    // The instructions and condition tests do not change during relaxation.
+    // The instructions and branch encodings do not change during relaxation.
     // Encode/size each block once instead of rescanning it on every pass.
     let bodySizes = Array.zeroCreate<int> func.Blocks.Length
-    let condSizes = Array.zeroCreate<int> func.Blocks.Length
+    let branches = Array.create func.Blocks.Length ValueNone
     for idx in ordering.Order do
         let block = func.Blocks.[idx]
-        bodySizes.[idx] <- blockInsnSize block
+        bodySizes.[idx] <- blockInsnSize masm block
         match block.Term with
-        | Some (CJcc(cond, _, _)) -> condSizes.[idx] <- (backend.EncodeCondTest cond).Length
+        | Some (CJcc(cond, _, _)) ->
+            branches.[idx] <- ValueSome { ShortForm = encoded (masm.Branch(cond, false)); LongForm = encoded (masm.Branch(cond, true)) }
         | _ -> ()
-    let jumpSizes = jumpRelaxation backend retBytes.Length func ordering bodySizes condSizes
-    let blockOffsets, estimatedCodeSize =
-        computeBlockOffsets backend retBytes.Length func ordering jumpSizes bodySizes condSizes
-    let addrPatches = ResizeArray<AddrCallPatch>()
+    let forms =
+        { Masm = masm
+          Ret = masm.Ret()
+          JmpShort = encoded (masm.Jump false)
+          JmpLong = encoded (masm.Jump true)
+          Branches = branches }
+    let jumpSizes = jumpRelaxation forms func ordering bodySizes
+    let blockOffsets, estimatedCodeSize = computeBlockOffsets forms func ordering jumpSizes bodySizes
+    let externals = ResizeArray<Masm.ExternalSite>()
 
     let t1 = sw.ElapsedMilliseconds
     let code = Array.zeroCreate<byte> estimatedCodeSize
@@ -646,37 +635,23 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
         let pos = cursor
         cursor <- next
         pos
-    let appendByte value =
-        code.[reserveBytes 1] <- value
     let appendBytes (bytes: byte[]) =
         let pos = reserveBytes bytes.Length
         System.Array.Copy(bytes, 0, code, pos, bytes.Length)
-    let appendSizedBytes size (bytes: byte[]) =
-        if bytes.Length <> size then
-            failwithf "Structured assembly encoding length %d differs from sized length %d" bytes.Length size
-        appendBytes bytes
+        pos
 
-    // Internal targets already have their final offsets. Patch each operand
-    // immediately after emitting its placeholder instead of retaining fixups.
-    let patchRel32 pos targetOffset =
-        let offset = targetOffset - (pos + 4)
-        code.[pos] <- byte offset
-        code.[pos + 1] <- byte (offset >>> 8)
-        code.[pos + 2] <- byte (offset >>> 16)
-        code.[pos + 3] <- byte (offset >>> 24)
-    let patchCall pos target =
+    /// Place an encoded transfer and point its site at `target` (a block).
+    let placeTo (bytes: byte[], site: Site) (target: int) =
         let targetOffset = blockOffsets.[target]
-        if targetOffset < 0 then failwithf "Call/LEA to unreachable block %d" target
-        patchRel32 pos targetOffset
-    let patchJump pos target isRel32 =
-        let targetOffset = blockOffsets.[target]
-        if targetOffset < 0 then failwithf "Jump to unreachable block %d" target
-        if isRel32 then
-            patchRel32 pos targetOffset
-        else
-            let offset = targetOffset - (pos + 1)
-            if not (rel8Fits offset) then failwith "Jump too far for rel8"
-            code.[pos] <- byte offset
+        if targetOffset < 0 then failwithf "Branch/call/LEA to unreachable block %d" target
+        let start = appendBytes bytes
+        let pos = start + site.Pos
+        masm.PatchSite(code, 0, { site with Pos = pos }, int64 pos, int64 targetOffset)
+    let placeExternal (bytes: byte[], site: Site) (target: int64) =
+        let start = appendBytes bytes
+        externals.Add({ Site = { site with Pos = start + site.Pos }; Target = target } : Masm.ExternalSite)
+        start
+    let place (enc: Encoded) target = placeTo (enc.Bytes, enc.Site) target
 
     // Emit blocks in optimized order
     for i = 0 to ordering.Order.Length - 1 do
@@ -688,142 +663,61 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
         // Emit instructions
         for instr in block.Insns do
             match instr with
-            | CRaw bytes -> appendBytes bytes
-            | CCallSym name ->
-                // TODO: Resolve symbol and emit call rel32
-                // For now, just emit nop
-                appendByte 0x90uy
-            | CCallLabel blockIdx ->
-                appendByte 0xE8uy  // call opcode
-                let patchPos = reserveBytes 4
-                patchCall patchPos blockIdx
+            | CRaw bytes -> appendBytes bytes |> ignore
+            | CCallSym _ ->
+                // Unresolved symbol call: placeholder padding.
+                appendBytes (masm.Nops masm.InstrAlign) |> ignore
+            | CCallLabel blockIdx -> placeTo (masm.CallRel()) blockIdx
             | CCallAddr addr ->
-                // Fixed-size call slot. The writer rewrites this to
-                // LEA RAX,[RIP+disp32]; CALL RAX; NOP*3 when the target is
-                // near, preserving the old RAX=target convention without a
-                // relocatable movabs immediate. Far process-local targets keep
-                // the movabs form and are handled by the external patch path.
-                let patchPos = cursor
-                appendSizedBytes 10 (X64.movImm64 Reg.RAX (uint64 addr))
-                appendSizedBytes 2 (X64.callReg Reg.RAX)
-                addrPatches.Add({ Pos = patchPos; TargetAddr = addr; TargetReg = None })
+                // Fixed-size slot: callAddrReg := addr (patchable); call callAddrReg.
+                placeExternal (masm.MovImm64Fixed(callAddrReg, uint64 addr)) addr |> ignore
+                appendBytes (masm.CallReg callAddrReg) |> ignore
             | CMovAddrSlot(reg, addr) ->
-                let patchPos = cursor
-                appendSizedBytes 10 (X64.movImm64 reg (uint64 addr))
-                addrPatches.Add({ Pos = patchPos; TargetAddr = addr; TargetReg = Some reg })
-            | CLeaLabel(reg, blockIdx) ->
-                // LEA reg, [RIP + disp32]
-                // Encoding: REX.W + 8D /r (ModRM with RIP-relative)
-                // REX.W = 0x48 (or 0x4C for R8-R15)
-                let (rex, regBits) =
-                    match reg with
-                    | Reg.RAX -> (0x48uy, 0uy)
-                    | Reg.RCX -> (0x48uy, 1uy)
-                    | Reg.RDX -> (0x48uy, 2uy)
-                    | Reg.RBX -> (0x48uy, 3uy)
-                    | Reg.RSP -> (0x48uy, 4uy)
-                    | Reg.RBP -> (0x48uy, 5uy)
-                    | Reg.RSI -> (0x48uy, 6uy)
-                    | Reg.RDI -> (0x48uy, 7uy)
-                    | Reg.R8 -> (0x4Cuy, 0uy)
-                    | Reg.R9 -> (0x4Cuy, 1uy)
-                    | Reg.R10 -> (0x4Cuy, 2uy)
-                    | Reg.R11 -> (0x4Cuy, 3uy)
-                    | Reg.R12 -> (0x4Cuy, 4uy)
-                    | Reg.R13 -> (0x4Cuy, 5uy)
-                    | Reg.R14 -> (0x4Cuy, 6uy)
-                    | Reg.R15 -> (0x4Cuy, 7uy)
-                // ModRM: mod=00, reg=regBits, rm=101 (RIP-relative)
-                let modRM = (regBits <<< 3) ||| 0b101uy
-                appendByte rex
-                appendByte 0x8Duy  // LEA opcode
-                appendByte modRM
-                let patchPos = reserveBytes 4
-                patchCall patchPos blockIdx
+                placeExternal (masm.MovImm64Fixed(reg, uint64 addr)) addr |> ignore
+            | CLeaLabel(reg, blockIdx) -> placeTo (masm.LeaRel reg) blockIdx
 
         // Emit terminator
         let canFallThrough = i < ordering.Order.Length - 1
         let nextBlock = if canFallThrough then Some ordering.Order.[i + 1] else None
 
         match block.Term with
-        | Some CRet ->
-            appendBytes retBytes
-
+        | Some CRet -> appendBytes forms.Ret |> ignore
         | Some (CJmp tgt) ->
             // Skip jump if falling through to target
-            if ordering.FallsThrough.[i] && Some tgt = nextBlock then
-                () // Fall through, no jump needed
-            else
-                match (getJumpSizes jumpSizes idx).Primary with
-                | Short ->
-                    let patchPos = checkedCodeSize cursor 1  // After EB opcode
-                    appendSizedBytes backend.JmpRel8Size (backend.EncodeJmpRel8 0y)
-                    patchJump patchPos tgt false
-                | Near ->
-                    let patchPos = checkedCodeSize cursor 1  // After E9 opcode
-                    appendSizedBytes backend.JmpRel32Size (backend.EncodeJmpRel32 0)
-                    patchJump patchPos tgt true
-
-        | Some (CJcc(cond, t, f)) ->
-            // Check if we can use fall-through for false branch
+            if not (ordering.FallsThrough.[i] && Some tgt = nextBlock) then
+                place (jmpForm forms (getJumpSizes jumpSizes idx).Primary) tgt
+        | Some (CJcc(_, t, f)) ->
             let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
             let sizes = getJumpSizes jumpSizes idx
-
-            // Emit condition test
-            appendBytes (backend.EncodeCondTest cond)
-
-            // Emit conditional jump to true branch
-            match sizes.Primary with
-            | Short ->
-                let condPatchPos = checkedCodeSize cursor 1  // After 7x opcode
-                appendSizedBytes backend.JccRel8Size (backend.EncodeJccRel8 cond 0y)
-                patchJump condPatchPos t false
-            | Near ->
-                let condPatchPos = checkedCodeSize cursor 2  // After 0F 8x opcodes
-                appendSizedBytes backend.JccRel32Size (backend.EncodeJccRel32 cond 0)
-                patchJump condPatchPos t true
-
-            // Emit unconditional jump to false branch (unless falling through)
+            place (branchForm forms idx sizes.Primary) t
             if not useFallThrough then
-                match sizes.Secondary with
-                | Short ->
-                    let uncondPatchPos = checkedCodeSize cursor 1
-                    appendSizedBytes backend.JmpRel8Size (backend.EncodeJmpRel8 0y)
-                    patchJump uncondPatchPos f false
-                | Near ->
-                    let uncondPatchPos = checkedCodeSize cursor 1
-                    appendSizedBytes backend.JmpRel32Size (backend.EncodeJmpRel32 0)
-                    patchJump uncondPatchPos f true
-
+                place (jmpForm forms sizes.Secondary) f
         | None ->
             eprintfn "[structured-asm] block %d reached without terminator; emitting implicit ret" idx
-            appendBytes retBytes
+            appendBytes forms.Ret |> ignore
 
     if cursor <> code.Length then
         failwithf "Structured assembly emitted %d bytes, expected %d" cursor code.Length
 
-    // Return code and address patches
     let t2 = sw.ElapsedMilliseconds
     if t2 > 1000L then
         eprintfn "      [emit] blocks=%d branchFold=%dms placement=%dms emitCode=%dms codeSize=%d" func.Blocks.Length t0 (t1-t0) (t2-t1) code.Length
-    let resultPatches =
-        addrPatches
-        |> Seq.map (fun p ->
-            match p.TargetReg with
-            | Some reg -> { Offset = p.Pos; Target = p.TargetAddr; Kind = MovRegSlot reg }
-            | None -> { Offset = p.Pos; Target = p.TargetAddr; Kind = CallRaxSlot })
-        |> List.ofSeq
     // Materialize the independent output map only after final block offsets are known.
     let labelOffsets =
         func.LabelMap
         |> Seq.map (fun kv -> kv.Key, blockOffsets.[kv.Value])
         |> Map.ofSeq
-    (code, resultPatches, labelOffsets)
+    (code, externals, labelOffsets)
+
+/// Emit a CFG: code, its out-of-buffer sites (absolute call targets and
+/// address slots; write with `JitCompiler.WriteCodeWithSites`), label offsets.
+let emitWithSites (backend: IBackend) (func: CFunc) : byte[] * Masm.ExternalSite list * Map<string, int> =
+    let code, externals, labels = emitCore backend func
+    code, List.ofSeq externals, labels
 
 let emit (backend: IBackend) (func: CFunc) : byte[] =
-    let (code, _, _) = emitWithAddrPatches backend func
+    let (code, _, _) = emitCore backend func
     code
-
 
 // ============================================================================
 // Public API

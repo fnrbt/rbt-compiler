@@ -346,7 +346,6 @@ let private emitFlags (c: Code) (cond: Cond) : AC =
             c.E(A.cmpRegExt true X16 X16 A.Extend.SXTW)
             c.E(A.movReg false (gp dst) X16)
         AC.NE
-    | CFlagsBelowEqual -> invalidArg "cond" "CFlagsBelowEqual is x64-only legacy and not supported on AArch64"
     | other -> invalidArg "cond" (sprintf "unnormalized condition %A" other)
 
 /// cbz/cbnz candidate: (branch-if-zero, is64, reg).

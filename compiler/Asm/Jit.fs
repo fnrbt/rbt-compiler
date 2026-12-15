@@ -40,8 +40,6 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
     static let execIntervalCountPtr = StableAlloc.allocFixed 0x530000000000L 8
     static let execIntervalTable = StableAlloc.allocFixed 0x530000100000L (execIntervalCapacity * 16)
     static let execIntervalSync = obj()
-    /// rel32 operands written with a target outside emitted JIT code (inventory).
-    static let mutable externalRel32Patches = 0
     static let codePatchTrace = Environment.GetEnvironmentVariable "JS_CODE_PATCH_TRACE" = "1"
     static let mutable execIntervalCount = 0
     static do Marshal.WriteInt64(execIntervalCountPtr, 0L)
@@ -236,8 +234,6 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
     static member RegisterExecInterval(startAddr: int64, byteLength: int) =
         registerExecInterval startAddr byteLength
     static member ResetExecIntervals() = resetExecIntervals ()
-    /// Number of rel32 call/jump operands patched to a target outside JIT code.
-    static member ExternalRel32PatchCount = externalRel32Patches
 
     /// Plain constructor: the first segment goes to PreferredCodeBase when it is free.
     new(regionSize: int) = new JitCompiler(regionSize, [], [])
@@ -313,52 +309,6 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
                 i <- i + 1
             patched)
 
-    /// Write a slice of code bytes with address patches (zero-copy patch writes)
-    member this.WriteCodeSliceWithPatches(code: byte[], length: int, patches: System.Collections.Generic.IReadOnlyList<Js.Asm.StructuredAsm.AddrPatch>) : nativeint =
-        if Target.isArm64 () then
-            failwith "JitCompiler.WriteCodeSliceWithPatches: x64 AddrPatch records only; use WriteCodeSliceWithSites (ExternalSite) on AArch64"
-        let (seg, baseOffset, execAddr) = writeBlockSlice code length
-        for i = 0 to patches.Count - 1 do
-            let patch = patches.[i]
-            match patch.Kind with
-            | Js.Asm.StructuredAsm.Rel32Operand ->
-                if not (this.ContainsExecAddress(patch.Target)) then
-                    externalRel32Patches <- externalRel32Patches + 1
-                let callSiteRip = int64 execAddr + int64 patch.Offset + 4L
-                let rel32 = patch.Target - callSiteRip
-                if rel32 < int64 System.Int32.MinValue || rel32 > int64 System.Int32.MaxValue then
-                    failwithf "Direct call target too far: target=0x%X site=0x%X offset=%d exceeds +/-2GB" patch.Target callSiteRip rel32
-                seg.PatchInt32(baseOffset + patch.Offset, int32 rel32)
-            | Js.Asm.StructuredAsm.CallRaxSlot ->
-                if this.ContainsExecAddress(patch.Target) then
-                    let leaRip = int64 execAddr + int64 patch.Offset + 7L
-                    let rel32 = patch.Target - leaRip
-                    if rel32 >= int64 System.Int32.MinValue && rel32 <= int64 System.Int32.MaxValue then
-                        let p = seg.WritePtr + nativeint (baseOffset + patch.Offset)
-                        Marshal.WriteByte(p + 0n, 0x48uy)
-                        Marshal.WriteByte(p + 1n, 0x8Duy)
-                        Marshal.WriteByte(p + 2n, 0x05uy)
-                        Marshal.WriteInt32(p + 3n, int32 rel32)
-                        Marshal.WriteByte(p + 7n, 0xFFuy)
-                        Marshal.WriteByte(p + 8n, 0xD0uy)
-                        Marshal.WriteByte(p + 9n, 0x90uy)
-                        Marshal.WriteByte(p + 10n, 0x90uy)
-                        Marshal.WriteByte(p + 11n, 0x90uy)
-            | Js.Asm.StructuredAsm.MovRegSlot reg ->
-                if this.ContainsExecAddress(patch.Target) then
-                    let leaRip = int64 execAddr + int64 patch.Offset + 7L
-                    let rel32 = patch.Target - leaRip
-                    if rel32 >= int64 System.Int32.MinValue && rel32 <= int64 System.Int32.MaxValue then
-                        let p = seg.WritePtr + nativeint (baseOffset + patch.Offset)
-                        Marshal.WriteByte(p + 0n, rex 1 (Reg.rexBit reg) 0 0)
-                        Marshal.WriteByte(p + 1n, 0x8Duy)
-                        Marshal.WriteByte(p + 2n, modrm 0b00 (Reg.low3 reg) 0b101)
-                        Marshal.WriteInt32(p + 3n, int32 rel32)
-                        Marshal.WriteByte(p + 7n, 0x90uy)
-                        Marshal.WriteByte(p + 8n, 0x90uy)
-                        Marshal.WriteByte(p + 9n, 0x90uy)
-        execAddr
-
     /// Write `length` bytes of `code` and fill its out-of-buffer sites: each
     /// `ExternalSite` is applied by the current backend (`IMasm.PatchSite`) with
     /// siteAddr = exec address of the block + site.Pos, on a copy of the code,
@@ -380,6 +330,12 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
     /// site address = block address + Site.Pos). For snapshot relocation.
     member _.RecordedSites : (int64 * Js.Asm.Masm.ExternalSite[])[] =
         lock recordedSitesSync (fun () -> recordedSites.ToArray())
+
+    /// Add site records for code that was not written through this compiler's
+    /// site APIs (code restored from a snapshot), so a later snapshot sees them.
+    member _.AddRecordedSites(blockAddr: int64, sites: Js.Asm.Masm.ExternalSite[]) =
+        if sites.Length > 0 then
+            lock recordedSitesSync (fun () -> recordedSites.Add((blockAddr, sites)))
 
     /// Write code and fill its external sites (see WriteCodeSliceWithSites).
     member this.WriteCodeWithSites(code: byte[], sites: Js.Asm.Masm.ExternalSite list) : nativeint =
@@ -410,12 +366,6 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
             this.PatchLiveCode(execAddr, copy)
             if applied.Length > 0 then
                 lock recordedSitesSync (fun () -> recordedSites.Add((execAddr, applied))))
-
-    /// Write code bytes with address patches (for direct calls)
-    /// Patches are applied after loading: rel32 = target - (rip_after_call)
-    member this.WriteCodeWithPatches(code: byte[], patches: Js.Asm.StructuredAsm.AddrPatch list) : nativeint =
-        let patchArr = ResizeArray<Js.Asm.StructuredAsm.AddrPatch>(patches)
-        this.WriteCodeSliceWithPatches(code, code.Length, patchArr)
 
     /// Compile code bytes and return a callable function
     member _.CompileRaw<'TDelegate when 'TDelegate :> Delegate>(code: byte[]) : 'TDelegate =

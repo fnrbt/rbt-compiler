@@ -1,151 +1,33 @@
-/// Backend implementations for multiarch support
+/// The structured-assembly backend handle (`IBackend`), now target-driven:
+/// one implementation over the current target's IMasm. StructuredAsm encodes
+/// branches, jumps, calls and patch sites through `MasmBackend.Masm`.
+/// See docs/BACKENDS.md.
 module Js.Asm.Backend
 
-open Js.Asm.Encoding
 open Js.Asm.BackendInterface
 
-// ============================================================================
-// X64 Backend
-// ============================================================================
+/// The backend for one target: a thin handle on its IMasm.
+type MasmBackend(masm: IMasm) =
+    member _.Masm = masm
+    interface IBackend with
+        member _.Name = masm.Name
 
+let private backends = System.Collections.Concurrent.ConcurrentDictionary<Target.Arch, MasmBackend>()
+
+let forTarget (arch: Target.Arch) : IBackend =
+    backends.GetOrAdd(arch, fun a -> MasmBackend(Masm.forTarget a)) :> IBackend
+
+/// The backend of `Target.current`.
+let current () : IBackend = forTarget Target.current
+
+/// The IMasm behind a backend handle (the current target's for foreign implementations).
+let masmOf (backend: IBackend) : IMasm =
+    match backend with
+    | :? MasmBackend as b -> b.Masm
+    | _ -> Masm.current ()
+
+/// OBSOLETE alias kept so existing construction sites compile: it is the
+/// CURRENT target's backend, whatever the name says. Use `Backend.current ()`.
+[<System.Obsolete("X64Backend is the current target's backend; use Backend.current ()")>]
 type X64Backend() =
-    interface IBackend with
-        member _.Name = "x86-64"
-
-        member _.EncodeCondTest cond =
-            let bytes = ResizeArray<byte>()
-            match cond with
-            | CFlagsBelowEqual -> ()
-            | CZero r | CNotZero r ->
-                // test r, r
-                let rexByte = rex 1 (Reg.rexBit r) 0 (Reg.rexBit r)
-                bytes.Add(rexByte)
-                bytes.Add(0x85uy)
-                bytes.Add(modrm 0b11 (Reg.low3 r) (Reg.low3 r))
-            | CEqual(a, b) | CNotEqual(a, b) | CLess(a, b) | CGreater(a, b) | CBelow(a, b) | CAbove(a, b) ->
-                // cmp a, b
-                bytes.AddRange(X64.cmpRegReg a b)
-            | CEqual32(a, b)
-            | CNotEqual32(a, b)
-            | CLess32(a, b)
-            | CGreater32(a, b)
-            | CBelow32(a, b)
-            | CAbove32(a, b) ->
-                // cmp r32, r32
-                bytes.AddRange(X64.cmpRegReg32 a b)
-            | CEqualImm32(r, imm)
-            | CNotEqualImm32(r, imm)
-            | CLessImm32(r, imm)
-            | CGreaterImm32(r, imm)
-            | CBelowImm32(r, imm)
-            | CAboveImm32(r, imm) ->
-                bytes.AddRange(X64.cmpImmBest r imm)
-            bytes.ToArray()
-
-        member _.EncodeJccRel32 cond offset =
-            let bytes = ResizeArray<byte>()
-            bytes.Add(0x0Fuy)
-            let condOpcode =
-                match cond with
-                | CFlagsBelowEqual -> 0x86uy // jbe, using the preceding CMP
-                | CZero _ -> 0x84uy      // jz
-                | CNotZero _ -> 0x85uy   // jnz
-                | CEqual _ -> 0x84uy     // je
-                | CNotEqual _ -> 0x85uy  // jne
-                | CLess _ -> 0x8Cuy      // jl (signed)
-                | CGreater _ -> 0x8Fuy   // jg (signed)
-                | CBelow _ -> 0x82uy     // jb (unsigned)
-                | CAbove _ -> 0x87uy     // ja (unsigned)
-                | CEqual32 _ -> 0x84uy
-                | CNotEqual32 _ -> 0x85uy
-                | CLess32 _ -> 0x8Cuy
-                | CGreater32 _ -> 0x8Fuy
-                | CBelow32 _ -> 0x82uy
-                | CAbove32 _ -> 0x87uy
-                | CEqualImm32 _ -> 0x84uy
-                | CNotEqualImm32 _ -> 0x85uy
-                | CLessImm32 _ -> 0x8Cuy
-                | CGreaterImm32 _ -> 0x8Fuy
-                | CBelowImm32 _ -> 0x82uy
-                | CAboveImm32 _ -> 0x87uy
-            bytes.Add(condOpcode)
-            bytes.Add(byte offset)
-            bytes.Add(byte (offset >>> 8))
-            bytes.Add(byte (offset >>> 16))
-            bytes.Add(byte (offset >>> 24))
-            bytes.ToArray()
-
-        member _.EncodeJccRel8 cond offset =
-            let condOpcode =
-                match cond with
-                | CFlagsBelowEqual -> 0x76uy
-                | CZero _ -> 0x74uy
-                | CNotZero _ -> 0x75uy
-                | CEqual _ -> 0x74uy
-                | CNotEqual _ -> 0x75uy
-                | CLess _ -> 0x7Cuy
-                | CGreater _ -> 0x7Fuy
-                | CBelow _ -> 0x72uy
-                | CAbove _ -> 0x77uy
-                | CEqual32 _ -> 0x74uy
-                | CNotEqual32 _ -> 0x75uy
-                | CLess32 _ -> 0x7Cuy
-                | CGreater32 _ -> 0x7Fuy
-                | CBelow32 _ -> 0x72uy
-                | CAbove32 _ -> 0x77uy
-                | CEqualImm32 _ -> 0x74uy
-                | CNotEqualImm32 _ -> 0x75uy
-                | CLessImm32 _ -> 0x7Cuy
-                | CGreaterImm32 _ -> 0x7Fuy
-                | CBelowImm32 _ -> 0x72uy
-                | CAboveImm32 _ -> 0x77uy
-            [| condOpcode; byte offset |]
-
-        member _.EncodeJmpRel32 offset =
-            X64.jmpRel32 offset
-
-        member _.EncodeJmpRel8 offset =
-            X64.jmpRel8 offset
-
-        member _.EncodeRet() =
-            X64.ret()
-
-        member _.JccRel32Size = 6  // 0F 8x xx xx xx xx
-        member _.JccRel8Size = 2   // 7x xx
-        member _.JmpRel32Size = 5  // E9 xx xx xx xx
-        member _.JmpRel8Size = 2   // EB xx
-
-// ============================================================================
-// ARM64 Backend (Stub)
-// ============================================================================
-
-type ARM64Backend() =
-    interface IBackend with
-        member _.Name = "ARM64"
-
-        member _.EncodeCondTest cond =
-            failwith "ARM64 backend not implemented"
-
-        member _.EncodeJccRel32 cond offset =
-            failwith "ARM64 backend not implemented"
-
-        member _.EncodeJccRel8 cond offset =
-            failwith "ARM64 backend not implemented"
-
-        member _.EncodeJmpRel32 offset =
-            failwith "ARM64 backend not implemented"
-
-        member _.EncodeJmpRel8 offset =
-            failwith "ARM64 backend not implemented"
-
-        member _.EncodeRet() =
-            [| 0xC0uy; 0x03uy; 0x5Fuy; 0xD6uy |]  // ret
-
-        member _.JccRel32Size = 8  // B.cond (4 bytes) + placeholder
-        member _.JccRel8Size = 8
-        member _.JmpRel32Size = 4  // B (4 bytes)
-        member _.JmpRel8Size = 4
-
-// ============================================================================
-// Backend Selection
-// ============================================================================
+    inherit MasmBackend(Masm.current ())

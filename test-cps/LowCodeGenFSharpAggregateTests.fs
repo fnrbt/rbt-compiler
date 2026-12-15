@@ -75,7 +75,7 @@ let private compileCodeAndLabels main =
     Js.Program.ensureJitInitialized() |> ignore
     let backend = X64Backend() :> IBackend
     let code, _, labels =
-        Js.IR.LowCodeGen.compileProgramToBytesWithLabels
+        Js.IR.LowCodeGen.compileProgramToBytesWithSites
             backend
             (Js.Compile.Compile.getBuiltinRegistry())
             (program main)
