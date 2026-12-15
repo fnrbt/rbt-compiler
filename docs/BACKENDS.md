@@ -100,6 +100,16 @@ See the member docs in `BackendInterface.fs`; the contract in brief:
   it: a function that calls anything must `enterFrame` first; frameless leaves
   must not call and must `ret` with SP unchanged.
 * Never read/write the return address except as `[FP+8]` inside a frame.
+* SP as an operand is legal only in: `mov W64` to/from SP, `Mem.Base = SP`,
+  `alu Add|Sub W64 SP SP b` (b immediate or register; the caller keeps the
+  result granule-aligned — round dynamic sizes up first), `adjustSp`,
+  `alignSp` (round SP down to `StackAlign`: x64 `and rsp,-16`, no-op on
+  AArch64; for stubs entered at unknown alignment, after saving SP).
+* JIT call layout (both targets): the caller pushes `this`/argc/args with one
+  `Masm.push` (or `adjustSp` + stores at `[SP+8k]` for dynamic counts; slot k
+  = k-th word from SP, padding above the last), calls, then releases
+  `Abi.pushSize n` / the rounded byte count. The callee reads slot k at
+  `[FP+16+8k]` after `enterFrame`.
 
 ## Calls and the native boundary
 

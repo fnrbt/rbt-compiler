@@ -24,8 +24,7 @@ extern int private munmap(nativeint addr, unativeint length)
 let private PROT_READ = 1
 let private PROT_WRITE = 2
 let private MAP_PRIVATE = 0x02
-let private MAP_ANONYMOUS = 0x20
-let private MAP_FIXED_NOREPLACE = 0x100000
+let private MAP_ANONYMOUS = Js.Asm.Memory.Unix.MAP_ANON_FLAG
 
 // Snapshot-stable preferred base: many compiled-builtin closures bake the
 // FuncTable base address as an int64 immediate.
@@ -33,13 +32,11 @@ let private MAP_FIXED_NOREPLACE = 0x100000
 let private preferredBase = 0x520000000000L
 
 let mutable private tablePtr: nativeint =
-    // Try MAP_FIXED_NOREPLACE first so addresses survive snapshot reload.
-    let p = mmap(nativeint preferredBase, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_FIXED_NOREPLACE, -1, 0L)
+    // Fixed placement (MAP_FIXED_NOREPLACE / honoured hint) so addresses survive snapshot reload.
+    let p = Js.Asm.Memory.Unix.mmapAtNoReplace (nativeint preferredBase) (unativeint reservationSize) (PROT_READ ||| PROT_WRITE) (MAP_PRIVATE ||| MAP_ANONYMOUS) -1 0L
     let ptr =
         if p <> nativeint -1 && p = nativeint preferredBase then p
         else
-            if p <> nativeint -1 && p <> nativeint preferredBase then
-                munmap(p, unativeint reservationSize) |> ignore
             // Compiled code (snapshot code too) embeds the table's address: a table
             // anywhere else would be read through stale addresses. Fail instead.
             failwithf "FATAL: FuncTable cannot be mapped at its fixed address 0x%X (errno %d)" preferredBase (Marshal.GetLastWin32Error())
@@ -96,13 +93,12 @@ let lookup (idx: int) : int64 =
 [<Literal>]
 let private metaPreferredBase = 0x528000000000L
 let private metaReservationSize = 8L * 1024L * 1024L * 1024L
-let private MAP_NORESERVE = 0x4000
+let private MAP_NORESERVE = Js.Asm.Memory.Unix.MAP_NORESERVE_FLAG
 
 let private metaPtr: nativeint =
-    let p = mmap(nativeint metaPreferredBase, unativeint metaReservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_NORESERVE ||| MAP_FIXED_NOREPLACE, -1, 0L)
+    let p = Js.Asm.Memory.Unix.mmapAtNoReplace (nativeint metaPreferredBase) (unativeint metaReservationSize) (PROT_READ ||| PROT_WRITE) (MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_NORESERVE) -1 0L
     if p = nativeint metaPreferredBase then p
     else
-        if p <> nativeint -1 then munmap(p, unativeint metaReservationSize) |> ignore
         failwithf "FuncTable metadata mmap at 0x%X failed: %d" metaPreferredBase (Marshal.GetLastWin32Error())
 
 /// Fixed address of the metadata table (baked into the `fn_meta` builtin).
@@ -347,15 +343,6 @@ let describeStack (low: int64) (high: int64) (limit: int) : string =
                             found <- found + 1)
     text.ToString()
 
-[<DllImport("libc")>]
-extern nativeint pthread_self()
-[<DllImport("libc")>]
-extern int pthread_getattr_np(nativeint thread, nativeint attr)
-[<DllImport("libc")>]
-extern int pthread_attr_getstack(nativeint attr, nativeint& stackAddr, unativeint& stackSize)
-[<DllImport("libc")>]
-extern int pthread_attr_destroy(nativeint attr)
-
 /// The highest address of the calling thread's stack (0 unknown).
 [<AbstractClass; Sealed>]
 type private StackTopThread =
@@ -364,15 +351,7 @@ type private StackTopThread =
     static member Top
         with get () =
             if StackTopThread.top = 0L then
-                let attr = Marshal.AllocHGlobal 256
-                try
-                    if pthread_getattr_np(pthread_self(), attr) = 0 then
-                        let mutable addr = 0n
-                        let mutable size = 0un
-                        if pthread_attr_getstack(attr, &addr, &size) = 0 then
-                            StackTopThread.top <- int64 addr + int64 size
-                        pthread_attr_destroy attr |> ignore
-                finally Marshal.FreeHGlobal attr
+                StackTopThread.top <- snd (Js.Asm.Memory.ThreadStack.bounds ())
             StackTopThread.top
 
 /// The frames of the running JS code above stack address `low` (the caller's stack

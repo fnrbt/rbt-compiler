@@ -17,7 +17,7 @@ type JsTabContext(heapSize: int) =
     let mutable shapeTableBase =
         let cap = Js.Compile.Compile.getShapeCapacity()
         let size = int64 cap * int64 Js.Runtime.Context.ShapeDescriptorSize
-        let p = tabShapeTableMmap(nativeint 0, unativeint size, 1 ||| 2, 0x02 ||| 0x20, -1, 0L)
+        let p = tabShapeTableMmap(nativeint 0, unativeint size, 1 ||| 2, 0x02 ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG, -1, 0L)
         if p = nativeint -1 then
             failwithf "tab shape table mmap failed: %d" (Marshal.GetLastWin32Error())
         int64 p

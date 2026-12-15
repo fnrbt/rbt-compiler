@@ -656,6 +656,8 @@ let saveWithRuntimeExtension
     (jit: Js.Asm.Jit.JitCompiler)
     (extension: RuntimeExtension option)
     : int64 =
+    if Js.Asm.Target.isArm64 () then
+        raise (PlatformNotSupportedException "Runtime snapshots are not supported on AArch64 yet (JIT/native thunks and A64 relocations are process-local)")
     use fs = File.Create(path)
     use w = new BinaryWriter(fs)
     // Header
@@ -849,6 +851,8 @@ type LoadedSnapshot = {
 /// the running engine's (another build, or another heap geometry).
 /// Caller should catch and fall back to the slow init path.
 let load (path: string) : LoadedSnapshot =
+    if Js.Asm.Target.isArm64 () then
+        raise (PlatformNotSupportedException "Runtime snapshots are not supported on AArch64 yet")
     phaseProbe "snapshot.load.start"
     use fs = File.OpenRead(path)
     use r = new BinaryReader(fs)

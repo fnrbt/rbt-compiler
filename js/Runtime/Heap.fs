@@ -44,11 +44,15 @@ extern int private mprotectHeap(nativeint addr, unativeint length, int prot)
 extern int private madviseHeap(nativeint addr, unativeint length, int advice)
 
 let private allocFixedHeap (preferredBase: nativeint) (size: int) : nativeint =
-    let pageSize = 4096
+    let pageSize = max 4096 Environment.SystemPageSize
     let padded = ((size + pageSize - 1) / pageSize) * pageSize
     let PROT_RW = 1 ||| 2
-    let MAP_PRIVATE_ANON_FIXED_NR = 0x02 ||| 0x20 ||| 0x100000
-    let p = mmapHeap(preferredBase, unativeint padded, PROT_RW, MAP_PRIVATE_ANON_FIXED_NR, -1, 0L)
+    let p =
+        if Js.Asm.Memory.isLinux then
+            let MAP_PRIVATE_ANON_FIXED_NR = 0x02 ||| 0x20 ||| 0x100000
+            mmapHeap(preferredBase, unativeint padded, PROT_RW, MAP_PRIVATE_ANON_FIXED_NR, -1, 0L)
+        else
+            Js.Asm.Memory.Unix.mmapAtNoReplace preferredBase (unativeint padded) PROT_RW (0x02 ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG) -1 0L
     if p = nativeint -1 || p <> preferredBase then
         // Compiled code (snapshot code too) embeds heap addresses (the heap's
         // control words at its base): a heap anywhere else would be corrupted.
@@ -57,7 +61,7 @@ let private allocFixedHeap (preferredBase: nativeint) (size: int) : nativeint =
     else
         // Transparent huge pages for the heap: a promotion touches old space for the first time, and a
         // 4 KiB fault per page is a large part of its cost. (MADV_HUGEPAGE = 14; JS_HEAP_THP=0 turns it off.)
-        if Environment.GetEnvironmentVariable "JS_HEAP_THP" <> "0" then ignore (madviseHeap(p, unativeint padded, 14))
+        if Js.Asm.Memory.isLinux && Environment.GetEnvironmentVariable "JS_HEAP_THP" <> "0" then ignore (madviseHeap(p, unativeint padded, 14))
         p
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]

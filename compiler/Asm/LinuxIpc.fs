@@ -1,6 +1,10 @@
 #nowarn "9"
 #nowarn "51"
-/// Linux x86-64 IPC primitives (memfd, mmap, futex, AF_UNIX SCM_RIGHTS)
+/// IPC primitives (memfd, mmap, futex, AF_UNIX SCM_RIGHTS). Linux x64/arm64;
+/// macOS: memfd -> shm_open (unlinked at once), futex -> os_sync_wait_on_address /
+/// os_sync_wake_by_address_* (macOS 14.4+, shared flag), dup -> fcntl(F_DUPFD_CLOEXEC).
+/// The AF_UNIX SCM_RIGHTS helpers are Linux-only (macOS has no SOCK_SEQPACKET for
+/// AF_UNIX): they fail with a clear error there.
 module Js.Asm.LinuxIpc
 
 open System
@@ -23,8 +27,8 @@ module private Native =
     [<Literal>]
     let MAP_SHARED = 1
 
-    [<Literal>]
-    let SYS_futex = 202L
+    /// futex(2): x86-64 202, arm64 (generic syscall table) 98.
+    let SYS_futex = if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then 98L else 202L
 
     [<Literal>]
     let FUTEX_WAIT = 0
@@ -127,6 +131,57 @@ module private Native =
     [<DllImport("libc", EntryPoint = "prctl", SetLastError = true)>]
     extern int prctl(int option, unativeint arg2, unativeint arg3, unativeint arg4, unativeint arg5)
 
+    // ---- macOS ----
+    // shm_open and fcntl are variadic. Apple's arm64 ABI passes variadic arguments
+    // on the stack, so the variadic argument is declared as a 9th integer argument
+    // after six unused register arguments: x0..x7 carry the fixed arguments and the
+    // padding, and the 9th lands in the first 8-byte stack slot, where the callee's
+    // va_arg reads it. (On x86-64 macOS variadic arguments are passed like fixed
+    // ones; the declared 3rd..8th arguments are then ignored registers / stack.)
+    [<DllImport("libc", EntryPoint = "shm_open", SetLastError = true)>]
+    extern int shm_open_va(string name, int oflag, int64 p2, int64 p3, int64 p4, int64 p5, int64 p6, int64 p7, int64 mode)
+
+    [<DllImport("libc", EntryPoint = "shm_unlink", SetLastError = true)>]
+    extern int shm_unlink(string name)
+
+    [<DllImport("libc", EntryPoint = "fcntl", SetLastError = true)>]
+    extern int fcntl_va(int fd, int cmd, int64 p2, int64 p3, int64 p4, int64 p5, int64 p6, int64 p7, int64 arg)
+
+    [<DllImport("libc", EntryPoint = "os_sync_wait_on_address", SetLastError = true)>]
+    extern int os_sync_wait_on_address(nativeint addr, uint64 value, unativeint size, uint32 flags)
+
+    [<DllImport("libc", EntryPoint = "os_sync_wait_on_address_with_timeout", SetLastError = true)>]
+    extern int os_sync_wait_on_address_with_timeout(nativeint addr, uint64 value, unativeint size, uint32 flags, uint32 clockid, uint64 timeoutNs)
+
+    [<DllImport("libc", EntryPoint = "os_sync_wake_by_address_any", SetLastError = true)>]
+    extern int os_sync_wake_by_address_any(nativeint addr, unativeint size, uint32 flags)
+
+    [<DllImport("libc", EntryPoint = "os_sync_wake_by_address_all", SetLastError = true)>]
+    extern int os_sync_wake_by_address_all(nativeint addr, unativeint size, uint32 flags)
+
+    let MAC_O_RDWR = 0x2
+    let MAC_O_CREAT = 0x200
+    let MAC_O_EXCL = 0x800
+    let MAC_F_SETFD = 2
+    let MAC_FD_CLOEXEC = 1
+    let MAC_F_DUPFD_CLOEXEC = 67
+    let MAC_EINTR = 4
+    let MAC_EAGAIN = 35
+    let MAC_ETIMEDOUT = 60
+    let MAC_ENOENT = 2
+    let MAC_EEXIST = 17
+    /// OS_SYNC_WAIT_ON_ADDRESS_SHARED / OS_SYNC_WAKE_BY_ADDRESS_SHARED
+    let OS_SYNC_SHARED = 1u
+    /// OS_CLOCK_MACH_ABSOLUTE_TIME
+    let OS_CLOCK_MACH_ABSOLUTE_TIME = 32u
+
+let private isMacOS = OperatingSystem.IsMacOS()
+
+let private notOnMacOS (what: string) =
+    raise (PlatformNotSupportedException(sprintf "%s: AF_UNIX SOCK_SEQPACKET with SCM_RIGHTS is Linux-only (not available on macOS)" what))
+
+let mutable private shmCounter = 0
+
 let inline private failIpc (op: string) =
     let err = Marshal.GetLastPInvokeError()
     failwithf "%s failed with errno %d" op err
@@ -144,7 +199,23 @@ let private zeroAligned8 (ptr: nativeint) (byteLen: int) =
 let createMemfd (name: string) (size: int64) : int =
     if size < 0L then
         invalidArg (nameof size) "size must be non-negative"
-    let fd = Native.memfd_create(name, Native.MFD_CLOEXEC)
+    let fd =
+        if isMacOS then
+            // shm_open names are limited to 31 characters; unlink at once (the fd keeps it).
+            let rec attempt tries =
+                let n = Threading.Interlocked.Increment(&shmCounter)
+                let shmName = sprintf "/rbt.%d.%d" Environment.ProcessId n
+                let fd = Native.shm_open_va(shmName, Native.MAC_O_RDWR ||| Native.MAC_O_CREAT ||| Native.MAC_O_EXCL, 0L, 0L, 0L, 0L, 0L, 0L, 0o600L)
+                if fd >= 0 then
+                    Native.shm_unlink(shmName) |> ignore
+                    Native.fcntl_va(fd, Native.MAC_F_SETFD, 0L, 0L, 0L, 0L, 0L, 0L, int64 Native.MAC_FD_CLOEXEC) |> ignore
+                    fd
+                elif Marshal.GetLastPInvokeError() = Native.MAC_EEXIST && tries < 16 then attempt (tries + 1)
+                else fd
+            let fd = attempt 0
+            if fd < 0 then failIpc (sprintf "shm_open (for %s)" name)
+            fd
+        else Native.memfd_create(name, Native.MFD_CLOEXEC)
     if fd < 0 then
         failIpc "memfd_create"
     if size > 0L && Native.ftruncate(fd, size) < 0 then
@@ -155,7 +226,9 @@ let createMemfd (name: string) (size: int64) : int =
 
 /// Duplicate a file descriptor with F_DUPFD_CLOEXEC.
 let dupFd (fd: int) : int =
-    let newFd = Native.fcntl(fd, Native.F_DUPFD_CLOEXEC, 0)
+    let newFd =
+        if isMacOS then Native.fcntl_va(fd, Native.MAC_F_DUPFD_CLOEXEC, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
+        else Native.fcntl(fd, Native.F_DUPFD_CLOEXEC, 0)
     if newFd < 0 then
         failIpc "fcntl(F_DUPFD_CLOEXEC)"
     newFd
@@ -186,28 +259,61 @@ let munmapShared (ptr: nativeint) (size: int64) : unit =
 let futexWait (addr: nativeint) (expected: int32) (timeoutNs: int64) : int =
     if addr = 0n then
         invalidArg (nameof addr) "addr must be non-null"
-    let mutable ts = Native.Timespec()
-    let tsPtr =
-        if timeoutNs < 0L then
-            0n
+    if isMacOS then
+        // os_sync_wait_on_address returns at once when the value differs; report
+        // that as EAGAIN like futex, checking first (a change in between reads as a wake).
+        Threading.Thread.MemoryBarrier()
+        if Marshal.ReadInt32 addr <> expected then 1
         else
-            ts.TvSec <- timeoutNs / 1_000_000_000L
-            ts.TvNsec <- timeoutNs % 1_000_000_000L
-            NativePtr.toNativeInt &&ts
-    let rc = Native.syscall6(Native.SYS_futex, addr, Native.FUTEX_WAIT, expected, tsPtr, 0n, 0)
-    if rc = 0L then
-        0
+            let rc =
+                if timeoutNs < 0L then
+                    Native.os_sync_wait_on_address(addr, uint64 (uint32 expected), 4un, Native.OS_SYNC_SHARED)
+                else
+                    Native.os_sync_wait_on_address_with_timeout(addr, uint64 (uint32 expected), 4un, Native.OS_SYNC_SHARED,
+                                                                Native.OS_CLOCK_MACH_ABSOLUTE_TIME, uint64 (max 1L timeoutNs))
+            if rc >= 0 then 0
+            else
+                match Marshal.GetLastPInvokeError() with
+                | e when e = Native.MAC_ETIMEDOUT -> 2
+                | e when e = Native.MAC_EINTR -> 3
+                | e when e = Native.MAC_EAGAIN -> 1
+                | err -> failwithf "os_sync_wait_on_address failed with errno %d" err
     else
-        match Marshal.GetLastPInvokeError() with
-        | Native.EAGAIN -> 1
-        | Native.ETIMEDOUT -> 2
-        | Native.EINTR -> 3
-        | err -> failwithf "futex(FUTEX_WAIT) failed with errno %d" err
+        let mutable ts = Native.Timespec()
+        let tsPtr =
+            if timeoutNs < 0L then
+                0n
+            else
+                ts.TvSec <- timeoutNs / 1_000_000_000L
+                ts.TvNsec <- timeoutNs % 1_000_000_000L
+                NativePtr.toNativeInt &&ts
+        let rc = Native.syscall6(Native.SYS_futex, addr, Native.FUTEX_WAIT, expected, tsPtr, 0n, 0)
+        if rc = 0L then
+            0
+        else
+            match Marshal.GetLastPInvokeError() with
+            | Native.EAGAIN -> 1
+            | Native.ETIMEDOUT -> 2
+            | Native.EINTR -> 3
+            | err -> failwithf "futex(FUTEX_WAIT) failed with errno %d" err
 
 /// Wake up to `count` waiters on a shared-memory futex (FUTEX_WAKE without FUTEX_PRIVATE_FLAG).
 let futexWake (addr: nativeint) (count: int32) : int32 =
     if addr = 0n then
         invalidArg (nameof addr) "addr must be non-null"
+    if isMacOS then
+        // One waiter at a time, so the result counts the woken waiters as futex does.
+        if count <= 0 then 0
+        else
+            let mutable woken = 0
+            let mutable go = true
+            while go && woken < count do
+                let rc = Native.os_sync_wake_by_address_any(addr, 4un, Native.OS_SYNC_SHARED)
+                if rc >= 0 then woken <- woken + 1
+                elif Marshal.GetLastPInvokeError() = Native.MAC_ENOENT then go <- false
+                else failIpc "os_sync_wake_by_address_any"
+            woken
+    else
     let rc = Native.syscall6(Native.SYS_futex, addr, Native.FUTEX_WAKE, count, 0n, 0n, 0)
     if rc < 0L then
         failIpc "futex(FUTEX_WAKE)"
@@ -215,6 +321,7 @@ let futexWake (addr: nativeint) (count: int32) : int32 =
 
 /// Create a connected AF_UNIX SOCK_SEQPACKET | SOCK_CLOEXEC socket pair.
 let socketpairUnix () : int * int =
+    if isMacOS then notOnMacOS "socketpairUnix"
     let sv = NativePtr.stackalloc<int32> 2
     let rc = Native.socketpair(Native.AF_UNIX, Native.SOCK_SEQPACKET ||| Native.SOCK_CLOEXEC, 0, NativePtr.toNativeInt sv)
     if rc < 0 then
@@ -223,6 +330,7 @@ let socketpairUnix () : int * int =
 
 /// Send message bytes and optional file descriptors via SCM_RIGHTS (MSG_NOSIGNAL).
 let sendMsgWithFds (sockFd: int) (data: ReadOnlySpan<byte>) (fds: ReadOnlySpan<int>) : int =
+    if isMacOS then notOnMacOS "sendMsgWithFds"
     use pData = fixed &MemoryMarshal.GetReference(data)
     let mutable iov = Native.Iovec()
     iov.IovBase <- if data.IsEmpty then 0n else NativePtr.toNativeInt pData
@@ -276,6 +384,7 @@ let sendMsgWithFds (sockFd: int) (data: ReadOnlySpan<byte>) (fds: ReadOnlySpan<i
 
 /// Receive message bytes and optional SCM_RIGHTS file descriptors (MSG_CMSG_CLOEXEC).
 let recvMsgWithFds (sockFd: int) (data: Span<byte>) (fdsOut: Span<int>) : struct (int * int) =
+    if isMacOS then notOnMacOS "recvMsgWithFds"
     use pData = fixed &MemoryMarshal.GetReference(data)
     let mutable iov = Native.Iovec()
     iov.IovBase <- if data.IsEmpty then 0n else NativePtr.toNativeInt pData
@@ -347,3 +456,54 @@ let recvMsgWithFds (sockFd: int) (data: Span<byte>) (fdsOut: Span<int>) : struct
 let setParentDeathSigKill () : unit =
     if OperatingSystem.IsLinux() then
         Native.prctl(Native.PR_SET_PDEATHSIG, unativeint Native.SIGKILL, 0un, 0un, 0un) |> ignore
+
+/// OS services for generated code (which makes no raw system calls): per-OS
+/// constants, libc export addresses JIT code may call directly (native C ABI),
+/// and native-callable wrappers where the OSes differ in behaviour.
+module OsNative =
+    let private isLinux = OperatingSystem.IsLinux()
+
+    /// CLOCK_REALTIME (0 on Linux and macOS).
+    let ClockRealtime = 0
+    /// CLOCK_MONOTONIC: Linux 1, macOS 6.
+    let ClockMonotonic = if isMacOS then 6 else 1
+    /// MADV_DONTNEED (4 on both; on macOS it does NOT zero the pages: use releaseRangeZeroed).
+    let MadvDontneed = 4
+    /// mmap flags of the running OS.
+    let MapPrivate = 0x02
+    let MapFixed = 0x10
+    let MapAnon = if isMacOS then 0x1000 else 0x20
+
+    let private libc =
+        lazy (NativeLibrary.Load(if isMacOS then "/usr/lib/libSystem.B.dylib" else "libc.so.6"))
+
+    /// Address of a libc export (clock_gettime, madvise, mprotect, mmap, ...).
+    let libcExport (name: string) : int64 = int64 (NativeLibrary.GetExport(libc.Force(), name))
+
+    [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+    type Fn2 = delegate of int64 * int64 -> int64
+    [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+    type Fn3 = delegate of int64 * int64 * int64 -> int64
+
+    /// Give [addr, addr+len) back to the OS and make it read as zero (Linux:
+    /// madvise MADV_DONTNEED; macOS: a fresh anonymous MAP_FIXED mapping over it,
+    /// since MADV_DONTNEED does not zero there). 0 or -1.
+    let releaseRangeZeroed (addr: int64) (len: int64) : int64 =
+        if isMacOS then
+            let p = Native.mmap(nativeint addr, unativeint len, Native.PROT_READ ||| Native.PROT_WRITE, MapPrivate ||| MapFixed ||| MapAnon, -1, 0L)
+            if p = nativeint addr then 0L else -1L
+        else
+            let f = Marshal.GetDelegateForFunctionPointer<Fn3>(nativeint (libcExport "madvise"))
+            f.Invoke(addr, len, int64 MadvDontneed)
+
+    let private releaseDelegate = Fn2(fun a l -> releaseRangeZeroed a l)
+    let private futexWaitDelegate = Fn3(fun a e t -> int64 (futexWait (nativeint a) (int32 e) t))
+    let private futexWakeDelegate = Fn2(fun a n -> int64 (futexWake (nativeint a) (int32 n)))
+
+    /// Native-callable (C ABI) pointers for generated code.
+    /// releaseRangeZeroed(addr, len) -> 0 | -1
+    let releaseRangeZeroedPtr : int64 = int64 (Marshal.GetFunctionPointerForDelegate releaseDelegate)
+    /// futexWait(addr, expected:int32, timeoutNs (<0: none)) -> 0 woken | 1 not-equal | 2 timed out | 3 EINTR
+    let futexWaitPtr : int64 = int64 (Marshal.GetFunctionPointerForDelegate futexWaitDelegate)
+    /// futexWake(addr, count) -> number woken
+    let futexWakePtr : int64 = int64 (Marshal.GetFunctionPointerForDelegate futexWakeDelegate)

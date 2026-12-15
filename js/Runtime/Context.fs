@@ -545,10 +545,8 @@ module private NativeVirtualMemory =
     let private PROT_WRITE = 0x2
     [<Literal>]
     let private MAP_PRIVATE = 0x02
-    [<Literal>]
-    let private MAP_ANONYMOUS = 0x20
-    [<Literal>]
-    let private MAP_NORESERVE = 0x4000
+    let private MAP_ANONYMOUS = Js.Asm.Memory.Unix.MAP_ANON_FLAG
+    let private MAP_NORESERVE = Js.Asm.Memory.Unix.MAP_NORESERVE_FLAG
 
     [<DllImport("libc", SetLastError = true)>]
     extern nativeint private mmap(nativeint addr, UIntPtr length, int prot, int flags, int fd, nativeint offset)

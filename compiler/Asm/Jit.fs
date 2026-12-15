@@ -60,7 +60,7 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
 
     /// A region at `desired` when that address is free, else wherever the kernel puts it.
     let regionPreferring (size: int) (desired: int64) =
-        if desired = 0L || not isLinux then new DualMappedRegion(size)
+        if desired = 0L || not (isLinux || isMacOS) then new DualMappedRegion(size)
         else
             try new DualMappedRegion(size, nativeint desired)
             with _ -> new DualMappedRegion(size)
@@ -83,12 +83,14 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
 
     let ensureCapacity (neededBytes: int) =
         let cur = segments.[activeSegment]
-        if cur.Position + neededBytes > cur.Size then
+        if cur.Position + neededBytes + (Memory.codeAlignment () - 1) > cur.Size then
             let newSize = max regionSize neededBytes
             // Next to the full one, so rel32 calls between them stay in range.
             segments.Add(regionPreferring newSize (int64 cur.ExecPtr + int64 cur.Size))
             activeSegment <- segments.Count - 1
 
+    let recordedSites = ResizeArray<int64 * Js.Asm.Masm.ExternalSite[]>()
+    let recordedSitesSync = obj()
     let mutable printedBase = false
     let writeBlockSlice (code: byte[]) (length: int) : DualMappedRegion * int * nativeint =
         lock syncRoot (fun () ->
@@ -97,13 +99,29 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
             if not printedBase then
                 eprintfn "[jit-region] exec base = 0x%X" seg.ExecPtr
                 printedBase <- true
-            let startOffset = seg.Position
             let execAddr = seg.WriteSlice(code, length)
+            let startOffset = int (int64 execAddr - int64 seg.ExecPtr)
             registerExecInterval (int64 execAddr) length
             (seg, startOffset, execAddr))
 
     let writeBlock (code: byte[]) : DualMappedRegion * int * nativeint =
         writeBlockSlice code code.Length
+
+    /// AArch64: reserve a code-aligned block, let `fill` produce its final bytes for
+    /// the block's exec address (patches applied), then write them once.
+    let writeBlockPatched (length: int) (fill: nativeint -> byte[]) : nativeint =
+        lock syncRoot (fun () ->
+            ensureCapacity length
+            let seg = segments.[activeSegment]
+            if not printedBase then
+                eprintfn "[jit-region] exec base = 0x%X" seg.ExecPtr
+                printedBase <- true
+            let startOffset = seg.Reserve length
+            let execAddr = seg.ExecPtr + nativeint startOffset
+            let bytes = fill execAddr
+            seg.WriteAt(startOffset, bytes, 0, length)
+            registerExecInterval (int64 execAddr) length
+            execAddr)
 
     static member ExecIntervalTableAddress : nativeint = execIntervalTable
     static member ExecIntervalCountAddress : nativeint = execIntervalCountPtr
@@ -160,9 +178,13 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
         execAddr
 
     /// Patch emitted code by executable address, writing through the segment's RW mapping.
+    /// AArch64: the patch must be whole aligned instruction words (build them with
+    /// Masm: IMasm.PatchSite / encoders); the I-cache is flushed for the range.
     member _.TryPatchExecAddress(execAddr: int64, bytes: byte[]) : bool =
         if codePatchTrace then
             eprintfn "[code-patch] %d bytes at 0x%X" bytes.Length execAddr
+        if Target.isArm64 () && ((execAddr &&& 3L) <> 0L || (bytes.Length &&& 3) <> 0) then
+            failwithf "JitCompiler.TryPatchExecAddress: AArch64 code patch of %d bytes at 0x%X is not whole aligned 4-byte words" bytes.Length execAddr
         if sharedContains execAddr 1L then
             // The shared image is never writable (W^X, and shared between processes).
             eprintfn "[jit] REFUSED: a %d-byte code patch at 0x%X lands in the read-only shared code image" bytes.Length execAddr
@@ -185,6 +207,8 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
 
     /// Write a slice of code bytes with address patches (zero-copy patch writes)
     member this.WriteCodeSliceWithPatches(code: byte[], length: int, patches: System.Collections.Generic.IReadOnlyList<Js.Asm.StructuredAsm.AddrPatch>) : nativeint =
+        if Target.isArm64 () then
+            failwith "JitCompiler.WriteCodeSliceWithPatches: x64 AddrPatch records only; use WriteCodeSliceWithSites (ExternalSite) on AArch64"
         let (seg, baseOffset, execAddr) = writeBlockSlice code length
         for i = 0 to patches.Count - 1 do
             let patch = patches.[i]
@@ -226,6 +250,49 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
                         Marshal.WriteByte(p + 8n, 0x90uy)
                         Marshal.WriteByte(p + 9n, 0x90uy)
         execAddr
+
+    /// Write `length` bytes of `code` and fill its out-of-buffer sites: each
+    /// `ExternalSite` is applied by the current backend (`IMasm.PatchSite`) with
+    /// siteAddr = exec address of the block + site.Pos, on a copy of the code,
+    /// which is then written once (I-cache flushed on AArch64). The block starts
+    /// at a multiple of the code alignment (AArch64: 16). A target out of the
+    /// site's reach fails in PatchSite.
+    member _.WriteCodeSliceWithSites(code: byte[], length: int, sites: System.Collections.Generic.IReadOnlyList<Js.Asm.Masm.ExternalSite>) : nativeint =
+        writeBlockPatched length (fun execAddr ->
+            let bytes = Array.sub code 0 length
+            let masm = Js.Asm.Masm.current ()
+            for i = 0 to sites.Count - 1 do
+                let s = sites.[i]
+                if s.Site.Pos < 0 || s.Site.Pos >= length then
+                    failwithf "JitCompiler: external site at %d outside the %d-byte block" s.Site.Pos length
+                masm.PatchSite(bytes, 0, s.Site, int64 execAddr + int64 s.Site.Pos, s.Target)
+            if sites.Count > 0 then
+                lock recordedSitesSync (fun () -> recordedSites.Add((int64 execAddr, Seq.toArray sites)))
+            bytes)
+
+    /// Every block written with external sites: (block exec address, its sites;
+    /// site address = block address + Site.Pos). For snapshot relocation.
+    member _.RecordedSites : (int64 * Js.Asm.Masm.ExternalSite[])[] =
+        lock recordedSitesSync (fun () -> recordedSites.ToArray())
+
+    /// Write code and fill its external sites (see WriteCodeSliceWithSites).
+    member this.WriteCodeWithSites(code: byte[], sites: Js.Asm.Masm.ExternalSite list) : nativeint =
+        this.WriteCodeSliceWithSites(code, code.Length, ResizeArray<Js.Asm.Masm.ExternalSite>(sites))
+
+    /// Copy `length` bytes of emitted code at `execAddr` (to build a live patch:
+    /// read, apply `IMasm.PatchSite` / re-encode, then `PatchLiveCode`).
+    member _.ReadCode(execAddr: int64, length: int) : byte[] =
+        let bytes = Array.zeroCreate<byte> length
+        Marshal.Copy(nativeint execAddr, bytes, 0, length)
+        bytes
+
+    /// Live-code patch: write `bytes` (built with Masm) over emitted code at
+    /// `execAddr`, which may be running on other threads. AArch64: whole aligned
+    /// 4-byte words, each written with one store, then the I-cache is flushed.
+    /// Fails (throws) when the range is not in a writable segment.
+    member this.PatchLiveCode(execAddr: int64, bytes: byte[]) =
+        if not (this.TryPatchExecAddress(execAddr, bytes)) then
+            failwithf "JitCompiler.PatchLiveCode: [0x%X, +%d) is not inside writable JIT code" execAddr bytes.Length
 
     /// Write code bytes with address patches (for direct calls)
     /// Patches are applied after loading: rel32 = target - (rip_after_call)

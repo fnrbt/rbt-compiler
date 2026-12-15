@@ -15,7 +15,7 @@ extern int private munmapTable(nativeint addr, unativeint length)
 /// Zeroed memory that costs nothing until it is touched.
 let private mapTable (bytes: int64) : nativeint =
     let PROT_RW = 1 ||| 2
-    let MAP_PRIVATE_ANON = 0x02 ||| 0x20
+    let MAP_PRIVATE_ANON = 0x02 ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG
     let p = mmapTable(0n, unativeint bytes, PROT_RW, MAP_PRIVATE_ANON, -1, 0L)
     if p = nativeint -1 then failwithf "cannot map a GC table of %d bytes" bytes
     p

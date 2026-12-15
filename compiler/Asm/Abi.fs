@@ -41,7 +41,11 @@ type TargetAbi =
       StackGranule: int
       /// Bytes pushed by a call instruction (the return address): 8 on x64
       /// (on the stack), 0 on AArch64 (in the link register).
-      CallPushBytes: int }
+      CallPushBytes: int
+      /// Bytes the caller must reserve above the return address for the callee
+      /// (Win64 "shadow space": 32; 0 elsewhere). Allocate it with the call's
+      /// alignment padding, below any stack arguments.
+      ShadowSpace: int }
 
 /// x64 SysV. Abstract numbering equals x64 numbering (R0=RAX ... R15).
 let x64 =
@@ -57,7 +61,23 @@ let x64 =
       CallerSaved = [ Reg.R0; Reg.R1; Reg.R2; Reg.R6; Reg.R7; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
       StackAlign = 16
       StackGranule = 8
-      CallPushBytes = 8 }
+      CallPushBytes = 8
+      ShadowSpace = 0 }
+
+/// x64 Windows (Microsoft x64). Args rcx rdx r8 r9; rsi/rdi are callee-saved
+/// (so the abstract saved sets differ from SysV: code must take them from
+/// `Abi.calleeSaved ()` / `Abi.callerSaved ()`, never assume). XMM6-15 are
+/// callee-saved too: JIT code that calls native code with live F6..F15 must
+/// treat them as preserved; entry stubs that clobber them must save them.
+let x64Win =
+    { x64 with
+        Name = "x64-win64"
+        Args = [ Reg.R1; Reg.R2; Reg.R8; Reg.R9 ]                 // rcx rdx r8 r9
+        Ret2 = Reg.R2
+        FArgs = [ FReg.F0; FReg.F1; FReg.F2; FReg.F3 ]
+        CalleeSaved = [ Reg.R3; Reg.FP; Reg.R6; Reg.R7; Reg.R12; Reg.R13; Reg.R14; Reg.R15 ]
+        CallerSaved = [ Reg.R0; Reg.R1; Reg.R2; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
+        ShadowSpace = 32 }
 
 /// AArch64 AAPCS64 (Linux and Apple; Apple differences don't affect us: we
 /// never pass variadic or small stack arguments).
@@ -80,16 +100,18 @@ let arm64 =
       CallerSaved = [ Reg.R0; Reg.R1; Reg.R2; Reg.R6; Reg.R7; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
       StackAlign = 16
       StackGranule = 16
-      CallPushBytes = 0 }
+      CallPushBytes = 0
+      ShadowSpace = 0 }
 
 let forTarget (arch: Target.Arch) =
     match arch with
-    | Target.X64 -> x64
+    | Target.X64 -> if System.OperatingSystem.IsWindows() then x64Win else x64
     | Target.Arm64 -> arm64
 
 let current () = forTarget Target.current
 
-/// Native integer argument register `i` (0-based; at most 6 are portable).
+/// Native integer argument register `i` (0-based; at most 4 are portable:
+/// Win64 has 4 argument registers).
 let arg (i: int) = (current ()).Args.[i]
 /// Native integer return register. NOTE: equals `arg 0` on AArch64.
 let ret () = (current ()).Ret
@@ -99,6 +121,8 @@ let fret () = (current ()).FRet
 let calleeSaved () = (current ()).CalleeSaved
 let callerSaved () = (current ()).CallerSaved
 let physical (r: Reg) = (current ()).Physical.[int r]
+/// Win64 shadow space the caller reserves at every native call (else 0).
+let shadowSpace () = (current ()).ShadowSpace
 
 /// Stack bytes occupied by `Masm.push` of `n` registers: 8n on x64, 8n
 /// rounded up to 16 on AArch64 (the padding sits ABOVE the pushed registers,

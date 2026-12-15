@@ -15,6 +15,10 @@ type Cond =
     // ---- general forms ----
     /// a CMP b (signed/unsigned per Cmp) at the given width.
     | CCmp of Cmp * Width * Reg * Operand
+    /// reg CMP [mem] at the given width (signed/unsigned per Cmp). Clobbers no
+    /// abstract register (A64 loads into backend scratch). For hot leaves with
+    /// no free register, e.g. comparing against RuntimeContext fields.
+    | CCmpMem of Cmp * Width * Reg * Mem
     /// (a AND b) == 0 when `zero`, else (a AND b) != 0.
     | CTest of zero: bool * Width * Reg * Operand
     /// Float comparison (see FCmp for NaN semantics).
@@ -83,6 +87,7 @@ module Cond =
     let negate (c: Cond) : Cond =
         match normalize c with
         | CCmp(cmp, w, a, b) -> CCmp(Cmp.negate cmp, w, a, b)
+        | CCmpMem(cmp, w, a, m) -> CCmpMem(Cmp.negate cmp, w, a, m)
         | CTest(z, w, a, b) -> CTest(not z, w, a, b)
         | CFloat(f, p, a, b) -> CFloat(FCmp.negate f, p, a, b)
         | CAddOverflows _ | CSubOverflows _ | CMulOverflows _ | CFlagsBelowEqual ->
@@ -128,6 +133,11 @@ type Site = { Kind: SiteKind; Pos: int }
 ///   * No flags survive a sequence; conditions are fused (`Cond`).
 ///   * Stack: SP moves only by multiples of `Abi.current().StackGranule`;
 ///     `Push`/`Pop` handle padding.
+///   * SP as an operand is legal ONLY in: Mov W64 to or from SP; Mem.Base = SP
+///     (Load/Store/StoreImm/Lea/FLoad/FStore/atomics); Alu Add/Sub W64 with
+///     dst = a = SP and an immediate or register b (the caller keeps the result
+///     granule-aligned, e.g. rounds a dynamic size up first); AdjustSp; AlignSp.
+///     Anything else with SP is undefined (backends may reject it).
 type IMasm =
     abstract Name: string
 
@@ -199,6 +209,10 @@ type IMasm =
     abstract Pop: regs: Reg list -> byte[]
     /// SP := SP + delta (delta a multiple of the stack granule).
     abstract AdjustSp: delta: int -> byte[]
+    /// SP := SP rounded down to Abi StackAlign (x64 `and rsp,-16`; nothing on
+    /// AArch64, where SP is always aligned). For code entered at unknown
+    /// alignment before a native call; save SP first (Mov to a callee-saved reg).
+    abstract AlignSp: unit -> byte[]
     /// Establish a frame: afterwards [FP] = caller's FP, [FP + 8] = return
     /// address, [FP + 16 + 8i] = the i-th 8-byte slot the caller pushed before
     /// the call, and SP = FP.
@@ -228,6 +242,11 @@ type IMasm =
     abstract PatchSite: code: byte[] * codeOffset: int * site: Site * siteAddr: int64 * targetAddr: int64 -> unit
     /// Read back the target of a filled site (inverse of PatchSite).
     abstract ReadSite: code: byte[] * codeOffset: int * site: Site * siteAddr: int64 -> int64
+    /// True iff PatchSite(code, _, site, siteAddr, targetAddr) would succeed:
+    /// the target is within that site kind's exact encodable range (ranges
+    /// are asymmetric and backend-defined) and alignment is satisfied. Use
+    /// this, not ShortReach, for branch relaxation.
+    abstract SiteReaches: site: Site * siteAddr: int64 * targetAddr: int64 -> bool
     abstract ShortReach: int
     abstract LongReach: int64
     abstract LeaReach: int64

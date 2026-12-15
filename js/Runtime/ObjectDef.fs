@@ -827,8 +827,13 @@ let private icuCasing = lazy (
     if getIcuVersion() = 0 && loadIcu() = 0 then
         invalidOp "Locale-sensitive string casing requires ICU"
     let version = getIcuVersion() >>> 24
-    let library = NativeLibrary.Load($"libicuuc.so.{version}")
-    let entry name = NativeLibrary.GetExport(library, $"{name}_{version}")
+    // macOS: the system ICU (libicucore) exports unversioned symbols.
+    let library =
+        if OperatingSystem.IsMacOS() then NativeLibrary.Load "/usr/lib/libicucore.A.dylib"
+        else NativeLibrary.Load($"libicuuc.so.{version}")
+    let entry name =
+        if OperatingSystem.IsMacOS() then NativeLibrary.GetExport(library, name)
+        else NativeLibrary.GetExport(library, $"{name}_{version}")
     let upper = Marshal.GetDelegateForFunctionPointer<LocaleCaseMap>(entry "u_strToUpper")
     let lower = Marshal.GetDelegateForFunctionPointer<LocaleCaseMap>(entry "u_strToLower")
     let fromTag = Marshal.GetDelegateForFunctionPointer<LocaleFromTag>(entry "uloc_forLanguageTag")
