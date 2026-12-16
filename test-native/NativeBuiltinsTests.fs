@@ -140,6 +140,44 @@ let runAll () : int =
                 Marshal.FreeHGlobal mem
         with ex ->
             fail (check name false (ex.Message.Split('\n').[0]))
+    // str_concat / str_eq (the shared-ABI builtins of string `+` and `=`), with a null operand.
+    try
+        let ab = Text.Encoding.UTF8.GetBytes "h\u00E9llo, \U0001F600"
+        let mem = Marshal.AllocHGlobal(ab.Length + 64)
+        try
+            Marshal.Copy(ab, 0, mem, ab.Length)
+            let x = Ident.genStated "x" ValueKind.Ref
+            let y = Ident.genStated "y" ValueKind.Ref
+            let c = Ident.genStated "c" ValueKind.Ref
+            let fromUtf8 (off: int) (len: int) = HL.fsharpBuiltin "fsharp_string_from_utf8" [ lit (int64 mem + int64 off); lit (int64 len) ]
+            let dst = int64 mem + int64 ab.Length
+            // "h\u00E9llo, " is 8 bytes; the rest the emoji.
+            // The shared-ABI results state no kind: bound to an identifier stated a JS value, as the
+            // front end does (LayoutEmit.strConcat).
+            let r = Ident.genStated "r" ValueKind.Value
+            let prog (body: HL.Expr) =
+                HL.Let([ x ], fromUtf8 0 8,
+                    HL.Let([ y ], fromUtf8 8 (ab.Length - 8),
+                        HL.Let([ c ], HL.sharedAbiBuiltin "str_concat" [ HL.Var x; HL.Var y ],
+                            HL.Let([ r ], body, HL.Return [ HL.Var r ]))))
+            let whole = Ident.genStated "w" ValueKind.Ref
+            let written = run (prog (HL.fsharpBuiltin "fsharp_string_utf8_encode" [ HL.Var c; lit dst; lit 64L ]))
+            let out = Array.zeroCreate<byte> (int written)
+            Marshal.Copy(nativeint dst, out, 0, int written)
+            let eqWhole =
+                run (HL.Let([ whole ], fromUtf8 0 ab.Length, prog (HL.sharedAbiBuiltin "str_eq" [ HL.Var c; HL.Var whole ])))
+            let eqPart = run (prog (HL.sharedAbiBuiltin "str_eq" [ HL.Var c; HL.Var x ]))
+            let nc = Ident.genStated "nc" ValueKind.Value
+            let nullConcat =
+                run (prog (HL.Let([ nc ], HL.sharedAbiBuiltin "str_concat" [ lit 0L; HL.Var y ],
+                               HL.fsharpBuiltin "fsharp_string_utf8_length" [ HL.Var nc ])))
+            fail (check "str_concat / str_eq"
+                      (out = ab && eqWhole = 5L && eqPart = 4L && nullConcat = int64 (ab.Length - 8))
+                      (sprintf "concat %A, eq %d / %d, null concat length %d" out eqWhole eqPart nullConcat))
+        finally
+            Marshal.FreeHGlobal mem
+    with ex ->
+        fail (check "str_concat / str_eq" false (ex.Message.Split('\n').[0]))
     // The literal-area encoding: header tag 1 | length << 8, UTF-16 code units, 8-byte padding.
     let bytes = Js.QuoteLang.TypedPtr.StringObject.encode "hé!"
     fail (check "StringObject.encode layout"
@@ -159,7 +197,7 @@ let runAll () : int =
         let wanted =
             [ "heap_slots_alloc"; "heap_bytes_alloc"; "fsharp_array_alloc_root"; "fsharp_array_alloc_raw"
               "fsharp_byte_array_alloc"; "fsharp_string_utf8_encode"; "fsharp_string_utf8_length"
-              "fsharp_string_from_utf8"; "fsharp_string_contains"; "fsharp_string_index_of" ]
+              "fsharp_string_from_utf8"; "fsharp_string_contains"; "fsharp_string_index_of"; "str_concat"; "str_eq" ]
         let externals = m.Relocations |> Array.map (fun r -> r.Symbol) |> Set.ofArray
         let missing = wanted |> List.filter (fun n -> not (exported.Contains n))
         fail (check "AOT runtime module exports every builtin, no <main>, only rt_* externals"

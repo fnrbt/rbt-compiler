@@ -945,3 +945,15 @@ undefined (runtime module 6,963 bytes of text with the collector).
 **Behaviour.** Same answers; a new `install` invalidates the cache.
 
 **Checked.** test-native: ALL 18 GROUPS PASSED with W3a-5/6 (299 PASS lines).
+
+## W3a-5. Native `str_concat` / `str_eq`
+
+**What.** `FSharpNativeRuntime.stringPack` defines the shared-ABI builtins the F# front end emits for string
+`+` (`str_concat`, allocates with a checked `allocBytes`, operands opened after it) and `=` (`str_eq`,
+NoGc, a JS bool 5/4). A null operand is the empty string, as in .NET. Natively, `invalidArg` and every
+other message built with `+` failed with "Invalid primop: LowBuiltin str_concat".
+
+**Behaviour.** JS/wasm unchanged (the JS runtime keeps its own definitions; packs are not installed there).
+
+**Checked.** test-native: NativeBuiltinsTests `str_concat / str_eq` (astral characters, a null operand);
+FrontendLanguageTests string case (W3a-6).

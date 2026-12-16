@@ -157,6 +157,45 @@ let stringPack : NativeBuiltins.Pack =
                 mkSmi (int32 (if from' > len then len else from'))
             else mkSmi (int32 (Str.find s sr from'))
         @>
+        // The shared-ABI string builtins the F# front end emits for `+` and `=` on strings (the JS
+        // runtime defines them in js/Runtime/BuiltinRegistry). A null string (reference 0) is
+        // empty, as in .NET. The concatenation is allocated with its size (a checked allocBytes),
+        // and the operands are opened after it: the allocation can collect.
+        NativeBuiltins.defineNoGc batch "str_eq" <@ fun (a: Val) (b: Val) ->
+            let lenA = if int32 a = 0 then 0L else (int64 (load32int (toAbsolute a)) &&& 0xFFFFFFFFL) >>> 8
+            let lenB = if int32 b = 0 then 0L else (int64 (load32int (toAbsolute b)) &&& 0xFFFFFFFFL) >>> 8
+            if lenA <> lenB then 4
+            else
+                let mutable equal = 1L
+                let mutable i = 0L
+                while i < lenA && equal = 1L do
+                    if load16i (toAbsolute a + stringData + i * 2L) <> load16i (toAbsolute b + stringData + i * 2L) then
+                        equal <- 0L
+                    i <- i + 1L
+                if equal = 1L then 5 else 4
+        @>
+        let maxConcatLength = Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength
+        let invalidConcat = NativeBuiltins.InvalidBlockSizeReason
+        NativeBuiltins.define batch "str_concat" <@ fun (a: Val) (b: Val) ->
+            let lenA = if int32 a = 0 then 0L else (int64 (load32int (toAbsolute a)) &&& 0xFFFFFFFFL) >>> 8
+            let lenB = if int32 b = 0 then 0L else (int64 (load32int (toAbsolute b)) &&& 0xFFFFFFFFL) >>> 8
+            let len = lenA + lenB
+            if len > maxConcatLength then
+                heapExhausted invalidConcat len |> ignore
+                0
+            else
+                let r = allocBytes ((4L + len * 2L + 7L) &&& ~~~7L)
+                store32i r (int32 (1L ||| (len <<< 8))) |> ignore
+                let mutable i = 0L
+                while i < lenA do
+                    store16i (r + stringData + i * 2L) (load16i (toAbsolute a + stringData + i * 2L)) |> ignore
+                    i <- i + 1L
+                let mutable j = 0L
+                while j < lenB do
+                    store16i (r + stringData + (lenA + j) * 2L) (load16i (toAbsolute b + stringData + j * 2L)) |> ignore
+                    j <- j + 1L
+                int32 (heapRef r)
+        @>
         let maxStringLength = Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength
         let invalidSize = NativeBuiltins.InvalidBlockSizeReason
         NativeBuiltins.define batch "fsharp_string_from_utf8" <@ fun (src: int64) (len: int64) ->
