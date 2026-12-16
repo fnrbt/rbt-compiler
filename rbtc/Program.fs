@@ -79,7 +79,7 @@ let main argv =
                 companion ".crypto.rbo" "crypto routines" (AotFrontDoor.cryptoRoutinesFor m)
                 @ companion ".runtime.rbo" "F# runtime builtins" (AotFrontDoor.runtimeBuiltinsFor opts m)
                 @ companion ".kernel.rbo" "kernel runtime stubs" (if kernel then Some (AotFrontDoor.kernelRuntime ()) else None)
-            let provided = companions |> Seq.collect (fun r -> r.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
+            let provided = (m :: companions) |> Seq.collect (fun r -> r.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
             let undefined =
                 (m :: companions) |> List.collect AotFrontDoor.undefinedSymbols
                 |> List.filter (fun s -> not (provided.Contains s)) |> List.distinct |> List.sort
