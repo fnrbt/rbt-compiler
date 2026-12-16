@@ -237,6 +237,14 @@ let private runSource =
           "    fails <- fails ||| check 17 (fl &&& 2L = 2L && fl &&& 0x200L = 0x200L)"
           "    let fp = cpuReadRbp ()"                             // a frame pointer above the stack pointer
           "    fails <- fails ||| check 18 (fp &&& 7L = 0L && fp > sp - 65536L && fp < sp + 1048576L && ptrRead64 (fp + 8L) <> 0L)"
+          // A CAS increment loop (the shape of the OS layer's kCas64 retry loops): 1000 steps.
+          "    ptrWrite64 (b + 136L) 0L"
+          "    let mutable steps = 0"
+          "    let mutable misses = 0"
+          "    while steps < 1000 do"
+          "        let cur = ptrRead64 (b + 136L)"
+          "        if cpuCmpxchg64 (b + 136L) cur (cur + 3L) = cur then steps <- steps + 1 else misses <- misses + 1"
+          "    fails <- fails ||| check 19 (ptrRead64 (b + 136L) = 3000L && misses = 0 && cpuCmpxchg64 (b + 136L) 2999L 0L = 3000L)"
           "    fails"
           "" ]
 
@@ -249,7 +257,7 @@ let private runChecks () =
         try
             let fails = FrontendNativeTests.runSource "machine" runSource addr
             if fails = 0L then
-                printfn "  PASS: machine intrinsics run (ptr*, _off/_idx, mem_copy_words, xchg64, cmpxchg64, rdtsc, cpuid, cpuid_regs, read_cs/rsp/rbp/flags, fences, clflush, struct_at)"
+                printfn "  PASS: machine intrinsics run (ptr*, _off/_idx, mem_copy_words, xchg64, cmpxchg64 (hit, miss, 1000-step CAS loop), rdtsc, cpuid, cpuid_regs, read_cs/rsp/rbp/flags, fences, clflush, struct_at)"
                 0
             else
                 printfn "  FAIL: machine intrinsics run: failed checks bit set 0x%x" fails

@@ -1128,3 +1128,15 @@ Tests:
   ordinary quotients and remainders are unchanged.
 - FrontendNativeTests: AOT text of `1000 / x` holds no throw-diagnostic address and does hold
   the trap.
+
+## 55. `cpu_cmpxchg64` / `cpu_read_flags`: parity with fsc's KX (branch fsc-os-w2x)
+
+fsc now has both intrinsics (K's KX, compiler/tests/test_cpu_atomics.fsx), with the same
+int64 signatures rbt has had since #1/#22. They back the OS layer's `kCas64` and
+`spinLockIrq` (RC.31):
+- `cpu_cmpxchg64 (addr: int64) (expected: int64) (desired: int64) : int64` is
+  `lock cmpxchg [addr], desired` with RAX = expected, and returns the old value.
+- `cpu_read_flags () : int64` is `pushfq ; pop rax`.
+No codegen change. The run-time checks now cover K's cases: CAS hit and miss (check 10), a
+1000-step CAS increment loop with no misses and a final stale CAS that must fail (check 19),
+and RFLAGS bit 1 and IF (check 17).
