@@ -63,3 +63,33 @@ Later native-path tests (front end to native code) go here.
 arm64 encodings, Generalization ALL PASSED. The same project run against master (e87c2aac) gives identical output.
 No Js and no Rbt.Unicode in its restore graph.
 
+
+## 3. Native function table and native-ABI runner (first part of the native front door)
+
+**What.**
+- New `compiler/Runtime/NativeFuncTable.fs` (`Js.Runtime.NativeFuncTable`) provides a fixed-capacity
+  unmanaged table of code addresses for hosts without the JS runtime. `withLoweringHooks` installs it as
+  LowerToLowIR's `funcTableBaseAddr` / `funcTableRegister` / `funcTablePatch` for one lowering and restores
+  the previous hooks afterwards. `patchFromLabels` fills the slots that lowering reserved, once the code is
+  placed.
+- `SemispaceRuntime.compileAndRunNative` compiles with the direct native call ABI (`jsCallConvention =
+  false`) and patches the table before it runs `<main>`. `compileAndRun` is unchanged: the JS convention
+  with no table.
+- test-native gains `FrontendNativeTests`: five small F# programs go through the typed front end, then
+  HighLang, CPS, LowIR, and native code, all in-process and without the JS runtime. They cover direct and
+  tail recursion, closures through the table, unions/records/lists, int32 wrap-around, a captured mutable
+  int and a captured mutable int64.
+
+**Why.** Lowered F# closure calls read `[funcTableBaseAddr + idx*8]`. Without the JS engine, which sets
+those hooks in js/Compile, the base is 0 and every closure call faults. Front-end functions are
+also emitted for the JS argument-area convention by default. Run natively, any program with a call
+overflowed the stack or returned garbage. Neither change touches the JS path: the hooks keep their
+defaults unless a host installs a table, and `compileAndRun` still passes `true`.
+
+**Not yet.** The AOT module path (`compileProgramToAotModule`) still embeds `funcTableBaseAddr` as a
+literal. A relocatable table symbol is a separate change. The `fsharp_*` runtime builtins (arrays,
+strings, etc.) are still only in js/FSharpRuntime. A program that allocates an array fails to
+compile with "Invalid primop: LowBuiltin fsharp_array_alloc_root" (planned change 5).
+
+**Checked.** test-native: ALL 11 GROUPS PASSED (127 PASS lines; the 10 earlier groups are unchanged).
+Restore graph is still free of Js and Rbt.Unicode.

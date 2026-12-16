@@ -312,13 +312,13 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
                 if exhaustedPin.IsAllocated then exhaustedPin.Free()
                 NativeMemory.Free(rawMem)
 
-/// Compile and execute a `LowIR.Program` inside a fresh isolated `SemispaceRuntime`
-/// using `GcPolicy.semispaceCheney` (or an explicit `GcPolicy` override).
-let compileAndRun
+let private compileAndRunWith
     (semispaceBytes: int)
     (poisonOldSpace: bool)
     (gcPolicy: GcPolicy option)
     (builtins: BuiltinRegistry)
+    (jsCallConvention: bool)
+    (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable option)
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
     let policy = defaultArg gcPolicy GcPolicy.semispaceCheney
@@ -336,11 +336,40 @@ let compileAndRun
                     (Js.Asm.Backend.current ())
                     builtins
                     prog
-                    true
+                    jsCallConvention
             let baseAddr = jit.WriteCodeWithSites(code, sites)
+            match funcTable with
+            | Some table -> Js.Runtime.NativeFuncTable.patchFromLabels table (int64 baseAddr) labels |> ignore
+            | None -> ()
             let mainOffset = Map.find "<main>" labels
             let result = runtime.RunEntry(baseAddr + nativeint mainOffset)
             result, runtime.CollectionCount, runtime.LiveBytesAfterLastGc
         finally
             Js.IR.LowCodeGen.setGcTrampoline savedGc
             Js.IR.LowCodeGen.setHeapExhaustedHandler savedExhausted)
+
+/// Compile and execute a `LowIR.Program` inside a fresh isolated `SemispaceRuntime`
+/// using `GcPolicy.semispaceCheney` (or an explicit `GcPolicy` override).
+let compileAndRun
+    (semispaceBytes: int)
+    (poisonOldSpace: bool)
+    (gcPolicy: GcPolicy option)
+    (builtins: BuiltinRegistry)
+    (prog: Js.IR.LowIR.Program)
+    : int64 * int * int64 =
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins true None prog
+
+/// Compile and run a program from a front end (for example the typed F# front end) natively:
+/// functions use the direct native call ABI (`jsCallConvention = false`; the JS convention passes
+/// arguments through the JS engine's argument area, which this runtime does not have), and
+/// closure calls go through `funcTable`, which must have been installed while the program was
+/// lowered (`NativeFuncTable.withLoweringHooks`). Its slots are patched once the code is placed.
+let compileAndRunNative
+    (semispaceBytes: int)
+    (poisonOldSpace: bool)
+    (gcPolicy: GcPolicy option)
+    (builtins: BuiltinRegistry)
+    (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
+    (prog: Js.IR.LowIR.Program)
+    : int64 * int * int64 =
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) prog

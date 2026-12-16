@@ -48,6 +48,7 @@
     <Compile Include="CodeGen\LowCodeGen.fs" />
 
     <!-- Standalone semispace GC runtime -->
+    <Compile Include="Runtime\NativeFuncTable.fs" />
     <Compile Include="Runtime\SemispaceRuntime.fs" />
 
     <!-- QuoteLang: F# quotations support -->

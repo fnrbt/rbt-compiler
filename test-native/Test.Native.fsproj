@@ -2,8 +2,9 @@
 
   <!--
     The JS-free part of the compiler test suite. It links the test-cps groups that need only the compiler core and
-    the F# language pack (no js/ project, no Rbt.Unicode.Core), so the backend and the native/AOT path can be
-    tested on a machine without the browser runtime. test-cps remains the full suite.
+    the F# language pack (no js/ project, no Rbt.Unicode.Core), plus the front-end-to-native tests, so the
+    backend and the native/AOT path can be tested on a machine without the browser runtime. test-cps remains the
+    full suite.
   -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -24,12 +25,14 @@
     <Compile Include="..\test-cps\MasmTests.fs" Link="MasmTests.fs" />
     <Compile Include="..\test-cps\Arm64EncodingTests.fs" Link="Arm64EncodingTests.fs" />
     <Compile Include="..\test-cps\GeneralizationTests.fs" Link="GeneralizationTests.fs" />
+    <Compile Include="FrontendNativeTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\compiler\Compiler.fsproj" />
     <ProjectReference Include="..\compiler\FSharp\Compiler.FSharp.fsproj" />
+    <ProjectReference Include="..\compiler\FSharpFrontend\Core\Compiler.FSharpFrontend.Core.fsproj" />
   </ItemGroup>
 
 </Project>
