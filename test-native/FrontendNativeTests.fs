@@ -153,6 +153,15 @@ let private symbolicTableCases (dir: string) : int =
         check "closure calls reference the table symbol in AOT code (Abs64)"
             (tableRelocs.Length > 0 && tableRelocs |> Array.forall (fun r -> r.Kind = Js.Asm.AotObject.Abs64))
             (sprintf "%d relocations to %s (kinds %A)" tableRelocs.Length sym (tableRelocs |> Array.map (fun r -> r.Kind)))
+        // The JIT's call-target guard reads its executable-interval table at fixed process
+        // addresses; AOT code must not embed them (a booted image faults on the first closure call).
+        let contains (needle: byte[]) =
+            let t = m.Text
+            seq { 0 .. t.Length - needle.Length } |> Seq.exists (fun i -> Array.forall2 (=) needle t.[i .. i + needle.Length - 1])
+        let jitAddrs = [ Js.Asm.Jit.JitCompiler.ExecIntervalCountAddress; Js.Asm.Jit.JitCompiler.ExecIntervalTableAddress ]
+        check "AOT closure calls embed no JIT exec-interval table address"
+            (not (jitAddrs |> List.exists (fun a -> contains (BitConverter.GetBytes(int64 a)))))
+            "found a movabs of the JIT's exec-interval count/table address in AOT text"
         use plain = new NativeFuncTable.NativeFuncTable(1024)
         let failed =
             try

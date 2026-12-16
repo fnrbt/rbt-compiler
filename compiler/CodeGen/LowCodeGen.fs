@@ -10474,6 +10474,10 @@ let private jitEmitIndirectCallBadTarget (cfg: JitCfg) (badLbl: int) (targetReg:
     jitTerm cfg badLbl (CJmp contLbl)
 
 let private jitEmitExecIntervalGuard (cfg: JitCfg) (entryBlock: int) (targetReg: Reg) (okLbl: int) (badLbl: int) =
+    // The guard reads the JIT's executable-interval table at fixed process addresses. AOT code
+    // has no such table (its code is linked; a closure's target comes from the function
+    // table), so it calls directly; embedding the JIT's addresses would fault at run time.
+    if CodegenThread.AotState.IsSome then jitTerm cfg entryBlock (CJmp okLbl) else
     let loopLbl = jitNewBlock cfg
     let checkEndLbl = jitNewBlock cfg
     let nextLbl = jitNewBlock cfg

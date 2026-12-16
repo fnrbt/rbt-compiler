@@ -1020,3 +1020,12 @@ naming the type. Names: `RawOverlay.sizeIntrinsics` (settable). test-native `Raw
 `{ A: int64; [<Bits 3>] B: int; C: byte }` = 13, `{ a: int; b: int64 }` = 16,
 `{ [<Bits 3>] x; [<Bits 5>] y; z: byte }` = 5, the size through a generic function and an indexed
 overlay built from it, and the non-overlay error.
+
+## 47. AOT code calls closures without the JIT's exec-interval guard (branch fsc-os-w2s2)
+
+`CallIndirect` (and the this-call form) guarded the target with a walk of the JIT's
+executable-interval table, read through `movabs` of fixed process addresses
+(`JitCompiler.ExecIntervalCountAddress`, 0x530000000000). AOT code (`CodegenThread.AotState`)
+has no such table, so a booted image faulted at its first closure call (S2). Under AOT the
+guard is now a direct jump to the call. test-native FrontendNativeTests: the AOT text of a
+closure-calling program contains neither address.
