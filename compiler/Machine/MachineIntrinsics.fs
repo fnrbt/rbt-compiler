@@ -52,6 +52,18 @@ module X64 =
     let combineEdxEax = [| 0x48uy; 0xC1uy; 0xE2uy; 0x20uy; 0x48uy; 0x09uy; 0xD0uy |]
     /// mov rax, rsp
     let movRaxRsp = [| 0x48uy; 0x89uy; 0xE0uy |]
+    /// pushfq ; pop rax
+    let readFlags = [| 0x9Cuy; 0x58uy |]
+    /// mov rax, rbp
+    let movRaxRbp = [| 0x48uy; 0x89uy; 0xE8uy |]
+    /// CPUID with EAX = leaf, ECX = subleaf, RDX = destination; stores EAX, EBX, ECX, EDX as four
+    /// dwords at the destination and leaves EAX (zero-extended) in RAX. RBX is preserved:
+    ///   push rbx ; push rdx ; cpuid ; push rdx ; mov rdx, [rsp+8] ; mov [rdx], eax ;
+    ///   mov [rdx+4], ebx ; mov [rdx+8], ecx ; pop rcx ; mov [rdx+12], ecx ; add rsp, 8 ; pop rbx
+    let cpuidRegs =
+        [| 0x53uy; 0x52uy; 0x0Fuy; 0xA2uy; 0x52uy; 0x48uy; 0x8Buy; 0x54uy; 0x24uy; 0x08uy
+           0x89uy; 0x02uy; 0x89uy; 0x5Auy; 0x04uy; 0x89uy; 0x4Auy; 0x08uy; 0x59uy; 0x89uy; 0x4Auy; 0x0Cuy
+           0x48uy; 0x83uy; 0xC4uy; 0x08uy; 0x5Buy |]
     /// mov rax, cs
     let movRaxCs = [| 0x48uy; 0x8Cuy; 0xC8uy |]
     /// lidt [rax] / lgdt [rax]
@@ -276,6 +288,10 @@ let entries : Entry list =
       reads "cpu_rdtsc" (Array.append X64.rdtsc X64.combineEdxEax)
       reads "cpu_read_rsp" X64.movRaxRsp
       reads "cpu_read_cs" X64.movRaxCs
+      // RFLAGS, and the frame pointer of the calling compiled function (stack walks: [rbp] = the
+      // caller's RBP, [rbp+8] = the return address)
+      reads "cpu_read_flags" X64.readFlags
+      reads "cpu_read_rbp" X64.movRaxRbp
       onRax "cpu_lidt" X64.lidtRax
       onRax "cpu_lgdt" X64.lgdtRax
       onRax "cpu_ltr" X64.ltrAx
@@ -297,6 +313,8 @@ let entries : Entry list =
       x64 "cpu_cpuid" (fun a ->
           seqList [ argsTo a [ rax ]; bytes X64.pushRbx; bytes X64.xorEcxEcx; bytes X64.cpuid
                     bytes X64.movRaxRcx; bytes X64.popRbx ])
+      // cpuid_regs(leaf, subleaf, dst): EAX, EBX, ECX, EDX -> dwords dst+0/4/8/12; result EAX
+      x64 "cpu_cpuid_regs" (fun a -> seqList [ argsTo a [ rax; rcx; rdx ]; bytes X64.cpuidRegs ])
 
       // ---- Intel VMX: results are 1 on VMfail, 0 on success ----
       vmxOnPointer "cpu_vmxon" X64.vmxonRax

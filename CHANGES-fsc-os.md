@@ -643,3 +643,23 @@ layout. The literal encoding is what W1 needs to emit `__rbt_heap_literals`.
 JS aliases there (a pack is never installed by the JS engine).
 
 **Checked.** test-native: ALL 18 GROUPS PASSED (282 PASS lines; NativeBuiltinsTests has 17).
+
+## 20. machine-x64: `cpu_read_flags`, `cpu_read_rbp`, `cpu_cpuid_regs`
+
+These three intrinsics replace the OS's raw fake-closure stubs for RFLAGS, RBP and full CPUID
+(os/proc.fs `cpuFlagsInit`/`cpuidQuery`, ap.fs `panicRbpStub`, ipc.fs gcShim +1056, gpu_intel.fs
+CPUID stubs). Without them, each of those sites would need executable stub pages and `call_raw`.
+- `cpu_read_flags ()`: `pushfq ; pop rax`.
+- `cpu_read_rbp ()`: `mov rax, rbp`. This is the frame pointer of the calling compiled function, with
+  `[rbp]` = the caller's RBP and `[rbp+8]` = the return address, so stack walks can start from it.
+- `cpu_cpuid_regs (leaf, subleaf, dst)`: CPUID with EAX = leaf and ECX = subleaf. It stores EAX, EBX,
+  ECX and EDX as dwords at dst+0/4/8/12 and returns EAX. RBX is preserved.
+
+**Checked.**
+- Byte-level encodings are in the test-native table.
+- Run-time checks:
+  - leaf 0's max leaf and vendor dwords ("Genu"/"Auth"; ECX matches `cpu_cpuid`);
+  - RFLAGS has bit 1 and IF set in user mode;
+  - the RBP value is 8-aligned, near RSP, and has a non-zero return address above it.
+
+test-native: ALL 17 GROUPS PASSED (268 PASS lines).

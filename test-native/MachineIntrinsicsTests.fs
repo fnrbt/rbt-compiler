@@ -76,6 +76,8 @@ let private encodings : (string * int * string list) list =
       "cpu_rdtsc", 0, [ "0F 31 48 C1 E2 20 48 09 D0" ]  // rdtsc ; shl rdx, 32 ; or rax, rdx
       "cpu_read_rsp", 0, [ "48 89 E0" ]
       "cpu_read_cs", 0, [ "48 8C C8" ]
+      "cpu_read_flags", 0, [ "9C 58" ]                  // pushfq ; pop rax
+      "cpu_read_rbp", 0, [ "48 89 E8" ]                 // mov rax, rbp
       "cpu_lidt", 1, [ "0F 01 18" ]
       "cpu_lgdt", 1, [ "0F 01 10" ]
       "cpu_ltr", 1, [ "0F 00 D8" ]
@@ -91,6 +93,9 @@ let private encodings : (string * int * string list) list =
       "cpu_write_msr", 2, [ "48 89 C2 48 C1 EA 20 0F 30" ] // mov rdx, rax ; shr rdx, 32 ; wrmsr
       // push rbx ; xor ecx, ecx ; cpuid ; mov rax, rcx ; pop rbx
       "cpu_cpuid", 1, [ "53 31 C9 0F A2 48 89 C8 5B" ]
+      // push rbx ; push rdx ; cpuid ; push rdx ; mov rdx, [rsp+8] ; mov [rdx], eax ; mov [rdx+4], ebx ;
+      // mov [rdx+8], ecx ; pop rcx ; mov [rdx+12], ecx ; add rsp, 8 ; pop rbx
+      "cpu_cpuid_regs", 3, [ "53 52 0F A2 52 48 8B 54 24 08 89 02 89 5A 04 89 4A 08 59 89 4A 0C 48 83 C4 08 5B" ]
       // push rax ; mov rax, rsp ; vmxon [rax] ; pop rcx ; setbe al ; movzx eax, al
       "cpu_vmxon", 1, [ "50 48 89 E0 F3 0F C7 30 59 0F 96 C0 0F B6 C0" ]
       "cpu_vmptrld", 1, [ "50 48 89 E0 0F C7 30 59 0F 96 C0" ]
@@ -173,6 +178,12 @@ let private runSource =
           "let cpuCpuid (leaf: int) : int = 0"
           "[<CompilerIntrinsic(\"cpu_read_cs\")>]"
           "let cpuReadCs () : int64 = 0L"
+          "[<CompilerIntrinsic(\"cpu_cpuid_regs\")>]"
+          "let cpuCpuidRegs (leaf: int) (sub: int) (dst: int64) : int = 0"
+          "[<CompilerIntrinsic(\"cpu_read_flags\")>]"
+          "let cpuReadFlags () : int64 = 0L"
+          "[<CompilerIntrinsic(\"cpu_read_rbp\")>]"
+          "let cpuReadRbp () : int64 = 0L"
           "[<CompilerIntrinsic(\"cpu_read_rsp\")>]"
           "let cpuReadRsp () : int64 = 0L"
           "[<CompilerIntrinsic(\"cpu_pause\")>]"
@@ -220,6 +231,12 @@ let private runSource =
           "    let sp = cpuReadRsp ()"
           "    fails <- fails ||| check 14 (sp <> 0L && sp &&& 7L = 0L)"
           "    fails <- fails ||| check 15 (structAtRaw (b + 40L) = b + 40L)"
+          "    let maxLeaf = cpuCpuidRegs 0 0 (b + 256L)"       // EBX EDX ECX of leaf 0 = the vendor string
+          "    fails <- fails ||| check 16 (maxLeaf = ptrRead32 (b + 256L) && maxLeaf > 0 && ptrRead32 (b + 264L) = vendor && (ptrRead32 (b + 260L) = 0x756E6547 || ptrRead32 (b + 260L) = 0x68747541))"
+          "    let fl = cpuReadFlags ()"                           // bit 1 is always set; IF (bit 9) in user mode
+          "    fails <- fails ||| check 17 (fl &&& 2L = 2L && fl &&& 0x200L = 0x200L)"
+          "    let fp = cpuReadRbp ()"                             // a frame pointer above the stack pointer
+          "    fails <- fails ||| check 18 (fp &&& 7L = 0L && fp > sp - 65536L && fp < sp + 1048576L && ptrRead64 (fp + 8L) <> 0L)"
           "    fails"
           "" ]
 
@@ -232,7 +249,7 @@ let private runChecks () =
         try
             let fails = FrontendNativeTests.runSource "machine" runSource addr
             if fails = 0L then
-                printfn "  PASS: machine intrinsics run (ptr*, _off/_idx, mem_copy_words, xchg64, cmpxchg64, rdtsc, cpuid, read_cs/rsp, fences, clflush, struct_at)"
+                printfn "  PASS: machine intrinsics run (ptr*, _off/_idx, mem_copy_words, xchg64, cmpxchg64, rdtsc, cpuid, cpuid_regs, read_cs/rsp/rbp/flags, fences, clflush, struct_at)"
                 0
             else
                 printfn "  FAIL: machine intrinsics run: failed checks bit set 0x%x" fails
