@@ -94,6 +94,12 @@ module NativeHost =
     /// in Context.ExceptionValue and the call returned 0), else 0.
     [<Literal>]
     let EntryThrew = -168
+    /// Graph copy scratch: the module record being copied (a reference of the current heap; 0 when
+    /// none) and its slot set (absolute address, 0 = every slot), see rt_copy_graph.
+    [<Literal>]
+    let CopyModule = -176
+    [<Literal>]
+    let CopySlots = -184
 
     /// Bytes per cleaner table entry.
     [<Literal>]

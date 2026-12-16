@@ -864,3 +864,62 @@ regression).
 **Checked.** test-native: FrontendLanguageTests gains "units of measure take the shape of their numeric type"
 (`int64<kva>` arithmetic and conversions, a 64-bit value above 2^32, `int<bufh>`, `float<m>`). Without the change it
 fails with the error above. With it: test-native ALL 17 GROUPS PASSED.
+
+
+
+## 30. Native-host runtime: the Cheney collector with cleaners, heap windows, graph copy (`Js.NativeHostBackend.Runtime`)
+
+**What.** `compiler/NativeHost/NativeHostRuntime.fs`, a `NativeBuiltins` pack (QuoteLang, all NoGc except
+`gc_collect`):
+- `rt_gc_collect fp sp`: the collector of the current heap (R14), behind the `rt_gc` stub. Cheney copy; roots are
+  the context root words (ExceptionValue, EmbedderStateRoot, EmbedderModuleRoot), the linked root frames of
+  compiled code (GcRootSpillBase: bitmap frames and argument-area frames) and the host's strong root table. Scan
+  rules and object sizes are SemispaceRuntime's. Only references into the current from-space move, so the
+  permanent literal area is never copied. Then the cleaner pass: a survivor's entry gets the new reference; a dead
+  object's entry is dropped and its cookie appended to the fired list (no code runs in the GC; the embedder drains
+  the list at safe points, e.g. the OS's bufDrainReleases). Writes GcCount, LiveBytes, the semispace swap, and
+  AllocPtr last. To-space overflow records OomReason 0x101 / unknown heap tag 0x102 in the host block.
+- `gc_collect ()`: collect now from compiled code (a safepoint call); returns the live bytes.
+- `rt_heap_window_init start total permSrc permBytes cleanerCap rootCount`: lay out a heap window in caller-owned
+  memory (start 4 KiB aligned): host block and context in the first page, permanent area copied to heap offset 8,
+  tables at the end, two semispaces between; returns the context address. Same layout as rt_kernel_start.
+- `rt_copy_graph ref dstCtx`: copy the graph reachable from `ref` (current heap) into the current semispace of the
+  idle heap `dstCtx`; returns the reference in the destination heap (0 when it does not fit). The source is not
+  modified; the destination's other semispace serves as the forwarding hash table. For spawning a proc: its
+  closure is built in the parent's heap and copied into the child's.
+- `Runtime.aotModule options`: the pack as its own AOT module ("native-host-runtime"), to link with
+  `Stubs.runtimeModule window (Some "rt_gc_collect")`.
+
+`NativeHeapHost.run heap table collect prog` now puts the runtime in the JIT when `collect` (rt_gc -> rt_gc_collect).
+
+**Tests.** test-native `NativeHostTests`: gate S2 in-process. Two procs, each with its own heap (A by the host, B
+laid out by `rt_heap_window_init` from F#), the worker closure copied from A into B with `rt_copy_graph`, 12 rounds of
+`process_switch` ping-pong, each round allocating 2000-element lists in both heaps: 6 collections in A, 5 in B,
+every result right, cleaners fire in both heaps (cookies of the right heap only), `gc_collect` at the end. Also the
+runtime AOT module's exports. Run: `rbt_native.sh` (test-native ALL 19 GROUPS PASSED, 300 PASS lines).
+
+**Risk.** None for JS/wasm: the native-host project only.
+
+## 31. Spawn copy with a module slot set (RC.md 9.3): `rt_copy_graph root dstCtx moduleRec slotSet`
+
+**What.** `rt_copy_graph` takes the module record (`moduleRec`, 0 = the current heap's ctx EmbedderModuleRoot)
+and a slot set: 0 = every slot, else the address of `{ u64 wordCount; u64 bits[wordCount] }`, bit i = module
+record field i is copied. The record is copied first and its unselected fields are zeroed before the scan, so
+nothing reachable only through them reaches the child; the copy becomes the destination's EmbedderModuleRoot.
+Values outside the current from-space (literal area, `__rbt_statics`, raw memory) are never copied, so module
+scalars under StaticScalarGlobals stay shared. The front end (RB6) passes a heap-entry root's slot set through a
+hidden argument (`heap_entry_slots f`). Host block: CopyModule -176, CopySlots -184 (copy scratch).
+`NativeHeapHost.run` also compiles every installed NativeBuiltins pack (the F# runtime's allocators) after the
+collector.
+
+**Tests.** test-native `NativeHostTests`, S2 9.3 cases (a), (d), (f) in-process: a proc's closure in a per-proc
+module global survives its collections and is called after them; the two procs' globals stay independent (A
+reads its own closure every round while B reassigns its copy); a 4000-element module array outside the slot set
+never reaches the child (the child heap holds 144 bytes after spawn). ALL 20 GROUPS PASSED.
+
+## 32. native-host: `call_closure0/1` state their result kind (Int)
+
+**What.** The closure calls `call_closure0/1` lower to now state their result as a raw Int, as the intrinsics are
+declared (`int`/`int64`; unit results are ignored). With no stated kind LowerToLowIR rejected 20 of the 68 OS
+files ("the result of a call of closure ... has no stated kind", ipc.fs gcPinCall0/1, gcRunAllCleaners, ...).
+Test: a unit closure through `call_closure0` in the context case.

@@ -83,7 +83,7 @@ type private EntryDelegate = delegate of nativeint -> int64
 
 /// Compile `prog` (lowered with `table` installed, NativeFuncTable.withLoweringHooks) with the
 /// direct native ABI and GcPolicy.semispaceCheney, put it, the native-host stubs and (when
-/// `collect`) the native-host runtime (rt_gc_collect behind rt_gc, gc_collect, rt_copy_graph,
+/// `collect`) the native-host runtime and every installed NativeBuiltins pack (rt_gc_collect behind rt_gc, gc_collect, rt_copy_graph,
 /// rt_heap_window_init) in one JIT, and run `<main>` on `heap`. Without `collect`, rt_gc traps.
 let run (heap: NativeHeap) (table: Js.Runtime.NativeFuncTable.NativeFuncTable) (collect: bool) (prog: LowIR.Program) : int64 =
     let target = { Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = JitAbsolute }
@@ -115,6 +115,12 @@ let run (heap: NativeHeap) (table: Js.Runtime.NativeFuncTable.NativeFuncTable) (
                     let glue = Stubs.compileJit jit [ "rt_gc", Js.Asm.StructuredAsm.Instr(Js.Asm.Masm.trap Stubs.HeapExhaustedTrap) ]
                     baseRegistry, Map.find "rt_gc" glue
             LowCodeGen.setGcTrampoline gc
+            // The other installed runtime packs (the F# runtime's allocators, ...), compiled now
+            // that the GC trampoline exists.
+            let registry =
+                match Js.Runtime.NativeBuiltins.installedPacks () |> List.filter (fun p -> p.Name <> Runtime.pack.Name) with
+                | [] -> registry
+                | packs -> Js.Runtime.NativeBuiltins.compileJitPacks packs backend jit registry
             let code, sites, labels = LowCodeGen.compileProgramToBytesWithSites backend registry prog false
             let baseAddr = jit.WriteCodeWithSites(code, sites)
             Js.Runtime.NativeFuncTable.patchFromLabels table (int64 baseAddr) labels |> ignore

@@ -60,7 +60,9 @@ let intrinsicDecls =
           "    [<CompilerIntrinsic(\"cleaner_add\")>]"
           "    let cleanerAddL (o: int64 list) (cookie: int64) : int64 = 0L"
           "    [<CompilerIntrinsic(\"rt_copy_graph\")>]"
-          "    let rtCopyGraph (f: unit -> unit) (dstCtx: int64) : int64 = 0L"
+          "    let rtCopyGraph (f: unit -> unit) (dstCtx: int64) (moduleRec: int64) (slotSet: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"obj_addr\")>]"
+          "    let arrayAddr (a: int64[]) : int64 = 0L"
           "    [<CompilerIntrinsic(\"rt_heap_window_init\")>]"
           "    let rtHeapWindowInit (start: int64) (total: int64) (permSrc: int64) (permBytes: int64) (cap: int64) (roots: int64) : int64 = 0L"
           "    [<CompilerIntrinsic(\"gc_collect\")>]"
@@ -72,14 +74,18 @@ let intrinsicDecls =
           "    let read64 (addr: int64) = ctxRead64 (addr - ctxSelfAddr ())" ]
 
 /// Lower `source` through the front end with `table` installed.
-let lowerSource (label: string) (source: string) (arg: int64) (table: NativeFuncTable.NativeFuncTable) : LowIR.Program =
+let rec lowerSource (label: string) (source: string) (arg: int64) (table: NativeFuncTable.NativeFuncTable) : LowIR.Program =
+    lowerSourceWith false label source arg table
+
+/// `lowerSource`; `persistent`: the module record lives in ctx EmbedderModuleRoot (TypedLower PERSISTENT MODULE STATE).
+and lowerSourceWith (persistent: bool) (label: string) (source: string) (arg: int64) (table: NativeFuncTable.NativeFuncTable) : LowIR.Program =
     let dir = Path.Combine(AppContext.BaseDirectory, sprintf "nativehost-%s-%d" label Environment.ProcessId)
     Directory.CreateDirectory dir |> ignore
     try
         let path = Path.Combine(dir, "case.fs")
         File.WriteAllText(path, source)
         TL.setSourcePaths [ path ]
-        let main = TL.buildEntryMain "main" [ HL.Lit(HL.LInt arg) ]
+        let main = TL.buildEntryMainWith persistent "main" [ HL.Lit(HL.LInt arg) ]
         NativeFuncTable.withLoweringHooks table (fun () ->
             let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
             let cps = Pipeline.compile m
@@ -120,7 +126,12 @@ let private contextCase =
           "        let allocOk = if after > before then 10L else 0L"
           "        let f (a: int64) = a * 3L + List.sum xs"
           "        let viaClosure = callClosure1 (closure1Addr f) 5L"
-          "        heapOk + allocOk + int64 (gcSlotBytes ()) * 100L + viaClosure * 1000L"
+          "        // A unit closure through call_closure0 (its result is ignored)."
+          "        let mutable hit = 0L"
+          "        let g () = hit <- hit + 2L"
+          "        callClosure0 (closureAddr g)"
+          "        callClosure0 (closureAddr g)"
+          "        heapOk + allocOk + int64 (gcSlotBytes ()) * 100L + viaClosure * 1000L + hit * 100000L"
           "" ]
 
 let private switchCase =
@@ -228,7 +239,7 @@ let private twoHeapsCase =
           "                processSwitch areaB areaA ctxA"
           "                loop (round + 1L)"
           "            loop 0L"
-          "        let wref = rtCopyGraph worker ctxB"
+          "        let wref = rtCopyGraph worker ctxB 0L 0L"
           "        let top = read64 (x + 8L)"
           "        write64 top (procEntryAddr ())"
           "        write64 (top + 8L) 0L"
@@ -245,6 +256,81 @@ let private twoHeapsCase =
           "            r <- r + 1L"
           "        let live = gcCollect ()"
           "        total + (if wref = 0L then -1000000L else 0L) + (if live >= 0L then 0L else -2000000L)"
+          "" ]
+
+/// RC.md 9.3 gate cases (a) a proc's closure in its per-proc global survives its collections,
+/// (d) two procs' per-proc globals stay independent, (f) a spawned heap holds only its slot set.
+/// The module record is the persistent one (ctx EmbedderModuleRoot); the slot set, normally
+/// emitted by the front end, is built here: every slot but the one of `big`.
+let private slotSetCase =
+    String.concat "\n"
+        [ "namespace NH5"
+          intrinsicDecls
+          "module M ="
+          "    open Native"
+          "    let rec build (n: int64) (acc: int64 list) = if n = 0L then acc else build (n - 1L) (n :: acc)"
+          "    let rec sum (l: int64 list) (acc: int64) = match l with [] -> acc | h :: t -> sum t (acc + h)"
+          "    // Module state: a big array no spawned proc needs, and a per-proc closure."
+          "    let big : int64[] = Array.zeroCreate 4000"
+          "    let mutable mine : int64 -> int64 = fun v -> v"
+          "    // x: [x] <- ctx B, [x+8] = B's stack top, [x+16] = B's window, [x+24] <- B's bytes after spawn,"
+          "    // [x+32] <- big's slot, [x+64..] save areas, [x+128..] B's results, [x+512..] the slot set."
+          "    let main (x: int64) : int64 ="
+          "        big.[0] <- 1L"
+          "        let ctxA = ctxSelfAddr ()"
+          "        let hbA = ctxA + 1568L"
+          "        let ctxB = rtHeapWindowInit (read64 (x + 16L)) 196608L 0L 0L 64L 16L"
+          "        write64 x ctxB"
+          "        let areaA = x + 64L"
+          "        let areaB = x + 96L"
+          "        let out = x + 128L"
+          "        let modRef = ctxRead64 1480L &&& 0xFFFFFFFFL"
+          "        let recAddr = hbA + modRef"
+          "        let fields = ((read64 recAddr &&& 0xFFFFFFFFL) >>> 16) - 1L"
+          "        let bigRef = arrayAddr big - hbA"
+          "        let mutable bigSlot = -1L"
+          "        let mutable i = 0L"
+          "        while i < fields do"
+          "            if (read64 (recAddr + 8L + i * 4L) &&& 0xFFFFFFFFL) = bigRef then bigSlot <- i"
+          "            i <- i + 1L"
+          "        write64 (x + 32L) bigSlot"
+          "        let set = x + 512L"
+          "        write64 set 4L"
+          "        write64 (set + 8L) -1L"
+          "        write64 (set + 16L) -1L"
+          "        write64 (set + 24L) -1L"
+          "        write64 (set + 32L) -1L"
+          "        if bigSlot >= 0L then"
+          "            let w = set + 8L + (bigSlot / 64L) * 8L"
+          "            write64 w (read64 w - (1L <<< int (bigSlot % 64L)))"
+          "        let worker () ="
+          "            let rec loop (round: int64) ="
+          "                mine <- (fun v -> v * 3L + round)"
+          "                let l = build 2000L []"
+          "                let s = sum l 0L"
+          "                gcCollect () |> ignore"
+          "                write64 (out + round * 8L) (mine 5L + s)"
+          "                processSwitch areaB areaA ctxA"
+          "                loop (round + 1L)"
+          "            loop 0L"
+          "        let wref = rtCopyGraph worker ctxB modRef set"
+          "        write64 (x + 24L) (read64 ctxB - read64 (ctxB + 64L))"
+          "        let top = read64 (x + 8L)"
+          "        write64 top (procEntryAddr ())"
+          "        write64 (top + 8L) 0L"
+          "        write64 areaB top"
+          "        write64 (areaB + 8L) 0L"
+          "        write64 (areaB + 16L) (ctxB + 1568L + wref)"
+          "        mine <- (fun v -> v + 1000L)"
+          "        let mutable total = 0L"
+          "        let mutable r = 0L"
+          "        while r < 6L do"
+          "            processSwitch areaA areaB ctxB"
+          "            let l = build 2000L []"
+          "            gcCollect () |> ignore"
+          "            total <- total + mine 5L + sum l 0L - 2001000L"
+          "            r <- r + 1L"
+          "        total + big.[0]"
           "" ]
 
 let private check name expected (run: unit -> int64) =
@@ -266,7 +352,7 @@ let runAll () : int =
     let scratch = Marshal.AllocHGlobal(65536)
     try
         // heapOk 1 + allocOk 10 + 4 * 100 + (5 * 3 + 7 + 8) * 1000
-        check "context access, obj_addr, call_closure1" 30411L (fun () -> runWithStubs "ctx" contextCase 7L)
+        check "context access, obj_addr, call_closure0/1" 430411L (fun () -> runWithStubs "ctx" contextCase 7L)
         + check "rt_closure_entry via call_raw3 (1- and 2-arg closures, uncaught throw), root_set, cleaner_add" 1L
             (fun () ->
                 use heap = new Host.NativeHeap(1 <<< 20)
@@ -329,6 +415,25 @@ let runAll () : int =
                 let exported = m.Symbols |> Array.filter (fun s -> s.IsExported) |> Array.map (fun s -> s.Name) |> Set.ofArray
                 let wanted = set [ "rt_gc_collect"; "gc_collect"; "rt_heap_window_init"; "rt_copy_graph" ]
                 int64 (Set.intersect exported wanted).Count)
+        + check "S2 9.3 (a)(d)(f): per-proc closure global survives GC, per-proc globals independent, spawned heap holds only its slot set" 1L
+            (fun () ->
+                use heapA = new Host.NativeHeap(256 * 1024)
+                let stackB = Marshal.AllocHGlobal(4 <<< 20)
+                let windowB = NativeMemory.AlignedAlloc(unativeint (1 <<< 20), 4096un)
+                Marshal.WriteInt64(scratch + 16n, int64 (NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> windowB)))
+                Marshal.WriteInt64(scratch + 8n, (int64 stackB + (4L <<< 20) - 64L) &&& ~~~15L)
+                use table = new NativeFuncTable.NativeFuncTable(1024)
+                let low = lowerSourceWith true "slots" slotSetCase (int64 scratch) table
+                let r = Host.run heapA table true low
+                Marshal.FreeHGlobal stackB
+                NativeMemory.AlignedFree windowB
+                let bytesB = Marshal.ReadInt64(scratch + 24n)
+                let bigSlot = Marshal.ReadInt64(scratch + 32n)
+                let outB = [ for i in 0L .. 5L -> Marshal.ReadInt64(scratch + nativeint (128L + i * 8L)) ]
+                let expectedB = [ for i in 0L .. 5L -> 15L + i + 2001000L ]
+                printfn "    A: %d; big's slot %d; B after spawn %d bytes; B results %A" r bigSlot bytesB outB
+                // A: mine 5 = 1005 every round (B's assignments do not reach it), big.[0] = 1.
+                if r = 6L * 1005L + 1L && outB = expectedB && bigSlot >= 0L && bytesB < 8000L then 1L else -1L)
         + check "process_switch between two stacks of one heap (rt_proc_entry)" 1056L
             (fun () -> runWithStubs "switch" switchCase (int64 scratch))
     finally

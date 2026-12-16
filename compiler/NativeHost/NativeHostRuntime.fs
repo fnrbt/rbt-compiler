@@ -15,9 +15,17 @@
 ///                           page, heap base at start + 4096, the permanent area copied from
 ///                           `permSrc`, the cleaner table, fired list and root table carved from
 ///                           the end, the two semispaces in between. Returns the context address.
-///   rt_copy_graph ref dstCtx
-///                           copy the object graph reachable from `ref` (a reference of the
-///                           current heap) into the current semispace of the heap of `dstCtx`
+///   rt_copy_graph ref dstCtx moduleRec slotSet
+///                           spawn copy (RC.md 9.3): the module record `moduleRec` (0: the current
+///                           heap's EmbedderModuleRoot) reduced to the slots of `slotSet` (0: all;
+///                           the front end passes a heap-entry root's set through the hidden
+///                           argument read by heap_entry_slots);
+///                           else the address of { u64 wordCount; u64 bits[wordCount] }, bit i =
+///                           module slot i is copied, the rest are 0 in the copy), then the object
+///                           graph reachable from `ref` (a reference of the current heap), copied
+///                           into the current semispace of the heap of `dstCtx`; the module record
+///                           copy becomes dst's EmbedderModuleRoot. Values outside the current
+///                           from-space (literal area, statics, raw memory) are not copied
 ///                           (which must be idle), translating every reference. The source heap
 ///                           is not modified. Returns the new reference, or 0 when the
 ///                           destination has no room. Uses the destination's other semispace as
@@ -79,6 +87,8 @@ let pack : NB.Pack =
         let oomAux = int64 NativeHost.OomAux
         let copyDst = int64 NativeHost.CopyDst
         let copyCap = int64 NativeHost.CopyCap
+        let copyModule = int64 NativeHost.CopyModule
+        let copySlots = int64 NativeHost.CopySlots
         let magicOff = int64 NativeHost.Magic
         let magic = NativeHost.MagicValue
         let hostSize = int64 NativeHost.Size
@@ -191,6 +201,19 @@ let pack : NB.Pack =
                                             store64i (free + i) (load64i (a + i)) |> ignore
                                             i <- i + 8L
                                         let newRef = free - dhb
+                                        // The module record: only the slots of the slot set.
+                                        let slots = load64i (ctx + copySlots)
+                                        if r = load64i (ctx + copyModule) && slots <> 0L then
+                                            let fields = ((int64 (load32int free) &&& 0xFFFFFFFFL) >>> 16) - 1L
+                                            let words = load64i slots
+                                            let mutable fi = 0L
+                                            while fi < fields do
+                                                let wi = fi >>> 6
+                                                let mutable keep = 0L
+                                                if wi < words then
+                                                    keep <- (load64i (slots + 8L + wi * 8L) >>> int32 (fi &&& 63L)) &&& 1L
+                                                if keep = 0L then store32i (free + 8L + fi * 4L) 0 |> ignore
+                                                fi <- fi + 1L
                                         store32i (table + h * 8L) (int32 r) |> ignore
                                         store32i (table + h * 8L + 4L) (int32 newRef) |> ignore
                                         store64i (ctx + gcFree) (free + size) |> ignore
@@ -355,9 +378,13 @@ let pack : NB.Pack =
                     store64i (ctx + allocPtrOff) free |> ignore
                 0L
 
-            let rt_copy_graph (root: int64) (dst: int64) : int64 =
+            // Spawn copy: the graph of `root` into the idle heap `dst`, with the module record
+            // `moduleRec` (0: the current heap's EmbedderModuleRoot) reduced to the slots of
+            // `slotSet` (0: all). The copy of the module record becomes dst's EmbedderModuleRoot.
+            let rt_copy_graph (root: int64) (dst: int64) (moduleRec: int64) (slotSetArg: int64) : int64 =
                 let ctx = contextBase ()
                 let mutable result = 0L
+                let slotSet = slotSetArg
                 if load64i (ctx + gcActive) = 0L && load64i (ctx + copyDst) = 0L then
                     // The destination's to-space is the forwarding table: a power of two of
                     // 8-byte entries (source reference, copy reference), zeroed.
@@ -369,19 +396,27 @@ let pack : NB.Pack =
                     while z < cap * 8L do
                         store64i (table + z) 0L |> ignore
                         z <- z + 8L
+                    let mutable modRef = moduleRec &&& 0xFFFFFFFFL
+                    if modRef = 0L then modRef <- load64i (ctx + embedderModuleOff) &&& 0xFFFFFFFFL
                     store64i (ctx + copyCap) cap |> ignore
+                    store64i (ctx + copyModule) modRef |> ignore
+                    store64i (ctx + copySlots) slotSet |> ignore
                     store64i (ctx + copyDst) dst |> ignore
                     store64i (ctx + oomReason) 0L |> ignore
                     let start = load64i (dst + allocPtrOff)
                     store64i (ctx + gcFree) start |> ignore
+                    let newModule = if modRef = 0L then 0L else rt_gc_forward modRef
                     let newRoot = rt_gc_forward root
                     let mutable scan = start
                     while scan < load64i (ctx + gcFree) do
                         scan <- scan + rt_gc_scan scan
                     if load64i (ctx + oomReason) = 0L then
                         store64i (dst + allocPtrOff) (load64i (ctx + gcFree)) |> ignore
+                        store64i (dst + embedderModuleOff) newModule |> ignore
                         result <- newRoot
                     store64i (ctx + copyDst) 0L |> ignore
+                    store64i (ctx + copyModule) 0L |> ignore
+                    store64i (ctx + copySlots) 0L |> ignore
                 result
 
             rt_gc_collect
