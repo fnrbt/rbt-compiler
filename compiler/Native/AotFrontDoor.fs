@@ -182,9 +182,11 @@ let private lowerWithLiteralPool (pool: Lazy<LiteralPool>) (lower: unit -> 'a) :
         CpsEmit.allocPermanentString <- savedCps
         CpsEmit.allocPermanentNumber <- savedNum
 
-/// The safepoint effects the AOT program's builtins have: the installed NativeBuiltins packs' (by
-/// definition) and the installed language packs' inline builtins (NeverSafepoints -> NoSafepoint,
-/// Allocates -> MaySafepoint). Unknown names have none.
+/// The safepoint effects the AOT program's builtins have. A runtime builtin (an installed
+/// NativeBuiltins pack's; what a call links to) has the effect of its definition (`define` may
+/// safepoint, `defineNoGc` does not). Otherwise an installed language pack's inline builtin: it
+/// allocates (Allocates) or it does not reach a safepoint, since code generation calls out only to
+/// the runtime builtin of the same name, covered by the first rule. Unknown names have none.
 let builtinEffects () : BuiltinRegistry =
     let packEffects = Js.Runtime.NativeBuiltins.effectsOf (Js.Runtime.NativeBuiltins.installedPacks ())
     { TryGetAddress = fun _ -> None
@@ -194,8 +196,8 @@ let builtinEffects () : BuiltinRegistry =
         | None ->
             match LowCodeGen.tryPackInlineBuiltin name with
             | Some entry when entry.Allocates -> Some BuiltinCallEffect.MaySafepoint
-            | Some entry when entry.NeverSafepoints -> Some BuiltinCallEffect.NoSafepoint
-            | _ -> None }
+            | Some _ -> Some BuiltinCallEffect.NoSafepoint
+            | None -> None }
 
 /// `[<NoAlloc>]` (TypedLower.isNoAllocLabel): every marked function, and everything it calls, must
 /// not allocate, reach a safepoint or call what the check cannot see (an indirect or unknown call).

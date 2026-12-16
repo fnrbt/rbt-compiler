@@ -1051,15 +1051,16 @@ Test: a unit closure through `call_closure0` in the context case.
 ## 40. AOT front door checks `[<NoAlloc>]` (`AotFrontDoor.verifyNoAlloc`)
 
 **What.** After lowering, when the program marks any function `[<NoAlloc>]` (TypedLower.isNoAllocLabel),
-`IrVerify.noAllocationPass` runs over the LowIR program with `AotFrontDoor.builtinEffects ()`: the installed
-NativeBuiltins packs' effects, and the installed inline builtins (NeverSafepoints -> NoSafepoint, Allocates ->
-MaySafepoint). Indirect calls are not allowed. A violation fails the compile with each call chain. For the
+`IrVerify.noAllocationPass` runs over the LowIR program with `AotFrontDoor.builtinEffects ()`. A runtime builtin
+(installed NativeBuiltins pack) has its definition's effect (`define` MaySafepoint, `defineNoGc` NoSafepoint). An
+installed inline builtin otherwise: Allocates -> MaySafepoint, else NoSafepoint (code generation only calls out to
+the runtime builtin of the same name, already covered). Indirect calls are not allowed. A violation fails the compile with each call chain. For the
 kernel (PID 0 never allocates) and ISR / closure-entry code under the native entry contract.
 
-**Known limits.** Builtins with no stated effect count as violations (for example the F# pack's
-`fsharp_list_head`, which does not allocate). HL optimisation can inline a small non-recursive marked function
+**Known limits.** A builtin that is neither a runtime builtin nor an inline one counts as a violation (it could not
+link anyway). HL optimisation can inline a small non-recursive marked function
 into an unmarked caller, so the check never sees it as a root (RB2's note). Kernel entry points are reached
 indirectly, so they stay roots.
 
-**Tests.** test-native `NativeHostTests`: a recursive NoAlloc function using native-host builtins compiles through
-the AOT front door; a NoAlloc function whose callee allocates a list fails, naming the chain. ALL 22 GROUPS PASSED.
+**Tests.** test-native `NativeHostTests`: a recursive NoAlloc function using native-host builtins, and one reading a
+list (inline head/tail), compile through the AOT front door; a NoAlloc function whose callee allocates a list fails, naming the chain. ALL 22 GROUPS PASSED.

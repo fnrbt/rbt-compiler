@@ -351,7 +351,10 @@ let private noAllocAot () : int64 =
                   "        else"
                   "            ctxWrite64 -24L (ctxRead64 -24L + 1L)"
                   "            tick (n - 1L)"
-                  "    let main (x: int64) : int64 = tick x + int64 (List.length [ x ])" ]
+                  "    // Reading a list (inline head/tail) does not allocate."
+                  "    [<NoAlloc>]"
+                  "    let rec total (l: int64 list) (acc: int64) : int64 = match l with [] -> acc | h :: t -> total t (acc + h)"
+                  "    let main (x: int64) : int64 = tick x + total [ x; 2L ] 0L" ]
         let bad =
             write "bad.fs"
                 [ "    let rec helper (n: int64) : int64 = if n > 100L then helper (n - 1L) else List.sum [ n; n ]"
