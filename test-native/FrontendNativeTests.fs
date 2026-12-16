@@ -7,6 +7,7 @@ open System.IO
 open Js.IR
 open Js.IR.Types
 open Js.Runtime
+open Js.IR.CompileTarget
 
 module HL = Js.IR.HighLang
 module TL = Rbt.Compiler.FSharpFrontend.TypedLower
@@ -48,19 +49,72 @@ let private cases : (string * string * int64 * int64) list =
       "module C5\nlet main (x: int) : int =\n    let mutable big = 0x1_0000_0000L\n    let add () = big <- big + int64 x\n    add ()\n    int (big >>> 32) + int (big &&& 0xFFL)\n",
       3L, 4L ]
 
-let private runCase (dir: string) (index: int) (source: string) (arg: int64) : int64 =
+let private lowerSource (dir: string) (index: int) (source: string) (arg: int64) (table: NativeFuncTable.NativeFuncTable) (tableSymbol: string option) =
     let path = Path.Combine(dir, sprintf "case%d.fs" index)
     File.WriteAllText(path, source)
     TL.setSourcePaths [ path ]
     let main = TL.buildEntryMain "main" [ HL.Lit(HL.LInt arg) ]
-    use table = new NativeFuncTable.NativeFuncTable(1024)
-    let low =
-        NativeFuncTable.withLoweringHooks table (fun () ->
+    NativeFuncTable.withLoweringHooks table (fun () ->
+        let saved = LowerToLowIR.funcTableSymbol
+        LowerToLowIR.funcTableSymbol <- tableSymbol
+        try
             let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
             let cps = Pipeline.compile m
-            LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
+            LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false
+        finally
+            LowerToLowIR.funcTableSymbol <- saved)
+
+let private runCase (dir: string) (index: int) (source: string) (arg: int64) : int64 =
+    use table = new NativeFuncTable.NativeFuncTable(1024)
+    let low = lowerSource dir index source arg table None
     let result, _, _ = SemispaceRuntime.compileAndRunNative (1 <<< 20) true None BuiltinRegistry.empty table low
     result
+
+/// Closure calls through a symbolic table base (`funcTableSymbol`): run in the JIT with the symbol
+/// resolved by the host, and compiled AOT, where the base must become an Abs64 relocation.
+let private symbolicTableCases (dir: string) : int =
+    let source = "module C9\nlet apply (f: int -> int) (v: int) = f v + 1\nlet main (x: int) : int = apply (fun y -> y * 3) x + apply (fun y -> y + x) 100\n"
+    let sym = "__rbt_functable"
+    let mutable failures = 0
+    let check name ok detail =
+        if ok then printfn "  PASS: %s" name
+        else
+            printfn "  FAIL: %s: %s" name detail
+            failures <- failures + 1
+    try
+        use table = new NativeFuncTable.NativeFuncTable(1024)
+        let low = lowerSource dir 90 source 5L table (Some sym)
+        let savedResolver = LowCodeGen.getJitSymbolResolver ()
+        LowCodeGen.setJitSymbolResolver (fun name -> if name = sym then Some table.BaseAddress else None)
+        let result =
+            try
+                let r, _, _ = SemispaceRuntime.compileAndRunNative (1 <<< 20) true None BuiltinRegistry.empty table low
+                r
+            finally
+                LowCodeGen.setJitSymbolResolver savedResolver
+        check "closures through a symbolic table base (JIT, resolved symbol)" (result = 122L) (sprintf "main 5 = %d, expected 122" result)
+        let opts : LowCodeGen.AotCompileOptions =
+            { Target = { Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
+              ExportedSymbols = Set.ofList [ "<main>" ]; ExternalBuiltinSymbols = Map.empty
+              GcTrampolineSymbol = Some "rt_gc"; HeapExhaustedSymbol = Some "rt_oom"; OldAllocSymbol = None
+              DropUnreachableFunctions = false }
+        let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false opts
+        let tableRelocs = m.Relocations |> Array.filter (fun r -> r.Symbol = sym)
+        check "closure calls reference the table symbol in AOT code (Abs64)"
+            (tableRelocs.Length > 0 && tableRelocs |> Array.forall (fun r -> r.Kind = Js.Asm.AotObject.Abs64))
+            (sprintf "%d relocations to %s (kinds %A)" tableRelocs.Length sym (tableRelocs |> Array.map (fun r -> r.Kind)))
+        use plain = new NativeFuncTable.NativeFuncTable(1024)
+        let failed =
+            try
+                SemispaceRuntime.compileAndRunNative (1 <<< 20) true None BuiltinRegistry.empty plain
+                    (lowerSource dir 92 source 5L plain (Some "__rbt_unknown_symbol"))
+                |> ignore
+                false
+            with ex -> ex.Message.Contains "__rbt_unknown_symbol" || (ex.InnerException <> null && ex.InnerException.Message.Contains "__rbt_unknown_symbol")
+        check "an unresolved table symbol fails in the JIT with the symbol's name" failed "no error naming the symbol"
+    with ex ->
+        check "symbolic table base" false (ex.Message.Split('\n').[0])
+    failures
 
 /// Compile one F# source file through the front end and run its `main` natively with `arg`.
 let runSource (label: string) (source: string) (arg: int64) : int64 =
@@ -88,5 +142,6 @@ let runAll () : int =
                 printfn "  FAIL: %s: %s" name (ex.Message.Split('\n').[0])
                 1)
         |> List.sum
+        |> (+) (symbolicTableCases dir)
     finally
         try Directory.Delete(dir, true) with _ -> ()

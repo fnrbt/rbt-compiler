@@ -1472,6 +1472,11 @@ let private gcBitmapFrameHeaderWords = 6
 let private gcArgsAreaFrameWords = 4
 let private gcArgsAreaFrameBytes = 32
 
+/// JIT-mode resolution of `Intrinsic.SymbolAddress` names (AOT code gets relocations instead).
+let mutable private jitSymbolResolver : string -> int64 option = fun _ -> None
+let setJitSymbolResolver (resolver: string -> int64 option) = jitSymbolResolver <- resolver
+let getJitSymbolResolver () = jitSymbolResolver
+
 let private hasGcTrampoline () =
     gcTrampolineAddr <> 0L
     || (CodegenThread.AotState |> Option.exists (fun a -> a.Options.GcTrampolineSymbol.IsSome))
@@ -6379,6 +6384,16 @@ let rec private genPrimopWithCallerSaved
     // CPU-level intrinsics
     | LowIntrinsic(MemBarrier), [] ->
         Instr(Masm.fence ())
+
+    // Address of a link-time symbol. AOT: a fixed 64-bit immediate with an Abs64 relocation;
+    // JIT: the host resolves the name (`setJitSymbolResolver`).
+    | LowIntrinsic(SymbolAddress sym), [] ->
+        match CodegenThread.AotState with
+        | Some _ -> MovSymAddr(Reg.R0, sym)
+        | None ->
+            match jitSymbolResolver sym with
+            | Some addr -> Instr(Mc.movImm Reg.R0 addr)
+            | None -> failwithf "SymbolAddress: symbol '%s' has no address outside AOT compilation (no JIT resolver knows it)" sym
 
     // Float intrinsics — inline SSE (no call needed)
     | LowIntrinsic(FloatSqrt), [bits] ->

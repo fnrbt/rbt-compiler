@@ -783,7 +783,8 @@ let private isFloatIntrinsic = function
     | Float32ToFloat64 | Float64ToFloat32 -> true
     | MemBarrier
     | FloatToInt | FloatCmp | Float32ToInt | Float32Cmp
-    | IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _ -> false
+    | IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _
+    | SymbolAddress _ -> false
 
 /// The register `id` bound to the result of `prim`, with the kind the primitive's form and the
 /// builtin metadata state: a sized integer operation an integer, an intrinsic an integer or float

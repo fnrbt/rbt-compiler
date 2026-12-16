@@ -173,3 +173,24 @@ one attribute scan per call of a user function, and `Browser.*` sources carry no
 
 **Checked.** test-native: ALL 13 GROUPS PASSED (192 PASS lines; the 128 earlier ones unchanged). Restore
 graph still free of Js and Rbt.Unicode.
+
+## 6. Symbolic function-table base: `Intrinsic.SymbolAddress` and `LowerToLowIR.funcTableSymbol`
+
+**What.**
+- New intrinsic `SymbolAddress of string` (IR/Types.fs) gives the absolute address of a link-time
+  symbol. In AOT compilation it becomes a fixed 64-bit immediate with an Abs64 relocation (the existing
+  StructuredAsm `MovSymAddr`). In the JIT it is resolved by a host hook, `LowCodeGen.setJitSymbolResolver`.
+  An unknown name fails with an error that names the symbol.
+- `LowerToLowIR.funcTableSymbol: string option` (default None). When it is set, the three closure-call
+  lowerings address the function table as `SymbolAddress sym + idx*8`, through the new helper
+  `funcTableEntryAddr`, instead of the immediate `funcTableBaseAddr`.
+
+**Why.** Relocatable (AOT/image) code cannot embed the table's address. The OS image links the table as
+data symbol `__rbt_functable`. Agreed with W4/osimg: Data + DataRelocations, one Abs64 per slot.
+
+**JS path.** Unchanged. funcTableSymbol stays None, so lowering emits exactly what it did before. The new
+intrinsic only appears when a host sets the symbol.
+
+**Checked.** test-native: ALL 13 GROUPS PASSED (195 PASS lines). The three new FrontendNativeTests cases
+cover a closure program run in the JIT through a resolved symbol (122), its AOT module holding Abs64
+relocations to `__rbt_functable`, and an unresolved symbol failing with the symbol's name.
