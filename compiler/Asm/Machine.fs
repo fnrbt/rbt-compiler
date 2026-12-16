@@ -18,11 +18,6 @@ module Js.Asm.Machine
 /// argument i, callee-saved, allocation pointer, heap base, ...) come from
 /// `Abi` / the JIT convention and differ per target: e.g. on AArch64 the
 /// return register and argument 0 are the same register.
-///
-/// MIGRATION: the x64 names (RAX..RDI) are temporary aliases with the same
-/// numbers, so unmigrated emitters keep compiling while files are ported one at
-/// a time. They are removed when the last emitter is migrated; new code must
-/// not use them.
 type Reg =
     | R0 = 0
     | R1 = 1
@@ -40,15 +35,6 @@ type Reg =
     | R13 = 13
     | R14 = 14
     | R15 = 15
-    // ---- temporary x64 aliases (migration only) ----
-    | RAX = 0
-    | RCX = 1
-    | RDX = 2
-    | RBX = 3
-    | RSP = 4
-    | RBP = 5
-    | RSI = 6
-    | RDI = 7
 
 /// Abstract floating-point / vector registers F0..F15 (64-bit scalar use).
 type FReg =

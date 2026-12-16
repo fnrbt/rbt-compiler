@@ -119,7 +119,7 @@ let private testForwardBranchesAndBackwardJumps () =
         labels.Add("end", 3)
         // The reference places the true block between the false block and its jump target.
         let blocks =
-            [| block [] [] (CJcc(CZero Reg.RAX, 2, 1))
+            [| block [] [] (CJcc(CZero Reg.R0, 2, 1))
                block [CRaw (Array.create padding 0x90uy)] [2] (CJmp 3)
                block [CRaw [| 0x91uy |]] [] (CJmp 0)
                { (block [] [] CRet) with Term = None } |]
@@ -153,7 +153,7 @@ let private testBackwardConditionalBranches () =
         labels.Add("exit", 2)
         let blocks =
             [| block [CRaw [| 0x91uy |]] [] (CJmp 1)
-               block [CRaw (Array.create padding 0x90uy)] [] (CJcc(CNotZero Reg.RAX, 0, 2))
+               block [CRaw (Array.create padding 0x90uy)] [] (CJcc(CNotZero Reg.R0, 0, 2))
                block [] [] CRet |]
         let code, patches, offsets = emit blocks labels Set.empty
         code.Length = expectedLength && List.isEmpty patches
@@ -177,7 +177,7 @@ let private testExplicitFalseAndForwardNearJump () =
     labels.Add("true", 1)
     labels.Add("false", 2)
     let blocks =
-        [| block [] [1] (CJcc(CEqualImm32(Reg.RAX, 0x12345678), 1, 2))
+        [| block [] [1] (CJcc(CEqualImm32(Reg.R0, 0x12345678), 1, 2))
            block [CRaw [| 0x91uy |]] [] CRet
            { (block [] [] CRet) with Term = None } |]
     let code, patches, offsets = emit blocks labels Set.empty

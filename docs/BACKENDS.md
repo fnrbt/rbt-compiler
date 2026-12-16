@@ -1,8 +1,9 @@
 # Backends: the target-neutral machine layer
 
-Status: being introduced on branch `multiplatform-aarch64`. Targets: x64
-(Linux; the reference) and AArch64 (macOS on Apple silicon first, Linux arm64
-from the same code). AArch64 test box: `ssh mac` (M1, 16 GB).
+Status: every emitter (LowCodeGen, FSharpCodeGen, js/Compile incl.
+BaselineV4, the wasm compiler) emits only through this layer. Targets: x64
+(Linux; Windows x64 via the Win64 Abi) and AArch64 (macOS on Apple silicon;
+Linux arm64 untested). AArch64 test box: `ssh mac`.
 
 ## Why
 
@@ -59,10 +60,9 @@ Roles come from code, not register names:
   defined once in `compiler/CodeGen/JitConvention.fs` as abstract registers and
   are the same on every target.
 
-The x64 names `RAX…RDI` still exist as **temporary aliases** (same numbers) so
-unmigrated files compile. A migrated file uses no alias; an alias use is a
-role to be named (`Abi.ret ()`, `JitConvention.allocPtr`, …) or an arbitrary
-temporary (rename to `R0…`). Aliases are deleted when the last file migrates.
+There are no x64 register names: a register's role is always named through
+`Abi` (native convention) or `JitConvention` (JIT roles), and anything else
+is an arbitrary temporary `R0…R15`.
 
 ## Operations (`IMasm`, `Masm.*`)
 
