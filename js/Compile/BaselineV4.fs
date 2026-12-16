@@ -2917,24 +2917,24 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         emitStringPrimitiveProtoICFastPath buf (fun () ->
             buf.Store(evalSp, 0, Reg.R0)
             buf.Add(evalSp, 8)
-            buf.Ret())
+            buf.Return())
 
     let arrayProtoICMissPatches =
         emitArrayPrototypeICFastPath buf (fun () ->
             buf.Store(evalSp, 0, Reg.R0)
             buf.Add(evalSp, 8)
-            buf.Ret())
+            buf.Return())
 
     let functionCompanionICMissPatches =
         emitFunctionCompanionOwnICFastPath buf (fun () ->
             buf.Store(evalSp, 0, Reg.R0)
             buf.Add(evalSp, 8)
-            buf.Ret())
+            buf.Return())
     let functionPrototypeICMissPatches =
         emitFunctionPrototypeICFastPath buf (fun () ->
             buf.Store(evalSp, 0, Reg.R0)
             buf.Add(evalSp, 8)
-            buf.Ret())
+            buf.Return())
     buf.PatchHere(jePrototypeSkipCompanionICPatch)
 
     let jneNonOrdinaryHeapPatch = buf.Branch(C.cmpI Ne Reg.R2 2)

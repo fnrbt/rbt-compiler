@@ -106,6 +106,32 @@ let private testStrictBlockScopedFunctions () =
         failwithf "sloppy-block-fn: expected function|5|5, got %s" sloppyActual
     printfn "  [highlang-scope] %-28s ok" "strict-block-functions"
 
+let testBaselineNamedReadPrototypeICs () =
+    let code = """
+        function testProtoICs() {
+            var s = "hello";
+            var a = [1, 2, 3];
+            function f() { return 1; }
+            f.custom = 42;
+            var ok = 0;
+            for (var i = 0; i < 8; i++) {
+                var sFn = s.slice;
+                var aFn = a.push;
+                var fOwn = f.custom;
+                var fProto = f.bind;
+                if (typeof sFn === "function" && typeof aFn === "function" && fOwn === 42 && typeof fProto === "function") {
+                    ok++;
+                }
+            }
+            return ok;
+        }
+        testProtoICs();
+    """
+    let actual = Js.Program.runToString code
+    if actual <> "8" then
+        failwithf "baseline-named-read-proto-ics: expected 8, got %s" actual
+    printfn "  [highlang-scope] %-28s ok" "baseline-named-read-proto-ics"
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -114,6 +140,7 @@ let runAll () =
     try
         testValuePositionLetShadowingDoesNotLeak ()
         testStrictBlockScopedFunctions ()
+        testBaselineNamedReadPrototypeICs ()
         printfn "  HIGHLANG SCOPE: ALL TESTS PASSED!"
         0
     with ex ->
