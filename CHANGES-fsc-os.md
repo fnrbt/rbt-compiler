@@ -937,7 +937,7 @@ it writes, including OUT.rbo itself.
 test-native: ALL 20 GROUPS PASSED (304 PASS lines). The `rbtc --kernel` smoke leaves nothing
 undefined (runtime module 6,963 bytes of text with the collector).
 
-## W3a-4. `NativeBuiltins.isDefined` computes the defined names once
+## 32. `NativeBuiltins.isDefined` computes the defined names once
 
 **What.** `isDefined` caches the set of names the installed packs define, keyed by the installed pack names
 (defining a pack compiles its quotations; rbtc calls `isDefined` for every relocation symbol).
@@ -946,7 +946,7 @@ undefined (runtime module 6,963 bytes of text with the collector).
 
 **Checked.** test-native: ALL 20 GROUPS PASSED with W3a-5/6 on fsc-os 51b01f63 (309 PASS lines).
 
-## W3a-5. Native `str_concat` / `str_eq`
+## 33. Native `str_concat` / `str_eq`
 
 **What.** `FSharpNativeRuntime.stringPack` defines the shared-ABI builtins the F# front end emits for string
 `+` (`str_concat`, allocates with a checked `allocBytes`, operands opened after it) and `=` (`str_eq`,
@@ -958,7 +958,7 @@ other message built with `+` failed with "Invalid primop: LowBuiltin str_concat"
 **Checked.** test-native: NativeBuiltinsTests `str_concat / str_eq` (astral characters, a null operand);
 FrontendLanguageTests string case (W3a-6).
 
-## W3a-6. `SemispaceRuntime` literal area; type-matching exception handlers run natively
+## 34. `SemispaceRuntime` literal area; type-matching exception handlers run natively
 
 **What.**
 - `SemispaceRuntime(semispaceBytes, ?poisonOldSpace, ?literals)`: an optional literal area copied to heap
