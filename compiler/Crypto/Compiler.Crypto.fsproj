@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Crypto LanguagePack for the shared backend (see ../Backend.fs): hash, HMAC/HKDF/PBKDF2,
+       AES (ECB/CBC/CTR/GCM/CCM/XTS/CMAC/key wrap), ChaCha20-Poly1305, P-256/SAE, X25519, Ed25519
+       as x86-64 SysV routines built by a small assembler (ported from the fsc compiler).
+       A separate assembly: the JS engine does not reference it. -->
+
+  <PropertyGroup>
+    <PackageId>Rbt.Compiler.Crypto</PackageId>
+    <Description>Crypto-routine LanguagePack (x86-64 machine code, constant-time) for the Rbt compiler backend.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="CryptoAsm.fs" />
+    <Compile Include="CryptoHash.fs" />
+    <Compile Include="CryptoAes.fs" />
+    <Compile Include="CryptoChacha.fs" />
+    <Compile Include="CryptoEc.fs" />
+    <Compile Include="Crypto.fs" />
+    <Compile Include="CryptoPack.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Compiler.fsproj" />
+  </ItemGroup>
+
+</Project>

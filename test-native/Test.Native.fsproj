@@ -30,6 +30,7 @@
     <Compile Include="MachineIntrinsicsTests.fs" />
     <Compile Include="RawOverlayTests.fs" />
     <Compile Include="AotFrontDoorTests.fs" />
+    <Compile Include="CryptoPackTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -37,6 +38,7 @@
     <ProjectReference Include="..\compiler\Compiler.fsproj" />
     <ProjectReference Include="..\compiler\FSharp\Compiler.FSharp.fsproj" />
     <ProjectReference Include="..\compiler\Machine\Compiler.Machine.fsproj" />
+    <ProjectReference Include="..\compiler\Crypto\Compiler.Crypto.fsproj" />
     <ProjectReference Include="..\compiler\FSharpFrontend\Core\Compiler.FSharpFrontend.Core.fsproj" />
     <ProjectReference Include="..\compiler\Native\Compiler.Native.fsproj" />
   </ItemGroup>

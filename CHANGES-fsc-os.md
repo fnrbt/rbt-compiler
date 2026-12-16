@@ -303,3 +303,54 @@ next. The runtime builtins (`fsharp_*`) and the crypto routines module will also
 `<main>` is exported, that the table has one relocation per slot to a defined function, that text references
 the table, that only runtime symbols are undefined, and the RBTAOTM1 round trip. An rbtc smoke run on the
 same closure program gives text 1191 B, data 24 B (3 slots) and 3 data relocations, with only `rt_gc` undefined.
+
+## 11. Crypto language pack (`compiler/Crypto`, pack `crypto-x64`)
+
+**What.**
+- New project `compiler/Crypto/Compiler.Crypto.fsproj` (package `Rbt.Compiler.Crypto`). It is in the
+  solution and test-native references it; nothing else does.
+- The six source files `CryptoAsm/Hash/Aes/Chacha/Ec/Crypto.fs` are the fsc compiler's crypto generators
+  (fsc 9657ad5), copied unchanged except for the namespace (`Fsc.Asm.*` becomes `Js.CryptoBackend.*`).
+  They are a small x86-64 assembler plus SysV routines with no allocation, no callbacks and only
+  rip-relative constant data, and they are constant time as reviewed in fsc:
+  - SHA-1/2, HMAC, HKDF, PBKDF2, 802.11 PRF/KDF, random;
+  - AES ECB/CBC/CTR/GCM/CCM/XTS/CMAC/key wrap, with AES-NI/PCLMUL and bitsliced software;
+  - ChaCha20-Poly1305;
+  - P-256, SAE (hunting-and-pecking and H2E), X25519, Ed25519.
+- `CryptoPack.fs` makes every `crypto_*` routine and alias (52 names, the same set as the fsc prelude's crypto stubs) an inline builtin that performs the
+  SysV call from JIT code:
+  - it saves rsi/rdi/r8-r11 (the allocatable registers SysV lets a callee clobber);
+  - it aligns rsp to 16 and stages all arguments through the stack, so no argument register is
+    overwritten before it is read; arguments past the sixth stay on the stack;
+  - the call target depends on the link mode:
+    - `JitAbsolute`: the routine in a process-wide executable blob, linked on first use;
+    - `AotSymbolic`: `CallExternalSym "<routine>"`. An image linker places the routines with
+      `Pack.linkRoutines roots` (code plus name -> offset; callees included, 64-byte aligned) and
+      resolves those relocations.
+- x86-64 only. Using one on another target is an error.
+
+**Tests (test-native `CryptoPackTests`).** Each case runs natively in two modes: the software paths
+(feat 0) and the hardware paths (the feat mask `crypto_cpu_features` reports, 0x1f on the pool host). The
+cases, with what each is checked against:
+- SHA-1/256/384/512 one-shot, and SHA-256 streaming through the `crypto_hash_*` aliases: .NET SHA*;
+- HMAC-SHA256: .NET HMACSHA256;
+- HKDF extract/expand: .NET HKDF;
+- AES-128/256 init, ECB, CBC and ECB decrypt: .NET Aes;
+- AES-256-GCM encrypt/decrypt (11 arguments, 5 on the stack): .NET AesGcm;
+- ChaCha20-Poly1305 (8 arguments): .NET ChaCha20Poly1305;
+- X25519: RFC 7748 vector 1;
+- Ed25519 public key: RFC 8032 test 1;
+- P-256 base multiplication: .NET ECDsa;
+- `ct_eq` on equal and unequal inputs, and `rand_fill` when RDRAND is present.
+
+Also:
+- The AOT path: a crypto call is a relocation against the routine symbol, and `linkRoutines` places it
+  together with its callees.
+- One case goes through intrinsic stubs and the F# front end: GCM with computed register arguments and
+  stack arguments, in a loop over both feat modes.
+
+Not ported: fsc's harness/cryptotest (Wycheproof, CAVP, BouncyCastle differential, timing). It tests the
+routines' bytes, which are unchanged here.
+
+**Checked.** test-native: ALL 14 GROUPS PASSED (226 PASS lines; the 192 earlier ones unchanged). Restore
+graph still free of Js and Rbt.Unicode.
