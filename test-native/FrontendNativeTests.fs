@@ -62,6 +62,13 @@ let private runCase (dir: string) (index: int) (source: string) (arg: int64) : i
     let result, _, _ = SemispaceRuntime.compileAndRunNative (1 <<< 20) true None BuiltinRegistry.empty table low
     result
 
+/// Compile one F# source file through the front end and run its `main` natively with `arg`.
+let runSource (label: string) (source: string) (arg: int64) : int64 =
+    let dir = Path.Combine(AppContext.BaseDirectory, sprintf "frontend-%s-%d" label Environment.ProcessId)
+    Directory.CreateDirectory dir |> ignore
+    try runCase dir 0 source arg
+    finally try Directory.Delete(dir, true) with _ -> ()
+
 let runAll () : int =
     printfn "\n  Front end -> native (SemispaceRuntime + NativeFuncTable)"
     let dir = Path.Combine(AppContext.BaseDirectory, sprintf "frontend-cases-%d" Environment.ProcessId)

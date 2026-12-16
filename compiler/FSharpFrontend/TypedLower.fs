@@ -3681,6 +3681,26 @@ let private tryUnicodeUcdBuiltin (mfv: FSharpMemberOrFunctionOrValue) : string o
         | _ -> None
     with _ -> None
 
+/// INTRINSIC STUBS. A function or member that carries an attribute named here, with one string
+/// constructor argument (`[<CompilerIntrinsic("name")>]`), is not compiled: a call to it becomes
+/// the builtin of that name, which an installed language pack must provide (its BuiltinFacts give
+/// the semantic domain; usually an inline builtin). The stub's body is never lowered. Matched by
+/// the attribute's simple compiled name, so the attribute class may live in any namespace.
+let mutable intrinsicAttributeNames : Set<string> = Set.ofList [ "CompilerIntrinsicAttribute" ]
+
+/// The builtin name of an intrinsic stub, if `mfv` is one.
+let tryIntrinsicBuiltin (mfv: FSharpMemberOrFunctionOrValue) : string option =
+    try
+        mfv.Attributes
+        |> Seq.tryPick (fun a ->
+            let name = try a.AttributeType.CompiledName with _ -> ""
+            if intrinsicAttributeNames.Contains name then
+                match List.ofSeq a.ConstructorArguments with
+                | [ (_, (:? string as builtin)) ] when builtin <> "" -> Some builtin
+                | _ -> None
+            else None)
+    with _ -> None
+
 let private isFailWithFormat (mfv: FSharpMemberOrFunctionOrValue) =
     try
         mfv.CompiledName = "PrintFormatToStringThenFail"
@@ -5269,6 +5289,31 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
         | _ -> None
     | _ -> None
 
+/// A call of an intrinsic stub (see `tryIntrinsicBuiltin`). The stub's declared F# types are the
+/// contract: arguments are passed in their own representation (no widening here; the source
+/// converts explicitly), unit arguments are dropped, and the builtin's raw 64-bit result is
+/// brought into the representation of the declared result type (a 32-bit `int` result is
+/// sign-extended from its low 32 bits, a `byte` one masked, ...). A unit result is discarded.
+and private lowerIntrinsicCall env (e: FSharpExpr) (builtin: string) (args: FSharpExpr list) : Lowering<HL.Expr> =
+    lowering {
+        let domain = BuiltinMetadata.semanticDomain builtin
+        if domain = SemanticDomains.UnknownSemantics then
+            failwithf "typed-lower: intrinsic '%s' at %s(%d,%d): no installed language pack provides this builtin"
+                builtin e.Range.FileName e.Range.StartLine e.Range.StartColumn
+        let! values =
+            args
+            |> List.filter (fun a -> not (isUnitExpr a))
+            |> Lowering.mapList (valueOf env)
+        let call = HL.semanticBuiltin domain builtin (values |> List.map _.Expr)
+        if isUnitType e.Type then
+            return HL.Seq(call, unitLit)
+        else
+            match shapeOfIn env e.Type with
+            | IntValue _ as shape -> return convertIntegerRawToShape shape call
+            | CharValue -> return convertIntegerRawToShape (IntValue(W16, Unsigned)) call
+            | _ -> return call
+    }
+
 and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: FSharpExpr list) : Lowering<HL.Expr> =
     let int64Of a = valueOf env a |> Lowering.map (fun v -> coerceIntExpr W64 v.Expr v.Shape)
     let taggedInt64Of a = int64Of a |> Lowering.map dwTaggedInt
@@ -6246,6 +6291,9 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         match byrefResult with
         | Some lowered -> return lowered.Expr
         | None ->
+          match tryIntrinsicBuiltin mfv with
+          | Some builtin -> return! lowerIntrinsicCall env e builtin (Option.toList objOpt @ args)
+          | None ->
             match tryUnicodeUcdBuiltin mfv with
             | Some builtin ->
                 let! codePoints =
@@ -9285,7 +9333,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         // A function that is lowered as a runtime builtin has no body as far as this
         // compilation is concerned, so nothing it mentions is kept alive by it.
         deps[topKey mfv] <-
-            if (tryUnicodeUcdBuiltin mfv).IsSome then HashSet<TopKey>()
+            if (tryUnicodeUcdBuiltin mfv).IsSome || (tryIntrinsicBuiltin mfv).IsSome then HashSet<TopKey>()
             else referencedTops topSymbols body
 
     let live = HashSet<TopKey>()

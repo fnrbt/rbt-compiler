@@ -26,6 +26,7 @@
     <Compile Include="..\test-cps\Arm64EncodingTests.fs" Link="Arm64EncodingTests.fs" />
     <Compile Include="..\test-cps\GeneralizationTests.fs" Link="GeneralizationTests.fs" />
     <Compile Include="FrontendNativeTests.fs" />
+    <Compile Include="IntrinsicStubTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

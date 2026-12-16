@@ -93,3 +93,31 @@ compile with "Invalid primop: LowBuiltin fsharp_array_alloc_root" (planned chang
 
 **Checked.** test-native: ALL 11 GROUPS PASSED (127 PASS lines; the 10 earlier groups are unchanged).
 Restore graph is still free of Js and Rbt.Unicode.
+
+## 4. Intrinsic stubs: `[<CompilerIntrinsic("name")>]` maps a call to a language-pack builtin
+
+**What.**
+- `TypedLower.tryIntrinsicBuiltin`: a function or member that carries an attribute whose simple compiled
+  name is in `TypedLower.intrinsicAttributeNames` (default `CompilerIntrinsicAttribute`, any namespace)
+  with one non-empty string constructor argument is an *intrinsic stub*.
+- `lowerCall` turns a call of a stub into `HL.SemanticBuiltin(<domain>, name, args)`. The domain is the
+  one the installed packs give the name (`BuiltinMetadata.semanticDomain`). A name no pack provides is a
+  compile error naming the source position.
+- The stub's F# signature is the contract. Arguments keep their own representation (no implicit widening;
+  the source converts), unit arguments are dropped, a unit result is discarded, and the builtin's raw
+  64-bit result is brought into the declared result type (`int` sign-extends the low 32 bits, `byte`
+  masks, `uint32` zero-extends; other shapes are passed through as the pack's facts state them).
+- The stub's body is never lowered, and it contributes no dependencies to the top-level graph.
+- test-native gains `IntrinsicStubTests` with a three-builtin test pack: direct calls, a stub used through
+  a lambda, result narrowing to int/byte/uint32, a unit-result effect, and a stub whose body has no
+  lowering (it would fail if the body were compiled).
+
+**Why.** fsc-style sources declare machine and runtime operations as attributed stubs (the fsc prelude
+has about 140). This lets any pack (machine intrinsics, the OS runtime, crypto) provide them without the
+front end knowing a single name.
+
+**Behaviour.** No change for code without such an attribute. The JS/wasm path is unchanged (the check is
+one attribute scan per call of a user function, and `Browser.*` sources carry no such attribute).
+
+**Checked.** test-native: ALL 12 GROUPS PASSED (128 PASS lines: the 127 earlier ones unchanged, plus
+`intrinsic stubs (main 10 = 92)`). Restore graph still free of Js and Rbt.Unicode.
