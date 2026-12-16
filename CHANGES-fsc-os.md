@@ -944,7 +944,7 @@ undefined (runtime module 6,963 bytes of text with the collector).
 
 **Behaviour.** Same answers; a new `install` invalidates the cache.
 
-**Checked.** test-native: ALL 18 GROUPS PASSED with W3a-5/6 (299 PASS lines).
+**Checked.** test-native: ALL 20 GROUPS PASSED with W3a-5/6 on fsc-os 51b01f63 (309 PASS lines).
 
 ## W3a-5. Native `str_concat` / `str_eq`
 
@@ -957,3 +957,21 @@ other message built with `+` failed with "Invalid primop: LowBuiltin str_concat"
 
 **Checked.** test-native: NativeBuiltinsTests `str_concat / str_eq` (astral characters, a null operand);
 FrontendLanguageTests string case (W3a-6).
+
+## W3a-6. `SemispaceRuntime` literal area; type-matching exception handlers run natively
+
+**What.**
+- `SemispaceRuntime(semispaceBytes, ?poisonOldSpace, ?literals)`: an optional literal area copied to heap
+  offset 8, before the semispaces (which start at the next 4 KiB boundary; the first allocation is the
+  start of semispace 0). This is the layout of an AOT image's `__rbt_heap_literals` (values = 8 +
+  position, `AotFrontDoor.LiteralPool(8L, StringObject.encode)`), which RB3's rt_kernel_start also uses.
+  The collector moves only from-space objects, so literals stay put.
+- `SemispaceRuntime.compileAndRunNativeWithLiterals ... literals ...`.
+- test-native FrontendLanguageTests lowers with a literal pool and runs with the runtime builtins and the
+  literal area. New cases (RB7's repros): an F# exception matched by type (`| Other _ -> | Bad code ->`),
+  an inner handler that lets another exception type through to the outer one, a `:? ArgumentException`
+  test on `invalidArg` vs `failwith`, and string literals with `+` and `=`.
+
+**Behaviour.** No change without `literals` (the layout is the old one).
+
+**Checked.** test-native: ALL 20 GROUPS PASSED on fsc-os 51b01f63 (309 PASS lines; FrontendLanguageTests 10 cases, 4 new).

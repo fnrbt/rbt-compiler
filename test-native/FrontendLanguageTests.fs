@@ -1,10 +1,10 @@
 /// Front-end language features run natively (front end -> HighLang -> LowIR -> native code, in
 /// SemispaceRuntime with a NativeFuncTable; no JS runtime): conditional compilation symbols
-/// (TypedFrontend.defines), exceptions, and units of measure.
+/// (TypedFrontend.defines), exceptions, units of measure and string literals.
 ///
-/// Not covered yet: a handler that matches an exception by TYPE (`| Bad code ->`, `:? T`). It tests
-/// the exception's type chain with the runtime builtin `fsharp_string_contains`, which only the JS
-/// runtime provides so far (natively: "Invalid primop: LowBuiltin fsharp_string_contains").
+/// A handler that matches an exception by TYPE (`| Bad code ->`, `:? T`) tests the exception's type
+/// chain with `fsharp_string_contains` (a native runtime builtin, NativeBuiltins) against a string
+/// literal (a literal area at heap offset 8, SemispaceRuntime.compileAndRunNativeWithLiterals).
 module TestNative.FrontendLanguageTests
 
 open System
@@ -83,7 +83,39 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    let big = kAdd (kptrOf 0x1_0000_0000L) 5"
         "    let h : int<bufh> = 3<bufh>"
         "    int (int64 k) + int ((int64 big) >>> 32) + int h + int (float (scale 1.5<m>))" ],
-      7L, 65550L ]
+      7L, 65550L
+      // Handlers that match by type test the exception's chain of type names (a string literal,
+      // `|Full.Name|`) with fsharp_string_contains: native runtime builtins plus the literal area.
+      "a handler matches an F# exception by type",
+      [],
+      [ "exception Bad of int"
+        "exception Other of string"
+        "let f (n: int) = if n < 0 then raise (Bad (-n)) else n * 2"
+        "let main (x: int) : int = try f x with | Other _ -> 1000 | Bad code -> code + 100" ],
+      -7L, 107L
+      "an inner handler lets an exception of another type through",
+      [],
+      [ "exception Inner of int"
+        "exception Outer of int"
+        "let g (n: int) : int = if n > 5 then raise (Outer n) else raise (Inner n)"
+        "let h (n: int) = try g n with | Inner v -> v + 1"
+        "let main (x: int) : int = (try h x with | Outer v -> v * 10) + (try h 2 with | Outer _ -> -1)" ],
+      9L, 93L
+      "a :? type test on a .NET exception",
+      [],
+      [ "let main (x: int) : int ="
+        "    let r1 = try (if x > 0 then invalidArg \"x\" \"bad\" else 0) with | :? System.ArgumentException -> 7 | _ -> 9"
+        "    let r2 = try failwith \"no\" with | :? System.ArgumentException -> 7 | _ -> 9"
+        "    r1 * 10 + r2" ],
+      1L, 79L
+      "string literals, concatenation and equality",
+      [],
+      [ "let greet (n: string) = \"hello \" + n"
+        "let main (x: int) : int ="
+        "    let a = greet \"os\""
+        "    let b = (if x > 0 then \"hello \" else \"bye \") + \"os\""
+        "    (if a = \"hello os\" then 100 else 0) + (if a = b then 10 else 0) + (if a = greet \"OS\" then 5 else 0) + a.Length" ],
+      1L, 118L ]
 
 let private runCase (dir: string) (index: int) (defines: string list) (source: string) (arg: int64) : int64 =
     let path = Path.Combine(dir, sprintf "lang%d.fs" index)
@@ -93,12 +125,23 @@ let private runCase (dir: string) (index: int) (defines: string list) (source: s
     try
         let main = TL.buildEntryMain "main" [ HL.Lit(HL.LInt arg) ]
         use table = new NativeFuncTable.NativeFuncTable(1024)
+        // String literals go to a literal area at heap offset 8, as in an AOT image.
+        let pool = Js.Native.AotFrontDoor.LiteralPool(8L, Js.QuoteLang.TypedPtr.StringObject.encode)
+        let savedLow, savedCps = LowerToLowIR.allocPermanentString, CpsEmit.allocPermanentString
+        LowerToLowIR.allocPermanentString <- pool.Intern
+        CpsEmit.allocPermanentString <- pool.Intern
         let low =
-            NativeFuncTable.withLoweringHooks table (fun () ->
-                let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
-                let cps = Pipeline.compile m
-                LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
-        let result, _, _ = SemispaceRuntime.compileAndRunNative (1 <<< 20) true None BuiltinRegistry.empty table low
+            try
+                NativeFuncTable.withLoweringHooks table (fun () ->
+                    let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+                    let cps = Pipeline.compile m
+                    LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
+            finally
+                LowerToLowIR.allocPermanentString <- savedLow
+                CpsEmit.allocPermanentString <- savedCps
+        let runtimeBuiltins jit registry = NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit registry
+        let result, _, _ =
+            SemispaceRuntime.compileAndRunNativeWithLiterals (1 <<< 20) true None BuiltinRegistry.empty runtimeBuiltins pool.Bytes table low
         // `main` returns an int: only the low 32 bits of the register are its value.
         int64 (int32 result)
     finally

@@ -41,17 +41,24 @@ let inline private writeU32 (addr: int64) (v: uint32) =
 
 /// Portable, JS-free execution runtime backed by two equal-sized Cheney
 /// semispaces and the compiler's exact safepoint stack maps.
-type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
+///
+/// `literals` (optional): a permanent literal area, copied to heap offset 8 (right after the null
+/// offset) before the semispaces, the layout an AOT image's `__rbt_heap_literals` blob has (its
+/// objects' values are `8 + position`; AotFrontDoor.LiteralPool with area offset 8). The collector
+/// copies only objects inside from-space, so literals never move; they must hold no references.
+type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool, ?literals: byte[]) =
     let spaceSize = max 4096 ((semispaceBytes + 4095) &&& ~~~4095)
     let poison = defaultArg poisonOldSpace false
-    let totalBytes = Context.size + spaceSize * 2
+    let literalBytes = defaultArg literals [||]
+    let literalAreaBytes = if literalBytes.Length = 0 then 0 else (8 + literalBytes.Length + 4095) &&& ~~~4095
+    let totalBytes = Context.size + literalAreaBytes + spaceSize * 2
     let rawMem = NativeMemory.AlignedAlloc(unativeint totalBytes, 4096un)
     let mutable disposed = false
 
     let ctxAddr = int64 (NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> rawMem))
     let heapBase = ctxAddr + int64 Context.size
-    let space0 = heapBase
-    let space1 = heapBase + int64 spaceSize
+    let space0 = heapBase + int64 literalAreaBytes
+    let space1 = space0 + int64 spaceSize
 
     let rootHandles = ResizeArray<int64>()
     let mutable collectionCount = 0
@@ -62,7 +69,10 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
 
     let initContext () =
         NativeMemory.Clear(rawMem, unativeint totalBytes)
-        let firstAlloc = space0 + 8L // Reserve offset 0 for null.
+        if literalBytes.Length > 0 then
+            Marshal.Copy(literalBytes, 0, nativeint (heapBase + 8L), literalBytes.Length)
+        // Reserve offset 0 for null (inside the literal area when there is one).
+        let firstAlloc = if space0 = heapBase then space0 + 8L else space0
         writeCtx Context.AllocPtr firstAlloc
         writeCtx Context.AllocEnd (space0 + int64 spaceSize)
         writeCtx Context.HeapBase heapBase
@@ -320,11 +330,12 @@ let private compileAndRunWith
     (jsCallConvention: bool)
     (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable option)
     (runtimeBuiltins: (Js.Asm.Jit.JitCompiler -> BuiltinRegistry -> BuiltinRegistry) option)
+    (literals: byte[])
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
     let policy = defaultArg gcPolicy GcPolicy.semispaceCheney
     let target = { Arch = Js.Asm.Target.current; Gc = policy; Link = JitAbsolute }
-    use runtime = new SemispaceRuntime(semispaceBytes, poisonOldSpace)
+    use runtime = new SemispaceRuntime(semispaceBytes, poisonOldSpace, literals)
     use jit = new Js.Asm.Jit.JitCompiler(1024 * 1024)
     let savedGc = Js.IR.LowCodeGen.getGcTrampoline ()
     let savedExhausted = Js.IR.LowCodeGen.getHeapExhaustedHandler ()
@@ -364,7 +375,7 @@ let compileAndRun
     (builtins: BuiltinRegistry)
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
-    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins true None None prog
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins true None None [||] prog
 
 /// Compile and run a program from a front end (for example the typed F# front end) natively:
 /// functions use the direct native call ABI (`jsCallConvention = false`; the JS convention passes
@@ -379,7 +390,7 @@ let compileAndRunNative
     (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
-    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) None prog
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) None [||] prog
 
 /// `compileAndRunNative` for a program that calls runtime builtins compiled at run time:
 /// `runtimeBuiltins jit builtins` compiles them into the program's JIT region, under the same GC
@@ -394,4 +405,18 @@ let compileAndRunNativeWith
     (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
-    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) (Some runtimeBuiltins) prog
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) (Some runtimeBuiltins) [||] prog
+
+/// `compileAndRunNativeWith` for a program lowered with string literals in a literal area at heap
+/// offset 8 (e.g. AotFrontDoor.LiteralPool(8L, ...)): `literals` is that area's bytes.
+let compileAndRunNativeWithLiterals
+    (semispaceBytes: int)
+    (poisonOldSpace: bool)
+    (gcPolicy: GcPolicy option)
+    (builtins: BuiltinRegistry)
+    (runtimeBuiltins: Js.Asm.Jit.JitCompiler -> BuiltinRegistry -> BuiltinRegistry)
+    (literals: byte[])
+    (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
+    (prog: Js.IR.LowIR.Program)
+    : int64 * int * int64 =
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) (Some runtimeBuiltins) literals prog
