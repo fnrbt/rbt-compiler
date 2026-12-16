@@ -27,6 +27,39 @@ let FunctionTableSymbol = "__rbt_functable"
 [<Literal>]
 let EntrySymbol = "<main>"
 
+/// `.rodata` symbol of the heap-literal blob: the program's string literals as heap objects, which the
+/// runtime copies to `LiteralAreaOffset` in each heap before the program runs.
+[<Literal>]
+let HeapLiteralsSymbol = "__rbt_heap_literals"
+
+/// `.rodata` symbol of the blob's size in bytes (int64 LE).
+[<Literal>]
+let HeapLiteralsSizeSymbol = "__rbt_heap_literals_size"
+
+/// Encodes a string literal as the heap object the runtime's string operations read (8-byte multiple,
+/// no references inside). Set by the F# runtime pack; None makes a string literal a compile error.
+let mutable stringLiteralEncoder: (string -> byte[]) option = None
+
+/// String literals of one compilation, pooled by content. A literal's value is the heap offset of its
+/// object: `areaOffset` + its 8-aligned position in the blob.
+type LiteralPool(areaOffset: int64, encode: string -> byte[]) =
+    do if areaOffset <= 0L || areaOffset % 8L <> 0L then
+        invalidArg "areaOffset" "the literal area offset must be positive and 8-aligned"
+    let index = System.Collections.Generic.Dictionary<string, int64>()
+    let blob = ResizeArray<byte>()
+    member _.Intern(s: string) : int64 =
+        match index.TryGetValue s with
+        | true, v -> v
+        | _ ->
+            let pos = blob.Count
+            blob.AddRange(encode s)
+            while blob.Count % 8 <> 0 do blob.Add 0uy
+            let v = areaOffset + int64 pos
+            index[s] <- v
+            v
+    member _.Count = index.Count
+    member _.Bytes = blob.ToArray()
+
 type Options =
     { /// F# source files, in compilation order.
       Sources: string list
@@ -38,7 +71,9 @@ type Options =
       Defines: string list
       /// GC trampoline and heap-exhausted symbols the generated code calls (defined by the runtime).
       GcTrampolineSymbol: string
-      HeapExhaustedSymbol: string }
+      HeapExhaustedSymbol: string
+      /// Heap offset where the runtime places the heap-literal blob (positive, 8-aligned).
+      LiteralAreaOffset: int64 }
 
 let defaultOptions sources entry =
     { Sources = sources
@@ -46,7 +81,14 @@ let defaultOptions sources entry =
       EntryArgs = []
       Defines = []
       GcTrampolineSymbol = "rt_gc"
-      HeapExhaustedSymbol = "rt_oom" }
+      HeapExhaustedSymbol = "rt_oom"
+      LiteralAreaOffset = 8L }
+
+/// A lowered program: LowIR, the function table (function name per index) and the heap-literal blob.
+type Lowered =
+    { Program: LowIR.Program
+      Table: string[]
+      Literals: byte[] }
 
 /// Install the language packs a freestanding F# program needs (idempotent).
 let installPacks () =
@@ -106,8 +148,25 @@ let appendFunctionTable (m: AotModule) (table: string[]) : AotModule =
         Symbols = Array.append m.Symbols [| sym |]
         DataRelocations = Array.append m.DataRelocations relocs }
 
-/// Front end -> HighLang -> CPS -> LowIR, with the symbolic function table.
-let lowerSources (opts: Options) : LowIR.Program * string[] =
+/// Lower with string literals pooled into `pool` (both lowering hooks); restores the hooks afterwards.
+/// A float literal is an error: freestanding programs have no permanent number area.
+let private lowerWithLiteralPool (pool: Lazy<LiteralPool>) (lower: unit -> 'a) : 'a =
+    let savedLow = LowerToLowIR.allocPermanentString
+    let savedCps = CpsEmit.allocPermanentString
+    let savedNum = CpsEmit.allocPermanentNumber
+    let intern (s: string) = pool.Force().Intern s
+    LowerToLowIR.allocPermanentString <- intern
+    CpsEmit.allocPermanentString <- intern
+    CpsEmit.allocPermanentNumber <- fun f ->
+        failwithf "AOT front door: float literal %g needs a permanent number, which freestanding programs do not have" f
+    try lower ()
+    finally
+        LowerToLowIR.allocPermanentString <- savedLow
+        CpsEmit.allocPermanentString <- savedCps
+        CpsEmit.allocPermanentNumber <- savedNum
+
+/// Front end -> HighLang -> CPS -> LowIR, with the symbolic function table and the literal pool.
+let lowerSources (opts: Options) : Lowered =
     installPacks ()
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
@@ -115,13 +174,41 @@ let lowerSources (opts: Options) : LowIR.Program * string[] =
     let main =
         try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n)))
         finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
-    lowerWithSymbolicTable (fun () ->
-        let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
-        let cps = Pipeline.compile m
-        LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
+    let pool =
+        lazy
+            (match stringLiteralEncoder with
+             | Some encode -> LiteralPool(opts.LiteralAreaOffset, encode)
+             | None -> failwith "AOT front door: a string literal needs the F# runtime's string encoder (AotFrontDoor.stringLiteralEncoder is not set)")
+    let low, table =
+        lowerWithLiteralPool pool (fun () ->
+            lowerWithSymbolicTable (fun () ->
+                let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+                let cps = Pipeline.compile m
+                LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    { Program = low
+      Table = table
+      Literals = if pool.IsValueCreated then pool.Value.Bytes else [||] }
 
-/// Compile a lowered program (from `lowerSources`) to an AotModule with the function table in `.data`.
-let compileLowered (opts: Options) (low: LowIR.Program, table: string[]) : AotModule =
+/// Append the heap-literal blob and its size to `.rodata` (both symbols, even when the blob is empty,
+/// so the runtime links the same way for every program).
+let appendHeapLiterals (m: AotModule) (blob: byte[]) : AotModule =
+    let align8 n = (n + 7) &&& ~~~7
+    let sizeOff = align8 m.Rodata.Length
+    let blobOff = sizeOff + 8
+    let rodata = Array.zeroCreate<byte> (blobOff + blob.Length)
+    Array.blit m.Rodata 0 rodata 0 m.Rodata.Length
+    System.BitConverter.GetBytes(int64 blob.Length).CopyTo(rodata, sizeOff)
+    Array.blit blob 0 rodata blobOff blob.Length
+    let sym name off size =
+        { Name = name; Section = ".rodata"; Offset = off; Size = size; IsExported = true; Align = 8 }
+    { m with
+        Rodata = rodata
+        Symbols = Array.append m.Symbols [| sym HeapLiteralsSizeSymbol sizeOff 8; sym HeapLiteralsSymbol blobOff blob.Length |] }
+
+/// Compile a lowered program (from `lowerSources`) to an AotModule with the function table in `.data`
+/// and the heap literals in `.rodata`.
+let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
+    let low, table = lowered.Program, lowered.Table
     let exported = Set.ofArray table |> Set.remove "" |> Set.add EntrySymbol
     let aotOpts : LowCodeGen.AotCompileOptions =
         { Target = { Arch = Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
@@ -132,7 +219,7 @@ let compileLowered (opts: Options) (low: LowIR.Program, table: string[]) : AotMo
           OldAllocSymbol = None
           DropUnreachableFunctions = true }
     let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
-    appendFunctionTable m table
+    appendHeapLiterals (appendFunctionTable m table) lowered.Literals
 
 /// Sources -> AotModule.
 let compile (opts: Options) : AotModule =

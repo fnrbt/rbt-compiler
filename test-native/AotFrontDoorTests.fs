@@ -67,6 +67,56 @@ let runAll () : int =
                 let left = AotFrontDoor.undefinedSymbols linked |> List.filter (fun s -> s.StartsWith "crypto_")
                 check "crypto routines module resolves every crypto_* call" (left.IsEmpty) (String.concat "," left)
             check "no crypto module for a program without crypto calls" (AotFrontDoor.cryptoRoutinesFor m).IsNone "unexpected crypto module"
+            // String literals: pooled by content into .rodata __rbt_heap_literals (+ size), 8-aligned objects
+            // from the installed encoder; without an encoder a literal is a compile error, not a placeholder.
+            let enc (s: string) =
+                let b = Array.zeroCreate<byte> (4 + 2 * s.Length)
+                BitConverter.GetBytes(1u ||| (uint32 s.Length <<< 8)).CopyTo(b, 0)
+                s |> String.iteri (fun i c -> BitConverter.GetBytes(uint16 c).CopyTo(b, 4 + 2 * i))
+                b
+            let lpath = Path.Combine(dir, "lits.fs")
+            File.WriteAllText(lpath, String.concat "\n" [
+                "module A3"
+                "let mutable keep = \"\""
+                "let main (x: int) : int ="
+                "    keep <- \"abc\""
+                "    if x > 3 then keep <- \"hello, world\""
+                "    if x > 4 then keep <- \"abc\""
+                "    x"
+                "" ])
+            let saved = AotFrontDoor.stringLiteralEncoder
+            try
+                AotFrontDoor.stringLiteralEncoder <- Some enc
+                let lm = AotFrontDoor.compile { AotFrontDoor.defaultOptions [ lpath ] "main" with EntryArgs = [ 5L ] }
+                let sym n = lm.Symbols |> Array.tryFind (fun s -> s.Name = n)
+                match sym AotFrontDoor.HeapLiteralsSymbol, sym AotFrontDoor.HeapLiteralsSizeSymbol with
+                | Some b, Some z ->
+                    let blob = lm.Rodata.[b.Offset .. b.Offset + b.Size - 1]
+                    // Walk the objects (order is the lowering's): each is the encoder's bytes, 8-aligned.
+                    let rec walk off acc =
+                        if off >= blob.Length then Some (List.rev acc)
+                        else
+                            let len = int (BitConverter.ToUInt32(blob, off) >>> 8)
+                            let s = String(Array.init len (fun i -> char (BitConverter.ToUInt16(blob, off + 4 + 2 * i))))
+                            let size = (4 + 2 * len + 7) &&& ~~~7
+                            if blob.[off .. off + 4 + 2 * len - 1] <> enc s then None else walk (off + size) (s :: acc)
+                    let found = walk 0 []
+                    check "heap literals: one 8-aligned object per distinct literal"
+                        (found |> Option.map List.sort = Some [ ""; "abc"; "hello, world" ])
+                        (sprintf "blob %s" (Convert.ToHexString blob))
+                    check "heap literals: size symbol holds the blob size"
+                        (BitConverter.ToInt64(lm.Rodata, z.Offset) = int64 b.Size && b.Section = ".rodata" && b.Offset % 8 = 0) "size/placement"
+                | _ -> check "heap literals: symbols present" false "missing __rbt_heap_literals symbols"
+                let empty = AotFrontDoor.compile { AotFrontDoor.defaultOptions [ path ] "main" with EntryArgs = [ 5L ] }
+                let eb = empty.Symbols |> Array.tryFind (fun s -> s.Name = AotFrontDoor.HeapLiteralsSymbol)
+                check "heap literals: empty blob (symbols still defined) without literals" (eb |> Option.exists (fun s -> s.Size = 0)) "no empty blob"
+                AotFrontDoor.stringLiteralEncoder <- None
+                let failed =
+                    try AotFrontDoor.compile (AotFrontDoor.defaultOptions [ lpath ] "main") |> ignore; false
+                    with ex -> ex.Message.Contains "string encoder"
+                check "heap literals: a literal without an encoder is a compile error" failed "compiled with a placeholder"
+            finally
+                AotFrontDoor.stringLiteralEncoder <- saved
         with ex ->
             check "AOT front door" false (ex.Message.Split('\n').[0])
         failures

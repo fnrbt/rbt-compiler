@@ -532,3 +532,23 @@ Tests (AotFrontDoorTests): a program calling `crypto_ct_eq` gets a routines modu
 none.
 
 test-native: ALL 17 GROUPS PASSED (265 PASS lines).
+
+## 18. Heap literals in AOT modules: `__rbt_heap_literals`
+
+`AotFrontDoor.lowerSources` pools the program's string literals (both lowering hooks,
+`CpsEmit.allocPermanentString` and `LowerToLowIR.allocPermanentString`; restored afterwards). Each
+distinct literal is encoded once by `AotFrontDoor.stringLiteralEncoder` (the F# runtime's heap string
+encoder) and padded to 8 bytes. Its value is its heap offset: `Options.LiteralAreaOffset` (default 8)
+plus its blob position. `compileLowered` appends the blob to `.rodata` as `__rbt_heap_literals`
+(Align 8) and its size as int64 `__rbt_heap_literals_size`, always both. The runtime copies the blob to
+`LiteralAreaOffset` in each heap before the program runs.
+
+Before this, a native string literal compiled to the JS `Undefined` placeholder. Now, with no encoder,
+a literal is a compile error; a float literal is always one (no permanent number area).
+`lowerSources` returns a `Lowered` record (program, table, literals).
+
+Tests (AotFrontDoorTests): a program with three distinct literals, one used twice, gives three encoded
+8-aligned objects and a matching size symbol; a program without literals gives an empty blob with both
+symbols; with no encoder, compiling a literal fails.
+
+test-native: ALL 17 GROUPS PASSED (269 PASS lines).
