@@ -31,6 +31,7 @@
     <Compile Include="RawOverlayTests.fs" />
     <Compile Include="AotFrontDoorTests.fs" />
     <Compile Include="CryptoPackTests.fs" />
+    <Compile Include="FrontendLanguageTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

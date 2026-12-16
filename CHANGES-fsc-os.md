@@ -354,3 +354,18 @@ routines' bytes, which are unchanged here.
 
 **Checked.** test-native: ALL 14 GROUPS PASSED (226 PASS lines; the 192 earlier ones unchanged). Restore
 graph still free of Js and Rbt.Unicode.
+
+## 12. Conditional-compilation symbols for the typed front end (`TypedFrontend.defines`)
+
+**What.** `TypedFrontend.defines : string list` (default empty). Each symbol becomes `--define:X` in the checked
+project's options, so `#if X` blocks are taken. The symbols are part of the key of the checked-project cache
+(`withCachedProjects`), so the same files checked under different symbols are not confused.
+
+**Why.** A source set that two compilers build during a migration needs a few `#if` blocks (for example an address
+type alias that is `int64` under one compiler and `int` under the other). This is general: any host can set
+symbols, as `--define` does for fsc/dotnet.
+
+**Behaviour.** No change when the list is empty, which is the default. The JS/browser path does not set it.
+
+**Checked.** test-native: ALL 15 GROUPS PASSED. New group `FrontendLanguageTests`, two cases: an `#if` with its
+symbol defined (the alias and the constant from the taken branch), and one with it undefined.
