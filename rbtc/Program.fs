@@ -1,6 +1,6 @@
 /// rbtc: compile freestanding F# sources to a relocatable module file (RBTAOTM1, `.rbo`).
 ///
-///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--sources-from LIST] FILE...
+///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--sources-from LIST] FILE...
 ///
 /// The module exports `<main>` (module initialisers in file order, then NAME args) and the
 /// function table `__rbt_functable`. Undefined symbols (runtime and builtins the linker must
@@ -13,7 +13,7 @@ open System.IO
 open Js.Native
 
 let private usage () =
-    eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--sources-from LISTFILE] FILE..."
+    eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--sources-from LISTFILE] FILE..."
     2
 
 [<EntryPoint>]
@@ -22,6 +22,7 @@ let main argv =
     let mutable entry = "main"
     let args = ResizeArray<int64>()
     let files = ResizeArray<string>()
+    let defines = ResizeArray<string>()
     let mutable bad = false
     let mutable i = 0
     let next () =
@@ -35,6 +36,7 @@ let main argv =
             match Int64.TryParse(next ()) with
             | true, n -> args.Add n
             | _ -> bad <- true
+        | "--define" | "-d" -> defines.Add(next ())
         | "--sources-from" ->
             // One path per line; blank lines and lines starting with '#' are ignored.
             let list = next ()
@@ -51,7 +53,7 @@ let main argv =
     | Some outPath ->
         try
             let sw = Diagnostics.Stopwatch.StartNew()
-            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args }
+            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines }
             let m = AotFrontDoor.compile opts
             File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
             printfn "rbtc: %s: text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"

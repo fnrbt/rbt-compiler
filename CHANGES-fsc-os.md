@@ -371,7 +371,7 @@ symbols, as `--define` does for fsc/dotnet.
 symbol defined (the alias and the constant from the taken branch), and one with it undefined.
 
 
-## 9. test-native: exceptions run natively (try/with, failwith, try/finally)
+## 13. test-native: exceptions run natively (try/with, failwith, try/finally)
 
 **What.** Three test-only cases in `FrontendLanguageTests`, run under `SemispaceRuntime.compileAndRunNative` with
 no JS runtime: `failwith` caught by a catch-all `try/with`, a raise 1..50 frames deep that is caught and then the
@@ -385,3 +385,17 @@ belongs with the native `fsharp_*` runtime builtins. The fsc OS sources use no e
 try/raise/failwith), so it does not block them.
 
 **Checked.** test-native: ALL 15 GROUPS PASSED (219 PASS lines).
+
+
+## 14. `rbtc --define SYM` / `AotFrontDoor.Options.Defines`
+
+**What.** `AotFrontDoor.Options` gains `Defines: string list` (default `[]`). `lowerSources` passes it to the
+front end (`TypedFrontend.defines`, change 12) for the duration of the check and restores the previous value afterwards.
+`rbtc` takes `--define SYM` (or `-d SYM`), and the flag may be repeated.
+
+**Why.** It lets AOT builds select `#if` branches (for example `rbtc --define ADDR64` for sources shared with another
+compiler during a migration).
+
+**Checked.** test-native: AotFrontDoorTests gains "Options.Defines selects the #if branch". The `#else` branch
+of the case does not type-check, so the case passes only if the symbol reached the front end.
+Changes 12-14 together, on top of 4bfe2cb3: test-native ALL 17 GROUPS PASSED (263 PASS lines), and the rbtc smoke build passes.

@@ -34,6 +34,8 @@ type Options =
       Entry: string
       /// Literal integer arguments for the entry call.
       EntryArgs: int64 list
+      /// Conditional-compilation symbols (`#if X`), passed to the front end as `--define:X`.
+      Defines: string list
       /// GC trampoline and heap-exhausted symbols the generated code calls (defined by the runtime).
       GcTrampolineSymbol: string
       HeapExhaustedSymbol: string }
@@ -42,6 +44,7 @@ let defaultOptions sources entry =
     { Sources = sources
       Entry = entry
       EntryArgs = []
+      Defines = []
       GcTrampolineSymbol = "rt_gc"
       HeapExhaustedSymbol = "rt_oom" }
 
@@ -105,7 +108,11 @@ let appendFunctionTable (m: AotModule) (table: string[]) : AotModule =
 let lowerSources (opts: Options) : LowIR.Program * string[] =
     installPacks ()
     TL.setSourcePaths opts.Sources
-    let main = TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n)))
+    let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
+    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- opts.Defines
+    let main =
+        try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n)))
+        finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
     lowerWithSymbolicTable (fun () ->
         let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
         let cps = Pipeline.compile m

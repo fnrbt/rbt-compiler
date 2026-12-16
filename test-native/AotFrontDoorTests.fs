@@ -41,6 +41,13 @@ let runAll () : int =
             check "RBTAOTM1 round trip keeps text, data and relocations"
                 (back.Text = m.Text && back.Data = m.Data && back.DataRelocations = m.DataRelocations && back.Relocations.Length = m.Relocations.Length)
                 "round trip differs"
+            // Options.Defines: the #else branch does not type-check, so only a compile with the
+            // symbol defined succeeds.
+            let condPath = Path.Combine(dir, "defines.fs")
+            File.WriteAllText(condPath, "module A2\n#if WIDE\nlet main (x: int) : int = x + 1\n#else\nlet main (x: int) : int = undefinedName x\n#endif\n")
+            let cond = AotFrontDoor.compile { AotFrontDoor.defaultOptions [ condPath ] "main" with Defines = [ "WIDE" ] }
+            check "Options.Defines selects the #if branch"
+                (cond.Symbols |> Array.exists (fun s -> s.Name = AotFrontDoor.EntrySymbol)) "no <main>"
         with ex ->
             check "AOT front door" false (ex.Message.Split('\n').[0])
         failures
