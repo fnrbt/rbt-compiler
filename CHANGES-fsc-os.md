@@ -1091,3 +1091,14 @@ The other accepted argument is a `[<NoAlloc>]` function value. Anything else (a 
 a variable, a call result) fails the compile, naming the file, line, argument and callee.
 test-native NoAllocMarkTests: a lambda passed directly and one passed through a pass-through
 are both marked, and only the allocating one is flagged; a closure variable is a compile error.
+
+## 53. native-host: rt_copy_graph adopts cleaner entries (spawn copy)
+
+After a successful `rt_copy_graph root dstCtx moduleRec slotSet`, every cleaner entry of the
+source heap whose object was copied gets an entry in the destination's cleaner table: the
+copy's reference with the same cookie (up to the destination's capacity). The host then walks
+the destination's fresh table and adopts the resources the cookies stand for (the OS: rt.fs
+`cleanerKindWithAdopt`, e.g. a ref-counted buffer handle held by the parent and the child).
+The lookup uses the copy's forwarding table (the destination's to-space); the source heap is
+not modified. Test: S2 (twoHeapsCase) gives a list reached by the worker a cleaner in A; B's
+table holds one entry with that cookie right after the copy, which stays live in B.

@@ -29,7 +29,10 @@
 ///                           (which must be idle), translating every reference. The source heap
 ///                           is not modified. Returns the new reference, or 0 when the
 ///                           destination has no room. Uses the destination's other semispace as
-///                           its forwarding table.
+///                           its forwarding table. Adoption: every cleaner entry of the source whose
+///                           object was copied is added to the destination's cleaner table (the
+///                           copy, same cookie; up to its capacity), so the host can walk the new
+///                           entries and adopt the resources they stand for.
 ///
 /// All of them are NoGc: they neither allocate on the heap of the code that calls them nor
 /// collect it, so a call is not a safepoint.
@@ -414,6 +417,34 @@ let pack : NB.Pack =
                         store64i (dst + allocPtrOff) (load64i (ctx + gcFree)) |> ignore
                         store64i (dst + embedderModuleOff) newModule |> ignore
                         result <- newRoot
+                        // Adoption: a cleaner entry of this heap whose owner was copied gets an
+                        // entry in dst for the copy, with the same cookie (dst's table, up to its
+                        // capacity). The host walks dst's table to adopt the resources.
+                        let src = load64i (ctx + cleanerBase)
+                        let n = load64i (ctx + cleanerCount)
+                        let dtab = load64i (dst + cleanerBase)
+                        let dcap = load64i (dst + cleanerCap)
+                        let mutable dn = load64i (dst + cleanerCount)
+                        let mutable ci = 0L
+                        while ci < n do
+                            let r = load64i (src + ci * 16L) &&& 0xFFFFFFFFL
+                            if r <> 0L then
+                                let mutable h = ((r >>> 3) * 0x9E3779B1L) &&& (cap - 1L)
+                                let mutable searching = 1L
+                                while searching = 1L do
+                                    let key = (int64 (load32int (table + h * 8L))) &&& 0xFFFFFFFFL
+                                    if key = r then
+                                        searching <- 0L
+                                        if dn < dcap then
+                                            store64i (dtab + dn * 16L) ((int64 (load32int (table + h * 8L + 4L))) &&& 0xFFFFFFFFL) |> ignore
+                                            store64i (dtab + dn * 16L + 8L) (load64i (src + ci * 16L + 8L)) |> ignore
+                                            dn <- dn + 1L
+                                    elif key = 0L then
+                                        searching <- 0L
+                                    else
+                                        h <- (h + 1L) &&& (cap - 1L)
+                            ci <- ci + 1L
+                        store64i (dst + cleanerCount) dn |> ignore
                     store64i (ctx + copyDst) 0L |> ignore
                     store64i (ctx + copyModule) 0L |> ignore
                     store64i (ctx + copySlots) 0L |> ignore

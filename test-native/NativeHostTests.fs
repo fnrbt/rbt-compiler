@@ -241,15 +241,21 @@ let private twoHeapsCase =
           "        let areaA = x + 64L"
           "        let areaB = x + 96L"
           "        let out = x + 128L"
+          "        // Adoption: owned has a cleaner in A and is reached by the worker, so the copy"
+          "        // of owned in B gets an entry with the same cookie."
+          "        let owned = build 3L []"
+          "        cleanerAddL owned 0x7777L |> ignore"
           "        let worker () ="
           "            let rec loop (round: int64) ="
           "                let l = build (2000L + round) []"
           "                cleanerAddL [ round; 2L ] (1000L + round) |> ignore"
-          "                write64 (out + round * 8L) (sum l 0L)"
+          "                write64 (out + round * 8L) (sum l 0L + sum owned 0L - 6L)"
           "                processSwitch areaB areaA ctxA"
           "                loop (round + 1L)"
           "            loop 0L"
           "        let wref = rtCopyGraph worker ctxB 0L 0L"
+          "        write64 (x + 32L) (read64 (ctxB - 48L))"
+          "        write64 (x + 40L) (read64 (read64 (ctxB - 40L) + 8L))"
           "        let top = read64 (x + 8L)"
           "        write64 top (procEntryAddr ())"
           "        write64 (top + 8L) 0L"
@@ -427,7 +433,7 @@ let runAll () : int =
                 // osimg's rule: every symbol's offset is a multiple of its alignment.
                 let aligned = m.Symbols |> Array.forall (fun s -> s.Align <= 1 || s.Offset % s.Align = 0)
                 if aligned && Set.isSubset refs allowed && m.Text.Length > 0 then int64 (Set.intersect exported wanted).Count else -1L)
-        + check "S2: two procs, two heaps (B by rt_heap_window_init), collections and cleaners in both (rt_copy_graph, gc_collect)" 1L
+        + check "S2: two procs, two heaps (B by rt_heap_window_init), collections and cleaners in both, cleaner adoption on copy (rt_copy_graph, gc_collect)" 1L
             (fun () ->
                 use heapA = new Host.NativeHeap(64 * 1024)
                 let stackB = Marshal.AllocHGlobal(4 <<< 20)
@@ -445,7 +451,10 @@ let runAll () : int =
                 NativeMemory.AlignedFree windowB
                 let outB = [ for i in 0L .. 11L -> Marshal.ReadInt64(scratch + nativeint (128L + i * 8L)) ]
                 let expectedB = [ for i in 0L .. 11L -> (2000L + i) * (2001L + i) / 2L ]
-                let firedA = heapA.Fired
+                let adoptedCount = Marshal.ReadInt64(scratch + 32n)
+                let adoptedCookie = Marshal.ReadInt64(scratch + 40n)
+                printfn "    B after the copy: %d cleaner entries, first cookie 0x%x" adoptedCount adoptedCookie
+                let firedA = heapA.Fired |> List.filter (fun c -> c <> 0x7777L)
                 printfn "    A: result %d, %d collections, live %d, fired %A" r heapA.GcCount (heapA.Read Js.Runtime.NativeHostLayout.NativeHost.LiveBytes) firedA
                 printfn "    B: %d collections, fired %A" gcB firedB
                 let ok =
@@ -453,7 +462,8 @@ let runAll () : int =
                     && heapA.GcCount > 2L && gcB > 1L && magicB = NH.MagicValue
                     && not firedA.IsEmpty && firedA |> List.forall (fun c -> c >= 2000L && c < 2012L)
                     && not firedB.IsEmpty && firedB |> List.forall (fun c -> c >= 1000L && c < 1012L)
-                    && heapA.CleanerCount + firedA.Length = 12 && cleanersB + firedB.Length = 12
+                    && heapA.CleanerCount + heapA.Fired.Length = 13 && cleanersB + firedB.Length = 13
+                    && adoptedCount = 1L && adoptedCookie = 0x7777L
                 if not ok then printfn "    B results %A (expected %A)" outB expectedB
                 if ok then 1L else -1L)
         + check "native-host runtime AOT module exports the collector and its builtins" 4L
