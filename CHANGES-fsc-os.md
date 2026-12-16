@@ -369,3 +369,19 @@ symbols, as `--define` does for fsc/dotnet.
 
 **Checked.** test-native: ALL 15 GROUPS PASSED. New group `FrontendLanguageTests`, two cases: an `#if` with its
 symbol defined (the alias and the constant from the taken branch), and one with it undefined.
+
+
+## 9. test-native: exceptions run natively (try/with, failwith, try/finally)
+
+**What.** Three test-only cases in `FrontendLanguageTests`, run under `SemispaceRuntime.compileAndRunNative` with
+no JS runtime: `failwith` caught by a catch-all `try/with`, a raise 1..50 frames deep that is caught and then the
+loop continues, and `try/finally` whose finalizer runs on both the normal path and the raising path. All pass with
+no compiler change: the throw/handler machinery (LowCodeGen's exception chain slot) works natively.
+
+**Gap found (not fixed here).** A handler that matches by exception TYPE (`| Bad code ->`, `:? SomeException`)
+tests the exception's type chain with the runtime builtin `fsharp_string_contains`. Only the JS runtime provides
+that builtin, so natively such code fails to compile ("Invalid primop: LowBuiltin fsharp_string_contains"). It
+belongs with the native `fsharp_*` runtime builtins. The fsc OS sources use no exceptions (os/files.txt: no
+try/raise/failwith), so it does not block them.
+
+**Checked.** test-native: ALL 15 GROUPS PASSED (219 PASS lines).

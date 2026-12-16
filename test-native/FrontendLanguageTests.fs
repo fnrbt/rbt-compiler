@@ -1,6 +1,10 @@
 /// Front-end language features run natively (front end -> HighLang -> LowIR -> native code, in
 /// SemispaceRuntime with a NativeFuncTable; no JS runtime): conditional compilation symbols
-/// (TypedFrontend.defines).
+/// (TypedFrontend.defines) and exceptions.
+///
+/// Not covered yet: a handler that matches an exception by TYPE (`| Bad code ->`, `:? T`). It tests
+/// the exception's type chain with the runtime builtin `fsharp_string_contains`, which only the JS
+/// runtime provides so far (natively: "Invalid primop: LowBuiltin fsharp_string_contains").
 module TestNative.FrontendLanguageTests
 
 open System
@@ -34,7 +38,37 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "let width = 4"
         "#endif"
         "let main (x: int) : int = width" ],
-      0L, 4L ]
+      0L, 4L
+      "failwith caught by try/with",
+      [],
+      [ "let check (n: int) = if n > 3 then failwith \"too big\" else n"
+        "let main (x: int) : int ="
+        "    let a = try check x with _ -> -1"
+        "    let b = try check 1 with _ -> -1"
+        "    a * 10 + b" ],
+      5L, -9L
+      "a handler runs after a deep raise and the program continues",
+      [],
+      [ "let rec deep (n: int) : int = if n = 0 then failwith \"bottom\" else 1 + deep (n - 1)"
+        "let main (x: int) : int ="
+        "    let mutable caught = 0"
+        "    for i in 1 .. x do"
+        "        try deep i |> ignore with _ -> caught <- caught + 1"
+        "    caught" ],
+      50L, 50L
+      "try/finally runs the finalizer on both paths",
+      [],
+      [ "let main (x: int) : int ="
+        "    let mutable log = 0"
+        "    let guarded (n: int) ="
+        "        try"
+        "            try (if n > 0 then failwith \"boom\" else n)"
+        "            finally log <- log + 1"
+        "        with _ -> -1"
+        "    let a = guarded 1"
+        "    let b = guarded 0"
+        "    log * 100 + a * 10 + b" ],
+      0L, 190L ]
 
 let private runCase (dir: string) (index: int) (defines: string list) (source: string) (arg: int64) : int64 =
     let path = Path.Combine(dir, sprintf "lang%d.fs" index)
@@ -56,7 +90,7 @@ let private runCase (dir: string) (index: int) (defines: string list) (source: s
         TF.defines <- []
 
 let runAll () : int =
-    printfn "\n  Front-end language features -> native (defines)"
+    printfn "\n  Front-end language features -> native (defines, exceptions)"
     let dir = Path.Combine(AppContext.BaseDirectory, sprintf "language-cases-%d" Environment.ProcessId)
     Directory.CreateDirectory dir |> ignore
     try
