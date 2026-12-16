@@ -37,8 +37,9 @@ let HeapLiteralsSymbol = "__rbt_heap_literals"
 let HeapLiteralsSizeSymbol = "__rbt_heap_literals_size"
 
 /// Encodes a string literal as the heap object the runtime's string operations read (8-byte multiple,
-/// no references inside). Set by the F# runtime pack; None makes a string literal a compile error.
-let mutable stringLiteralEncoder: (string -> byte[]) option = None
+/// no references inside): the heap string layout (`TypedPtr.StringObject.encode`). None makes a string
+/// literal a compile error.
+let mutable stringLiteralEncoder: (string -> byte[]) option = Some Js.QuoteLang.TypedPtr.StringObject.encode
 
 /// String literals of one compilation, pooled by content. A literal's value is the heap offset of its
 /// object: `areaOffset` + its 8-aligned position in the blob.
@@ -95,6 +96,7 @@ let installPacks () =
     Backend.install Js.FSharpBackend.Pack.pack
     Backend.install Js.MachineBackend.Pack.pack
     Backend.install Js.CryptoBackend.Pack.pack
+    Js.FSharpBackend.NativeRuntime.register ()
 
 /// Lower with a link-time function table: indices are handed out by counting, the table base is
 /// `FunctionTableSymbol`. Restores LowerToLowIR's hooks afterwards. Returns the lowered program and
@@ -205,19 +207,22 @@ let appendHeapLiterals (m: AotModule) (blob: byte[]) : AotModule =
         Rodata = rodata
         Symbols = Array.append m.Symbols [| sym HeapLiteralsSizeSymbol sizeOff 8; sym HeapLiteralsSymbol blobOff blob.Length |] }
 
+/// AOT code generation options for `opts` (symbolic link, runtime symbols, unreachable code dropped).
+let aotOptions (opts: Options) : LowCodeGen.AotCompileOptions =
+    { Target = { Arch = Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
+      ExportedSymbols = Set.empty
+      ExternalBuiltinSymbols = Map.empty
+      GcTrampolineSymbol = Some opts.GcTrampolineSymbol
+      HeapExhaustedSymbol = Some opts.HeapExhaustedSymbol
+      OldAllocSymbol = None
+      DropUnreachableFunctions = true }
+
 /// Compile a lowered program (from `lowerSources`) to an AotModule with the function table in `.data`
 /// and the heap literals in `.rodata`.
 let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
     let low, table = lowered.Program, lowered.Table
     let exported = Set.ofArray table |> Set.remove "" |> Set.add EntrySymbol
-    let aotOpts : LowCodeGen.AotCompileOptions =
-        { Target = { Arch = Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
-          ExportedSymbols = exported
-          ExternalBuiltinSymbols = Map.empty
-          GcTrampolineSymbol = Some opts.GcTrampolineSymbol
-          HeapExhaustedSymbol = Some opts.HeapExhaustedSymbol
-          OldAllocSymbol = None
-          DropUnreachableFunctions = true }
+    let aotOpts = { aotOptions opts with ExportedSymbols = exported }
     let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
     appendHeapLiterals (appendFunctionTable m table) lowered.Literals
 
@@ -240,4 +245,12 @@ let cryptoRoutinesFor (m: AotModule) : AotModule option =
     match undefinedSymbols m |> List.filter (fun s -> s.StartsWith "crypto_") with
     | [] -> None
     | roots -> Some (Js.CryptoBackend.Pack.routinesModule roots)
+
+/// The F# runtime builtins `m` calls (its undefined symbols an installed runtime pack defines, with
+/// their callees) as a module of their own, to be linked next to `m`; None when `m` calls none.
+let runtimeBuiltinsFor (opts: Options) (m: AotModule) : AotModule option =
+    installPacks ()
+    match undefinedSymbols m |> List.filter Js.Runtime.NativeBuiltins.isDefined with
+    | [] -> None
+    | roots -> Some (Js.Runtime.NativeBuiltins.compileAotRoots (Set.ofList roots) "fsharp-runtime" (aotOptions opts))
 

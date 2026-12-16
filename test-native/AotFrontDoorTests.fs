@@ -67,6 +67,21 @@ let runAll () : int =
                 let left = AotFrontDoor.undefinedSymbols linked |> List.filter (fun s -> s.StartsWith "crypto_")
                 check "crypto routines module resolves every crypto_* call" (left.IsEmpty) (String.concat "," left)
             check "no crypto module for a program without crypto calls" (AotFrontDoor.cryptoRoutinesFor m).IsNone "unexpected crypto module"
+            // F# runtime builtins (arrays): a companion module resolves every one the program calls.
+            let apath = Path.Combine(dir, "arrays.fs")
+            File.WriteAllText(apath, "module A4\nlet main (x: int) : int =\n    let a : int[] = Array.zeroCreate (x + 20)\n    a.[3] <- x\n    a.Length + a.[3]\n")
+            let aopts = { AotFrontDoor.defaultOptions [ apath ] "main" with EntryArgs = [ 5L ] }
+            let am = AotFrontDoor.compile aopts
+            match AotFrontDoor.runtimeBuiltinsFor aopts am with
+            | None -> check "runtime builtins module for an array program" false "no runtime module"
+            | Some rt ->
+                let linked = linkStatic [ am; rt ] [ AotFrontDoor.EntrySymbol; AotFrontDoor.FunctionTableSymbol ]
+                let left = AotFrontDoor.undefinedSymbols linked
+                check "runtime builtins module: linked program needs only rt_* symbols"
+                    (left |> List.forall (fun s -> s.StartsWith "rt_")) (String.concat "," left)
+            check "no runtime module for a program without runtime calls" (AotFrontDoor.runtimeBuiltinsFor (AotFrontDoor.defaultOptions [ path ] "main") m).IsNone "unexpected runtime module"
+            check "default literal encoder is the heap string layout"
+                (AotFrontDoor.stringLiteralEncoder |> Option.exists (fun e -> e "hé!" = Js.QuoteLang.TypedPtr.StringObject.encode "hé!")) "encoder"
             // String literals: pooled by content into .rodata __rbt_heap_literals (+ size), 8-aligned objects
             // from the installed encoder; without an encoder a literal is a compile error, not a placeholder.
             let enc (s: string) =

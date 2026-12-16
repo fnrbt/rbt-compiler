@@ -553,7 +553,7 @@ symbols; with no encoder, compiling a literal fails.
 
 test-native: ALL 17 GROUPS PASSED (269 PASS lines).
 
-## W3a-1. `HeapExhausted`: call the heap-exhausted handler explicitly
+## 19. `HeapExhausted`: call the heap-exhausted handler explicitly
 
 **What.**
 - New runtime primop `LowBuiltin "HeapExhausted" [reason; aux]` (LowCodeGen, inline): it calls the
@@ -567,13 +567,13 @@ test-native: ALL 17 GROUPS PASSED (269 PASS lines).
 
 **Why.** Runtime builtins without the JS engine cannot throw the JS RangeError the JS runtime's
 allocators throw for an impossible size (`js_throw_range_error` is a js/ builtin). They end through the
-same handler as a full heap instead (W3a-2).
+same handler as a full heap instead (#20).
 
 **Behaviour.** No change for existing code: nothing emitted the primop before.
 
-**Checked.** Built with W3a-2 (whose heap and string builtins are its first users); test-native: ALL 18 GROUPS PASSED at W3a-3.
+**Checked.** Built with #20 (whose heap and string builtins are its first users); test-native: ALL 18 GROUPS PASSED at #21.
 
-## W3a-2. JS-free runtime builtins (`NativeBuiltins`) and the F# array allocators
+## 20. JS-free runtime builtins (`NativeBuiltins`) and the F# array allocators
 
 **What.**
 - New `compiler/Runtime/NativeBuiltins.fs` (`Js.Runtime.NativeBuiltins`, in `Compiler.fsproj` after
@@ -590,7 +590,7 @@ same handler as a full heap instead (W3a-2).
     `<main>$moduleName` (not exported). With roots, only those builtins and their callees.
     `isDefined name` tells which undefined symbols of a program module a runtime module resolves.
   - `heapPack`: `heap_slots_alloc` / `heap_bytes_alloc`, the bodies of the JS registry's, except that an
-    impossible size calls the heap-exhausted handler (`InvalidBlockSizeReason` = 5, aux = count; W3a-1)
+    impossible size calls the heap-exhausted handler (`InvalidBlockSizeReason` = 5, aux = count; #19)
     instead of the JS RangeError.
 - New `compiler/FSharp/FSharpNativeRuntime.fs` (`Js.FSharpBackend.NativeRuntime`): `arrayPack` with
   `fsharp_array_alloc_root`, `fsharp_array_alloc_raw`, `fsharp_byte_array_alloc` (the js/FSharpRuntime
@@ -613,7 +613,7 @@ AOT state). `compileAndRunNative` is unchanged.
 
 **Checked.** test-native: ALL 18 GROUPS PASSED at this commit (268 PASS lines: the earlier ones plus the 3 array programs and 2 NativeBuiltinsTests checks). Restore graph unchanged (Compiler and Compiler.FSharp only).
 
-## W3a-3. Native strings: literal-object encoding, UTF-8 in/out, Contains/IndexOf
+## 21. Native strings: literal-object encoding, UTF-8 in/out, Contains/IndexOf
 
 **What.**
 - Strings keep rbt's one heap layout (HEAP-LAYOUTS #2: header `1 | length << 8`, UTF-16 code units at
@@ -646,6 +646,8 @@ JS aliases there (a pack is never installed by the JS engine).
 
 ## 20. machine-x64: `cpu_read_flags`, `cpu_read_rbp`, `cpu_cpuid_regs`
 
+## 22. machine-x64: `cpu_read_flags`, `cpu_read_rbp`, `cpu_cpuid_regs`
+
 These three intrinsics replace the OS's raw fake-closure stubs for RFLAGS, RBP and full CPUID
 (os/proc.fs `cpuFlagsInit`/`cpuidQuery`, ap.fs `panicRbpStub`, ipc.fs gcShim +1056, gpu_intel.fs
 CPUID stubs). Without them, each of those sites would need executable stub pages and `call_raw`.
@@ -663,3 +665,18 @@ CPUID stubs). Without them, each of those sites would need executable stub pages
   - the RBP value is 8-aligned, near RSP, and has a non-zero return address above it.
 
 test-native: ALL 17 GROUPS PASSED (268 PASS lines).
+
+## 23. `rbtc` emits the F# runtime builtins a program calls; heap literals use the heap string layout
+
+The AOT front door registers the F# native runtime packs (`NativeRuntime.register`) and its literal
+encoder defaults to `TypedPtr.StringObject.encode`. `AotFrontDoor.runtimeBuiltinsFor opts m` builds
+`NativeBuiltins.compileAotRoots` from the module's undefined symbols that an installed pack defines
+(None when there are none). `AotFrontDoor.aotOptions` is the shared AOT option set. `rbtc -o OUT.rbo`
+writes it to `OUT.runtime.rbo` (next to `OUT.crypto.rbo`), and its "undefined:" list is what is left
+after both companion modules, which should be only the `rt_*` runtime symbols.
+
+Tests (AotFrontDoorTests): an array program gets a runtime module and links with only `rt_*`
+undefined; a program without runtime calls gets none; the default encoder is StringObject.encode.
+
+test-native: ALL 18 GROUPS PASSED (294 PASS lines).
+
