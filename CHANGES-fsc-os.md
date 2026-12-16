@@ -194,3 +194,44 @@ intrinsic only appears when a host sets the symbol.
 **Checked.** test-native: ALL 13 GROUPS PASSED (195 PASS lines). The three new FrontendNativeTests cases
 cover a closure program run in the JIT through a resolved symbol (122), its AOT module holding Abs64
 relocations to `__rbt_functable`, and an unresolved symbol failing with the symbol's name.
+
+## 7. Raw overlay records and bitfields (`[<RawOverlay>]`, `[<Bits N>]`)
+
+**What.**
+- New `compiler/FSharpFrontend/RawOverlay.fs` (in Core, after LayoutEmit). A record whose type carries an attribute
+  named `RawOverlayAttribute` (any namespace; set `RawOverlay.overlayAttributeNames`) is a typed view of raw memory.
+  Its value is a raw 64-bit address (shape `IntValue(W64, Unsigned)`, kind Int, never a GC root). It is never
+  allocated: `{ ... }` of such a type is refused.
+- The overlay comes from an address through the intrinsic `[<CompilerIntrinsic("struct_at")>] structAt<'T> (addr)`.
+  TypedLower lowers that call to the address itself (widened to 64 bits), whether or not a language pack is installed.
+  Generic wrappers (`let at<'T> a : 'T = structAt<'T> a`) work too.
+- Field layout: declaration order, natural alignment. Width comes from the field type: byte/sbyte/bool 1,
+  int16/uint16/char 2, int/uint32 4, int64/uint64/nativeint/unativeint/float 8. Any other field type is an error.
+- `[<Bits N>]` (attribute named `BitsAttribute`, one int, 1..32) packs into 32-bit containers. Adjacent bitfields
+  share one container. A bitfield that does not fit, or the first bitfield after a plain field, starts a new
+  4-byte-aligned word, and a plain field after a bitfield starts after the open container. These are the same rules as fsc's
+  `[<Struct>]` records.
+- Field get is a raw `Load` of the field's width, extended as the field type says (sign for sbyte/int16/int,
+  zero for byte/uint16/uint32; bool normalized to 0/1). A bitfield reads `(load32 >>> off) &&& mask`; a 32-bit
+  signed bitfield is sign-extended. Field set is a raw `Store`. A bitfield set is a read-modify-write of the 32-bit container
+  that keeps the other bits and masks the value.
+- Dialect knob `RawOverlay.structRecordsAreOverlays` (default false): every `[<Struct>]` F# record is an overlay,
+  as in fsc. With the knob off, an ordinary struct record keeps value semantics (tested).
+- TypedLower changes are confined to planShape (one branch), the `Call` dispatch (one guarded case), lowerNewRecord,
+  and lowerFieldGet/lowerFieldSet (one guarded case each). The constructor stub's body is never compiled (change 4).
+
+**Why.** Device registers, hardware descriptors and shared-buffer messages are fixed layouts at fixed addresses.
+Writing them as records with field syntax keeps freestanding code readable, and a raw load or store is all
+they cost. The feature is general: nothing in it is OS-specific, and it is opt-in, so existing programs,
+including the JS/browser path, do not change.
+
+**Interaction with intrinsic stubs (change 4).** `struct_at` is recognised through `tryIntrinsicBuiltin`
+(any name in `RawOverlay.constructorIntrinsics`) and handled before the generic stub path, so it needs no
+language pack; a pack that also provides `struct_at` (identity) is never reached for it.
+
+**Checked.** test-native: ALL 13 GROUPS PASSED (147 PASS lines; earlier groups unchanged). New group `RawOverlayTests`:
+- 8 layout cases (offsets, padding, shared/overflowing containers, the fsc xHCI slot context);
+- 11 native programs over `NativeMemory.AllocZeroed` memory, checked byte by byte from the host: fsc's
+  test_struct and test_bitfield, sign/zero extension per type, RMW keeping neighbouring bits with too-wide values
+  masked, overflow into the next word, 32-bit and uint32 bitfields, bool/float fields, overlays as function
+  arguments and through a generic wrapper, an ordinary struct record unchanged, and the dialect knob.

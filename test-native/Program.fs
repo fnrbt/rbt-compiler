@@ -25,7 +25,8 @@ let main _ =
           "GeneralizationTests", TestCps.GeneralizationTests.runAll
           "FrontendNativeTests", TestNative.FrontendNativeTests.runAll
           "IntrinsicStubTests", TestNative.IntrinsicStubTests.runAll
-          "MachineIntrinsicsTests", TestNative.MachineIntrinsicsTests.runAll ]
+          "MachineIntrinsicsTests", TestNative.MachineIntrinsicsTests.runAll
+          "RawOverlayTests", TestNative.RawOverlayTests.runAll ]
     let failed = groups |> List.filter (fun (name, run) -> guard name run <> 0) |> List.map fst
     if failed.IsEmpty then
         printfn "test-native: ALL %d GROUPS PASSED" groups.Length

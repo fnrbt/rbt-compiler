@@ -236,6 +236,8 @@ let private planShape (raw: FSharpType) =
     | _ ->
 
     if ent.IsEnum then KnownShape(EnumValue fullName)
+    // A raw overlay record is its address (RawOverlay.fs), never a heap value.
+    elif RawOverlay.isOverlayEntity ent then KnownShape RawOverlay.overlayShape
     elif ent.IsFSharpRecord then
         args (function
             | [] -> RecordValue fullName |> rememberNominal ty
@@ -3701,6 +3703,14 @@ let tryIntrinsicBuiltin (mfv: FSharpMemberOrFunctionOrValue) : string option =
             else None)
     with _ -> None
 
+/// The overlay constructor (`structAt<'T> addr`): an intrinsic stub named in
+/// `RawOverlay.constructorIntrinsics`. Lowered by the front end itself (to its address), so it
+/// needs no language pack.
+let private isOverlayConstructor (mfv: FSharpMemberOrFunctionOrValue) =
+    match tryIntrinsicBuiltin mfv with
+    | Some name -> RawOverlay.constructorIntrinsics.Contains name
+    | None -> false
+
 let private isFailWithFormat (mfv: FSharpMemberOrFunctionOrValue) =
     try
         mfv.CompiledName = "PrintFormatToStringThenFail"
@@ -4384,6 +4394,10 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     | Coerce(_, inner) -> return! lower env inner
     | TypeLambda(_, body) -> return! lower env body
 
+    | Call(None, mfv, _, _, [ address ]) when isOverlayConstructor mfv ->
+        // `structAt<'T> address`: the overlay IS its address (see RawOverlay.fs).
+        let! v = valueOf env address
+        return coerceIntExpr W64 v.Expr v.Shape
     | Call(objOpt, mfv, _, _, args) -> return! lowerCall env e (objOpt |> Option.map peelAddress) mfv args
     | CallWithWitnesses(objOpt, mfv, _, _, _, args) ->
         // The witness args are dropped: |Call| sees the same node without them, and for a
@@ -5449,7 +5463,9 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
     }
 
 and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExpr list) = lowering {
-    if isSharedJsObjectRecord ty then
+    if RawOverlay.isOverlayType ty then
+        return unsupported "a raw overlay record is not constructed: it is a view of memory obtained from an address (the struct_at intrinsic)" e
+    elif isSharedJsObjectRecord ty then
         let fields = ty.TypeDefinition.FSharpFields |> Seq.filter (fun f -> not f.IsStatic) |> List.ofSeq
         if fields.Length <> args.Length then
             return unsupported (sprintf "shared record has %d fields but %d args" fields.Length args.Length) e
@@ -5564,6 +5580,11 @@ and private lowerNewFSharpException env (e: FSharpExpr) (ty: FSharpType) (args: 
 and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) = lowering {
     match objOpt with
     | None -> return unsupported (sprintf "static field get '%s'" field.Name) e
+    | Some target when RawOverlay.isOverlayType ty ->
+        let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
+        let layout = RawOverlay.layoutOf (ty.StripAbbreviations().TypeDefinition)
+        let! address = lower env target
+        return RawOverlay.load shape address layout[field.Name]
     | Some target when isSharedJsObjectRecord ty ->
         let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
         let! target = lower env target
@@ -5590,6 +5611,12 @@ and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: F
 and private lowerFieldSet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) (value: FSharpExpr) = lowering {
     match objOpt with
     | None -> return unsupported (sprintf "static field set '%s'" field.Name) e
+    | Some target when RawOverlay.isOverlayType ty ->
+        let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
+        let layout = RawOverlay.layoutOf (ty.StripAbbreviations().TypeDefinition)
+        let! address = lower env target
+        let! value = lower env value
+        return HL.Seq(RawOverlay.store shape address layout[field.Name] value, unitLit)
     | Some target when isSharedJsObjectRecord ty ->
         let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
         let! target = lower env target

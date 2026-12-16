@@ -27,6 +27,7 @@
     <Compile Include="..\ProjectResolve.fs" Link="ProjectResolve.fs" />
     <Compile Include="..\LayoutShapes.fs" Link="LayoutShapes.fs" />
     <Compile Include="..\LayoutEmit.fs" Link="LayoutEmit.fs" />
+    <Compile Include="..\RawOverlay.fs" Link="RawOverlay.fs" />
     <Compile Include="..\LayoutIntrinsics.fs" Link="LayoutIntrinsics.fs" />
     <Compile Include="..\SymbolKeys.fs" Link="SymbolKeys.fs" />
     <Compile Include="..\TypedFrontend.fs" Link="TypedFrontend.fs" />

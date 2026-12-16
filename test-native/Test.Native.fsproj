@@ -28,6 +28,7 @@
     <Compile Include="FrontendNativeTests.fs" />
     <Compile Include="IntrinsicStubTests.fs" />
     <Compile Include="MachineIntrinsicsTests.fs" />
+    <Compile Include="RawOverlayTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
