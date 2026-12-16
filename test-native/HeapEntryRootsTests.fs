@@ -129,6 +129,28 @@ let runAll () : int =
                 try (compile 3 [ "let mutable hook : (unit -> unit) list = []"; "let main (x: int) : int = byName (fun () -> hook <- [])" ] [ "byName" ] |> ignore; "")
                 with ex -> ex.Message
             check "HeapEntryFunctions: a mutable module list reached through byName fails" (err3.Contains "He3.hook") err3
+            // A root that names a local closure reaches what the closure's definition reaches,
+            // through a local `let rec` and a top-level function it calls.
+            let lowered5, _ =
+                compile 5 [
+                    "[<PerProc>]"
+                    "let mutable mine : int -> int = fun v -> v"
+                    "let mutable count = 0"
+                    "let other : int[] = Array.zeroCreate 64"
+                    "let bump () = count <- count + 1"
+                    "let main (x: int) : int ="
+                    "    other.[0] <- x"
+                    "    let worker () ="
+                    "        let rec loop (n: int) = if n > 0 then (mine <- (fun v -> v + n); bump (); loop (n - 1))"
+                    "        loop x"
+                    "    start worker + other.[0]" ] []
+            match lowered5.Roots with
+            | [ r ] -> check "a local closure as the root: its definition's reach (mine only, other not)" (r.Slots.Length = 1 && r.Violations.IsEmpty) (sprintf "%A %A" r.Slots r.Violations)
+            | rs -> check "a local closure as the root: one root" false (sprintf "%d roots" rs.Length)
+            let err6 =
+                try (compile 6 [ "let shared : int[] = Array.zeroCreate 4"; "let main (x: int) : int ="; "    let w () = shared.[0] <- x"; "    start w" ] [] |> ignore; "")
+                with ex -> ex.Message
+            check "a local closure reaching a mutable module array without an attribute fails" (err6.Contains "He6.shared") err6
             let ok4, _ = compile 4 [ "let mutable hook : (unit -> unit) list = []"; "let main (x: int) : int = byName (fun () -> hook <- [])" ] []
             check "without the option byName is no heap entry" ok4.Roots.IsEmpty (sprintf "%d roots" ok4.Roots.Length)
         with ex ->

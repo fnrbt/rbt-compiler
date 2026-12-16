@@ -9766,10 +9766,38 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
             else false
         let roots = ResizeArray<HeapEntryRoot>()
         let fileNames = results.AssemblyContents.ImplementationFiles |> Seq.map (fun f -> f.FileName) |> Array.ofSeq
+        // The local bindings of a body (`let f () = ...`, `let rec`), so a root that names a local
+        // closure reaches what the closure's definition reaches.
+        let localBindings (body: FSharpExpr) =
+            let binds = Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr>(HashIdentity.Structural)
+            tryPickExpr id (fun e ->
+                match e with
+                | Let((v, bind, _), _) -> binds[v] <- bind; None
+                | LetRec(bs, _) -> (for (v, bind, _) in bs do binds[v] <- bind); None
+                | _ -> None) body |> ignore
+            binds
+        // The tops an expression names, through the local bindings it names, transitively.
+        let rootTops (binds: Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr>) (a: FSharpExpr) =
+            let tops = HashSet<TopKey>(HashIdentity.Structural)
+            let seenLocals = HashSet<FSharpMemberOrFunctionOrValue>(HashIdentity.Structural)
+            let work = Stack<FSharpExpr>([ a ])
+            while work.Count <> 0 do
+                let e = work.Pop()
+                for k in referencedTops topSymbols e do tops.Add k |> ignore
+                tryPickExpr id (fun n ->
+                    match n with
+                    | Value v | ValueSet(v, _) ->
+                        match binds.TryGetValue v with
+                        | true, bind when seenLocals.Add v -> work.Push bind
+                        | _ -> ()
+                        None
+                    | _ -> None) e |> ignore
+            tops
         let scan (ownerName: string) (ownerParams: FSharpMemberOrFunctionOrValue list) (body: FSharpExpr) =
+            let binds = lazy (localBindings body)
             for (callee, argIndex, a) in entryCalls body do
                 if not (isParam ownerParams a) then
-                    let reach = reachFrom (referencedTops topSymbols a)
+                    let reach = reachFrom (rootTops binds.Value a)
                     let r = a.Range
                     let site = sprintf "%s:%d (%s, argument of %s)" (IO.Path.GetFileName r.FileName) r.StartLine ownerName callee.DisplayName
                     let reachedValues = reach |> Seq.filter valueByKey.ContainsKey |> Seq.map (fun k -> valueByKey[k]) |> List.ofSeq

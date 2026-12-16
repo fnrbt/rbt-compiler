@@ -1029,3 +1029,13 @@ executable-interval table, read through `movabs` of fixed process addresses
 has no such table, so a booted image faulted at its first closure call (S2). Under AOT the
 guard is now a direct jump to the call. test-native FrontendNativeTests: the AOT text of a
 closure-calling program contains neither address.
+
+## 48. Heap-entry roots: a root naming a local closure reaches its definition (branch fsc-os-w2s2)
+
+`start worker` with `let worker () = ...` local to the caller found no reach: the root's
+expression names only the local, and `referencedTops` sees module-level tops. The scan now
+collects the caller body's local bindings (`let`, `let rec`) and follows every local the root
+names, transitively, through its bound expression. Before, such a root got an empty slot set
+(`rt_copy_graph` copied no module values) and escaped the mutable-global check. test-native
+HeapEntryRootsTests: a local closure through a local `let rec` reaches exactly its
+`[<PerProc>]` global; a local closure reaching a plain module array fails.
