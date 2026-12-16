@@ -1060,3 +1060,20 @@ Plain scalar programs only (no F# runtime builtins, no kernel runtime; 1 MiB sem
 fsc-side claims that run ONE F# source under fsc and under rbt and compare (first user: the
 overlay sign/width parity claim, fsc scripts/test_struct_sign_parity.sh). Checked: that claim's
 source gives result 0 and the expected 30 words; test-native unchanged (ALL 23 GROUPS PASSED).
+
+## 51. Self tail calls run in constant stack (branch fsc-os-w2t)
+
+F# compiles a direct self tail call of a `let rec` to a loop, and OS code relies on it for deep
+recursion. Native code made a real call per level (64 bytes or more): S2's proc B used 257 KB of
+stack to build a 4000-element list. `LowIR.selfTailCallsToLoops`, run by both native codegen
+entries (`compileProgramToBytes`, `compileProgramToCfg`) after semantic-builtin normalisation,
+rewrites `Call(r, self, args, Return r)` (also through `LetAtom` aliases of `r`) into a jump: the
+body moves into a join block whose parameters are fresh copies of the function's, the entry
+jumps there with the parameters, and each self tail call jumps there with its arguments
+(GotoArgs, lowered to parallel moves). Local `let rec` (lifted functions with an env parameter),
+calls in if/elif/match branches and loops included. Left alone: functions with a `this`
+parameter, and functions containing a catch frame (a call inside a try is not a tail call).
+Non-tail self calls still recurse. test-native FrontendNativeTests: 1e6 levels (top-level, and
+local capturing a value through if/elif) on a 16 MiB thread, a list build plus match-driven sum
+with collections across the loop, and a non-tail recursion. Booted S2: proc B's stack use
+went from 257 KB to 1.8 KB.

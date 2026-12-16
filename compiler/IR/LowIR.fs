@@ -760,6 +760,66 @@ let normalizeSemanticBuiltinProgram (program: Program) : Program =
       Main = normalizeSemanticBuiltins program.Main }
 
 // ============================================================================
+// Self tail calls
+// ============================================================================
+
+/// A direct call of a function to itself in tail position (`Call(r, self, args, Return r)`)
+/// becomes a jump back to the top of its body, so F# `let rec` loops (`let rec go n acc = ...
+/// go (n - 1) (acc + n)`), which .NET runs in constant stack, do too. The body moves into a
+/// join block whose parameters are fresh copies of the function's parameters: the entry jumps
+/// there with the parameters, a self tail call with its arguments (GotoArgs, lowered to
+/// parallel moves later). Functions with a `this` parameter or a catch frame are left alone (a
+/// call inside a try is not in tail position).
+let selfTailCallsToLoops (program: Program) : Program =
+    let hasCatch (body: Expr) =
+        let mutable found = false
+        let work = System.Collections.Generic.Stack<Expr>()
+        work.Push body
+        while not found && work.Count <> 0 do
+            match work.Pop() with
+            | PushCatch _ | PushCatchFrame _ | PopCatch _ -> found <- true
+            | e -> iterExprSteps work.Push e
+        found
+    let rec tailResult (v: VReg) (e: Expr) =
+        match e with
+        | Return(Vreg r) -> r = v
+        | LetAtom(w, Vreg r, rest) when r = v -> tailResult w rest
+        | _ -> false
+    let isSelfTail (f: FunDef) (e: Expr) =
+        match e with
+        | Call(v, name, args, rest) -> name = f.Name && args.Length = f.Params.Length && tailResult v rest
+        | _ -> false
+    let hasSelfTail (f: FunDef) =
+        let mutable found = false
+        let work = System.Collections.Generic.Stack<Expr>()
+        work.Push f.Body
+        while not found && work.Count <> 0 do
+            let e = work.Pop()
+            if isSelfTail f e then found <- true else iterExprSteps work.Push e
+        found
+    let convert (f: FunDef) =
+        if f.ThisParam || f.Params.IsEmpty || hasCatch f.Body || not (hasSelfTail f) then f
+        else
+            let mutable next = 1 + List.fold (fun m (p: VReg) -> max m p.Id) (exprMaxVReg f.Body) f.Params
+            let fresh =
+                f.Params |> List.map (fun p ->
+                    let v = VReg.like next p
+                    next <- next + 1
+                    v)
+            let rename = Map.ofList (List.zip f.Params fresh)
+            let reg (v: VReg) = match Map.tryFind v rename with Some r -> r | None -> v
+            let atom = function Vreg v -> Vreg(reg v) | a -> a
+            let loopLabel = "__self_tail_" + f.Name
+            let body =
+                f.Body |> rewriteBottomUp (fun _ child e ->
+                    match e with
+                    | Call(_, _, args, _) when isSelfTail f e -> GotoArgs(loopLabel, List.map atom args)
+                    | _ -> mapNode reg child e)
+            let entry = GotoArgs(loopLabel, f.Params |> List.map Vreg)
+            { f with Body = MultiLabel [ ("__self_tail_entry_" + f.Name, [], entry); (loopLabel, fresh, body) ] }
+    { program with Functions = program.Functions |> List.map convert }
+
+// ============================================================================
 // Value kinds
 // ============================================================================
 

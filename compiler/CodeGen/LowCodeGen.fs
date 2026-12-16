@@ -10093,6 +10093,8 @@ let rematerializeAddressesForTesting (builtins: BuiltinRegistry) (prog: Program)
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] =
     let directPrimBranch = directPrimBranchEnabled()
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
+    // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
+    let prog = LowIR.selfTailCallsToLoops prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
     let prog = rematerializeAddressesAcrossSafepoints builtins (inferFunctionMaySafepoints builtins prog) prog
@@ -11810,6 +11812,8 @@ let private reportNativeFrame observer frameSize isMain =
 let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver : CFunc =
     let directPrimBranch = directPrimBranchEnabled()
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
+    // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
+    let prog = LowIR.selfTailCallsToLoops prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
     let prog = rematerializeAddressesAcrossSafepoints builtins (inferFunctionMaySafepoints builtins prog) prog

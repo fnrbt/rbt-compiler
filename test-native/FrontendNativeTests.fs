@@ -175,6 +175,41 @@ let private symbolicTableCases (dir: string) : int =
         check "symbolic table base" false (ex.Message.Split('\n').[0])
     failures
 
+/// Self tail calls run in constant stack, as in .NET (F# compiles them to loops): 1e6 levels
+/// on a 16 MiB thread, where a real call per level (64 bytes or more) would need 64 MiB.
+let private selfTailCases (dir: string) : int =
+    let cases =
+        [ "top-level let rec, 1e6 levels",
+          "module T1\nlet rec count (n: int64) (acc: int64) : int64 = if n = 0L then acc else count (n - 1L) (acc + 1L)\nlet main (x: int64) : int64 = count x 0L\n",
+          1000000L, 1000000L
+          "local let rec capturing a value, through if/elif branches, 1e6 levels",
+          "module T2\nlet main (x: int64) : int64 =\n    let k = x / 1000000L\n    let rec go (i: int64) (s: int64) =\n        if i = 0L then s\n        elif i % 2L = 0L then go (i - 1L) (s + k)\n        else go (i - 1L) (s + 2L * k)\n    go x 0L\n",
+          1000000L, 1500000L
+          "list build and match-driven sum (allocation and collections across the loop)",
+          "module T3\nlet rec build (n: int64) (acc: int64 list) = if n = 0L then acc else build (n - 1L) (n :: acc)\nlet rec sum (l: int64 list) (acc: int64) = match l with [] -> acc | h :: t -> sum t (acc + h)\nlet main (x: int64) : int64 =\n    let mutable total = 0L\n    for _ in 1 .. 20 do total <- total + sum (build x []) 0L\n    total\n",
+          5000L, 20L * 5000L * 5001L / 2L
+          "a non-tail self call still recurses (depth 1000)",
+          "module T4\nlet rec depth (n: int64) : int64 = if n = 0L then 0L else 1L + depth (n - 1L)\nlet main (x: int64) : int64 = depth x\n",
+          1000L, 1000L ]
+    let mutable failures = 0
+    cases |> List.iteri (fun i (name, source, arg, expected) ->
+        let mutable outcome = Error "did not run"
+        let t =
+            System.Threading.Thread(
+                (fun () -> outcome <- (try Ok(runCase dir (200 + i) source arg) with ex -> Error(ex.Message.Split('\n').[0]))),
+                16 <<< 20)
+        t.Start()
+        t.Join()
+        match outcome with
+        | Ok got when got = expected -> printfn "  PASS: self tail calls: %s (main %d = %d)" name arg got
+        | Ok got ->
+            printfn "  FAIL: self tail calls: %s: main %d = %d, expected %d" name arg got expected
+            failures <- failures + 1
+        | Error msg ->
+            printfn "  FAIL: self tail calls: %s: %s" name msg
+            failures <- failures + 1)
+    failures
+
 /// Compile one F# source file through the front end and run its `main` natively with `arg`.
 let runSource (label: string) (source: string) (arg: int64) : int64 =
     let dir = Path.Combine(AppContext.BaseDirectory, sprintf "frontend-%s-%d" label Environment.ProcessId)
@@ -202,5 +237,6 @@ let runAll () : int =
                 1)
         |> List.sum
         |> (+) (symbolicTableCases dir)
+        |> (+) (selfTailCases dir)
     finally
         try Directory.Delete(dir, true) with _ -> ()
