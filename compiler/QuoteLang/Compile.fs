@@ -1729,6 +1729,13 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (bytesImp, _, env') = child env bytesExpr
         return (runtimeBuiltin "AllocBytes" [bytesImp], TInt64, env')
 
+    // heapExhausted(reason, aux) - call the runtime's heap-exhausted handler (does not return)
+    | Call(None, mi, [reasonExpr; auxExpr]) when mi.Name = "heapExhausted" && mi.DeclaringType.Name = "QuoteLang" ->
+        requireRawMemory mi.Name
+        let! (reasonImp, _, env') = child env reasonExpr
+        let! (auxImp, _, env'') = child env' auxExpr
+        return (runtimeBuiltin "HeapExhausted" [reasonImp; auxImp], TInt64, env'')
+
     // codeAddress(addr) - a captured JIT code address as a value: an address site
     | Call(None, mi, [addrExpr]) when mi.Name = "codeAddress" && mi.DeclaringType.Name = "QuoteLang" ->
         let! (addrImp, _, env') = child env addrExpr

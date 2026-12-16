@@ -692,6 +692,7 @@ let resultRootKind (name: string) =
     // heap references.
     | "AllocPtr"
     | "AllocBytes"
+    | "HeapExhausted"
     | "HeapBase"
     | "CtxPtr"
     | "CodeAddr"
@@ -768,6 +769,7 @@ let semanticDomain (name: string) =
     | "AllocPtr"
     | "AllocBytes"
     | "AllocPtrSet"
+    | "HeapExhausted"
     | "heap_slots_alloc"
     | "heap_bytes_alloc"
     | "HeapBase"

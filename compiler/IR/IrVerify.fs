@@ -35,7 +35,7 @@ let verifyInstalled (prog: Program) : Result<unit, VerifyDiagnostic list> =
 
 let private intrinsicNoAllocBuiltins =
     HashSet<string>(
-        [ "HeapBase"; "CtxPtr"; "CodeAddr"; "MemCopy"
+        [ "HeapBase"; "CtxPtr"; "CodeAddr"; "MemCopy"; "HeapExhausted"
           "heap_abs_from_ref"; "heap_ref_from_abs_ptr"; "AllocPtrSet" ],
         System.StringComparer.Ordinal)
 

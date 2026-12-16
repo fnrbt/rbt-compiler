@@ -4352,6 +4352,7 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "AllocPtrSet", [_]
     | "AllocBytes", [_]
     | "AllocBytes", [_; Lit _]
+    | "HeapExhausted", [_; _]
     | "HeapBase", []
     | "CtxPtr", []
     | "CodeAddr", [Lit _]
@@ -7013,6 +7014,26 @@ let rec private genPrimopWithCallerSaved
     // A captured JIT code address as a value (QuoteLang codeAddress): an address
     // site, so the snapshot loader relocates it with the code.
     | LowBuiltin("CodeAddr"), [Lit addr] -> MovAddrSlot(Reg.R0, addr)
+
+    // The heap-exhausted handler, called explicitly (QuoteLang heapExhausted): reason and aux
+    // in the first two argument registers and, like the allocation paths' call, pushed as two
+    // words. It does not return; without a handler the code traps.
+    | LowBuiltin("HeapExhausted"), [reason; aux] ->
+        if hasHeapExhausted () then
+            seqList [
+                loadAtomTo ctx reason Reg.R1
+                loadAtomTo ctx aux Reg.R2
+                Instr(Mc.push [Reg.R1])
+                Instr(Mc.push [Reg.R2])
+                Instr(Mc.pop [Js.Asm.Abi.arg 1])
+                Instr(Mc.pop [Js.Asm.Abi.arg 0])
+                Instr(Mc.alignSp ())
+                Instr(pushWords [ Rg (Js.Asm.Abi.arg 0); Rg (Js.Asm.Abi.arg 1) ])
+                emitHeapExhaustedCall ()
+                Instr(Masm.trap 0)
+            ]
+        else
+            Instr(Masm.trap 0)
 
     // Heap base address (R14 register)
     | LowBuiltin("HeapBase"), [] ->

@@ -552,3 +552,23 @@ Tests (AotFrontDoorTests): a program with three distinct literals, one used twic
 symbols; with no encoder, compiling a literal fails.
 
 test-native: ALL 17 GROUPS PASSED (269 PASS lines).
+
+## W3a-1. `HeapExhausted`: call the heap-exhausted handler explicitly
+
+**What.**
+- New runtime primop `LowBuiltin "HeapExhausted" [reason; aux]` (LowCodeGen, inline): it calls the
+  configured heap-exhausted handler (`setHeapExhaustedHandler` address, or `HeapExhaustedSymbol` in AOT)
+  with `reason`/`aux` in the first two argument registers and, like the allocation paths' existing call,
+  also pushed as two words. It does not return; a trap follows it, and with no handler configured it is
+  only the trap.
+- QuoteLang marker `heapExhausted reason aux` (raw-memory mode) compiles to it.
+- BuiltinMetadata: runtime domain, non-root result. IrVerify: it does not allocate (allowed under
+  `noAllocationPass`).
+
+**Why.** Runtime builtins without the JS engine cannot throw the JS RangeError the JS runtime's
+allocators throw for an impossible size (`js_throw_range_error` is a js/ builtin). They end through the
+same handler as a full heap instead (W3a-2).
+
+**Behaviour.** No change for existing code: nothing emitted the primop before.
+
+**Checked.** Built with W3a-2 (whose heap and string builtins are its first users); test-native: ALL 18 GROUPS PASSED at W3a-3.
