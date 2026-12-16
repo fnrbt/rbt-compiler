@@ -1499,6 +1499,15 @@ let private emitHeapExhaustedCall () =
     | Some sym -> CallExternalSym sym
     | None -> CallAddr heapExhaustedAddr
 
+/// A pre-built RangeError thrower the host does not define: not registered (JIT), or not mapped
+/// to an external symbol (AOT), where a heap-exhausted handler stands in for it.
+let private isUndefinedPrebuiltThrower (builtins: BuiltinRegistry) (name: string) =
+    Array.contains name Js.QuoteLang.TypedPtr.PrebuiltRangeError.throwerNames
+    && hasHeapExhausted ()
+    && (match CodegenThread.AotState with
+        | Some aot -> not (aot.Options.ExternalBuiltinSymbols.ContainsKey name)
+        | None -> not (BuiltinRegistry.isRegistered builtins name))
+
 let private emitOldAllocCall () =
     match CodegenThread.AotState |> Option.bind (fun a -> a.Options.OldAllocSymbol) with
     | Some sym -> CallExternalSym sym
@@ -7974,6 +7983,19 @@ let rec private genPrimopWithCallerSaved
 
     // Pre-compiled builtins - look up address or symbolic external name and generate call.
     // Must save/restore caller-saved registers since builtins clobber them.
+    // A pre-built RangeError thrower (QuoteLang's Str.create / Str.sub on a bad length) in code
+    // for a host that does not define it -- a native runtime, JIT or AOT, without the JS engine:
+    // the heap-exhausted handler (UndefinedThrowerReason, aux = the error's index). Neither
+    // returns. A JS host registers the throwers, and its calls are unchanged.
+    | LowBuiltin(name), [] when isUndefinedPrebuiltThrower builtins name ->
+        let index = System.Array.IndexOf(Js.QuoteLang.TypedPtr.PrebuiltRangeError.throwerNames, name)
+        seqList [
+            Instr(Mc.alignSp ())
+            Instr(pushWords [ Imm Js.QuoteLang.TypedPtr.PrebuiltRangeError.UndefinedThrowerReason; Imm (int64 index) ])
+            emitHeapExhaustedCall ()
+            Instr(Masm.trap 0)
+        ]
+
     | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name || (CodegenThread.AotState.IsSome && not (isHeapRecordConstructorName name)) ->
         genRegisteredBuiltinCall ctx builtins callerSavedRegs name args
 

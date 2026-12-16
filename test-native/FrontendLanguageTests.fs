@@ -115,7 +115,24 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    let a = greet \"os\""
         "    let b = (if x > 0 then \"hello \" else \"bye \") + \"os\""
         "    (if a = \"hello os\" then 100 else 0) + (if a = b then 10 else 0) + (if a = greet \"OS\" then 5 else 0) + a.Length" ],
-      1L, 118L ]
+      1L, 118L
+      // String(char[]) and Substring: QuoteLang Str.create / Str.sub natively, many collections.
+      "String(char[]) and Substring across collections",
+      [],
+      [ "let main (x: int) : int ="
+        "    let src = System.String(Array.init 1000 (fun i -> char (97 + i % 10)))"
+        "    let mutable prev = src.Substring(0, 900)"
+        "    let mutable ps = 0"
+        "    let mutable bad = 0"
+        "    for i in 0 .. 2999 do"
+        "        let t = src.Substring(i % 7, 890 + i % 11)"
+        "        if prev.Length < 890 || src.IndexOf(prev) <> ps then bad <- bad + 1"
+        "        let c = System.String(Array.create (100 + i % 300) 'z')"
+        "        if c.Length <> 100 + i % 300 || c.IndexOf(\"a\") <> -1 then bad <- bad + 1"
+        "        prev <- t"
+        "        ps <- i % 7"
+        "    bad * 1000 + src.Length + x" ],
+      1L, 1001L ]
 
 let private runCase (dir: string) (index: int) (defines: string list) (source: string) (arg: int64) : int64 =
     let path = Path.Combine(dir, sprintf "lang%d.fs" index)

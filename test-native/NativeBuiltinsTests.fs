@@ -14,6 +14,19 @@ module HL = Js.IR.HighLang
 
 let private lit (n: int64) = HL.Lit(HL.LInt n)
 
+/// Compile `main` (a HighLang expression) with the installed runtime packs and run it natively in
+/// semispaces of `semispaceBytes`; returns the result and the number of collections.
+let private runIn (semispaceBytes: int) (main: HL.Expr) : int64 * int =
+    use table = new NativeFuncTable.NativeFuncTable(64)
+    let low =
+        NativeFuncTable.withLoweringHooks table (fun () ->
+            let cps = Pipeline.compile { Main = main }
+            LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
+    let runtimeBuiltins jit registry = NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit registry
+    let result, collections, _ =
+        SemispaceRuntime.compileAndRunNativeWith semispaceBytes true None BuiltinRegistry.empty runtimeBuiltins table low
+    result, collections
+
 /// Compile `main` (a HighLang expression) with the installed runtime packs and run it natively.
 let private run (main: HL.Expr) : int64 =
     use table = new NativeFuncTable.NativeFuncTable(64)
@@ -111,6 +124,59 @@ let runAll () : int =
             Marshal.FreeHGlobal src
     with ex ->
         fail (check "strings across collections" false (ex.Message.Split('\n').[0]))
+    try
+        // Substrings (QuoteLang Str.sub, written at the allocation pointer) in 64 KiB semispaces,
+        // ~1.8 KB each: the allocation pointer reaches the last bytes of the semispace again and
+        // again. A block that does not fit is allocated (collecting) instead of being written past
+        // AllocEnd, where the next collection's copies overwrote it (the JS runtime's nursery
+        // reserve hid this). Each substring is checked twice, the second time after the next one
+        // was made: it is found in the source at its start.
+        let text = Text.Encoding.UTF8.GetBytes(String.replicate 100 "abcdefghij")
+        let mem = Marshal.AllocHGlobal text.Length
+        try
+            Marshal.Copy(text, 0, mem, text.Length)
+            let smi (e: HL.Expr) = HL.Op(IOr W64, [ HL.Op(IShl W64, [ e; lit 3L ]); lit 1L ])
+            let src = Ident.genStated "src" ValueKind.Ref
+            let t = Ident.genStated "t" ValueKind.Ref
+            let prev = Ident.genStated "prev" ValueKind.Ref
+            let i = Ident.gen "i"
+            let bad = Ident.gen "bad"
+            let start = Ident.gen "start"
+            let prevStart = Ident.gen "prevStart"
+            let iterations = 3000L
+            let add a b = HL.Op(IAdd W64, [ a; b ])
+            let modulo a n = HL.Op(IRem W64, [ a; lit n ])
+            // bad += 1 unless index_of(src, s) = start (index_of returns a Smi).
+            let checkAt (s: Ident.Ident) (at: HL.Expr) =
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Eq), [ HL.fsharpBuiltin "fsharp_string_index_of" [ HL.Var src; HL.Var s; smi (lit 0L) ]; smi at ]),
+                    lit 0L,
+                    HL.Set(bad, add (HL.Var bad) (lit 1L)))
+            let substring (at: HL.Expr) (len: HL.Expr) =
+                HL.fsharpBuiltin "fsharp_string_substring" [ HL.Var src; smi at; smi (add at len) ]
+            let body =
+                HL.Seq(HL.Set(start, modulo (HL.Var i) 7L),
+                    HL.Seq(HL.Set(t, substring (HL.Var start) (add (lit 890L) (modulo (HL.Var i) 11L))),
+                        HL.Seq(checkAt prev (HL.Var prevStart),
+                            HL.Seq(checkAt t (HL.Var start),
+                                HL.Seq(HL.Set(prev, HL.Var t),
+                                    HL.Seq(HL.Set(prevStart, HL.Var start),
+                                        HL.Set(i, add (HL.Var i) (lit 1L))))))))
+            let prog =
+                HL.Let([ src ], HL.fsharpBuiltin "fsharp_string_from_utf8" [ lit (int64 mem); lit (int64 text.Length) ],
+                    HL.Let([ prev ], substring (lit 0L) (lit 900L),
+                        HL.Let([ t ], HL.Var prev,
+                            HL.Let([ i ], lit 0L, HL.Let([ bad ], lit 0L, HL.Let([ start ], lit 0L, HL.Let([ prevStart ], lit 0L,
+                                HL.Seq(
+                                    HL.rawBoolWhileLoop (HL.Op(ICmp(W64, Lt), [ HL.Var i; lit iterations ])) body,
+                                    HL.Return [ HL.Var bad ]))))))))
+            let result, collections = runIn (64 * 1024) prog
+            fail (check "substrings filling 64 KiB semispaces to the edge" (result = 0L && collections > 50)
+                      (sprintf "%d bad substrings, %d collections" result collections))
+        finally
+            Marshal.FreeHGlobal mem
+    with ex ->
+        fail (check "substrings filling 64 KiB semispaces to the edge" false (ex.Message.Split('\n').[0]))
     // Contains / IndexOf (also the exception type test: "|A|B|" contains "|B|").
     let searchCases =
         [ "|Ns.Bad|System.Exception|", "|System.Exception|", 5L, 7L

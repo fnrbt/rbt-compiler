@@ -196,6 +196,40 @@ let stringPack : NativeBuiltins.Pack =
                     j <- j + 1L
                 int32 (heapRef r)
         @>
+        // s.Substring / slicing: the code units [start, end) (Smis, clamped to the string and
+        // swapped when reversed), as js/Runtime's method_str_substring, which the JS host aliases.
+        NativeBuiltins.define batch "fsharp_string_substring" <@ fun (str: Val) (startIdx: Val) (endIdx: Val) ->
+            let s = Str.open_ str
+            let len = Str.length s
+            let mutable s' = if (int32 startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
+            let mutable e' = if (int32 endIdx &&& 7) = 1 then int64 (decodeSmi endIdx) else len
+            if s' < 0L then s' <- 0L
+            if s' > len then s' <- len
+            if e' < 0L then e' <- 0L
+            if e' > len then e' <- len
+            if s' > e' then
+                let tmp = s'
+                s' <- e'
+                e' <- tmp
+            Str.sub s s' (e' - s')
+        @>
+        // String(char[]): a string of the code units of an F# char[] (a bytes block of 4-byte
+        // elements), as js/FSharpRuntime's. Str.create can collect, so the array is opened after it.
+        let blockLengthOff = Js.QuoteLang.TypedPtr.Offsets.BlockLength
+        let blockDataOff = Js.QuoteLang.TypedPtr.Offsets.BlockData
+        NativeBuiltins.define batch "fsharp_string_from_char_array" <@ fun (arr: Val) ->
+            let len = (int64 (load32int (toAbsolute arr + blockLengthOff))) &&& 0xFFFFFFFFL
+            if len <= 0L then
+                Str.literal ""
+            else
+                let result = Str.create len
+                let src = toAbsolute arr
+                let mutable i = 0L
+                while i < len do
+                    Str.set result i (int64 (load32int (src + blockDataOff + i * 4L)) &&& 0xFFFFL)
+                    i <- i + 1L
+                Str.finish result
+        @>
         let maxStringLength = Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength
         let invalidSize = NativeBuiltins.InvalidBlockSizeReason
         NativeBuiltins.define batch "fsharp_string_from_utf8" <@ fun (src: int64) (len: int64) ->

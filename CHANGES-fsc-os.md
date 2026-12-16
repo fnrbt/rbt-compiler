@@ -979,3 +979,32 @@ arg1 in RDI and arg2 in RSI like any SysV function. rt_closure_entry itself is u
 (RDI = record, args RSI/RDX). This is the OS layer's `fsharpEntry1/2` (os/stubs.fs).
 Test: the rt_closure_entry case also runs a 1-arg and a 2-arg closure through thunks in
 executable memory (`callRaw2 thunk a b`; 807 and 63).
+
+## 45. QuoteLang strings fit below AllocEnd; native `Substring` / `String(char[])`
+
+**What.**
+- QuoteLang `Str.create` / `Str.sub` (Compile.fs `jsStringAllocExpr`) wrote a string of fewer than 16384
+  code units at the allocation pointer, unchecked: the AllocPtr safepoint only guarantees the pointer is
+  below AllocEnd, and the JS runtime's 64 KB nursery reserve (Context.nurseryReserveBytes) absorbed the
+  rest. A runtime without that reserve (SemispaceRuntime, the OS heaps) had the string written past the
+  end of its semispace, where the next collection's copies overwrote it. Now `allocAtPtrExpr`: the
+  allocation pointer when `ptr + size <= AllocEnd` (a ctx load and a compare), else the checked
+  AllocBytes. The same for `Str.literal`, the runtime string literals and `Num.create` (16 bytes); the
+  8-byte one-unit strings need no check (both ends 8-aligned). `RuntimeContextLayout.AllocEnd = 8`.
+- A pre-built RangeError thrower (`js_throw_invalid_string_length` etc., `TypedPtr.PrebuiltRangeError`)
+  in code for a host that does not define it (JIT: not registered; AOT: not in ExternalBuiltinSymbols)
+  calls the heap-exhausted handler with reason `UndefinedThrowerReason` = 6, aux = the error's index.
+  BuiltinMetadata classifies the five throwers JavaScript-domain without the JS pack (the JS pack's facts
+  still win where it is installed).
+- `FSharpNativeRuntime.stringPack`: `fsharp_string_substring` (Str.sub; port of method_str_substring,
+  which the JS host aliases) and `fsharp_string_from_char_array` (Str.create), both emitted by the
+  F# front end.
+
+**Behaviour.** JS/wasm: a short string or literal near AllocEnd now goes through AllocBytes (a collection)
+one reserve earlier instead of being written into the reserve; the thrower calls are unchanged (registered
+there). No JS build here (verified on the other machine).
+
+**Checked.** test-native: ALL GROUPS PASSED (see the commit). New: NativeBuiltinsTests "substrings
+filling 64 KiB semispaces to the edge" (3000 ~1.8 KB substrings, each checked against the source before
+and after the next one is made, > 50 collections); FrontendLanguageTests "String(char[]) and Substring
+across collections". Written to fail without the check (a string committed past AllocEnd is overwritten by the next collection's copies).

@@ -659,6 +659,10 @@ module PrebuiltRangeError =
     let throwerNames =
         [| "js_throw_range_error"; "js_throw_dataview_range_error"
            "js_throw_invalid_string_length"; "js_throw_out_of_memory"; "js_throw_stack_overflow" |]
+    /// The heap-exhausted handler's reason code for a call of one of these throwers in code for a
+    /// host that does not define it (a native runtime without the JS engine); aux is the error's
+    /// index above. (1-4 are the collector's, 5 NativeBuiltins.InvalidBlockSizeReason.)
+    let UndefinedThrowerReason = 6L
     /// What an AllocBytes with no second operand throws when the heap has no room.
     let AllocBytesDefault = OutOfMemory
     /// The longest string: its length is the 24 bits above the tag byte of the header.
