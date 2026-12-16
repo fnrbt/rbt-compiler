@@ -83,6 +83,10 @@ type private LowerScope = {
     /// The Dynamic bindings this block declares, put at its start by the first
     /// Statements that lowers it.
     Holes: string list ref
+    /// Named function declarations scoped to the current block (strict-mode block
+    /// functions, plus async/generator functions in any block) that lower to `let` bindings
+    /// rather than function-hoisted `SFunctionDecl`.
+    BlockFunctions: Set<string>
     /// Inside the body of a loop of the function being lowered: a `let` / `const` a
     /// block declares here is a new binding every iteration.
     InLoop: bool
@@ -535,6 +539,57 @@ let private declarationLeaves stmts = seq {
         | stmt -> yield stmt
 }
 
+let private isBlockScopedFunctionStmt (isStrict: bool) (stmt: AST.Stmt) =
+    match stmt with
+    | AST.SAsyncFunction _
+    | AST.SGeneratorFunction _
+    | AST.SAsyncGeneratorFunction _ -> true
+    | AST.SFunction _ -> isStrict
+    | _ -> false
+
+let private blockLexicalFunctionNames (isStrict: bool) (stmts: AST.Stmt list) =
+    let names = ResizeArray<string>()
+    for stmt in declarationLeaves stmts do
+        match stmt with
+        | AST.SFunction(n,_,_)
+        | AST.SAsyncFunction(n,_,_)
+        | AST.SGeneratorFunction(n,_,_)
+        | AST.SAsyncGeneratorFunction(n,_,_) when isBlockScopedFunctionStmt isStrict stmt ->
+            names.Add n
+        | _ -> ()
+    names |> Seq.distinct |> Seq.toList
+
+let private withBlockLexicalFunctions (isStrict: bool) (stmts: AST.Stmt list) (scope: LowerScope) =
+    let fnNames = blockLexicalFunctionNames isStrict stmts
+    if List.isEmpty fnNames then scope
+    else
+        let scope' = withLexicalBindings fnNames scope
+        let blockFns =
+            fnNames
+            |> List.fold (fun acc n ->
+                match Map.tryFind n scope'.Lexical with
+                | Some renamed -> Set.add renamed acc
+                | None -> acc) scope'.BlockFunctions
+        { scope' with BlockFunctions = blockFns }
+
+let private extractBlockFunctions (isStrict: bool) (stmts: AST.Stmt list) : AST.Stmt list * AST.Stmt list =
+    let fns = ResizeArray<AST.Stmt>()
+    let rec strip s =
+        match s with
+        | _ when isBlockScopedFunctionStmt isStrict s ->
+            fns.Add s
+            None
+        | AST.SSeq xs ->
+            let ys = xs |> List.choose strip
+            if List.isEmpty ys then None else Some (AST.SSeq ys)
+        | _ -> Some s
+    let rest = stmts |> List.choose strip
+    List.ofSeq fns, rest
+
+let private hoistBlockFunctions (isStrict: bool) (stmts: AST.Stmt list) : AST.Stmt list =
+    let fns, rest = extractBlockFunctions isStrict stmts
+    if List.isEmpty fns then stmts else fns @ rest
+
 let private lexicalNamesInStmtList stmts =
     let names = ResizeArray<string>()
     for stmt in declarationLeaves stmts do
@@ -555,26 +610,30 @@ let private scriptLexicalDecls stmts =
 let private syntheticNamesInStmtList stmts =
     declarationLeaves stmts |> Seq.choose (function AST.SSyntheticDecl(n,_) -> Some n | _ -> None) |> Seq.distinct
 
-let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string> =
+let private collectFunctionScopedNamesInBody (isStrict: bool) (stmts: AST.Stmt list) : Set<string> =
     let names = ResizeArray<string>()
     let add name = names.Add(name)
-    let pending = Stack<AST.Stmt>()
-    let walkStmt s = pending.Push s
-    List.iter walkStmt stmts
+    let pending = Stack<struct(AST.Stmt * bool)>()
+    let walkStmt inNested s = pending.Push(struct(s, inNested))
+    List.iter (walkStmt false) stmts
     while pending.Count <> 0 do
-        match pending.Pop() with
+        let struct(stmt, inNested) = pending.Pop()
+        match stmt with
         | AST.SDeferredBody span -> names.AddRange span.VarNames
         | AST.SVar(name, _) -> add name
-        | AST.SFunction(name, _, _)
+        | AST.SFunction(name, _, _) ->
+            if not inNested || not isStrict then add name
         | AST.SAsyncFunction(name, _, _)
-        | AST.SGeneratorFunction(name, _, _) | AST.SAsyncGeneratorFunction(name, _, _) -> add name
-        | AST.SBlock stmts
-        | AST.SSeq stmts
-        | AST.SIteratorGuard(stmts, _) -> stmts |> List.iter walkStmt
-        | AST.SIf(_, t, e) -> walkStmt t; e |> Option.iter walkStmt
+        | AST.SGeneratorFunction(name, _, _)
+        | AST.SAsyncGeneratorFunction(name, _, _) ->
+            if not inNested then add name
+        | AST.SSeq xs
+        | AST.SIteratorGuard(xs, _) -> xs |> List.iter (walkStmt inNested)
+        | AST.SBlock xs -> xs |> List.iter (walkStmt true)
+        | AST.SIf(_, t, e) -> walkStmt true t; e |> Option.iter (walkStmt true)
         | AST.SWhile(_, body)
-        | AST.SDoWhile(body, _) -> walkStmt body
-        | AST.SFor(init, _, _, body) -> init |> Option.iter walkStmt; walkStmt body
+        | AST.SDoWhile(body, _) -> walkStmt true body
+        | AST.SFor(init, _, _, body) -> init |> Option.iter (walkStmt inNested); walkStmt true body
         | AST.SForIn(v, _, body)
         | AST.SForOf(v, _, body) ->
             match v with
@@ -582,13 +641,14 @@ let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string
             | AST.ForLet _
             | AST.ForConst _
             | AST.ForExisting _ -> ()
-            walkStmt body
+            walkStmt true body
         | AST.STry(tb, _, cb, fb) ->
-            tb |> List.iter walkStmt
-            cb |> List.iter walkStmt
-            fb |> Option.iter (List.iter walkStmt)
-        | AST.SSwitch(_, cases) -> cases |> List.iter (fun c -> c.Body |> List.iter walkStmt)
-        | AST.SLabel(_, inner) -> walkStmt inner
+            tb |> List.iter (walkStmt true)
+            cb |> List.iter (walkStmt true)
+            fb |> Option.iter (List.iter (walkStmt true))
+        | AST.SSwitch(_, cases) -> cases |> List.iter (fun c -> c.Body |> List.iter (walkStmt true))
+        | AST.SLabel(_, inner) -> walkStmt inNested inner
+        | AST.SExport(AST.ExportDecl decl) -> walkStmt inNested decl
         | _ -> ()
     Set.ofSeq names
 
@@ -613,7 +673,7 @@ let private realizeBoundNames forEval source =
             let functionNames =
                 match node.KnownFunctionNames with
                 | ValueSome names -> names
-                | ValueNone -> collectFunctionScopedNamesInBody body
+                | ValueNone -> collectFunctionScopedNamesInBody (hasUseStrict body) body
             bound <- Set.union bound functionNames
         | None -> ()
         if forEval then node.EvalCached <- ValueSome bound else node.Cached <- ValueSome bound
@@ -771,6 +831,7 @@ type private LowerRequest =
     | FinishThrow
     | FinishBlock
     | FinishFunctionDecl of string
+    | FinishBlockFunctionDecl of string
     | FinishExportDefault
     | FinishExpressionStatement
     /// Give the statement just lowered (r.S) the source position of the one it lowers.
@@ -1408,8 +1469,9 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
     let paramNames =
         if needFunctionNames then parameters |> List.map stripRestPrefix |> Set.ofList
         else Set.empty
+    let functionIsStrict = enclosingScope.IsStrict || hasUseStrict body
     let functionScopedNames =
-        if needFunctionNames then ValueSome(collectFunctionScopedNamesInBody body)
+        if needFunctionNames then ValueSome(collectFunctionScopedNamesInBody functionIsStrict body)
         else ValueNone
     let directLexicalList = lexicalNamesInStmtList body
     let thisAlias =
@@ -1458,6 +1520,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
             FunctionId = obj()
             CaseKey = null
             Holes = ref []
+            BlockFunctions = Set.empty
             InLoop = false
             PerIteration = Set.empty
         }
@@ -1511,7 +1574,10 @@ let private lowerMany r scope stmt = seq {
 }
 
 let private lowerStatement r scope stmt = seq {
-    let blockScope b = withLexicalBindings (lexicalNamesInStmtList b) scope |> markPending b
+    let blockScope b =
+        withLexicalBindings (lexicalNamesInStmtList b) scope
+        |> markPending b
+        |> withBlockLexicalFunctions scope.IsStrict b
     match stmt with
     | AST.SVar _ | AST.SLet _ | AST.SConst _ | AST.SSyntheticDecl _ | AST.SExpr _ ->
         invalidOp "expected complex statement"
@@ -1608,14 +1674,15 @@ let private lowerStatement r scope stmt = seq {
                     Lexical = Map.add n name scope.Lexical }
                 |> withLexicalBindings (lexicalNamesInStmtList h)
                 |> markPending h
-            yield Statements(hs,h)
+                |> withBlockLexicalFunctions scope.IsStrict h
+            yield Statements(hs, hoistBlockFunctions scope.IsStrict h)
             handler <- Some { Binding=Some name; Body=r.Body }
-        yield Statements(sc,b)
+        yield Statements(sc, hoistBlockFunctions scope.IsStrict b)
         let body = r.Body
         let mutable cleanup = None
         match f with
         | Some f ->
-            yield Statements(blockScope f,f)
+            yield Statements(blockScope f, hoistBlockFunctions scope.IsStrict f)
             cleanup <- Some r.Body
         | None -> ()
         r.S <- JIR.STry(body,handler,cleanup)
@@ -1626,20 +1693,29 @@ let private lowerStatement r scope stmt = seq {
         // dead zone unless that case ran) in the others.
         let bodies = cases |> List.map (fun c -> c.Body)
         let keys = cases |> List.map (fun _ -> obj())
-        let sc = withLexicalBindings (lexicalNamesInStmtList (List.concat bodies)) scope
-        let holes = markPendingCases bodies keys sc
+        let sc0 = withLexicalBindings (lexicalNamesInStmtList (List.concat bodies)) scope
+        let holes = markPendingCases bodies keys sc0
+        let sc = withBlockLexicalFunctions scope.IsStrict (List.concat bodies) sc0
+        let hoistedFns = ResizeArray<AST.Stmt>()
         let arms = ResizeArray<JIR.SwitchCase>()
         for c, key in List.zip cases keys do
+            let caseFns, caseRest = extractBlockFunctions scope.IsStrict c.Body
+            hoistedFns.AddRange caseFns
             let mutable test = None
             match c.Test with
             | Some x ->
                 yield Value(sc,x)
                 test <- Some r.V
             | None -> ()
-            yield Statements({ sc with CaseKey = key; Holes = ref [] },c.Body)
+            yield Statements({ sc with CaseKey = key; Holes = ref [] }, caseRest)
             arms.Add { Test=test; Body=r.Body }
+        let mutable fnStmts = []
+        if hoistedFns.Count > 0 then
+            yield Statements({ sc with CaseKey = null; Holes = ref [] }, List.ofSeq hoistedFns)
+            fnStmts <- r.Body
         let switch = JIR.SSwitch(value,List.ofSeq arms)
-        r.S <- if holes.IsEmpty then switch else JIR.SBlock(List.map holeDecl holes @ [switch])
+        let prefix = List.map holeDecl holes @ fnStmts
+        r.S <- if prefix.IsEmpty then switch else JIR.SBlock(prefix @ [switch])
     | AST.SWith(x,b) ->
         let n = scope.Ids.Synthetic "with"
         // The object comes first on the scope chain for every name the body does not declare
@@ -1656,7 +1732,8 @@ let private lowerStatement r scope stmt = seq {
         let sc =
             scope
             |> withLexicalBindings (lexicalNamesInStmtList rewritten)
-        yield Statements(sc,rewritten)
+            |> withBlockLexicalFunctions scope.IsStrict rewritten
+        yield Statements(sc, hoistBlockFunctions scope.IsStrict rewritten)
         r.S <- JIR.SBlock [decl;JIR.SBlock r.Body]
     | _ -> invalidOp "expected complex statement"
 }
@@ -1843,6 +1920,8 @@ let rec private runLowering initial : LowerResults =
         | FinishThrow -> r.S <- JIR.SThrow r.V
         | FinishBlock -> r.S <- JIR.SBlock r.Body
         | FinishFunctionDecl name -> r.S <- JIR.SFunctionDecl(name,r.Fn)
+        | FinishBlockFunctionDecl name ->
+            r.S <- JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Let; Value = Some (JIR.EFunction r.Fn) }]
         | FinishExportDefault -> r.S <- JIR.SExportDefault r.V
         | FinishDeclaration(name,kind,infer,pending,dynamic) ->
             pending.Remove name |> ignore
@@ -1875,7 +1954,10 @@ let rec private runLowering initial : LowerResults =
         | FinishPosition position -> AST.StatementPositions.record r.S position
         | Statement(sc,AST.SBlock body) ->
             push FinishBlock
-            let blockScope = withLexicalBindings (lexicalNamesInStmtList body) sc |> markPending body
+            let blockScope =
+                withLexicalBindings (lexicalNamesInStmtList body) sc
+                |> markPending body
+                |> withBlockLexicalFunctions sc.IsStrict body
             let blockScope =
                 if not sc.InLoop then blockScope
                 else
@@ -1891,7 +1973,7 @@ let rec private runLowering initial : LowerResults =
                         leaves
                         |> List.choose (function AST.SLet(n,_) when isStatic n -> Some n | _ -> None)
                     withPerIteration constNames letNames (AST.SBlock body) blockScope
-            push (Statements(blockScope,body))
+            push (Statements(blockScope, hoistBlockFunctions sc.IsStrict body))
         | Statement(sc,AST.SSeq body) ->
             push FinishBlock
             push (Statements(sc,body))
@@ -1902,7 +1984,11 @@ let rec private runLowering initial : LowerResults =
                 | AST.SAsyncFunction _ -> JIR.FuncKind.Async
                 | AST.SAsyncGeneratorFunction _ -> JIR.FuncKind.AsyncGenerator
                 | _ -> JIR.FuncKind.Generator
-            push (FinishFunctionDecl n)
+            match Map.tryFind n sc.Lexical with
+            | Some renamed when Set.contains renamed sc.BlockFunctions ->
+                push (FinishBlockFunctionDecl renamed)
+            | _ ->
+                push (FinishFunctionDecl n)
             push (Function(sc,kind,false,Some n,None,p,b))
         | Statement(_,AST.SReturn None) -> r.S <- JIR.SReturn None
         | Statement(sc,AST.SReturn(Some x)) ->
@@ -2010,6 +2096,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
             FunctionId = obj()
             CaseKey = null
             Holes = ref []
+            BlockFunctions = Set.empty
             InLoop = false
             PerIteration = Set.empty
         }
