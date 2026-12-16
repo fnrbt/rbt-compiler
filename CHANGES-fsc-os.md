@@ -448,3 +448,24 @@ round-trip and linkStatic tests still pass.
   hardware paths against .NET AesGcm.
 
 test-native: ALL 16 GROUPS PASSED (257 PASS lines).
+
+## 17. Native host block and heap window layout (`Js.Runtime.NativeHostLayout`)
+
+**What.** `compiler/Runtime/NativeHostLayout.fs` describes the memory of a native (non-JS) heap.
+- **Host block**: 256 bytes directly below the RuntimeContext. Its fields are negative offsets from the context
+  address, so `ctxRead64`/`ctxWrite64` reach them with no ContextSize change (the context tail is full):
+  Magic -8 ("RBTNHB01"), GcActive -16, GcCount -24, LiveBytes -32, CleanerBase -40, CleanerCount -48,
+  CleanerCap -56, FiredBase -64, FiredCount -72, RootBase -80, RootCount -88, PermStart -96, PermEnd -104,
+  EmbedderBlock -112 (the embedder's own block, e.g. the OS's per-proc block), BootInfo -120, GcFree -128
+  (collector scratch), OomReason -136, OomAux -144, CopyDst -152, CopyCap -160 (graph-copy scratch),
+  EntryThrew -168 (rt_closure_entry ended in an uncaught exception).
+- **Heap window**: `[host block | context (1568) | heap base: 8-byte null word | permanent area | semi A | semi B]`,
+  contiguous, all refs below 4 GiB. The permanent area starts at `PermanentAreaOffset` = 8 (heap literals baked
+  by the AOT image are relative to it; the collector never moves it). `NativeHeapWindow.layout` computes it.
+- Cleaner entries are 16 bytes: (ref, cookie).
+
+**Why.** Many small per-process heaps (the fsc OS model) need per-heap collector state, weak cleaner tables
+and a strong root table that the runtime and the embedder both find from R14 alone.
+
+**Risk.** None for JS/wasm: a new file that nothing in the JS path uses.
+
