@@ -27,12 +27,14 @@
     <Compile Include="..\test-cps\GeneralizationTests.fs" Link="GeneralizationTests.fs" />
     <Compile Include="FrontendNativeTests.fs" />
     <Compile Include="IntrinsicStubTests.fs" />
+    <Compile Include="MachineIntrinsicsTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\compiler\Compiler.fsproj" />
     <ProjectReference Include="..\compiler\FSharp\Compiler.FSharp.fsproj" />
+    <ProjectReference Include="..\compiler\Machine\Compiler.Machine.fsproj" />
     <ProjectReference Include="..\compiler\FSharpFrontend\Core\Compiler.FSharpFrontend.Core.fsproj" />
   </ItemGroup>
 

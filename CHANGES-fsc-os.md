@@ -121,3 +121,55 @@ one attribute scan per call of a user function, and `Browser.*` sources carry no
 
 **Checked.** test-native: ALL 12 GROUPS PASSED (128 PASS lines: the 127 earlier ones unchanged, plus
 `intrinsic stubs (main 10 = 92)`). Restore graph still free of Js and Rbt.Unicode.
+
+## 5. Machine-intrinsics language pack (`compiler/Machine`, pack `machine-x64`)
+
+**What.**
+- New project `compiler/Machine/Compiler.Machine.fsproj` (package `Rbt.Compiler.Machine`, modules
+  `Js.MachineBackend.Intrinsics` and `Js.MachineBackend.Pack`). It is in the solution, and test-native
+  references it. Nothing in the generic backend, the F# pack or the JS engine references it.
+- 62 inline builtins in the `MachineSemantics` domain. Arguments are raw and the result is a raw int
+  (`ResultIsNonRoot`); none is CSE-able, removable, a safepoint, or allocating. The names and meanings
+  are those of the fsc prelude, so fsc sources reach them through intrinsic stubs (change 4):
+  - **portable** (target-neutral Masm, any target): `ptr_read8/16/32/64` (8/16/32 zero-extended),
+    `ptr_write8/16/32/64`, `ptr_read32_off/idx`, `ptr_write32_off/idx`, `mem_copy_words` (8-byte words),
+    `struct_at` (identity on the address);
+  - **x86-64 only** (refused with an error on another target): `port_in/out8/16/32`; `cpu_hlt/ud2/sti/cli/
+    pause/mfence/sfence/wbinvd/swapgs/clflush/clflushopt/rdtsc/read_rsp/read_cs/lidt/lgdt/ltr/xchg64/
+    cmpxchg64/read_cr0/3/4/write_cr0/3/4/read_msr/write_msr/cpuid`; VMX `cpu_vmxon/vmptrld/vmclear/vmwrite/
+    vmread/vmlaunch/vmresume/invept`; SVM `cpu_vmrun/vmrun_regs/vmload/vmsave/clgi/stgi`.
+- Register contract (JitConvention's inline-builtin contract): arguments go into R0-R2 only. Anything
+  else an instruction clobbers is saved around it: CPUID saves RBX, `copyBytes` saves RSI/RDI, and VMRUN
+  saves every register except RAX, RCX, RDX and RSP, since the allocator may keep values in any of them.
+- `cpu_cmpxchg64(addr, expected, desired)` is new; fsc has no such intrinsic yet.
+
+**Deliberate differences from fsc** (bugs in fsc; fsc is not changed):
+- `cpu_vmwrite(field, value)`: fsc loaded the operands the wrong way round. `0F 79 C1` is
+  `VMWRITE rax(field), rcx(value)`, and fsc put the field in RCX. The pack implements the documented order.
+  The OS hypervisor reaches VMX through its own stubs and does not use this intrinsic.
+- VMX status (`vmxon/vmptrld/vmclear/vmwrite/invept`): fsc executed `xor rax,rax` before `sbb rax,rax`,
+  which clears CF, so it always returned 0. The pack returns 1 on VMfail (`setbe`: CF = VMfailInvalid or
+  ZF = VMfailValid) and 0 on success.
+- `cpu_vmrun_regs` / `cpu_vmrun`: fsc loaded only guest RSI/RDI before VMRUN. The pack loads every guest
+  GPR except RAX/RSP (those are in the VMCB) from the save area, so the save area round-trips. The store
+  layout after #VMEXIT is unchanged.
+
+**Tests (test-native `MachineIntrinsicsTests`).**
+- An encoding check per builtin (62, all names covered). It compiles `main = name(literal args)` and looks
+  for x86-64 byte sequences written out independently from the SDM/APM.
+- A native run through intrinsic stubs against an unmanaged `NativeMemory` buffer, with 16 checks:
+  - widths, truncation and zero-extension of ptr reads/writes; `int` and `uint32` views of `ptr_read32`;
+  - `_off` / `_idx`;
+  - `mem_copy_words`;
+  - `xchg64` and `cmpxchg64` (success and failure);
+  - `rdtsc` monotonic;
+  - `cpuid(0)` ECX is a vendor tag;
+  - user-mode CS RPL;
+  - `read_rsp` alignment;
+  - fences, `clflush`, `struct_at`.
+- With the target switched to arm64, every x86-64-only builtin refuses and the 14 portable ones are listed.
+- Privileged instructions (port I/O, CR/MSR, VMX/SVM, lgdt/lidt/ltr, hlt, cli/sti, swapgs, wbinvd) are
+  checked by encoding only.
+
+**Checked.** test-native: ALL 13 GROUPS PASSED (192 PASS lines; the 128 earlier ones unchanged). Restore
+graph still free of Js and Rbt.Unicode.
