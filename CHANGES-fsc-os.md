@@ -6,16 +6,17 @@ nothing here is OS-only, and the JS/wasm JIT path should behave the same.
 
 One logical change per commit. Newest last.
 
-## Build note: Rbt.Unicode.Core
+## Where things are tested
 
-`js/Js.fsproj` needs the private package `Rbt.Unicode.Core` from the forge feed, and the machine this branch was
-written on cannot reach that feed.
-- The JS projects (`js/`, `test-cps`) were therefore built only against a **local shim** of the package: an
-  empty UCD directory. The shim is not committed, and the branch still references the real package unchanged.
-- With the shim, the JS side gets a **compile check only**. Any test that does Unicode (UCD) lookups is expected to
-  fail. Please build and test the JS projects against the real package before merging.
-- The native path does not need the package: from commit 1 on, `Compiler.FSharpFrontend.Core` has no `Js` and no
-  `Rbt.Unicode` in its restore graph, and this is checked on every commit.
+- **Here (this branch's author):** only the JS-free parts, built against nuget.org with no `Rbt.Unicode.Core`
+  anywhere in the restore graph. That covers `compiler/` (Asm, Compiler, Compiler.FSharp,
+  Compiler.FSharpFrontend.Core) and `test-native` (the test-cps groups that need no `js/` project). Each commit
+  lists what was run.
+- **Elsewhere:** the JS/wasm side (`js/`, `wasm/`, the full `test-cps`, the browser) is built and tested by the
+  user's other agent on another machine, against the real private `Rbt.Unicode.Core` package.
+- Commit 1 (the front-end split) was also built once on the JS side here, against a local shim of
+  `Rbt.Unicode.Core` (an empty UCD directory, never committed, since deleted). That was a compile check plus a
+  test-cps run whose PASS lines matched master; UCD lookups cannot work against such a shim.
 
 ## 1. Split the JS-free typed F# front end into `Compiler.FSharpFrontend.Core`
 
@@ -46,3 +47,19 @@ QuoteLang context slots, which live in `Compiler.fsproj`, not in `js/`.
   is the same set of PASS lines, line for line, as master built the same way.
 - test-cps has no front-end test, and the repo has no `tools/output-hash.sh` (the audit doc names one). The
   front-end check is therefore the reasoning above (identical constants), not an output hash.
+
+## 2. `test-native`: the JS-free test suite
+
+**What.** New project `test-native/Test.Native.fsproj`. It links 10 existing test-cps groups (TestRegs,
+StructuredAsm, CpsOptimize, LinearCpsOptimize, SsaDeadPhi, CfgAssembly, CpsEmit, ClosureConvertRawFloat, Masm,
+Arm64Encoding, Generalization) from `../test-cps` without copying them. Its own `Program.fs` installs the F# pack
+directly instead of through `Js.Runtime.FSharpRuntimeBuiltins.install`. It references only `Compiler` and
+`Compiler.FSharp`; test-cps is unchanged and remains the full suite.
+
+**Why.** It gives a suite that runs on a machine without the browser runtime or the private Unicode package.
+Later native-path tests (front end to native code) go here.
+
+**Checked.** `dotnet test-native/bin/Release/net10.0/Test.Native.dll`: "ALL 10 GROUPS PASSED", 122 PASS lines, 371
+arm64 encodings, Generalization ALL PASSED. The same project run against master (e87c2aac) gives identical output.
+No Js and no Rbt.Unicode in its restore graph.
+

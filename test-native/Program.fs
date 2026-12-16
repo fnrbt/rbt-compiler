@@ -1,0 +1,32 @@
+/// JS-free test runner: the test-cps groups that need only the compiler core and the F# pack.
+module TestNative.Program
+
+let private guard (name: string) (run: unit -> int) =
+    try run ()
+    with ex ->
+        printfn "  FAIL: %s crashed: %s" name (ex.ToString())
+        1
+
+[<EntryPoint>]
+let main _ =
+    // test-cps installs the F# pack through Js.Runtime.FSharpRuntimeBuiltins.install (js/); the
+    // groups linked here need only the pack itself.
+    Js.IR.Backend.install Js.FSharpBackend.Pack.pack
+    let groups =
+        [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
+          "CpsEmitTests", TestCps.CpsEmitTests.runAll
+          "StructuredAsmTests", TestCps.StructuredAsmTests.runAll
+          "CpsOptimizeTests", TestCps.CpsOptimizeTests.runAll
+          "LinearCpsOptimizeTests", TestCps.LinearCpsOptimizeTests.runAll
+          "SsaDeadPhiTests", TestCps.SsaDeadPhiTests.runAll
+          "ClosureConvertRawFloatTests", TestCps.ClosureConvertRawFloatTests.runAll
+          "MasmTests", TestCps.MasmTests.runAll
+          "Arm64EncodingTests", TestCps.Arm64EncodingTests.runAll
+          "GeneralizationTests", TestCps.GeneralizationTests.runAll ]
+    let failed = groups |> List.filter (fun (name, run) -> guard name run <> 0) |> List.map fst
+    if failed.IsEmpty then
+        printfn "test-native: ALL %d GROUPS PASSED" groups.Length
+        0
+    else
+        printfn "test-native: FAILED groups: %s" (String.concat ", " failed)
+        1
