@@ -96,6 +96,67 @@ let private argCases (dir: string) : int =
         failures <- failures + 1
     failures
 
+/// A bare [<NoAlloc>] function is checked by itself (not only through [<NoAllocArg>]): an array
+/// literal that escapes is flagged. String reads: `s.[i]` has the IndexOutOfRangeException path
+/// (an allocation), `str_char_unchecked s i` has none.
+let private strSource =
+    String.concat "\n"
+      [ "module NC"
+        "type NoAllocAttribute() ="
+        "    inherit System.Attribute()"
+        "type CompilerIntrinsicAttribute(name: string) ="
+        "    inherit System.Attribute()"
+        "[<CompilerIntrinsic(\"str_char_unchecked\")>]"
+        "let strCharUnchecked (s: string) (i: int) : int = 0"
+        "let mutable keep : int[] = [||]"
+        "let mutable sink = 0"
+        "[<NoAlloc>]"
+        "let rec lit (n: int) : int = if n > 100 then lit (n - 1) else (keep <- [| n; 2 |]; keep.Length)"
+        "[<NoAlloc>]"
+        "let small (x: int) = keep <- [| x; 2 |]"   // small, non-recursive: an inlining candidate
+        "[<NoAlloc>]"
+        "let rec sumUnchecked (s: string) (n: int) : int ="
+        "    if n > 100 then sumUnchecked s (n - 1)"
+        "    else"
+        "        let mutable i = 0"
+        "        let mutable acc = 0"
+        "        while i < s.Length do"
+        "            acc <- acc + strCharUnchecked s i"
+        "            i <- i + 1"
+        "        acc"
+        "[<NoAlloc>]"
+        "let rec sumChecked (s: string) (n: int) : int ="
+        "    if n > 100 then sumChecked s (n - 1)"
+        "    else"
+        "        let mutable i = 0"
+        "        let mutable acc = 0"
+        "        while i < s.Length do"
+        "            acc <- acc + int s.[i]"
+        "            i <- i + 1"
+        "        acc"
+        "let main (x: int) : int ="
+        "    small x"
+        "    lit x + sumUnchecked \"abc\" x + sumChecked \"abc\" x"
+        "" ]
+
+let private strCases (dir: string) : int =
+    try
+        let prog = lowerText dir "noalloc_str.fs" strSource
+        let pass = IrVerify.noAllocationPass "noalloc" (Js.Native.AotFrontDoor.builtinEffects ()) TL.isNoAllocLabel false
+        let diags = pass.Verify prog
+        let blamed = diags |> List.map (fun d -> d.Function) |> List.distinct
+        let isBlamed (prefix: string) = blamed |> List.exists (fun n -> n.StartsWith prefix)
+        if isBlamed "NC_lit" && isBlamed "NC_small" && isBlamed "NC_sumChecked" && not (isBlamed "NC_sumUnchecked") then
+            printfn "  PASS: bare [<NoAlloc>] checked by itself (array literal flagged, also in a small inlinable function); s.[i] flagged, str_char_unchecked clean"
+            0
+        else
+            printfn "  FAIL: bare [<NoAlloc>] / str_char_unchecked: blamed=[%s]" (String.Join(", ", blamed))
+            for d in diags do printfn "    diag %s: %s via %s" d.Function d.Message (String.Join(" -> ", d.CallChain))
+            1
+    with ex ->
+        printfn "  FAIL: bare [<NoAlloc>] / str_char_unchecked: %s" (ex.Message.Split('\n').[0])
+        1
+
 let private lower (dir: string) =
     let path = Path.Combine(dir, "noalloc.fs")
     File.WriteAllText(path, source)
@@ -126,12 +187,12 @@ let runAll () : int =
                 && blamed |> List.exists (fun n -> n.StartsWith "NA_liar")
             if ok then
                 printfn "  PASS: NoAlloc marks (%d marked: %s); liar -> noisy flagged, quiet clean" marked.Length (String.Join(", ", marked))
-                argCases dir
+                argCases dir + strCases dir
             else
                 printfn "  FAIL: NoAlloc marks: marked=[%s] blamed=[%s] functions=[%s]"
                     (String.Join(", ", marked)) (String.Join(", ", blamed)) (String.Join(", ", names))
                 for d in diags do printfn "    diag %s: %s via %s" d.Function d.Message (String.Join(" -> ", d.CallChain))
-                1 + argCases dir
+                1 + argCases dir + strCases dir
         with ex ->
             printfn "  FAIL: NoAlloc marks: %s" (ex.Message.Split('\n').[0])
             1

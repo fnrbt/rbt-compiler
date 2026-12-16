@@ -6549,6 +6549,20 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                 | _ ->
                     return failwithf "typed-lower: %s(%d): heap_entry_slots takes a heap-entry parameter of the enclosing function"
                         e.Range.FileName e.Range.StartLine
+          // `str_char_unchecked s i`: the UTF-16 code unit at i, WITHOUT the bounds check (and
+          // so without its IndexOutOfRangeException path, which allocates): i < s.Length is
+          // the caller's duty. Lowered here, so every back end has it and [<NoAlloc>] accepts it.
+          | Some "str_char_unchecked" ->
+                match args with
+                | [ str; index ] ->
+                    let! s = valueOf env str
+                    let! i = valueOf env index
+                    let code = lowerStringCharCodeAtValue s.Expr (coerceIntExpr W64 i.Expr i.Shape)
+                    let resultShape = shapeOfIn env e.Type
+                    return convertScalar CharValue (fun () -> resultShape) code
+                | _ ->
+                    return failwithf "typed-lower: %s(%d): str_char_unchecked takes (string, int)"
+                        e.Range.FileName e.Range.StartLine
           | Some builtin -> return! lowerIntrinsicCall env e builtin (Option.toList objOpt @ args)
           | None ->
             match tryUnicodeUcdBuiltin mfv with
@@ -9508,6 +9522,8 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = newEntryEnv ()
     noAllocNames.Clear()
+    // [<NoAlloc>] functions stay out of line, so the check sees each body as its own function.
+    HighLangOptimize.keepOutOfLine <- fun id -> noAllocNames.Contains id.Name
     noAllocActive <- false
     noAllocLambdas.Clear()
     // USER-DEFINED EQUALITY: the type's own Equals / GetHashCode, called as corpus members. In the

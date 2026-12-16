@@ -1140,3 +1140,35 @@ int64 signatures rbt has had since #1/#22. They back the OS layer's `kCas64` and
 No codegen change. The run-time checks now cover K's cases: CAS hit and miss (check 10), a
 1000-step CAS increment loop with no misses and a final stale CAS that must fail (check 19),
 and RFLAGS bit 1 and IF (check 17).
+
+## 56. [<NoAlloc>] functions stay out of line; `str_char_unchecked` (branch fsc-os-w2y)
+
+**[<NoAlloc>] bodies escaped the check by inlining.** HighLangOptimize inlined a small [<NoAlloc>]
+function (`let bad (x: int) = keep <- [| x; 2 |]`) into its caller. Its label then no longer
+existed, so IrVerify.noAllocationPass (which checks by label) never saw the body, and the
+allocation sat in an unchecked caller (RB3's base.fs port). A larger or recursive function was
+checked, which is why it looked like a [<NoAllocArg>]-only check.
+`HighLangOptimize.keepOutOfLine` (default none) is a front end's set of functions not to inline.
+The F# front end puts its [<NoAlloc>] functions there, so each body is checked as its own
+function, with its callees.
+
+**`str_char_unchecked`.**
+
+`[<CompilerIntrinsic("str_char_unchecked")>] strCharUnchecked (s: string) (i: int) : int` returns
+the UTF-16 code unit at `i` without the bounds check. `s.[i]` has an IndexOutOfRangeException path,
+and the exception cell allocates, so a [<NoAlloc>] function such as the OS console's `putS`
+cannot index a string even inside `while i < s.Length`. `i < s.Length` is the caller's duty;
+out of range is undefined. The front end lowers it (TypedLower.lowerCall) to the same code-unit
+read `s.[i]` uses, so every back end (native JIT, AOT, JS/wasm) has it with no pack builtin.
+A checker rule that trusts an explicit `i < s.Length` guard was the alternative. It would need a
+dominance and range analysis, so the explicit intrinsic was chosen.
+
+Related, a consequence of #54: in [<NoAlloc>] code, `x / y` and `x % y` with a non-literal
+divisor have a DivideByZeroException path and are flagged. Divide by literals there; a literal
+other than 0 and -1 has no check.
+
+test-native:
+- NoAllocMarkTests: a bare [<NoAlloc>] function storing an array literal is flagged by itself,
+  recursive or small and inlinable (`small`, called from main), not only through [<NoAllocArg>].
+  `s.[i]` in a [<NoAlloc>] loop is flagged; `strCharUnchecked` in the same loop is clean.
+- FrontendLanguageTests: the run-time code units of "Azé€".

@@ -143,6 +143,19 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    let h = try int (7y / sbyte x) with :? System.DivideByZeroException -> 8 | _ -> 9"
         "    a * 10000000 + b * 1000000 + c * 100000 + d * 10000 + e * 1000 + f * 100 + g * 10 + h" ],
       0L, 12345678L
+      // str_char_unchecked: the UTF-16 code unit, no bounds check (lowered by the front end).
+      "str_char_unchecked reads UTF-16 code units",
+      [],
+      [ "type CompilerIntrinsicAttribute(name: string) ="
+        "    inherit System.Attribute()"
+        "[<CompilerIntrinsic(\"str_char_unchecked\")>]"
+        "let strCharUnchecked (s: string) (i: int) : int = 0"
+        "let main (x: int) : int ="
+        "    let s = (if x > 0 then \"Az\" else \"\") + \"\u00e9\u20ac\""
+        "    let mutable acc = 0"
+        "    for i in 0 .. s.Length - 1 do acc <- acc * 7 + strCharUnchecked s i"
+        "    acc" ],
+      1L, 38268L
       "string literals, concatenation and equality",
       [],
       [ "let greet (n: string) = \"hello \" + n"
